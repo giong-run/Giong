@@ -364,29 +364,15 @@ fn the_trailers_of_a_streamed_response_are_read_over_http3() {
 }
 
 #[test]
-fn a_streamed_request_body_is_refused_with_prior_knowledge() {
+fn a_streamed_request_body_goes_over_http3_with_prior_knowledge() {
     run(|| async {
         let (url, client) = served();
-        // The HTTP/3 client sends bodies it has whole, and a server known to
-        // speak HTTP/3 may have no TCP: refused, with nothing sent.
         let (request, body) = client.post(&format!("{url}/echo")).streamed_body();
         body.send("piece").await.unwrap();
         drop(body);
-        let err = request.send().await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Request, "{err}");
-        assert!(err.to_string().contains("streamed request body"), "{err}");
-        assert!(
-            PEERS.with(|p| p.borrow().is_empty()),
-            "nothing reached the server"
-        );
-        // Whole bodies go over HTTP/3.
-        let res = client
-            .post(&format!("{url}/echo"))
-            .body("whole")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!((res.version(), res.body()), (Version::Http3, &b"whole"[..]));
+        let res = request.send().await.unwrap();
+        assert_eq!((res.version(), res.body()), (Version::Http3, &b"piece"[..]));
+        assert_eq!(PEERS.with(|p| p.borrow().len()), 1);
     });
 }
 
@@ -484,6 +470,70 @@ fn a_request_the_server_rejected_unprocessed_is_sent_again() {
             .await
             .unwrap();
         assert_eq!(res.body(), b"2");
+    });
+}
+
+/// A server that rejects its first request with H3_REQUEST_REJECTED,
+/// before or after reading it to its end, then answers the next with the
+/// length of its body.
+fn rejects_first(endpoint: Endpoint, read_first: bool) {
+    drop(giong::spawn(async move {
+        let conn = endpoint.accept().await.unwrap();
+        let _control = control(&conn).await;
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        if read_first {
+            let _ = recv.read_to_end(1 << 20).await;
+        }
+        send.reset(0x10b);
+        recv.stop(0x10b);
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            let bytes = recv.read_to_end(1 << 20).await.unwrap_or_default();
+            // The HEADERS frame, then the body's DATA frames.
+            let mut rest = &bytes[..];
+            let mut len = 0;
+            while let Some((kind, a)) = frame::read_varint(rest) {
+                let (n, b) = frame::read_varint(&rest[a..]).unwrap();
+                if kind == kind::DATA {
+                    len += n;
+                }
+                rest = &rest[a + b + n as usize..];
+            }
+            let mut out = headers(Some(200), &[]);
+            out.extend(data(len.to_string().as_bytes()));
+            let _ = send.write_all(&out).await;
+            let _ = send.finish();
+        }
+    }));
+}
+
+#[test]
+fn a_streamed_request_rejected_before_its_body_was_taken_is_sent_again() {
+    run(|| async {
+        let (endpoint, url, client) = pair();
+        rejects_first(endpoint, false);
+        let (request, body) = client.post(&format!("{url}/")).streamed_body();
+        let producer = giong::spawn(async move {
+            // After the rejection: the source is still whole.
+            giong::time::sleep(Duration::from_millis(100)).await;
+            body.send("abc").await.unwrap();
+        });
+        let res = request.send().await.unwrap();
+        producer.await.unwrap();
+        assert_eq!(res.body(), b"3");
+    });
+}
+
+#[test]
+fn a_streamed_request_rejected_after_its_body_was_taken_is_not_sent_again() {
+    run(|| async {
+        let (endpoint, url, client) = pair();
+        rejects_first(endpoint, true);
+        let (request, body) = client.post(&format!("{url}/")).streamed_body();
+        body.send("abc").await.unwrap();
+        drop(body);
+        let err = request.send().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed, "{err}");
+        assert!(err.to_string().contains("not sent again"), "{err}");
     });
 }
 
@@ -1529,6 +1579,61 @@ fn a_hostile_server_made_of_fuzz_data_neither_hangs_nor_fools_the_client() {
     });
 }
 
+/// A dead first address (`localhost` resolving to ::1 first while the
+/// server listens on 127.0.0.1, as on Windows) costs one attempt delay,
+/// not a share of the connect timeout: the next address starts alongside.
+#[test]
+fn a_dead_first_address_costs_one_attempt_delay() {
+    run(|| async {
+        let (server_tls, client_tls) = tls();
+        let endpoint = Endpoint::server(
+            "127.0.0.1:0".parse().unwrap(),
+            ServerConfig::new(server_tls).unwrap(),
+        )
+        .unwrap();
+        let addr: SocketAddr = endpoint.local_addr().unwrap();
+        drop(giong::spawn(async move {
+            Server::new().serve_h3(endpoint, App).await
+        }));
+        let client = Client::builder()
+            .http3_prior_knowledge(ClientConfig::new(client_tls).unwrap())
+            .connect_timeout(Duration::from_secs(10))
+            .build();
+        let url = format!("https://{addr}");
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let quic = client.shared.config.http3.as_ref().unwrap().quic.clone();
+        let origin = super::url::Url::parse(&url).unwrap().origin();
+        for addrs in [
+            vec![dead.local_addr().unwrap(), addr],
+            vec![dead.local_addr().unwrap(), dead.local_addr().unwrap(), addr],
+        ] {
+            let started = std::time::Instant::now();
+            let conn = giong::time::timeout(
+                Duration::from_secs(4),
+                client.h3_open_any(&quic, &origin, &addrs),
+            )
+            .await
+            .expect("a dead address held the others back")
+            .expect("no address answered");
+            assert!(conn.is_open());
+            // One delay per dead address before the live one, plus the
+            // handshake; serial shares of 10 s took 5 s and 6.7 s here.
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(2), "{took:?} for {addrs:?}");
+        }
+        // Every address dead: the last error, once every attempt failed or
+        // the caller's timeout passes.
+        let all_dead = [dead.local_addr().unwrap()];
+        let gave_up = giong::time::timeout(
+            Duration::from_millis(600),
+            client.h3_open_any(&quic, &origin, &all_dead),
+        )
+        .await;
+        assert!(gave_up.is_err(), "a dead address answered");
+        assert!(client.h3_open_any(&quic, &origin, &[]).await.is_err());
+    });
+}
+
 /// With prior knowledge and a ticket, a connection opens before any packet
 /// comes back: a host whose first address does not answer still gets its
 /// next one tried.
@@ -1562,7 +1667,7 @@ fn a_dead_first_address_does_not_hide_the_next_one_with_a_ticket() {
         let origin = super::url::Url::parse(&url).unwrap().origin();
         let conn = giong::time::timeout(
             Duration::from_secs(3),
-            client.h3_open_any(&quic, &origin, &addrs, Duration::from_secs(2)),
+            client.h3_open_any(&quic, &origin, &addrs),
         )
         .await
         .expect("the addresses took too long")
