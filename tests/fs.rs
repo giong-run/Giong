@@ -762,6 +762,34 @@ unsafe fn ptsname(fd: libc::c_int, name: &mut [libc::c_char; 64]) -> libc::c_int
     }
 }
 
+/// `O_PATH` in custom flags opens a path-only descriptor, on glibc and on
+/// musl alike (musl's `O_ACCMODE` holds `O_PATH`, and masking custom flags
+/// with it dropped it, so the file was opened for reading instead).
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot open with O_PATH")]
+fn o_path_in_custom_flags_opens_a_path_only_descriptor() {
+    use std::os::fd::AsRawFd;
+    let dir = TempDir::new("o-path");
+    let path = dir.path("f");
+    std::fs::write(&path, b"data").unwrap();
+    giong::block_on(async {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(&path)
+            .await
+            .unwrap();
+        // SAFETY: F_GETFL on a descriptor we own.
+        let fl = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(fl >= 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(fl & libc::O_PATH, libc::O_PATH, "flags {fl:#o}");
+        // A path-only descriptor reads nothing.
+        let (res, _) = file.read_at(vec![0u8; 4], 0).await;
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    });
+}
+
 /// A pseudo-terminal's two ends, or `None` where there are none.
 #[cfg(unix)]
 fn pseudo_terminal() -> Option<(std::fs::File, std::fs::File)> {

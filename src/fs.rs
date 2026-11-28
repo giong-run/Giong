@@ -243,8 +243,10 @@ impl OpenOptions {
         };
         // The access mode comes from read/write/append alone, as in the
         // standard library: custom flags cannot turn a read-only open into a
-        // writable one.
-        Ok(access | creation | libc::O_CLOEXEC | (self.custom_flags & !libc::O_ACCMODE))
+        // writable one. Only the two access bits are cleared: musl's
+        // `O_ACCMODE` also holds `O_PATH` (as `O_SEARCH`), and masking with
+        // it dropped `O_PATH` from the custom flags there.
+        Ok(access | creation | libc::O_CLOEXEC | (self.custom_flags & !ACCESS_BITS))
     }
 
     /// Opens `path` with these options.
@@ -278,6 +280,10 @@ impl OpenOptions {
         Ok(File::from_fd(fd))
     }
 }
+
+/// The bits of `open(2)` flags that pick the access mode (`O_RDONLY` is 0):
+/// `O_ACCMODE` on glibc, while musl's `O_ACCMODE` also holds `O_PATH`.
+const ACCESS_BITS: i32 = libc::O_WRONLY | libc::O_RDWR;
 
 impl Default for OpenOptions {
     fn default() -> Self {
@@ -1455,6 +1461,27 @@ impl DirEntry {
 mod tests {
     use super::*;
     use std::future::Future;
+
+    /// Custom flags lose their access bits and nothing else, whatever the
+    /// C library: musl's `O_ACCMODE` holds `O_PATH`, which a mask with it
+    /// dropped.
+    #[test]
+    fn custom_flags_keep_every_bit_but_the_access_mode() {
+        let flags = |custom: i32| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(custom)
+                .flags()
+                .unwrap()
+        };
+        #[cfg(target_os = "linux")]
+        assert_eq!(flags(libc::O_PATH) & libc::O_PATH, libc::O_PATH);
+        let extra = libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NOCTTY;
+        assert_eq!(flags(extra) & extra, extra);
+        // A custom access mode is ignored: the open stays read-only.
+        assert_eq!(flags(libc::O_RDWR) & ACCESS_BITS, libc::O_RDONLY);
+        assert_eq!(flags(libc::O_WRONLY) & ACCESS_BITS, libc::O_RDONLY);
+    }
 
     fn names_in(dir: &Path, off_worker: bool, cancel_every: usize) -> Vec<OsString> {
         let dir = dir.to_owned();
