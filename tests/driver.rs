@@ -516,6 +516,17 @@ fn io_uring_features_are_the_ones_the_kernel_has() {
         if kernel_version() >= (6, 2) {
             assert!(got.contains(&"zero-copy-send"), "{got:?}");
         }
+        // Not on Linux 6.1, which runs a fired linked timeout after a later
+        // wake-up with deferred task work (the driver probes for it); 6.8
+        // and later keep the order. Kernels in between are not tested here.
+        #[cfg(target_os = "linux")]
+        if kernel_version() >= (6, 8) || kernel_version() < (6, 1) {
+            assert!(got.contains(&"linked-deadlines"), "{got:?}");
+        }
+        #[cfg(target_os = "linux")]
+        if kernel_version() >= (6, 1) && kernel_version() < (6, 2) {
+            assert!(!got.contains(&"linked-deadlines"), "{got:?}");
+        }
     }
 
     // Turned off, one by one and all at once. Each child sets its own
