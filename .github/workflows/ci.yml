@@ -327,6 +327,33 @@ jobs:
             exit 1
           fi
 
+  # HTTP/3 against implementations that are not giong's own, each way, with
+  # and without a QPACK dynamic table (scripts/h3-interop.sh): the runner's
+  # Chrome loads a page whose script fetches 24 responses at three
+  # priorities, aioquic's client sends requests to the h3 example, and
+  # giong-http's client to aioquic's server. aioquic and its dependencies
+  # are pinned by hash.
+  h3-interop:
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - name: "net: install aioquic"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/aioquic"
+          scripts/ci-net.sh retry -n 4 -t 300 -- "$RUNNER_TEMP/aioquic/bin/pip" install -q \
+            --require-hashes --only-binary=:all: -r scripts/interop/requirements.txt
+      - run: >
+          cargo build --release -p giong-http --features unstable-http3,client
+          --example h3 --example h3_get
+      - name: Run the interop checks
+        run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome scripts/h3-interop.sh
+
   # The database crates against the other server versions they support; the
   # jobs above use the runner's PostgreSQL 16, MySQL 8.0 and Ubuntu's Redis
   # 7.0. Each entry installs one server and runs one crate's tests on it.
@@ -1001,13 +1028,14 @@ jobs:
 
   # Every job of this workflow passed. One name to require on main, so that
   # the jobs that are not required by themselves (Miri, Kani, the kernels,
-  # Docker, the other server versions, loom, h2spec, h3spec, the lowest dependency
-  # versions, the simulation, gVisor, musl) hold a merge back as well. When `plan` chose a
+  # Docker, the other server versions, loom, h2spec, h3spec, the HTTP/3
+  # interop checks, the lowest dependency versions, the simulation, gVisor,
+  # musl) hold a merge back as well. When `plan` chose a
   # short set (any pull request, or a merge group that changes no code), the jobs it
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, kani, verus, sim, quic, musl, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, kani, verus, sim, quic, musl, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

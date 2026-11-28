@@ -188,7 +188,8 @@ to `src/ipc/ring.rs` is made in its mirror in `verify/ipc_ring.rs` too, or `lint
 check fails; a change to a function `verify/pins.txt` lists is checked against the model
 in `verify/wakeups.rs`, then its pin updated), `miri`, `loom`, the `kernels` jobs, the tests inside Docker's default seccomp
 profile (`docker`), HTTP/2 conformance with h2spec (`h2spec`), HTTP/3 and QUIC with h3spec
-(`h3spec`) and the database crates against other server versions (`servers`) on every pull
+(`h3spec`), HTTP/3 against Chrome and aioquic each way (`h3-interop`,
+`scripts/h3-interop.sh`) and the database crates against other server versions (`servers`) on every pull
 request, every crate's tests on macOS 15 and 26 (`macos.yml`) and on Windows Server 2022
 and 2025 (`windows-runtime.yml`), and fuzzes the parsers
 (`giong`, `giong-http`, `giong-tls`, `giong-postgres`, `giong-mysql`, `giong-redis`,
