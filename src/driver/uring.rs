@@ -305,6 +305,119 @@ fn first_tier() -> RingTier {
     }
 }
 
+/// Whether a linked timeout that fires while the worker is away cuts its
+/// operation before a wake-up that comes after it, on a ring with
+/// `IORING_SETUP_DEFER_TASKRUN` (the worker's ring from Linux 6.1 on), where
+/// both wait as task work until the worker next enters the kernel. Linux
+/// 6.1 runs them the other way round: a read whose deadline passed while
+/// the worker was busy then takes data that arrived after it (and its
+/// timeout reports `ENOENT`), which is what linking the deadline is there
+/// to prevent. Linux 6.8 and later run them in order.
+///
+/// Found by a probe, once per process: a read on a socket pair linked to a
+/// timeout of 1 ns, data written once the timeout has had time to fire, and
+/// then the read's result. A kernel that keeps the order cuts the read
+/// (`ECANCELED`); one that does not hands it the data every time. A timer
+/// that fires late hands it the data too, so the probe tries again with a
+/// longer wait before it concludes: about 0.2 ms on a kernel that keeps the
+/// order, 22 ms on one that does not.
+#[cold]
+#[inline(never)]
+fn deferred_link_timeouts_in_order() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0: not probed yet, 1: in order, 2: out of order.
+    static PROBED: AtomicU8 = AtomicU8::new(0);
+    match PROBED.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let in_order = [100, 2_000, 20_000]
+        .into_iter()
+        .any(|wait_us| link_timeout_cuts_first(Duration::from_micros(wait_us)).unwrap_or(false));
+    PROBED.store(if in_order { 1 } else { 2 }, Ordering::Relaxed);
+    in_order
+}
+
+/// One round of [`deferred_link_timeouts_in_order`]: `true` if the read was
+/// cut.
+fn link_timeout_cuts_first(wait: Duration) -> io::Result<bool> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let mut ring: IoUring = IoUring::builder()
+        .setup_single_issuer()
+        .setup_defer_taskrun()
+        .build(4)?;
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `fds` has room for the two descriptors.
+    let r = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just made, owned here only.
+    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // On the heap, and leaked if the probe fails half way: the kernel may
+    // still write into `buf` (or read `ts`) after the ring is dropped,
+    // since a ring's requests are cancelled asynchronously when it closes.
+    let mut buf = Box::new([0u8; 1]);
+    let ts = Box::new(types::Timespec::new().nsec(1));
+    let read = opcode::Recv::new(types::Fd(reader.as_raw_fd()), buf.as_mut_ptr(), 1)
+        .build()
+        .flags(squeue::Flags::IO_LINK)
+        .user_data(1);
+    let link = opcode::LinkTimeout::new(&*ts).build().user_data(2);
+    // SAFETY: `buf` and `ts` live until both completions are reaped, or are
+    // leaked (below).
+    unsafe {
+        let mut sq = ring.submission();
+        sq.push(&read)
+            .map_err(|_| io::Error::other("probe ring full"))?;
+        sq.push(&link)
+            .map_err(|_| io::Error::other("probe ring full"))?;
+    }
+    let reaped = (|| {
+        // Submitted without waiting: with deferred task work, nothing the
+        // kernel does for this ring runs until the next enter that waits.
+        ring.submit()?;
+        std::thread::sleep(wait);
+        // SAFETY: writes one byte from a live buffer to a descriptor we own.
+        let n = unsafe { libc::write(writer.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+        if n != 1 {
+            return Err(io::Error::last_os_error());
+        }
+        ring.submit_and_wait(2)?;
+        let mut cut = false;
+        let mut seen = 0;
+        for cqe in ring.completion() {
+            seen += 1;
+            cut |= cqe.user_data() == 1 && cqe.result() == -libc::ECANCELED;
+        }
+        if seen < 2 {
+            return Err(io::Error::other("probe completions missing"));
+        }
+        Ok(cut)
+    })();
+    match reaped {
+        Ok(cut) => {
+            drop(ring);
+            drop((buf, ts));
+            Ok(cut)
+        }
+        Err(e) => {
+            drop(ring);
+            mem::forget((buf, ts));
+            Err(e)
+        }
+    }
+}
+
 /// The timespec slots for linked timeouts, for a submission queue of
 /// `sq_capacity` entries.
 ///
@@ -1057,8 +1170,10 @@ impl Uring {
             features.push(IoUringFeature::ZeroCopySend);
         }
         // Linked timeouts (5.5) and `IOSQE_CQE_SKIP_SUCCESS` (5.17) are in
-        // every kernel giong runs io_uring on (6.0 and newer).
-        let link_deadlines = super::feature_enabled(IoUringFeature::LinkedDeadlines);
+        // every kernel giong runs io_uring on (6.0 and newer), but some run
+        // them out of order with deferred task work (see the probe).
+        let link_deadlines = super::feature_enabled(IoUringFeature::LinkedDeadlines)
+            && (!ring.params().is_setup_single_issuer() || deferred_link_timeouts_in_order());
         if link_deadlines {
             features.push(IoUringFeature::LinkedDeadlines);
         }

@@ -186,6 +186,11 @@ pub enum IoUringFeature {
     /// cancels them at the deadline by itself, even while the worker is
     /// busy. Without it, the deadline's timer ends them at the next turn of
     /// the event loop.
+    ///
+    /// Left off where a probe at start finds that the kernel runs a linked
+    /// timeout that fired while the worker was away after a wake-up that
+    /// came later (Linux 6.1 with `IORING_SETUP_DEFER_TASKRUN`): there the
+    /// operation would complete with data that arrived after its deadline.
     LinkedDeadlines,
 }
 

@@ -192,16 +192,21 @@ fn a_retry_loop_ends_at_the_deadline() {
 fn a_read_waiting_at_the_deadline_is_cancelled_by_the_kernel() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    // The order is fixed by hand-offs, not by sleeps from the start, so a
-    // slow scheduler cannot let the data in before the read is waiting.
+    // The order is fixed by hand-offs and by the deadline itself, not by
+    // sleeps from the start, so a slow machine (a kernel under emulation)
+    // cannot let the data in before the read waits in the kernel, nor
+    // before the deadline.
+    let deadline = Instant::now() + Duration::from_millis(300);
     let (blocked_tx, blocked_rx) = std::sync::mpsc::channel::<()>();
     let (written_tx, written_rx) = std::sync::mpsc::channel::<()>();
     let peer = std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
-        // The worker is blocked, so the read is in the kernel.
+        // The worker is blocked, with the read in the kernel.
         let _ = blocked_rx.recv();
-        // Well after the deadline, while the worker is still blocked.
-        std::thread::sleep(Duration::from_millis(100));
+        // After the deadline, while the worker is still blocked.
+        std::thread::sleep(
+            (deadline + Duration::from_millis(50)).saturating_duration_since(Instant::now()),
+        );
         conn.write_all(b"late").unwrap();
         let _ = written_tx.send(());
         let mut buf = [0u8; 1];
@@ -212,18 +217,21 @@ fn a_read_waiting_at_the_deadline_is_cancelled_by_the_kernel() {
         let stream = Rc::new(stream);
         let reader = stream.clone();
         let blocker = giong::spawn(async move {
-            // A timer, so the worker has parked and submitted the read.
-            sleep(Duration::from_millis(5)).await;
+            // Timers, so the worker has parked, and handed the read to the
+            // kernel, more than once: a read submitted again in a turn
+            // (Linux 6.0 and 6.1 give up waiting after a second `EAGAIN`)
+            // reaches the kernel at the next park, not before this task
+            // blocks the worker.
+            for _ in 0..4 {
+                sleep(Duration::from_millis(2)).await;
+            }
             // Keeps the worker from running anything, past the deadline
             // and past the moment the data arrives.
             let _ = blocked_tx.send(());
             let _ = written_rx.recv();
             std::thread::sleep(Duration::from_millis(20));
         });
-        let out = within(Duration::from_millis(40), async move {
-            reader.read(vec![0u8; 16]).await.0
-        })
-        .await;
+        let out = until(deadline, async move { reader.read(vec![0u8; 16]).await.0 }).await;
         assert!(out.is_err(), "{out:?}");
         blocker.await.unwrap();
         // Bounded: a read that lost the data waits for ever otherwise.
