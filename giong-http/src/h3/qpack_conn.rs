@@ -191,7 +191,14 @@ impl Decoder {
             if stream.is_none() {
                 write_varint(&mut buf, StreamType::QPACK_DECODER);
                 match quic.open_uni().await {
-                    Ok(s) => stream = Some(s),
+                    Ok(mut s) => {
+                        // Ahead of every response, as the control stream:
+                        // the peer's encoder cannot use new entries before
+                        // they are acknowledged, so urgent responses must
+                        // not hold the acknowledgments back.
+                        s.set_priority(i32::MAX);
+                        stream = Some(s);
+                    }
                     Err(_) => return,
                 }
             }
