@@ -2805,7 +2805,11 @@ mod tests {
         ];
         let none = allowed_ops(FileAccess::None);
         let all = allowed_ops(FileAccess::ReadWrite);
-        let op = |e: squeue::Entry| e.get_opcode() as u8;
+        // The opcode is the SQE's first byte (`Entry::get_opcode` is newer
+        // than the io-uring version giong allows).
+        // SAFETY: `Entry` is `repr(C)` around `io_uring_sqe`, whose first
+        // field is the one-byte opcode.
+        let op = |e: squeue::Entry| unsafe { *(&e as *const squeue::Entry).cast::<u8>() };
         for io in &by_descriptor {
             for zc in [false, true] {
                 assert!(
@@ -2838,6 +2842,13 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
     fn a_restricted_ring_refuses_what_the_sandbox_does_not_allow() {
         use crate::sandbox::{linux::restrict_ring, FileAccess, LayerState};
+        // The io_uring driver, and so the ring layer, starts at Linux 6.0;
+        // older kernels know neither every register operation the
+        // restrictions name nor `SKIP_SUCCESS`.
+        if kernel_version(&kernel_release()).is_some_and(|v| v < (6, 0)) {
+            eprintln!("skipped: the io_uring driver needs Linux 6.0");
+            return;
+        }
         let mut ring = match build_ring_from(8, RingTier::Basic, true) {
             Ok(ring) => ring,
             Err(e) => {

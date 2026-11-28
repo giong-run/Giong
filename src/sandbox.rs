@@ -330,15 +330,20 @@ impl Need {
 /// The open flags that make an open one for writing: the access mode bits
 /// (`O_WRONLY`, `O_RDWR`), `O_CREAT`, `O_TRUNC` and `O_TMPFILE` without the
 /// `O_DIRECTORY` bit it shares (opening a directory is reading). The same
-/// mask the kernel's [`Layer::OpenFilters`] test.
+/// mask the kernel's [`Layer::OpenFilters`] test. Not `O_ACCMODE`: musl's
+/// includes `O_PATH`, which only names a file.
 pub(crate) const fn write_open_flags() -> i32 {
     #[cfg(target_os = "linux")]
     {
-        libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | (libc::O_TMPFILE & !libc::O_DIRECTORY)
+        libc::O_WRONLY
+            | libc::O_RDWR
+            | libc::O_CREAT
+            | libc::O_TRUNC
+            | (libc::O_TMPFILE & !libc::O_DIRECTORY)
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC
+        libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC
     }
     #[cfg(windows)]
     {
@@ -717,6 +722,11 @@ mod tests {
         assert_eq!(Need::of_open(libc::O_RDONLY | libc::O_TRUNC), Need::Write);
         #[cfg(target_os = "linux")]
         assert_eq!(Need::of_open(libc::O_RDWR | libc::O_TMPFILE), Need::Write);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            Need::of_open(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC),
+            Need::Read
+        );
     }
 
     #[test]
