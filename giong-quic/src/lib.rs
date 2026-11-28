@@ -251,6 +251,16 @@ impl Connection {
         self.sh.stats(self.h)
     }
 
+    /// Sets the priority of stream `id`, by its number (see
+    /// [`SendStream::set_priority`]): for a protocol that learns of a
+    /// stream's priority apart from the stream, such as HTTP/3's
+    /// PRIORITY_UPDATE frame (RFC 9218). False when the stream has no
+    /// sending side on this end (a unidirectional stream the peer opened,
+    /// or one not opened yet), or is over; nothing changes then.
+    pub fn set_priority(&self, id: u64, priority: i32) -> bool {
+        self.sh.set_priority_of(self.h, id, priority)
+    }
+
     /// Closes the connection with an application error code and reason.
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.sh.close_conn(self.h, code, reason);
@@ -338,12 +348,33 @@ impl SendStream {
         self.sh.reset(self.h, self.id, code);
     }
 
+    /// Sets the stream's priority: of the streams that have data to send,
+    /// those with the highest priority go first, and those of equal
+    /// priority share the connection in turn. All start at 0. What was
+    /// already written takes the new priority the next time the stream is
+    /// picked.
+    pub fn set_priority(&mut self, priority: i32) {
+        self.sh.set_priority(self.h, self.id, priority);
+    }
+
     /// Sends all of `data`, waiting while flow control holds it back.
     ///
     /// Not cancel safe: if the future is dropped, a first part of `data`
     /// may have been sent and the rest not; how much is not known.
     pub async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         self.sh.write(self.h, self.id, data).await
+    }
+
+    /// Waits until the peer asks this side to stop sending
+    /// (`STOP_SENDING`) and gives the code it sent: a sender with nothing
+    /// to write yet learns that nothing more is wanted without writing.
+    /// Fails, as [`write_all`](Self::write_all) would, when the connection
+    /// ends first.
+    ///
+    /// Cancel safe: it only waits, and a dropped future leaves the stream
+    /// as it was.
+    pub async fn stopped(&mut self) -> io::Result<u64> {
+        self.sh.stopped(self.h, self.id).await
     }
 
     /// Ends the stream after what was written.
