@@ -396,7 +396,8 @@ fn project_checks(p: &Project, r: &mut Report) {
         }
     }
     let quic = deps.iter().any(|(d, _, f, _)| {
-        d == "giong-quic" || (d == "giong-http" && f.iter().any(|f| f == "unstable-http3"))
+        d == "giong-quic"
+            || (d == "giong-http" && f.iter().any(|f| f == "http3" || f == "unstable-http3"))
     });
     if quic {
         if let Some(v) = host::rustc_version().filter(|v| *v < MSRV_QUIC) {

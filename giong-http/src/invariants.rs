@@ -719,7 +719,7 @@ pub fn check_h3_frames(input: &[u8]) -> bool {
 
 /// What a client sends on one HTTP/3 connection, built from fuzz data
 /// (see [`h3_input`]).
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 pub struct H3Input {
     /// The control stream, from its stream type on; `None`: not opened.
     pub control: Option<Vec<u8>>,
@@ -730,7 +730,7 @@ pub struct H3Input {
 }
 
 /// One request stream of an [`H3Input`].
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 pub struct H3Request {
     /// What the client writes on it.
     pub bytes: Vec<u8>,
@@ -743,7 +743,7 @@ pub struct H3Request {
 /// delimited frames with field sections a real encoder made (so that
 /// requests get through to the handlers), and now and then frames that do
 /// not belong, lengths that lie and raw bytes.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 pub fn h3_input(data: &[u8]) -> H3Input {
     use crate::h3::frame::{kind, setting, write_varint, Header, Settings, StreamType};
     use crate::h3::qpack::Encoder as Qpack;
@@ -977,7 +977,7 @@ pub fn h3_input(data: &[u8]) -> H3Input {
 /// an error: interim responses, one final response, then its body, and
 /// nothing else; field sections that decode and start with a status; a
 /// body of the length the response announced.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 pub fn check_h3_response(mut output: &[u8]) {
     use crate::h3::frame::{kind, read_varint};
 
@@ -1039,7 +1039,7 @@ pub fn check_h3_response(mut output: &[u8]) {
 
 /// The server side of an HTTP/3 connection driven by fuzz data: shared by
 /// the randomised test and the `h3_server` fuzz target.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 pub mod h3_connection {
     use std::time::Duration;
 

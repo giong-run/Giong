@@ -4,7 +4,38 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
 use crate::error;
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn alpn_list(protocols: &[&[u8]]) -> Vec<Vec<u8>> {
+    protocols.iter().map(|p| p.to_vec()).collect()
+}
+
+/// The certificates in `pem`, refused with `GIONG-E3601` when there are none
+/// or one cannot be read.
+fn pem_certs(pem: &[u8], what: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+    let certs = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            error::config(
+                format!("the {what} PEM cannot be read: {e}"),
+                "pass the PEM text of the certificates (-----BEGIN CERTIFICATE-----).",
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(error::config(
+            format!("the {what} PEM holds no certificate"),
+            "pass the PEM text of the certificates (-----BEGIN CERTIFICATE-----).",
+        ));
+    }
+    Ok(certs)
+}
 
 /// Transport settings of a connection (RFC 9000, section 18.2). The
 /// defaults suit a server with many connections; raise the windows for
@@ -105,17 +136,73 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// A server presenting `chain` (its own certificate first, then the
+    /// intermediates) with `key`: TLS 1.3 with rustls' default cipher
+    /// suites, no client authentication. Name the protocols it speaks
+    /// with [`alpn`](Self::alpn) (`h3` for HTTP/3): an endpoint refuses a
+    /// configuration without one. Refused with `GIONG-E3601` when the key
+    /// does not suit the certificate or is of a kind not supported.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// let config = giong_quic::ServerConfig::from_pem(
+    ///     &std::fs::read("cert.pem")?,
+    ///     &std::fs::read("key.pem")?,
+    /// )?
+    /// .alpn(&[b"h3"]);
+    /// # let _ = config;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_single_cert(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Self> {
+        let tls = rustls::ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .and_then(|b| b.with_no_client_auth().with_single_cert(chain, key))
+            .map_err(|e| {
+                error::config(
+                    format!("the server's certificate and key cannot be used: {e}"),
+                    "pass the certificate chain with the private key that belongs to its \
+                     first certificate (PKCS#8, PKCS#1 or SEC1).",
+                )
+            })?;
+        Self::build(tls)
+    }
+
+    /// As [`with_single_cert`](Self::with_single_cert), from PEM text: the
+    /// chain (one or more `CERTIFICATE` blocks) and the private key (a
+    /// `PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY` block).
+    pub fn from_pem(cert_chain: &[u8], private_key: &[u8]) -> io::Result<Self> {
+        let chain = pem_certs(cert_chain, "certificate chain")?;
+        let key = PrivateKeyDer::from_pem_slice(private_key).map_err(|e| {
+            error::config(
+                format!("the private key PEM cannot be read: {e}"),
+                "pass the PEM text of one private key (-----BEGIN PRIVATE KEY-----).",
+            )
+        })?;
+        Self::with_single_cert(chain, key)
+    }
+
     /// Takes a rustls configuration that allows TLS 1.3 and names at least
     /// one ALPN protocol (`h3` for HTTP/3). Refused with `GIONG-E3601`
     /// otherwise.
+    ///
+    /// Needs the `unstable-rustls` feature. Outside the semver promise: the
+    /// configuration is the rustls version giong-quic uses, which a minor
+    /// release may raise.
+    #[cfg(any(test, feature = "unstable-rustls"))]
     pub fn new(tls: rustls::ServerConfig) -> io::Result<Self> {
         if tls.alpn_protocols.is_empty() {
-            return Err(error::config(
-                "the server's TLS configuration names no ALPN protocol, which QUIC requires",
-                "set alpn_protocols on the rustls::ServerConfig, for example \
-                 vec![b\"h3\".to_vec()] for HTTP/3.",
-            ));
+            return Err(no_alpn_server());
         }
+        let cfg = Self::build(tls)?;
+        cfg.to_proto()?;
+        Ok(cfg)
+    }
+
+    fn build(tls: rustls::ServerConfig) -> io::Result<Self> {
         let mut reset_key = [0; 32];
         let mut token_key = [0; 64];
         let random = ring::rand::SystemRandom::new();
@@ -128,16 +215,25 @@ impl ServerConfig {
                      environment.",
                 )
             })?;
-        let mut cfg = Self {
+        let cfg = Self {
             tls: Arc::new(tls),
             transport: TransportConfig::default(),
             early_data: false,
             reset_key,
             token_key: Arc::new(token_key),
         };
-        cfg = cfg.early_data(false);
-        cfg.to_proto()?;
-        Ok(cfg)
+        Ok(cfg.early_data(false))
+    }
+
+    /// The protocols this server speaks through ALPN, most preferred first,
+    /// for example `&[b"h3"]` for HTTP/3. QUIC needs at least one: a
+    /// configuration without one is refused by
+    /// [`Endpoint::server`](crate::Endpoint::server) with `GIONG-E3601`.
+    pub fn alpn(mut self, protocols: &[&[u8]]) -> Self {
+        let mut tls = (*self.tls).clone();
+        tls.alpn_protocols = alpn_list(protocols);
+        self.tls = Arc::new(tls);
+        self
     }
 
     /// Replaces the transport settings.
@@ -186,6 +282,9 @@ impl ServerConfig {
     }
 
     pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ServerConfig> {
+        if self.tls.alpn_protocols.is_empty() {
+            return Err(no_alpn_server());
+        }
         let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(self.tls.clone())
             .map_err(|e| {
                 error::config(
@@ -217,23 +316,72 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    /// Takes a rustls configuration that allows TLS 1.3 and names at least
-    /// one ALPN protocol. Refused with `GIONG-E3601` otherwise.
-    pub fn new(tls: rustls::ClientConfig) -> io::Result<Self> {
-        if tls.alpn_protocols.is_empty() {
+    /// A client that trusts the certificate authorities in `roots`: TLS 1.3
+    /// with rustls' default cipher suites, no client certificate. Name the
+    /// protocol to speak with [`alpn`](Self::alpn); a connection is refused
+    /// without one. Refused with `GIONG-E3601` when `roots` holds no
+    /// certificate that can be used as an authority.
+    ///
+    /// For the authorities installed on the machine, pass
+    /// `giong_tls::system_roots()`.
+    pub fn with_roots(
+        roots: impl IntoIterator<Item = CertificateDer<'static>>,
+    ) -> io::Result<Self> {
+        let mut store = rustls::RootCertStore::empty();
+        store.add_parsable_certificates(roots);
+        if store.is_empty() {
             return Err(error::config(
-                "the client's TLS configuration names no ALPN protocol, which QUIC requires",
-                "set alpn_protocols on the rustls::ClientConfig to the protocol the server \
-                 speaks, for example vec![b\"h3\".to_vec()].",
+                "no trusted certificate authority given",
+                "pass at least one certificate, for example giong_tls::system_roots()?.",
             ));
         }
-        let cfg = Self {
+        let tls = rustls::ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| error::config(format!("TLS 1.3 is not available: {e}"), "report this."))?
+            .with_root_certificates(store)
+            .with_no_client_auth();
+        Ok(Self::build(tls))
+    }
+
+    /// As [`with_roots`](Self::with_roots), from PEM text: a private
+    /// authority, or a server's own self-signed certificate (which must not
+    /// be marked as an authority, `CA:TRUE`).
+    pub fn with_root_pem(pem: &[u8]) -> io::Result<Self> {
+        Self::with_roots(pem_certs(pem, "root certificate")?)
+    }
+
+    /// Takes a rustls configuration that allows TLS 1.3 and names at least
+    /// one ALPN protocol. Refused with `GIONG-E3601` otherwise.
+    ///
+    /// Needs the `unstable-rustls` feature. Outside the semver promise: the
+    /// configuration is the rustls version giong-quic uses, which a minor
+    /// release may raise.
+    #[cfg(any(test, feature = "unstable-rustls"))]
+    pub fn new(tls: rustls::ClientConfig) -> io::Result<Self> {
+        if tls.alpn_protocols.is_empty() {
+            return Err(no_alpn_client());
+        }
+        let cfg = Self::build(tls);
+        cfg.to_proto()?;
+        Ok(cfg)
+    }
+
+    fn build(tls: rustls::ClientConfig) -> Self {
+        Self {
             tls: Arc::new(tls),
             transport: TransportConfig::default(),
             tokens: Arc::default(),
-        };
-        cfg.to_proto()?;
-        Ok(cfg)
+        }
+    }
+
+    /// The protocols to offer through ALPN, most preferred first, for
+    /// example `&[b"h3"]` for HTTP/3. QUIC needs at least one: a connection
+    /// with a configuration without one fails with `GIONG-E3601`.
+    pub fn alpn(mut self, protocols: &[&[u8]]) -> Self {
+        let mut tls = (*self.tls).clone();
+        tls.alpn_protocols = alpn_list(protocols);
+        self.tls = Arc::new(tls);
+        self
     }
 
     /// Replaces the transport settings.
@@ -255,6 +403,9 @@ impl ClientConfig {
     }
 
     pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ClientConfig> {
+        if self.tls.alpn_protocols.is_empty() {
+            return Err(no_alpn_client());
+        }
         let crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(self.tls.clone())
             .map_err(|e| {
                 error::config(
@@ -267,4 +418,19 @@ impl ClientConfig {
         cfg.token_store(self.tokens.clone());
         Ok(cfg)
     }
+}
+
+fn no_alpn_server() -> io::Error {
+    error::config(
+        "the server's TLS configuration names no ALPN protocol, which QUIC requires",
+        "name the protocols with ServerConfig::alpn, for example &[b\"h3\"] for HTTP/3.",
+    )
+}
+
+fn no_alpn_client() -> io::Error {
+    error::config(
+        "the client's TLS configuration names no ALPN protocol, which QUIC requires",
+        "name the protocol the server speaks with ClientConfig::alpn, for example \
+         &[b\"h3\"].",
+    )
 }

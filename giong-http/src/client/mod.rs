@@ -43,7 +43,7 @@
 //!   dropped request resets its stream instead of closing the connection.
 //!   [`ClientBuilder::http2_prior_knowledge`] speaks it to `http` servers
 //!   known to accept it; [`Response::version`] says which was spoken.
-//! * HTTP/3 with the `unstable-http3` feature, to `https` servers that
+//! * HTTP/3 with the `http3` feature, to `https` servers that
 //!   advertise it with `Alt-Svc` (`ClientBuilder::http3`) or are known to
 //!   speak it (`ClientBuilder::http3_prior_knowledge`): one QUIC
 //!   connection for each origin, a stream for each request, so a slow
@@ -80,17 +80,17 @@
 //!
 //! Not there yet: streaming request bodies, cookies.
 
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 mod alt_svc;
 mod conn;
 mod decode;
 mod error;
 mod h2;
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 mod h3;
-#[cfg(all(any(test, fuzzing), feature = "unstable-http3"))]
+#[cfg(all(any(test, fuzzing), feature = "http3"))]
 pub(crate) mod h3_hostile;
-#[cfg(all(test, feature = "unstable-http3"))]
+#[cfg(all(test, feature = "http3"))]
 mod h3_tests;
 mod head;
 mod pool;
@@ -101,7 +101,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 use std::io;
 use std::ops::Range;
 use std::rc::Rc;
@@ -134,7 +134,7 @@ pub mod fuzzing {
 
     /// An `Alt-Svc` header field: read or ignored, and what is read is a
     /// usable port for a bounded time.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub fn check_alt_svc(input: &[u8]) -> bool {
         match super::alt_svc::parse(input) {
             super::alt_svc::AltSvc::H3 { port, max_age } => {
@@ -286,14 +286,14 @@ pub struct ClientBuilder {
     decompress: bool,
     http2: bool,
     http2_prior_knowledge: bool,
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     http3: Option<Http3>,
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     qpack_table_size: u32,
 }
 
 /// The QUIC settings HTTP/3 is spoken with, and to whom.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 #[derive(Clone)]
 struct Http3 {
     quic: giong_quic::ClientConfig,
@@ -304,15 +304,15 @@ struct Http3 {
 
 /// How long connecting to an alternative an origin advertised may take
 /// before the request goes over TCP instead.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 const ALTERNATIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long an alternative that could not be reached is left alone.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 const ALTERNATIVE_BROKEN_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// HTTP/3 as an origin advertised it with `Alt-Svc`.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 struct Alternative {
     port: u16,
     until: Instant,
@@ -320,7 +320,7 @@ struct Alternative {
     broken_until: Option<Instant>,
 }
 
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 impl fmt::Debug for Http3 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Http3")
@@ -343,9 +343,9 @@ impl Default for ClientBuilder {
             decompress: true,
             http2: true,
             http2_prior_knowledge: false,
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             http3: None,
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             qpack_table_size: 0,
         }
     }
@@ -449,7 +449,7 @@ impl ClientBuilder {
     /// `quic` is as for
     /// [`http3_prior_knowledge`](Self::http3_prior_knowledge), which this
     /// replaces when both are called: the last one counts.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub fn http3(mut self, quic: giong_quic::ClientConfig) -> Self {
         self.http3 = Some(Http3 {
             quic,
@@ -466,10 +466,15 @@ impl ClientBuilder {
     /// requests stay on HTTP/1.1 and HTTP/2. A streamed request body
     /// ([`RequestBuilder::streamed_body`]) goes out as it is produced, with
     /// its trailer fields, while the response is read; the request is sent
-    /// again after a rejection only if nothing of the body was taken yet.
+    /// again after a rejection only if nothing of the body was taken yet. A
+    /// response given up before it is read to its end (dropped, or past the
+    /// request's timeout) cancels what is left of the body, even a response
+    /// that has no body, such as a 204 or the answer to a HEAD request: read
+    /// it to its end to let the body finish.
     ///
     /// `quic` carries the TLS settings, which must offer the ALPN protocol
-    /// `h3`, and the transport's: its idle timeout is what closes an unused
+    /// `h3` (`giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])`
+    /// trusts the machine's certificate authorities), and the transport's: its idle timeout is what closes an unused
     /// connection, and its stream limits and windows bound what a server
     /// can make the client hold. [`tls`](Self::tls) is not used for these
     /// requests; [`connect_timeout`](Self::connect_timeout) is.
@@ -481,7 +486,7 @@ impl ClientBuilder {
     /// without a body go in it; the others wait for the handshake. A
     /// request the server refuses to take early (its 0-RTT data refused, or
     /// `425 Too Early`) is sent again once the handshake is over.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub fn http3_prior_knowledge(mut self, quic: giong_quic::ClientConfig) -> Self {
         self.http3 = Some(Http3 {
             quic,
@@ -491,8 +496,7 @@ impl ClientBuilder {
     }
 
     /// The dynamic table an HTTP/3 server's QPACK encoder may fill for its
-    /// responses, in bytes (default: 0, none). Needs the `unstable-http3`
-    /// feature.
+    /// responses, in bytes (default: 0, none). Needs the `http3` feature.
     ///
     /// With a table, a server sends a field it repeats in its responses
     /// (`server`, `content-type`, a `set-cookie`) once and refers to it
@@ -506,7 +510,7 @@ impl ClientBuilder {
     /// (`H3_EXCESSIVE_LOAD`).
     ///
     /// Requests still use the static table alone.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub fn qpack_table_size(mut self, bytes: u32) -> Self {
         self.qpack_table_size = bytes;
         self
@@ -544,7 +548,7 @@ impl ClientBuilder {
                 config: self,
                 hosts: RefCell::new(HashMap::new()),
                 swept: Cell::new(Instant::now()),
-                #[cfg(feature = "unstable-http3")]
+                #[cfg(feature = "http3")]
                 h3: H3Pool::default(),
             }),
         }
@@ -565,13 +569,13 @@ struct Shared {
     hosts: RefCell<HashMap<Route, pool::Shared>>,
     /// When the idle connections of every route were last looked at.
     swept: Cell<Instant>,
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     h3: H3Pool,
 }
 
 /// The HTTP/3 connections of a client: one for each origin, on a QUIC
 /// endpoint for each address family, bound when first needed.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 #[derive(Default)]
 struct H3Pool {
     origins: RefCell<HashMap<url::Origin, H3Slot>>,
@@ -581,7 +585,7 @@ struct H3Pool {
     v6: OnceCell<giong_quic::Endpoint>,
 }
 
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 enum H3Slot {
     /// A request is connecting: the others wait for it at the gate.
     Opening(Rc<Gate>),
@@ -589,7 +593,7 @@ enum H3Slot {
 }
 
 /// Where requests wait while another opens the connection they will share.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 #[derive(Default)]
 struct Gate {
     open: Cell<bool>,
@@ -599,7 +603,7 @@ struct Gate {
     waiting: RefCell<Vec<std::task::Waker>>,
 }
 
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 impl Gate {
     async fn passed(&self) {
         std::future::poll_fn(|cx| {
@@ -615,14 +619,14 @@ impl Gate {
 
 /// The request that opens an origin's HTTP/3 connection. Dropped, whether
 /// it connected or not, it lets the waiting requests look again.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 struct H3Opening<'a> {
     pool: &'a H3Pool,
     origin: &'a url::Origin,
     gate: Rc<Gate>,
 }
 
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 impl Drop for H3Opening<'_> {
     fn drop(&mut self) {
         let mut origins = self.pool.origins.borrow_mut();
@@ -832,7 +836,7 @@ impl Client {
             // An origin requests go to over HTTP/3 gets its QUIC connection.
             // A known alternative is tried as requests try it: briefly, with
             // TCP to fall back on.
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             if let (Some(http3), true, None) = (&config.http3, url.https, &route.proxy) {
                 let origin = url.origin();
                 if http3.prior_knowledge {
@@ -1086,7 +1090,7 @@ impl Client {
             .borrow_mut()
             .retain(|_, pool| !pool::sweep(pool, idle_timeout) || Rc::strong_count(pool) > 1);
         // An HTTP/3 connection closes by its own idle timeout, QUIC's.
-        #[cfg(feature = "unstable-http3")]
+        #[cfg(feature = "http3")]
         shared
             .h3
             .origins
@@ -1195,7 +1199,7 @@ impl Client {
             && !headers
                 .iter()
                 .any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"));
-        #[cfg(feature = "unstable-http3")]
+        #[cfg(feature = "http3")]
         if let (Some(http3), true, None) = (&config.http3, url.https, &route.proxy) {
             let origin = url.origin();
             let to = if http3.prior_knowledge {
@@ -1287,7 +1291,7 @@ impl Client {
                     }
                     match sent {
                         Ok(answer) => {
-                            #[cfg(feature = "unstable-http3")]
+                            #[cfg(feature = "http3")]
                             if route.proxy.is_none() {
                                 self.note_alt_svc(url, &answer.head, answer.body.head_bytes());
                             }
@@ -1352,7 +1356,7 @@ impl Client {
                 Ok(()) => {
                     let fields = stream.take_fields();
                     let head = h2_head(stream.head(), fields);
-                    #[cfg(feature = "unstable-http3")]
+                    #[cfg(feature = "http3")]
                     if route.proxy.is_none() {
                         self.note_alt_svc(url, &head, &stream.head().bytes);
                     }
@@ -1409,7 +1413,7 @@ impl Client {
     /// Sends a request over HTTP/3. One the server did not process is sent
     /// again, whatever its method; an idempotent one that meets a
     /// connection closing under it is sent once more on a new one.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     #[allow(clippy::too_many_arguments)]
     async fn execute_h3(
         &self,
@@ -1535,7 +1539,7 @@ impl Client {
     /// wait for that, so that a burst of requests shares one connection.
     /// Cancel safe: a request dropped while it connects lets the next one
     /// try.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     async fn h3_connection(
         &self,
         quic: &giong_quic::ClientConfig,
@@ -1629,7 +1633,7 @@ impl Client {
 
     /// Connects to `origin` over QUIC, trying its addresses in turn, and
     /// starts HTTP/3 on the connection.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     async fn h3_open(
         &self,
         quic: &giong_quic::ClientConfig,
@@ -1676,7 +1680,7 @@ impl Client {
     /// address (`localhost` resolving to ::1 first while the server listens
     /// on 127.0.0.1, say) costs one delay, not a share of the connect
     /// timeout.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     async fn h3_open_any(
         &self,
         quic: &giong_quic::ClientConfig,
@@ -1723,7 +1727,7 @@ impl Client {
 
     /// The UDP port `origin` advertised HTTP/3 on, while that holds and the
     /// alternative is not known to be out of reach.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     fn h3_alternative(&self, origin: &url::Origin) -> Option<u16> {
         let mut alternatives = self.shared.h3.alternatives.borrow_mut();
         let alternative = alternatives.get(origin)?;
@@ -1740,7 +1744,7 @@ impl Client {
 
     /// Reads what a response says about its origin's HTTP/3 (`Alt-Svc`),
     /// for a client that follows it.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     fn note_alt_svc(&self, url: &Url, head: &Head, bytes: &[u8]) {
         let shared = &self.shared;
         if !shared
@@ -1883,14 +1887,14 @@ impl Client {
 
 /// How long a connection attempt runs alone before the next address starts
 /// alongside it (RFC 8305, section 5).
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// Runs `attempt` for each of `addrs`, families alternating from the first
 /// address's (RFC 8305, section 4): the next one starts after
 /// [`ATTEMPT_DELAY`] while none has succeeded, or at once when one fails.
 /// Gives the first success, or the last error once every attempt failed.
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 async fn race<T, F, Fut>(addrs: &[std::net::SocketAddr], attempt: F) -> io::Result<T>
 where
     F: Fn(std::net::SocketAddr) -> Fut,
@@ -1976,7 +1980,7 @@ struct Pending {
 enum Body {
     H1(conn::Body),
     H2(h2::Stream),
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     H3(Box<h3::Stream>),
 }
 
@@ -1985,7 +1989,7 @@ impl Body {
         match self {
             Body::H1(b) => b.head_bytes(),
             Body::H2(s) => &s.head().bytes,
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(s) => &s.head().bytes,
         }
     }
@@ -1995,7 +1999,7 @@ impl Body {
         match self {
             Body::H1(b) => b.trailers(),
             Body::H2(s) => s.trailers(),
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(s) => s.trailers(),
         }
     }
@@ -2005,7 +2009,7 @@ impl Body {
         match self {
             Body::H1(b) => b.length(),
             Body::H2(s) => s.body_length(),
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(s) => s.body_length(),
         }
     }
@@ -2016,7 +2020,7 @@ impl Body {
         match self {
             Body::H1(b) => b.take_with_head(),
             Body::H2(_) => None,
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(_) => None,
         }
     }
@@ -2036,7 +2040,7 @@ impl Body {
                 b.read(conn, out, what).await
             }
             Body::H2(s) => s.read(out, limit).await.map_err(|e| h2_error(e, what)),
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(s) => s.read(out, limit).await.map_err(|e| h3_error(e, what)),
         }
     }
@@ -2046,7 +2050,7 @@ impl Body {
         match self {
             Body::H1(b) => b.is_done(),
             Body::H2(s) => s.is_done(),
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(s) => s.is_done(),
         }
     }
@@ -2056,7 +2060,7 @@ impl Body {
         match self {
             Body::H1(b) => b.reusable(),
             Body::H2(_) => false,
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(_) => false,
         }
     }
@@ -2106,7 +2110,7 @@ impl Pending {
     fn version(&self) -> Version {
         match (&self.body, self.head.minor) {
             (Body::H2(_), _) => Version::Http2,
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             (Body::H3(_), _) => Version::Http3,
             (Body::H1(_), 0) => Version::Http10,
             (Body::H1(_), _) => Version::Http11,
@@ -2123,7 +2127,7 @@ impl Pending {
         match &self.body {
             Body::H1(_) => self.conn().is_none(),
             Body::H2(s) => s.is_finished(),
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(s) => s.is_done(),
         }
     }
@@ -2137,7 +2141,7 @@ impl Pending {
                 }
             }
             Body::H2(s) => s.cancel(),
-            #[cfg(feature = "unstable-http3")]
+            #[cfg(feature = "http3")]
             Body::H3(s) => s.cancel(),
         }
     }
@@ -2339,7 +2343,7 @@ fn h2_error(e: h2::StreamError, what: &str) -> Error {
     }
 }
 
-#[cfg(feature = "unstable-http3")]
+#[cfg(feature = "http3")]
 fn h3_error(e: h2::StreamError, what: &str) -> Error {
     match e {
         h2::StreamError::Refused(m)

@@ -541,6 +541,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "rustls-pki-types",
  "tokio",
 ]
 

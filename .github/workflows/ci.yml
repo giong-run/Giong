@@ -293,7 +293,7 @@ jobs:
             generic hpack http2/3.5/1 http2/4 http2/5 http2/6 http2/7 http2/8
 
   # HTTP/3 and QUIC conformance: h3spec against giong-http's h3 example
-  # (`Server::serve_h3` on giong-quic, behind `unstable-http3`). h3spec sends
+  # (`Server::serve_h3` on giong-quic, behind `http3`). h3spec sends
   # what a client must not send, on the QUIC and on the HTTP/3 level, and
   # checks that the server answers with the right error. Its release binary
   # is checked against the hash GitHub publishes for it before it runs.
@@ -312,7 +312,7 @@ jobs:
           scripts/ci-net.sh fetch https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64 \
             c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830 h3spec
           chmod +x h3spec
-      - run: cargo build --release -p giong-http --features unstable-http3 --example h3
+      - run: cargo build --release -p giong-http --features http3 --example h3
       # 0-RTT on, so h3spec's 0-RTT case runs too. A case h3spec cannot
       # run is reported "pending" with exit status 0: that fails the job,
       # the same as a failure, so no case goes quietly unchecked.
@@ -349,7 +349,7 @@ jobs:
           scripts/ci-net.sh retry -n 4 -t 300 -- "$RUNNER_TEMP/aioquic/bin/pip" install -q \
             --require-hashes --only-binary=:all: -r scripts/interop/requirements.txt
       - run: >
-          cargo build --release -p giong-http --features unstable-http3,client
+          cargo build --release -p giong-http --features http3,client
           --example h3 --example h3_get
       - name: Run the interop checks
         run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome scripts/h3-interop.sh
@@ -925,7 +925,8 @@ jobs:
 
   # giong-quic by itself, as a user who depends on it alone builds it:
   # format, lints, docs, and its tests, which run its own client against
-  # its own server and quinn against it.
+  # its own server and quinn against it (those with rustls configurations
+  # of their own need `unstable-rustls`).
   quic:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
@@ -946,7 +947,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       # As in the `test` job: every runtime of the tests gets io_uring.
-      - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && cargo test
+      - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && cargo test --all-features
 
   # musl, the C library of Alpine and of static Linux binaries: what differs
   # from glibc is only seen by building for it (recvmmsg takes an unsigned

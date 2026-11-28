@@ -1,6 +1,6 @@
 //! QUIC (RFC 9000) for giong: endpoints, connections and streams, the
 //! transport under giong-http's HTTP/3 (`Server::serve_h3` and the HTTP/3
-//! client, feature `unstable-http3`).
+//! client, feature `http3`).
 //!
 //! One [`Endpoint`] per worker: each worker binds its own socket to the same
 //! address (giong's `UdpSocket::bind` shares the port), and the kernel
@@ -14,11 +14,12 @@
 //! of quinn-proto appears in this API, so the swap is invisible to users.
 //!
 //! ```no_run
-//! # fn tls() -> rustls::ServerConfig { unimplemented!() }
 //! # fn main() -> std::io::Result<()> {
 //! use giong_quic::{Endpoint, ServerConfig};
+//! let config = ServerConfig::from_pem(&std::fs::read("cert.pem")?, &std::fs::read("key.pem")?)?
+//!     .alpn(&[b"echo"]);
 //! giong::block_on(async {
-//!     let ep = Endpoint::server("0.0.0.0:4433".parse().unwrap(), ServerConfig::new(tls())?)?;
+//!     let ep = Endpoint::server("0.0.0.0:4433".parse().unwrap(), config)?;
 //!     while let Some(conn) = ep.accept().await {
 //!         giong::spawn(async move {
 //!             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -52,6 +53,15 @@ mod proto;
 mod route;
 
 pub use config::{ClientConfig, ServerConfig, TransportConfig};
+pub use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+/// The rustls version giong-quic uses, for [`ServerConfig::new`] and
+/// [`ClientConfig::new`].
+///
+/// Needs the `unstable-rustls` feature. Outside the semver promise: a minor
+/// release may move to a newer rustls.
+#[cfg(feature = "unstable-rustls")]
+pub use rustls;
 
 /// A QUIC endpoint on the current giong worker: a UDP socket and the
 /// connections on it. Dropping it refuses new connections; existing ones

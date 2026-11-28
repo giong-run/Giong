@@ -215,15 +215,16 @@ Memory per connection, measured with `bench/hold` over HTTP/2 with prior knowled
 
 An idle connection gives its buffers back, so what it keeps is its task, its HPACK tables and its state. An HTTP/2 connection goes on in a task of its own once its preface arrives (or TLS picks `h2`), so it does not also keep the task that read its first bytes, which is as large as an HTTP/1.1 connection's: 2.5 KiB of heap per idle HTTP/2 connection, 6.2 KiB over TLS, and 1.2 KiB per idle HTTP/1.1 one (`bench/instr`'s `idle-h2`, `idle-h2-tls` and `idle-http1`). Results are in `bench/results/h2/`.
 
-## HTTP/3 (unstable)
+## HTTP/3
 
-The `unstable-http3` feature adds HTTP/3 (RFC 9114) on [`giong-quic`](../giong-quic/README.md),
-for the same handlers, on Linux and macOS. It needs Rust 1.85, and may change before it is
-stabilised; the default build does not have it.
+The `http3` feature adds HTTP/3 (RFC 9114) on [`giong-quic`](../giong-quic/README.md), for
+the same handlers, on Linux and macOS. It needs Rust 1.85, and the default build does not
+have it. Its API is stable from 1.6.0 on, as the rest of giong-http is
+([docs/STABILITY.md](../docs/STABILITY.md)); `unstable-http3`, its name before, still works.
 
 ```toml
-giong-http = { version = "1.5.7", features = ["unstable-http3", "client"] }
-giong-quic = "1.5.7"
+giong-http = { version = "1.6.0", features = ["http3", "client"] }
+giong-quic = "1.6.0"
 ```
 
 ```rust,ignore
@@ -233,9 +234,12 @@ async fn handler(req: Request) -> Response {
     Response::text(format!("hello over {}", req.version()))
 }
 
-async fn serve(tls: rustls::ServerConfig) -> std::io::Result<()> {
-    // `tls` allows TLS 1.3 and has `alpn_protocols` set to `vec![b"h3".to_vec()]`.
-    let config = giong_quic::ServerConfig::new(tls)?;
+async fn serve() -> std::io::Result<()> {
+    let config = giong_quic::ServerConfig::from_pem(
+        &std::fs::read("cert.pem")?,
+        &std::fs::read("key.pem")?,
+    )?
+    .alpn(&[b"h3"]);
     let endpoint = giong_quic::Endpoint::server("0.0.0.0:443".parse().unwrap(), config)?;
     Server::new().serve_h3(endpoint, handler).await;
     Ok(())
@@ -250,15 +254,16 @@ async fn serve(tls: rustls::ServerConfig) -> std::io::Result<()> {
   `TransportConfig::idle_timeout`. On shutdown the client gets `GOAWAY`, requests in flight
   finish, and later ones are refused with `H3_REQUEST_REJECTED` so the client can retry them
   elsewhere.
-- **Trailers** travel both ways as over HTTP/2. A streamed request body goes over HTTP/1.1
-  or HTTP/2.
+- **Trailers** travel both ways as over HTTP/2, and so do streamed bodies.
 - **The client**: `Client::builder().http3(quic)` uses HTTP/3 for origins that advertise it
   with `Alt-Svc`, and falls back to TCP for five minutes when the QUIC handshake does not
-  answer; `http3_prior_knowledge(quic)` speaks it at once. With early data on in `quic`,
-  only GET, HEAD and OPTIONS requests without a body go in 0-RTT. Not through a proxy.
+  answer; `http3_prior_knowledge(quic)` speaks it at once. Build `quic` with
+  `giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])` to trust
+  the machine's certificate authorities. With early data on in `quic`, only GET, HEAD and
+  OPTIONS requests without a body go in 0-RTT. Not through a proxy.
 - **Checked** with `h3spec` in CI: 85 of 86 cases pass and none fails (the other needs
   0-RTT, which the example leaves off). `cargo run --release -p giong-http --features
-  unstable-http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
+  http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
 - **Not measured yet** end to end; the QUIC layer underneath is in
   [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#quic).
 

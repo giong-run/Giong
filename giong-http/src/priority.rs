@@ -36,7 +36,7 @@ pub(crate) fn update(current: u8, value: &[u8]) -> u8 {
 /// The priority of a QUIC stream that carries a response of `urgency`:
 /// higher goes first, and the default urgency is QUIC's default priority,
 /// 0, so that streams nobody prioritized need no call.
-#[cfg_attr(not(feature = "unstable-http3"), allow(dead_code))]
+#[cfg_attr(not(feature = "http3"), allow(dead_code))]
 pub(crate) fn quic_priority(urgency: u8) -> i32 {
     i32::from(DEFAULT_URGENCY) - i32::from(urgency)
 }

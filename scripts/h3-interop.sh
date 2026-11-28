@@ -14,7 +14,7 @@
 #     aioquic server whose responses repeat their fields.
 #
 # Needs the examples built (`cargo build --release -p giong-http --features
-# unstable-http3,client --example h3 --example h3_get`), openssl, a Chromium
+# http3,client --example h3 --example h3_get`), openssl, a Chromium
 # or Chrome (`CHROME`, default google-chrome) and a Python with aioquic 1.2.0
 # (`PYTHON`, default python3; scripts/interop/requirements.txt pins it and
 # its dependencies by hash). Exits non-zero on the first failure.

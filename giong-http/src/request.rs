@@ -76,7 +76,7 @@ pub struct Request {
     #[allow(dead_code)] // Held for its `Drop`.
     pub(crate) charge: Charge,
     /// Its head came in QUIC early data, which can be replayed.
-    #[cfg_attr(not(feature = "unstable-http3"), allow(dead_code))]
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
     pub(crate) early_data: bool,
 }
 
@@ -255,7 +255,7 @@ impl Request {
     /// request has effects it must not repeat answers it with
     /// `Response::new(425)`: the client sends it again once the handshake
     /// is over, and it is no longer early.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub fn is_early_data(&self) -> bool {
         self.early_data
     }

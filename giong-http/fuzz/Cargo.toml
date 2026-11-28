@@ -10,9 +10,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 giong = { path = "../.." }
-giong-http = { path = "..", features = ["client", "unstable-http3"] }
+giong-http = { path = "..", features = ["client", "http3"] }
 # The h3_server and h3_client targets: QUIC over loopback.
-giong-quic = { path = "../../giong-quic" }
+giong-quic = { path = "../../giong-quic", features = ["unstable-rustls"] }
 rcgen = "0.13"
 rustls = { version = "0.23.33", default-features = false, features = ["ring", "std"] }
 

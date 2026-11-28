@@ -887,26 +887,8 @@ impl TlsConnector {
     /// package. Install that package, or enable the `webpki-roots` feature and
     /// use `TlsConnector::with_webpki_roots`.
     pub fn with_system_roots() -> io::Result<Self> {
-        let file = std::env::var_os("SSL_CERT_FILE");
-        let dirs = std::env::var_os("SSL_CERT_DIR");
-        #[cfg(any(target_os = "macos", windows))]
-        if file.is_none() && dirs.is_none() {
-            #[cfg(target_os = "macos")]
-            let system = keychain::trusted_roots();
-            #[cfg(windows)]
-            let system = winstore::trusted_roots();
-            let mut roots = RootCertStore::empty();
-            roots.add_parsable_certificates(system);
-            if !roots.is_empty() {
-                return Self::from_roots(roots);
-            }
-        }
-        let roots = load_roots(
-            file.as_deref(),
-            dirs.as_deref(),
-            SYSTEM_CA_BUNDLES,
-            SYSTEM_CA_DIR,
-        )?;
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(system_roots()?);
         Self::from_roots(roots)
     }
 
@@ -1141,16 +1123,54 @@ const SYSTEM_CA_DIR: &str = "/etc/ssl/certs";
 /// (the `SSL_CERT_FILE` and `SSL_CERT_DIR` variables) if either is set,
 /// otherwise the first of `bundles` that exists, otherwise the files in
 /// `dir`. Certificates rustls cannot use are skipped.
+/// The certificate authorities installed on this machine, read once, now,
+/// as [`TlsConnector::with_system_roots`] reads them (see there for where
+/// they come from on each system): for another TLS client of this
+/// workspace, such as giong-quic's `ClientConfig::with_roots`.
+///
+/// Fails as `with_system_roots` does, with [`io::ErrorKind::NotFound`] if
+/// there are none.
+pub fn system_roots() -> io::Result<Vec<CertificateDer<'static>>> {
+    let file = std::env::var_os("SSL_CERT_FILE");
+    let dirs = std::env::var_os("SSL_CERT_DIR");
+    #[cfg(any(target_os = "macos", windows))]
+    if file.is_none() && dirs.is_none() {
+        #[cfg(target_os = "macos")]
+        let system = keychain::trusted_roots();
+        #[cfg(windows)]
+        let system = winstore::trusted_roots();
+        let mut roots = Roots::new();
+        roots.add(system);
+        if !roots.certs.is_empty() {
+            return Ok(roots.certs);
+        }
+    }
+    Ok(read_roots(
+        file.as_deref(),
+        dirs.as_deref(),
+        SYSTEM_CA_BUNDLES,
+        SYSTEM_CA_DIR,
+    )?
+    .certs)
+}
+
+#[cfg(test)]
 fn load_roots(
     file: Option<&OsStr>,
     dirs: Option<&OsStr>,
     bundles: &[&str],
     dir: &str,
 ) -> io::Result<RootCertStore> {
-    let mut roots = Roots {
-        store: RootCertStore::empty(),
-        seen: HashSet::new(),
-    };
+    Ok(read_roots(file, dirs, bundles, dir)?.store)
+}
+
+fn read_roots(
+    file: Option<&OsStr>,
+    dirs: Option<&OsStr>,
+    bundles: &[&str],
+    dir: &str,
+) -> io::Result<Roots> {
+    let mut roots = Roots::new();
     if file.is_some() || dirs.is_some() {
         if let Some(file) = file {
             roots.add_file(Path::new(file)).map_err(|e| {
@@ -1182,25 +1202,43 @@ fn load_roots(
              TlsConnector::with_webpki_roots (the webpki-roots feature of giong-tls).",
         ));
     }
-    Ok(roots.store)
+    Ok(roots)
 }
 
 struct Roots {
     store: RootCertStore,
+    /// The certificates `store` took, as they were read.
+    certs: Vec<CertificateDer<'static>>,
     /// Files already read. The hashed names in certificate directories are
     /// links to other files there.
     seen: HashSet<PathBuf>,
 }
 
 impl Roots {
+    fn new() -> Self {
+        Self {
+            store: RootCertStore::empty(),
+            certs: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Keeps the certificates that can serve as trust anchors.
+    fn add(&mut self, certs: impl IntoIterator<Item = CertificateDer<'static>>) {
+        for cert in certs {
+            if self.store.add(cert.clone()).is_ok() {
+                self.certs.push(cert);
+            }
+        }
+    }
+
     fn add_file(&mut self, path: &Path) -> io::Result<()> {
         let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if !self.seen.insert(real) {
             return Ok(());
         }
         let pem = std::fs::read(path)?;
-        let certs = CertificateDer::pem_slice_iter(&pem).filter_map(Result::ok);
-        self.store.add_parsable_certificates(certs);
+        self.add(CertificateDer::pem_slice_iter(&pem).filter_map(Result::ok));
         Ok(())
     }
 
@@ -2320,12 +2358,17 @@ mod tests {
     fn the_first_bundle_that_exists_is_read() {
         let dir = scratch("bundle");
         let bundle = dir.join("bundle.pem");
-        let two = format!("{}{}", ca_pem("one"), ca_pem("two"));
+        let one = ca_pem("one");
+        let two = format!("{one}{}", ca_pem("two"));
         std::fs::write(&bundle, two).unwrap();
         let missing = dir.join("missing.pem");
         let bundles = [missing.to_str().unwrap(), bundle.to_str().unwrap()];
         let roots = load_roots(None, None, &bundles, "/nonexistent").unwrap();
         assert_eq!(roots.len(), 2);
+        // system_roots hands out the same certificates, as read.
+        let read = read_roots(None, None, &bundles, "/nonexistent").unwrap();
+        assert_eq!(read.certs.len(), 2);
+        assert_eq!(read.certs[0], pem_certs(one.as_bytes()).unwrap()[0]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

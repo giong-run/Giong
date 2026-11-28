@@ -763,9 +763,11 @@ its proposal is accepted.
 
 - [ ] A final review of giong-quic's API and of giong-http's HTTP/3 surface (one way per
       task, coded errors), then `cargo-semver-checks` against 1.3.0.
-- [ ] `unstable-http3` becomes a stable `http3` feature, with the old name kept as an
-      alias, and `unstable-udp-offload` likewise once it is ready; whether giong-quic keeps
-      its own minimum Rust version (1.85) is decided here.
+- [x] `unstable-http3` becomes a stable `http3` feature, with the old name kept as an
+      alias, and giong-quic joins the stability promise with a configuration API free of
+      rustls types (rustls' own behind its `unstable-rustls`). giong-quic keeps its own
+      minimum Rust version (1.85), set by quinn-proto. `unstable-udp-offload` stays
+      unstable until it is ready.
 - [ ] Structured concurrency from [Runtime core](#runtime-core-track-r-after-10): scopes
       whose child tasks never outlive them, task groups, and a deadline per scope that the
       kernel enforces on every operation inside it.

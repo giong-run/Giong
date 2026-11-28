@@ -234,6 +234,7 @@ dependencies = [
  "quinn-proto",
  "ring",
  "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
