@@ -21,19 +21,21 @@ Eyeballs, so `https://localhost` no longer waits 5 s on Windows. CI checks it ag
 and aioquic, each way. `giong::task` brings structured concurrency: scopes whose children
 cannot outlive them, and deadlines that io_uring carries into the kernel as linked timeouts,
 so a cut read leaves late data in the socket (two-hour soaks: 135.8 million connections per
-driver, 13.6 million reads cut by a deadline, every late reply intact); code that uses none
-of it costs at most 0.3% more instructions. `Builder::sandbox` limits each worker's io_uring
-to the operations giong submits, where container runtimes turn io_uring off, and refuses
-file access by path unless allowed; it is off by default and costs nothing then.
-giong-quic's driver is faster (a stream round trip takes 7.4% fewer instructions and a
-request under load 21% fewer syscalls, both now below quinn's), an HTTP/1.1 request under
-load costs 3.8% fewer instructions, and on Windows a worker no longer stalls while a written
-file closes (longest stall 18-100 ms instead of 295-1192 ms). On musl,
-`fs::OpenOptions::custom_flags` now keeps `O_PATH`. Losses, stated: quinn's zero-copy path
-still sends a bulk transfer with 21% less CPU; writing a new file on Windows is slower (64
-MiB in 60 ms instead of 22 ms); an idle HTTP/3 connection closes up to `shutdown_linger`
-later in a shutdown. giong-quic's `ServerConfig::new` and `ClientConfig::new` now need its
-`unstable-rustls` feature; no other stable API is removed or changed.
+driver, 13.6 million reads cut by a deadline, every checked late reply intact); code that
+uses none of it costs at most 0.3% more instructions. `Builder::sandbox` limits each
+worker's io_uring to the operations giong submits, instead of turning io_uring off as
+container runtimes do, and refuses file access by path unless allowed; it is off by default
+and then costs at most 0.062% more instructions. giong-quic's driver is faster (a stream
+round trip takes 7.4% fewer instructions and a request under load 21% fewer syscalls, both
+now below quinn's), an HTTP/1.1 request under load costs 3.8% fewer instructions, and on
+Windows a worker no longer stalls while a written file closes (longest stall 18-100 ms
+instead of 295-1192 ms). On musl, `fs::OpenOptions::custom_flags` now keeps `O_PATH`, and
+giong-quic's `Endpoint::connect` no longer fails a connection whose handshake finished when
+the server closed it at once. Losses, stated: quinn's zero-copy path still sends a bulk
+transfer with 21% less CPU; writing a new file on Windows is slower (64 MiB in 60 ms instead
+of 22 ms); an idle HTTP/3 connection closes up to `shutdown_linger` later in a shutdown.
+giong-quic's `ServerConfig::new` and `ClientConfig::new` now need its `unstable-rustls`
+feature; no other stable API is removed or changed.
 
 ## [1.5.7] - 2026-11-28
 
