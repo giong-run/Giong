@@ -8,21 +8,34 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
-A faster QUIC endpoint and a cheaper HTTP/1.1 write path. giong-quic's driver sends
-datagrams from the buffer quinn-proto built them in, sends a batch in its own turn when the
-socket has room, and keeps one alarm armed for its connections' deadlines: a stream round
-trip costs the server 7.4% fewer instructions (28,308; quinn 0.11 takes 29,354) and a request
-under load 21% fewer syscalls (0.48; quinn 0.58). HTTP/3 in giong-http runs on it. Bulk
-transfers are still behind quinn: a 16 MiB answer costs 5.9% less CPU per KiB than in 1.5.7,
-but quinn's zero-copy `write_chunk` sends it with 21% less. giong-http's HTTP/1.1 write
-timeout now waits on the connection's alarm instead of a timer per write, so a request under
-load costs 3.8% fewer instructions (5,381 instead of 5,593). `Endpoint::connect` no longer
-fails a connection whose handshake finished when the server closed it at once. HTTP/3 may
-now use a QPACK dynamic table, opt-in under the `unstable-http3` feature and off by default
-(`Server::qpack_table_size`, `ClientBuilder::qpack_table_size`): with aioquic, 50 requests
-carrying a 200-byte cookie took 90.5% fewer field-section bytes and the server 13% fewer
-instructions per request, and 100 response heads took 92.6% fewer bytes. No stable API is
-removed or changed.
+HTTP/3 is stable, and work can now be bounded in time and in what it may touch. giong-http's
+HTTP/3 keeps its API for the rest of 1.x under the `http3` feature (`unstable-http3` stays
+as an alias), and giong-quic joins the stability promise with a configuration that needs no
+rustls types. HTTP/3 gains what a server in production needs: responses scheduled by RFC
+9218 priorities (on a link carrying four 1 MiB responses, a fifth asked for with `priority:
+u=0` arrives in 157 ms instead of 655 ms, −76%, for 73 instructions per request); a QPACK
+dynamic table, off by default (with aioquic, 90.5% fewer bytes for 50 requests carrying a
+cookie and 92.6% fewer for 100 response heads); a shutdown in two steps that no longer
+refuses the requests already on their way; streamed request bodies in the client; and Happy
+Eyeballs, so `https://localhost` no longer waits 5 s on Windows. CI checks it against Chrome
+and aioquic, each way. `giong::task` brings structured concurrency: scopes whose children
+cannot outlive them, and deadlines that io_uring carries into the kernel as linked timeouts,
+so a cut read leaves late data in the socket (two-hour soaks: 135.8 million connections per
+driver, 13.6 million reads cut by a deadline, every checked late reply intact); code that
+uses none of it costs at most 0.3% more instructions. `Builder::sandbox` limits each
+worker's io_uring to the operations giong submits, instead of turning io_uring off as
+container runtimes do, and refuses file access by path unless allowed; it is off by default
+and then costs at most 0.062% more instructions. giong-quic's driver is faster (a stream
+round trip takes 7.4% fewer instructions and a request under load 21% fewer syscalls, both
+now below quinn's), an HTTP/1.1 request under load costs 3.8% fewer instructions, and on
+Windows a worker no longer stalls while a written file closes (longest stall 18-100 ms
+instead of 295-1192 ms). On musl, `fs::OpenOptions::custom_flags` now keeps `O_PATH`, and
+giong-quic's `Endpoint::connect` no longer fails a connection whose handshake finished when
+the server closed it at once. Losses, stated: quinn's zero-copy path still sends a bulk
+transfer with 21% less CPU; writing a new file on Windows is slower (64 MiB in 60 ms instead
+of 22 ms); an idle HTTP/3 connection closes up to `shutdown_linger` later in a shutdown.
+giong-quic's `ServerConfig::new` and `ClientConfig::new` now need its `unstable-rustls`
+feature; no other stable API is removed or changed.
 
 ## [1.5.7] - 2026-11-28
 
