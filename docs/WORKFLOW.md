@@ -60,7 +60,7 @@ kept the queue at two groups.
 | The run | What runs |
 |---|---|
 | Pull request, draft or ready, that changes no file a build or test reads (`site/`, `changelog.d/`, `bench/results/`, `docs/workflow/`, prose, `.github/known-flakes.txt`) | `lint` (fmt, clippy, docs, `release.py check`) and `msrv` |
-| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, musl, Docker, gVisor |
+| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, h3-interop, musl, Docker, gVisor |
 | ...that is ready for review and touches macOS or Windows code | also the macOS or Windows workflow, as in v1 |
 | Merge queue, group with code; a dispatch of CI; a push to `main` no queue run tested | every job with every repetition (five rounds, four fallback tiers, three TSan runs), macOS and Windows, as in v1 |
 | Merge queue, group with only docs | `lint` and `msrv` |

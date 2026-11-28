@@ -15,7 +15,10 @@
 //! clients a QPACK dynamic table.
 //!
 //! Routes: `/` (a small page), `/bytes?n=<len>`, `/echo` (the request body
-//! back), `/stream?n=<pieces>` (16 KiB pieces, produced as they are sent).
+//! back), `/stream?n=<pieces>` (16 KiB pieces, produced as they are sent),
+//! `/interop` (a page whose script fetches `/bytes` 24 times at three
+//! priorities and writes `fetched 24 of 24` when every response came
+//! whole: for browsers, see `scripts/h3-interop.sh`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,11 +39,35 @@ fn query_number(req: &Request, key: &str) -> Option<usize> {
     })
 }
 
+/// Fetches `/bytes` at three priorities (`fetch`'s priority hint, which
+/// browsers send as RFC 9218 urgencies) and checks every length.
+const INTEROP_PAGE: &str = r#"<!doctype html>
+<title>giong h3 interop</title>
+<pre id="out">fetching</pre>
+<script>
+const asks = [];
+for (let i = 0; i < 24; i++) {
+  const n = 1000 + i * 4096;
+  const priority = ["high", "auto", "low"][i % 3];
+  asks.push(fetch(`/bytes?n=${n}&i=${i}`, { priority, cache: "no-store" })
+    .then(r => r.arrayBuffer())
+    .then(b => b.byteLength === n));
+}
+Promise.all(asks).then(ok => {
+  document.getElementById("out").textContent =
+    `fetched ${ok.filter(x => x).length} of ${ok.length}`;
+}, e => { document.getElementById("out").textContent = `failed: ${e}`; });
+</script>
+"#;
+
 async fn handle(req: Request) -> Response {
     match req.path() {
         "/" => Response::new(200)
             .header("Content-Type", "text/plain; charset=utf-8")
             .body(format!("Hello from Giong over {}\n", req.version())),
+        "/interop" => Response::new(200)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .body(INTEROP_PAGE),
         "/bytes" => {
             let n = query_number(&req, "n").unwrap_or(1024).min(64 << 20);
             Response::new(200)
