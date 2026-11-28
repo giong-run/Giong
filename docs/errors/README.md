@@ -51,6 +51,9 @@ when it is no longer raised.
 | [GIONG-E0024](E0024.md) | `DeadlineExceeded` | the deadline passed |
 | [GIONG-E0025](E0025.md) | `ScopeCancelled` | the scope was cancelled |
 | [GIONG-E0026](E0026.md) | `ScopeAlreadyRunning` | the scope is already running |
+| [GIONG-E0050](E0050.md) | `SandboxUnavailable` | the sandbox cannot be applied here |
+| [GIONG-E0051](E0051.md) | `SandboxDenied` | the sandbox refused the operation |
+| [GIONG-E0052](E0052.md) | `SandboxConflict` | another sandbox is already applied |
 | [GIONG-E0080](E0080.md) | `BudgetFull` | the budget is at its limit |
 | [GIONG-E0081](E0081.md) | `BudgetTooSmall` | a reservation larger than the budget |
 
