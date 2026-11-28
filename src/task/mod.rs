@@ -28,8 +28,8 @@
 //! * On io_uring, every operation inside it that waits on a peer
 //!   (`connect`, a one-off `read`, waiting until a socket can take more
 //!   data, waiting on a pipe) is submitted with the deadline linked to it
-//!   (`IORING_OP_LINK_TIMEOUT`; not on Linux 6.1, whose deferred task
-//!   work runs such a timeout after a later wake-up: see
+//!   (`IORING_OP_LINK_TIMEOUT`; from Linux 6.8 on: 6.1 runs such a
+//!   timeout after a later wake-up, see
 //!   [`IoUringFeature::LinkedDeadlines`](crate::IoUringFeature::LinkedDeadlines)).
 //!   The kernel cancels it at the deadline by
 //!   itself: no timer wake-up, no cancel request, and the operation is gone

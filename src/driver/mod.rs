@@ -187,10 +187,11 @@ pub enum IoUringFeature {
     /// busy. Without it, the deadline's timer ends them at the next turn of
     /// the event loop.
     ///
-    /// Left off where a probe at start finds that the kernel runs a linked
-    /// timeout that fired while the worker was away after a wake-up that
-    /// came later (Linux 6.1 with `IORING_SETUP_DEFER_TASKRUN`): there the
-    /// operation would complete with data that arrived after its deadline.
+    /// Left off on Linux 6.1 to 6.7 (with the worker's
+    /// `IORING_SETUP_DEFER_TASKRUN` ring): 6.1 runs a linked timeout that
+    /// fired while the worker was away after a wake-up that came later, so
+    /// the operation would complete with data that arrived after its
+    /// deadline, and 6.2 to 6.7 were not tested.
     LinkedDeadlines,
 }
 

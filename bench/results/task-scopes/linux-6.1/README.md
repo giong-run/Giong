@@ -19,10 +19,12 @@ rule out timing): the read linked to the deadline took data that arrived after i
 (The same with `IORING_TIMEOUT_ABS` and `IOSQE_CQE_SKIP_SUCCESS`.) With deferred task work,
 both the fired timeout and the socket's wake-up wait until the next `io_uring_enter` that
 waits, and 6.1 runs the later one first. giong's worker rings use DEFER_TASKRUN from 6.1 on,
-so the driver now probes for this once per process (`deferred_link_timeouts_in_order` in
-`src/driver/uring.rs`) and leaves `linked-deadlines` off where the order is wrong; the scope's
-timer still ends the work there.
+so the driver leaves `linked-deadlines` off on those rings below Linux 6.8
+(`defer_keeps_link_order` in `src/driver/uring.rs`): 6.8 (Ubuntu), 6.12 and 6.18 keep the
+order, 6.2 to 6.7 were not tested. Decided by version, not by a probe at start, which would
+cost every process's start (about 0.2 ms, 22 ms on 6.1). The scope's timer still ends the
+work there.
 
-After the change, on 6.1.155 in QEMU: tests/task.rs, tests/driver.rs (expecting
-`registered-ring` only) and tests/ipc.rs pass.
-On 6.12.117 the same binaries pass with `linked-deadlines` found (the probe sees the order kept).
+After the change, in QEMU: on 6.1.155 tests/task.rs, tests/driver.rs (expecting
+`registered-ring` only) and tests/ipc.rs pass; on 6.12.117 the same binaries pass with
+`linked-deadlines` in use.
