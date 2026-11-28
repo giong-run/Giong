@@ -97,7 +97,7 @@ mod date;
 #[cfg(test)]
 mod fuzz_tests;
 mod h2;
-#[cfg(any(feature = "unstable-http3", test, fuzzing))]
+#[cfg(any(feature = "http3", test, fuzzing))]
 mod h3;
 mod heap;
 #[cfg(any(test, fuzzing))]
@@ -131,10 +131,10 @@ pub(crate) fn bounded(timeout: std::time::Duration) -> std::time::Duration {
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
-    #[cfg(all(feature = "client", feature = "unstable-http3"))]
+    #[cfg(all(feature = "client", feature = "http3"))]
     pub use crate::client::fuzzing::check_alt_svc;
     /// Hostile HTTP/3 servers for the `h3_client` target.
-    #[cfg(all(feature = "client", feature = "unstable-http3"))]
+    #[cfg(all(feature = "client", feature = "http3"))]
     pub mod h3_client {
         pub use crate::client::h3_hostile::{ask, serve, Data, Seeded, Source};
     }
@@ -146,6 +146,6 @@ pub mod fuzzing {
         check_chunked, check_h2_output, check_h3_frames, check_head, check_hpack, check_huffman,
         check_qpack, check_qpack_table, h2_connection, h2_input,
     };
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub use crate::invariants::{check_h3_response, h3_connection, h3_input, H3Input, H3Request};
 }

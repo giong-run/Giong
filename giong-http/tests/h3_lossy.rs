@@ -1,7 +1,7 @@
 //! HTTP/3 over a path that loses, reorders and duplicates datagrams:
 //! `Server::serve_h3` and giong's own client through a relay that does so
 //! at set rates. Every request must come back whole, in time.
-#![cfg(all(feature = "client", feature = "unstable-http3"))]
+#![cfg(all(feature = "client", feature = "http3"))]
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};

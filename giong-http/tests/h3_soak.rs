@@ -19,7 +19,7 @@
 //! ```text
 //! GIONG_SOAK_SECS=3600 cargo test --release -p giong-http --all-features --test h3_soak -- --ignored --nocapture
 //! ```
-#![cfg(all(feature = "client", feature = "unstable-http3"))]
+#![cfg(all(feature = "client", feature = "http3"))]
 
 use std::cell::Cell;
 use std::net::SocketAddr;

@@ -1,7 +1,7 @@
-//! HTTP/3 with giong-http: `Server::serve_h3` on a giong-quic endpoint.
-//! Experimental, behind the `unstable-http3` feature.
+//! HTTP/3 with giong-http: `Server::serve_h3` on a giong-quic endpoint,
+//! behind the `http3` feature.
 //!
-//!     cargo run --release -p giong-http --features unstable-http3 --example h3 -- 127.0.0.1:8443
+//!     cargo run --release -p giong-http --features http3 --example h3 -- 127.0.0.1:8443
 //!     curl -k --http3-only https://localhost:8443/
 //!     h3spec localhost 8443
 //!
@@ -20,13 +20,10 @@
 //! priorities and writes `fetched 24 of 24` when every response came
 //! whole: for browsers, see `scripts/h3-interop.sh`).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use giong_http::{Body, Request, Response, Server};
 use giong_quic::{Endpoint, ServerConfig};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 fn query_number(req: &Request, key: &str) -> Option<usize> {
     req.query()?.split('&').find_map(|pair| {
@@ -93,19 +90,15 @@ async fn handle(req: Request) -> Response {
     }
 }
 
-/// The certificate chain and key: from `GIONG_CERT` and `GIONG_KEY`, or
-/// self-signed for `localhost`.
-fn identity() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+/// The certificate chain and key in PEM: from the files `GIONG_CERT` and
+/// `GIONG_KEY` name, or self-signed for `localhost`.
+fn identity() -> (Vec<u8>, Vec<u8>) {
     if let (Ok(cert), Ok(key)) = (std::env::var("GIONG_CERT"), std::env::var("GIONG_KEY")) {
-        let chain = CertificateDer::pem_file_iter(cert)
-            .expect("GIONG_CERT")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("GIONG_CERT");
-        return (chain, PrivateKeyDer::from_pem_file(key).expect("GIONG_KEY"));
+        let read = |path: String| std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        return (read(cert), read(key));
     }
     let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
-    (vec![made.cert.der().clone()], key.into())
+    (made.cert.pem().into(), made.key_pair.serialize_pem().into())
 }
 
 fn main() {
@@ -113,17 +106,10 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:8443".into());
     let (chain, key) = identity();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .expect("certificate and key");
-    tls.alpn_protocols = vec![b"h3".to_vec()];
     let early = std::env::var("GIONG_EARLY_DATA").is_ok_and(|v| v == "1");
-    let config = ServerConfig::new(tls)
-        .expect("a QUIC server configuration")
+    let config = ServerConfig::from_pem(&chain, &key)
+        .expect("certificate and key")
+        .alpn(&[b"h3"])
         .early_data(early);
 
     let rt = giong::Builder::new()

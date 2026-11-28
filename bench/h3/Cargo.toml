@@ -10,8 +10,8 @@ publish = false
 
 [dependencies]
 giong = { path = "../.." }
-giong-http = { path = "../../giong-http", features = ["unstable-http3"] }
-giong-quic = { path = "../../giong-quic" }
+giong-http = { path = "../../giong-http", features = ["http3"] }
+giong-quic = { path = "../../giong-quic", features = ["unstable-rustls"] }
 rustls = { version = "0.23.33", default-features = false, features = ["ring", "std"] }
 bytes = "1.9"
 h3 = "0.0.8"

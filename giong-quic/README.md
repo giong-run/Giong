@@ -1,6 +1,6 @@
 # giong-quic
 
-QUIC (RFC 9000) for the [giong](https://github.com/giong-run/Giong) runtime: endpoints, connections, bidirectional and unidirectional streams, and 0-RTT, with TLS 1.3 from [rustls](https://github.com/rustls/rustls). It carries giong-http's HTTP/3 server (`Server::serve_h3`) and client, behind giong-http's `unstable-http3` feature.
+QUIC (RFC 9000) for the [giong](https://github.com/giong-run/Giong) runtime: endpoints, connections, bidirectional and unidirectional streams, and 0-RTT, with TLS 1.3 from [rustls](https://github.com/rustls/rustls). It carries giong-http's HTTP/3 server (`Server::serve_h3`) and client, behind giong-http's `http3` feature.
 
 Every worker runs its own endpoint on the same port, and a connection stays on one worker for its whole life, so there is no lock between connections. Connection IDs name their worker: when a client's address changes (a NAT rebinding) and the kernel delivers its packets to another worker, that worker passes them on.
 

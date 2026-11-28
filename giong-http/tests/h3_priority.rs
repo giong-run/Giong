@@ -2,7 +2,7 @@
 //! by the urgency of their requests. Through a relay that holds the path
 //! to a set rate, as a real link does, an urgent response asked for while
 //! large ones are on their way comes first.
-#![cfg(all(feature = "client", feature = "unstable-http3"))]
+#![cfg(all(feature = "client", feature = "http3"))]
 
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};

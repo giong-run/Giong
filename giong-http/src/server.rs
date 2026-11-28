@@ -1193,7 +1193,7 @@ impl Server {
     }
 
     /// The dynamic table an HTTP/3 client's QPACK encoder may fill, in
-    /// bytes (default: 0, none). Needs the `unstable-http3` feature.
+    /// bytes (default: 0, none). Needs the `http3` feature.
     ///
     /// With a table, a client sends a field it repeats (a cookie, its
     /// `user-agent`, the `:authority`) once and refers to it after, so
@@ -1207,7 +1207,7 @@ impl Server {
     /// (`H3_EXCESSIVE_LOAD`).
     ///
     /// Responses still use the static table alone.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub fn qpack_table_size(mut self, bytes: u32) -> Self {
         self.cfg.qpack_table_size = bytes;
         self
@@ -1215,10 +1215,10 @@ impl Server {
 
     /// Serves HTTP/3 (RFC 9114) on a QUIC endpoint until a shutdown is
     /// requested, with the same handler and the same limits as the other
-    /// `serve` methods. Needs the `unstable-http3` feature, and may change
-    /// until HTTP/3 is stabilised.
+    /// `serve` methods. Needs the `http3` feature.
     ///
-    /// The endpoint's TLS configuration must name the ALPN protocol `h3`.
+    /// The endpoint's configuration must name the ALPN protocol `h3`
+    /// (`giong_quic::ServerConfig::alpn`).
     /// Bind one endpoint on every worker, each with its own call of this
     /// method, as with a TCP listener.
     ///
@@ -1246,12 +1246,13 @@ impl Server {
     ///
     /// ```no_run
     /// # use giong_http::{Request, Response, Server};
-    /// # fn tls() -> rustls::ServerConfig { unimplemented!() }
     /// # async fn handler(_: Request) -> Response { Response::new(200) }
     /// # async fn demo() -> std::io::Result<()> {
-    /// // `tls()` is a rustls configuration with `alpn_protocols` set to
-    /// // `vec![b"h3".to_vec()]`.
-    /// let config = giong_quic::ServerConfig::new(tls())?;
+    /// let config = giong_quic::ServerConfig::from_pem(
+    ///     &std::fs::read("cert.pem")?,
+    ///     &std::fs::read("key.pem")?,
+    /// )?
+    /// .alpn(&[b"h3"]);
     /// let endpoint = giong_quic::Endpoint::server("0.0.0.0:443".parse().unwrap(), config)?;
     /// Server::new().serve_h3(endpoint, handler).await;
     /// # Ok(())
@@ -1260,7 +1261,7 @@ impl Server {
     ///
     /// Cancel safe, like [`serve`](Self::serve): dropping the future stops
     /// accepting; connections already accepted are served to their end.
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub async fn serve_h3<H: Handler>(&self, endpoint: giong_quic::Endpoint, handler: H) {
         let handler = Rc::new(handler);
         let cfg = self.cfg;

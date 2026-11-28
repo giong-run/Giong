@@ -18,9 +18,11 @@ tls = ["dep:giong-tls"]
 # The HTTP/1.1 and HTTP/2 client in `giong_http::client`, with HTTPS through giong-tls
 # and gzip/deflate bodies decoded with miniz_oxide.
 client = ["dep:giong-tls", "dep:libc", "dep:miniz_oxide"]
-# HTTP/3 (RFC 9114) over giong-quic, through `Server::serve_h3`. Being built
-# for 1.3: may change until it is stabilised.
-unstable-http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
+# HTTP/3 (RFC 9114) over giong-quic: `Server::serve_h3`, and with `client`
+# the client's `http3` and `http3_prior_knowledge`. Stable from 1.6.0.
+http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
+# The name of `http3` before 1.6.0, kept for the rest of 1.x.
+unstable-http3 = ["http3"]
 
 [dependencies]
 giong = { path = "..", version = "1.5.7" }
@@ -53,6 +55,8 @@ rcgen = "0.13"
 rustls = { version = "0.23.33", default-features = false, features = ["ring", "std", "tls12"] }
 # A TCP socket that is bound but does not listen. Already a dependency of giong.
 socket2 = "0.6"
+# Tests build their QUIC configurations from rustls ones.
+giong-quic = { path = "../giong-quic", version = "1.5.7", features = ["unstable-rustls"] }
 # An HTTP/3 client that is not giong's own, on Tokio in a thread of its own,
 # against `Server::serve_h3`.
 bytes = "1.9"
@@ -80,15 +84,15 @@ required-features = ["client"]
 
 [[test]]
 name = "h3"
-required-features = ["unstable-http3"]
+required-features = ["http3"]
 
 [[test]]
 name = "h3_priority"
-required-features = ["unstable-http3", "client"]
+required-features = ["http3", "client"]
 
 [[test]]
 name = "h3_duplex"
-required-features = ["unstable-http3", "client"]
+required-features = ["http3", "client"]
 
 [[example]]
 name = "h2"
@@ -96,11 +100,11 @@ required-features = ["tls"]
 
 [[example]]
 name = "h3"
-required-features = ["unstable-http3"]
+required-features = ["http3"]
 
 [[example]]
 name = "h3_get"
-required-features = ["unstable-http3", "client"]
+required-features = ["http3", "client"]
 
 [lints.rust]
 # Set by `cargo fuzz` (see fuzz/).

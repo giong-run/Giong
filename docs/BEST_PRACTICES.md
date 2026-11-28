@@ -269,9 +269,9 @@ claude mcp add --transport http giong http://127.0.0.1:7777/mcp \
 
 - **Every 1.x release only adds.** `cargo update` within 1.x needs no code change; the
   CHANGELOG lists what each release added.
-- **Unstable features may change**: `unstable-http3` and `unstable-udp-offload` are outside
-  the stability promise until they are stabilised.
-- **Rust 1.80** for every crate, **1.85** for giong-quic and `unstable-http3`.
+- **Unstable features may change**: `unstable-udp-offload` and the `unstable-rustls`
+  features of giong-tls and giong-quic are outside the stability promise.
+- **Rust 1.80** for every crate, **1.85** for giong-quic and giong-http's `http3`.
 
 ## Before you call it done
 

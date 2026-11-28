@@ -133,14 +133,14 @@ impl Builder {
     }
 
     /// The urgency the request's `priority` fields give, or the default.
-    #[cfg_attr(not(feature = "unstable-http3"), allow(dead_code))]
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
     pub(crate) fn urgency(&self) -> u8 {
         self.urgency
     }
 
     /// The same builder for the fields of an HTTP/3 request, which follow
     /// the rules of HTTP/2 (RFC 9114, sections 4.2 and 4.3).
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     pub(crate) fn http3(mut self) -> Self {
         self.h3 = true;
         self
@@ -510,7 +510,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable-http3")]
+    #[cfg(feature = "http3")]
     #[test]
     fn http3_asks_for_an_authority_and_http2_does_not() {
         let bare = [(":method", "GET"), (":scheme", "https"), (":path", "/")];

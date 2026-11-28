@@ -1,0 +1,104 @@
+//! The stable configuration API, without rustls: certificates in PEM or DER,
+//! ALPN, and what is refused.
+
+use giong::error::Code;
+use giong_quic::{CertificateDer, ClientConfig, Endpoint, PrivateKeyDer, ServerConfig};
+
+fn identity() -> (String, String) {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    (made.cert.pem(), made.key_pair.serialize_pem())
+}
+
+fn code(e: &std::io::Error) -> Option<Code> {
+    giong::error::code(e)
+}
+
+#[test]
+fn a_server_from_pem_and_a_client_trusting_it_talk() {
+    let (cert, key) = identity();
+    let server = ServerConfig::from_pem(cert.as_bytes(), key.as_bytes())
+        .unwrap()
+        .alpn(&[b"other", b"giong-test"]);
+    let client = ClientConfig::with_root_pem(cert.as_bytes())
+        .unwrap()
+        .alpn(&[b"giong-test"]);
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async move {
+            let ep = Endpoint::server("127.0.0.1:0".parse().unwrap(), server).unwrap();
+            let addr = ep.local_addr().unwrap();
+            giong::spawn(async move {
+                let conn = ep.accept().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut req = recv.read_to_end(1024).await.unwrap();
+                req.reverse();
+                send.write_all(&req).await.unwrap();
+                send.finish().unwrap();
+                // Until the client has read the answer.
+                let _ = conn.accept_bi().await;
+            });
+            let ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let conn = ep.connect(addr, "localhost", &client).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"stable").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(1024).await.unwrap(), b"elbats");
+            conn.close(0, b"");
+        })
+        .unwrap();
+}
+
+#[test]
+fn der_certificates_work_as_pem_does() {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der: CertificateDer<'static> = made.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
+    ServerConfig::with_single_cert(vec![der.clone()], key).unwrap();
+    ClientConfig::with_roots([der]).unwrap();
+}
+
+#[test]
+fn a_configuration_without_alpn_is_refused_where_it_is_used() {
+    let (cert, key) = identity();
+    let server = ServerConfig::from_pem(cert.as_bytes(), key.as_bytes()).unwrap();
+    let client = ClientConfig::with_root_pem(cert.as_bytes()).unwrap();
+    giong::block_on(async move {
+        let e = Endpoint::server("127.0.0.1:0".parse().unwrap(), server.clone())
+            .err()
+            .unwrap();
+        assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
+        // ALPN given afterwards is enough.
+        let ep = Endpoint::server("127.0.0.1:0".parse().unwrap(), server.alpn(&[b"x"])).unwrap();
+        let addr = ep.local_addr().unwrap();
+        let ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let e = ep.connect(addr, "localhost", &client).await.err().unwrap();
+        assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
+    });
+}
+
+#[test]
+fn unusable_certificates_and_keys_are_refused() {
+    let (cert, key) = identity();
+    let (_, other_key) = identity();
+    for (cert, key) in [
+        ("", key.as_str()),
+        (
+            "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
+            key.as_str(),
+        ),
+        (cert.as_str(), ""),
+        // A key that is not the certificate's.
+        (cert.as_str(), other_key.as_str()),
+    ] {
+        let e = ServerConfig::from_pem(cert.as_bytes(), key.as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
+    }
+    for roots in ["", key.as_str()] {
+        let e = ClientConfig::with_root_pem(roots.as_bytes()).err().unwrap();
+        assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
+    }
+    let e = ClientConfig::with_roots([]).err().unwrap();
+    assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
+}
