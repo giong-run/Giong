@@ -25,7 +25,7 @@ libc = "0.2.172"
 socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-io-uring = "0.7.2"
+io-uring = "0.7.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

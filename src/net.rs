@@ -864,6 +864,7 @@ impl StreamSocket {
             if driver.kind() != crate::DriverKind::IoUring {
                 return Poll::Ready(Stopped::Empty);
             }
+            driver.stop_bundle(key);
             match driver.poll_multi(key, cx.waker()) {
                 MultiPoll::Item(res) => Poll::Ready(Stopped::Item(res)),
                 MultiPoll::Data(buf) => Poll::Ready(Stopped::Data(buf)),
