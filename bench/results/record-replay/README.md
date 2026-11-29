@@ -16,9 +16,10 @@ same program against that file. This page measures three builds against main:
 operations after 500 of warm-up, and 2,000 idle connections for the `idle-*`
 rows. The table shows medians of the three rounds.
 
-- main is a51d257 (giong 1.6.1).
-- The feature-off build is 2eeb661 without the feature. The other two builds are
-  2eeb661, built with `--features giong/unstable-record`.
+- main is b123975 (1.6.1 plus #566 to #585, with #573's nanosecond turn
+  clock).
+- The three other builds are 3dd3d1c, this branch with that main merged in:
+  without the feature, and with `--features giong/unstable-record`.
 
 Machine: 4-vCPU cloud VM, Intel Xeon @ 2.10GHz, Linux 6.18, rustc 1.97.0,
 valgrind 3.22.0. Raw rows are in `main.csv`, `feature-off.csv`,
@@ -28,46 +29,48 @@ valgrind 3.22.0. Raw rows are in `main.csv`, `feature-off.csv`,
 
 | driver | case | main | feature off | compiled in | recording |
 |---|---|---:|---:|---:|---:|
-| epoll | channel | 1,345 | 1,345 (+0.0%) | 1,358 (+1.0%) | 1,619 (+20.4%) |
-| epoll | file-read | 242 | 242 (+0.0%) | 253 (+4.6%) | 905 (+273.8%) |
-| epoll | h2 | 28,570 | 28,572 (+0.0%) | 28,721 (+0.5%) | 32,891 (+15.1%) |
-| epoll | h2-streams | 218,017 | 218,033 (+0.0%) | 218,250 (+0.1%) | 228,544 (+4.8%) |
-| epoll | http1 | 7,652 | 7,658 (+0.1%) | 7,725 (+1.0%) | 10,189 (+33.1%) |
-| epoll | http1-client | 19,345 | 19,345 (-0.0%) | 19,421 (+0.4%) | 22,463 (+16.1%) |
-| epoll | https | 30,200 | 30,205 (+0.0%) | 30,309 (+0.4%) | 33,388 (+10.6%) |
-| epoll | mysql-query | 13,736 | 13,736 (+0.0%) | 13,797 (+0.4%) | 16,215 (+18.1%) |
+| epoll | channel | 1,345 | 1,345 (+0.0%) | 1,360 (+1.1%) | 1,621 (+20.5%) |
+| epoll | file-read | 242 | 242 (+0.0%) | 253 (+4.6%) | 911 (+276.5%) |
+| epoll | h2 | 28,142 | 28,147 (+0.0%) | 28,338 (+0.7%) | 32,620 (+15.9%) |
+| epoll | h2-streams | 217,554 | 217,681 (+0.1%) | 217,919 (+0.2%) | 228,710 (+5.1%) |
+| epoll | http1 | 7,314 | 7,313 (-0.0%) | 7,405 (+1.3%) | 9,735 (+33.1%) |
+| epoll | http1-client | 19,042 | 19,037 (-0.0%) | 19,154 (+0.6%) | 22,253 (+16.9%) |
+| epoll | https | 29,909 | 29,907 (-0.0%) | 30,049 (+0.5%) | 33,172 (+10.9%) |
+| epoll | mysql-query | 13,734 | 13,734 (+0.0%) | 13,797 (+0.5%) | 16,215 (+18.1%) |
 | epoll | oneshot | 278 | 278 (+0.0%) | 278 (+0.0%) | 278 (+0.0%) |
-| epoll | postgres-query | 10,249 | 10,249 (+0.0%) | 10,310 (+0.6%) | 12,696 (+23.9%) |
-| epoll | redis-get | 8,391 | 8,391 (-0.0%) | 8,470 (+0.9%) | 11,490 (+36.9%) |
-| epoll | spawn | 981 | 981 (+0.0%) | 993 (+1.2%) | 1,247 (+27.1%) |
+| epoll | postgres-query | 10,230 | 10,230 (+0.0%) | 10,293 (+0.6%) | 12,679 (+23.9%) |
+| epoll | redis-get | 7,824 | 7,822 (-0.0%) | 7,910 (+1.1%) | 10,474 (+33.9%) |
+| epoll | spawn | 981 | 981 (+0.0%) | 995 (+1.4%) | 1,252 (+27.6%) |
 | epoll | tcp-echo | 4,048 | 4,048 (+0.0%) | 4,129 (+2.0%) | 6,135 (+51.5%) |
 | epoll | timeout | 98 | 98 (+0.0%) | 101 (+3.1%) | 254 (+159.0%) |
 | epoll | udp-echo | 4,435 | 4,435 (+0.0%) | 4,542 (+2.4%) | 6,155 (+38.8%) |
-| epoll | web | 10,178 | 10,178 (-0.0%) | 10,247 (+0.7%) | 12,716 (+24.9%) |
-| epoll | yield | 306 | 306 (+0.0%) | 313 (+2.3%) | 428 (+39.8%) |
-| io_uring | channel | 1,449 | 1,449 (+0.0%) | 1,460 (+0.8%) | 1,721 (+18.8%) |
-| io_uring | file-read | 190 | 190 (+0.0%) | 201 (+5.9%) | 891 (+368.8%) |
-| io_uring | h2 | 27,541 | 27,540 (-0.0%) | 27,667 (+0.5%) | 31,346 (+13.8%) |
-| io_uring | h2-streams | 216,801 | 216,763 (-0.0%) | 216,972 (+0.1%) | 226,906 (+4.7%) |
-| io_uring | http1 | 6,832 | 6,832 (+0.0%) | 6,904 (+1.1%) | 8,944 (+30.9%) |
-| io_uring | http1-client | 18,338 | 18,338 (+0.0%) | 18,418 (+0.4%) | 20,998 (+14.5%) |
-| io_uring | https | 29,212 | 29,205 (-0.0%) | 29,314 (+0.4%) | 31,930 (+9.3%) |
-| io_uring | mysql-query | 13,047 | 13,047 (+0.0%) | 13,106 (+0.5%) | 15,078 (+15.6%) |
+| epoll | web | 9,842 | 9,844 (+0.0%) | 9,929 (+0.9%) | 12,264 (+24.6%) |
+| epoll | yield | 306 | 306 (+0.0%) | 314 (+2.6%) | 432 (+41.1%) |
+| io_uring | channel | 1,449 | 1,449 (+0.0%) | 1,462 (+0.9%) | 1,723 (+18.9%) |
+| io_uring | file-read | 190 | 190 (+0.0%) | 201 (+5.9%) | 901 (+374.1%) |
+| io_uring | h2 | 27,115 | 27,117 (+0.0%) | 27,288 (+0.6%) | 31,065 (+14.6%) |
+| io_uring | h2-streams | 216,311 | 216,469 (+0.1%) | 216,876 (+0.3%) | 226,840 (+4.9%) |
+| io_uring | http1 | 6,493 | 6,496 (+0.0%) | 6,584 (+1.4%) | 8,494 (+30.8%) |
+| io_uring | http1-client | 18,034 | 18,039 (+0.0%) | 18,145 (+0.6%) | 20,766 (+15.1%) |
+| io_uring | https | 28,915 | 28,914 (-0.0%) | 29,053 (+0.5%) | 31,713 (+9.7%) |
+| io_uring | mysql-query | 13,045 | 13,045 (+0.0%) | 13,106 (+0.5%) | 15,078 (+15.6%) |
 | io_uring | oneshot | 278 | 278 (+0.0%) | 278 (+0.0%) | 278 (-0.0%) |
-| io_uring | postgres-query | 9,561 | 9,561 (+0.0%) | 9,620 (+0.6%) | 11,559 (+20.9%) |
-| io_uring | redis-get | 7,746 | 7,746 (-0.0%) | 7,826 (+1.0%) | 10,403 (+34.3%) |
-| io_uring | spawn | 1,085 | 1,085 (+0.0%) | 1,095 (+0.9%) | 1,349 (+24.3%) |
+| io_uring | postgres-query | 9,542 | 9,542 (+0.0%) | 9,603 (+0.6%) | 11,544 (+21.0%) |
+| io_uring | redis-get | 7,176 | 7,176 (+0.0%) | 7,264 (+1.2%) | 9,388 (+30.8%) |
+| io_uring | spawn | 1,085 | 1,085 (+0.0%) | 1,097 (+1.1%) | 1,351 (+24.5%) |
 | io_uring | tcp-echo | 3,208 | 3,208 (+0.0%) | 3,281 (+2.3%) | 4,870 (+51.8%) |
 | io_uring | timeout | 98 | 98 (+0.0%) | 101 (+3.1%) | 254 (+159.0%) |
 | io_uring | udp-echo | 3,721 | 3,721 (+0.0%) | 3,822 (+2.7%) | 5,235 (+40.7%) |
-| io_uring | web | 9,358 | 9,358 (-0.0%) | 9,426 (+0.7%) | 11,472 (+22.6%) |
-| io_uring | yield | 358 | 358 (+0.0%) | 364 (+1.7%) | 479 (+33.8%) |
+| io_uring | web | 9,022 | 9,020 (-0.0%) | 9,107 (+0.9%) | 11,019 (+22.1%) |
+| io_uring | yield | 358 | 358 (+0.0%) | 365 (+2.0%) | 480 (+34.1%) |
 
 ## Feature off
 
-Every row is within -0.02% to +0.07% of main (the largest is epoll http1, +5
-instructions on 7,652). Allocations and idle memory per connection are within
-0.06%. The hooks are `cfg`-gated, so the clock reads that now go through
+Every row is within -0.03% to +0.07% of main (the largest is io_uring
+h2-streams, +159 instructions on 216,311). Heap per idle connection is the
+same. Allocations per connection are within 0.33% (io_uring idle-http1, 3.03
+against 3.02). rss is within 0.8% (io_uring idle-h2), which is inside that
+row's run-to-run spread. The hooks are `cfg`-gated, so the clock reads that now go through
 `record::now` compile to `Instant::now` as before.
 
 ## Compiled in, not recording
@@ -80,20 +83,22 @@ tracing. A recording or replay switches a worker to that batch, so the untimed
 batch has no branch for it.
 
 What remains is a few instructions per operation: about 3 per clock read,
-flag or driver call. On cases that do real work this is at most 1.2%: http1,
-h2, https, the database clients, web, channel and spawn. It costs more on
+flag or driver call. On cases that do real work this is at most 1.4%:
++0.5% to +0.7% for h2, https and the database clients, +0.9% to +1.2% for
+web, channel, spawn and redis-get, and +1.3% to +1.4% for http1. Since #573
+made main's http1 cheaper, the same hooks are a larger share of it. It costs more on
 cases whose whole operation is a few hundred instructions:
 
 - file-read: +4.6% on epoll, +5.9% on io_uring (+11 instructions on 190 to
   242). Each read from the page cache passes the check, plus register spills
   around the cold call.
 - timeout: +3 instructions on 98 (+3.1%).
-- yield: +1.7% to +2.3%.
+- yield: +2.0% to +2.6%.
 - tcp-echo: +2.0% to +2.3%.
 - udp-echo: +2.4% to +2.7%.
 
-Idle memory per connection is unchanged: heap within 0.00% and rss within
-1.2%.
+Idle memory per connection is unchanged: heap within 0.02%, allocations
+the same or fewer, and rss within 2.4%.
 
 ## Recording
 
@@ -103,19 +108,19 @@ an event per poll, clock read and operation:
 - Cases that carry little data: +5% (h2-streams) to +52% (tcp-echo).
 - timeout: +159%. Each timer arm reads the clock, and each read becomes an
   event.
-- file-read: +274% on epoll, +369% on io_uring. Each 4 KiB read is copied a
+- file-read: +277% on epoll, +374% on io_uring. Each 4 KiB read is copied a
   second time into the recording.
 
 Allocations per operation grow by at most 0.4%, except epoll file-read (from
-0.016 to 0.079). Idle heap per connection grows by 0.4% to 2.4%, from the
-recorder's buffer. The file grows at about the rate of the data received plus
+0.016 to 0.079). Idle heap per connection grows by 0.4% to 2.4%, and rss by
+1.4% to 4.4%, from the recorder's buffer. The file grows at about the rate of the data received plus
 a few bytes per event. A writer thread writes it, so the worker never waits on
 the disk.
 
 ## What it costs, in short
 
 - The default build pays nothing.
-- A build with the feature that is not recording pays about 1% on real
+- A build with the feature that is not recording pays 0.5% to 1.4% on real
   request paths, and 2% to 6% on the smallest operations.
 - Recording costs 5% to 50% on request paths, and several times more on
   operations that copy data out of the page cache. Recording is meant to be
