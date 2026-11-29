@@ -16,6 +16,12 @@ libc = "0.2.172"
 rcgen = "0.13"
 rustls = { version = "0.23.33", default-features = false, features = ["ring", "std", "tls12"] }
 
+[features]
+# The database cases with the rows in a `giong::arena::Arena`
+# (`postgres-query-in`, `mysql-query-in`). Needs Rust 1.100, newer than the
+# compiler the baseline is measured with: bench/arena.sh builds it.
+arena = ["giong/allocator-api", "giong-postgres/allocator-api", "giong-mysql/allocator-api"]
+
 # The same settings as the libraries' own release builds, so the counts
 # measure what users ship.
 [profile.release]

@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use crate::error::{Error, ErrorKind};
 use crate::protocol::{ColumnDefRef, Reader, BINARY_COLLATION};
+use crate::store::{Buf, Store};
 use crate::types::{ColumnType, FromSql};
 
 const UNSIGNED_FLAG: u16 = 32;
@@ -92,16 +93,21 @@ pub(crate) struct ResultSet {
     columns: Rc<[Column]>,
     /// For each value, row by row: where it starts in `data` and its length,
     /// or -1 for `NULL`.
-    values: Vec<(u32, i32)>,
-    data: Vec<u8>,
+    values: Buf<(u32, i32)>,
+    data: Buf<u8>,
 }
 
 /// Collects rows as they arrive, up to a size limit.
-#[derive(Default)]
 pub(crate) struct RowsBuilder {
-    values: Vec<(u32, i32)>,
-    data: Vec<u8>,
+    values: Buf<(u32, i32)>,
+    data: Buf<u8>,
     pub(crate) overflow: bool,
+}
+
+impl Default for RowsBuilder {
+    fn default() -> Self {
+        Self::new_in(Store::global())
+    }
 }
 
 /// Finds the values in a binary row (`ProtocolBinary::ResultsetRow`):
@@ -148,6 +154,22 @@ pub(crate) fn binary_row(
 }
 
 impl RowsBuilder {
+    /// A builder whose buffers are allocated in `store`.
+    #[inline]
+    pub(crate) fn new_in(store: Store) -> Self {
+        RowsBuilder {
+            values: store.vec(),
+            data: store.vec(),
+            overflow: false,
+        }
+    }
+
+    /// The store the buffers are allocated in.
+    #[inline]
+    fn store(&self) -> Store {
+        Store::of(&self.data)
+    }
+
     /// Adds a binary row, or notes that the result outgrew `limit` bytes and
     /// drops what was collected.
     pub(crate) fn push(
@@ -184,8 +206,9 @@ impl RowsBuilder {
 
     pub(crate) fn set_overflow(&mut self) {
         self.overflow = true;
-        self.values = Vec::new();
-        self.data = Vec::new();
+        let store = self.store();
+        self.values = store.vec();
+        self.data = store.vec();
     }
 
     pub(crate) fn finish(self, columns: Rc<[Column]>) -> ResultSet {
@@ -198,12 +221,16 @@ impl RowsBuilder {
 }
 
 impl ResultSet {
-    pub(crate) fn into_rows(self) -> Vec<Row> {
-        let count = if self.columns.is_empty() {
+    fn count(&self) -> usize {
+        if self.columns.is_empty() {
             0
         } else {
             self.values.len() / self.columns.len()
-        };
+        }
+    }
+
+    pub(crate) fn into_rows(self) -> Vec<Row> {
+        let count = self.count();
         let set = Rc::new(self);
         (0..count)
             .map(|index| Row {
@@ -211,6 +238,21 @@ impl ResultSet {
                 index,
             })
             .collect()
+    }
+
+    /// [`into_rows`](Self::into_rows), with the list of rows in `arena`.
+    #[cfg(feature = "allocator-api")]
+    pub(crate) fn into_rows_in(self, arena: &giong::arena::Arena) -> Vec<Row, giong::arena::Arena> {
+        let count = self.count();
+        let set = Rc::new(self);
+        crate::store::list_in(
+            arena,
+            count,
+            (0..count).map(|index| Row {
+                set: set.clone(),
+                index,
+            }),
+        )
     }
 }
 
@@ -384,6 +426,33 @@ mod tests {
         }
         p.extend_from_slice(&[4, 0xEA, 0x07, 1, 31]);
         p
+    }
+
+    #[cfg(feature = "allocator-api")]
+    #[test]
+    fn rows_in_an_arena_read_as_the_others_do() {
+        let cols = columns();
+        let arena = giong::arena::Arena::new();
+        let mut b = RowsBuilder::new_in(Store::arena(&arena));
+        for i in 0..100 {
+            b.push(&row(i, Some("ana")), &cols, 1 << 20).unwrap();
+        }
+        b.push(&row(8, None), &cols, 1 << 20).unwrap();
+        let rows = b.finish(cols.clone()).into_rows_in(&arena);
+        drop(arena);
+        assert_eq!(rows.len(), 101);
+        for (i, r) in rows.iter().take(100).enumerate() {
+            assert_eq!(r.get::<u64>("id").unwrap(), i as u64);
+            assert_eq!(r.get::<&str>(1).unwrap(), "ana");
+        }
+        assert!(rows[100].is_null("name").unwrap());
+        // Over the limit: dropped.
+        let arena = giong::arena::Arena::new();
+        let mut b = RowsBuilder::new_in(Store::arena(&arena));
+        b.push(&row(1, Some("ana")), &cols, 40).unwrap();
+        b.push(&row(2, Some("ana")), &cols, 40).unwrap();
+        assert!(b.overflow);
+        assert!(b.finish(cols).into_rows_in(&arena).is_empty());
     }
 
     #[test]

@@ -137,7 +137,12 @@ fn main() {
             let warmup = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(500);
             // What an allocation costs must not depend on the heap's
             // state (see `alloc.rs`).
-            GLOBAL.fixed_cost();
+            // `GIONG_INSTR_GLIBC=1` keeps glibc's malloc instead, to see
+            // what allocations cost there (bench/arena.sh); not for the
+            // baseline.
+            if std::env::var_os("GIONG_INSTR_GLIBC").is_none() {
+                GLOBAL.fixed_cost();
+            }
             let meter = Meter {
                 name: case.name,
                 iterations,

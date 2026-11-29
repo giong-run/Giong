@@ -562,6 +562,24 @@ impl Pool {
         client.query_shared(sql, params, batch).await
     }
 
+    /// [`query`](Self::query), with the result in `arena`; see
+    /// [`Client::query_in`]. Built with the `allocator-api` feature (Rust
+    /// 1.100).
+    ///
+    /// Not cancel safe, like [`query`](Self::query).
+    #[cfg(feature = "allocator-api")]
+    pub async fn query_in(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        arena: &giong::arena::Arena,
+    ) -> Result<Vec<Row, giong::arena::Arena>, Error> {
+        refuse_on_shared(sql, false)?;
+        let client = self.shared().await?;
+        let batch = self.inner.config.batch_reads && is_select(sql);
+        client.query_shared_in(sql, params, batch, arena).await
+    }
+
     /// Runs a statement that returns exactly one row; see
     /// [`Client::query_one`]. Refuses the statements [`query`](Self::query)
     /// refuses.
