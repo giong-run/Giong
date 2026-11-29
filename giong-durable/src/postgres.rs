@@ -31,6 +31,8 @@ struct Writer {
 impl PgJournal {
     /// Creates the journal's table if it is missing. Run once, from any
     /// worker, before the journals are used.
+    ///
+    /// Cancel safe: `CREATE TABLE IF NOT EXISTS` either ran or did not.
     pub async fn migrate(pool: &Pool) -> Result<(), Error> {
         pool.batch_execute(&format!(
             "CREATE TABLE IF NOT EXISTS {TABLE} (
@@ -138,6 +140,11 @@ impl Run<PgJournal> {
     ///     Ok(sku)
     /// })).await?;
     /// ```
+    ///
+    /// Not cancel safe: if the future is dropped before the commit is sent,
+    /// the transaction rolls back and nothing is recorded; once the commit is
+    /// on its way, the step may have committed. Drop the `Run` too, and
+    /// continue from [`Durable::recover`](crate::Durable::recover).
     pub async fn tx_step<T, F>(&mut self, name: &str, f: F) -> Result<T, Error>
     where
         T: Value,

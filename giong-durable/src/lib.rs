@@ -142,6 +142,10 @@ impl<J: Journal> Durable<J> {
     /// Starts workflow `id` with `input`, once the start is durable.
     ///
     /// Prototype: a second start of the same id is not detected.
+    ///
+    /// Not cancel safe: if the future is dropped, the start may still become
+    /// durable (its batch commits anyway); the workflow then shows up in
+    /// [`recover`](Self::recover).
     pub async fn start<T: Value>(&self, id: WorkflowId, input: &T) -> Result<Run<J>, Error> {
         let mut data = Vec::new();
         input.encode(&mut data);
@@ -165,6 +169,8 @@ impl<J: Journal> Durable<J> {
 
     /// A `Run` for every unfinished workflow, to run again: its recorded
     /// steps replay from the journal.
+    ///
+    /// Cancel safe: it only reads the journal.
     pub async fn recover(&self) -> Result<Vec<Run<J>>, Error> {
         let mut runs = Vec::new();
         for entries in self.journal.unfinished().await? {
@@ -248,6 +254,10 @@ impl<J: Journal> Run<J> {
     /// The value is durable when this returns. If the process stops after
     /// `f`'s effects but before the record is durable, `f` runs again on
     /// recovery.
+    ///
+    /// Not cancel safe: if the future is dropped, `f` may have run and its
+    /// record may still become durable. Drop the `Run` too, and continue the
+    /// workflow from [`Durable::recover`], which knows whether it did.
     pub async fn step<T, F, Fut>(&mut self, name: &str, f: F) -> Result<T, Error>
     where
         T: Value,
@@ -277,6 +287,10 @@ impl<J: Journal> Run<J> {
     }
 
     /// Records the workflow's output; after this it is not recovered again.
+    ///
+    /// Not cancel safe: if the future is dropped, the output may or may not
+    /// become durable; if it does not, the workflow is recovered again and
+    /// its steps replay.
     pub async fn finish<T: Value>(self, output: T) -> Result<T, Error> {
         let mut data = Vec::new();
         output.encode(&mut data);
