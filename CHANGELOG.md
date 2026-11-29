@@ -27,7 +27,14 @@ rows in it: 3 allocations fewer per query and 2.5% fewer instructions with glibc
 with a cheap allocator), and no smaller memory. The future of `TcpStream::connect` by name is
 about 20 times smaller (5,624 to 288 bytes), with the same instructions per connect. The
 HTTP/2 frame code is proven against Vest-generated formats to round-trip and never panic or
-read past a slice, with byte-identical machine code. No API is removed or changed.
+read past a slice, with byte-identical machine code. A worker now reads the clock once when it
+wakes and fires its timers by that reading: HTTP/1.1 requests take about 5% fewer instructions,
+giong-web routes 3.5% and giong-redis commands 7%, with every timer firing when it did before.
+Capability grants arrive behind the new `unstable-grants` feature (off by default and compiled
+out without it): `Scope::grant` limits which hosts, addresses, directories, programs and
+secrets a task and its children may reach, refusing with `GIONG-E0053` and `GIONG-E0054`, for
+112 to 286 more instructions per checked connect or open inside a grant, and none without the
+feature. No API is removed or changed.
 
 ## [1.6.1] - 2026-11-29
 
