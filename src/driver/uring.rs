@@ -251,6 +251,9 @@ struct Multi {
     /// Armed as a multishot stream receive, which takes data for as long as
     /// the pool has buffers (not a single-buffer one).
     multishot: bool,
+    /// Armed as a multishot stream receive that takes buffer bundles
+    /// ([`IoUringFeature::RecvBundles`]).
+    bundle: bool,
     /// The owner is gone; release whatever still arrives.
     orphan: bool,
     /// The turn of the park that submits the receive, for a single-shot
@@ -402,12 +405,28 @@ pub(crate) struct Uring {
     link_next: usize,
     /// [`IoUringFeature::LinkedDeadlines`] is in use.
     link_deadlines: bool,
+    /// The kernel can take stream receives as bundles the way giong reads
+    /// them (see [`has_recv_bundles`]).
+    bundles_supported: bool,
+    /// [`IoUringFeature::RecvBundles`] is in use: asked for, and supported.
+    recv_bundles: bool,
     wake_fd: RawFd,
     /// Owns `wake_fd`; other threads ring it through [`Uring::waker`].
     wake: std::sync::Arc<crate::sys::Bell>,
     wake_buf: Box<u64>,
     wake_armed: bool,
     closing: bool,
+}
+
+/// `true` if stream receives can take buffer bundles from the packed ring
+/// the way giong reads them: the kernel has `IORING_RECVSEND_BUNDLE` (6.10)
+/// and commits a packed ring's buffers on every path of a bundle, retries
+/// included, which it does from Linux 6.18 ("io_uring/net: commit partial
+/// buffers on retry"; earlier kernels could leave the ring and giong's count
+/// of it apart). A probe cannot see the second, hence the version.
+fn has_recv_bundles(ring: &IoUring) -> bool {
+    ring.params().is_feature_recvsend_bundle()
+        && kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 18))
 }
 
 /// The io_uring setup tiers, best first. `build_ring` starts at the first tier
@@ -1242,6 +1261,9 @@ impl Uring {
         if link_deadlines {
             features.push(IoUringFeature::LinkedDeadlines);
         }
+        let bundles_supported = features.contains(&IoUringFeature::PackedBuffers)
+            && super::feature_enabled(IoUringFeature::RecvBundles)
+            && has_recv_bundles(&ring);
         let recv_limit = recv_backlog_limit(&pool);
         let recv_mode = RecvMode::from_env();
         // Linux 6.0 refuses a destination address on `IORING_OP_SEND` with
@@ -1283,6 +1305,8 @@ impl Uring {
             link_ts: Box::new([]),
             link_next: 0,
             link_deadlines,
+            bundles_supported,
+            recv_bundles: false,
             wake_fd: wake.read_fd(),
             wake,
             wake_buf: Box::new(0),
@@ -1448,6 +1472,20 @@ impl Uring {
 
     // ------------------------------------------------------------- multishot
 
+    /// Turns [`IoUringFeature::RecvBundles`] on where the kernel supports
+    /// it: asked for with `enable` (`Builder::recv_bundles`) or by
+    /// `GIONG_IO_URING_ON`. Called once, before the first receive; `true` if
+    /// bundles are now in use.
+    pub(crate) fn set_recv_bundles(&mut self, enable: bool) -> bool {
+        let on = self.bundles_supported
+            && (enable || super::feature_forced_on(IoUringFeature::RecvBundles));
+        if on && !self.recv_bundles {
+            self.features.push(IoUringFeature::RecvBundles);
+        }
+        self.recv_bundles = on;
+        on
+    }
+
     pub(crate) fn new_multi(&mut self, kind: MultiKind) -> usize {
         self.ops.insert(OpState::Multi(Multi {
             kind,
@@ -1458,6 +1496,7 @@ impl Uring {
             armed: false,
             pausing: false,
             multishot: false,
+            bundle: false,
             orphan: false,
             armed_turn: 0,
         }))
@@ -1505,6 +1544,9 @@ impl Uring {
         if matches!(io, MultiIo::Recv { .. }) {
             self.recv_counts[usize::from(!multishot)] += 1;
         }
+        // Bundles only from the packed ring: on the ring of whole buffers,
+        // a bundle the kernel retried cannot be told apart from one buffer.
+        let bundle = multishot && self.recv_bundles && stream_ring == RingId::Packed;
         let (sqe, ring) = match io {
             MultiIo::Accept { fd } => (
                 opcode::AcceptMulti::new(types::Fd(fd))
@@ -1530,6 +1572,10 @@ impl Uring {
                     .flags(squeue::Flags::BUFFER_SELECT),
                 RingId::Whole,
             ),
+            MultiIo::Recv { fd, once: false } if bundle => (
+                opcode::RecvMultiBundle::new(types::Fd(fd), stream_ring.group()).build(),
+                stream_ring,
+            ),
             MultiIo::Recv { fd, once: false } => (
                 opcode::RecvMulti::new(types::Fd(fd), stream_ring.group()).build(),
                 stream_ring,
@@ -1547,6 +1593,7 @@ impl Uring {
                 m.multishot = multishot;
                 // Submitted by the next park, which counts one turn more.
                 m.armed_turn = self.turn.wrapping_add(1);
+                m.bundle = bundle;
             }
             _ => panic!("giong: arming an invalid multishot operation"),
         }
@@ -1602,6 +1649,19 @@ impl Uring {
                 .build()
                 .user_data(UD_IGNORE),
         );
+    }
+
+    /// [`restart_multi`](Self::restart_multi) for a receive bundle, at once,
+    /// whatever it holds. A bundle takes everything the socket has in one
+    /// completion, so a stream that turns to `recv_into` for a large body
+    /// would otherwise get the rest of it, and every later body, through
+    /// the pool and copy it out (64 KiB uploads: -10% requests per second).
+    /// After the stop the stream's next receive takes one buffer, like any
+    /// stream that has used `recv_into`.
+    pub(crate) fn stop_bundle(&mut self, key: usize) {
+        if matches!(self.ops.get(key), Some(OpState::Multi(m)) if m.bundle) {
+            self.restart_multi(key);
+        }
     }
 
     /// Puts `data` back at the front of multishot receive `key`'s queue: the
@@ -2150,6 +2210,14 @@ impl Uring {
                 break;
             }
             for &(user_data, res, flags) in batch.iter() {
+                // Out of the way of `dispatch`: a bundle's completion becomes
+                // the completion of its last piece, after the pieces before
+                // it are queued.
+                let (res, flags) = if self.recv_bundles {
+                    self.unbundle(user_data, res, flags)
+                } else {
+                    (res, flags)
+                };
                 self.dispatch(user_data, res, flags);
             }
             if !self.to_pause.is_empty() {
@@ -2184,6 +2252,73 @@ impl Uring {
         }
         to_pause.clear();
         self.to_pause = to_pause;
+    }
+
+    /// With [`IoUringFeature::RecvBundles`]: turns the completion of a
+    /// receive bundle into the completion of its last piece, as a single
+    /// receive into that buffer would have posted it (its bytes, its buffer,
+    /// `IORING_CQE_F_BUF_MORE` if the buffer has room left), after queueing
+    /// the pieces before it on the receive. [`dispatch`](Self::dispatch)
+    /// then deals with that last piece as with any other. Other completions
+    /// pass through unchanged. Out of line, so that `dispatch` stays as it
+    /// was.
+    ///
+    /// The leading pieces follow the rule `dispatch` applies to every piece:
+    /// while the reader is behind (its oldest piece came in an earlier turn)
+    /// and the pool is low, they go to the heap instead of holding pool
+    /// buffers. A bundle can take up to 256 buffers.
+    #[inline(never)]
+    fn unbundle(&mut self, user_data: u64, res: i32, flags: u32) -> (i32, u32) {
+        if res <= 0 || user_data >= UD_LINK {
+            return (res, flags);
+        }
+        let Some(bid) = cqueue::buffer_select(flags) else {
+            return (res, flags);
+        };
+        let Some(OpState::Multi(m)) = self.ops.get_mut(user_data as usize) else {
+            return (res, flags);
+        };
+        if !m.bundle {
+            return (res, flags);
+        }
+        let turn = self.turn;
+        let pool = &self.pool;
+        // Whether leading pieces go to the heap: worked out at the first
+        // one, since most bundles (small messages) have none.
+        let mut to_heap = None;
+        let (last_bid, last_len, room_left) = pool.received_bundle(bid, res, |bid, off, len| {
+            let to_heap = *to_heap.get_or_insert_with(|| {
+                matches!(
+                    m.queue.front(),
+                    Some(Queued::Piece { turn: t, .. }) if *t != turn
+                ) && pool.free() * 4 < pool.count() as usize
+            });
+            if m.orphan {
+                pool.release(bid);
+            } else if to_heap {
+                m.queue
+                    .push_back(Queued::Heap(pool.copy_out(bid, off, len)));
+                pool.release(bid);
+                self.recv_copied += u64::from(len);
+                self.heap_queued += len as usize;
+            } else {
+                m.queue.push_back(Queued::Piece {
+                    bid,
+                    off,
+                    len,
+                    turn,
+                });
+                self.pooled_queued += 1;
+            }
+        });
+        // The buffer id sits in the upper 16 bits (`IORING_CQE_BUFFER_SHIFT`).
+        let mut flags = (flags & 0xffff) | (u32::from(last_bid) << 16);
+        if room_left {
+            flags |= F_BUF_MORE;
+        } else {
+            flags &= !F_BUF_MORE;
+        }
+        (last_len as i32, flags)
     }
 
     fn dispatch(&mut self, user_data: u64, res: i32, flags: u32) {

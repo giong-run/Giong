@@ -52,9 +52,10 @@ RUNTIMES = {
     # name: (crate dir, binary, port, extra environment)
     "giong": ("giong", "bench-giong", 3006, {}),
     "giong-epoll": ("giong", "bench-giong", 3006, {"GIONG_DRIVER": "epoll"}),
-    # Stream receives always multishot, as before 1.6.2: the reference for
-    # the adaptive receive (bench/results/adaptive-recv).
+    # Stream receives always multishot, as in 1.6.2 and earlier: the
+    # reference for the adaptive receive (bench/results/adaptive-recv).
     "giong-multishot": ("giong", "bench-giong", 3006, {"GIONG_RECV_MODE": "multishot"}),
+    "giong-bundles": ("giong", "bench-giong", 3006, {"GIONG_IO_URING_ON": "recv-bundles"}),
     "tokio": ("tokio-raw", "bench-tokio-raw", 3005, {}),
     "monoio": ("monoio", "bench-monoio", 3007, {}),
     "glommio": ("glommio", "bench-glommio", 3008, {}),
@@ -493,7 +494,7 @@ class Lab:
                     continue
                 g = stats["giong"][metric][0]
                 others = [(stats[rt][metric][0], rt) for rt in rts
-                          if rt not in ("giong", "giong-epoll") and stats[rt].get(metric)]
+                          if rt not in ("giong", "giong-epoll", "giong-bundles") and stats[rt].get(metric)]
                 if others:
                     o, ort = (max if higher else min)(others)
                     ratio = g / o if o else float("inf")

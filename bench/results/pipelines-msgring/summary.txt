@@ -1,0 +1,14 @@
+MSG_RING wakes vs eventfd, cloud VM 4 vCPU, Linux 6.18.44, 2026-11-29.
+
+raw-mechanism.txt (raw-mechanism.rs, 7 interleaved rounds of 200,000 round trips):
+  eventfd   median cpu 23.88 us/round trip (22.96-27.42), latency 28.12 us
+  msgring2  median cpu 21.77 us (21.26-23.66), latency 26.79 us   (MSG_RING submitted at once)
+  msgring1  median cpu 21.39 us (20.41-23.68), latency 26.79 us   (MSG_RING submitted with the wait)
+
+ping-ab.csv (bench/pipelines `ping 200000`, prototype.patch on main, GIONG_MSG_RING=1 for msgring,
+10 interleaved rounds; columns: case,variant,n,secs,cpu_us_per_round_trip,...):
+  default   median cpu 25.00 us (23.95-26.66), round trip 28358 ns, p99 61116 ns
+  msgring   median cpu 23.67 us (22.96-25.68), round trip 27491 ns, p99 60147 ns
+
+strace -f -c, ping 20000: default 20681 io_uring_enter + 20667 write; msgring 41030 io_uring_enter + 8 write.
+Verdict: not kept (gain within spread on its best case, HTTP neutral per the old draft).

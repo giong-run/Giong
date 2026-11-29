@@ -1,6 +1,6 @@
 [package]
 name = "giong-mcp"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2021"
 rust-version = "1.80"
 description = "An MCP server that lets AI agents look inside a running giong service: workers, tasks, pools, profiles"
@@ -13,18 +13,21 @@ categories = ["development-tools::debugging", "asynchronous", "network-programmi
 exclude = ["fuzz/"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.1" }
-giong-http = { path = "../giong-http", version = "1.6.1" }
+giong = { path = "..", version = "1.6.2" }
+giong-http = { path = "../giong-http", version = "1.6.2" }
 # JSON-RPC messages. Already in the workspace through giong-web's `serde`
 # feature.
 serde_json = "1"
 # The `routes` tool: the routes of the giong-web apps the workers serve.
-giong-web = { path = "../giong-web", version = "1.6.1", optional = true }
+giong-web = { path = "../giong-web", version = "1.6.2", optional = true }
 
 [features]
 # The `routes` tool, which lists the routes of the giong-web apps the
 # service's workers serve (`giong_web::RouteList::live`).
 web = ["dep:giong-web"]
+# The `grants` tool, which lists the capability grants alive in the process
+# and their latest refusals (giong's `unstable-grants`). Off by default.
+unstable-grants = ["giong/unstable-grants"]
 
 # `proc_pidinfo`, for the process figures that Linux has in /proc.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -44,8 +47,8 @@ windows-sys = { version = "0.61", features = [
 socket2 = "0.6"
 
 [dev-dependencies]
-giong-http = { path = "../giong-http", version = "1.6.1", features = ["client"] }
-giong-web = { path = "../giong-web", version = "1.6.1" }
+giong-http = { path = "../giong-http", version = "1.6.2", features = ["client"] }
+giong-web = { path = "../giong-web", version = "1.6.2" }
 
 # Unix sockets made outside giong-mcp in the tests: Windows' standard
 # library has none.

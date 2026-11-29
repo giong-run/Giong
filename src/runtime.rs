@@ -405,6 +405,7 @@ struct Config {
     buf_size: usize,
     shutdown_grace: Duration,
     precise_timers: bool,
+    recv_bundles: bool,
     /// See [`Builder::sandbox`].
     sandbox: Option<crate::sandbox::Sandbox>,
 }
@@ -476,8 +477,16 @@ pub(crate) struct Worker {
     /// `sends` may hold datagrams: read on every turn instead of borrowing it.
     pub(crate) sends_waiting: Cell<bool>,
     pub(crate) timers: RefCell<Timers>,
-    /// The time read in this turn of the loop, if any (see [`Worker::clock`]).
-    now: Cell<Option<Instant>>,
+    /// The time read in this turn of the loop, on
+    /// [`clock_ns`](crate::observe::clock_ns); 0 if not read yet (see
+    /// [`Worker::clock_ns`]).
+    now_ns: Cell<u64>,
+    /// The last `now_ns` asked for as an `Instant`, and that `Instant` (see
+    /// [`Worker::clock`]).
+    now: Cell<(u64, Instant)>,
+    /// Where the timer wheel started, as an `Instant` and on `clock_ns`:
+    /// turns `now_ns` into an `Instant`.
+    epoch: (Instant, u64),
     /// Tasks polled since the event loop last looked for I/O.
     polled_since_io: Cell<usize>,
     pub(crate) pool: Rc<BufPool>,
@@ -621,7 +630,7 @@ impl Worker {
     fn new(index: usize, rt: Arc<RuntimeShared>, cfg: &Config) -> io::Result<Rc<Self>> {
         let shared = rt.workers[index].clone();
         let pool = BufPool::new(cfg.buf_count, cfg.buf_size)?;
-        let (mut driver, choice, ring_lines) = Driver::new(
+        let (mut driver, mut choice, ring_lines) = Driver::new(
             cfg.driver,
             cfg.chosen_by,
             cfg.ring_entries,
@@ -641,12 +650,19 @@ impl Worker {
             let _ = shared.sandbox.set(crate::sandbox::finish(s, ring, thread)?);
         }
         driver.set_precise_timers(cfg.precise_timers);
+        if driver.set_recv_bundles(cfg.recv_bundles) {
+            choice
+                .io_uring_features
+                .push(crate::IoUringFeature::RecvBundles);
+        }
         // A worker instance is built once, so the slots are always empty
         // here.
         let _ = shared.wake.set(driver.waker());
         shared.counters.set_driver(driver.kind());
         // A worker instance is built once, so the slot is always empty here.
         let _ = shared.driver_choice.set(choice);
+        let timers = Timers::new();
+        let epoch = timers.epoch();
         let worker = Rc::new(Self {
             index,
             shared,
@@ -660,8 +676,10 @@ impl Worker {
             spare_wakers: RefCell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
             sends_waiting: Cell::new(false),
-            timers: RefCell::new(Timers::new()),
-            now: Cell::new(None),
+            timers: RefCell::new(timers),
+            now_ns: Cell::new(0),
+            now: Cell::new((0, epoch.0)),
+            epoch,
             polled_since_io: Cell::new(0),
             pool,
             next_task_uid: Cell::new(1),
@@ -888,14 +906,15 @@ impl Worker {
                 }
             }
 
-            let wait = match self.timers.borrow().next_deadline() {
+            let wait = match self.timers.borrow().next_deadline_ns() {
                 None => Park::Wait(None),
                 Some(deadline) => {
-                    let now = Instant::now();
+                    // On the timers' own clock: no conversion to `Instant`.
+                    let now = crate::observe::clock_ns();
                     if deadline <= now {
                         Park::Poll
                     } else {
-                        Park::Wait(Some(deadline - now))
+                        Park::Wait(Some(Duration::from_nanos(deadline - now)))
                     }
                 }
             };
@@ -921,12 +940,17 @@ impl Worker {
             self.polled_since_io.set(0);
             self.shared.bell.unpark();
             if sleeps {
-                self.shared.counters.woke();
+                // The reading that ends the sleep is the clock of the turn
+                // that starts: the timers fire by it, with no second read.
+                let now = self.shared.counters.woke();
+                // Buffers of cancelled operations: dropped outside the
+                // driver borrow.
+                bury(graveyard);
+                self.fire_timers_at(now);
+            } else {
+                bury(graveyard);
+                self.fire_timers();
             }
-            // Buffers of cancelled operations: dropped outside the driver borrow.
-            bury(graveyard);
-
-            self.fire_timers();
         }
     }
 
@@ -1247,13 +1271,35 @@ impl Worker {
     /// The current time, read at most once per turn of the event loop: the
     /// first timer polled in a turn reads the clock and the others reuse it.
     pub(crate) fn clock(&self) -> Instant {
+        let ns = self.clock_ns();
         match self.now.get() {
-            Some(now) => now,
-            None => {
-                let now = Instant::now();
-                self.now.set(Some(now));
+            (seen, now) if seen == ns => now,
+            _ => self.instant_at(ns),
+        }
+    }
+
+    /// `ns`, the clock of the turn, as an `Instant`, kept for the next
+    /// [`clock`](Self::clock) of the turn. The same clock, counted from
+    /// where the timer wheel started, so never later than the reading
+    /// itself (see `Timers::start_ns`).
+    #[inline(never)]
+    fn instant_at(&self, ns: u64) -> Instant {
+        let (start, start_ns) = self.epoch;
+        let now = start + Duration::from_nanos(ns.saturating_sub(start_ns));
+        self.now.set((ns, now));
+        now
+    }
+
+    /// The clock of this turn on [`clock_ns`](crate::observe::clock_ns),
+    /// read at most once per turn, as [`clock`](Self::clock).
+    fn clock_ns(&self) -> u64 {
+        match self.now_ns.get() {
+            0 => {
+                let now = crate::observe::clock_ns();
+                self.now_ns.set(now);
                 now
             }
+            now => now,
         }
     }
 
@@ -1264,9 +1310,15 @@ impl Worker {
     }
 
     /// Reads the clock again and keeps the new time for the rest of the turn.
+    /// A real `Instant::now`, not one made from a nanosecond reading: a
+    /// deadline taken from `Instant::now` earlier in the turn (a zero
+    /// timeout) must have passed by it, and a made one lags the real time by
+    /// the moment between the wheel's two start readings. The timers keep
+    /// firing by the turn's nanosecond reading, which is no later.
     pub(crate) fn refresh_clock(&self) -> Instant {
+        let ns = self.clock_ns();
         let now = Instant::now();
-        self.now.set(Some(now));
+        self.now.set((ns, now));
         now
     }
 
@@ -1275,7 +1327,17 @@ impl Worker {
     #[inline]
     fn fire_timers(&self) {
         // Time has passed in the kernel: the next read is a fresh one.
-        self.now.set(None);
+        self.now_ns.set(0);
+        if self.timers.borrow().len() != 0 {
+            self.fire_timers_now();
+        }
+    }
+
+    /// [`fire_timers`](Self::fire_timers) with the clock already read for
+    /// the new turn: `now`, on [`clock_ns`](crate::observe::clock_ns).
+    #[inline]
+    fn fire_timers_at(&self, now: u64) {
+        self.now_ns.set(now);
         if self.timers.borrow().len() != 0 {
             self.fire_timers_now();
         }
@@ -1283,7 +1345,7 @@ impl Worker {
 
     #[inline(never)]
     fn fire_timers_now(&self) {
-        let expired = self.timers.borrow_mut().expired(self.clock());
+        let expired = self.timers.borrow_mut().expired_ns(self.clock_ns());
         for waker in expired {
             waker.wake();
         }
@@ -1355,6 +1417,7 @@ pub struct Builder {
     compute_backlog: Option<usize>,
     open_files: bool,
     precise_timers: bool,
+    recv_bundles: bool,
     sandbox: Option<crate::sandbox::Sandbox>,
     /// Makes this worker panic before it reports that it started. A field
     /// of the builder, not a static, so that the runtimes of other tests
@@ -1390,6 +1453,7 @@ impl Builder {
             compute_backlog: None,
             open_files: true,
             precise_timers: false,
+            recv_bundles: false,
             sandbox: None,
             #[cfg(test)]
             panic_on_start: None,
@@ -1524,6 +1588,30 @@ impl Builder {
     /// the option.
     pub fn precise_timers(mut self, enable: bool) -> Self {
         self.precise_timers = enable;
+        self
+    }
+
+    /// Let stream receives take several pool buffers in one completion
+    /// where the kernel can (default: `false`):
+    /// [`IoUringFeature::RecvBundles`](crate::IoUringFeature::RecvBundles),
+    /// io_uring on Linux 6.18 and newer with packed buffers. A stream
+    /// that brings more than one buffer's worth at a time then costs
+    /// one pass through the socket and one completion instead of one
+    /// per buffer; `recv` still hands out one buffer at a time, and
+    /// `recv_into` stops the bundle so that a large body goes straight
+    /// into its buffer. Measured on a cloud VM (`bench/pipelines`,
+    /// `bench/results/pipelines-bundles`): 8 bulk streams into one
+    /// worker moved 2.9 times as many bytes per second with 61% less
+    /// CPU per GiB, 64 streams 2.4 times with 51% less; one stream
+    /// stayed level, and HTTP uploads of 16 and 64 KiB came within 2%.
+    /// The cost is on small messages: a TCP echo runs about 6% more
+    /// instructions per round trip and an HTTP/1 request 3% more. Turn
+    /// it on for services that receive in bulk (uploads, proxies,
+    /// replication, media). Other kernels, drivers and systems ignore
+    /// it; [`driver_choice`](crate::driver_choice) lists the feature where it is in
+    /// use, and `GIONG_IO_URING_OFF=recv-bundles` turns it off again.
+    pub fn recv_bundles(mut self, enable: bool) -> Self {
+        self.recv_bundles = enable;
         self
     }
 
@@ -1703,6 +1791,7 @@ impl Builder {
             buf_size: self.buf_size,
             shutdown_grace: self.shutdown_grace,
             precise_timers: self.precise_timers,
+            recv_bundles: self.recv_bundles,
             sandbox: match self.sandbox {
                 Some(s) => Some(s),
                 None => crate::sandbox::from_env()?,

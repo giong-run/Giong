@@ -428,6 +428,12 @@ impl Resolver {
     ///
     /// Cancel safe: it changes nothing; a dropped lookup closes its sockets.
     pub async fn lookup_ip(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        // Under a capability grant: boxed, so that this future stays the
+        // size it is without the feature.
+        #[cfg(feature = "unstable-grants")]
+        if crate::grant::active() {
+            return Box::pin(self.lookup_ip_granted(host)).await;
+        }
         let host = host
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
@@ -471,11 +477,26 @@ impl Resolver {
             inner: &self.inner,
             key: &key,
         };
-        let result = self.resolve(host, &key).await;
+        // Boxed: the queries' state is kilobytes, and kept inline it would
+        // make every lookup's future (and every connect's by name) that
+        // large, in every task that connects. Only a lookup that goes to the
+        // network allocates it; one allocation is nothing next to a query.
+        let result = Box::pin(self.resolve(host, &key)).await;
         for waiter in flight.land() {
             let _ = waiter.send(copy_result(&result));
         }
         result
+    }
+
+    /// [`lookup_ip`](Self::lookup_ip) under a capability grant: the name is
+    /// checked first, the lookup itself (its queries to the name servers)
+    /// runs outside the grant, and the addresses go through
+    /// `grant::admit_resolved` (special addresses, the resolution set).
+    #[cfg(feature = "unstable-grants")]
+    async fn lookup_ip_granted(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        crate::grant::check(&crate::grant::Effect::Resolve { host, port: None })?;
+        let ips = crate::grant::Suspended(self.lookup_ip(host)).await?;
+        crate::grant::admit_resolved(host, None, ips, true)
     }
 
     /// Asks the servers for `host`'s candidate names in turn, and caches

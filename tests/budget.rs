@@ -414,23 +414,22 @@ fn compute_weight_shares_the_lane() {
     rt.run(|_| async {
         let a = Budget::new("a", Limits::new().compute_weight(3));
         let b = Budget::new("b", Limits::new());
+        // Each job's name and how long it ran, in the order they ended.
         let done = Arc::new(Mutex::new(Vec::new()));
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         // Hold the only thread while both queues fill.
         let gate = giong::spawn_compute(move || gate_rx.recv().ok());
         sleep(Duration::from_millis(10)).await;
         let mut jobs = Vec::new();
-        for i in 0..12 {
+        for _ in 0..12 {
             for (name, budget) in [("a", &a), ("b", &b)] {
                 let done = done.clone();
                 jobs.push(
                     budget
                         .spawn_compute(move || {
-                            // Sleeps rather than spins: the lane charges wall
-                            // time, which a busy machine would stretch for
-                            // spinning jobs unevenly.
+                            let start = Instant::now();
                             std::thread::sleep(Duration::from_millis(2));
-                            done.lock().unwrap().push((name, i));
+                            done.lock().unwrap().push((name, start.elapsed()));
                         })
                         .await,
                 );
@@ -441,11 +440,44 @@ fn compute_weight_shares_the_lane() {
         for j in jobs {
             j.await.unwrap();
         }
+        // The lane charges each job the time it ran, so the order follows
+        // the times, which a loaded runner stretches unevenly (on macOS a
+        // 2 ms sleep on the lane's low-priority thread can take several
+        // times that): what holds whatever they are is that while both
+        // budgets have jobs queued, the time each has used over its weight
+        // differs by at most one job's time. A lane that ignored weights
+        // would give each the same time, and `a` a third of what it is owed.
         let done = done.lock().unwrap();
-        let first: Vec<_> = done.iter().take(12).map(|(n, _)| *n).collect();
-        let a_first = first.iter().filter(|n| **n == "a").count();
-        // Weight 3 to 1: about 9 of the first 12.
-        assert!((7..=11).contains(&a_first), "{first:?}");
+        let (mut used_a, mut used_b) = (Duration::ZERO, Duration::ZERO);
+        let (mut ran_a, mut ran_b) = (0, 0);
+        let longest = done.iter().map(|(_, took)| *took).max().unwrap();
+        // The lane times a job from just before it to just after it, a
+        // little more than the job sees: as much again leaves room for that
+        // on a runner that stalls threads.
+        let slack = longest;
+        for (name, took) in done.iter() {
+            if *name == "a" {
+                used_a += *took;
+                ran_a += 1;
+            } else {
+                used_b += *took;
+                ran_b += 1;
+            }
+            if ran_a == 12 || ran_b == 12 {
+                break;
+            }
+            let gap = (used_a / 3).abs_diff(used_b);
+            assert!(
+                gap <= longest + slack,
+                "{gap:?} after {ran_a} a, {ran_b} b: {done:?}"
+            );
+        }
+        // With jobs that took about the same, `a` ran about 9 of the first 12.
+        let first = done.iter().take(12).filter(|(n, _)| *n == "a").count();
+        let shortest = done.iter().map(|(_, took)| *took).min().unwrap();
+        if longest <= shortest * 3 / 2 {
+            assert!((7..=11).contains(&first), "{done:?}");
+        }
     })
     .unwrap();
 }

@@ -30,10 +30,14 @@ fn other_unix_listener(path: &std::path::Path) -> socket2::Socket {
     sock
 }
 
-/// A blocking connection to the Unix socket `path`.
+/// A blocking connection to the Unix socket `path`, whose reads give up
+/// after 30 s: a server that never answers fails the test instead of
+/// hanging it.
 #[cfg(unix)]
 fn unix_connect(path: &std::path::Path) -> std::os::unix::net::UnixStream {
-    std::os::unix::net::UnixStream::connect(path).unwrap()
+    let s = std::os::unix::net::UnixStream::connect(path).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s
 }
 
 #[cfg(windows)]
@@ -41,7 +45,33 @@ fn unix_connect(path: &std::path::Path) -> socket2::Socket {
     let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
     sock.connect(&socket2::SockAddr::unix(path).unwrap())
         .unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
     sock
+}
+
+/// Runs `test` on a thread of its own and fails, naming the step it was
+/// on, if it has not finished within `limit`: a hang then fails this test
+/// in a minute instead of holding the CI job until its timeout. `test`
+/// names each step by calling the function it is given.
+fn within(limit: Duration, test: impl FnOnce(&dyn Fn(&'static str)) + Send + 'static) {
+    let step = std::sync::Arc::new(std::sync::Mutex::new("start"));
+    let (done, finished) = mpsc::channel();
+    let at = step.clone();
+    thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test(&|name| *at.lock().unwrap() = name)
+        }));
+        let _ = done.send(result);
+    });
+    match finished.recv_timeout(limit) {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!(
+            "the test was still at step `{}` after {limit:?}",
+            step.lock().unwrap()
+        ),
+    }
 }
 
 /// A server on the Unix socket `path` without a token: allowed on Unix,
@@ -280,6 +310,9 @@ fn initialize_and_list_the_tools() {
             "profile",
             "slow_requests",
         ];
+        if cfg!(feature = "unstable-grants") {
+            expected.push("grants");
+        }
         if cfg!(feature = "web") {
             expected.push("routes");
         }
@@ -614,6 +647,14 @@ fn only_local_callers_and_proper_requests_are_answered() {
 
 #[test]
 fn it_listens_on_loopback_or_a_unix_socket_only() {
+    // It hung once on windows-2025 for 34 minutes (#597).
+    within(
+        Duration::from_secs(60),
+        listens_on_loopback_or_a_unix_socket_only,
+    );
+}
+
+fn listens_on_loopback_or_a_unix_socket_only(step: &dyn Fn(&'static str)) {
     let rt = giong::Builder::new().workers(1).build().unwrap();
     let handle = rt.handle();
     let err = Config::tcp("0.0.0.0:0").start(&handle).unwrap_err();
@@ -625,7 +666,9 @@ fn it_listens_on_loopback_or_a_unix_socket_only() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mcp.sock");
     // A stale socket file, as a killed process leaves behind.
+    step("bind a stale socket");
     drop(other_unix_listener(&path));
+    step("start over the stale socket");
     let server = unix_config(&path).start(&handle).unwrap();
     assert_eq!(server.local_addr(), None);
     assert_eq!(server.unix_path(), Some(path.as_path()));
@@ -638,7 +681,9 @@ fn it_listens_on_loopback_or_a_unix_socket_only() {
     }
     // No temporary name is left behind.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    step("connect");
     let mut s = unix_connect(&path);
+    step("send the request");
     let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
     write!(
         s,
@@ -646,10 +691,12 @@ fn it_listens_on_loopback_or_a_unix_socket_only() {
         body.len()
     )
     .unwrap();
+    step("read the answer");
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
     assert!(out.contains(r#""id":7"#), "{out}");
+    step("stop");
     server.stop();
     assert!(!path.exists(), "the socket file is removed on stop");
     let _ = std::fs::remove_dir(&dir);
@@ -942,6 +989,69 @@ fn a_panicking_source_is_not_a_stopped_worker() {
     });
 }
 
+/// The `grants` tool lists the grants alive, their rules and counts, and
+/// the refusals they journaled, without taking them from the journal.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn grants_lists_live_grants_and_their_refusals() {
+    use giong::grant::Grant;
+    with_service(open(), |addr, _| {
+        let g = Grant::builder("mcp-test-tool")
+            .connect("api.example.com:443")
+            .build()
+            .unwrap();
+        let kept = g.clone();
+        giong::block_on(async move {
+            giong::task::Scope::new()
+                .grant(g)
+                .run(async {
+                    let e = giong::net::TcpStream::connect("blocked.example.net:80")
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        giong::error::code(&e),
+                        Some(giong::error::Code::GrantDenied)
+                    );
+                    Ok::<_, std::io::Error>(())
+                })
+                .await
+                .unwrap();
+        });
+        for _ in 0..2 {
+            let r = tool(addr, "grants", json!({ "limit": 10 }));
+            let grant = r["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["label"] == "mcp-test-tool")
+                .unwrap_or_else(|| panic!("the live grant: {r}"));
+            assert_eq!(grant["rules"], json!(["connect api.example.com:443"]));
+            assert_eq!(grant["refused"], 1, "{r}");
+            assert_eq!(grant["audit"], false);
+            let refusal = &r["decisions"][0];
+            assert_eq!(refusal["verdict"], "refused", "{r}");
+            assert_eq!(refusal["grant"], "mcp-test-tool");
+            assert!(
+                refusal["target"]
+                    .as_str()
+                    .unwrap()
+                    .contains("blocked.example.net"),
+                "{r}"
+            );
+        }
+        drop(kept);
+        let r = tool(addr, "grants", json!({}));
+        assert!(
+            !r["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["label"] == "mcp-test-tool"),
+            "{r}"
+        );
+    });
+}
+
 /// The `routes` tool lists the giong-web apps the workers serve, grouping
 /// workers with the same routes.
 #[cfg(feature = "web")]
@@ -1166,7 +1276,16 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
             .collect();
         let health = load(addr, "/health", Duration::from_millis(5), stop.clone());
         thread::sleep(Duration::from_millis(100));
-        let answer = tool(mcp, "slow_requests", json!({ "duration_ms": 1500 }));
+        // The p95 tail: the one request in ten that waits for a connection
+        // fills it, so it is about pool waits however the runner stalls. A
+        // stall while another task polls is blocked time for every request
+        // in flight; at p99 a few stalls of 65 ms (macOS, with timers late
+        // too) filled the eleven-request tail and made "worker_blocked" win.
+        let answer = tool(
+            mcp,
+            "slow_requests",
+            json!({ "duration_ms": 1500, "quantile": 0.95 }),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let served: usize = clients.into_iter().map(|c| c.join().unwrap()).sum();
         health.join().unwrap();
@@ -1216,7 +1335,7 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
         assert!(answer["summary"]
             .as_str()
             .unwrap()
-            .starts_with("POST /checkout: p99"));
+            .starts_with("POST /checkout: p95"));
         // Requests no code named.
         let health = route(&answer, "(no route)");
         assert!(health["requests"].as_u64().unwrap() > 10, "{answer}");
