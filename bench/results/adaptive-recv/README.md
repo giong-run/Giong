@@ -67,6 +67,13 @@ An earlier version counted every completion toward a busy turn, not only receive
 switched the 64 KiB-answer server and raised its median latency from 341 to 380 µs
 (three rounds each, 16 connections). Counting receives only fixed it.
 
+A first version stalled `bench/pipelines bulk` (4 to 8 streams writing 64 KiB at a time
+into one worker): every free buffer sat in the packed ring, published for multishot
+receives, the streams switched to single-shot ones that wait for a whole buffer, and no
+multishot receive was left to free a packed one. A stream now switches only while the ring
+of whole buffers can get one (`saturation_with_every_buffer_in_the_packed_ring_does_not_stall`
+stalls without that); `bulk 256 8` then moves 2.44 GiB/s (1.6.1 on main: 2.34).
+
 ## Costs
 
 - **Peak memory while saturated.** Single-shot receives take whole buffers from the

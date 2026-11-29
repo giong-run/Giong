@@ -1971,12 +1971,17 @@ impl Uring {
     /// late, its data is already in the socket, and a single-shot receive
     /// armed then completes as it is submitted, with no wake-up and no
     /// retry. Single-shot receives take whole pool buffers, so they are
-    /// used only while at least a quarter of the pool is free.
+    /// used only while at least a quarter of the pool is free, and while the
+    /// ring of whole buffers can get one: the free buffers may all sit in
+    /// the packed ring, published to the kernel for multishot receives,
+    /// and a reader that waited for a whole one would wait for ever (no
+    /// multishot receive left to take the packed ones and hand them back).
     #[inline]
     pub(crate) fn recv_once(&self) -> bool {
         self.once_now
             && (self.recv_mode == RecvMode::Single
-                || self.pool.free() * 4 >= self.pool.count() as usize)
+                || (self.pool.free() * 4 >= self.pool.count() as usize
+                    && self.pool.ensure_published(Some(RingId::Whole))))
     }
 
     /// Ends multishot stream receive `key` while receives are armed
@@ -3408,6 +3413,84 @@ mod tests {
                 server.await.unwrap();
             })
             .unwrap();
+    }
+
+    /// A worker that becomes saturated while bulk streams have every free
+    /// buffer published in the packed ring keeps receiving: a stream that
+    /// cannot get a whole buffer stays multishot rather than wait for one
+    /// that only a multishot receive would free (`bench/pipelines bulk`
+    /// hung so with 4 to 8 streams).
+    #[test]
+    fn saturation_with_every_buffer_in_the_packed_ring_does_not_stall() {
+        use crate::driver::Driver;
+        use std::io::Write;
+
+        const STREAMS: usize = 8;
+        const BYTES: usize = 32 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writers: Vec<_> = (0..STREAMS)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut s = std::net::TcpStream::connect(addr).unwrap();
+                    let chunk = vec![7u8; 64 * 1024];
+                    for _ in 0..BYTES / chunk.len() {
+                        if s.write_all(&chunk).is_err() {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async move {
+                let adaptive = crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                    Driver::Uring(u) => u.recv_mode == RecvMode::Adaptive,
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                });
+                let listener = crate::net::TcpListener::from_std(listener);
+                let mut tasks = Vec::new();
+                for _ in 0..STREAMS {
+                    let s = listener.accept().await.unwrap();
+                    tasks.push(crate::spawn(async move {
+                        let mut n = 0;
+                        loop {
+                            let b = s.recv().await.unwrap();
+                            if b.is_empty() {
+                                return n;
+                            }
+                            n += b.len();
+                            if n >= BYTES / 8 && adaptive {
+                                // Saturated from here on, whatever the load.
+                                crate::runtime::with_worker(|w| {
+                                    if let Driver::Uring(u) = &mut *w.driver.borrow_mut() {
+                                        u.force_saturation = Some(true);
+                                        u.once_now = true;
+                                        u.watch = true;
+                                    }
+                                });
+                            }
+                        }
+                    }));
+                }
+                let all = async {
+                    let mut total = 0;
+                    for t in tasks {
+                        total += t.await.unwrap();
+                    }
+                    total
+                };
+                let total = crate::time::timeout(Duration::from_secs(60), all)
+                    .await
+                    .expect("the streams stalled");
+                assert_eq!(total, STREAMS * BYTES);
+            })
+            .unwrap();
+        for w in writers {
+            w.join().unwrap();
+        }
     }
 }
 
