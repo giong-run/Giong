@@ -13,7 +13,7 @@ pub trait Value: Sized {
 
 fn bad(what: &str, len: usize) -> Error {
     Error::new(
-        Code::Decode,
+        Code::DurableDecode,
         format!("a recorded value of {len} bytes is not a {what}"),
         "the step's return type changed since the workflow was recorded; keep the old type \
          for workflows already in flight, or give the changed step a new name.",

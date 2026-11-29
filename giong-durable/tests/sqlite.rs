@@ -111,7 +111,10 @@ fn a_duplicate_start_fails_alone_and_leaves_its_batch_written() {
         let hb = giong::spawn(async move { b.start(1, &9u64).await.map(|_| ()) });
         let hc = giong::spawn(async move { c.start(3, &3u64).await.map(|_| ()) });
         assert!(ha.await.unwrap().is_ok());
-        assert_eq!(hb.await.unwrap().unwrap_err().code(), Code::AlreadyStarted);
+        assert_eq!(
+            hb.await.unwrap().unwrap_err().code(),
+            Code::DurableAlreadyStarted
+        );
         assert!(hc.await.unwrap().is_ok());
         assert!(d.journal().stats().max_batch >= 3);
         let runs = d.recover().await.unwrap();
@@ -149,7 +152,7 @@ fn compaction_and_forgetting_in_the_file() {
         assert_eq!(d.output::<u64>(1).await.unwrap(), Some(6));
         assert_eq!(
             d.start(1, &1u64).await.err().unwrap().code(),
-            Code::AlreadyStarted
+            Code::DurableAlreadyStarted
         );
         assert_eq!(
             d.journal().forget(Duration::from_millis(1)).await.unwrap(),

@@ -1,4 +1,5 @@
-//! Durable workflows on giong. **Prototype**: not published, API not settled.
+//! Durable workflows on giong. **Unstable**: not published yet, and the API
+//! may still change.
 //!
 //! A workflow is an ordinary async function that takes a [`Run`] and does its
 //! work in named steps. Each step's result is written to a journal before
@@ -157,7 +158,8 @@ impl<J: Journal> Durable<J> {
 
     /// Starts workflow `id` with `input`, once the start is durable.
     ///
-    /// Prototype: a second start of the same id is not detected.
+    /// A second start of an id the journal already holds fails with
+    /// `GIONG-E0705` ([`Code::DurableAlreadyStarted`]).
     ///
     /// Not cancel safe: if the future is dropped, the start may still become
     /// durable (its batch commits anyway); the workflow then shows up in
@@ -309,7 +311,7 @@ impl<J: Journal> Run<J> {
         };
         if e.seq != seq || e.kind != Kind::Step || e.name != name {
             return Err(Error::new(
-                Code::Divergence,
+                Code::DurableDivergence,
                 format!(
                     "workflow {} asked for step {seq} {label:?}, but its journal recorded \
                      another step there ({:?}, seq {}, name hash {:#x})",

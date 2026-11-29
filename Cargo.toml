@@ -13,8 +13,8 @@ categories = ["asynchronous", "network-programming"]
 exclude = ["bench/", "giong-durable/", "giong-http/", "giong-tls/", "giong-postgres/", "giong-mysql/", "giong-redis/", "giong-web/", "giong-mcp/", "giong-compat/", "giong-quic/", "giong-cli/", ".github/", "scripts/", "assets/", "site/", "docs/", "fuzz/", "sim/"]
 
 [workspace]
-members = [".", "giong-proto", "giong-grpc-build", "giong-grpc", "giong-http", "giong-tls", "giong-postgres", "giong-mysql", "giong-redis", "giong-web", "giong-mcp", "giong-compat", "giong-quic", "giong-cli", "examples/rest-api", "examples/proto-hello", "examples/grpc-hello"]
-exclude = ["bench", "sim", "giong-durable"]
+members = [".", "giong-proto", "giong-grpc-build", "giong-grpc", "giong-http", "giong-tls", "giong-postgres", "giong-mysql", "giong-redis", "giong-web", "giong-mcp", "giong-compat", "giong-quic", "giong-cli", "giong-durable", "examples/rest-api", "examples/proto-hello", "examples/grpc-hello"]
+exclude = ["bench", "sim"]
 
 [dependencies]
 socket2 = "0.6"

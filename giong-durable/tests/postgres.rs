@@ -1,7 +1,8 @@
-//! Needs a PostgreSQL server: `GIONG_DURABLE_PG` names it as a URL
-//! (bench/durable/pg.sh starts one at postgres://postgres@127.0.0.1:5433/postgres).
-//! Skipped with a message when it is not set.
-#![cfg(feature = "postgres")]
+//! Needs a PostgreSQL server; see `common/pg.rs` for how one is found or
+//! started.
+#![cfg(all(unix, feature = "postgres"))]
+
+mod common;
 
 use std::cell::Cell;
 
@@ -10,10 +11,7 @@ use giong_durable::{Code, Durable, Journal};
 use giong_postgres::{Config, Pool};
 
 fn pool() -> Option<Pool> {
-    let Ok(url) = std::env::var("GIONG_DURABLE_PG") else {
-        eprintln!("skipping: GIONG_DURABLE_PG is not set");
-        return None;
-    };
+    let url = common::pg::url("postgres")?;
     Some(Pool::new(Config::from_url(&url).unwrap(), 8))
 }
 
@@ -25,9 +23,8 @@ async fn fresh(pool: &Pool, name: &str) -> Pool {
     pool.batch_execute(&format!("CREATE DATABASE {name}"))
         .await
         .unwrap();
-    let url = std::env::var("GIONG_DURABLE_PG").unwrap();
-    let base = url.rsplit_once('/').unwrap().0;
-    let p = Pool::new(Config::from_url(&format!("{base}/{name}")).unwrap(), 8);
+    let url = common::pg::url(name).unwrap();
+    let p = Pool::new(Config::from_url(&url).unwrap(), 8);
     PgJournal::migrate(&p).await.unwrap();
     p.batch_execute("CREATE TABLE stock (sku INT PRIMARY KEY, n INT NOT NULL); INSERT INTO stock VALUES (1, 10)")
         .await
@@ -66,7 +63,7 @@ fn a_tx_step_and_its_record_commit_together() {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), Code::Step);
+        assert_eq!(err.code(), Code::DurableStep);
         drop(run); // crash
 
         let n = p
@@ -212,7 +209,7 @@ fn a_deferred_start_and_tx_finish_need_no_writes_of_their_own() {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), Code::Step);
+        assert_eq!(err.code(), Code::DurableStep);
         assert!(d.recover().await.unwrap().is_empty());
     });
 }
@@ -249,7 +246,7 @@ fn duplicates_and_concurrent_executions_are_refused() {
         let mut a = d.start(1, &1u64).await.unwrap();
         assert_eq!(
             d.start(1, &1u64).await.err().unwrap().code(),
-            Code::AlreadyStarted
+            Code::DurableAlreadyStarted
         );
         // A deferred duplicate start fails in its first step's transaction,
         // and the step's write is rolled back with it.
@@ -264,7 +261,7 @@ fn duplicates_and_concurrent_executions_are_refused() {
             })
             .await
             .unwrap_err();
-        assert_eq!(e.code(), Code::AlreadyStarted);
+        assert_eq!(e.code(), Code::DurableAlreadyStarted);
         let n = p
             .query_one("SELECT n FROM stock WHERE sku = 1", &[])
             .await
@@ -276,7 +273,7 @@ fn duplicates_and_concurrent_executions_are_refused() {
         a.step("x", || async { 1u64 }).await.unwrap();
         assert_eq!(
             b.step("x", || async { 2u64 }).await.unwrap_err().code(),
-            Code::Conflict
+            Code::DurableConflict
         );
         let mut c = d.recover().await.unwrap().pop().unwrap();
         let _: u64 = c.step("x", || async { panic!("replays") }).await.unwrap();
@@ -293,7 +290,7 @@ fn duplicates_and_concurrent_executions_are_refused() {
             })
             .await
             .unwrap_err();
-        assert_eq!(e.code(), Code::Conflict);
+        assert_eq!(e.code(), Code::DurableConflict);
         let n = p
             .query_one("SELECT n FROM stock WHERE sku = 1", &[])
             .await
@@ -334,7 +331,7 @@ fn compaction_and_forgetting_in_postgres() {
         assert_eq!(d.output::<u64>(1).await.unwrap(), Some(9));
         assert_eq!(
             d.start(1, &1u64).await.err().unwrap().code(),
-            Code::AlreadyStarted
+            Code::DurableAlreadyStarted
         );
         assert_eq!(
             d.journal().forget(Duration::from_millis(1)).await.unwrap(),

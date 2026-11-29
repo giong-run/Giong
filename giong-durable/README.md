@@ -1,14 +1,14 @@
-# giong-durable (prototype)
+# giong-durable
 
 Durable workflows inside a giong service: no workflow server, no sidecar. A workflow is an
 ordinary async function that does its work in named steps; each step's result is journaled
 before the workflow goes on, and after a crash the workflow runs again with its finished
 steps replayed from the journal.
 
-**Status: prototype.** Not published, not in giong's workspace (it has its own, so giong's
-lockfile and CI do not change), API not settled. It exists to answer one question first:
-what does a durable step cost here, compared with Restate and DBOS on the same machine?
-The answer, with raw data, is in [`bench/durable/`](../bench/durable/README.md).
+**Status: unstable.** A workspace member, tested in CI, not published yet; the API may
+still change. The prototype answered one question first: what does a durable step cost
+here, compared with Restate and DBOS on the same machine? The answer, with raw data, is in
+[`bench/durable/`](../bench/durable/README.md).
 
 ```rust
 use giong_durable::{Durable, Journal, Run, Error};
@@ -82,7 +82,10 @@ clock (`at`, milliseconds) and indexes finish records by it.
 
 ## Error codes
 
-`GIONG-E0700` to `GIONG-E0719` are reserved for this crate (BACKLOG.md). Used so far:
+`GIONG-E0700` to `GIONG-E0719` belong to this crate: the `Durable*` variants of
+`giong::error::Code`, each with a page under [`docs/errors/`](../docs/errors/README.md).
+`Error::code()` returns it, and an `Error` turned into an `io::Error` keeps it for
+`giong::error::code`. Used so far:
 
 | Code | Meaning |
 |---|---|
@@ -93,12 +96,13 @@ clock (`at`, milliseconds) and indexes finish records by it.
 | E0705 | A workflow with this id was already started |
 | E0706 | Another execution of the same workflow recorded this step first (two processes recovered it, say); the losing step's transaction is rolled back |
 
-## Known limits of the prototype
+## Known limits
 
 - Workflow code upgrades for in-flight workflows have no versioning beyond step names.
 - Steps are explicit (`run.step`). Journaling below the step level, from giong's own I/O
   completions through the record/replay hooks, is the follow-up this prototype prepares.
-- Rust 1.89 (rusqlite 0.41+), above giong's 1.80; to be settled if the crate is accepted.
+- The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first with a current
+  bundled SQLite); the rest builds on giong's 1.80. `scripts/msrv.sh` checks both.
 
 ## Crash injection
 
@@ -119,7 +123,11 @@ GIONG_DURABLE_PG=postgres://postgres@127.0.0.1:5433/postgres cargo test --releas
 ## Tests
 
 ```bash
-cargo test --all-features                       # memory and SQLite
-bench/durable/pg.sh start                       # a local PostgreSQL 16 on port 5433
-GIONG_DURABLE_PG=postgres://postgres@127.0.0.1:5433/postgres cargo test --all-features
+cargo test -p giong-durable --all-features
 ```
+
+The PostgreSQL tests start a throwaway server (a fresh cluster on a Unix socket, killed
+when the test binary exits) from `GIONG_PG_BIN`, `/usr/lib/postgresql/<version>/bin` or
+`PATH`, and are skipped with a message when there is none (a failure with
+`GIONG_PG_REQUIRED=1`, as in CI). `GIONG_DURABLE_PG` points them at a running server
+instead, such as the one `bench/durable/pg.sh start` runs on port 5433.

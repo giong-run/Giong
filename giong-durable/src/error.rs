@@ -1,37 +1,18 @@
-//! Errors. Every error carries a code in the range claimed for this crate,
-//! `GIONG-E0700` to `GIONG-E0719`, with what happened and how to fix it.
-//!
-//! Prototype: the codes are not in `giong::error::Code` yet; they move there
-//! if the crate is accepted.
+//! Errors. Every error carries one of giong's codes in the range claimed
+//! for this crate, `GIONG-E0700` to `GIONG-E0719` (the `Durable*` variants of
+//! [`giong::error::Code`]), with what happened and how to fix it.
 
 use std::fmt;
-use std::rc::Rc;
+use std::io;
+use std::sync::Arc;
 
-/// The codes this crate returns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Code {
-    /// The journal could not be read or written.
-    Journal = 700,
-    /// On replay, the workflow asked for a different step than the one it
-    /// recorded at this position.
-    Divergence = 701,
-    /// A recorded value could not be decoded as the type the step asks for.
-    Decode = 702,
-    /// A transactional step's own statements failed; nothing was recorded.
-    Step = 703,
-    /// The workflow already finished: its journal holds its output.
-    Finished = 704,
-    /// A workflow with this id was already started.
-    AlreadyStarted = 705,
-    /// Another execution of the same workflow recorded this step first.
-    Conflict = 706,
-}
+pub use giong::error::Code;
 
 /// An error from a durable workflow.
 #[derive(Clone)]
 pub struct Error {
     code: Code,
-    message: Rc<str>,
+    message: Arc<str>,
     fix: &'static str,
 }
 
@@ -46,7 +27,7 @@ impl Error {
 
     pub(crate) fn journal(e: impl fmt::Display) -> Self {
         Error::new(
-            Code::Journal,
+            Code::DurableJournal,
             format!("the journal could not be written or read: {e}"),
             "check that the journal's database is reachable and has space; the step's effects \
              may have happened, so run the workflow again from the journal (recover) rather \
@@ -58,14 +39,14 @@ impl Error {
     pub(crate) fn duplicate(e: &crate::Entry) -> Self {
         if e.kind == crate::Kind::Start {
             Error::new(
-                Code::AlreadyStarted,
+                Code::DurableAlreadyStarted,
                 format!("workflow {} was already started", e.workflow),
                 "workflow ids are unique: pick a new id, or, to continue the workflow that \
                  has it, run it from Durable::recover.",
             )
         } else {
             Error::new(
-                Code::Conflict,
+                Code::DurableConflict,
                 format!(
                     "another execution of workflow {} recorded its step {} first",
                     e.workflow, e.seq
@@ -96,8 +77,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "GIONG-E{:04}: {} (fix: {})",
-            self.code as u16, self.message, self.fix
+            "{}: {}. Fix: {} See {}",
+            self.code,
+            self.message,
+            self.fix,
+            self.code.url()
         )
     }
 }
@@ -109,3 +93,12 @@ impl fmt::Debug for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<Error> for io::Error {
+    /// Carries the error inside an [`io::Error`], where
+    /// [`giong::error::code`] finds its code again.
+    fn from(e: Error) -> Self {
+        let code = e.code;
+        io::Error::new(code.kind(), giong::error::Error::wrap(code, e))
+    }
+}

@@ -52,7 +52,8 @@ macro_rules! codes {
         /// A stable code for an error giong raises, shown as `GIONG-E0001`.
         ///
         /// Codes are grouped by where they come from: `E00xx` the runtime,
-        /// `E01xx` networking and name resolution, `E02xx` files, `E11xx`
+        /// `E01xx` networking and name resolution, `E02xx` files, `E07xx`
+        /// giong-durable, `E11xx`
         /// giong-http, `E12xx` giong-web, `E13xx` giong-mcp, `E14xx`
         /// giong-compat, `E2xxx` giong-tls, `E30xx` giong-postgres, `E31xx`
         /// giong-mysql, `E32xx` giong-redis and `E41xx` giong-grpc. Each
@@ -327,6 +328,20 @@ codes! {
     /// has a `..` component or goes through a symbolic link. Nothing was
     /// opened.
     OutsideRoot = 205, PermissionDenied, "the path leads outside the root";
+
+    // ----------------------------------------------------- giong-durable
+    /// The durable journal could not be written or read.
+    DurableJournal = 700, Other, "the durable journal could not be written or read";
+    /// The workflow took another path than its journal.
+    DurableDivergence = 701, InvalidData, "the workflow took another path than its journal";
+    /// A recorded step value does not decode.
+    DurableDecode = 702, InvalidData, "a recorded step value does not decode";
+    /// A transactional step failed and was rolled back.
+    DurableStep = 703, Other, "a transactional step failed and was rolled back";
+    /// The workflow was already started.
+    DurableAlreadyStarted = 705, AlreadyExists, "the workflow was already started";
+    /// Another execution of the workflow recorded this step.
+    DurableConflict = 706, AlreadyExists, "another execution of the workflow recorded this step";
 
     // ------------------------------------------------- giong-http client
     /// The URL, a header, the method or the client's settings are not

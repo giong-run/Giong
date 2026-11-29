@@ -9,8 +9,11 @@
 //! The child is this test binary run again with `GIONG_DURABLE_CRASH_CHILD`
 //! set. `GIONG_DURABLE_CRASH_KILLS` sets how many kills to aim for (default
 //! 40), `GIONG_DURABLE_CRASH_WORKFLOWS` how many workflows (default 200). The
-//! PostgreSQL case needs `GIONG_DURABLE_PG`.
+//! PostgreSQL case needs a server; see `common/pg.rs` for how one is found
+//! or started.
 #![cfg(unix)]
+
+mod common;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -142,7 +145,7 @@ where
                         next.set(id + 1);
                         match d.start(id, &id).await {
                             Ok(run) => run,
-                            Err(e) if e.code() == Code::AlreadyStarted => continue,
+                            Err(e) if e.code() == Code::DurableAlreadyStarted => continue,
                             Err(e) => panic!("{e}"),
                         }
                     }
@@ -255,14 +258,6 @@ mod postgres {
     use giong_durable::postgres::PgJournal;
     use giong_postgres::{Config, Pool};
 
-    fn url() -> Option<String> {
-        std::env::var("GIONG_DURABLE_PG").ok()
-    }
-
-    fn db_url(base: &str, name: &str) -> String {
-        format!("{}/{name}", base.rsplit_once('/').unwrap().0)
-    }
-
     #[test]
     fn pg_crash_child() {
         if !child() {
@@ -324,11 +319,10 @@ mod postgres {
         if child() {
             return;
         }
-        let Some(base) = url() else {
-            eprintln!("skipping: GIONG_DURABLE_PG is not set");
+        let Some(base) = common::pg::url("postgres") else {
             return;
         };
-        let url = db_url(&base, "durable_crash");
+        let url = common::pg::url("durable_crash").unwrap();
         giong::block_on(async {
             let admin = Pool::new(Config::from_url(&base).unwrap(), 2);
             let _ = admin

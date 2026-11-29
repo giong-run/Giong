@@ -52,7 +52,7 @@ jobs:
           if [ "$EVENT" = pull_request ]; then git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/files.txt"; else : > "$RUNNER_TEMP/files.txt"; fi
           python3 scripts/ci-scope.py --event "$EVENT" $DRAFT --platform windows --explain \
             --relevant src/ tests/ Cargo.toml Cargo.lock scripts/ci-scope.py .github/workflows/windows-runtime.yml \
-              giong-compat/ giong-grpc/ giong-grpc-build/ giong-http/ giong-mcp/ giong-mysql/ \
+              giong-compat/ giong-durable/ giong-grpc/ giong-grpc-build/ giong-http/ giong-mcp/ giong-mysql/ \
               giong-postgres/ giong-proto/ giong-quic/ giong-redis/ giong-tls/ giong-web/ \
             < "$RUNNER_TEMP/files.txt" | tee -a "$GITHUB_OUTPUT"
 

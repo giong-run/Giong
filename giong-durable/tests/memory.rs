@@ -63,7 +63,7 @@ fn a_different_path_on_replay_is_refused() {
         let d = Durable::new(MemoryJournal::with_entries(d.journal().entries()));
         let mut run = d.recover().await.unwrap().pop().unwrap();
         let err = run.step("refund", || async { 0u64 }).await.unwrap_err();
-        assert_eq!(err.code(), Code::Divergence);
+        assert_eq!(err.code(), Code::DurableDivergence);
         assert!(err.to_string().starts_with("GIONG-E0701"), "{err}");
     });
 }
@@ -78,7 +78,7 @@ fn a_changed_return_type_is_a_decode_error() {
         let d = Durable::new(MemoryJournal::with_entries(d.journal().entries()));
         let mut run = d.recover().await.unwrap().pop().unwrap();
         let err = run.step("x", || async { 0u32 }).await.unwrap_err();
-        assert_eq!(err.code(), Code::Decode);
+        assert_eq!(err.code(), Code::DurableDecode);
     });
 }
 
@@ -111,12 +111,12 @@ fn a_second_start_or_a_second_execution_is_refused() {
         let d = Durable::new(MemoryJournal::default());
         let mut a = d.start(1, &()).await.unwrap();
         let e = d.start(1, &()).await.err().unwrap();
-        assert_eq!(e.code(), Code::AlreadyStarted);
+        assert_eq!(e.code(), Code::DurableAlreadyStarted);
         // Two executions of the same workflow: the second to record a step loses.
         let mut b = d.recover().await.unwrap().pop().unwrap();
         a.step("x", || async { 1u64 }).await.unwrap();
         let e = b.step("x", || async { 2u64 }).await.unwrap_err();
-        assert_eq!(e.code(), Code::Conflict);
+        assert_eq!(e.code(), Code::DurableConflict);
     });
 }
 
@@ -142,7 +142,7 @@ fn compaction_keeps_start_and_finish_and_forgetting_frees_the_id() {
         assert_eq!(d.output::<u64>(1).await.unwrap(), Some(7));
         assert_eq!(
             d.start(1, &()).await.err().unwrap().code(),
-            Code::AlreadyStarted
+            Code::DurableAlreadyStarted
         );
         assert_eq!(d.journal().forget(Duration::ZERO).await.unwrap(), 2);
         assert_eq!(d.output::<u64>(1).await.unwrap(), None);

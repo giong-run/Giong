@@ -330,7 +330,7 @@ impl Run<PgJournal> {
         }
         let step_failed = |e: giong_postgres::Error| {
             Error::new(
-                Code::Step,
+                Code::DurableStep,
                 format!("step {seq} {name:?} of workflow {} failed: {e}", self.id),
                 "the step's transaction was rolled back and nothing was recorded; fix the \
                  cause and run the workflow again (recover), which runs this step again.",
