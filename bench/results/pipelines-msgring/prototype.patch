@@ -1,0 +1,131 @@
+diff --git a/src/driver/mod.rs b/src/driver/mod.rs
+index 5e8bb4e..da78fec 100644
+--- a/src/driver/mod.rs
++++ b/src/driver/mod.rs
+@@ -1030,6 +1030,20 @@ impl Driver {
+         each!(self, d => d.waker())
+     }
+ 
++    /// A descriptor other workers can send `IORING_OP_MSG_RING` wakes to,
++    /// where this driver takes them.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn msg_ring_target(&self) -> Option<std::os::fd::OwnedFd> {
++        split!(self, d => d.msg_ring_target(), None)
++    }
++
++    /// Wakes the worker whose ring is `target` with a message from this
++    /// worker's ring. `false` where this driver cannot send one.
++    #[cfg(target_os = "linux")]
++    pub(crate) fn send_wake(&mut self, target: std::os::fd::RawFd) -> bool {
++        split!(self, d => d.send_wake(target), false)
++    }
++
+     pub(crate) fn kind(&self) -> DriverKind {
+         match self {
+             #[cfg(target_os = "linux")]
+diff --git a/src/driver/uring.rs b/src/driver/uring.rs
+index 91fb357..dec91fe 100644
+--- a/src/driver/uring.rs
++++ b/src/driver/uring.rs
+@@ -52,6 +52,9 @@ const UD_CLOSE: u64 = u64::MAX - 2;
+ /// counted in flight: the kernel keeps nothing of ours for it (it copies
+ /// the timespec when it reads the SQE).
+ const UD_LINK: u64 = u64::MAX - 3;
++/// `user_data` of a wake another worker sent with `IORING_OP_MSG_RING`. Its
++/// flags carry `IORING_CQE_F_MORE`, so it is not counted out of `inflight`.
++const UD_MSG_WAKE: u64 = u64::MAX - 4;
+ 
+ /// Backpressure for multishot receive. Once a stream has this many
+ /// completions its reader has not taken yet:
+@@ -1072,6 +1075,30 @@ impl Uring {
+         super::WakeHandle::Bell(self.wake.clone())
+     }
+ 
++    pub(crate) fn msg_ring_target(&self) -> Option<std::os::fd::OwnedFd> {
++        if std::env::var_os("GIONG_MSG_RING").is_none() {
++            return None;
++        }
++        // SAFETY: the ring's descriptor is open for the life of `self`.
++        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.ring.as_raw_fd()) }
++            .try_clone_to_owned()
++            .ok()
++    }
++
++    pub(crate) fn send_wake(&mut self, target: RawFd) -> bool {
++        let sqe = opcode::MsgRingData::new(
++            types::Fd(target),
++            0,
++            UD_MSG_WAKE,
++            Some(1 << 1), // IORING_CQE_F_MORE
++        )
++        .build()
++        .user_data(UD_IGNORE);
++        self.push(sqe);
++        let _ = self.enter(0, None);
++        true
++    }
++
+     /// A worker's ring, with what `sandbox` got for it (see
+     /// [`crate::sandbox::report`]; empty without a sandbox).
+     pub(crate) fn new(
+@@ -1922,6 +1949,7 @@ impl Uring {
+         match user_data {
+             UD_IGNORE => {}
+             UD_WAKE => self.wake_armed = false,
++            UD_MSG_WAKE => {}
+             UD_CLOSE => self.pending_closes -= 1,
+             key => {
+                 let key = key as usize;
+diff --git a/src/runtime.rs b/src/runtime.rs
+index 6a7cb62..4728451 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -102,6 +102,9 @@ pub(crate) struct WorkerShared {
+     /// Rung to wake the worker when it sleeps in the kernel: its driver's
+     /// handle, set once the driver is up (a worker cannot sleep before).
+     wake: OnceLock<crate::driver::WakeHandle>,
++    /// The worker's ring, for wakes sent with `IORING_OP_MSG_RING`.
++    #[cfg(target_os = "linux")]
++    msg_ring: OnceLock<std::os::fd::OwnedFd>,
+     /// How the worker's driver was chosen; set once the driver is up.
+     driver_choice: OnceLock<DriverChoice>,
+     /// The runtime's sandbox and what this worker got (see
+@@ -121,6 +124,8 @@ impl WorkerShared {
+             closed: AtomicBool::new(false),
+             idle_seen: AtomicU64::new(0),
+             wake: OnceLock::new(),
++            #[cfg(target_os = "linux")]
++            msg_ring: OnceLock::new(),
+             driver_choice: OnceLock::new(),
+             sandbox: OnceLock::new(),
+         }))
+@@ -138,6 +143,18 @@ impl WorkerShared {
+         // Handshake with `Doorbell::prepare_park` in `Worker::drive`: at least
+         // one side always observes the other (modelled in `notify`).
+         if self.bell.ring() {
++            #[cfg(target_os = "linux")]
++            if let Some(target) = self.msg_ring.get() {
++                use std::os::fd::AsRawFd;
++                let sent = try_with_worker(|w| {
++                    w.driver
++                        .try_borrow_mut()
++                        .is_ok_and(|mut d| d.send_wake(target.as_raw_fd()))
++                });
++                if sent == Some(true) {
++                    return true;
++                }
++            }
+             if let Some(wake) = self.wake.get() {
+                 wake.ring();
+             }
+@@ -644,6 +661,10 @@ impl Worker {
+         // A worker instance is built once, so the slots are always empty
+         // here.
+         let _ = shared.wake.set(driver.waker());
++        #[cfg(target_os = "linux")]
++        if let Some(fd) = driver.msg_ring_target() {
++            let _ = shared.msg_ring.set(fd);
++        }
+         shared.counters.set_driver(driver.kind());
+         // A worker instance is built once, so the slot is always empty here.
+         let _ = shared.driver_choice.set(choice);
