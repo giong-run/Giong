@@ -336,7 +336,7 @@ for version in "${VERSIONS[@]}"; do
         -kernel "$kernel" -initrd "$guest_initrd" \
         -append "$cmdline" \
         -nographic -no-reboot </dev/null | tr -d '\r' | tee "$log" |
-        grep --line-buffered -E '^GIONG-|panicked|FAILED|test result: FAILED' || true
+        grep --line-buffered -E '^GIONG-|^soak: |panicked|FAILED|test result: FAILED' || true
     if [ "${KTLS:-0}" = 1 ] && ! grep -q '^GIONG-KTLS tls module loaded' "$log"; then
         echo "   the guest could not load the tls module (see $log)"
         status=1
