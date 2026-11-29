@@ -125,8 +125,9 @@ fn give(block: NonNull<u8>, layout: Layout) {
             return false;
         }
         match cache.sizes.iter_mut().find(|b| b.layout == layout) {
-            // The list never grows past `keep` (see `give_slowly`).
-            Some(b) if b.free.len() < b.free.capacity() => {
+            // Room without growing, and under `keep` (`reserve_exact` may
+            // give more capacity than asked for).
+            Some(b) if b.free.len() < b.free.capacity() && b.free.len() < b.keep => {
                 b.free.push(block);
                 cache.bytes += layout.size();
                 true
@@ -183,6 +184,11 @@ fn give_slowly(block: NonNull<u8>, layout: Layout) {
 }
 
 /// What a [`TaskBox`] points to: its count and its value, in one block.
+///
+/// `repr(C)`, as std's `RcBox` is: the value stays the last field, so the
+/// layout of a `Shared<dyn Trait>` (`Layout::for_value`, used to give the
+/// block back) is that of the `Shared<C>` it was made as.
+#[repr(C)]
 pub(crate) struct Shared<T: ?Sized> {
     refs: Cell<usize>,
     value: T,
