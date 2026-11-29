@@ -46,6 +46,7 @@ Where the code is:
 |---|---|
 | `src/runtime.rs` | `Builder`, workers, `block_on`, `run`, shutdown, `observe::worker_stats()`, load hints and `spawn_balanced` |
 | `src/executor.rs` | tasks, `spawn`, `JoinHandle`, `RemoteJoinHandle` (for `Handle::spawn_on`) |
+| `src/taskbox.rs` | `TaskBox`: a spawned task's memory, an `Rc` without weak references in a block from the thread's cache of free blocks (bounded in bytes), so bursts of spawns skip the allocator |
 | `src/driver/mod.rs` | the driver facade: `Io` (one operation, driver-neutral), `DriverKind`, choosing a driver and falling back |
 | `src/driver/uring.rs` | io_uring setup, submission and completion, the ring tiers |
 | `src/driver/epoll.rs` | the epoll driver: readiness, edge-triggered registration, the per-task budget |
