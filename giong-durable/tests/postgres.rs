@@ -136,3 +136,106 @@ fn plain_steps_are_group_committed() {
         assert!(d.journal().unfinished().await.unwrap().is_empty());
     });
 }
+
+#[test]
+fn a_deferred_start_and_tx_finish_need_no_writes_of_their_own() {
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_deferred").await;
+        let d = Durable::new(PgJournal::new(p.clone()));
+        let mut run = d.start_deferred(5, &5u64);
+        // Nothing is written before the first step.
+        let n = p
+            .query_one(&format!("SELECT count(*) FROM {TABLE}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(n.get::<i64>(0).unwrap(), 0);
+        let a: u64 = run
+            .tx_step("a", |tx| {
+                Box::pin(async move {
+                    tx.execute("UPDATE stock SET n = n - 1 WHERE sku = 1", &[])
+                        .await?;
+                    Ok(1u64)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(a, 1);
+        let out: u64 = run
+            .tx_finish("b", |tx| {
+                Box::pin(async move {
+                    tx.execute("UPDATE stock SET n = n - 1 WHERE sku = 1", &[])
+                        .await?;
+                    Ok(2u64)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(out, 2);
+        let s = d.journal().stats();
+        assert_eq!(
+            s.commits, 0,
+            "start, steps and finish all rode in step transactions"
+        );
+        let rows = p
+            .query(
+                &format!("SELECT seq, kind FROM {TABLE} WHERE workflow = 5 ORDER BY seq"),
+                &[],
+            )
+            .await
+            .unwrap();
+        let got: Vec<(i32, i16)> = rows
+            .iter()
+            .map(|r| (r.get(0).unwrap(), r.get(1).unwrap()))
+            .collect();
+        assert_eq!(got, vec![(0, 0), (1, 1), (2, 1), (3, 2)]);
+        assert!(d.recover().await.unwrap().is_empty());
+        let n = p
+            .query_one("SELECT n FROM stock WHERE sku = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(n.get::<i32>(0).unwrap(), 8);
+
+        // A deferred start that never reached a step leaves nothing behind.
+        let run = d.start_deferred(6, &6u64);
+        drop(run);
+        assert!(d.recover().await.unwrap().is_empty());
+
+        // A failing first step leaves no start behind either.
+        let mut run = d.start_deferred(7, &7u64);
+        let err = run
+            .tx_step("x", |tx| {
+                Box::pin(async move {
+                    tx.execute("SELECT 1/0", &[]).await?;
+                    Ok(0u64)
+                })
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Step);
+        assert!(d.recover().await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn tx_finish_after_a_crash_records_the_finish_on_replay() {
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_finish_replay").await;
+        let d = Durable::new(PgJournal::new(p.clone()));
+        let mut run = d.start(9, &9u64).await.unwrap();
+        // The last step committed, then the process stopped before finishing.
+        run.tx_step("last", |_tx| Box::pin(async move { Ok(3u64) }))
+            .await
+            .unwrap();
+        drop(run);
+        let mut runs = d.recover().await.unwrap();
+        let run = runs.pop().unwrap();
+        let out: u64 = run
+            .tx_finish("last", |_tx| Box::pin(async move { panic!("must replay") }))
+            .await
+            .unwrap();
+        assert_eq!(out, 3);
+        assert!(d.recover().await.unwrap().is_empty());
+    });
+}

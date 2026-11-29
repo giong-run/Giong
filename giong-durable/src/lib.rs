@@ -164,7 +164,31 @@ impl<J: Journal> Durable<J> {
             next: 1,
             input: data,
             replay: VecDeque::new(),
+            unstarted: false,
         })
+    }
+
+    /// Starts workflow `id` with `input`, writing its start record together
+    /// with its first step's record instead of on its own: one durable write
+    /// less per workflow.
+    ///
+    /// Until then the workflow is not durable: if the process stops first,
+    /// it is not recovered. That is safe for what giong-durable records
+    /// itself (a plain step still makes the start durable before it runs, and
+    /// a [`tx_step`](Run::tx_step) commits it with the step's own writes), but
+    /// a caller that must know the workflow will finish before it answers
+    /// (an HTTP 202, say) uses [`start`](Self::start).
+    pub fn start_deferred<T: Value>(&self, id: WorkflowId, input: &T) -> Run<J> {
+        let mut data = Vec::new();
+        input.encode(&mut data);
+        Run {
+            journal: self.journal.clone(),
+            id,
+            next: 1,
+            input: data,
+            replay: VecDeque::new(),
+            unstarted: true,
+        }
     }
 
     /// A `Run` for every unfinished workflow, to run again: its recorded
@@ -190,6 +214,7 @@ impl<J: Journal> Durable<J> {
                 next: 1,
                 input: start.data,
                 replay: entries,
+                unstarted: false,
             });
         }
         Ok(runs)
@@ -204,6 +229,9 @@ pub struct Run<J> {
     next: u32,
     input: Vec<u8>,
     replay: VecDeque<Entry>,
+    /// Started with [`Durable::start_deferred`], and the start record is not
+    /// written yet.
+    unstarted: bool,
 }
 
 impl<J: Journal> Run<J> {
@@ -226,6 +254,26 @@ impl<J: Journal> Run<J> {
     /// pass it to other services as an idempotency key.
     pub fn key(&self) -> String {
         format!("{}-{}", self.id, self.next)
+    }
+
+    /// The start record, for a deferred start.
+    fn start_entry(&self) -> Entry {
+        Entry {
+            workflow: self.id,
+            seq: 0,
+            kind: Kind::Start,
+            name: 0,
+            data: self.input.clone(),
+        }
+    }
+
+    /// Makes a deferred start durable, if it is not yet.
+    async fn ensure_started(&mut self) -> Result<(), Error> {
+        if self.unstarted {
+            self.journal.append(self.start_entry()).await?;
+            self.unstarted = false;
+        }
+        Ok(())
     }
 
     /// The recorded entry for the next step, checked against `name`.
@@ -270,6 +318,9 @@ impl<J: Journal> Run<J> {
             self.next += 1;
             return T::decode(&e.data);
         }
+        // The start is durable before the step's effects happen, so that a
+        // crash after them is recovered.
+        self.ensure_started().await?;
         let value = f().await;
         let mut data = Vec::new();
         value.encode(&mut data);
@@ -291,7 +342,8 @@ impl<J: Journal> Run<J> {
     /// Not cancel safe: if the future is dropped, the output may or may not
     /// become durable; if it does not, the workflow is recovered again and
     /// its steps replay.
-    pub async fn finish<T: Value>(self, output: T) -> Result<T, Error> {
+    pub async fn finish<T: Value>(mut self, output: T) -> Result<T, Error> {
+        self.ensure_started().await?;
         let mut data = Vec::new();
         output.encode(&mut data);
         self.journal

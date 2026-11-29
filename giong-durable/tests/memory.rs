@@ -81,3 +81,26 @@ fn a_changed_return_type_is_a_decode_error() {
         assert_eq!(err.code(), Code::Decode);
     });
 }
+
+#[test]
+fn a_deferred_start_is_written_before_the_first_plain_step_runs() {
+    giong::block_on(async {
+        let d = Durable::new(MemoryJournal::default());
+        let mut run = d.start_deferred(3, &1u64);
+        assert!(d.journal().entries().is_empty());
+        run.step("a", || async {
+            assert_eq!(d.journal().entries().len(), 1, "the start is durable first");
+            1u64
+        })
+        .await
+        .unwrap();
+        assert_eq!(d.journal().entries().len(), 2);
+        run.finish(1u64).await.unwrap();
+        assert!(d.recover().await.unwrap().is_empty());
+        // No step at all: finish writes the start too.
+        let run = d.start_deferred(4, &());
+        run.finish(()).await.unwrap();
+        assert_eq!(d.journal().entries().len(), 5);
+        assert!(d.recover().await.unwrap().is_empty());
+    });
+}

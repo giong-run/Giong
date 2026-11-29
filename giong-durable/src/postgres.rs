@@ -125,6 +125,32 @@ impl Journal for PgJournal {
     }
 }
 
+/// `INSERT INTO <TABLE> ... VALUES ($1, ..., $5), ...` for 1 to 3 rows, made
+/// once each, so the prepared statements are reused.
+fn insert_sql(rows: usize) -> &'static str {
+    use std::sync::OnceLock;
+    static SQL: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    SQL[rows - 1].get_or_init(|| {
+        let mut sql = format!("INSERT INTO {TABLE} (workflow, seq, kind, name, data) VALUES ");
+        for r in 0..rows {
+            if r > 0 {
+                sql.push_str(", ");
+            }
+            let b = r * 5;
+            let _ = write!(
+                sql,
+                "(${}, ${}, ${}, ${}, ${})",
+                b + 1,
+                b + 2,
+                b + 3,
+                b + 4,
+                b + 5
+            );
+        }
+        sql
+    })
+}
+
 /// The future a transactional step's body returns.
 pub type TxFuture<'t, T> = Pin<Box<dyn Future<Output = Result<T, giong_postgres::Error>> + 't>>;
 
@@ -150,6 +176,34 @@ impl Run<PgJournal> {
         T: Value,
         F: for<'t> FnOnce(&'t Transaction<'t>) -> TxFuture<'t, T>,
     {
+        self.tx(name, f, false).await
+    }
+
+    /// The workflow's last step, as [`tx_step`](Self::tx_step), with the
+    /// workflow's finish recorded in the same transaction: the step's
+    /// writes, its record and the finish commit together. Returns the step's
+    /// value, which is the workflow's output.
+    ///
+    /// Not cancel safe, like [`tx_step`](Self::tx_step).
+    pub async fn tx_finish<T, F>(mut self, name: &str, f: F) -> Result<T, Error>
+    where
+        T: Value,
+        F: for<'t> FnOnce(&'t Transaction<'t>) -> TxFuture<'t, T>,
+    {
+        let replayed = self.replaying();
+        let value = self.tx(name, f, true).await?;
+        if replayed {
+            // The step was recorded before the crash, the finish was not.
+            return self.finish(value).await;
+        }
+        Ok(value)
+    }
+
+    async fn tx<T, F>(&mut self, name: &str, f: F, finish: bool) -> Result<T, Error>
+    where
+        T: Value,
+        F: for<'t> FnOnce(&'t Transaction<'t>) -> TxFuture<'t, T>,
+    {
         let seq = self.next;
         let h = name_hash(name);
         if let Some(e) = self.take_recorded(seq, h, name)? {
@@ -169,21 +223,53 @@ impl Run<PgJournal> {
         let value = f(&tx).await.map_err(step_failed)?;
         let mut data = Vec::new();
         value.encode(&mut data);
-        tx.execute(
-            &format!(
-                "INSERT INTO {TABLE} (workflow, seq, kind, name, data) VALUES ($1, $2, $3, $4, $5)"
-            ),
-            &[
-                &(self.id as i64),
-                &(seq as i32),
-                &(Kind::Step as i16),
-                &(h as i32),
-                &data,
-            ],
-        )
-        .await
-        .map_err(Error::journal)?;
-        tx.commit().await.map_err(Error::journal)?;
+        // Up to three records in one statement: a deferred start, the step,
+        // the finish. Sent with the COMMIT, in one round trip.
+        let mut rows: Vec<Entry> = Vec::with_capacity(3);
+        if self.unstarted {
+            rows.push(self.start_entry());
+        }
+        rows.push(Entry {
+            workflow: self.id,
+            seq,
+            kind: Kind::Step,
+            name: h,
+            data: data.clone(),
+        });
+        if finish {
+            rows.push(Entry {
+                workflow: self.id,
+                seq: seq + 1,
+                kind: Kind::Finish,
+                name: 0,
+                data,
+            });
+        }
+        let cols: Vec<(i64, i32, i16, i32)> = rows
+            .iter()
+            .map(|e| {
+                (
+                    e.workflow as i64,
+                    e.seq as i32,
+                    e.kind as i16,
+                    e.name as i32,
+                )
+            })
+            .collect();
+        let mut params: Vec<&dyn giong_postgres::ToSql> = Vec::with_capacity(rows.len() * 5);
+        for (c, e) in cols.iter().zip(&rows) {
+            params.extend([
+                &c.0 as &dyn giong_postgres::ToSql,
+                &c.1,
+                &c.2,
+                &c.3,
+                &e.data,
+            ]);
+        }
+        tx.commit_after(insert_sql(rows.len()), &params)
+            .await
+            .map_err(Error::journal)?;
+        self.unstarted = false;
         self.next += 1;
         Ok(value)
     }

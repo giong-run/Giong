@@ -13,7 +13,9 @@
 //! `--journal none` runs the same steps with no journal (the baseline),
 //! `sqlite` journals into one SQLite file per worker (a `tx` step's record is
 //! a separate SQLite commit after the PostgreSQL one), `pg` journals into
-//! PostgreSQL (a `tx` step's record commits in the step's own transaction).
+//! PostgreSQL (a `tx` step's record commits in the step's own transaction),
+//! `pg-fold` also folds the start and finish records into the first and last
+//! steps' transactions (`tx` steps only).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -110,26 +112,42 @@ async fn workflow<J: Journal>(d: &Durable<J>, pool: &Pool, a: &Args, id: u64) {
 
 /// tx steps on the PostgreSQL journal: the record commits in the step's
 /// transaction.
+fn update<'t>(
+    tx: &'t giong_postgres::Transaction<'t>,
+    acct: i32,
+) -> giong_durable::postgres::TxFuture<'t, u64> {
+    Box::pin(async move {
+        let row = tx
+            .query_one(
+                "UPDATE accounts SET balance = balance + 1 WHERE id = $1 RETURNING balance",
+                &[&acct],
+            )
+            .await?;
+        row.get::<i64>(0).map(|b| b as u64)
+    })
+}
+
 async fn workflow_pg_tx(d: &Durable<PgJournal>, a: &Args, id: u64) {
-    let mut run = d.start(id, &id).await.unwrap();
+    // `pg-fold`: the start record rides in the first step's transaction and
+    // the finish in the last one's (start_deferred + tx_finish).
+    let fold = a.journal == "pg-fold";
+    let mut run = if fold {
+        d.start_deferred(id, &id)
+    } else {
+        d.start(id, &id).await.unwrap()
+    };
     let mut v = id;
     for s in 0..a.nsteps {
         let name = STEP_NAMES[s as usize % STEP_NAMES.len()];
+        if fold && s + 1 == a.nsteps {
+            let acct = account(id, s);
+            run.tx_finish(name, move |tx| update(tx, acct))
+                .await
+                .unwrap();
+            return;
+        }
         let acct = account(id, s);
-        v = run
-            .tx_step(name, move |tx| {
-                Box::pin(async move {
-                    let row = tx
-                        .query_one(
-                            "UPDATE accounts SET balance = balance + 1 WHERE id = $1 RETURNING balance",
-                            &[&acct],
-                        )
-                        .await?;
-                    row.get::<i64>(0).map(|b| b as u64)
-                })
-            })
-            .await
-            .unwrap();
+        v = run.tx_step(name, move |tx| update(tx, acct)).await.unwrap();
     }
     run.finish(v).await.unwrap();
 }
@@ -208,7 +226,7 @@ fn main() {
                 "sqlite" => J::Sqlite(Durable::new(
                     SqliteJournal::open(format!("{}/journal-{w}.db", a.dir)).unwrap(),
                 )),
-                "pg" => J::Pg(Durable::new(PgJournal::new(pool.clone()))),
+                "pg" | "pg-fold" => J::Pg(Durable::new(PgJournal::new(pool.clone()))),
                 other => panic!("unknown journal {other}"),
             });
             let lat = Rc::new(RefCell::new(Vec::<u32>::with_capacity(1 << 20)));
