@@ -6,7 +6,9 @@
 #                               without the optional io_uring features
 #                               (GIONG_IO_URING_OFF=all, as on 6.1 to 6.11), then
 #                               also on the setup tiers of kernels older than 6.1
-#                               (COOP_TASKRUN, no flags), then on the epoll driver
+#                               (COOP_TASKRUN, with every stream receive
+#                               single-shot as on a saturated worker; no flags),
+#                               then on the epoll driver
 #                               (GIONG_DRIVER=epoll)
 #   scripts/check.sh fallback <tier>
 #                               one of those four only: no-features, coop, basic
@@ -83,7 +85,10 @@ run_test() {
 run_fallback() {
     case "$1" in
         no-features) GIONG_IO_URING_OFF=all repeat_tests "io_uring without optional features" ;;
-        coop | basic) GIONG_IO_URING_OFF=all GIONG_RING_TIER="$1" repeat_tests "ring tier '$1'" ;;
+        # The coop tier also arms every stream receive single-shot, the way a
+        # saturated worker does (GIONG_RECV_MODE, src/driver/uring.rs).
+        coop) GIONG_IO_URING_OFF=all GIONG_RING_TIER=coop GIONG_RECV_MODE=single repeat_tests "ring tier 'coop', single-shot receives" ;;
+        basic) GIONG_IO_URING_OFF=all GIONG_RING_TIER=basic repeat_tests "ring tier 'basic'" ;;
         epoll) run_epoll ;;
         sandbox) GIONG_SANDBOX=read-write repeat_tests "sandbox (read-write)" ;;
         all)

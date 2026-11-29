@@ -73,6 +73,105 @@ fn recv_backlog_limit(pool: &BufPool) -> usize {
     (pool.count() as usize / 8).max(8)
 }
 
+/// The saturation score of [`Uring::recv_once`]: a turn that found work
+/// waiting adds one, any other takes `BUSY_QUIET` away, so the score only
+/// climbs while more than 8 turns in 9 are busy. The worker counts as
+/// saturated once the score reaches the threshold (`BUSY_ON` at first), and
+/// stops two quiet turns below it.
+const BUSY_ON: u16 = 24;
+const BUSY_QUIET: u16 = 8;
+/// The most the threshold backs off to (see [`Saturation::note`]).
+const BUSY_ON_MAX: u16 = 1536;
+/// Stream receive completions a park must bring for its turn to count as
+/// busy (see [`Uring::note_busy`]).
+const BUSY_BATCH: u32 = 16;
+
+/// Whether a worker is saturated (see [`Uring::recv_once`]): the score of
+/// [`BUSY_ON`], with its hysteresis and back-off.
+#[derive(Debug)]
+struct Saturation {
+    score: u16,
+    on: bool,
+    /// The score at which it switches on.
+    threshold: u16,
+    /// Since it switched on, single-shot receives have shown that they pay
+    /// off (see [`Uring::note_busy_now`]).
+    confirmed: bool,
+}
+
+impl Default for Saturation {
+    fn default() -> Self {
+        Saturation {
+            score: 0,
+            on: false,
+            threshold: BUSY_ON,
+            confirmed: false,
+        }
+    }
+}
+
+impl Saturation {
+    /// One turn: `busy` if it found work waiting; `confirmed` if, besides,
+    /// single-shot receives completed as they were submitted.
+    ///
+    /// A saturated spell that ends without one confirmed turn was a
+    /// mistake: the work waiting was not data for readers (sends completing
+    /// on a worker that writes large answers, say), and single-shot
+    /// receives only added a turn to each. The next spell then needs twice
+    /// as long a run of busy turns, up to [`BUSY_ON_MAX`], so that a worker
+    /// that looks busy that way stays multishot nearly all the time; a
+    /// confirmed spell brings the threshold back to [`BUSY_ON`].
+    #[inline]
+    fn note(&mut self, busy: bool, confirmed: bool) {
+        self.score = if busy {
+            (self.score + 1).min(self.threshold + BUSY_QUIET)
+        } else {
+            self.score.saturating_sub(BUSY_QUIET)
+        };
+        if !self.on {
+            if self.score >= self.threshold {
+                self.on = true;
+                self.confirmed = false;
+            }
+        } else {
+            self.confirmed |= confirmed;
+            if self.score + 2 * BUSY_QUIET <= self.threshold {
+                self.on = false;
+                self.threshold = if self.confirmed {
+                    BUSY_ON
+                } else {
+                    (self.threshold * 2).min(BUSY_ON_MAX)
+                };
+                self.score = 0;
+            }
+        }
+    }
+}
+
+/// How stream receives are armed (see [`Uring::recv_once`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecvMode {
+    /// Multishot while the worker keeps up, single-shot while it is
+    /// saturated: the default.
+    Adaptive,
+    /// Always multishot (`GIONG_RECV_MODE=multishot`).
+    Multishot,
+    /// Always single-shot (`GIONG_RECV_MODE=single`), so that a test run
+    /// takes the saturated path everywhere.
+    Single,
+}
+
+impl RecvMode {
+    /// Test and benchmark hook: `GIONG_RECV_MODE=adaptive|multishot|single`.
+    fn from_env() -> Self {
+        match std::env::var("GIONG_RECV_MODE").as_deref() {
+            Ok("multishot") => RecvMode::Multishot,
+            Ok("single") => RecvMode::Single,
+            _ => RecvMode::Adaptive,
+        }
+    }
+}
+
 /// A multishot accept is paused once this many accepted connections are
 /// waiting for the application; further connections then wait in the
 /// kernel's listen backlog instead of piling up as open descriptors.
@@ -154,6 +253,9 @@ struct Multi {
     multishot: bool,
     /// The owner is gone; release whatever still arrives.
     orphan: bool,
+    /// The turn of the park that submits the receive, for a single-shot
+    /// stream receive (see [`Uring::note_busy`]).
+    armed_turn: u32,
 }
 
 /// The tasks waiting on a shared multishot operation `key` after `m.waker`,
@@ -235,6 +337,31 @@ pub(crate) struct Uring {
     to_pause: Vec<usize>,
     /// A receive ran out of pool buffers during the current batch.
     starved: bool,
+    /// Whether the worker is saturated (see [`Uring::recv_once`]).
+    saturation: Saturation,
+    /// The worker may be getting busy: the saturation score is above zero,
+    /// or the last park brought a batch of completions. Only then does a
+    /// park look for waiting work (see [`Uring::note_busy`]).
+    watch: bool,
+    /// Stream receives are armed single-shot (see [`Uring::recv_once`]):
+    /// saturated, or `GIONG_RECV_MODE=single`.
+    once_now: bool,
+    recv_mode: RecvMode,
+    /// Single-shot stream receives completed since the saturation score was
+    /// last updated, and how many of them in the park that submitted them
+    /// (see [`Uring::note_busy`]).
+    once_done: u32,
+    once_inline: u32,
+    /// Receive completions that brought data since the last park (see
+    /// [`Uring::note_busy`]).
+    recv_reaped: u32,
+    /// Tests: holds the saturation on or off whatever the load.
+    #[cfg(test)]
+    force_saturation: Option<bool>,
+    /// Tests: stream receives armed multishot, armed single-shot, and
+    /// multishot ones ended to switch (`settle_recv`).
+    #[cfg(test)]
+    recv_counts: [u64; 3],
     /// Queued receive completions that hold a piece of a pool buffer.
     pooled_queued: usize,
     /// [`recv_backlog_limit`] of the pool.
@@ -1116,6 +1243,7 @@ impl Uring {
             features.push(IoUringFeature::LinkedDeadlines);
         }
         let recv_limit = recv_backlog_limit(&pool);
+        let recv_mode = RecvMode::from_env();
         // Linux 6.0 refuses a destination address on `IORING_OP_SEND` with
         // `EINVAL`, which cannot be told from a bad address: go by version.
         let send_to = kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 1));
@@ -1134,6 +1262,17 @@ impl Uring {
             cqes: Vec::with_capacity(256),
             to_pause: Vec::new(),
             starved: false,
+            saturation: Saturation::default(),
+            watch: false,
+            recv_mode,
+            once_now: recv_mode == RecvMode::Single,
+            once_done: 0,
+            once_inline: 0,
+            recv_reaped: 0,
+            #[cfg(test)]
+            force_saturation: None,
+            #[cfg(test)]
+            recv_counts: [0; 3],
             pooled_queued: 0,
             recv_limit,
             recv_copied: 0,
@@ -1320,6 +1459,7 @@ impl Uring {
             pausing: false,
             multishot: false,
             orphan: false,
+            armed_turn: 0,
         }))
     }
 
@@ -1361,6 +1501,10 @@ impl Uring {
             io => io,
         };
         let multishot = matches!(io, MultiIo::Recv { once: false, .. });
+        #[cfg(test)]
+        if matches!(io, MultiIo::Recv { .. }) {
+            self.recv_counts[usize::from(!multishot)] += 1;
+        }
         let (sqe, ring) = match io {
             MultiIo::Accept { fd } => (
                 opcode::AcceptMulti::new(types::Fd(fd))
@@ -1401,6 +1545,8 @@ impl Uring {
                 m.ring = ring;
                 m.shared = shared;
                 m.multishot = multishot;
+                // Submitted by the next park, which counts one turn more.
+                m.armed_turn = self.turn.wrapping_add(1);
             }
             _ => panic!("giong: arming an invalid multishot operation"),
         }
@@ -1419,6 +1565,9 @@ impl Uring {
             Some(Queued::Piece { bid, off, len, .. }) => {
                 self.pooled_queued -= 1;
                 let pool = self.pool.clone();
+                if self.once_now {
+                    self.settle_recv(key);
+                }
                 return MultiPoll::Data(RecvBuf::pooled(pool, bid, off, len));
             }
             Some(Queued::Heap(data)) => {
@@ -1743,6 +1892,102 @@ impl Uring {
         !self.ring.completion().is_empty()
     }
 
+    /// Updates the saturation score after a park that brought completions.
+    /// `waiting`: completions, or task work that makes them, had arrived
+    /// while the worker ran its tasks, before the park entered the kernel.
+    #[inline]
+    fn note_busy(&mut self, waiting: bool) {
+        let reaped = mem::replace(&mut self.recv_reaped, 0);
+        if reaped >= BUSY_BATCH || self.watch {
+            self.note_busy_now(waiting, reaped);
+        }
+    }
+
+    #[inline(never)]
+    fn note_busy_now(&mut self, waiting: bool, reaped: u32) {
+        // A busy turn brought data for many readers, and found it waiting:
+        // multishot receives show it as data that arrived while the worker
+        // ran its tasks; single-shot ones (which wait in no poll) as
+        // receives that completed in the park that submitted them, nearly
+        // all of them (on a worker that keeps up, a quarter of them waiting
+        // for their data costs more than multishot receives). A turn with
+        // few receive completions is never busy, however many other ones it
+        // brought: a single-shot receive costs the reader a turn before its
+        // data comes back, which only pays off when that turn serves many
+        // streams. (Counting every completion switched a server writing
+        // 64 KiB answers to 16 clients, its sends completing all the time,
+        // and raised its median latency by a tenth.)
+        let batch = reaped >= BUSY_BATCH;
+        // Once single-shot receives run, they are the measure: a turn in
+        // which more than an eighth of them waited for their data is not
+        // busy, whatever else was waiting.
+        let busy = batch
+            && match self.once_done {
+                0 => waiting,
+                done => self.once_inline * 8 >= done * 7,
+            };
+        let confirmed = busy && self.once_done > 0;
+        // Single-shot receives completed in quiet turns before this one
+        // count with it: they were not busy either.
+        self.once_done = 0;
+        self.once_inline = 0;
+        self.saturation.note(busy, confirmed);
+        #[cfg(test)]
+        if let Some(on) = self.force_saturation {
+            self.saturation = Saturation {
+                score: if on { BUSY_ON + BUSY_QUIET } else { 0 },
+                on,
+                ..Saturation::default()
+            };
+        }
+        self.once_now = match self.recv_mode {
+            RecvMode::Adaptive => self.saturation.on,
+            RecvMode::Multishot => false,
+            RecvMode::Single => true,
+        };
+        self.watch = self.saturation.score != 0 || batch;
+    }
+
+    /// Whether a stream's receive is armed single-shot now.
+    ///
+    /// A multishot receive stays in the socket's wait queue: each message
+    /// that arrives wakes it, the kernel runs the receive as task work at
+    /// the next `io_uring_enter`, then tries again to find the socket empty.
+    /// That is the cheapest way while the worker keeps up, since a reader
+    /// usually asks before its data is there. On a saturated worker (most
+    /// turns lately found new work waiting when they ended) a reader asks
+    /// late, its data is already in the socket, and a single-shot receive
+    /// armed then completes as it is submitted, with no wake-up and no
+    /// retry. Single-shot receives take whole pool buffers, so they are
+    /// used only while at least a quarter of the pool is free.
+    #[inline]
+    pub(crate) fn recv_once(&self) -> bool {
+        self.once_now
+            && (self.recv_mode == RecvMode::Single
+                || self.pool.free() * 4 >= self.pool.count() as usize)
+    }
+
+    /// Ends multishot stream receive `key` while receives are armed
+    /// single-shot (see [`recv_once`](Self::recv_once)), so that the
+    /// stream's next receive is armed that way. Called as its reader takes
+    /// data, so a stream switches on its next message.
+    #[cold]
+    #[inline(never)]
+    fn settle_recv(&mut self, key: usize) {
+        if !self.recv_once() {
+            return;
+        }
+        if let Some(OpState::Multi(m)) = self.ops.get(key) {
+            if m.multishot && m.armed && !m.pausing {
+                self.restart_multi(key);
+                #[cfg(test)]
+                {
+                    self.recv_counts[2] += 1;
+                }
+            }
+        }
+    }
+
     fn arm_wake(&mut self) {
         let buf = &mut *self.wake_buf as *mut u64 as *mut u8;
         let sqe = opcode::Read::new(types::Fd(self.wake_fd), buf, 8)
@@ -1759,6 +2004,9 @@ impl Uring {
         if !self.wake_armed && !self.closing {
             self.arm_wake();
         }
+        // Whether work arrived while the worker ran its tasks (see
+        // `note_busy`). A worker that polls has more tasks to run anyway.
+        let mut waiting = true;
         let res = match mode {
             Park::Poll => {
                 let (queued, pending) = {
@@ -1771,7 +2019,14 @@ impl Uring {
                     Ok(())
                 }
             }
-            Park::Wait(timeout) => self.enter(1, timeout),
+            Park::Wait(timeout) => {
+                // Only looked at while the worker may be getting busy.
+                if self.watch {
+                    waiting =
+                        self.ring.submission().taskrun() || !self.ring.completion().is_empty();
+                }
+                self.enter(1, timeout)
+            }
         };
         if let Err(e) = res {
             match e.raw_os_error() {
@@ -1780,7 +2035,12 @@ impl Uring {
                 _ => super::event_loop_failed("io_uring_enter", e),
             }
         }
-        self.reap();
+        // `reap`, and the saturation score of a park that brought
+        // completions (one that brought none changes nothing).
+        if !self.ring.completion().is_empty() {
+            self.reap_now();
+            self.note_busy(waiting);
+        }
         mem::take(&mut self.graveyard)
     }
 
@@ -1875,13 +2135,8 @@ impl Uring {
             for &(user_data, res, flags) in batch.iter() {
                 self.dispatch(user_data, res, flags);
             }
-            let to_pause = mem::take(&mut self.to_pause);
-            for key in to_pause {
-                self.push(
-                    opcode::AsyncCancel::new(key as u64)
-                        .build()
-                        .user_data(UD_IGNORE),
-                );
+            if !self.to_pause.is_empty() {
+                self.pause_now();
             }
             // Free buffers that are not in the ring yet go in before the
             // kernel can take more; only when there are none is the data of
@@ -1895,6 +2150,23 @@ impl Uring {
             self.pool.refill();
         }
         self.cqes = batch;
+    }
+
+    /// Cancels the multishot receives that `dispatch` found too far ahead
+    /// of their readers (rare: out of line).
+    #[cold]
+    #[inline(never)]
+    fn pause_now(&mut self) {
+        let mut to_pause = mem::take(&mut self.to_pause);
+        for &key in &to_pause {
+            self.push(
+                opcode::AsyncCancel::new(key as u64)
+                    .build()
+                    .user_data(UD_IGNORE),
+            );
+        }
+        to_pause.clear();
+        self.to_pause = to_pause;
     }
 
     fn dispatch(&mut self, user_data: u64, res: i32, flags: u32) {
@@ -1926,11 +2198,20 @@ impl Uring {
                     Some(OpState::Multi(m)) => {
                         if !more {
                             m.armed = false;
+                            if !m.multishot && m.kind == MultiKind::Recv && !m.shared {
+                                // A single-shot stream receive: did it find
+                                // its data in the socket when submitted?
+                                self.once_done = self.once_done.saturating_add(1);
+                                if m.armed_turn == self.turn {
+                                    self.once_inline = self.once_inline.saturating_add(1);
+                                }
+                            }
                         }
                         // What a receive brought: account for its buffer
                         // first, in the order the kernel posted completions.
                         let item = match cqueue::buffer_select(flags) {
                             Some(bid) if m.kind == MultiKind::Recv => {
+                                self.recv_reaped = self.recv_reaped.wrapping_add(1);
                                 let more_in_buf = flags & F_BUF_MORE != 0;
                                 match self.pool.received(m.ring, bid, res, more_in_buf) {
                                     Received::Data { bid, off, len } => Queued::Piece {
@@ -2229,6 +2510,76 @@ mod tests {
             .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
             .filter(|target| target == path)
             .count()
+    }
+
+    /// A worker counts as saturated only after a run of busy turns, stays
+    /// so through a few quiet ones, and stops after a run of quiet turns.
+    #[test]
+    fn saturation_needs_a_run_of_busy_turns_and_has_hysteresis() {
+        let mut s = Saturation::default();
+        for _ in 0..BUSY_ON - 1 {
+            s.note(true, false);
+        }
+        assert!(!s.on, "not yet saturated after {} busy turns", BUSY_ON - 1);
+        s.note(true, true);
+        assert!(s.on);
+        // One quiet turn in twenty keeps it on.
+        for _ in 0..100 {
+            for _ in 0..19 {
+                s.note(true, true);
+            }
+            s.note(false, false);
+        }
+        assert!(s.on);
+        // So does a single quiet turn from the top ...
+        s.note(false, false);
+        assert!(s.on);
+        // ... but not a run of them.
+        s.note(false, false);
+        s.note(false, false);
+        assert!(!s.on);
+        // A confirmed spell leaves the threshold where it was.
+        assert_eq!(s.threshold, BUSY_ON);
+        // One quiet turn in five never gets there: a worker that keeps up
+        // most of the time is not saturated.
+        let mut s = Saturation::default();
+        for _ in 0..1000 {
+            for _ in 0..4 {
+                s.note(true, false);
+            }
+            s.note(false, false);
+        }
+        assert!(!s.on);
+    }
+
+    /// A saturated spell in which single-shot receives never paid off
+    /// doubles the run of busy turns the next one needs, up to a limit; a
+    /// spell in which they did brings it back.
+    #[test]
+    fn unconfirmed_saturation_backs_off() {
+        let mut s = Saturation::default();
+        let spell = |s: &mut Saturation, confirmed: bool| -> u16 {
+            let mut turns = 0;
+            while !s.on {
+                s.note(true, false);
+                turns += 1;
+            }
+            s.note(true, confirmed);
+            while s.on {
+                s.note(false, false);
+            }
+            turns
+        };
+        assert_eq!(spell(&mut s, false), BUSY_ON);
+        assert_eq!(spell(&mut s, false), 2 * BUSY_ON);
+        assert_eq!(spell(&mut s, false), 4 * BUSY_ON);
+        for _ in 0..10 {
+            spell(&mut s, false);
+        }
+        assert_eq!(s.threshold, BUSY_ON_MAX);
+        assert_eq!(spell(&mut s, true), BUSY_ON_MAX);
+        assert_eq!(s.threshold, BUSY_ON);
+        assert_eq!(spell(&mut s, false), BUSY_ON);
     }
 
     /// A close whose future is dropped once it was submitted still closes
@@ -2927,6 +3278,124 @@ mod tests {
             libc::close(r);
             libc::close(w);
         }
+    }
+
+    /// Stream receives follow the saturation: multishot while the worker
+    /// keeps up, single-shot while it is saturated (multishot ones end on
+    /// their next message), multishot again after; no byte lost or
+    /// reordered on the way.
+    #[test]
+    fn stream_receives_follow_the_saturation_and_keep_their_data() {
+        use crate::driver::Driver;
+        use crate::net::{TcpListener, TcpStream};
+
+        fn with_uring<R>(f: impl FnOnce(&mut Uring) -> R) -> Option<R> {
+            crate::runtime::with_worker(|w| match &mut *w.driver.borrow_mut() {
+                Driver::Uring(u) => Some(f(u)),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })
+        }
+        fn force(on: Option<bool>) {
+            with_uring(|u| {
+                u.force_saturation = on;
+                u.once_now = on == Some(true);
+                u.watch = true;
+            });
+        }
+        fn counts() -> [u64; 3] {
+            with_uring(|u| u.recv_counts).unwrap()
+        }
+        fn message(stream: usize, seq: u64) -> Vec<u8> {
+            (0..64u64)
+                .map(|i| (seq.wrapping_mul(31) ^ (stream as u64 * 7 + i)) as u8)
+                .collect()
+        }
+        /// Each client sends a message and reads its echo, `rounds` times.
+        async fn exchange(clients: &[TcpStream], rounds: u64, seq: &mut u64) {
+            for _ in 0..rounds {
+                *seq += 1;
+                for (i, c) in clients.iter().enumerate() {
+                    let (res, _) = c.write_all(message(i, *seq)).await;
+                    res.unwrap();
+                }
+                for (i, c) in clients.iter().enumerate() {
+                    let mut got = Vec::new();
+                    while got.len() < 64 {
+                        let chunk = c.recv().await.unwrap();
+                        assert!(!chunk.is_empty(), "the echo server closed");
+                        got.extend_from_slice(&chunk);
+                    }
+                    assert_eq!(got, message(i, *seq), "stream {i}, message {seq}");
+                }
+            }
+        }
+
+        crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                if with_uring(|u| u.recv_mode) != Some(RecvMode::Adaptive) {
+                    eprintln!("skipped: needs io_uring with adaptive receives");
+                    return;
+                }
+                const STREAMS: usize = 8;
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = crate::spawn(async move {
+                    for _ in 0..STREAMS {
+                        let s = listener.accept().await.unwrap();
+                        crate::spawn(async move {
+                            loop {
+                                let buf = s.recv().await.unwrap();
+                                if buf.is_empty() {
+                                    return;
+                                }
+                                let (res, _) = s.write_all(buf.to_vec()).await;
+                                res.unwrap();
+                            }
+                        });
+                    }
+                });
+                let mut clients = Vec::new();
+                for _ in 0..STREAMS {
+                    clients.push(TcpStream::connect(addr).await.unwrap());
+                }
+                let mut seq = 0;
+
+                force(Some(false));
+                exchange(&clients, 20, &mut seq).await;
+                let quiet = counts();
+                assert!(quiet[0] >= 2 * STREAMS as u64, "multishot first: {quiet:?}");
+                assert_eq!(quiet[1], 0, "no single-shot receive while quiet: {quiet:?}");
+
+                force(Some(true));
+                exchange(&clients, 20, &mut seq).await;
+                let busy = counts();
+                assert!(
+                    busy[2] >= 2 * STREAMS as u64,
+                    "every stream switches on its next message: {busy:?}"
+                );
+                assert!(
+                    busy[1] - quiet[1] >= 20 * STREAMS as u64,
+                    "then receives single-shot: {busy:?}"
+                );
+
+                force(Some(false));
+                exchange(&clients, 5, &mut seq).await;
+                let back = counts();
+                assert!(
+                    back[0] - busy[0] >= 2 * STREAMS as u64,
+                    "multishot again: {back:?}"
+                );
+                exchange(&clients, 20, &mut seq).await;
+                let after = counts();
+                assert_eq!(after[1], back[1], "and stays so: {after:?}");
+                assert_eq!(after[2], back[2]);
+
+                drop(clients);
+                server.await.unwrap();
+            })
+            .unwrap();
     }
 }
 

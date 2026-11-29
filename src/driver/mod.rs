@@ -1194,6 +1194,18 @@ impl Driver {
         each!(self, d => d.take_accepted(key))
     }
 
+    /// Whether a stream's receive is armed single-shot now (io_uring only;
+    /// see `Uring::recv_once`).
+    #[inline]
+    pub(crate) fn recv_once(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(d) => d.recv_once(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// Stops a multishot receive that is waiting in the kernel, so that the
     /// reader's next poll starts it again (io_uring; the epoll driver reads
     /// when the socket is readable and misses nothing).
