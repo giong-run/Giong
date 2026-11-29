@@ -803,3 +803,25 @@ fn random_tables_keep_the_invariants() {
     }
     assert!(used > 1000, "only {used} inputs used the table");
 }
+
+/// An instruction that arrives a byte at a time is read again from its
+/// start each time, so nothing in it is copied or decoded before it is
+/// whole: a first string with an invalid Huffman code is refused only once
+/// the instruction is complete. Decoding it at every byte cost 15 s of a
+/// worker for 98 KB sent with a 64 KiB table.
+#[test]
+fn an_instruction_in_pieces_is_decoded_only_once_whole() {
+    let mut t = qpack::Table::new(4096);
+    assert_eq!(t.encoder_stream(&hex("3fe11f")), Ok(3));
+    // Insert with literal name: a Huffman name of 64 bytes 0xff (an
+    // invalid code: EOS), then a value of 100 bytes.
+    let mut enc = vec![0x60 | 0x1f, 64 - 31];
+    enc.extend_from_slice(&[0xff; 64]);
+    enc.push(100);
+    for i in 0..100 {
+        assert_eq!(t.encoder_stream(&enc), Ok(0), "{i} bytes of the value");
+        enc.push(b'v');
+    }
+    let e = t.encoder_stream(&enc).unwrap_err();
+    assert!(e.what.contains("Huffman"), "{e:?}");
+}
