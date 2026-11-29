@@ -478,8 +478,11 @@ fn requests_are_split_into_phases_and_grouped_by_route() {
     assert_eq!(tail.requests, 1);
     assert!(tail.pool >= Duration::from_millis(SLOW), "{tail:?}");
     let fast = checkout.breakdown(0.0, 0.5);
-    assert!(fast.requests >= 10);
-    assert!(fast.pool < Duration::from_millis(3) * fast.requests as u32);
+    assert!(fast.requests >= 10, "{fast:?}");
+    assert!(
+        fast.pool < Duration::from_millis(3) * fast.requests as u32,
+        "{fast:?}"
+    );
 
     let cart = &report.routes[1];
     assert_eq!(cart.route, Some(Route::new("GET /cart")));
