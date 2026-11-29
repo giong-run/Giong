@@ -104,6 +104,13 @@ struct Conn {
     unvalidated: bool,
     /// The deadline of this connection's live entry in `State::timers`.
     armed: Option<Instant>,
+    /// Sending halves of streams handed out and neither finished nor reset:
+    /// quinn-proto counts those among its streams that may have
+    /// unacknowledged data, with the finished and reset ones not yet
+    /// acknowledged.
+    sending: usize,
+    /// Waiting for every finished or reset stream to be acknowledged.
+    flushed: Vec<Waker>,
 }
 
 /// A stream as a handle knows it.
@@ -118,6 +125,12 @@ pub(crate) struct Sid {
 }
 
 impl Conn {
+    /// Every stream this side finished or reset is acknowledged (or the
+    /// connection is over).
+    fn is_flushed(&mut self) -> bool {
+        self.lost.is_some() || self.c.streams().send_streams() <= self.sending
+    }
+
     /// A stream of the early data the server rejected.
     fn stale(&self, s: Sid) -> bool {
         s.epoch != self.epoch
@@ -196,6 +209,7 @@ impl Conn {
         }
         self.closing.store(true, Ordering::Relaxed);
         wake_all(&mut self.waiters);
+        wake_all(&mut self.flushed);
         for w in self.streams.values_mut() {
             if let Some(w) = w.read.take() {
                 w.wake();
@@ -305,6 +319,8 @@ impl State {
             saw_early: false,
             unvalidated: false,
             armed: None,
+            sending: 0,
+            flushed: Vec::new(),
         });
         if let Some(c) = &mut self.conns[slot] {
             // The first datagram may hold 0-RTT packets after the Initial.
@@ -506,6 +522,9 @@ impl State {
         };
         let ch = conn.ch;
         conn.dirty = false;
+        if !conn.flushed.is_empty() && conn.is_flushed() {
+            wake_all(&mut conn.flushed);
+        }
         loop {
             let mut again = false;
             while let Some(ev) = conn.c.poll_endpoint_events() {
@@ -1119,6 +1138,9 @@ impl Shared {
                     );
                     // One handle per half.
                     c.refs += if dir == Dir::Bi { 2 } else { 1 };
+                    if open || dir == Dir::Bi {
+                        c.sending += 1;
+                    }
                     let sid = Sid {
                         id,
                         epoch: c.epoch,
@@ -1305,6 +1327,28 @@ impl Shared {
             return false;
         }
         c.c.send_stream(id).set_priority(priority).is_ok()
+    }
+
+    /// A sending half was finished or reset: it no longer counts among
+    /// those still being written.
+    pub(crate) fn sent(&self, h: usize) {
+        let mut st = self.st.borrow_mut();
+        let c = st.conn(h);
+        c.sending -= 1;
+    }
+
+    pub(crate) async fn flushed(self: &Rc<Self>, h: usize) {
+        poll_fn(|cx| {
+            let mut st = self.st.borrow_mut();
+            let c = st.conn(h);
+            if c.is_flushed() {
+                Poll::Ready(())
+            } else {
+                add_waker(&mut c.flushed, cx.waker());
+                Poll::Pending
+            }
+        })
+        .await
     }
 
     pub(crate) fn reset(&self, h: usize, s: Sid, code: u32) {

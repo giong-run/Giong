@@ -1,0 +1,24 @@
+== round 1 (instructions per request: delta, base, flushed, function)
+207	0	207	???:<giong_http::server::Server>::serve_h3::<h3::handle>::{closure#0}::{closure#3}::{closure#0}
+27	0	27	???:<giong_quic::SendStream as core::ops::drop::Drop>::drop
+17	113	130	???:<giong_quic::SendStream>::finish
+10.106	346.374	356.48	???:<giong_quic::proto::Shared>::stream::{closure#0}
+-13	137	124	???:<giong::executor::LocalTask<giong_http::h3::server::request<h3::handle>::{closure#0}> as giong::executor::Runnable>::run
+-168	59407.9	59239.9	PROGRAM TOTALS
+-189	224	35	???:<giong::executor::LocalTask<<giong_http::server::Server>::serve_h3<h3::handle>::{closure#0}::{closure#3}::{closure#0}> as giong::executor::Runnable>::run
+== round 2 (instructions per request: delta, base, flushed, function)
+272.6	59072.2	59344.8	PROGRAM TOTALS
+207	0	207	???:<giong_http::server::Server>::serve_h3::<h3::handle>::{closure#0}::{closure#3}::{closure#0}
+27	0	27	???:<giong_quic::SendStream as core::ops::drop::Drop>::drop
+17	113	130	???:<giong_quic::SendStream>::finish
+9.844	346.516	356.36	???:<giong_quic::proto::Shared>::stream::{closure#0}
+-13	137	124	???:<giong::executor::LocalTask<giong_http::h3::server::request<h3::handle>::{closure#0}> as giong::executor::Runnable>::run
+-189	224	35	???:<giong::executor::LocalTask<<giong_http::server::Server>::serve_h3<h3::handle>::{closure#0}::{closure#3}::{closure#0}> as giong::executor::Runnable>::run
+== round 3 (instructions per request: delta, base, flushed, function)
+859.4	58582.5	59441.9	PROGRAM TOTALS
+207	0	207	???:<giong_http::server::Server>::serve_h3::<h3::handle>::{closure#0}::{closure#3}::{closure#0}
+27	0	27	???:<giong_quic::SendStream as core::ops::drop::Drop>::drop
+17	113	130	???:<giong_quic::SendStream>::finish
+10.174	346.186	356.36	???:<giong_quic::proto::Shared>::stream::{closure#0}
+-13	137	124	???:<giong::executor::LocalTask<giong_http::h3::server::request<h3::handle>::{closure#0}> as giong::executor::Runnable>::run
+-189	224	35	???:<giong::executor::LocalTask<<giong_http::server::Server>::serve_h3<h3::handle>::{closure#0}::{closure#3}::{closure#0}> as giong::executor::Runnable>::run

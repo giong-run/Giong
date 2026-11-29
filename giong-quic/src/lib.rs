@@ -271,6 +271,17 @@ impl Connection {
         self.sh.set_priority_of(self.h, id, priority)
     }
 
+    /// Waits until the peer has acknowledged every stream this side
+    /// finished or reset. Closing the connection drops what is still unsent
+    /// or unacknowledged on them, so a side that closes after its last
+    /// writes waits for this first. Streams still being written are not
+    /// waited for. Returns at once when the connection is over.
+    ///
+    /// Cancel safe: it only waits.
+    pub async fn flushed(&self) {
+        self.sh.flushed(self.h).await
+    }
+
     /// Closes the connection with an application error code and reason.
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.sh.close_conn(self.h, code, reason);
@@ -354,7 +365,10 @@ impl SendStream {
     /// Abandons the stream: what was written and not yet delivered may
     /// never arrive, and the peer is told `code` (`RESET_STREAM`).
     pub fn reset(&mut self, code: u32) {
-        self.finished = true;
+        if !self.finished {
+            self.finished = true;
+            self.sh.sent(self.h);
+        }
         self.sh.reset(self.h, self.id, code);
     }
 
@@ -401,7 +415,10 @@ impl SendStream {
 
     /// Ends the stream after what was written.
     pub fn finish(&mut self) -> io::Result<()> {
-        self.finished = true;
+        if !self.finished {
+            self.finished = true;
+            self.sh.sent(self.h);
+        }
         self.sh.finish(self.h, self.id)
     }
 }
@@ -409,6 +426,7 @@ impl SendStream {
 impl Drop for SendStream {
     fn drop(&mut self) {
         if !self.finished {
+            self.sh.sent(self.h);
             self.sh.reset(self.h, self.id, 0);
         }
         self.sh.forget_stream(self.h, self.id, true);
