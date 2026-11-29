@@ -988,7 +988,10 @@ fn grants_lists_live_grants_and_their_refusals() {
             assert_eq!(refusal["verdict"], "refused", "{r}");
             assert_eq!(refusal["grant"], "mcp-test-tool");
             assert!(
-                refusal["target"].as_str().unwrap().contains("blocked.example.net"),
+                refusal["target"]
+                    .as_str()
+                    .unwrap()
+                    .contains("blocked.example.net"),
                 "{r}"
             );
         }

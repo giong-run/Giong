@@ -737,10 +737,9 @@ fn grants(args: &Map<String, Value>) -> Result<Value, String> {
         .iter()
         .take(limit)
         .map(|d| {
-            let unix_ms = d
-                .at
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |t| t.as_millis() as u64);
+            let unix_ms =
+                d.at.duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |t| t.as_millis() as u64);
             json!({
                 "unix_ms": unix_ms,
                 "grant": d.grant,
