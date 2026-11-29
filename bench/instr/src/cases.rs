@@ -74,6 +74,11 @@ pub const CASES: &[Case] = &[
         http1
     ),
     case!(
+        "http1-browser",
+        "giong-http server, HTTP/1.1 GET /json with a browser's 15 headers, raw keep-alive client",
+        http1_browser
+    ),
+    case!(
         "http1-client",
         "giong-http client to giong-http server, HTTP/1.1 GET /json",
         http1_client
@@ -383,6 +388,37 @@ async fn http1(m: &Meter) {
     let (listener, addr) = listen();
     let _server = giong::spawn(async move { Server::new().serve(listener, json).await });
     let client = RawClient::connect(addr, b"GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    for _ in m.iter() {
+        client.round_trip().await;
+    }
+}
+
+/// The request a desktop browser sends for a page, 767 bytes: the head size
+/// a server parses on real traffic, where `http1` has one header.
+const BROWSER_REQUEST: &[u8] = b"GET /json HTTP/1.1\r\n\
+Host: localhost\r\n\
+Connection: keep-alive\r\n\
+sec-ch-ua: \"Chromium\";v=\"142\", \"Google Chrome\";v=\"142\", \"Not_A Brand\";v=\"99\"\r\n\
+sec-ch-ua-mobile: ?0\r\n\
+sec-ch-ua-platform: \"Windows\"\r\n\
+Upgrade-Insecure-Requests: 1\r\n\
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
+Chrome/142.0.0.0 Safari/537.36\r\n\
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,\
+image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n\
+Sec-Fetch-Site: none\r\n\
+Sec-Fetch-Mode: navigate\r\n\
+Sec-Fetch-User: ?1\r\n\
+Sec-Fetch-Dest: document\r\n\
+Accept-Encoding: gzip, deflate, br, zstd\r\n\
+Accept-Language: en-US,en;q=0.9,vi;q=0.8\r\n\
+Cookie: session=4f9c2a7e1b8d4c3fa6e5d2b1c0a99887; theme=dark; _ga=GA1.1.1234567890.1732838400\r\n\
+\r\n";
+
+async fn http1_browser(m: &Meter) {
+    let (listener, addr) = listen();
+    let _server = giong::spawn(async move { Server::new().serve(listener, json).await });
+    let client = RawClient::connect(addr, BROWSER_REQUEST).await;
     for _ in m.iter() {
         client.round_trip().await;
     }
