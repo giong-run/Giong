@@ -114,6 +114,10 @@ clock (`at`, milliseconds) and indexes finish records by it.
   own database.
 - A step's return type is part of the journal: changing it for workflows in flight is a
   `GIONG-E0702` decode error. Rename the step instead.
+- To change the steps of a workflow while some are in flight, branch on
+  `run.version("change", latest)` where the code changed. A workflow that older code
+  recorded past that point gets 0 and keeps to its recorded path. A workflow that reaches
+  it for the first time records `latest` and takes the new path, on every replay too.
 
 ## Error codes
 
@@ -134,7 +138,8 @@ clock (`at`, milliseconds) and indexes finish records by it.
 
 ## Known limits
 
-- Workflow code upgrades for in-flight workflows have no versioning beyond step names.
+- Versioning is per change point (`Run::version`). Nothing tells when the last workflow on
+  an old branch has finished, so the application decides when to drop that branch.
 - Steps are explicit: `run.step`, `run.tx_step`, `run.http`. There is no journaling below
   the step level, for the reason given under "Why requests".
 - The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first with a current

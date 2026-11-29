@@ -158,3 +158,61 @@ fn compaction_keeps_start_and_finish_and_forgetting_frees_the_id() {
         );
     });
 }
+
+#[test]
+fn a_version_point_keeps_old_workflows_on_their_path_and_new_ones_on_the_new_one() {
+    giong::block_on(async {
+        let d = Durable::new(MemoryJournal::default());
+        // Old code: steps a, b and c, no version point. Crash after b.
+        let mut old = d.start(1, &1u64).await.unwrap();
+        old.step("a", || async { 1u64 }).await.unwrap();
+        old.step("b", || async { 2u64 }).await.unwrap();
+        drop(old);
+        // A workflow that new code starts.
+        let mut fresh = d.start(2, &2u64).await.unwrap();
+        // New code: a, then a version point, then b or the new step tax.
+        async fn new_code(run: &mut Run<MemoryJournal>) -> Result<Vec<&'static str>, Error> {
+            let mut path = vec![];
+            run.step("a", || async { 1u64 }).await?;
+            path.push("a");
+            if run.version("tax", 1).await? >= 1 {
+                run.step("tax", || async { 7u64 }).await?;
+                path.push("tax");
+            }
+            run.step("b", || async { 2u64 }).await?;
+            path.push("b");
+            run.step("c", || async { 3u64 }).await?;
+            path.push("c");
+            Ok(path)
+        }
+        assert_eq!(new_code(&mut fresh).await.unwrap(), ["a", "tax", "b", "c"]);
+        drop(fresh);
+
+        let mut runs = d.recover().await.unwrap();
+        let mut fresh = runs.pop().unwrap();
+        let mut old = runs.pop().unwrap();
+        assert_eq!((old.id(), fresh.id()), (1, 2));
+        // The old workflow recorded b past the version point: it replays a
+        // and b on the original path, then runs c live.
+        assert_eq!(new_code(&mut old).await.unwrap(), ["a", "b", "c"]);
+        // The new one replays all of it, version point included.
+        assert_eq!(new_code(&mut fresh).await.unwrap(), ["a", "tax", "b", "c"]);
+        assert!(!fresh.replaying());
+        // A workflow that old code left before the version point takes the
+        // new path: nothing it recorded says otherwise.
+        let mut early = d.start(3, &3u64).await.unwrap();
+        early.step("a", || async { 1u64 }).await.unwrap();
+        drop(early);
+        let mut early = take(d.recover().await.unwrap(), 3);
+        assert_eq!(new_code(&mut early).await.unwrap(), ["a", "tax", "b", "c"]);
+        // A later version at the same place still reads 1 for this workflow.
+        drop(fresh);
+        let mut fresh = take(d.recover().await.unwrap(), 2);
+        fresh.step("a", || async { 1u64 }).await.unwrap();
+        assert_eq!(fresh.version("tax", 2).await.unwrap(), 1);
+    });
+}
+
+fn take(runs: Vec<Run<MemoryJournal>>, id: u64) -> Run<MemoryJournal> {
+    runs.into_iter().find(|r| r.id() == id).unwrap()
+}

@@ -396,6 +396,41 @@ impl<J: Journal> Run<J> {
         Ok(Ok(value))
     }
 
+    /// Which version of the change `change` this workflow follows: lets
+    /// new code keep running the workflows that older code started.
+    ///
+    /// Put the call where the code changed, and branch on its result:
+    ///
+    /// ```ignore
+    /// if run.version("charge-with-tax", 1).await? >= 1 {
+    ///     run.step("tax", || tax(order)).await?;
+    /// }
+    /// ```
+    ///
+    /// A workflow that reaches the call for the first time records `latest`
+    /// as a step and gets it back, now and on every replay. A workflow that
+    /// older code recorded past this point, without the call, gets 0 and
+    /// records nothing, so it keeps to the path its journal holds. Raise
+    /// `latest` with each further change at the same place, and drop a
+    /// branch once no workflow in flight can take it.
+    ///
+    /// The first call in a workflow started with
+    /// [`Durable::start_deferred`] makes the start durable on its own, as a
+    /// plain step does.
+    ///
+    /// Not cancel safe, like [`step`](Self::step).
+    pub async fn version(&mut self, change: &str, latest: u32) -> Result<u32, Error> {
+        let name = format!("version {change}");
+        let h = name_hash(&name);
+        if let Some(e) = self.replay.front() {
+            if !(e.seq == self.next && e.kind == Kind::Step && e.name == h) {
+                // Recorded by code without this change: the original path.
+                return Ok(0);
+            }
+        }
+        self.step(&name, || async move { latest }).await
+    }
+
     /// Records the workflow's output; after this it is not recovered again.
     ///
     /// Not cancel safe: if the future is dropped, the output may or may not
