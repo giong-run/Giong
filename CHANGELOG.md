@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-11-29
+
 A QPACK security fix, zero-copy sends for QUIC and proxies, and per-request arenas. With a
 QPACK dynamic table (`qpack_table_size`, off by default), an encoder-stream instruction that
 arrives in pieces is decoded only once it is whole: a peer that sent it a byte at a time held a
@@ -35,6 +37,99 @@ out without it): `Scope::grant` limits which hosts, addresses, directories, prog
 secrets a task and its children may reach, refusing with `GIONG-E0053` and `GIONG-E0054`, for
 112 to 286 more instructions per checked connect or open inside a grant, and none without the
 feature. No API is removed or changed.
+
+### Added
+
+- **giong**: the `allocator-api` feature (Rust 1.100, the first release with a stable
+  `Allocator` trait; off by default, and the rest of giong stays on Rust 1.80):
+  `giong::arena::Arena`, memory for one request that implements `Allocator`
+  (`Vec::new_in(arena.clone())`, `Box::new_in`). It serves allocations by moving a pointer
+  forward in blocks that the worker reuses (a thread keeps up to 64 free 4 KiB first
+  blocks), reuses the room of the last allocation freed (a growing `Vec` grows in place),
+  and gives everything back at once when the last clone is dropped.
+- **giong-postgres**, **giong-mysql**: with `allocator-api`, `Client::query_in(sql, params,
+  &arena)` and `Pool::query_in`: `query` with the rows' values and the list of rows in an
+  arena (`Vec<Row, Arena>`, the same `Row`), three of the client's five allocations per
+  statement fewer. Against bench/instr's fake servers with glibc's malloc, instructions per
+  query -2.5% (io_uring) and -1.8% (epoll) for PostgreSQL, -2.7% and -1.7% for MySQL; with
+  the instr gate's fixed-cost allocator, -0.15% to -0.23% (`bench/arena.py`, results in
+  `bench/results/arena/`). Built without the feature, nothing changes.
+- **giong**: capability grants on task scopes, behind the unstable `unstable-grants` feature
+  (off by default, compiled out without it). `Scope::grant(Grant)` limits what a task and
+  everything it spawns may reach: hosts and ports by name (checked before the DNS query, and a
+  granted name that resolves to a loopback, link-local or metadata address is refused), address
+  ranges, Unix sockets, listening ports, directories (opens on Linux go through `openat2`
+  `RESOLVE_BENEATH`, so a symlink cannot leave the directory), programs, and secrets that are
+  only revealed to the destination they are bound to. An inner grant only narrows. A refusal is
+  `GIONG-E0053` (`GIONG-E0054` for a secret), journaled in `giong::grant::decisions()`; audit
+  mode refuses nothing and logs what it would refuse; `grant::live()`, `Grant::rules()` and
+  `grant::recent_decisions()` show what is in force. Design: `docs/design/capability-grants.md`.
+  Cost inside a grant (callgrind): +112 instructions per connect by address, +212 per connect
+  by name, +286 per file open (no difference in wall time: 1,110 ns against 1,081 ns, median
+  of 15 runs), +177 per spawn; none without the feature, within 0.70% on every
+  `scripts/instr.py` row with it and no grant.
+- **giong-tls, giong-postgres, giong-mysql, giong-redis, giong-http, giong-mcp**: an
+  `unstable-grants` feature each (off by default). A `TlsStream` says where it goes
+  (`giong::grant::Destination`) when its TLS name is the host its TCP connection was made to;
+  `Config::password_secret` takes a database password as a grant's secret, and the HTTP
+  client's `RequestBuilder::header_secret` a header value, each revealed only to the server
+  the secret is bound to (`GIONG-E0054` otherwise; a `Host` header naming another host is
+  refused). giong-mcp's `grants` tool lists the grants alive, their rules and counts, and the
+  latest refusals.
+- **giong-quic**: `SendStream::write_chunk(Bytes)` sends owned bytes without copying them:
+  the stream keeps the `Bytes` (a reference count) until the peer has acknowledged them,
+  where `write_all(&[u8])` copies every byte into the stream first. Serving 16 MiB answers
+  on one worker it takes 24% less server CPU per KiB than `write_all` and 13% less than
+  quinn's own `write_chunk` (970 against 1,273 and 1,109 ns/KiB, 8.3 against 7.3 Gbit/s
+  for quinn); data in `bench/results/quic-write-chunk/`.
+- **giong**: `TcpStream::splice_to` and `UnixStream::splice_to` move bytes from one stream
+  to another until the source ends or a limit is reached, what a proxy does with a body or
+  a tunnel. On Linux the bytes never enter the program: each step is a non-blocking
+  `splice(2)` through a pipe, made when the socket is ready, on io_uring and on epoll alike
+  (io_uring's own splice would hold a blocking kernel thread per waiting connection). A
+  one-worker proxy moving 8 streams spent 23% less CPU per GiB than a `read` and
+  `write_all` loop and 20% less than one with `recv_into`, and moved 30% more per second;
+  forwarded bodies of 64 KiB and 1 MiB cost 32% less CPU each, 16 KiB ones 11% less, and
+  calls of 4 KiB or less copy through a buffer, so they cost the same as the loop. It may
+  follow `recv` on the same stream (what `recv` already took in goes first, and a limit
+  inside it leaves the rest to the next `recv`). Each worker keeps up to 4 empty pipes for
+  later calls; pipes that carry a stream are enlarged to 1 MiB within a quarter of the
+  user's pipe pages (`fs.pipe-user-pages-soft`), so a busy proxy never shrinks the pipes of
+  other programs. On macOS and Windows the same call copies through one 64 KiB buffer. No
+  new error code, and no change for code that does not call it. Method and raw data:
+  `bench/pipelines`, `bench/results/pipelines-splice/`.
+- **giong-http**: the HTTP/2 frame code is proven to read and write exactly the frame
+  formats of `verify/h2_frame.vest`, whose parsers and serializers
+  [Vest](https://github.com/secure-foundations/vest) generates with Verus proofs that they
+  round-trip and cannot be fooled by a second encoding: a frame header Gióng writes reads
+  back the same, two headers it reads as the same differ at most in the reserved bit, and
+  nothing in the frame layer panics or reads past a slice. The shipped code is unchanged
+  (byte-identical machine code), with no new dependency; `docs/verus.md` has what is proven
+  and the measurements behind keeping Gióng's own code rather than Vest's.
+
+### Changed
+
+- **giong**: a worker reads the clock once when it wakes up, and its timers fire by that
+  reading in nanoseconds instead of a second read converted from an `Instant`; a turn that
+  ends in the millisecond of the last check skips the timer wheel. HTTP/1.1 requests take
+  about 5% fewer instructions, giong-web routes 3.5% and giong-redis commands 7%, with
+  every timer firing at the same time as before
+  (`bench/results/turn-clock/`).
+- **giong**: the future of `Resolver::lookup_ip`, `lookup_host` and `TcpStream::connect` by name
+  is about 20 times smaller (connect: 5,624 to 288 bytes, lookup: 5,328 to 136): the DNS
+  queries' state is boxed, and only when a lookup goes to the network. A task that connects by
+  name no longer carries 5 KB it rarely uses, and no longer copies it each time it is made;
+  instructions per connect are unchanged (6,872 and 6,868, callgrind).
+
+### Security
+
+- **giong-http**: with a QPACK dynamic table (`Server::qpack_table_size` or
+  `ClientBuilder::qpack_table_size`, off by default), an encoder-stream instruction that
+  arrives in pieces is decoded only once it is whole. Each piece made the decoder read the
+  instruction again from its start, copying and Huffman-decoding its first string each time,
+  so a peer that sent a long first string and then the rest a byte at a time held a worker for
+  as long as it liked: with a 64 KiB table, about 15 s of CPU for 98 KB sent (1.1 ms now), and
+  1 s for 26 KB with a 16 KiB table (0.2 ms now).
 
 ## [1.6.1] - 2026-11-29
 
@@ -4467,7 +4562,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.2...HEAD
+[1.6.2]: https://github.com/giong-run/Giong/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/giong-run/Giong/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/giong-run/Giong/compare/v1.5.7...v1.6.0
 [1.5.7]: https://github.com/giong-run/Giong/compare/v1.5.6...v1.5.7
