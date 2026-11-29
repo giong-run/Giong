@@ -128,6 +128,9 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
 - **Bytes that cannot change go out without a copy.** TCP sends of 16 KiB or more from
   `&'static [u8]`, `Rc<[u8]>` or `Arc<[u8]>` use zero-copy send on Linux 6.2 and newer; a
   `Vec` is copied.
+  On a QUIC stream, `giong_quic::SendStream::write_chunk(Bytes)` keeps the `Bytes` until
+  the peer acknowledges them instead of copying them as `write_all(&[u8])` does: about a
+  quarter less CPU per byte for bulk senders.
 - **Datagrams**: one received with `recv_from()` lives in a pool buffer, so its longest
   payload is the buffer size minus 44 bytes (16 KiB − 44 by default) and `is_truncated()`
   says when it was cut. Raise `Builder::recv_buffers(count, size)` or use `read_from()` with

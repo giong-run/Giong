@@ -126,6 +126,69 @@ fn giong_client_and_server() {
         .unwrap();
 }
 
+/// `write_chunk` hands owned `Bytes` to the stream: chunks larger than the
+/// peer's 1 MiB stream window go out in parts (the chunk is advanced past
+/// what each write took), several chunks follow one another in order, and
+/// an empty chunk is a no-op.
+#[test]
+fn write_chunk_sends_owned_bytes_in_order() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            // Answers every stream with its bytes reversed, in two chunks.
+            giong::spawn(async move {
+                while let Some(conn) = server.accept().await {
+                    giong::spawn(async move {
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            giong::spawn(async move {
+                                let mut req = recv.read_to_end(4 << 20).await.unwrap();
+                                req.reverse();
+                                let mut req = bytes::Bytes::from(req);
+                                let tail = req.split_off(req.len() / 3);
+                                send.write_chunk(req).await.unwrap();
+                                send.write_chunk(bytes::Bytes::new()).await.unwrap();
+                                send.write_chunk(tail).await.unwrap();
+                                send.finish().unwrap();
+                            });
+                        }
+                    });
+                }
+            });
+
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap();
+            let conn = std::rc::Rc::new(client.connect(addr, "localhost", &cfg).await.unwrap());
+            let mut tasks = Vec::new();
+            for n in [0usize, 1, 1200, 70_000, 3 << 20] {
+                let conn = conn.clone();
+                tasks.push(giong::spawn(async move {
+                    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                    let data = bytes::Bytes::from(payload(n));
+                    send.write_chunk(data.clone()).await.unwrap();
+                    send.finish().unwrap();
+                    let got = recv.read_to_end(4 << 20).await.unwrap();
+                    let mut want = data.to_vec();
+                    want.reverse();
+                    assert!(got == want, "stream of {n} bytes");
+                }));
+            }
+            for t in tasks {
+                giong::time::timeout(Duration::from_secs(20), t)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .unwrap();
+}
+
 #[test]
 fn a_wrong_server_name_fails_with_its_code() {
     giong::Builder::new()
