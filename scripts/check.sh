@@ -228,6 +228,12 @@ run_miri() {
     echo "== Miri: giong-postgres, giong-mysql (read buffers)"
     cargo +nightly miri test --quiet -p giong-postgres --lib -- connect::
     cargo +nightly miri test --quiet -p giong-mysql --lib -- connect::
+    # The allocator-api feature: giong's arena, and the database clients'
+    # rows in it.
+    echo "== Miri: the arena and rows in it (allocator-api)"
+    cargo +nightly miri test --quiet --lib --features allocator-api -- arena::
+    cargo +nightly miri test --quiet -p giong-postgres --lib --features allocator-api -- row::
+    cargo +nightly miri test --quiet -p giong-mysql --lib --features allocator-api -- row::
 }
 
 run_sim() {

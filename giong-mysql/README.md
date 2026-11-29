@@ -131,6 +131,7 @@ Each connection starts its session with:
 | `Client::connect(&config)` | Opens a connection: TCP or Unix socket, TLS, authentication, the session settings, all within `connect_timeout`. |
 | `client.query(sql, &[&a, &b])` | All the rows, as `Vec<Row>`. Parameters are `?`. A stored procedure (`CALL`) gives the rows of its first result. |
 | `client.query_one(..)`, `query_opt(..)` | Exactly one row (`ErrorKind::RowCount` otherwise); at most one. |
+| `client.query_in(sql, &[..], &arena)` | With the `allocator-api` feature (Rust 1.100): `query`, with the rows' values and the list of rows in a `giong::arena::Arena` (`Vec<Row, Arena>`), three allocations fewer per statement; `pool.query_in(..)` too. The rows keep the arena's memory until they are dropped. |
 | `client.execute(..)` | The number of rows inserted, updated (matched, including rows already holding the new values) or deleted. |
 | `client.insert(..)` | The `AUTO_INCREMENT` id an `INSERT` generated (of its first row), or `None` if it generated none; the statement ran either way. |
 | `client.batch_execute(sql)` | Several statements separated by `;`, with no parameters and no results, stopping at the first error. For migrations and setup. |

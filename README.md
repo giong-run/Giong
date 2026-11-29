@@ -245,7 +245,8 @@ Against the Tokio crate each giong crate replaces, one core each (details and lo
 | Use it for | production | developing and testing on a Mac | services that have to run on Windows |
 
 - **Rust 1.80** or newer for every crate except [`giong-quic`](giong-quic/README.md), and
-  with it giong-http's `http3` feature, which need **1.85**. How this minimum, the
+  with it giong-http's `http3` feature, which need **1.85**, and the `allocator-api`
+  feature (`giong::arena`, the database clients' `query_in`), which needs **1.100**. How this minimum, the
   kernel minimums and the API move during 1.x: [docs/STABILITY.md](docs/STABILITY.md).
 - **io_uring is often blocked** by default (Docker's and containerd's seccomp profiles,
   gVisor, the `kernel.io_uring_disabled` sysctl). giong then runs on epoll without being
@@ -462,6 +463,7 @@ What matters at run time:
 | Files | `fs::File::open` / `create` / `options`; `read_at` / `write_at` / `write_all_at` / `sync_all` / `sync_data` / `allocate` / `metadata` / `len` / `close`; `fs::read`, `write`, `metadata`, `rename`, `remove_file`, `create_dir`, `remove_dir`, `read_dir`; `fs::Root::new(dir)` / `open` / `create` / `read` / `metadata` / `open_root` and `OpenOptions::open_in` for paths from requests or uploads: opened beneath the directory, with `..`, absolute paths and symbolic links refused by the kernel during the open (`openat2` `RESOLVE_BENEATH`, an io_uring operation) |
 | Sandbox | `Builder::sandbox(Sandbox::best_effort().files(FileAccess::ReadOnly))` (or `require`, `audit`): each worker's io_uring ring runs only the operations giong submits (`IORING_REGISTER_RESTRICTIONS`); on Linux 7.0 every ring a covered thread creates later too, and opens for writing are refused by BPF filters; operations by path the sandbox does not allow fail with `GIONG-E0051`; `sandbox::report()` says which layers a worker got. io_uring stays on, where seccomp profiles block it |
 | Time | `time::sleep`, `sleep_until`, `timeout(duration, fut)` |
+| Arenas | With the `allocator-api` feature (Rust 1.100): `arena::Arena::new()` / `with_capacity(bytes)`, a per-request bump arena that implements the standard `Allocator` trait (`Vec::new_in(arena.clone())`), its blocks reused by the worker; the database clients' `query_in(sql, params, &arena)` puts a result's rows in it |
 | Shutdown | `shutdown_signal()`, `until_shutdown(fut)`, `is_shutting_down()`, `Handle::shutdown()` |
 | Across threads | `Handle::spawn_on(worker, \|\| async { .. }) -> RemoteJoinHandle<T>` (await or abort it from any thread), `Handle::spawn_balanced(\|\| async { .. })` (the first idle worker starts it), `Handle::least_loaded_worker()`, `sync::mpsc::unbounded()`, `sync::mpsc::bounded(n)` (senders wait when full), `sync::oneshot::channel()` (one value) |
 | Errors | Every error giong raises starts with a code (`GIONG-E0102: no address found for …`) and links to its page in [docs/errors](docs/errors/README.md); `error::code(&err)` returns it as a `Code` to match on |

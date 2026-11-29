@@ -11,6 +11,11 @@ documentation = "https://docs.rs/giong-mysql"
 keywords = ["mysql", "database", "io-uring", "async"]
 categories = ["database", "network-programming", "asynchronous"]
 
+[features]
+# `Client::query_in` and `Pool::query_in`: a result's rows in a
+# `giong::arena::Arena`. Needs Rust 1.100 (the stable `Allocator` API).
+allocator-api = ["giong/allocator-api"]
+
 [dependencies]
 giong = { path = "..", version = "1.6.1" }
 giong-tls = { path = "../giong-tls", version = "1.6.1" }

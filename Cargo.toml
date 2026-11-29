@@ -53,6 +53,11 @@ unstable-udp-offload = []
 # none of its code unless this is on (`giong dev --release` turns it on for its
 # own build), and refuses to start under giong dev with a coded error.
 dev = []
+# `giong::arena::Arena`, a per-request bump arena that implements the
+# standard `Allocator` trait, and the `query_in` methods of the database
+# clients that use it. Needs Rust 1.100 (the stable `Allocator` API); the rest
+# of giong keeps its minimum Rust (1.80).
+allocator-api = []
 
 [lints.rust]
 # Set by scripts/check.sh for ThreadSanitizer builds (see Driver::close_fd).
