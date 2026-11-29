@@ -1388,13 +1388,19 @@ fn acknowledged_waits_until_the_peer_has_the_whole_stream() {
                 let (_send, mut recv) = conn.accept_bi().await.unwrap();
                 let read = recv.read_to_end(1 << 20).await.map(|all| all.len());
                 tx.send(read).unwrap();
+                // Held until the client closes it: dropping it would close
+                // it before the acknowledgement of the end went out.
+                let _ = conn.accept_bi().await;
             });
             let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             let cfg = ClientConfig::new(client_tls(ca)).unwrap();
             let conn = client.connect(addr, "localhost", &cfg).await.unwrap();
             let (mut stopped, _recv) = conn.open_bi().await.unwrap();
             stopped.write_all(b"abc").await.unwrap();
-            let e = stopped.acknowledged().await.expect_err("stopped by the peer");
+            let e = stopped
+                .acknowledged()
+                .await
+                .expect_err("stopped by the peer");
             assert_eq!(giong_quic::reset_code(&e), Some(9), "{e}");
             // Half a megabyte is mostly still to send when finish returns;
             // once it is acknowledged, closing the connection loses none
@@ -1439,6 +1445,7 @@ fn flushed_waits_until_every_finished_stream_is_acknowledged() {
                     total += recv.read_to_end(1 << 20).await.map_or(0, |all| all.len());
                 }
                 tx.send(total).unwrap();
+                let _ = conn.accept_bi().await;
             });
             let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             let cfg = ClientConfig::new(client_tls(ca)).unwrap();
