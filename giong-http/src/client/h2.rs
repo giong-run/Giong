@@ -30,7 +30,7 @@ use giong::time::sleep_until;
 use super::conn::Stream as Socket;
 use crate::body::{Next, StreamBody};
 use crate::h2::frame::{self, Head, Reason, PREFACE};
-use crate::h2::hpack::{Decoder, Encoder, Index, TABLE_SIZE};
+use crate::h2::hpack::{Decoder, Encoder, Index, Known, TABLE_SIZE};
 use crate::parse::{is_field_value, is_token_str};
 use crate::trailers::Trailers;
 
@@ -759,10 +759,10 @@ impl State {
         let mut block = Vec::with_capacity(64 + req.path.len());
         let e = &mut self.encoder;
         e.begin(&mut block);
-        e.field(b":method", req.method.as_bytes(), Index::Yes, &mut block);
-        e.field(b":scheme", req.scheme.as_bytes(), Index::Yes, &mut block);
-        e.field(
-            b":authority",
+        e.known(Known::METHOD, req.method.as_bytes(), Index::Yes, &mut block);
+        e.known(Known::SCHEME, req.scheme.as_bytes(), Index::Yes, &mut block);
+        e.known(
+            Known::AUTHORITY,
             req.authority.as_bytes(),
             Index::Yes,
             &mut block,
@@ -772,7 +772,7 @@ impl State {
         } else {
             Index::Yes
         };
-        e.field(b":path", req.path.as_bytes(), path_index, &mut block);
+        e.known(Known::PATH, req.path.as_bytes(), path_index, &mut block);
         for (name, value) in req.fields {
             let index = match &**name {
                 "authorization" | "cookie" | "proxy-authorization" => Index::Never,

@@ -66,7 +66,7 @@ use giong::observe::RequestTrace;
 use giong::time::sleep_until;
 
 use super::frame::{self, Head, Reason, PREFACE};
-use super::hpack::{Decoder, Encoder, Index, TABLE_SIZE};
+use super::hpack::{Decoder, Encoder, Index, Known, TABLE_SIZE};
 use super::request::{Builder, Built, TrailerBlock};
 use super::wake::Wakers;
 use crate::body::{Failure, Next, Pipe, RateClock, StreamBody};
@@ -1705,10 +1705,10 @@ impl Session {
         self.encoder.status(status, &mut block);
         if status >= 200 {
             self.encoder
-                .field(b"date", &crate::date::now(), Index::Yes, &mut block);
+                .known(Known::DATE, &crate::date::now(), Index::Yes, &mut block);
             if end_stream && status != 204 && status != 304 {
                 self.encoder
-                    .field(b"content-length", b"0", Index::Yes, &mut block);
+                    .known(Known::CONTENT_LENGTH, b"0", Index::Yes, &mut block);
             }
         }
         self.reserve_out();
@@ -1735,12 +1735,12 @@ impl Session {
         self.encoder.begin(&mut block);
         self.encoder.status(status, &mut block);
         self.encoder
-            .field(b"date", &crate::date::now(), Index::Yes, &mut block);
+            .known(Known::DATE, &crate::date::now(), Index::Yes, &mut block);
         if !bodiless && !streaming {
             let mut digits = [0; 20];
             let digits = itoa(body.len(), &mut digits);
             self.encoder
-                .field(b"content-length", digits, Index::No, &mut block);
+                .known(Known::CONTENT_LENGTH, digits, Index::No, &mut block);
         }
         let mut name = mem::take(&mut self.name);
         for (n, v) in resp.header_fields() {
