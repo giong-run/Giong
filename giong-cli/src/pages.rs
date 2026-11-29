@@ -1025,6 +1025,23 @@ Two executions of the same workflow run at once (two processes recovered it, or 
 
 [All error codes](README.md)
 "#),
+    (707, r#"# GIONG-E0707: a request step failed before it had a response
+
+Raised by giong-durable, running `Run::http`. In code: `giong::error::Code::DurableRequest`.
+
+## What happened
+
+The request could not be sent, or no response came back (a refused connection, a timeout, a TLS failure). Nothing was recorded: the step has no result yet. The server may still have received the request and acted on it.
+
+A response with any status, 404 and 500 included, is not this error: it is the step's result, and it is recorded.
+
+## How to fix it
+
+- Call `Run::http` again for the same step, now or after a pause: it sends the same `Idempotency-Key`, so a server that honours the header acts on the request at most once.
+- Or stop the workflow and run it again from `Durable::recover` later: the step is sent again, with the same key.
+
+[All error codes](README.md)
+"#),
     (1101, r#"# GIONG-E1101: invalid HTTP request
 
 Raised by giong-http's client, before anything is sent. In code: `giong::error::Code::HttpClientRequest`.

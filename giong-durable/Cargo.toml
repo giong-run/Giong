@@ -18,9 +18,13 @@ sqlite = ["dep:rusqlite"]
 # The PostgreSQL journal, and steps whose record commits in the step's own
 # transaction.
 postgres = ["dep:giong-postgres"]
+# HTTP requests as steps (`Run::http`), through giong-http's client, each with
+# the step's idempotency key.
+http = ["dep:giong-http"]
 
 [dependencies]
 giong = { path = ".." }
+giong-http = { path = "../giong-http", features = ["client"], optional = true }
 giong-postgres = { path = "../giong-postgres", optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 

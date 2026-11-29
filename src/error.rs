@@ -342,6 +342,9 @@ codes! {
     DurableAlreadyStarted = 705, AlreadyExists, "the workflow was already started";
     /// Another execution of the workflow recorded this step.
     DurableConflict = 706, AlreadyExists, "another execution of the workflow recorded this step";
+    /// A request step (`Run::http`) failed before it had a response;
+    /// nothing was recorded.
+    DurableRequest = 707, Other, "a request step failed before it had a response";
 
     // ------------------------------------------------- giong-http client
     /// The URL, a header, the method or the client's settings are not

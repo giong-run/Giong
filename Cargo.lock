@@ -472,6 +472,7 @@ name = "giong-durable"
 version = "0.1.0"
 dependencies = [
  "giong",
+ "giong-http",
  "giong-postgres",
  "libc",
  "rusqlite",

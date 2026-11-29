@@ -48,7 +48,7 @@ echo "== Rust $MSRV: the workspace without giong-quic, giong-http and giong-dura
 cargo +"$MSRV" check --quiet --workspace --exclude giong-quic --exclude giong-http --exclude giong-durable \
     --features "$(features_but_allocator_api giong-quic giong-http giong-durable)"
 echo "== Rust $MSRV: giong-durable without sqlite"
-cargo +"$MSRV" check --quiet -p giong-durable --features postgres
+cargo +"$MSRV" check --quiet -p giong-durable --features postgres,http
 echo "== Rust $MSRV: giong-http without http3"
 cargo +"$MSRV" check --quiet -p giong-http --features tls,client
 echo "== Rust $MSRV_QUIC: giong-quic and giong-http with every feature"

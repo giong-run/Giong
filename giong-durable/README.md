@@ -43,6 +43,8 @@ for mut run in durable.recover().await? {
 | `Run::tx_step` on `PgJournal` | `postgres` | The record is inserted **inside the step's own transaction**: the step's writes and its record commit together, so the step never runs twice and never half-happens. |
 | `MemoryJournal` | | In memory, for tests. |
 
+The `http` feature adds `Run::http` (below), on any journal.
+
 A workflow made only of transactional steps needs no durable write of its own:
 `Durable::start_deferred` writes the start record in the first step's transaction (a plain
 step still makes it durable before it runs), `Run::tx_finish` writes the finish in the last
@@ -58,6 +60,39 @@ once, so every other task that is ready in the same turn appends to the same bat
 commits the batch and wakes every task waiting on it. While a commit is in flight, new
 appends gather in the next batch, so batches grow with load and a lone workflow pays one
 commit per step.
+
+## HTTP requests as steps
+
+With the `http` feature, `Run::http` sends a request through a giong-http `Client` as the
+next step:
+
+```rust
+let charge = run
+    .http(&client, "POST", "https://payments.internal/charges", |req| req.json(body))
+    .await?;
+```
+
+The step is named `"{method} {url}"` and the request carries the step's `Run::key()` in an
+`Idempotency-Key` header. Any response, whatever its status, is recorded and returned again
+on replay without sending anything. A request that gets no response (refused, timed out)
+records nothing and fails with `GIONG-E0707`. Calling again, or recovering later, sends it
+again with the same key, so a server that honours the header acts once.
+
+PostgreSQL requests to the journal's own database are steps already, with no key needed:
+`Run::tx_step` commits the step's writes and its record together.
+
+### Why requests, and not every I/O completion
+
+The prototype planned to journal below the step level, from giong's own I/O completions
+through the record/replay hooks (giong's `unstable-record`). That would replay a crashed
+workflow exactly, but it could not go on from there. The workflow's sockets, TLS sessions
+and open transactions died with the process. Code that resumed after replaying their
+completions would go on using connections that no longer exist. Replay without the kernel
+works for debugging (giong's record/replay stops with `GIONG-E0044` where the recording
+ends), not for recovery. A request on a pooled client opens, uses and returns its
+connection within the step. A step boundary is a point where nothing live crosses, so that
+is where replay can stop and the workflow can go on for real. To debug a workflow that
+failed, record its worker with giong's record/replay and replay it there.
 
 ## Retention
 
@@ -95,12 +130,13 @@ clock (`at`, milliseconds) and indexes finish records by it.
 | E0703 | A transactional step's own statements failed; it was rolled back, nothing recorded |
 | E0705 | A workflow with this id was already started |
 | E0706 | Another execution of the same workflow recorded this step first (two processes recovered it, say); the losing step's transaction is rolled back |
+| E0707 | A request step (`Run::http`) failed before it had a response; nothing recorded |
 
 ## Known limits
 
 - Workflow code upgrades for in-flight workflows have no versioning beyond step names.
-- Steps are explicit (`run.step`). Journaling below the step level, from giong's own I/O
-  completions through the record/replay hooks, is the follow-up this prototype prepares.
+- Steps are explicit: `run.step`, `run.tx_step`, `run.http`. There is no journaling below
+  the step level, for the reason given under "Why requests".
 - The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first with a current
   bundled SQLite); the rest builds on giong's 1.80. `scripts/msrv.sh` checks both.
 

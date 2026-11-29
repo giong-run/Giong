@@ -38,6 +38,8 @@ pub mod error;
 mod group;
 mod value;
 
+#[cfg(feature = "http")]
+pub mod http;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "sqlite")]
@@ -340,16 +342,45 @@ impl<J: Journal> Run<J> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
     {
+        match self
+            .try_step(name, || async move {
+                Ok::<T, std::convert::Infallible>(f().await)
+            })
+            .await?
+        {
+            Ok(value) => Ok(value),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Runs the step `name` like [`step`](Self::step), except that `f` may
+    /// fail: an `Err` is returned to the caller without being recorded, so
+    /// calling again for the same step (or recovering the workflow) runs `f`
+    /// again, with the same [`key`](Self::key).
+    pub(crate) async fn try_step<T, E, F, Fut>(
+        &mut self,
+        name: &str,
+        f: F,
+    ) -> Result<Result<T, E>, Error>
+    where
+        T: Value,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         let seq = self.next;
         let h = name_hash(name);
         if let Some(e) = self.take_recorded(seq, h, name)? {
             self.next += 1;
-            return T::decode(&e.data);
+            return T::decode(&e.data).map(Ok);
         }
         // The start is durable before the step's effects happen, so that a
         // crash after them is recovered.
         self.ensure_started().await?;
-        let value = f().await;
+        let value = match f().await {
+            Ok(value) => value,
+            // Not recorded: the step may be tried again.
+            Err(e) => return Ok(Err(e)),
+        };
         let mut data = Vec::new();
         value.encode(&mut data);
         self.journal
@@ -362,7 +393,7 @@ impl<J: Journal> Run<J> {
             })
             .await?;
         self.next += 1;
-        Ok(value)
+        Ok(Ok(value))
     }
 
     /// Records the workflow's output; after this it is not recovered again.

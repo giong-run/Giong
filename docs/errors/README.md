@@ -120,6 +120,7 @@ when it is no longer raised.
 | [GIONG-E0703](E0703.md) | `DurableStep` | a transactional step failed and was rolled back |
 | [GIONG-E0705](E0705.md) | `DurableAlreadyStarted` | the workflow was already started |
 | [GIONG-E0706](E0706.md) | `DurableConflict` | another execution of the workflow recorded this step |
+| [GIONG-E0707](E0707.md) | `DurableRequest` | a request step failed before it had a response |
 
 ## giong-http
 
