@@ -40,6 +40,7 @@ LABEL = {
     ("giong", "none"): "giong, no journal",
     ("giong", "sqlite"): "giong-durable, SQLite (A)",
     ("giong", "pg"): "giong-durable, PostgreSQL (B)",
+    ("giong", "pg-fold"): "giong-durable, PostgreSQL, start and finish folded (B')",
     ("restate", "restate-1.8.1"): "Restate 1.8.1 (TS SDK)",
     ("dbos-ts", "dbos-sdk-5.7.0"): "DBOS 5.7.0 (TypeScript)",
     ("dbos", "dbos-3.7.0"): "DBOS 3.7.0 (Python)",
@@ -82,7 +83,7 @@ for steps in ("plain", "tx"):
         w("\n### giong-durable against the same work with no journal (5 steps, whole workflow)\n")
         w("| Journal | conc | added p50 ms | added CPU ms | throughput vs no journal |")
         w("|---|---:|---:|---:|---:|")
-        for j in ("sqlite", "pg"):
+        for j in ("sqlite", "pg", "pg-fold"):
             for c in concs:
                 a, b = agg.get(("giong", j, steps, 5, c)), agg.get(("giong", "none", steps, 5, c))
                 if not (a and b):

@@ -31,7 +31,9 @@ for r in $(seq "$ROUNDS"); do
     for n in 0 5; do
       for c in $CONCS; do
         if has giong; then
-          for j in none sqlite pg; do
+          # pg-fold differs from pg only where steps are transactional.
+          js="none sqlite pg"; [ "$steps" = tx ] && js="$js pg-fold"
+          for j in $js; do
             m --servers postgres -- $B --journal $j --steps $steps --nsteps $n --conc $c --secs "$SECS" --warmup "$WARMUP"
           done
         fi
