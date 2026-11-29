@@ -1,0 +1,31 @@
+[package]
+name = "giong-durable"
+version = "0.1.0"
+edition = "2021"
+# rusqlite 0.41+ needs 1.89. The prototype is outside the main workspace, so
+# giong's 1.80 floor does not apply to it yet; see README.md.
+rust-version = "1.89"
+description = "Prototype: durable workflows on giong, journaled in SQLite or in the application's own PostgreSQL transactions"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/giong-run/Giong"
+publish = false
+
+# Its own workspace while it is a prototype: nothing in giong's workspace,
+# lockfile or CI changes until it is accepted.
+[workspace]
+
+[features]
+default = []
+# The SQLite journal (bundled SQLite, WAL, group commit per worker tick).
+sqlite = ["dep:rusqlite"]
+# The PostgreSQL journal, and steps whose record commits in the step's own
+# transaction.
+postgres = ["dep:giong-postgres"]
+
+[dependencies]
+giong = { path = ".." }
+giong-postgres = { path = "../giong-postgres", optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"

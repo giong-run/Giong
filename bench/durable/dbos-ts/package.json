@@ -1,0 +1,10 @@
+{
+  "name": "durable-bench-dbos-ts",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@dbos-inc/dbos-sdk": "5.7.0",
+    "@dbos-inc/node-pg-datasource": "5.7.0",
+    "pg": "8.16.3"
+  }
+}

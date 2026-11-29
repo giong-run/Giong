@@ -1,0 +1,12 @@
+{
+  "name": "durable-bench-restate",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@restatedev/restate-sdk": "1.18.4",
+    "@restatedev/restate-server": "1.8.1",
+    "pg": "8.16.3",
+    "undici": "7.16.0",
+    "undici": "^7.16.0"
+  }
+}

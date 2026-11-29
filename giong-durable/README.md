@@ -1,0 +1,90 @@
+# giong-durable (prototype)
+
+Durable workflows inside a giong service: no workflow server, no sidecar. A workflow is an
+ordinary async function that does its work in named steps; each step's result is journaled
+before the workflow goes on, and after a crash the workflow runs again with its finished
+steps replayed from the journal.
+
+**Status: prototype.** Not published, not in giong's workspace (it has its own, so giong's
+lockfile and CI do not change), API not settled. It exists to answer one question first:
+what does a durable step cost here, compared with Restate and DBOS on the same machine?
+The answer, with raw data, is in [`bench/durable/`](../bench/durable/README.md).
+
+```rust
+use giong_durable::{Durable, Journal, Run, Error};
+
+async fn checkout(run: &mut Run<impl Journal>) -> Result<u64, Error> {
+    let order: u64 = run.input()?;
+    let total = run.step("price", || price(order)).await?;
+    let key = run.key(); // the same in every execution: an idempotency key
+    let charge = run.step("charge", || payments.charge(order, total, key)).await?;
+    run.step("ship", || warehouse.ship(order)).await?;
+    Ok(charge)
+}
+
+// One per worker:
+let durable = Durable::new(SqliteJournal::open(format!("data/journal-{worker}.db"))?);
+let mut run = durable.start(order_id, &order_id).await?;
+let out = checkout(&mut run).await?;
+run.finish(out).await?;
+
+// After a restart:
+for mut run in durable.recover().await? {
+    giong::spawn(async move { let out = checkout(&mut run).await?; run.finish(out).await });
+}
+```
+
+## Journals
+
+| Journal | Feature | How a record becomes durable |
+|---|---|---|
+| `sqlite::SqliteJournal` | `sqlite` | One SQLite file per worker, WAL, `synchronous = FULL`. The appends of one worker turn share one transaction (one fsync), run on giong's blocking lane. |
+| `postgres::PgJournal` | `postgres` | The same group commit as one multi-row `INSERT` into `giong_durable_journal`. |
+| `Run::tx_step` on `PgJournal` | `postgres` | The record is inserted **inside the step's own transaction**: the step's writes and its record commit together, so the step never runs twice and never half-happens. |
+| `MemoryJournal` | | In memory, for tests. |
+
+Group commit per worker tick: the first append of a batch spawns a flusher task that yields
+once, so every other task that is ready in the same turn appends to the same batch, then
+commits the batch and wakes every task waiting on it. While a commit is in flight, new
+appends gather in the next batch, so batches grow with load and a lone workflow pays one
+commit per step.
+
+## Rules a workflow follows
+
+- The choice of steps depends only on the input and on earlier steps' values. On replay,
+  a step whose name differs from the recorded one stops the workflow with `GIONG-E0701`
+  instead of corrupting it.
+- A plain step's effects outside the journal may happen again if the process dies between
+  the effect and its record. Give them an idempotency key: `Run::key()` names the next step
+  the same way in every execution. `tx_step` has no such gap for writes to the journal's
+  own database.
+- A step's return type is part of the journal: changing it for workflows in flight is a
+  `GIONG-E0702` decode error. Rename the step instead.
+
+## Error codes
+
+`GIONG-E0700` to `GIONG-E0719` are reserved for this crate (BACKLOG.md). Used so far:
+
+| Code | Meaning |
+|---|---|
+| E0700 | The journal could not be read or written |
+| E0701 | Replay divergence: the workflow asked for a different step than it recorded |
+| E0702 | A recorded value does not decode as the type the step asks for |
+| E0703 | A transactional step's own statements failed; it was rolled back, nothing recorded |
+
+## Known limits of the prototype
+
+- A second `start` of the same workflow id is not detected.
+- Finished workflows stay in the journal (no compaction or retention yet).
+- Workflow code upgrades for in-flight workflows have no versioning beyond step names.
+- Steps are explicit (`run.step`). Journaling below the step level, from giong's own I/O
+  completions through the record/replay hooks, is the follow-up this prototype prepares.
+- Rust 1.89 (rusqlite 0.41+), above giong's 1.80; to be settled if the crate is accepted.
+
+## Tests
+
+```bash
+cargo test --all-features                       # memory and SQLite
+bench/durable/pg.sh start                       # a local PostgreSQL 16 on port 5433
+GIONG_DURABLE_PG=postgres://postgres@127.0.0.1:5433/postgres cargo test --all-features
+```

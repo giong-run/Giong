@@ -1,0 +1,15 @@
+[package]
+name = "durable-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+giong = { path = "../../.." }
+giong-postgres = { path = "../../../giong-postgres" }
+giong-durable = { path = "../../../giong-durable", features = ["sqlite", "postgres"] }
+
+[profile.release]
+debug = 1
