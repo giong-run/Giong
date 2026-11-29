@@ -169,6 +169,24 @@ pub(crate) fn list() -> Value {
             false,
         ),
     ];
+    #[cfg(feature = "unstable-grants")]
+    tools.push(tool(
+        "grants",
+        "Capability grants",
+        "Ask this when an effect failed with GIONG-E0053 or GIONG-E0054. The capability \
+             grants alive in the process (giong::grant), each with its label, its rules, and \
+             how many effects it allowed, refused and let through in audit mode, then the \
+             latest decisions the grants journaled, refusals first, newest first: what was \
+             asked (connect, resolve, open, run, reveal secret), its target and the grant that \
+             decided. A refusal names what the work tried that no rule covers. Reads only: \
+             grants are never made or widened here.",
+        json!({
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1024, "default": 50,
+                       "description": "How many decisions to list." },
+        }),
+        schema::grants(),
+        true,
+    ));
     #[cfg(feature = "web")]
     tools.push(tool(
         "routes",
@@ -205,6 +223,8 @@ pub(crate) async fn call(
         },
         "profile" => profile(state, args).await,
         "slow_requests" => crate::slow::slow_requests(state, args).await,
+        #[cfg(feature = "unstable-grants")]
+        "grants" => grants(args),
         #[cfg(feature = "web")]
         "routes" => match no_args(args) {
             Ok(()) => Ok(routes(state).await),
@@ -684,6 +704,68 @@ async fn sources(state: &State) -> Value {
 
 /// Every giong-web app alive on each worker; workers serving the same
 /// routes are grouped.
+/// The grants alive in the process and the latest decisions they journaled.
+/// Grants and their journal are process-wide, so no worker is asked.
+#[cfg(feature = "unstable-grants")]
+fn grants(args: &Map<String, Value>) -> Result<Value, String> {
+    use giong::grant::{self, Verdict};
+    check_args(args, &["limit"])?;
+    let limit = int_arg(args, "limit", Some(50), 1, 1024)?.unwrap_or(50) as usize;
+    let grants: Vec<Value> = grant::live()
+        .iter()
+        .map(|g| {
+            let stats = g.stats();
+            json!({
+                "label": g.label(),
+                "audit": g.is_audit(),
+                "rules": g.rules(),
+                "allowed": stats.allowed,
+                "refused": stats.refused,
+                "audited": stats.audited,
+            })
+        })
+        .collect();
+    let mut decisions = grant::recent_decisions();
+    // Refusals first, then what audit mode let through; newest first in each.
+    decisions.reverse();
+    decisions.sort_by_key(|d| match d.verdict {
+        Verdict::Refused => 0,
+        Verdict::Audited => 1,
+        _ => 2,
+    });
+    let decisions: Vec<Value> = decisions
+        .iter()
+        .take(limit)
+        .map(|d| {
+            let unix_ms =
+                d.at.duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |t| t.as_millis() as u64);
+            json!({
+                "unix_ms": unix_ms,
+                "grant": d.grant,
+                "effect": d.effect,
+                "target": d.target,
+                "verdict": match d.verdict {
+                    Verdict::Refused => "refused",
+                    Verdict::Audited => "audited",
+                    _ => "allowed",
+                },
+            })
+        })
+        .collect();
+    let mut out = json!({ "grants": grants, "decisions": decisions });
+    if out["grants"].as_array().is_some_and(Vec::is_empty) {
+        out.as_object_mut().expect("object").insert(
+            "note".into(),
+            json!(
+                "no capability grant is alive: the service runs no work under \
+                 Scope::grant, or its grants have finished"
+            ),
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "web")]
 async fn routes(state: &State) -> Value {
     let lists = ask_all(state, || async {

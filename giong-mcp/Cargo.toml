@@ -25,6 +25,9 @@ giong-web = { path = "../giong-web", version = "1.6.1", optional = true }
 # The `routes` tool, which lists the routes of the giong-web apps the
 # service's workers serve (`giong_web::RouteList::live`).
 web = ["dep:giong-web"]
+# The `grants` tool, which lists the capability grants alive in the process
+# and their latest refusals (giong's `unstable-grants`). Off by default.
+unstable-grants = ["giong/unstable-grants"]
 
 # `proc_pidinfo`, for the process figures that Linux has in /proc.
 [target.'cfg(target_os = "macos")'.dependencies]

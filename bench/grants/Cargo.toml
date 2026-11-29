@@ -1,0 +1,25 @@
+[package]
+name = "bench-grants"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# What a capability grant costs a connect, a file open and a spawn: see
+# bench/grants.sh.
+[dependencies]
+giong = { path = "../.." }
+libc = "0.2"
+
+[features]
+default = ["grants"]
+# Off to build the same benchmark against a giong without `unstable-grants`
+# (the plain modes only), to show the feature costs nothing compiled out.
+grants = ["giong/unstable-grants"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1

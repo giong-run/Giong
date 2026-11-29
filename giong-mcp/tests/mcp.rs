@@ -280,6 +280,9 @@ fn initialize_and_list_the_tools() {
             "profile",
             "slow_requests",
         ];
+        if cfg!(feature = "unstable-grants") {
+            expected.push("grants");
+        }
         if cfg!(feature = "web") {
             expected.push("routes");
         }
@@ -939,6 +942,69 @@ fn a_panicking_source_is_not_a_stopped_worker() {
         assert!(error.contains("stats() went wrong"), "{error}");
         assert!(w["workers"][0]["snapshot_error"].is_null(), "{w}");
         task.abort();
+    });
+}
+
+/// The `grants` tool lists the grants alive, their rules and counts, and
+/// the refusals they journaled, without taking them from the journal.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn grants_lists_live_grants_and_their_refusals() {
+    use giong::grant::Grant;
+    with_service(open(), |addr, _| {
+        let g = Grant::builder("mcp-test-tool")
+            .connect("api.example.com:443")
+            .build()
+            .unwrap();
+        let kept = g.clone();
+        giong::block_on(async move {
+            giong::task::Scope::new()
+                .grant(g)
+                .run(async {
+                    let e = giong::net::TcpStream::connect("blocked.example.net:80")
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        giong::error::code(&e),
+                        Some(giong::error::Code::GrantDenied)
+                    );
+                    Ok::<_, std::io::Error>(())
+                })
+                .await
+                .unwrap();
+        });
+        for _ in 0..2 {
+            let r = tool(addr, "grants", json!({ "limit": 10 }));
+            let grant = r["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["label"] == "mcp-test-tool")
+                .unwrap_or_else(|| panic!("the live grant: {r}"));
+            assert_eq!(grant["rules"], json!(["connect api.example.com:443"]));
+            assert_eq!(grant["refused"], 1, "{r}");
+            assert_eq!(grant["audit"], false);
+            let refusal = &r["decisions"][0];
+            assert_eq!(refusal["verdict"], "refused", "{r}");
+            assert_eq!(refusal["grant"], "mcp-test-tool");
+            assert!(
+                refusal["target"]
+                    .as_str()
+                    .unwrap()
+                    .contains("blocked.example.net"),
+                "{r}"
+            );
+        }
+        drop(kept);
+        let r = tool(addr, "grants", json!({}));
+        assert!(
+            !r["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["label"] == "mcp-test-tool"),
+            "{r}"
+        );
     });
 }
 
