@@ -277,6 +277,7 @@ fn remove_dot_segments(path: &str) -> String {
 }
 
 /// `host` in lower case, copied once.
+#[cfg(test)]
 fn lowercase(host: &str) -> Rc<str> {
     if host.bytes().any(|b| b.is_ascii_uppercase()) {
         Rc::from(host.to_ascii_lowercase())
@@ -295,6 +296,167 @@ fn find(s: &str, byte: u8) -> Option<usize> {
 }
 
 fn parse(input: &str, lenient: bool) -> Result<Url, String> {
+    let Some(at) = scheme_end(input.as_bytes()) else {
+        return Err(format!(
+            "{input:?} is not an absolute URL; it must start with http:// or https://"
+        ));
+    };
+    let (scheme, rest) = (&input[..at], &input[at + 3..]);
+    let https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err(format!(
+            "{input:?} has the scheme {scheme:?}; only http and https URLs are supported"
+        ));
+    };
+    // One pass over the authority: where it ends (the path, the query or
+    // the fragment), whether it has a user name, and its last colon.
+    let bytes = rest.as_bytes();
+    let mut end = bytes.len();
+    let mut user = false;
+    let mut colon = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'/' | b'?' | b'#' => {
+                end = i;
+                break;
+            }
+            b'@' => user = true,
+            b':' => colon = Some(i),
+            _ => {}
+        }
+    }
+    let (authority, target) = rest.split_at(end);
+    let target = &target[..find(target, b'#').unwrap_or(target.len())];
+    if user {
+        return Err(format!(
+            "{input:?} has a user name or password in it; they are not sent from a URL: \
+             set an Authorization header instead"
+        ));
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (v6, after) = after
+            .split_once(']')
+            .ok_or_else(|| format!("{input:?} has an IPv6 address without its closing ]"))?;
+        let addr: Ipv6Addr = v6.parse().map_err(|_| {
+            format!("{input:?} has {v6:?} in brackets, which is not an IPv6 address")
+        })?;
+        let port = match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .ok_or_else(|| format!("{input:?} has {p:?} after the IPv6 address"))?,
+            ),
+        };
+        (Rc::from(addr.to_string()), port)
+    } else {
+        let (host, port) = match colon {
+            Some(colon) => (&authority[..colon], Some(&authority[colon + 1..])),
+            None => (authority, None),
+        };
+        if host.is_empty() {
+            return Err(format!("{input:?} has no host"));
+        }
+        // One pass over the host too: not ASCII, not a host name, or
+        // upper case to lower.
+        let (mut wide, mut bad, mut upper) = (false, false, false);
+        for &b in host.as_bytes() {
+            wide |= !b.is_ascii();
+            bad |= !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+            upper |= b.is_ascii_uppercase();
+        }
+        if wide {
+            return Err(format!(
+                "{input:?} has a host name that is not ASCII; use its punycode form (xn--...)"
+            ));
+        }
+        if bad {
+            return Err(format!(
+                "{input:?} has {host:?} as its host, which is not a host name or an IPv4 address"
+            ));
+        }
+        let host = if upper {
+            Rc::from(host.to_ascii_lowercase())
+        } else {
+            Rc::from(host)
+        };
+        (host, port)
+    };
+    let port = match port {
+        None | Some("") => {
+            if https {
+                443
+            } else {
+                80
+            }
+        }
+        Some(p) => match port_number(p) {
+            Some(n) => n,
+            None => {
+                return Err(format!(
+                    "{input:?} has {p:?} as its port; it must be 1 to 65535"
+                ))
+            }
+        },
+    };
+    let target = if lenient {
+        encode_lenient(target)
+    } else {
+        if let Some(b) = target.bytes().find(|b| !(0x21..=0x7e).contains(b)) {
+            return Err(format!(
+                "{input:?} has {:?} in its path or query; percent-encode it (a space is %20)",
+                b as char
+            ));
+        }
+        target.to_owned()
+    };
+    let target = match target.as_bytes().first() {
+        None => "/".to_owned(),
+        Some(b'?') => format!("/{target}"),
+        _ => target,
+    };
+    Ok(Url {
+        https,
+        host,
+        port,
+        target,
+    })
+}
+
+/// Where the first `://` starts, looked for from each colon.
+fn scheme_end(input: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = input[from..].iter().position(|&b| b == b':') {
+        let at = from + i;
+        if input[at + 1..].starts_with(b"//") {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// A port: decimal digits only (leading zeros allowed), 1 to 65535.
+fn port_number(p: &str) -> Option<u16> {
+    let mut n: u32 = 0;
+    for &b in p.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + u32::from(b - b'0');
+        if n > 65535 {
+            return None;
+        }
+    }
+    u16::try_from(n).ok().filter(|&n| n > 0)
+}
+
+/// The parser as it was before it read the authority in one pass: the
+/// tests check that [`parse`] gives the same answer for every input.
+#[cfg(test)]
+fn parse_reference(input: &str, lenient: bool) -> Result<Url, String> {
     let (scheme, rest) = match input.as_bytes().windows(3).position(|w| w == b"://") {
         Some(at) => (&input[..at], &input[at + 3..]),
         None => {
@@ -511,5 +673,65 @@ mod tests {
             "/a%20b/%C3%A9?q=%C3%BC"
         );
         assert!(secure.join("ftp://x/").is_err());
+    }
+
+    #[test]
+    fn the_one_pass_parser_answers_as_the_old_one_did() {
+        let pieces = [
+            "http://",
+            "https://",
+            "HTTP://",
+            "ftp://",
+            "http:/",
+            "a:b://",
+            ":",
+            "//",
+            "/",
+            "?",
+            "#",
+            "@",
+            "[",
+            "]",
+            "::1",
+            "example.com",
+            "EXAMPLE.com",
+            "127.0.0.1",
+            ":80",
+            ":0",
+            ":65535",
+            ":65536",
+            ":0080",
+            ":+80",
+            ":",
+            "x_y-z",
+            "ex ample",
+            "é",
+            "%20",
+            "/a/b",
+            "?q=1",
+            "#frag",
+            "user@",
+            "[::1]",
+            "[::1]:8080",
+            "[nope]",
+        ];
+        let mut inputs = Vec::new();
+        for a in pieces {
+            for b in pieces {
+                inputs.push(format!("{a}{b}"));
+                for c in pieces {
+                    inputs.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        for input in &inputs {
+            for lenient in [false, true] {
+                assert_eq!(
+                    parse(input, lenient),
+                    parse_reference(input, lenient),
+                    "{input:?} lenient={lenient}"
+                );
+            }
+        }
     }
 }
