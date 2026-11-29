@@ -387,6 +387,18 @@ impl SendStream {
         self.sh.stopped(self.h, self.id).await
     }
 
+    /// Waits until the peer has acknowledged everything written to the
+    /// stream and its end, after [`finish`](Self::finish). Closing the
+    /// connection drops what is still unsent or unacknowledged, so a side
+    /// that closes after its last write waits for this first. Fails with the
+    /// peer's code when it asked to stop sending, and when the connection
+    /// ends first.
+    ///
+    /// Cancel safe: it only waits.
+    pub async fn acknowledged(&mut self) -> io::Result<()> {
+        self.sh.acknowledged(self.h, self.id).await
+    }
+
     /// Ends the stream after what was written.
     pub fn finish(&mut self) -> io::Result<()> {
         self.finished = true;

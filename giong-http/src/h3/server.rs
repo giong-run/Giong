@@ -781,7 +781,15 @@ async fn request<H: Handler>(
     match exchange(conn, &mut send, &mut r, &*handler).await {
         // Answered. What the client still sends of a request that was
         // answered early is not wanted (section 4.1.2).
-        Ok(()) => r.recv.stop(Code::NoError as u32),
+        Ok(()) => {
+            r.recv.stop(Code::NoError as u32);
+            drop(r);
+            // The request counts as active until the client has the whole
+            // response: closing the connection at the end of a shutdown
+            // would drop what is still unsent or unacknowledged. Bounded as
+            // a write is, for a client that stops acknowledging.
+            let _ = timeout(conn.cfg.write_timeout, send.acknowledged()).await;
+        }
         Err(Stop::Conn(e)) => conn.fail(e),
         Err(Stop::Stream(code)) => {
             send.reset(code as u32);

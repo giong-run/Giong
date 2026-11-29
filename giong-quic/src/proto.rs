@@ -1242,6 +1242,31 @@ impl Shared {
         .await
     }
 
+    pub(crate) async fn acknowledged(self: &Rc<Self>, h: usize, s: Sid) -> io::Result<()> {
+        poll_fn(|cx| {
+            let mut st = self.st.borrow_mut();
+            let c = st.conn(h);
+            if c.stale(s) {
+                return Poll::Ready(Err(error::early_rejected()));
+            }
+            match c.c.send_stream(s.id).stopped() {
+                // A finished stream is let go once all of it is acknowledged.
+                Err(_) if c.lost.is_none() => Poll::Ready(Ok(())),
+                Ok(Some(code)) => Poll::Ready(Err(error::reset(code.into_inner()))),
+                Ok(None) if c.lost.is_none() => {
+                    // `StreamEvent::Finished` wakes the writer.
+                    c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+                _ => Poll::Ready(Err(match &c.lost {
+                    Some(e) => error::lost(e),
+                    None => error::lost(&ConnectionError::LocallyClosed),
+                })),
+            }
+        })
+        .await
+    }
+
     pub(crate) fn finish(&self, h: usize, s: Sid) -> io::Result<()> {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
