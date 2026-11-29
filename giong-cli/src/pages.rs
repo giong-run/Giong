@@ -935,6 +935,96 @@ A path that does not exist beneath the root is `NotFound`, as anywhere else, not
 
 [All error codes](README.md)
 "#),
+    (700, r#"# GIONG-E0700: the durable journal could not be written or read
+
+Raised by giong-durable, writing or reading a workflow journal (SQLite or PostgreSQL). In code: `giong::error::Code::DurableJournal`.
+
+## What happened
+
+The journal's database refused or lost a write or a read: the database is down or unreachable, its disk is full, or the journal's table is missing.
+
+## How to fix it
+
+- Check that the journal's database is reachable and has space; for PostgreSQL, run `PgJournal::migrate` once.
+- The step that was being recorded may have had its effects: continue the workflow from `Durable::recover` rather than from the start, so that its recorded steps replay.
+
+[All error codes](README.md)
+"#),
+    (701, r#"# GIONG-E0701: the workflow took another path than its journal
+
+Raised by giong-durable, replaying a recovered workflow. In code: `giong::error::Code::DurableDivergence`.
+
+## What happened
+
+On replay, the workflow asked for a step whose position or name differs from the one its journal recorded there. The workflow's code chose its steps from something other than its input and its earlier steps' values (the clock, a random number, a configuration that changed), or its code changed while it was in flight. giong-durable stops it rather than feed it values recorded for another step.
+
+## How to fix it
+
+- Make the choice of steps depend only on the workflow's input and on values earlier steps returned; read the clock or draw random numbers inside a step, so that the value is recorded.
+- Deploy a change to a workflow's steps only once the workflows started on the old code have finished, or give the new path new step names in a new workflow.
+
+[All error codes](README.md)
+"#),
+    (702, r#"# GIONG-E0702: a recorded step value does not decode
+
+Raised by giong-durable, replaying a recovered workflow. In code: `giong::error::Code::DurableDecode`.
+
+## What happened
+
+A value recorded in the journal cannot be read as the type the step now returns: the step's return type changed since the workflow recorded it.
+
+## How to fix it
+
+- Keep a step's return type for workflows already in flight; to change it, give the changed step a new name.
+
+[All error codes](README.md)
+"#),
+    (703, r#"# GIONG-E0703: a transactional step failed and was rolled back
+
+Raised by giong-durable, running `Run::tx_step` or `Run::tx_finish`. In code: `giong::error::Code::DurableStep`.
+
+## What happened
+
+A statement of the step's own transaction failed. The transaction was rolled back with the step's writes, and nothing was recorded.
+
+## How to fix it
+
+- Fix the cause the message names (the PostgreSQL error is included).
+- Run the workflow again from `Durable::recover`: the step runs again, from the start of its transaction.
+
+[All error codes](README.md)
+"#),
+    (705, r#"# GIONG-E0705: the workflow was already started
+
+Raised by giong-durable, `Durable::start` (or a deferred start's first step). In code: `giong::error::Code::DurableAlreadyStarted`.
+
+## What happened
+
+A workflow with this id is already in the journal: running, finished, or kept by `Journal::compact`. A deferred start that fails this way rolls back its first step's writes.
+
+## How to fix it
+
+- Workflow ids are unique: pick a new id for a new workflow.
+- To get the output of the finished one, call `Durable::output`; to continue an unfinished one, run it from `Durable::recover`.
+- To reuse ids, remove finished workflows with `Journal::forget`.
+
+[All error codes](README.md)
+"#),
+    (706, r#"# GIONG-E0706: another execution of the workflow recorded this step
+
+Raised by giong-durable, recording a step. In code: `giong::error::Code::DurableConflict`.
+
+## What happened
+
+Two executions of the same workflow run at once (two processes recovered it, or it was recovered while still running), and the other one recorded this step first. The journal keeps the first record; a transactional step that loses is rolled back with its writes.
+
+## How to fix it
+
+- Stop this execution: the other one owns the workflow.
+- Recover each workflow in one process only, for example by giving each process its own journal, or by recovering only after the previous process is gone.
+
+[All error codes](README.md)
+"#),
     (1101, r#"# GIONG-E1101: invalid HTTP request
 
 Raised by giong-http's client, before anything is sent. In code: `giong::error::Code::HttpClientRequest`.
