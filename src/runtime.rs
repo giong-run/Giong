@@ -1610,6 +1610,11 @@ impl Builder {
     /// replication, media). Other kernels, drivers and systems ignore
     /// it; [`driver_choice`](crate::driver_choice) lists the feature where it is in
     /// use, and `GIONG_IO_URING_OFF=recv-bundles` turns it off again.
+    ///
+    /// If the kernel ever reported a bundle out of step with the buffer
+    /// ring (one that does not start where the last receive ended, or is
+    /// longer than the ring holds), the worker panics rather than hand out
+    /// buffers the kernel may still write.
     pub fn recv_bundles(mut self, enable: bool) -> Self {
         self.recv_bundles = enable;
         self
