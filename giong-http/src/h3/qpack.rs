@@ -578,9 +578,12 @@ impl Table {
                 let Some(index) = read_int(buf, &mut pos, 6, large)? else {
                     break;
                 };
-                let Some(value) = take_string(buf, &mut pos, 7, limit)? else {
+                let Some(value) = string_at(buf, &mut pos, 7, limit)? else {
                     break;
                 };
+                // The instruction is all here: only now is anything copied
+                // or decoded (see `string_at`).
+                let value = value.take(buf)?;
                 let name = if b & 0x40 != 0 {
                     static_entry(index)
                         .map_err(|_| stream_error("index past the end of the static table"))?
@@ -592,12 +595,13 @@ impl Table {
                 self.insert(&name, &value)?;
             } else if b & 0x40 != 0 {
                 // Insert with literal name: 01 H length(5), name, value.
-                let Some(name) = take_string(buf, &mut pos, 5, limit)? else {
+                let Some(name) = string_at(buf, &mut pos, 5, limit)? else {
                     break;
                 };
-                let Some(value) = take_string(buf, &mut pos, 7, limit)? else {
+                let Some(value) = string_at(buf, &mut pos, 7, limit)? else {
                     break;
                 };
+                let (name, value) = (name.take(buf)?, value.take(buf)?);
                 self.insert(&name, &value)?;
             } else if b & 0x20 != 0 {
                 // Set Dynamic Table Capacity: 001 capacity(5).
@@ -732,10 +736,39 @@ fn stream_error(what: &'static str) -> Error {
     Error::new(Code::QpackEncoderStreamError, what)
 }
 
-/// Reads a string of the encoder stream whose length has an `n`-bit
-/// prefix and whose Huffman flag is the bit above it: `Ok(None)` if `buf`
-/// ends before it does. A length above `limit` is an error at once.
-fn take_string(buf: &[u8], pos: &mut usize, n: u8, limit: u64) -> Result<Option<Vec<u8>>, Error> {
+/// Where a string of the encoder stream lies in `buf`, from `pos` on.
+struct Str {
+    huffman: bool,
+    start: usize,
+    end: usize,
+}
+
+impl Str {
+    /// The string's bytes, Huffman-decoded if they are coded.
+    fn take(&self, buf: &[u8]) -> Result<Vec<u8>, Error> {
+        let raw = &buf[self.start..self.end];
+        if !self.huffman {
+            return Ok(raw.to_vec());
+        }
+        let mut out = Vec::with_capacity(raw.len() + raw.len() / 2);
+        huffman::decode(raw, &mut out)
+            .map_err(|()| stream_error("invalid Huffman code on the encoder stream"))?;
+        Ok(out)
+    }
+}
+
+/// Finds a string of the encoder stream whose length has an `n`-bit
+/// prefix and whose Huffman flag is the bit above it, without copying or
+/// decoding it: `Ok(None)` if `buf` ends before it does. A length above
+/// `limit` is an error at once.
+///
+/// The caller takes the strings only once the whole instruction is in
+/// `buf`. An instruction that arrives in pieces is read again from its
+/// start each time more of it arrives; had its first string been decoded
+/// each time, a peer that sent a long first string and then the rest a
+/// byte at a time would have had it decoded once for every byte (with a
+/// 64 KiB table, 15 s of the worker's time for 98 KB sent).
+fn string_at(buf: &[u8], pos: &mut usize, n: u8, limit: u64) -> Result<Option<Str>, Error> {
     let Some(&first) = buf.get(*pos) else {
         return Ok(None);
     };
@@ -747,18 +780,17 @@ fn take_string(buf: &[u8], pos: &mut usize, n: u8, limit: u64) -> Result<Option<
     if len > limit {
         return Err(stream_error("a string longer than the table could hold"));
     }
-    let len = len as usize;
-    let Some(raw) = buf.get(*pos..*pos + len) else {
+    let start = *pos;
+    let end = start + len as usize;
+    if end > buf.len() {
         return Ok(None);
-    };
-    *pos += len;
-    if !huffman {
-        return Ok(Some(raw.to_vec()));
     }
-    let mut out = Vec::with_capacity(len + len / 2);
-    huffman::decode(raw, &mut out)
-        .map_err(|()| stream_error("invalid Huffman code on the encoder stream"))?;
-    Ok(Some(out))
+    *pos = end;
+    Ok(Some(Str {
+        huffman,
+        start,
+        end,
+    }))
 }
 
 /// Checks what the peer's encoder stream says (RFC 9204, section 4.3),

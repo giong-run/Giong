@@ -100,6 +100,11 @@ mod slab;
 mod sys;
 mod taskbox;
 
+// Needs Rust 1.100 (the stable `Allocator` trait), above the crate's
+// `rust-version`: Clippy checks the module against that.
+#[cfg(feature = "allocator-api")]
+#[clippy::msrv = "1.100"]
+pub mod arena;
 pub mod budget;
 pub mod error;
 #[cfg(unix)]

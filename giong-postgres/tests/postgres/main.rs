@@ -1,6 +1,8 @@
 //! Tests against a real PostgreSQL server (see `server.rs` for how it is
 //! started).
 
+#[cfg(feature = "allocator-api")]
+mod arena;
 mod auth;
 mod client;
 mod pgbouncer;
