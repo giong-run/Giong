@@ -1,0 +1,36 @@
+## main run 1
+sleep 100µs                  n=5000   p50=   957.7 p99=  1054.6 p99.9=  1411.7 max=  2179.9 early=0
+sleep 1ms                    n=3000   p50=    49.7 p99=   147.2 p99.9=   236.6 max=   377.4 early=0
+sleep 2.5ms                  n=1500   p50=    77.3 p99=   286.5 p99.9=  2237.9 max=  2905.7 early=0
+sleep 20ms                   n=200    p50=   125.9 p99=   216.4 p99.9=  4792.1 max=  4792.1 early=0
+timeout 3ms, 64 busy tasks   n=600    p50=   178.0 p99=   366.5 p99.9= 10010.9 max= 13100.1 early=0
+## change run 1
+sleep 100µs                  n=5000   p50=   959.1 p99=  1060.4 p99.9=  1350.4 max=  2642.4 early=0
+sleep 1ms                    n=3000   p50=    52.9 p99=   146.9 p99.9=   278.4 max= 15055.1 early=0
+sleep 2.5ms                  n=1500   p50=    78.2 p99=   228.4 p99.9=  1036.1 max=  2567.4 early=0
+sleep 20ms                   n=200    p50=   121.3 p99=  1115.9 p99.9=  2987.4 max=  2987.4 early=0
+timeout 3ms, 64 busy tasks   n=600    p50=   181.8 p99=   381.9 p99.9=   848.7 max=  1323.8 early=0
+## main run 2
+sleep 100µs                  n=5000   p50=   946.2 p99=  1055.2 p99.9=  2790.1 max= 14529.5 early=0
+sleep 1ms                    n=3000   p50=    64.9 p99=   190.4 p99.9=   947.8 max=  2486.5 early=0
+sleep 2.5ms                  n=1500   p50=    72.0 p99=   172.3 p99.9=  2247.6 max=  3875.8 early=0
+sleep 20ms                   n=200    p50=   111.3 p99=   187.6 p99.9=   350.8 max=   350.8 early=0
+timeout 3ms, 64 busy tasks   n=600    p50=   158.5 p99=   383.2 p99.9=   582.2 max=   677.1 early=0
+## change run 2
+sleep 100µs                  n=5000   p50=   954.4 p99=  1047.3 p99.9=  1550.0 max=  4312.2 early=0
+sleep 1ms                    n=3000   p50=    57.4 p99=   158.0 p99.9=   919.0 max= 11406.7 early=0
+sleep 2.5ms                  n=1500   p50=    72.8 p99=   193.8 p99.9=  2528.7 max=  2596.8 early=0
+sleep 20ms                   n=200    p50=   114.6 p99=   230.7 p99.9=  2030.2 max=  2030.2 early=0
+timeout 3ms, 64 busy tasks   n=600    p50=   142.0 p99=   277.4 p99.9=   307.4 max=   308.7 early=0
+## main run 3
+sleep 100µs                  n=5000   p50=   958.1 p99=  1085.7 p99.9=  1348.5 max=  3254.1 early=0
+sleep 1ms                    n=3000   p50=    63.3 p99=   160.0 p99.9=   451.4 max=  1863.8 early=0
+sleep 2.5ms                  n=1500   p50=    75.7 p99=   193.8 p99.9=   312.2 max=   655.8 early=0
+sleep 20ms                   n=200    p50=   117.0 p99=  1659.8 p99.9=  5158.1 max=  5158.1 early=0
+timeout 3ms, 64 busy tasks   n=600    p50=   166.7 p99=   354.4 p99.9=   995.1 max=  7429.3 early=0
+## change run 3
+sleep 100µs                  n=5000   p50=   950.0 p99=  1055.9 p99.9=  1538.3 max=  4821.5 early=0
+sleep 1ms                    n=3000   p50=    56.6 p99=   170.3 p99.9=   555.0 max=  1736.8 early=0
+sleep 2.5ms                  n=1500   p50=    60.7 p99=   160.7 p99.9=  1651.4 max=  9260.7 early=0
+sleep 20ms                   n=200    p50=   131.2 p99=   295.1 p99.9=  1014.2 max=  1014.2 early=0
+timeout 3ms, 64 busy tasks   n=600    p50=   176.3 p99=   663.9 p99.9=  2003.7 max=  3148.3 early=0
