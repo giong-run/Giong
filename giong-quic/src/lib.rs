@@ -218,6 +218,7 @@ impl Connection {
             h: self.h,
             id,
             finished: false,
+            was_reset: false,
         })
     }
 
@@ -228,6 +229,7 @@ impl Connection {
                 h: self.h,
                 id,
                 finished: false,
+                was_reset: false,
             },
             RecvStream {
                 sh: self.sh.clone(),
@@ -345,6 +347,8 @@ pub struct SendStream {
     h: usize,
     id: proto::Sid,
     finished: bool,
+    /// [`reset`](SendStream::reset) was called.
+    was_reset: bool,
 }
 
 impl SendStream {
@@ -365,9 +369,10 @@ impl SendStream {
     /// Abandons the stream: what was written and not yet delivered may
     /// never arrive, and the peer is told `code` (`RESET_STREAM`).
     pub fn reset(&mut self, code: u32) {
+        self.was_reset = true;
         if !self.finished {
             self.finished = true;
-            self.sh.sent(self.h);
+            self.sh.sent(self.h, self.id);
         }
         self.sh.reset(self.h, self.id, code);
     }
@@ -406,18 +411,19 @@ impl SendStream {
     /// connection drops what is still unsent or unacknowledged, so a side
     /// that closes after its last write waits for this first. Fails with the
     /// peer's code when it asked to stop sending, and when the connection
-    /// ends first.
+    /// ends first. After [`reset`](Self::reset) it waits until the peer has
+    /// acknowledged the reset instead, and returns `Ok` then.
     ///
     /// Cancel safe: it only waits.
     pub async fn acknowledged(&mut self) -> io::Result<()> {
-        self.sh.acknowledged(self.h, self.id).await
+        self.sh.acknowledged(self.h, self.id, self.was_reset).await
     }
 
     /// Ends the stream after what was written.
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
             self.finished = true;
-            self.sh.sent(self.h);
+            self.sh.sent(self.h, self.id);
         }
         self.sh.finish(self.h, self.id)
     }
@@ -426,7 +432,7 @@ impl SendStream {
 impl Drop for SendStream {
     fn drop(&mut self) {
         if !self.finished {
-            self.sh.sent(self.h);
+            self.sh.sent(self.h, self.id);
             self.sh.reset(self.h, self.id, 0);
         }
         self.sh.forget_stream(self.h, self.id, true);

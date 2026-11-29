@@ -1,0 +1,69 @@
+# round 1: change per request (fix - base), base, fix, function (instr-diff.sh, |change| > 5)
+11	0	11	???:chacha20::backends::avx2::rng_inner::<chacha20::R12, chacha20::variants::Legacy>
+8.092	181.654	189.746	???:<quinn_proto::connection::packet_builder::PacketBuilder>::new
+-5.986	272.34	266.354	???:<quinn_proto::packet::PartialDecode>::finish
+-6.01	626.81	620.8	???:<quinn_proto::connection::Connection>::process_payload
+-6.044	599.33	593.286	???:ring_core_0_17_14__gcm_ghash_avx
+-6.186	159.87	153.684	./malloc/./malloc/malloc.c:unlink_chunk.isra.0
+-6.938	327	320.062	???:ring::aead::aes_gcm::aeshwclmulmovbe::open
+-7.974	232.586	224.612	./string/../sysdeps/x86_64/multiarch/memset-vec-unaligned-erms.S:__memset_avx2_unaligned_erms
+-9.108	461.182	452.074	???:<giong_quic::proto::State>::arm
+-9.248	441.964	432.716	???:<giong::driver::uring::Uring>::reap_now
+-9.288	442.068	432.78	???:<giong_quic::proto::State>::handle_one
+-10.57	983.58	973.01	???:ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+-11.752	499.618	487.866	???:<quinn_proto::connection::Connection>::handle_decode
+-15.1	2480.1	2465	???:<giong::executor::LocalTask<giong_quic::proto::drive::{closure#0}> as giong::executor::Runnable>::run
+-17.87	1965.58	1947.71	???:<giong::net::udp::UdpSocket>::recv_from::{closure#0}
+-23	207	184	???:<giong_http::server::Server>::serve_h3::<h3::handle>::{closure#0}::{closure#3}::{closure#0}
+-28.64	2907.56	2878.92	./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S:__memcpy_avx_unaligned_erms
+-51.17	893.372	842.202	./malloc/./malloc/malloc.c:_int_malloc
+-119.52	119.52	0	???:ring_core_0_17_14__sha512_block_data_order_avx
+-420.6	59795.8	59375.2	PROGRAM TOTALS
+
+# round 2: change per request (fix - base), base, fix, function (instr-diff.sh, |change| > 5)
+72.6	59635.6	59708.2	PROGRAM TOTALS
+20.38	1930.42	1950.8	???:<giong::net::udp::UdpSocket>::recv_from::{closure#0}
+19.96	2442.33	2462.29	???:<giong::executor::LocalTask<giong_quic::proto::drive::{closure#0}> as giong::executor::Runnable>::run
+18.14	3112.76	3130.9	???:<giong_quic::proto::State>::process
+17.11	1334.84	1351.95	???:<giong::runtime::Worker>::drive
+12.478	409.462	421.94	???:<quinn_proto::connection::Connection>::on_ack_received
+11.752	457.738	469.49	???:<giong_quic::proto::State>::arm
+9.144	560.384	569.528	???:<giong::runtime::Worker>::fire_timers_now
+9.108	487.47	496.578	???:<quinn_proto::connection::Connection>::handle_decode
+6.408	618.756	625.164	???:<quinn_proto::connection::Connection>::process_payload
+6.228	431.726	437.954	???:<giong_quic::proto::State>::handle_one
+5.534	431.972	437.506	???:<giong::driver::uring::Uring>::reap_now
+5.088	108.252	113.34	???:<quinn_proto::connection::Connection>::detect_lost_packets
+5.066	319.262	324.328	???:ring::aead::aes_gcm::aeshwclmulmovbe::open
+-6.068	225.42	219.352	???:ring::aead::aes_gcm::aeshwclmulmovbe::seal
+-10	1255	1245	???:giong_http::h3::qpack::write_string
+-23	207	184	???:<giong_http::server::Server>::serve_h3::<h3::handle>::{closure#0}::{closure#3}::{closure#0}
+-114.29	1082.83	968.54	./malloc/./malloc/malloc.c:_int_malloc
+
+# round 3: change per request (fix - base), base, fix, function (instr-diff.sh, |change| > 5)
+788.3	58835.3	59623.6	PROGRAM TOTALS
+118.544	838.518	957.062	./malloc/./malloc/malloc.c:_int_malloc
+62.4	2396.67	2459.07	???:<giong::executor::LocalTask<giong_quic::proto::drive::{closure#0}> as giong::executor::Runnable>::run
+60.64	1883.02	1943.66	???:<giong::net::udp::UdpSocket>::recv_from::{closure#0}
+52.47	3076.08	3128.55	???:<giong_quic::proto::State>::process
+29.22	1319.68	1348.9	???:<giong::runtime::Worker>::drive
+27.16	2876.07	2903.23	./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S:__memcpy_avx_unaligned_erms
+22.094	955.306	977.4	???:ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+21.692	468.658	490.35	???:<quinn_proto::connection::Connection>::handle_decode
+20.758	395.432	416.19	???:<quinn_proto::connection::Connection>::on_ack_received
+20.046	548.32	568.366	???:<giong::runtime::Worker>::fire_timers_now
+18.91	414.998	433.908	???:<giong_quic::proto::State>::handle_one
+18.662	415.004	433.666	???:<giong::driver::uring::Uring>::reap_now
+17.912	603.438	621.35	???:<quinn_proto::connection::Connection>::process_payload
+17.592	113.826	131.418	./malloc/./malloc/malloc.c:unlink_chunk.isra.0
+14.21	582.046	596.256	???:ring_core_0_17_14__gcm_ghash_avx
+13.738	307.662	321.4	???:ring::aead::aes_gcm::aeshwclmulmovbe::open
+13.352	410.612	423.964	???:<giong::driver::uring::Uring>::poll_shared
+12.038	255.318	267.356	???:<quinn_proto::packet::PartialDecode>::finish
+11.304	477.936	489.24	???:<std::sys::pal::unix::time::Timespec>::sub_timespec
+9.81	1408.13	1417.94	./malloc/./malloc/malloc.c:_int_free
+9.24	189.024	198.264	???:<quinn_proto::packet::PartialDecode>::new::<quinn_proto::packet::FixedLengthConnectionIdParser>
+8.782	101.802	110.584	???:<quinn_proto::connection::Connection>::detect_lost_packets
+8.708	189.556	198.264	???:<quinn_proto::connection::Connection>::on_packet_authenticated
+8.49	244.912	253.402	???:<giong::driver::Driver>::park
+

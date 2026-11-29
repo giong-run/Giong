@@ -104,13 +104,17 @@ struct Conn {
     unvalidated: bool,
     /// The deadline of this connection's live entry in `State::timers`.
     armed: Option<Instant>,
-    /// Sending halves of streams handed out and neither finished nor reset:
-    /// quinn-proto counts those among its streams that may have
-    /// unacknowledged data, with the finished and reset ones not yet
-    /// acknowledged.
+    /// Sending halves neither finished nor reset, of the streams handed out
+    /// in this epoch and of those waiting in `early_bi`: quinn-proto counts
+    /// those among its streams that may have unacknowledged data, with the
+    /// finished and reset ones not yet acknowledged.
     sending: usize,
     /// Waiting for every finished or reset stream to be acknowledged.
     flushed: Vec<Waker>,
+    /// Waiting for the acknowledgement of a stream this side reset, which
+    /// quinn-proto gives no event for: woken each time the connection is
+    /// driven, to look again.
+    resets: Vec<Waker>,
 }
 
 /// A stream as a handle knows it.
@@ -143,6 +147,8 @@ impl Conn {
         if self.incoming && self.early && handshaking && self.c.has_0rtt() {
             while let Some(id) = self.c.streams().accept(Dir::Bi) {
                 self.early_bi.push_back(id);
+                // quinn-proto counts it from now on, handle or not.
+                self.sending += 1;
                 self.saw_early = true;
                 wake_all(&mut self.waiters);
             }
@@ -210,6 +216,7 @@ impl Conn {
         self.closing.store(true, Ordering::Relaxed);
         wake_all(&mut self.waiters);
         wake_all(&mut self.flushed);
+        wake_all(&mut self.resets);
         for w in self.streams.values_mut() {
             if let Some(w) = w.read.take() {
                 w.wake();
@@ -321,6 +328,7 @@ impl State {
             armed: None,
             sending: 0,
             flushed: Vec::new(),
+            resets: Vec::new(),
         });
         if let Some(c) = &mut self.conns[slot] {
             // The first datagram may hold 0-RTT packets after the Initial.
@@ -525,6 +533,9 @@ impl State {
         if !conn.flushed.is_empty() && conn.is_flushed() {
             wake_all(&mut conn.flushed);
         }
+        if !conn.resets.is_empty() {
+            wake_all(&mut conn.resets);
+        }
         loop {
             let mut again = false;
             while let Some(ev) = conn.c.poll_endpoint_events() {
@@ -577,6 +588,9 @@ impl State {
                             // sent in it is gone, and the stream numbers
                             // start again.
                             conn.epoch += 1;
+                            // quinn-proto forgot their sending halves too,
+                            // and `sent` skips the stale handles.
+                            conn.sending = 0;
                             for w in conn.streams.values_mut() {
                                 if let Some(w) = w.read.take() {
                                     w.wake();
@@ -1115,16 +1129,18 @@ impl Shared {
             if let Some(e) = &c.lost {
                 return Poll::Ready(Err(error::lost(e)));
             }
-            let (id, early) = if open {
+            let (id, early, counted) = if open {
                 // Opened before the handshake ends: its bytes go in 0-RTT.
                 (
                     c.c.streams().open(dir),
                     !c.incoming && c.early && !c.connected,
+                    false,
                 )
             } else if dir == Dir::Bi && !c.early_bi.is_empty() {
-                (c.early_bi.pop_front(), true)
+                // Counted in `sending` when `take_early` took it.
+                (c.early_bi.pop_front(), true, true)
             } else {
-                (c.c.streams().accept(dir), false)
+                (c.c.streams().accept(dir), false, false)
             };
             match id {
                 Some(id) => {
@@ -1138,7 +1154,7 @@ impl Shared {
                     );
                     // One handle per half.
                     c.refs += if dir == Dir::Bi { 2 } else { 1 };
-                    if open || dir == Dir::Bi {
+                    if (open || dir == Dir::Bi) && !counted {
                         c.sending += 1;
                     }
                     let sid = Sid {
@@ -1264,7 +1280,14 @@ impl Shared {
         .await
     }
 
-    pub(crate) async fn acknowledged(self: &Rc<Self>, h: usize, s: Sid) -> io::Result<()> {
+    /// `reset`: this side reset the stream, and the acknowledgement of the
+    /// reset is waited for.
+    pub(crate) async fn acknowledged(
+        self: &Rc<Self>,
+        h: usize,
+        s: Sid,
+        reset: bool,
+    ) -> io::Result<()> {
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
@@ -1276,8 +1299,12 @@ impl Shared {
                 Err(_) if c.lost.is_none() => Poll::Ready(Ok(())),
                 Ok(Some(code)) => Poll::Ready(Err(error::reset(code.into_inner()))),
                 Ok(None) if c.lost.is_none() => {
-                    // `StreamEvent::Finished` wakes the writer.
-                    c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+                    if reset {
+                        add_waker(&mut c.resets, cx.waker());
+                    } else {
+                        // `StreamEvent::Finished` wakes the writer.
+                        c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+                    }
                     Poll::Pending
                 }
                 _ => Poll::Ready(Err(match &c.lost {
@@ -1330,11 +1357,14 @@ impl Shared {
     }
 
     /// A sending half was finished or reset: it no longer counts among
-    /// those still being written.
-    pub(crate) fn sent(&self, h: usize) {
+    /// those still being written. One from rejected early data no longer
+    /// counted (see `epoch`).
+    pub(crate) fn sent(&self, h: usize, s: Sid) {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
-        c.sending -= 1;
+        if !c.stale(s) {
+            c.sending -= 1;
+        }
     }
 
     pub(crate) async fn flushed(self: &Rc<Self>, h: usize) {
