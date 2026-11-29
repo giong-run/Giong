@@ -14,7 +14,6 @@ use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -23,6 +22,7 @@ use std::time::Instant;
 use crate::notify::RunFlag;
 use crate::observe::Location;
 use crate::runtime::{self, lock, Inject, Worker, WorkerShared};
+use crate::taskbox::{Shared, TaskBox};
 
 pub(crate) struct TaskSlot {
     /// `None` while the task is being polled.
@@ -52,9 +52,10 @@ trait Runnable {
 }
 
 /// The executor's reference to a task. The task's memory is shared with its
-/// [`JoinHandle`] (one allocation per spawn), but its future belongs to the
-/// executor: dropping this drops the future, even while the handle lives on.
-struct TaskRef(Rc<dyn Runnable>);
+/// [`JoinHandle`] (one block per spawn, from the worker's cache: see
+/// [`crate::taskbox`]), but its future belongs to the executor: dropping
+/// this drops the future, even while the handle lives on.
+struct TaskRef(TaskBox<dyn Runnable>);
 
 impl Drop for TaskRef {
     fn drop(&mut self) {
@@ -217,7 +218,7 @@ impl<T> JoinState<T> {
 ///
 /// Dropping the handle detaches the task: it keeps running in the background.
 pub struct JoinHandle<T> {
-    task: Rc<dyn Joinable<T>>,
+    task: TaskBox<dyn Joinable<T>>,
     slot: usize,
     uid: u64,
     worker_uid: usize,
@@ -447,7 +448,7 @@ impl<T> fmt::Debug for RemoteJoinHandle<T> {
 }
 
 /// A spawned task: the user's future and the slot its result goes to, in
-/// one allocation shared by the executor ([`TaskRef`]) and the
+/// one block shared by the executor ([`TaskRef`]) and the
 /// [`JoinHandle`].
 ///
 /// The future is held directly, not wrapped in an `async` block: the block
@@ -457,7 +458,7 @@ impl<T> fmt::Debug for RemoteJoinHandle<T> {
 /// an idle connection cost.
 struct LocalTask<F: Future> {
     join: JoinState<F::Output>,
-    /// Pinned in the `Rc`: never moved out, dropped in place (set to `None`)
+    /// Pinned in the `TaskBox`: never moved out, dropped in place (set to `None`)
     /// as soon as it finishes or the executor lets go of the task.
     fut: RefCell<Option<F>>,
 }
@@ -468,7 +469,7 @@ impl<F: Future> Runnable for LocalTask<F> {
         let Some(fut) = slot.as_mut() else {
             return Poll::Ready(());
         };
-        // SAFETY: the future lives inside an `Rc` allocation that never
+        // SAFETY: the future lives inside a `TaskBox` block that never
         // moves, and it is only ever dropped in place (`*slot = None`), never
         // moved out: it is pinned for its whole life.
         let fut = unsafe { Pin::new_unchecked(fut) };
@@ -612,7 +613,7 @@ fn drop_quietly<T>(value: T) {
 /// A task of a budget: polled in it, and holding its charge until the
 /// executor lets go of the task (see [`crate::budget`]).
 struct Charged {
-    task: Rc<dyn Runnable>,
+    task: TaskBox<dyn Runnable>,
     charge: crate::budget::TaskCharge,
 }
 
@@ -632,11 +633,20 @@ impl Runnable for Charged {
 #[inline(never)]
 fn inherit(
     budget: *const crate::budget::Inner,
-    task: Rc<dyn Runnable>,
+    task: TaskBox<dyn Runnable>,
     size: usize,
-) -> Rc<dyn Runnable> {
+) -> TaskBox<dyn Runnable> {
     let charge = crate::budget::TaskCharge::inherit(budget, size);
-    Rc::new(Charged { task, charge })
+    charged(task, charge)
+}
+
+/// `task` wrapped so that its polls are charged to `charge`'s budget.
+fn charged(
+    task: TaskBox<dyn Runnable>,
+    charge: crate::budget::TaskCharge,
+) -> TaskBox<dyn Runnable> {
+    // SAFETY: the cast only unsizes.
+    unsafe { TaskBox::new(Charged { task, charge }).unsize(|p| p as *mut Shared<dyn Runnable>) }
 }
 
 impl Worker {
@@ -671,18 +681,16 @@ impl Worker {
     where
         F: Future + 'static,
     {
-        self.spawn_wrapped(fut, location, move |task| {
-            Rc::new(Charged { task, charge }) as Rc<dyn Runnable>
-        })
+        self.spawn_wrapped(fut, location, move |task| charged(task, charge))
     }
 
     #[inline(always)]
     fn spawn_wrapped<F, W>(&self, fut: F, location: Location, wrap: W) -> JoinHandle<F::Output>
     where
         F: Future + 'static,
-        W: FnOnce(Rc<dyn Runnable>) -> Rc<dyn Runnable>,
+        W: FnOnce(TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable>,
     {
-        let task = Rc::new(LocalTask {
+        let task = TaskBox::with(|| LocalTask {
             join: JoinState {
                 result: RefCell::new(None),
                 waker: RefCell::new(None),
@@ -702,7 +710,13 @@ impl Worker {
             abort: false,
         });
         let waker_state = self.task_waker(slot);
-        let handle_task: Rc<dyn Joinable<F::Output>> = task.clone();
+        // SAFETY: both casts only unsize.
+        let handle_task = unsafe {
+            task.clone()
+                .unsize(|p| p as *mut Shared<dyn Joinable<F::Output>>)
+        };
+        // SAFETY: as above.
+        let task = unsafe { task.unsize(|p| p as *mut Shared<dyn Runnable>) };
         let task = Task {
             state: waker_state,
             fut: TaskRef(wrap(task)),

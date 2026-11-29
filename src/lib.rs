@@ -98,6 +98,7 @@ mod pool;
 mod runtime;
 mod slab;
 mod sys;
+mod taskbox;
 
 pub mod budget;
 pub mod error;
