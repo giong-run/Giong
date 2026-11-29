@@ -36,6 +36,7 @@ pub(crate) const T_TRUNCATED: u8 = 18;
 pub(crate) const T_END: u8 = 19;
 pub(crate) const T_TRIM: u8 = 20;
 pub(crate) const T_VALUE: u8 = 21;
+pub(crate) const T_NOTE: u8 = 22;
 
 // `MultiPoll` outcomes.
 pub(crate) const M_PENDING: u8 = 0;
@@ -55,6 +56,18 @@ pub(crate) const FLAG_END_MISSED: u8 = 2;
 
 /// What a value event is.
 pub(crate) const VALUE_FILE_LEN: u8 = 0;
+
+// What a `Note` is about.
+/// A capability grant's decision on an effect.
+#[allow(dead_code)] // Used by the grants of task scopes, which come later.
+pub(crate) const NOTE_GRANT: u8 = 1;
+
+pub(crate) fn note_name(kind: u8) -> &'static str {
+    match kind {
+        NOTE_GRANT => "a capability grant's decision",
+        _ => "a decision",
+    }
+}
 
 pub(crate) fn value_name(what: u8) -> &'static str {
     match what {
@@ -207,6 +220,8 @@ pub(crate) enum Ev<'a> {
     /// A number from a system call of the program's own: the value, or a
     /// negated error code.
     Value(u8, i64),
+    /// A decision the runtime made, in its own encoding (`NOTE_`).
+    Note(u8, &'a [u8]),
     DriveEnd,
     Truncated,
     End,
@@ -370,6 +385,7 @@ impl<'a> Cursor<'a> {
             T_FOREIGN => Ev::Foreign(self.byte()?),
             T_TRIM => Ev::Trim,
             T_VALUE => Ev::Value(self.byte()?, self.int()?),
+            T_NOTE => Ev::Note(self.byte()?, self.bytes()?),
             T_DRIVE_END => Ev::DriveEnd,
             T_TRUNCATED => Ev::Truncated,
             T_END => Ev::End,
@@ -542,6 +558,13 @@ impl fmt::Display for Ev<'_> {
                 result(f, v.max(i64::from(i32::MIN)) as i32)
             }
             Ev::Value(what, v) => write!(f, "{}: {v}", value_name(what)),
+            Ev::Note(kind, data) => {
+                write!(f, "{} ({} bytes:", note_name(kind), data.len())?;
+                for b in data.iter().take(32) {
+                    write!(f, " {b:02x}")?;
+                }
+                f.write_str(if data.len() > 32 { " ...)" } else { ")" })
+            }
             Ev::DriveEnd => f.write_str("event loop finished"),
             Ev::Truncated => f.write_str("recording cut short: the disk fell behind"),
             Ev::End => f.write_str("end of recording"),

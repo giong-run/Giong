@@ -1311,6 +1311,49 @@ fn value_slow(what: u8, get: impl FnOnce() -> io::Result<u64>) -> io::Result<u64
     }
 }
 
+/// A decision the runtime made that a replay must make again, such as a
+/// grant allowing or refusing an effect: `kind` is one of the `NOTE_`
+/// numbers and `write` puts the decision's own encoding in a buffer.
+/// Nothing is built unless a recording or replay runs. Recording keeps the
+/// bytes; replay builds them again and stops with `GIONG-E0042` where they
+/// differ from the recorded ones.
+#[allow(dead_code)] // Used by the grants of task scopes, which come later.
+#[inline(always)]
+pub(crate) fn note(kind: u8, write: impl FnOnce(&mut Vec<u8>)) {
+    if !any() {
+        return;
+    }
+    note_slow(kind, write)
+}
+
+#[inline(never)]
+fn note_slow(kind: u8, write: impl FnOnce(&mut Vec<u8>)) {
+    match mode() {
+        RECORDING => {
+            let mut data = Vec::new();
+            write(&mut data);
+            with_rec(|r| {
+                r.simple(|b| {
+                    b.push(T_NOTE);
+                    b.push(kind);
+                    put_bytes(b, &data);
+                })
+            });
+        }
+        REPLAYING => {
+            let mut data = Vec::new();
+            write(&mut data);
+            with_rep(|r| {
+                r.take(Ev::Note(kind, &data), |_, ev| match ev {
+                    Ev::Note(k, d) if k == kind && d == data.as_slice() => Some(()),
+                    _ => None,
+                })
+            });
+        }
+        _ => {}
+    }
+}
+
 fn libc_eio() -> i32 {
     crate::sys::errno::EIO
 }
@@ -1631,4 +1674,50 @@ fn recorded_header_slow() -> Option<Recorded> {
 
 fn quiet(delta: i32) {
     with_rec(|r| r.quiet = r.quiet.wrapping_add_signed(delta));
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn run(builder: crate::Builder, decision: u8) -> String {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            builder
+                .block_on(async move {
+                    note(NOTE_GRANT, |b| b.extend_from_slice(&[decision, 7]));
+                    crate::executor::yield_now().await;
+                })
+                .unwrap();
+        }));
+        match result {
+            Ok(()) => String::new(),
+            Err(e) => e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn a_decision_made_differently_in_replay_diverges() {
+        let dir = std::env::temp_dir().join(format!("giong-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(run(crate::Builder::new().record(&dir), 1), "");
+        let file = dir.join("worker-0.giongrec");
+        let rec = Recording::open(&file).unwrap();
+        let mut text = Vec::new();
+        rec.dump(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("a capability grant's decision (2 bytes: 01 07)"),
+            "{text}"
+        );
+        // The same decision replays; another one stops where it was made.
+        assert_eq!(run(crate::Builder::new().replay(&file), 1), "");
+        let message = run(crate::Builder::new().replay(&file), 0);
+        assert!(message.starts_with("GIONG-E0042"), "{message}");
+        assert!(message.contains("00 07"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
