@@ -30,10 +30,14 @@ fn other_unix_listener(path: &std::path::Path) -> socket2::Socket {
     sock
 }
 
-/// A blocking connection to the Unix socket `path`.
+/// A blocking connection to the Unix socket `path`, whose reads give up
+/// after 30 s: a server that never answers fails the test instead of
+/// hanging it.
 #[cfg(unix)]
 fn unix_connect(path: &std::path::Path) -> std::os::unix::net::UnixStream {
-    std::os::unix::net::UnixStream::connect(path).unwrap()
+    let s = std::os::unix::net::UnixStream::connect(path).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s
 }
 
 #[cfg(windows)]
@@ -41,7 +45,33 @@ fn unix_connect(path: &std::path::Path) -> socket2::Socket {
     let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
     sock.connect(&socket2::SockAddr::unix(path).unwrap())
         .unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
     sock
+}
+
+/// Runs `test` on a thread of its own and fails, naming the step it was
+/// on, if it has not finished within `limit`: a hang then fails this test
+/// in a minute instead of holding the CI job until its timeout. `test`
+/// names each step by calling the function it is given.
+fn within(limit: Duration, test: impl FnOnce(&dyn Fn(&'static str)) + Send + 'static) {
+    let step = std::sync::Arc::new(std::sync::Mutex::new("start"));
+    let (done, finished) = mpsc::channel();
+    let at = step.clone();
+    thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test(&|name| *at.lock().unwrap() = name)
+        }));
+        let _ = done.send(result);
+    });
+    match finished.recv_timeout(limit) {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!(
+            "the test was still at step `{}` after {limit:?}",
+            step.lock().unwrap()
+        ),
+    }
 }
 
 /// A server on the Unix socket `path` without a token: allowed on Unix,
@@ -617,6 +647,14 @@ fn only_local_callers_and_proper_requests_are_answered() {
 
 #[test]
 fn it_listens_on_loopback_or_a_unix_socket_only() {
+    // It hung once on windows-2025 for 34 minutes (#597).
+    within(
+        Duration::from_secs(60),
+        listens_on_loopback_or_a_unix_socket_only,
+    );
+}
+
+fn listens_on_loopback_or_a_unix_socket_only(step: &dyn Fn(&'static str)) {
     let rt = giong::Builder::new().workers(1).build().unwrap();
     let handle = rt.handle();
     let err = Config::tcp("0.0.0.0:0").start(&handle).unwrap_err();
@@ -628,7 +666,9 @@ fn it_listens_on_loopback_or_a_unix_socket_only() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mcp.sock");
     // A stale socket file, as a killed process leaves behind.
+    step("bind a stale socket");
     drop(other_unix_listener(&path));
+    step("start over the stale socket");
     let server = unix_config(&path).start(&handle).unwrap();
     assert_eq!(server.local_addr(), None);
     assert_eq!(server.unix_path(), Some(path.as_path()));
@@ -641,7 +681,9 @@ fn it_listens_on_loopback_or_a_unix_socket_only() {
     }
     // No temporary name is left behind.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    step("connect");
     let mut s = unix_connect(&path);
+    step("send the request");
     let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
     write!(
         s,
@@ -649,10 +691,12 @@ fn it_listens_on_loopback_or_a_unix_socket_only() {
         body.len()
     )
     .unwrap();
+    step("read the answer");
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
     assert!(out.contains(r#""id":7"#), "{out}");
+    step("stop");
     server.stop();
     assert!(!path.exists(), "the socket file is removed on stop");
     let _ = std::fs::remove_dir(&dir);
