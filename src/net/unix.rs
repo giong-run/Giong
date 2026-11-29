@@ -206,6 +206,11 @@ pub struct UnixStream {
 }
 
 impl UnixStream {
+    /// The stream socket underneath, for `splice_to`.
+    pub(super) fn stream_socket(&self) -> &StreamSocket {
+        &self.inner
+    }
+
     fn wrap(inner: StreamSocket) -> Self {
         Self {
             inner: inner.unix(),
@@ -422,6 +427,30 @@ impl UnixStream {
     /// when it fires, rather than retrying a cancelled receive.
     pub async fn recv_into(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         self.inner.recv_into(buf).await
+    }
+
+    /// Moves bytes from this stream to `to` until this stream ends or
+    /// `limit` bytes have moved, and returns how many moved; see
+    /// [`TcpStream::splice_to`](super::TcpStream::splice_to), which works the
+    /// same way. `to` is a [`TcpStream`](super::TcpStream) or a
+    /// [`UnixStream`].
+    ///
+    /// Fails with [`MixedReads`](crate::error::Code::MixedReads) on a stream
+    /// that has received descriptors: moving its bytes would let the kernel
+    /// close the descriptors that come with them.
+    ///
+    /// Not cancel safe: if the future is dropped, bytes that left this
+    /// stream may not have reached `to`.
+    pub async fn splice_to<S: super::SpliceStream>(&self, to: &S, limit: u64) -> io::Result<u64> {
+        if self.passes_fds.get() {
+            return Err(raise(
+                Code::MixedReads,
+                "splice_to cannot be used on a stream that receives descriptors",
+                "keep using recv_with_fds on this stream: moving its bytes would let the \
+                 kernel close descriptors that arrive. Use a separate stream for plain data.",
+            ));
+        }
+        self.inner.splice_to(to.stream(), limit).await
     }
 
     /// Writes some bytes of `buf`, returning how many were written.
