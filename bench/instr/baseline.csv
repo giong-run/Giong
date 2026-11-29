@@ -199,6 +199,11 @@
 # cloud VM (Linux 6.18, the same rustc) with heads scanned eight bytes at a time
 # (changelog.d/perf-header-scan.md, bench/results/header-scan/); the other rows
 # matched main b123975 there.
+# The h2 and h2-streams instruction rows: scripts/instr.py measure, 3 rounds,
+# on the same VM, on main 408ed51 with #588 and with the HTTP/2 encoder's
+# fixed names found when compiling (changelog.d/perf-hpack-encode.md,
+# bench/results/hpack-encode/): h2 -2.2% and -2.1%, h2-streams -2.6% and
+# -2.7%; every other row within 0.1%, allocations and heap rows unchanged.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1083.4,1
 io_uring,spawn,allocations,0.000,1
@@ -222,9 +227,9 @@ io_uring,http1-browser,instructions,13958.0,1
 io_uring,http1-browser,allocations,0.000,1
 io_uring,http1-client,instructions,16984.8,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,26685.4,1
+io_uring,h2,instructions,26107.8,1
 io_uring,h2,allocations,13.001,1
-io_uring,h2-streams,instructions,212276.1,0.5
+io_uring,h2-streams,instructions,206635.7,0.5
 io_uring,h2-streams,allocations,130.004,0.5
 io_uring,https,instructions,27863.7,1
 io_uring,https,allocations,12.035,1
@@ -270,9 +275,9 @@ epoll,http1-browser,instructions,14737.3,1
 epoll,http1-browser,allocations,0.000,1
 epoll,http1-client,instructions,17987.9,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,27716.3,1
+epoll,h2,instructions,27127.7,1
 epoll,h2,allocations,13.000,1
-epoll,h2-streams,instructions,213343.6,0.5
+epoll,h2-streams,instructions,207596.7,0.5
 epoll,h2-streams,allocations,130.004,0.5
 epoll,https,instructions,28848.2,1
 epoll,https,allocations,12.000,1

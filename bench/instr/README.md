@@ -55,13 +55,20 @@ instructions per request.
 | `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,419 | 7,238 |
 | `http1-browser` | the same with a browser's request: 15 header fields, 767 bytes | 13,958 | 14,737 |
 | `http1-client` | giong-http client and server, HTTP/1.1 | 16,985 | 17,988 |
-| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 26,685 | 27,716 |
-| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 212,276 | 213,344 |
+| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 26,108 | 27,128 |
+| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 206,636 | 207,597 |
 | `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 27,864 | 28,848 |
 | `web` | a giong-web router with a path parameter, raw client | 8,917 | 9,740 |
 | `redis-get` | giong-redis `GET` against a fake server | 7,177 | 7,825 |
 | `postgres-query` | giong-postgres query, one parameter, one row, fake server | 9,542 | 10,368 |
 | `mysql-query` | giong-mysql query, one parameter, one row, fake server | 13,034 | 13,861 |
+
+The HTTP/2 header encoder finds the fixed names of every request and response
+(`:method`, `:scheme`, `:authority`, `:path`, `:status`, `date`, `content-length`) in the
+static table when giong-http is compiled, and writes one-byte integers without a call
+(`changelog.d/perf-hpack-encode.md`): `h2` 26,684 to 26,108 on io_uring (−2.2%) and 27,717
+to 27,128 on epoll (−2.1%), `h2-streams` −2.6% and −2.7%
+([`bench/results/hpack-encode/`](../results/hpack-encode/README.md)).
 
 Request and response heads are scanned eight bytes at a time: the `\n` that ends a head,
 the colon after each name, and each value's check for control bytes
