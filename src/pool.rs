@@ -419,6 +419,29 @@ mod tests {
         );
     }
 
+    /// Weights share the thread by the time each class used. With every
+    /// job charged the same, weights of 3 and 1 give the heavy class 9 of
+    /// the first 12 jobs: the light one runs once for every three of its.
+    #[test]
+    fn weights_share_the_thread_by_time_used() {
+        let mut q = Queue::default();
+        let (heavy, light) = (1u64, 2u64);
+        for _ in 0..12 {
+            q.push(true, heavy, 3, None, Box::new(|| {}));
+            q.push(true, light, 1, None, Box::new(|| {}));
+        }
+        let mut order = Vec::new();
+        while let Some((class, job)) = q.pop(true) {
+            job();
+            q.charge(class, Duration::from_millis(2));
+            order.push(if class == heavy { 'a' } else { 'b' });
+        }
+        let order: String = order.into_iter().collect();
+        // Equal virtual times go to the lower class: the heavy one.
+        assert_eq!(order, "abaaabaaabaaabaabbbbbbbb");
+        assert_eq!(order[..12].matches('a').count(), 9);
+    }
+
     /// A class whose budget is dropped while one of its jobs runs is not
     /// forgotten until that job is charged.
     #[test]
