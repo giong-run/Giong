@@ -8,6 +8,11 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Cheaper spawns and three QUIC fixes. A spawned task's memory now comes from blocks the worker
+reuses, so a spawn in a burst of 64 tasks takes 27% fewer instructions (590 instead of 804)
+with the system allocator. In giong-quic, `Connection::flushed` is right with early data, and
+`SendStream::acknowledged` after a reset no longer waits for the idle timeout.
+
 ## [1.6.0] - 2026-11-29
 
 HTTP/3 is stable, and work can now be bounded in time and in what it may touch. giong-http's
