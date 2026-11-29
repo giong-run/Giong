@@ -4,6 +4,8 @@
 //! released QUIC stack.
 use std::net::SocketAddr;
 
+use bytes::Bytes;
+
 include!("../args.rs");
 
 static ZEROS: [u8; 65536] = [0; 65536];
@@ -12,6 +14,10 @@ fn main() {
     let addr: SocketAddr = arg("addr", "127.0.0.1:4433".parse().unwrap());
     let workers: usize = arg("workers", 1);
     let epoll: bool = arg("epoll", 0u8) == 1;
+    // `--chunk 1`: hand each answer over as `Bytes` (`write_chunk`, no
+    // copy), as `server-quinn` does by default, instead of a borrowed slice
+    // (`write_all`, which copies it into the stream).
+    let chunk: bool = arg("chunk", 0u8) == 1;
     let mut b = giong::Builder::new()
         .workers(workers)
         .recv_buffers(256, giong::net::GRO_RECV_BUFFER);
@@ -26,7 +32,7 @@ fn main() {
     }
     b.build()
         .unwrap()
-        .run(move |worker| serve(worker, addr))
+        .run(move |worker| serve(worker, addr, chunk))
         .unwrap();
 }
 
@@ -50,7 +56,7 @@ fn config() -> giong_quic::ServerConfig {
         .transport(transport)
 }
 
-async fn serve(worker: usize, addr: SocketAddr) {
+async fn serve(worker: usize, addr: SocketAddr, chunk: bool) {
     let ep = giong_quic::Endpoint::server(addr, config()).unwrap();
     if worker == 0 {
         eprintln!(
@@ -71,7 +77,12 @@ async fn serve(worker: usize, addr: SocketAddr) {
                     let mut left = u64::from_be_bytes(req);
                     while left > 0 {
                         let n = left.min(ZEROS.len() as u64) as usize;
-                        if send.write_all(&ZEROS[..n]).await.is_err() {
+                        let sent = if chunk {
+                            send.write_chunk(Bytes::from_static(&ZEROS[..n])).await
+                        } else {
+                            send.write_all(&ZEROS[..n]).await
+                        };
+                        if sent.is_err() {
                             return;
                         }
                         left -= n as u64;

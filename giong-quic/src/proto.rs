@@ -972,6 +972,43 @@ pub(crate) fn bind(
     Ok(sh)
 }
 
+/// What a stream write takes its bytes from: a borrowed slice, which
+/// quinn-proto copies into the stream's send buffer, or owned [`Bytes`],
+/// which it keeps as they are.
+trait Source {
+    /// Everything was handed to the stream.
+    fn done(&self) -> bool;
+    /// Hands what the stream takes now; a partial write leaves the rest.
+    fn write_to(&mut self, stream: &mut quinn_proto::SendStream<'_>) -> Result<(), WriteError>;
+}
+
+struct Slice<'a> {
+    data: &'a [u8],
+    off: usize,
+}
+
+impl Source for Slice<'_> {
+    fn done(&self) -> bool {
+        self.off == self.data.len()
+    }
+
+    fn write_to(&mut self, stream: &mut quinn_proto::SendStream<'_>) -> Result<(), WriteError> {
+        self.off += stream.write(&self.data[self.off..])?;
+        Ok(())
+    }
+}
+
+impl Source for Bytes {
+    fn done(&self) -> bool {
+        self.is_empty()
+    }
+
+    fn write_to(&mut self, stream: &mut quinn_proto::SendStream<'_>) -> Result<(), WriteError> {
+        // A partial write advances `self` past what was taken.
+        stream.write_chunks(std::slice::from_mut(self)).map(drop)
+    }
+}
+
 impl Shared {
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.sock.local_addr()
@@ -1210,8 +1247,22 @@ impl Shared {
     }
 
     pub(crate) async fn write(self: &Rc<Self>, h: usize, s: Sid, data: &[u8]) -> io::Result<()> {
+        self.write_from(h, s, Slice { data, off: 0 }).await
+    }
+
+    /// [`write`](Self::write) for owned bytes: quinn-proto keeps `data`
+    /// (a reference count) in the stream's send buffer instead of a copy.
+    pub(crate) async fn write_chunk(
+        self: &Rc<Self>,
+        h: usize,
+        s: Sid,
+        data: Bytes,
+    ) -> io::Result<()> {
+        self.write_from(h, s, data).await
+    }
+
+    async fn write_from(self: &Rc<Self>, h: usize, s: Sid, mut src: impl Source) -> io::Result<()> {
         let id = s.id;
-        let mut off = 0;
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
@@ -1220,14 +1271,11 @@ impl Shared {
             }
             let mut wrote = false;
             let out = loop {
-                if off == data.len() {
+                if src.done() {
                     break Poll::Ready(Ok(()));
                 }
-                match c.c.send_stream(id).write(&data[off..]) {
-                    Ok(n) => {
-                        off += n;
-                        wrote = true;
-                    }
+                match src.write_to(&mut c.c.send_stream(id)) {
+                    Ok(()) => wrote = true,
                     Err(WriteError::Blocked) => match &c.lost {
                         Some(e) => break Poll::Ready(Err(error::lost(e))),
                         None => {
