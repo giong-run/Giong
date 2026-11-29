@@ -52,15 +52,24 @@ instructions per request.
 | `tcp-echo` | 64 bytes to an echo task and back over TCP | 3,196 | 4,134 |
 | `udp-echo` | a 64-byte datagram to an echo task and back | 3,712 | 4,454 |
 | `file-read` | read 4 KiB at an offset of an open file (page cache) | 190 | 242 |
-| `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,495 | 7,316 |
-| `http1-client` | giong-http client and server, HTTP/1.1 | 18,036 | 19,040 |
-| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 27,112 | 28,133 |
-| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 216,497 | 217,679 |
-| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 28,917 | 29,913 |
-| `web` | a giong-web router with a path parameter, raw client | 9,023 | 9,844 |
+| `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,419 | 7,238 |
+| `http1-browser` | the same with a browser's request: 15 header fields, 767 bytes | 13,958 | 14,737 |
+| `http1-client` | giong-http client and server, HTTP/1.1 | 16,985 | 17,988 |
+| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 26,685 | 27,716 |
+| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 212,276 | 213,344 |
+| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 27,864 | 28,848 |
+| `web` | a giong-web router with a path parameter, raw client | 8,917 | 9,740 |
 | `redis-get` | giong-redis `GET` against a fake server | 7,177 | 7,825 |
 | `postgres-query` | giong-postgres query, one parameter, one row, fake server | 9,542 | 10,368 |
 | `mysql-query` | giong-mysql query, one parameter, one row, fake server | 13,034 | 13,861 |
+
+Request and response heads are scanned eight bytes at a time: the `\n` that ends a head,
+the colon after each name, and each value's check for control bytes
+(`changelog.d/perf-header-scan.md`). `http1-browser`, a request as Chrome sends it, went
+from 21,097 to 13,958 on io_uring (−33.8%) and from 21,873 to 14,737 on epoll (−32.6%).
+`http1-client` −5.8% and −5.5% (two heads per request), `https` −3.6%, `h2-streams` −2.0%,
+`h2` −1.6%, `web` and `http1` −1.1 to −1.2%
+([`bench/results/header-scan/`](../results/header-scan/README.md)).
 
 A worker reads the clock once when it wakes up, and its timers fire by that reading in
 nanoseconds instead of a second read turned into an `Instant`; a turn that ends in the
