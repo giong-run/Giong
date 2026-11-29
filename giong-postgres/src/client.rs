@@ -18,6 +18,7 @@ use crate::connect::{self, ReadBuf, Startup, Stream};
 use crate::error::{DbError, Error, ErrorKind};
 use crate::protocol::{self, parse_backend, Backend, MAX_PARAMS};
 use crate::row::{Column, ResultSet, Row, RowsBuilder};
+use crate::store::Store;
 use crate::types::{ToSql, Type};
 
 /// A connection to a PostgreSQL server.
@@ -542,7 +543,7 @@ impl Client {
     /// Inside a [`Transaction`], a later [`commit`](Transaction::commit)
     /// commits it.
     pub async fn query(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, Error> {
-        let (set, _) = self.run(sql, params, false).await?;
+        let (set, _) = self.run(sql, params, false, Store::global()).await?;
         Ok(set.into_rows())
     }
 
@@ -554,8 +555,54 @@ impl Client {
         params: &[&dyn ToSql],
         batch: bool,
     ) -> Result<Vec<Row>, Error> {
-        let (set, _) = self.run(sql, params, batch).await?;
+        let (set, _) = self.run(sql, params, batch, Store::global()).await?;
         Ok(set.into_rows())
+    }
+
+    /// [`query`](Self::query), with the result in `arena`: the rows' values
+    /// and the list of rows are allocated there instead of by the global
+    /// allocator, three allocations fewer per statement (see
+    /// [`giong::arena`]). Built with the `allocator-api` feature (Rust
+    /// 1.100).
+    ///
+    /// ```no_run
+    /// # async fn f(client: &giong_postgres::Client) -> Result<(), giong_postgres::Error> {
+    /// let arena = giong::arena::Arena::new();
+    /// let rows = client
+    ///     .query_in("SELECT id, email FROM users WHERE team = $1", &[&7i64], &arena)
+    ///     .await?;
+    /// for row in &rows {
+    ///     let email: &str = row.get("email")?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The rows keep the arena's memory alive however long they are kept;
+    /// it goes back when the arena and every row list in it are dropped.
+    ///
+    /// Not cancel safe, like [`query`](Self::query).
+    #[cfg(feature = "allocator-api")]
+    pub async fn query_in(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        arena: &giong::arena::Arena,
+    ) -> Result<Vec<Row, giong::arena::Arena>, Error> {
+        let (set, _) = self.run(sql, params, false, Store::arena(arena)).await?;
+        Ok(set.into_rows_in(arena))
+    }
+
+    /// [`query_in`](Self::query_in) for the pool's shared connections.
+    #[cfg(feature = "allocator-api")]
+    pub(crate) async fn query_shared_in(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        batch: bool,
+        arena: &giong::arena::Arena,
+    ) -> Result<Vec<Row, giong::arena::Arena>, Error> {
+        let (set, _) = self.run(sql, params, batch, Store::arena(arena)).await?;
+        Ok(set.into_rows_in(arena))
     }
 
     /// Runs a statement that must return exactly one row, and returns it.
@@ -611,7 +658,7 @@ impl Client {
     ///
     /// Not cancel safe, like [`query`](Self::query).
     pub async fn execute(&self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, Error> {
-        let (_, tag) = self.run(sql, params, false).await?;
+        let (_, tag) = self.run(sql, params, false, Store::global()).await?;
         Ok(tag.map_or(0, |t| t.rows))
     }
 
@@ -793,11 +840,13 @@ impl Client {
         }
     }
 
+    #[cfg_attr(not(feature = "allocator-api"), allow(unused_variables))]
     async fn run(
         &self,
         sql: &str,
         params: &[&dyn ToSql],
         batch: bool,
+        store: Store,
     ) -> Result<(ResultSet, Option<Tag>), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
         if params.len() > MAX_PARAMS {
@@ -815,6 +864,12 @@ impl Client {
         let mut alone = !batch;
         loop {
             let slot = self.send(sql, params, !alone).await?;
+            #[cfg(feature = "allocator-api")]
+            if store.is_arena() {
+                // Before the reader can see it: it runs only once this task
+                // waits.
+                slot.inner.borrow_mut().rows = RowsBuilder::new_in(store.clone());
+            }
             let result = Wait { slot: slot.clone() }.await;
             if result.is_err() {
                 let (skipped, stale) = {

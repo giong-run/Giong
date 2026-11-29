@@ -1,0 +1,19 @@
+# Medians printed by bench/pipelines/ab.sh, 2026-11-29, cloud VM 4 vCPU, Linux 6.18.44, loopback
+proxy-c8 read: secs median 1.158 (min 1.081 max 1.237), cpu/op median 557404.500 us (min 515238.000 max 583892.000), n=5
+proxy-c8 recv_into: secs median 1.136 (min 1.108 max 1.247), cpu/op median 538453.000 us (min 508836.000 max 575911.000), n=5
+proxy-c8 splice: secs median 0.892 (min 0.866 max 0.979), cpu/op median 428764.000 us (min 409785.500 max 441104.500), n=5
+proxy-c1 read: secs median 0.149 (min 0.134 max 0.184), cpu/op median 554540.000 us (min 464996.000 max 592224.000), n=5
+proxy-c1 recv_into: secs median 0.137 (min 0.127 max 0.172), cpu/op median 485764.000 us (min 439540.000 max 665304.000), n=5
+proxy-c1 splice: secs median 0.134 (min 0.126 max 0.184), cpu/op median 447784.000 us (min 345972.000 max 552708.000), n=5
+bodies-4096-c4 read: secs median 0.782 (min 0.669 max 0.895), cpu/op median 18.555 us (min 16.571 max 22.060), n=5
+bodies-4096-c4 splice: secs median 0.766 (min 0.679 max 0.809), cpu/op median 18.921 us (min 14.185 max 19.013), n=5
+bodies-16384-c4 read: secs median 0.948 (min 0.883 max 0.990), cpu/op median 22.697 us (min 19.338 max 24.423), n=5
+bodies-16384-c4 splice: secs median 0.828 (min 0.763 max 0.875), cpu/op median 20.312 us (min 18.501 max 21.420), n=5
+bodies-65536-c4 read: secs median 1.587 (min 1.516 max 1.675), cpu/op median 39.289 us (min 37.047 max 41.348), n=5
+bodies-65536-c4 splice: secs median 1.103 (min 1.047 max 1.169), cpu/op median 26.777 us (min 25.933 max 28.642), n=5
+bodies-1048576-c4 read: secs median 1.104 (min 1.011 max 1.151), cpu/op median 538.807 us (min 485.786 max 569.331), n=5
+bodies-1048576-c4 splice: secs median 0.774 (min 0.708 max 0.909), cpu/op median 366.215 us (min 317.854 max 431.151), n=5
+proxy-c8 epoll-read: secs median 1.137 (min 1.118 max 1.265), cpu/op median 558408.500 us (min 541736.500 max 596820.500), n=5
+proxy-c8 epoll-splice: secs median 0.908 (min 0.862 max 0.925), cpu/op median 423175.500 us (min 394156.500 max 437645.500), n=5
+bodies-65536-c4 epoll-read: secs median 1.595 (min 1.498 max 1.714), cpu/op median 39.469 us (min 37.083 max 42.481), n=5
+bodies-65536-c4 epoll-splice: secs median 1.329 (min 1.185 max 1.346), cpu/op median 33.005 us (min 29.486 max 33.480), n=5

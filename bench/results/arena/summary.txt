@@ -1,0 +1,19 @@
+# bench/arena.py, 3 rounds, 2000 queries after 500 of warm-up
+# rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+# valgrind: valgrind-3.22.0
+# kernel: 6.18.44-fc-v880
+# driver io_uring: io_uring (named by GIONG_DRIVER), using packed-buffers, registered-ring, zero-copy-send, linked-deadlines
+# driver epoll: epoll (named by GIONG_DRIVER)
+# cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+
+allocator driver   client    query      query_in   change   allocations (query -> query_in)
+fixed     io_uring postgres     9660.6     9638.6   -0.23%   14 -> 11
+fixed     io_uring mysql       13252.6    13231.6   -0.16%   23 -> 20
+fixed     epoll    postgres    10293.7    10273.7   -0.19%   14 -> 11
+fixed     epoll    mysql       13884.7    13863.7   -0.15%   23 -> 20
+glibc     io_uring postgres    11237.6    10959.2   -2.48%   14 -> 11
+glibc     io_uring mysql       17001.1    16547.5   -2.67%   23 -> 20
+glibc     epoll    postgres    11791.8    11585.8   -1.75%   14 -> 11
+glibc     epoll    mysql       17053.9    16768.1   -1.68%   23 -> 20
+
+Allocations count both ends: the fake servers make 9 (PostgreSQL) and 18 (MySQL) of them per query, the clients 5 with `query`.

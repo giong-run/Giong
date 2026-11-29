@@ -1604,6 +1604,18 @@ impl Uring {
         );
     }
 
+    /// Puts `data` back at the front of multishot receive `key`'s queue: the
+    /// part of a received piece a caller took but could not use (a
+    /// `splice_to` that reached its limit inside it). The next poll hands it
+    /// out first.
+    pub(crate) fn unread_multi(&mut self, key: usize, data: Vec<u8>) {
+        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+            panic!("giong: putting data back into an invalid multishot operation");
+        };
+        self.heap_queued += data.len();
+        m.queue.push_front(Queued::Heap(data));
+    }
+
     /// [`poll_multi`](Self::poll_multi) for an operation several tasks wait
     /// on (a datagram socket). Out of line, so that the path every stream
     /// takes stays as small as it was.

@@ -110,7 +110,10 @@ for `giong-quic`, whose engine underneath (quinn-proto) never appears in its API
 The libraries build with **Rust 1.80** and newer, checked by the `msrv` CI job. The
 exception is giong-quic, and with it giong-http's `http3` feature, which need
 **Rust 1.85**: the QUIC engine underneath, quinn-proto, needs it from the version that fixes
-a remote memory exhaustion (GHSA-4w2j-m93h-cj5j) on.
+a remote memory exhaustion (GHSA-4w2j-m93h-cj5j) on. The `allocator-api` feature of giong,
+giong-postgres and giong-mysql (`giong::arena::Arena` and the clients' `query_in`) needs
+**Rust 1.100**, the first release with a stable `Allocator` trait; it is off by default and
+raises nobody's minimum who does not turn it on.
 
 - The minimum is raised only in a minor release, never in a patch release, and the
   CHANGELOG entry says so.

@@ -52,6 +52,7 @@ Where the code is:
 | `src/driver/epoll.rs` | the epoll driver: readiness, edge-triggered registration, the per-task budget |
 | `src/driver/blocking.rs` | the epoll driver's file-operation pool (an instance of `src/pool.rs`) and its completions |
 | `src/pool.rs`, `src/lane.rs` | the growable thread pool (FIFO, or fair queues per budget for the compute lane); the public blocking and compute lanes on it (`spawn_blocking`, `spawn_compute`) |
+| `src/arena.rs` | `Arena` (feature `allocator-api`, Rust 1.100): a per-request bump arena that implements `std::alloc::Allocator`; first blocks on a per-thread free list, larger ones from `taskbox`'s cache. The database clients' `query_in` puts rows in it (each crate's `src/store.rs`, the only module there that needs Rust 1.100) |
 | `src/budget.rs` | `Budget`: per-tenant limits on tasks, memory, I/O in flight and compute closures; the thread-local current budget, inherited by `spawn` |
 | `src/op.rs` | `Op`: an in-flight operation that owns its buffers until the kernel is done |
 | `src/task/` | `giong::task`: `Scope` and its deadline (`scope.rs`; the thread-local deadline and task-locals in `context.rs`), `TaskGroup` (`group.rs`), `task_local!` (`local.rs`); io_uring links the deadline in `Driver::start` and `Uring::submit_op_linked` |
@@ -187,8 +188,9 @@ connection, both within 1% of `bench/instr/baseline.csv`; a change meant to move
 commits the new baseline the job prints, see `bench/instr/README.md`), `kani` (the proofs
 in `docs/kani.md`; a change to the slab, the buffer pool, `KernelBox` or the io_uring
 operation lifecycle keeps them passing), `verus` (the proofs in `docs/verus.md`: a change
-to `src/ipc/ring.rs` is made in its mirror in `verify/ipc_ring.rs` too, or `lint`'s drift
-check fails; a change to a function `verify/pins.txt` lists is checked against the model
+to `src/ipc/ring.rs` is made in its mirror in `verify/ipc_ring.rs` too, and a change between
+the `verus-mirror` markers of `giong-http/src/h2/frame.rs` in `verify/h2_frame.rs`, or `lint`'s
+drift check fails; a change to a function `verify/pins.txt` lists is checked against the model
 in `verify/wakeups.rs`, then its pin updated), `miri`, `loom`, the `kernels` jobs, the tests inside Docker's default seccomp
 profile (`docker`), HTTP/2 conformance with h2spec (`h2spec`), HTTP/3 and QUIC with h3spec
 (`h3spec`), HTTP/3 against Chrome and aioquic each way (`h3-interop`,

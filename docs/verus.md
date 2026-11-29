@@ -8,21 +8,25 @@ no user of giong compiles them, downloads Verus or gets a new dependency, and th
 they prove is the code that ships, unchanged (0 instructions of difference).
 
 ```sh
-python3 scripts/verus.py install   # the pinned Verus into target/verus, and Rust 1.100.0
-python3 scripts/verus.py all       # drift, prove, planted (about 10 s)
+python3 scripts/verus.py install   # the pinned Verus and Vest into target/verus, and Rust 1.100.0
+python3 scripts/verus.py all       # drift, prove, planted (about a minute; the first run
+                                   # verifies vest_lib too, about 2 minutes more)
 scripts/check.sh verus             # the same
 ```
 
 CI: the `lint` job runs `scripts/verus.py drift` on every pull request (Python only, under a
 second); the `verus` job installs Verus and runs `all` in the merge queue, and on a pull
-request that changes `verify/` or `scripts/verus.py`. Both proofs take 5 seconds, the
-eight planted bugs about 20 more; the job's minutes are mostly the runner's setup.
+request that changes `verify/` or `scripts/verus.py`. The three proofs take 10 seconds, the
+fourteen planted bugs about 50 more; `vest_lib` is verified once per pinned version (about
+2 minutes) and then restored from the cache; the rest of the job's minutes are the runner's
+setup.
 
 ## What is proven
 
 | Proof | Property | Bounds | Time |
 | --- | --- | --- | --- |
 | `verify/wakeups.rs` | **A worker never forgets a task.** In every execution in which the worker and each waking thread get to run (weak fairness), every wake-up of a live task is followed by a poll of that task that sees it, unless the task finishes first. The model has `RunFlag` (`try_enqueue`, `begin_poll`), `Doorbell` (`ring`, `take`, `prepare_park`, `unpark`), the injector, the run queue and its batches, the eventfd and the worker's sleep, with spawns, wake-ups from the worker's own thread and spurious returns from the kernel allowed at any time. Under it, an invariant (no task is queued without being in a queue or on its way; no unseen wake-up is uncovered; injected work is announced; a sleeping worker is woken) holds in every reachable state. | None: any number of tasks, waking threads, queued entries and steps (unbounded executions, infinite time) | 3 s |
+| `verify/h2_frame.rs` | **Gióng's HTTP/2 frame code reads and writes exactly the formats Vest proves.** `Head::parse` returns the frame header that Vest's parser for `verify/h2_frame.vest` returns from the same bytes, less the reserved bit; `read_u32` and `dependency` read the fields Vest's SETTINGS, PRIORITY, RST_STREAM, GOAWAY and WINDOW_UPDATE formats have at those offsets; `write_head`, `write_settings`, `write_settings_ack`, `write_ping`, `write_goaway`, `write_rst` and `write_window_update` append exactly the bytes Vest serializes; `unpad` accepts exactly the payloads whose padding fits, and `unpadded` returns the payload without it. Hence: a header Gióng writes reads back as the same header, and two headers Gióng reads as the same differ at most in the reserved bit. Nothing in this code panics or reads past a slice given its `requires` (the handlers' length checks). | None: every input, every length | 4 s (vest_lib: about 2 min, once per version) |
 | `verify/ipc_ring.rs` | For every capacity from 4 KiB to 1 GiB, any sequence of calls and **any value the peer process writes** into the shared memory (both positions and every record head): `push`, `has_room`, `peek`, `release` and `has_data` never read or write outside the direction's data area; never panic (no arithmetic overflow or underflow, no division by zero, the `debug_assert!` in `push` holds); `peek`'s loop ends; the record `peek` returns lies inside the data area, before the producer's checked tail, and is aligned; each side's position only grows, stays 8-byte aligned and at most one ring apart from the other side's checked position; a producer never moves past the consumer's checked head plus the capacity. | None: all capacities, all sequence lengths (the invariant is inductive), all peer behaviour | 2 s |
 
 The untrusted peer is modelled exactly as it is: vstd specifies the standard atomics with
@@ -97,6 +101,52 @@ rules, the liveness chain and the witness are 1,370 lines: about 6 lines of proo
 of code, between Atmosphere (about 3:1) and Lion's liveness proof of a runtime (about
 12:1).
 
+## HTTP/2 frames: Gióng's code against Vest's proven formats
+
+[Vest](https://github.com/secure-foundations/vest) (Cai et al., USENIX Security 2025)
+compiles an RFC-like description of a binary format into Rust parsers and serializers
+built from combinators (`vest_lib`) that carry Verus proofs: serializing then parsing gives
+the value back, parsing then serializing gives the bytes back, and two byte strings never
+parse to the same value (no malleability, so nothing can be smuggled past a parser in a
+second encoding). `verify/h2_frame.vest` describes the HTTP/2 frame layer (RFC 9113,
+sections 4.1 and 6): the 9-byte header, a SETTINGS entry, and the PRIORITY, RST_STREAM,
+PING, GOAWAY and WINDOW_UPDATE payloads. `vest` 0.2.4 generates `verify/h2_frame_vest.rs`
+from it (2,431 lines from 54; never edited by hand: `scripts/verus.py prove` regenerates it
+and fails on any difference), and Verus checks it against the pinned `vest_lib`.
+
+**Why Gióng ships its own code, proven equal, rather than Vest's.** The pilot measured the
+code Vest generates against `giong-http/src/h2/frame.rs`, both compiled as Gióng's release
+profile builds them (`bench/vest-frames.sh`, raw data in `bench/results/vest-frames/`):
+
+| Per item, best of 30 x 50 x 4,096 | Gióng | Vest | Vest against Gióng |
+| --- | --- | --- | --- |
+| Frame header, parse | 1.11 ns | 1.11 ns | +0% |
+| Frame header, write into a `Vec` | 1.67 ns | 2.43 ns | +46% |
+| SETTINGS entry, parse | 0.35 ns | 0.35 ns | +0% |
+| WINDOW_UPDATE / GOAWAY / PRIORITY payload, parse | 0.48 / 0.60 / 0.52 ns | 0.32 / 0.28 / 0.26 ns | -34% to -54% |
+
+The payload readers' difference is the benchmark's loops (LLVM unrolls Vest's twice as far),
+not the parsers, and a fraction of a nanosecond on frames that come rarely; the serializer is
+46% slower (it writes byte by byte), and every frame Gióng sends has a header. Built with thin
+LTO instead, Vest's header parser does not inline and takes 2.4 to 4.4 ns. And `vest_lib`
+does not build on Rust 1.80 (it calls `str::from_utf8`, stable since 1.87), and would add
+`vstd`, three Verus proc-macro crates and `verus_syn` to every build of `giong-http`, each
+pinned to an exact nightly-dated version. So the code that ships stays Gióng's, unchanged
+(0 instructions of difference), and `verify/h2_frame.rs` proves it computes what Vest's
+proven formats compute: the guarantees of Vest's theorems, without its code.
+
+**What it found.** Nothing wrong in Gióng's frame code. In Vest 0.2.4: a format with a
+`bits { }` field (the natural way to write "1 reserved bit, 31-bit stream identifier")
+generates a `lemma_static_len_matches_byte_len` that Verus rejects (the nested format's
+`byte_len` is never revealed); the spec here uses plain `u32` fields and states the reserved
+bit in the proof instead. A parametric format (the padded DATA payload, whose length
+depends on the frame's) gets no executable constructor, and the DSL has no NUL-terminated
+string, which rules out Postgres messages today.
+
+**Proof size.** 164 lines of code in the mirrored parts of `frame.rs`; 114 lines of
+annotations inside the mirror and 230 lines of specification, lemmas and theorems around
+it: 2.1 lines of proof per line of code, besides what Vest generates.
+
 ## Proof size of the ring
 
 213 lines of code in `src/ipc/ring.rs` (without its tests), 248 lines of specification,
@@ -113,7 +163,13 @@ removes exactly those, drops comments and the tests module, and compares the two
 token. Visibility is not compared (Verus wants `pub` on a const the source declares
 `pub(crate)`). Any other difference fails the `lint` job with the first tokens that differ.
 
-So a change to `src/ipc/ring.rs` is made twice: in the source, and the same edit in the
+`verify/h2_frame.rs` mirrors only parts of `giong-http/src/h2/frame.rs`: the source has
+`verus-mirror` markers of its own (the constants and `Reason`; `Head` to
+`write_window_update`), and the drift check compares what is between each pair, in order.
+`write_headers` (it cuts a block with `chunks` and `peekable`, which vstd does not specify)
+and the tests are outside.
+
+So a change to `src/ipc/ring.rs` (or to a mirrored part of `frame.rs`) is made twice: in the source, and the same edit in the
 mirror. Then `scripts/verus.py all` says whether the proof still holds; if it does not,
 either the change broke a property (fix the change) or the proof needs another step (add
 it in a `proof { }` block, or a lemma above the mirror).
@@ -124,9 +180,12 @@ Rules the drift check enforces:
   blocks (an `assert` outside one is refused), on lines of its own, and spec clauses each
   start with the keyword alone on its line, ending at the line that opens the body (the
   layout `verusfmt` produces).
+- A `for` loop may name its ghost iterator (`for x in it: e`), for its invariant; the
+  name is removed.
 - Nothing may be trusted without a reason: an `#[verifier::external_body]` or
-  `#[verifier::external]` item must be listed in `TRUSTED` in `scripts/verus.py`, with why,
-  and `assume(` and `admit(` are refused anywhere.
+  `#[verifier::external]` item, and the function of each `assume_specification`, must be
+  listed in `TRUSTED` in `scripts/verus.py`, with why, and `assume(` and `admit(` are
+  refused anywhere.
 
 ## What is trusted
 
@@ -142,6 +201,13 @@ What Verus takes on faith, in `verify/ipc_ring.rs`'s `mem` module and in `TRUSTE
   `Dir`; its `ensures` restates its `# Safety` contract (a mapping of the right length, a
   capacity in range).
 - **`Ring::dir`**: dereferences the shared `Dir`. Only its atomics are read through it.
+- **Byte order** (`verify/h2_frame.rs`): `u32::from_be_bytes`, `u32::to_be_bytes` and
+  `u16::to_be_bytes` are big-endian, as the standard library documents (vstd does not
+  specify them). `MAX_FRAME_SIZE_LIMIT` and `MAX_WINDOW` are `(1 << 24) - 1` and
+  `(1 << 31) - 1`, which Verus cannot evaluate outside its bit-vector mode; rustc checks
+  them.
+- **Vest**: its compiler is not verified (Verus checks what it generates), and `vest_lib`
+  is verified by the pinned Verus in CI.
 - **The wake-up model** (`verify/wakeups.rs`) is trusted to describe the pinned code; see
   above.
 - **Verus, Z3 and rustc** themselves.
@@ -173,6 +239,13 @@ What Verus takes on faith, in `verify/ipc_ring.rs`'s `mem` module and in `TRUSTE
   requires that it has room to grow (centuries at memory speed). The consumer's position is
   bounded by the tail it checked, so no peer can make it overflow.
 
+- **The HTTP/2 frame handlers.** `server.rs` and `client/h2.rs` check each payload's length,
+  then read its fields with `read_u32` at fixed offsets. `lemma_payload_fields` proves that
+  at those offsets Vest's formats have those fields; that each handler uses the right
+  offset, and checks the length first, is not proven (a handler that did not would panic in
+  `read_u32`, which the tests and fuzz targets would find). `write_headers`, HPACK, flow
+  control and the stream state machine are outside the proof.
+
 ## Verus version
 
 `VERUS_VERSION` in `scripts/verus.py` pins the release (0.2026.11.22.1ce6a59), and
@@ -183,3 +256,11 @@ CI or on a developer's machine. Each Verus release is built against one Rust too
 three (the new archive's sha256 from a download you have checked), run `scripts/verus.py install` and
 `all`, and fix what the new version rejects (its syntax still moves: this release wants
 `final(self)` for the value of `&mut self` in an `ensures`).
+
+`VEST_VERSION` pins Vest (0.2.4): `vest_lib`, checked against `VEST_LIB_SHA256` and
+built against the vstd of the pinned Verus (both dated 2026-11-22), and the `vest`
+compiler (`cargo install --locked`, so cargo checks it against the crates.io index).
+`install` puts both in `target/verus/vest`; `prove` verifies `vest_lib` once per version
+(about 2 minutes on 4 cores; CI keeps it in its cache) and exports it for the proofs that
+import it. A newer Verus needs the `vest_lib` built for its vstd, so the two move
+together.

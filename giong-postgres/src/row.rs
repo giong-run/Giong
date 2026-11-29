@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use crate::error::{Error, ErrorKind};
 use crate::protocol;
+use crate::store::{Buf, Store};
 use crate::types::{Format, FromSql, Type};
 
 /// A column of a result.
@@ -47,23 +48,45 @@ pub(crate) struct ResultSet {
     columns: Rc<[Column]>,
     /// For each value, row by row: where it starts in `data` and its length,
     /// or -1 for `NULL`.
-    values: Vec<(u32, i32)>,
-    data: Vec<u8>,
+    values: Buf<(u32, i32)>,
+    data: Buf<u8>,
     /// Counted, not worked out from `values`: rows can have no columns
     /// (`SELECT FROM t`).
     rows: usize,
 }
 
 /// Collects rows as they arrive, up to a size limit.
-#[derive(Default)]
 pub(crate) struct RowsBuilder {
-    values: Vec<(u32, i32)>,
-    data: Vec<u8>,
+    values: Buf<(u32, i32)>,
+    data: Buf<u8>,
     rows: usize,
     pub(crate) overflow: bool,
 }
 
+impl Default for RowsBuilder {
+    fn default() -> Self {
+        Self::new_in(Store::global())
+    }
+}
+
 impl RowsBuilder {
+    /// A builder whose buffers are allocated in `store`.
+    #[inline]
+    pub(crate) fn new_in(store: Store) -> Self {
+        RowsBuilder {
+            values: store.vec(),
+            data: store.vec(),
+            rows: 0,
+            overflow: false,
+        }
+    }
+
+    /// The store the buffers are allocated in.
+    #[inline]
+    fn store(&self) -> Store {
+        Store::of(&self.data)
+    }
+
     /// Adds the row in a `DataRow` body, or notes that the result outgrew
     /// `limit` bytes and drops what was collected.
     pub(crate) fn push(&mut self, body: &[u8], columns: usize, limit: usize) -> Result<(), Error> {
@@ -91,8 +114,9 @@ impl RowsBuilder {
 
     pub(crate) fn set_overflow(&mut self) {
         self.overflow = true;
-        self.values = Vec::new();
-        self.data = Vec::new();
+        let store = self.store();
+        self.values = store.vec();
+        self.data = store.vec();
         self.rows = 0;
     }
 
@@ -116,6 +140,21 @@ impl ResultSet {
                 index,
             })
             .collect()
+    }
+
+    /// [`into_rows`](Self::into_rows), with the list of rows in `arena`.
+    #[cfg(feature = "allocator-api")]
+    pub(crate) fn into_rows_in(self, arena: &giong::arena::Arena) -> Vec<Row, giong::arena::Arena> {
+        let count = self.rows;
+        let set = Rc::new(self);
+        crate::store::list_in(
+            arena,
+            count,
+            (0..count).map(|index| Row {
+                set: set.clone(),
+                index,
+            }),
+        )
     }
 }
 
@@ -316,6 +355,48 @@ mod tests {
             format!("{:?}", rows[0]),
             "{\"id\": <4 bytes of integer>, \"name\": \"ana\"}"
         );
+    }
+
+    #[test]
+    fn a_row_keeps_its_auto_traits_with_every_feature() {
+        // scripts/semver.sh checks with every feature: a row that stopped
+        // being unwind safe there would be a breaking change.
+        fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        unwind_safe::<Row>();
+    }
+
+    #[cfg(feature = "allocator-api")]
+    #[test]
+    fn rows_in_an_arena_read_as_the_others_do() {
+        let arena = giong::arena::Arena::new();
+        let mut b = RowsBuilder::new_in(Store::arena(&arena));
+        for i in 0..100i32 {
+            let name = format!("name {i}");
+            b.push(
+                &row_body(&[Some(&i.to_be_bytes()), Some(name.as_bytes())]),
+                2,
+                1 << 20,
+            )
+            .unwrap();
+        }
+        b.push(&row_body(&[Some(&7i32.to_be_bytes()), None]), 2, 1 << 20)
+            .unwrap();
+        let rows = b.finish(columns()).into_rows_in(&arena);
+        drop(arena);
+        assert_eq!(rows.len(), 101);
+        for (i, row) in rows.iter().take(100).enumerate() {
+            assert_eq!(row.get::<i32>("id").unwrap(), i as i32);
+            assert_eq!(row.get::<&str>(1).unwrap(), format!("name {i}"));
+        }
+        assert!(rows[100].is_null("name").unwrap());
+        // Over the limit: dropped, and the arena's room reused.
+        let arena = giong::arena::Arena::new();
+        let mut b = RowsBuilder::new_in(Store::arena(&arena));
+        let body = row_body(&[Some(&7i32.to_be_bytes()), Some(&[b'x'; 100])]);
+        b.push(&body, 2, 250).unwrap();
+        b.push(&body, 2, 250).unwrap();
+        assert!(b.overflow);
+        assert!(b.finish(columns()).into_rows_in(&arena).is_empty());
     }
 
     #[test]

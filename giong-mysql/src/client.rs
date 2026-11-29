@@ -19,6 +19,7 @@ use crate::error::{DbError, Error, ErrorKind};
 use crate::protocol::{self, com, status, Reader};
 use crate::row::{Column, ResultSet, Row, RowsBuilder};
 use crate::session;
+use crate::store::Store;
 use crate::types::{ColumnType, ToSql};
 
 /// The most parameters a statement can have.
@@ -649,8 +650,41 @@ impl Client {
     /// Inside a [`Transaction`], a later [`commit`](Transaction::commit) then
     /// fails instead of committing it.
     pub async fn query(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, Error> {
-        let (set, _, _) = self.run(sql, params, true).await?;
+        let (set, _, _) = self.run(sql, params, true, Store::global()).await?;
         Ok(set.into_rows())
+    }
+
+    /// [`query`](Self::query), with the result in `arena`: the rows' values
+    /// and the list of rows are allocated there instead of by the global
+    /// allocator, three allocations fewer per statement (see
+    /// [`giong::arena`]). Built with the `allocator-api` feature (Rust
+    /// 1.100).
+    ///
+    /// ```no_run
+    /// # async fn f(client: &giong_mysql::Client) -> Result<(), giong_mysql::Error> {
+    /// let arena = giong::arena::Arena::new();
+    /// let rows = client
+    ///     .query_in("SELECT id, email FROM users WHERE team = ?", &[&7i64], &arena)
+    ///     .await?;
+    /// for row in &rows {
+    ///     let email: &str = row.get("email")?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The rows keep the arena's memory alive however long they are kept;
+    /// it goes back when the arena and every row list in it are dropped.
+    ///
+    /// Not cancel safe, like [`query`](Self::query).
+    #[cfg(feature = "allocator-api")]
+    pub async fn query_in(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        arena: &giong::arena::Arena,
+    ) -> Result<Vec<Row, giong::arena::Arena>, Error> {
+        let (set, _, _) = self.run(sql, params, true, Store::arena(arena)).await?;
+        Ok(set.into_rows_in(arena))
     }
 
     /// Runs a statement that must return exactly one row, and returns it.
@@ -697,7 +731,7 @@ impl Client {
     ///
     /// Not cancel safe, like [`query`](Self::query).
     pub async fn execute(&self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, Error> {
-        let (_, ok, rows) = self.run(sql, params, false).await?;
+        let (_, ok, rows) = self.run(sql, params, false, Store::global()).await?;
         Ok(if rows > 0 { rows } else { ok.affected_rows })
     }
 
@@ -712,7 +746,7 @@ impl Client {
     ///
     /// Not cancel safe, like [`query`](Self::query).
     pub async fn insert(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Option<u64>, Error> {
-        let (_, ok, _) = self.run(sql, params, false).await?;
+        let (_, ok, _) = self.run(sql, params, false, Store::global()).await?;
         Ok((ok.last_insert_id != 0).then_some(ok.last_insert_id))
     }
 
@@ -944,11 +978,13 @@ impl Client {
         }
     }
 
+    #[cfg_attr(not(feature = "allocator-api"), allow(unused_variables))]
     async fn run(
         &self,
         sql: &str,
         params: &[&dyn ToSql],
         keep_rows: bool,
+        store: Store,
     ) -> Result<(ResultSet, protocol::Ok, u64), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "mysql");
         self.conn.check_tx().await?;
@@ -981,6 +1017,12 @@ impl Client {
             },
             |out| encode_execute(out, stmt.id, params),
         )?;
+        #[cfg(feature = "allocator-api")]
+        if store.is_arena() {
+            // Before the reader can see it: it runs only once this task
+            // waits.
+            slot.inner.borrow_mut().rows = RowsBuilder::new_in(store);
+        }
         drop(stmt);
         match Wait::new(slot).await? {
             Response::Rows(set, ok, rows) => Ok((set, ok, rows)),

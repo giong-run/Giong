@@ -113,6 +113,20 @@ pub const CASES: &[Case] = &[
         "giong-mysql query with one parameter and one row, fake server",
         crate::db::mysql_query
     ),
+    // Built only with `--features arena` (Rust 1.100), by bench/arena.sh:
+    // not in the baseline, whose compiler is older.
+    #[cfg(feature = "arena")]
+    case!(
+        "postgres-query-in",
+        "postgres-query with the rows in a giong::arena::Arena made per request",
+        crate::db::postgres_query_in
+    ),
+    #[cfg(feature = "arena")]
+    case!(
+        "mysql-query-in",
+        "mysql-query with the rows in a giong::arena::Arena made per request",
+        crate::db::mysql_query_in
+    ),
 ];
 
 type Idle = for<'a> fn(&'static str, usize) -> Pin<Box<dyn Future<Output = ()>>>;
