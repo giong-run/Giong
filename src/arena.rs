@@ -479,6 +479,14 @@ unsafe impl Allocator for Arena {
     }
 }
 
+// A panic cannot leave an arena half-updated: every change to the header
+// is a few plain stores with nothing between them that can panic, and the
+// only calls that can (a block size check, the global allocator) come before
+// the first store. So an arena seen again after a caught panic is whole,
+// as a `Vec` would be, and the types that hold one keep these traits.
+impl std::panic::UnwindSafe for Arena {}
+impl std::panic::RefUnwindSafe for Arena {}
+
 impl fmt::Debug for Arena {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let h = self.header();

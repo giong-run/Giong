@@ -428,6 +428,14 @@ mod tests {
         p
     }
 
+    #[test]
+    fn a_row_keeps_its_auto_traits_with_every_feature() {
+        // scripts/semver.sh checks with every feature: a row that stopped
+        // being unwind safe there would be a breaking change.
+        fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        unwind_safe::<Row>();
+    }
+
     #[cfg(feature = "allocator-api")]
     #[test]
     fn rows_in_an_arena_read_as_the_others_do() {
