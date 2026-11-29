@@ -939,3 +939,28 @@ fn the_system_configuration_is_the_primary_resolver_of_macos() {
         );
     }
 }
+
+#[test]
+fn lookup_and_connect_futures_stay_small() {
+    // The queries' state (kilobytes) is boxed, and only when a lookup goes
+    // to the network: a task that connects by name does not carry it.
+    let resolver = Resolver::new(ResolverConfig::default());
+    let lookup = resolver.lookup_ip("example.com");
+    assert!(
+        std::mem::size_of_val(&lookup) < 512,
+        "{}",
+        std::mem::size_of_val(&lookup)
+    );
+    let connect = TcpStream::connect("example.com:80");
+    assert!(
+        std::mem::size_of_val(&connect) < 1024,
+        "{}",
+        std::mem::size_of_val(&connect)
+    );
+    let host = lookup_host("example.com:80");
+    assert!(
+        std::mem::size_of_val(&host) < 1024,
+        "{}",
+        std::mem::size_of_val(&host)
+    );
+}
