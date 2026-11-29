@@ -398,6 +398,93 @@ Calls that return the kernel's `ENOBUFS` as it is, with no code, as on Linux:
 
 [All error codes](README.md)
 "#),
+    (40, r#"# GIONG-E0040: the recording could not be written
+
+In code: `giong::error::Code::RecordFailed`.
+
+Raised by a runtime started with `Builder::record` or `GIONG_RECORD` (feature `unstable-record`) when it cannot create the recording's directory or file, as an error from `Builder::build`, `Builder::block_on` or `Runtime::run`. A write that fails once the runtime runs (the disk filled up) does not stop the service: it is printed once on standard error with this code when the worker ends.
+
+## What happened
+
+Each worker writes `<dir>/worker-<index>.giongrec`. The directory could not be created, the file could not be created, or writing it failed; the message has the operating system's error.
+
+## How to fix it
+
+- Point `GIONG_RECORD` (or `Builder::record`) at a directory the process may create and write.
+- Leave room on the disk: a recording holds every byte the service receives.
+- Under a sandbox, allow writes to that directory.
+
+[All error codes](README.md)
+"#),
+    (41, r#"# GIONG-E0041: not a recording giong can read
+
+In code: `giong::error::Code::RecordingInvalid`.
+
+Raised by `Builder::replay`, `GIONG_REPLAY` and `giong::record::Recording::open` (feature `unstable-record`) when the file is not a recording, is damaged in its middle, or was written in a version of the format this giong does not read.
+
+## What happened
+
+A recording starts with `GIONGREC` and a format version, then a list of events. The message says which byte did not fit. A recording whose process died while writing ends with a torn event: that is not this error, the events before it are read.
+
+## How to fix it
+
+- Pass the `worker-<index>.giongrec` file that recording wrote, unchanged.
+- Read it with the same giong version that wrote it: the format may change between releases while the feature is unstable.
+
+[All error codes](README.md)
+"#),
+    (42, r#"# GIONG-E0042: the replay diverged from the recording
+
+In code: `giong::error::Code::ReplayDiverged`.
+
+Raised during a replay (`Builder::replay`, `GIONG_REPLAY`, feature `unstable-record`), as a panic.
+
+## What happened
+
+Replay answers each request the program makes (start an operation, poll a task, read the clock) with what the recording holds at that point. Here the program asked for something else: the message names the event, what the program asked for, and the events before it. From there on the run is no longer the recorded one, so replay stops.
+
+## How to fix it
+
+- Replay with the same binary that recorded, with the same files, environment and arguments.
+- Read the time through giong (`giong::time`), not `std::time::Instant::now`, and draw randomness from inputs that are recorded; both make a run differ otherwise.
+- Code that shares memory with other threads, or makes system calls itself (`getpeername`, `fstat`), can also make the run differ: replay cannot see those.
+
+[All error codes](README.md)
+"#),
+    (43, r#"# GIONG-E0043: replay cannot recreate this recording
+
+In code: `giong::error::Code::ReplayUnsupported`.
+
+Raised during a replay (feature `unstable-record`), as a panic, or by the runtime's start when replay is asked for on Windows.
+
+## What happened
+
+Replay recreates what one worker does on its own. The recording holds something that came from elsewhere: work another thread sent to this worker (`Handle::spawn_on`, `Handle::spawn_balanced`), whose future replay does not have.
+
+## How to fix it
+
+- Record a runtime whose workers do not send work to each other, or replay a worker that received none.
+- On Windows, record and replay are not available yet: use Linux or macOS.
+
+[All error codes](README.md)
+"#),
+    (44, r#"# GIONG-E0044: replay reached the end of the recording
+
+In code: `giong::error::Code::ReplayEnded`.
+
+Raised during a replay (feature `unstable-record`), as a panic.
+
+## What happened
+
+The program asked for its next event and the recording has none: everything before was replayed exactly as recorded. The recorded process stopped there: it crashed, was killed, or was still running when the file was copied; or recording stopped early because the disk could not keep up (the message says which).
+
+## How to fix it
+
+- This is where the recorded run stopped: the program's state here is the recorded one's. Set a breakpoint, or install a panic hook that prints what you need, to look at it.
+- To replay further, record for longer, or on a faster disk.
+
+[All error codes](README.md)
+"#),
     (50, r#"# GIONG-E0050: the sandbox cannot be applied here
 
 Raised by the runtime when it starts (`Runtime::run`, `Builder::block_on`) with `Builder::sandbox(Sandbox::require())`. In code: `giong::error::Code::SandboxUnavailable`. The error's kind is `Unsupported`.
