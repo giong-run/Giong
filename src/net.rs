@@ -13,6 +13,9 @@
 //!   writes on TCP from bytes that cannot change (`&'static [u8]`,
 //!   `Rc<[u8]>`, `Arc<[u8]>`) go out **without a copy** where the kernel
 //!   allows it ([`IoUringFeature::ZeroCopySend`](crate::IoUringFeature::ZeroCopySend)).
+//! * [`TcpStream::splice_to`] and [`UnixStream::splice_to`] forward one
+//!   stream's bytes to another **inside the kernel** (`splice(2)` through a
+//!   pipe): what a proxy does with a body or a tunnel.
 //! * Descriptors are closed through the ring, batched with everything else.
 //!
 //! That is how it works on io_uring. On the epoll driver the same calls
@@ -35,6 +38,7 @@ mod inherit;
 mod inherit;
 mod sendq;
 mod share;
+mod splice;
 #[cfg(windows)]
 mod spread;
 pub(crate) mod udp;
@@ -49,6 +53,7 @@ pub use dns::{Resolver, ResolverConfig};
 #[cfg(target_os = "linux")]
 pub use fds::{PeerCred, MAX_FDS};
 pub(crate) use sendq::SendQueue;
+pub use splice::SpliceStream;
 pub use udp::{Datagram, UdpSocket};
 #[cfg(feature = "unstable-udp-offload")]
 pub use udp::{SendOptions, GRO_RECV_BUFFER};
@@ -2037,6 +2042,61 @@ impl TcpStream {
         return self.inner.send_file(file.as_raw_fd(), offset, len).await;
         #[cfg(windows)]
         return self.inner.send_file(file, offset, len).await;
+    }
+
+    /// Moves bytes from this stream to `to` until this stream ends or
+    /// `limit` bytes have moved, and returns how many moved: what a proxy
+    /// does with a request body or a tunnel. Pass `u64::MAX` as `limit` to
+    /// move everything until the peer closes its side.
+    ///
+    /// On Linux the bytes never enter the program: `splice(2)` hands the
+    /// kernel's own buffers from one socket to the other through a pipe,
+    /// which saves the copy into user space and back that
+    /// [`recv`](Self::recv) and [`write_all`](Self::write_all) make. A
+    /// one-worker proxy moved 8 streams with 23% less CPU per GiB than a
+    /// `read` and `write_all` loop through its own buffer, and forwarded
+    /// 64 KiB bodies with 32% less (`bench/pipelines`). A call of 4 KiB or
+    /// less copies through a buffer instead, which costs the same as such a
+    /// loop. On macOS and Windows every call copies through one 64 KiB
+    /// buffer, with the same result.
+    ///
+    /// It may follow [`recv`](Self::recv) on this stream: what `recv` has
+    /// already taken from the socket goes to `to` first, in order, and the
+    /// next `recv` takes over where this call stopped. `to` is a
+    /// [`TcpStream`] or a [`UnixStream`]; this call does not shut down its
+    /// write half when this stream ends. To forward both directions, run one
+    /// call per direction, in two tasks.
+    ///
+    /// On Linux each call holds a pipe (two descriptors), and each worker
+    /// keeps up to 4 empty ones for later calls. A call whose limit is above
+    /// 64 KiB enlarges its pipe to 1 MiB while the process holds fewer such
+    /// pipes than a quarter of the user's pipe pages allow
+    /// (`fs.pipe-user-pages-soft`, 16 pipes by default), and past that uses
+    /// a 64 KiB pipe, which moves less per step but leaves the pipes of
+    /// other programs of the same user alone. Errors from either socket are
+    /// returned as the kernel gave them; as with
+    /// [`send_file`](Self::send_file), writing to a peer that has gone fails
+    /// with `BrokenPipe` unless the program has changed how Rust ignores
+    /// `SIGPIPE`.
+    ///
+    /// Not cancel safe: if the future is dropped, bytes that left this
+    /// stream may not have reached `to`. After the first call, both sockets
+    /// are non-blocking (on Linux).
+    ///
+    /// ```no_run
+    /// # use giong::net::TcpStream;
+    /// # async fn proxy(client: TcpStream, upstream: TcpStream) -> std::io::Result<()> {
+    /// let (client, upstream) = (std::rc::Rc::new(client), std::rc::Rc::new(upstream));
+    /// let (c, u) = (client.clone(), upstream.clone());
+    /// let up = giong::spawn(async move { c.splice_to(&*u, u64::MAX).await });
+    /// let down = upstream.splice_to(&*client, u64::MAX).await?;
+    /// let up = up.await.expect("the task ran")?;
+    /// println!("{up} bytes up, {down} bytes down");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn splice_to<S: SpliceStream>(&self, to: &S, limit: u64) -> io::Result<u64> {
+        self.inner.splice_to(to.stream(), limit).await
     }
 
     /// Shuts down the read half, the write half, or both. Shutting down the

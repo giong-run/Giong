@@ -1362,6 +1362,15 @@ impl Driver {
         })
     }
 
+    /// Puts back the unused part of a piece taken from multishot receive
+    /// `key` (io_uring; the readiness drivers hold no received data).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unread_multi(&mut self, key: usize, data: Vec<u8>) {
+        split!(self, d => d.unread_multi(key, data), {
+            let _ = (key, data);
+        })
+    }
+
     /// [`try_send_to`](Self::try_send_to) for a prepared message (control
     /// data such as `UDP_SEGMENT`): `sendmsg(2)`.
     #[cfg(feature = "unstable-udp-offload")]

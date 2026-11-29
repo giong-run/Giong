@@ -188,8 +188,9 @@ connection, both within 1% of `bench/instr/baseline.csv`; a change meant to move
 commits the new baseline the job prints, see `bench/instr/README.md`), `kani` (the proofs
 in `docs/kani.md`; a change to the slab, the buffer pool, `KernelBox` or the io_uring
 operation lifecycle keeps them passing), `verus` (the proofs in `docs/verus.md`: a change
-to `src/ipc/ring.rs` is made in its mirror in `verify/ipc_ring.rs` too, or `lint`'s drift
-check fails; a change to a function `verify/pins.txt` lists is checked against the model
+to `src/ipc/ring.rs` is made in its mirror in `verify/ipc_ring.rs` too, and a change between
+the `verus-mirror` markers of `giong-http/src/h2/frame.rs` in `verify/h2_frame.rs`, or `lint`'s
+drift check fails; a change to a function `verify/pins.txt` lists is checked against the model
 in `verify/wakeups.rs`, then its pin updated), `miri`, `loom`, the `kernels` jobs, the tests inside Docker's default seccomp
 profile (`docker`), HTTP/2 conformance with h2spec (`h2spec`), HTTP/3 and QUIC with h3spec
 (`h3spec`), HTTP/3 against Chrome and aioquic each way (`h3-interop`,

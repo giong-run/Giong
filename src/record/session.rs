@@ -1256,6 +1256,30 @@ fn now_slow() -> Instant {
     }
 }
 
+/// A time the program is handed that the runtime made from a reading of
+/// its own (the turn's clock on nanoseconds): recorded as a clock read, so
+/// that replay hands back the same `Instant` from [`now`].
+#[inline(always)]
+pub(crate) fn clock_seen(now: Instant) {
+    if any() {
+        clock_seen_slow(now);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clock_seen_slow(now: Instant) {
+    if mode() == RECORDING {
+        with_rec(|r| {
+            let ns = now.saturating_duration_since(r.base).as_nanos() as u64;
+            r.simple(|b| {
+                b.push(T_CLOCK);
+                put_var(b, ns);
+            })
+        });
+    }
+}
+
 /// A flag the program reads that replay cannot compute: shared state, the
 /// schedule's, or the kernel's. `what` is one of the `FLAG_` numbers.
 #[inline(always)]

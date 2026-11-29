@@ -1,0 +1,22 @@
+[package]
+name = "bench-vest-frames"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# Gióng's HTTP/2 frame code against the code Vest generates from
+# verify/h2_frame.vest: see bench/vest-frames.sh.
+[dependencies]
+vest_lib = "=0.2.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1
+
+[features]
+# frame.rs has a function or two only giong-http's client uses.
+client = []

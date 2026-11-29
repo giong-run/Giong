@@ -93,11 +93,13 @@ Raised by `TcpStream`, `UnixStream` and `UdpSocket`. In code: `giong::error::Cod
 
 A one-off read (`read`, `read_from`) was used on a stream or socket that already has a multishot receive (`recv`, `recv_from`) running. The kernel keeps delivering data into the multishot receive, so a one-off read would see the data out of order.
 
-On a `UnixStream`, `recv_with_fds` counts as a one-off read: it cannot follow `recv`, and once it has been used, `recv` is refused, because a multishot receive would let the kernel close descriptors that arrive.
+On a `UnixStream`, `recv_with_fds` counts as a one-off read: it cannot follow `recv`, and once it has been used, `recv` and `splice_to` are refused, because a multishot receive or a splice would let the kernel close descriptors that arrive.
 
 ## How to fix it
 
 - Use one way of reading per stream or socket: `recv`/`recv_from` (buffers from the runtime's pool, best for many connections) or `read`/`read_from` (your own buffer).
+- To read into your own buffer after `recv`, use `recv_into`; to forward a stream's bytes to another stream after `recv`, use `splice_to`. Both may follow `recv` on the same stream.
+- On a `UnixStream` that passes descriptors, read only with `recv_with_fds`, and use a separate stream for plain data.
 
 [All error codes](README.md)
 "#),

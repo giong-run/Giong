@@ -24,6 +24,7 @@ use std::time::Duration;
 
 pub use std::time::Instant;
 
+use crate::observe::clock_ns;
 use crate::runtime;
 use crate::slab::Slab;
 
@@ -49,6 +50,13 @@ use crate::slab::Slab;
 // in giong-http) does neither per wait: it stays armed, and a later deadline
 // only changes the deadline the entry keeps; the wheel moves the entry when
 // it reaches its slot.
+//
+// The event loop keeps the time of a turn on the clock `Instant` reads, in
+// nanoseconds (`observe::clock_ns`): the reading that ends a sleep (which
+// `Handle::pulse` takes anyway) is the clock of the turn that follows, and
+// timers fire by it with no conversion from an `Instant`. A turn that ends
+// in the millisecond of the last check, with nothing on the due list due,
+// looks at no level of the wheel.
 
 const LEVELS: usize = 6;
 const SLOTS: usize = 64;
@@ -95,6 +103,10 @@ struct Level {
 
 pub(crate) struct Timers {
     start: Instant,
+    /// `start` on the worker's nanosecond clock ([`clock_ns`]), read just
+    /// after it: no earlier than `start`, so a time on that clock, taken
+    /// relative to it, is never ahead of the same time as an `Instant`.
+    start_ns: u64,
     /// The tick up to which the wheel has been advanced.
     elapsed: u64,
     entries: Slab<Entry>,
@@ -125,12 +137,14 @@ fn level_for(elapsed: u64, when: u64) -> usize {
 
 impl Timers {
     pub(crate) fn new() -> Self {
-        Self::starting_at(Instant::now())
+        let start = Instant::now();
+        Self::starting_at(start, clock_ns())
     }
 
-    fn starting_at(start: Instant) -> Self {
+    fn starting_at(start: Instant, start_ns: u64) -> Self {
         Self {
             start,
+            start_ns,
             elapsed: 0,
             entries: Slab::new(),
             levels: [Level {
@@ -143,6 +157,11 @@ impl Timers {
             quiet_until: 0,
             seq: 0,
         }
+    }
+
+    /// Where the wheel started, as an `Instant` and on [`clock_ns`].
+    pub(crate) fn epoch(&self) -> (Instant, u64) {
+        (self.start, self.start_ns)
     }
 
     /// `t` in nanoseconds since the wheel started.
@@ -379,6 +398,20 @@ impl Timers {
     /// fired less than a tick ago (see `quiet_until`).
     #[inline]
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.next_at()
+            .map(|at| self.start + Duration::from_nanos(at))
+    }
+
+    /// [`next_deadline`](Self::next_deadline) on [`clock_ns`].
+    #[inline]
+    pub(crate) fn next_deadline_ns(&self) -> Option<u64> {
+        self.next_at().map(|at| self.start_ns.saturating_add(at))
+    }
+
+    /// When the event loop must wake up next, in nanoseconds since the
+    /// wheel started.
+    #[inline]
+    fn next_at(&self) -> Option<u64> {
         let wheel = match self.next_expiration() {
             Some((0, slot, _)) => self.earliest[slot],
             // A slot to cascade, at the start of its millisecond.
@@ -386,15 +419,31 @@ impl Timers {
             None if self.due == NIL => return None,
             None => u64::MAX,
         };
-        let at = wheel.min(self.due_at).max(self.quiet_until);
-        Some(self.start + Duration::from_nanos(at))
+        Some(wheel.min(self.due_at).max(self.quiet_until))
     }
 
     /// Advances the wheel to `now` and returns the wakers of all due timers:
     /// those whose deadline is not after `now`.
+    #[cfg(test)]
     pub(crate) fn expired(&mut self, now: Instant) -> Vec<Waker> {
-        let now_ns = self.nanos(now);
+        self.expired_at(self.nanos(now))
+    }
+
+    /// [`expired`](Self::expired) for `now` on [`clock_ns`]: the worker's
+    /// clock of the turn, which costs no conversion from an `Instant`.
+    pub(crate) fn expired_ns(&mut self, now: u64) -> Vec<Waker> {
+        self.expired_at(now.saturating_sub(self.start_ns))
+    }
+
+    /// `now_ns` in nanoseconds since the wheel started.
+    fn expired_at(&mut self, now_ns: u64) -> Vec<Waker> {
         let now_tick = tick_of(now_ns);
+        // Most turns of the event loop end in the millisecond of the last
+        // call, with nothing on the due list due yet: every timer in a level
+        // is due at a tick after `elapsed` (see `link`), so none is due now.
+        if now_tick <= self.elapsed && now_ns < self.due_at {
+            return Vec::new();
+        }
         let mut fired = Vec::new();
         if self.due_at <= now_ns {
             let mut idx = self.due;
@@ -876,7 +925,7 @@ mod tests {
         retarget: bool,
     ) {
         let start = Instant::now();
-        let mut wheel = Timers::starting_at(start);
+        let mut wheel = Timers::starting_at(start, 1_000);
         let mut rng = Rng(seed);
         let fired = Arc::new(Mutex::new(Vec::new()));
         // id -> (deadline in ns since start, wheel key)
@@ -1023,7 +1072,7 @@ mod tests {
         // waits can end late by a scheduler quantum) must still fire them in
         // order.
         let start = Instant::now();
-        let mut wheel = Timers::starting_at(start);
+        let mut wheel = Timers::starting_at(start, 1_000);
         let fired = Arc::new(Mutex::new(Vec::new()));
         for ms in [290, 260, 280, 270, 300] {
             let waker = Waker::from(Arc::new(Recorder(ms, fired.clone())));
@@ -1040,7 +1089,7 @@ mod tests {
     #[test]
     fn far_future_timers_are_clamped_not_lost() {
         let start = Instant::now();
-        let mut wheel = Timers::starting_at(start);
+        let mut wheel = Timers::starting_at(start, 1_000);
         let fired = Arc::new(Mutex::new(Vec::new()));
         let waker = Waker::from(Arc::new(Recorder(1, fired.clone())));
         // ~32 years: beyond the wheel's range.
@@ -1066,7 +1115,7 @@ mod tests {
     #[test]
     fn a_timer_moved_later_stays_put_and_fires_at_its_new_deadline() {
         let start = Instant::now();
-        let mut wheel = Timers::starting_at(start);
+        let mut wheel = Timers::starting_at(start, 1_000);
         let fired = Arc::new(Mutex::new(Vec::new()));
         let waker = Waker::from(Arc::new(Recorder(1, fired.clone())));
         let at = |ms| start + Duration::from_millis(ms);
@@ -1087,9 +1136,35 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_clock_in_nanoseconds_fires_timers_as_instants_do() {
+        let start = Instant::now();
+        // The worker's clock reads 5 s at the wheel's start.
+        let epoch = 5_000_000_000;
+        let mut wheel = Timers::starting_at(start, epoch);
+        let waker = Waker::from(Arc::new(Recorder(1, Arc::default())));
+        let ms = |n: u64| epoch + n * 1_000_000;
+        wheel.insert(start + Duration::from_micros(3_500), waker.clone());
+        wheel.insert(start + Duration::from_millis(70), waker);
+        assert_eq!(wheel.next_deadline_ns(), Some(ms(3) + 500_000));
+        // Within the millisecond of the last call, again and again: the
+        // quick return, which must not hide a timer.
+        assert!(wheel.expired_ns(ms(1)).is_empty());
+        assert!(wheel.expired_ns(ms(1) + 999_999).is_empty());
+        assert!(wheel.expired_ns(ms(3)).is_empty());
+        // On the due list now, half a millisecond from its deadline.
+        assert!(wheel.expired_ns(ms(3) + 499_999).is_empty());
+        assert_eq!(wheel.expired_ns(ms(3) + 500_000).len(), 1);
+        assert!(wheel.expired_ns(ms(69) + 999_999).is_empty());
+        assert_eq!(wheel.next_deadline_ns(), Some(ms(70)));
+        assert_eq!(wheel.expired_ns(ms(70)).len(), 1);
+        assert_eq!(wheel.next_deadline_ns(), None);
+        assert_eq!(wheel.len(), 0);
+    }
+
+    #[test]
     fn a_timer_moved_earlier_fires_at_its_new_deadline() {
         let start = Instant::now();
-        let mut wheel = Timers::starting_at(start);
+        let mut wheel = Timers::starting_at(start, 1_000);
         let fired = Arc::new(Mutex::new(Vec::new()));
         let waker = Waker::from(Arc::new(Recorder(1, fired.clone())));
         let at = |ms| start + Duration::from_millis(ms);

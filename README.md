@@ -708,6 +708,7 @@ below; the other crates and the example API describe theirs in their READMEs.
 | `tests/time.rs` (8), `src/time.rs` (4) | sleep, timeout, ordering, 5,000 timers; the timing wheel against a reference model over 87 random operation sequences with timers from 1 ms to 30 days |
 | `tests/record.rs` (8, feature `unstable-record`) | **a replay sees exactly what the recorded run saw**: TCP clients racing an echo server under timeouts, a file read after it was deleted, a blocking job, datagrams, a channel and a scope cut by its deadline, with clock readings that differ in every real run; two recordings of one program say where they differ; a program that asks for something else stops with `GIONG-E0042`, a recording cut short replays to its end and stops with `GIONG-E0044`, work from another thread is refused with `GIONG-E0043`, a file that is no recording with `GIONG-E0041`, a directory that cannot be made with `GIONG-E0040` |
 | `tests/net.rs` (30) | echo, 8 MB each way without a wrong byte, EOF, 6 MB in turns of `recv` and receives straight into the reader's buffer without a byte out of place, 500 and 1,300 connections, plain `std` clients; writes from 16 KiB − 1 to 1 MiB + 3, plain and vectored, intact with and without zero-copy send; a bulk transfer to a reader that keeps up is not copied; `send_file` of 9 MB and of ranges, past a file's end and to a closed peer; **a non-blocking socket under io_uring never reports `WouldBlock`** (it did on Linux 6.0 and 6.1); binding a busy address fails (Linux 6.0.16 to 6.0.19 report success and leave the socket unbound), and so does a port another process shares through `SO_REUSEPORT`, while a dropped listener's port binds again at once; a host name is refused with what to write instead |
+| `tests/splice.rs` (9) | `splice_to`: 8 MiB intact through a proxy on both drivers, a limit inside data `recv` already took in (the rest comes out of the next `recv`), TCP to Unix and back; **a dropped call never leaks the bytes left in its pipe into the next call**; repeated calls reuse the worker's pipes; a Unix stream that passed descriptors refuses with GIONG-E0006 |
 | `tests/unix.rs` (8) | echo over a socket file, 4 MB each way over `pair()`, bind and connect errors, 300 connections, `std` interop |
 | `tests/unix_fds.rs` (12) | Unix datagrams keep their boundaries and senders, abstract names, peer credentials; a pipe and a TCP listener passed to another socket keep working, 253 descriptors in one message, mistakes refused with `GIONG-E0017`; **a dropped receive never leaks a descriptor**, and a dropped send keeps its own copies |
 | `tests/process.rs` (15), `tests/signal.rs` (8), `tests/activation.rs` (3) | output and exit codes, 1 MiB through `cat` both ways at once, kill and signals through the pidfd, **a dropped wait loses nothing and a dropped child is reaped**, pipes, the process's own stdin and stdout (also from a regular file); every listener sees a signal, deliveries coalesce, `SIGCHLD`, a `SIGTERM` listener together with `shutdown_on_signals`; sockets inherited as systemd passes them |
@@ -787,8 +788,11 @@ Also:
   it, for any number of tasks and waking threads (a model of `src/notify.rs` and the run
   queue, pinned to the code). Each proof catches planted bugs in CI.
 - **Soak** (`scripts/check.sh soak`, `tests/soak.rs`): TCP clients on every worker that
-  close cleanly, abort, half-close or cancel receives, with UDP, file and cross-worker
-  traffic alongside; afterwards no descriptor, memory or driver state may be left over.
+  close cleanly, abort, half-close or cancel receives, with UDP, file, cross-worker and
+  `splice_to` proxy traffic alongside (whole streams, limits, splices after `recv`, splices
+  dropped mid-wait, every byte checked); afterwards no descriptor, memory or driver state
+  may be left over, and on Linux `splice_to`'s 1 MiB pipes stay within their share of the
+  pipe budget and are granted again afterwards.
   30 minutes on four workers: 39.5 million connections, resident memory flat at 15.5–15.7
   MB. A second soak (`giong-tls/tests/soak.rs`) does the same over TLS 1.3 and 1.2 with a
   `TlsStream` at both ends, with kernel TLS on half the stream ends where the `tls` module

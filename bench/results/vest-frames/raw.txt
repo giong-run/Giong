@@ -1,0 +1,41 @@
+# bench/vest-frames.sh, 2026-11-29, 4-vCPU cloud VM (Intel(R) Xeon(R) Processor @ 2.30GHz), Linux 6.18.44-fc-v880
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+head parse  hand               1.113 ns/item
+head parse  vest               1.113 ns/item
+head write  hand               1.667 ns/item
+head write  vest               2.431 ns/item
+setting     hand               0.345 ns/item
+setting     vest               0.345 ns/item
+window_upd  hand               0.483 ns/item
+window_upd  vest               0.321 ns/item
+goaway      hand               0.601 ns/item
+goaway      vest               0.275 ns/item
+priority    hand               0.515 ns/item
+priority    vest               0.257 ns/item
+
+head parse  hand               1.113 ns/item
+head parse  vest               1.113 ns/item
+head write  hand               1.668 ns/item
+head write  vest               2.445 ns/item
+setting     hand               0.345 ns/item
+setting     vest               0.345 ns/item
+window_upd  hand               0.483 ns/item
+window_upd  vest               0.321 ns/item
+goaway      hand               0.602 ns/item
+goaway      vest               0.275 ns/item
+priority    hand               0.515 ns/item
+priority    vest               0.257 ns/item
+
+head parse  hand               1.113 ns/item
+head parse  vest               1.113 ns/item
+head write  hand               1.669 ns/item
+head write  vest               2.434 ns/item
+setting     hand               0.345 ns/item
+setting     vest               0.345 ns/item
+window_upd  hand               0.483 ns/item
+window_upd  vest               0.321 ns/item
+goaway      hand               0.602 ns/item
+goaway      vest               0.275 ns/item
+priority    hand               0.515 ns/item
+priority    vest               0.257 ns/item
+

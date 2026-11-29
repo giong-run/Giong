@@ -406,6 +406,54 @@ pub(crate) fn sendfile(sock: RawFd, file: RawFd, offset: &mut u64, count: usize)
     n
 }
 
+/// A non-blocking, close-on-exec pipe for `splice(2)`: `(read, write)`.
+pub(crate) fn splice_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: a valid pointer to two descriptors.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: two fresh descriptors we own.
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+/// Asks for a pipe of `bytes` capacity (`F_SETPIPE_SZ`); `false` if the
+/// kernel refused (above `fs.pipe-max-size`, or the user's pipe pages spent).
+pub(crate) fn set_pipe_size(fd: RawFd, bytes: i32) -> bool {
+    // SAFETY: plain fcntl on a descriptor the caller owns.
+    unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, bytes) >= bytes }
+}
+
+/// `fs.pipe-user-pages-soft`: how many pipe pages each user may hold before
+/// the kernel gives new pipes 2 pages; `None` if unreadable, `Some(0)` for
+/// no limit.
+pub(crate) fn pipe_user_pages_soft() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/fs/pipe-user-pages-soft")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Moves up to `len` bytes from `from` to `to` inside the kernel, one of
+/// them a pipe, without waiting (`splice(2)` with `SPLICE_F_NONBLOCK`).
+/// Returns the bytes moved, 0 at the end of `from`, or -1 with `errno` set
+/// (`EAGAIN` when either side would have to wait).
+pub(crate) fn splice_nowait(from: RawFd, to: RawFd, len: usize) -> isize {
+    // SAFETY: plain system call on descriptors the caller keeps open, with
+    // no offsets (a socket or a pipe on each side).
+    unsafe {
+        libc::splice(
+            from,
+            std::ptr::null_mut(),
+            to,
+            std::ptr::null_mut(),
+            len,
+            libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+        )
+    }
+}
+
 /// Reads a batch of directory entries from `dir` into `buf` (whose
 /// capacity is the batch size) as `linux_dirent64` records: `d_ino: u64,
 /// d_off: i64, d_reclen: u16, d_type: u8, d_name` NUL-terminated. Returns
