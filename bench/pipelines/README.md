@@ -1,8 +1,9 @@
 # io_uring pipelines: what each one buys
 
 Benchmarks for the ways giong lets the kernel do more of the work. Today: `splice_to`
-(bytes moved from one stream to another inside the kernel). Receive bundles and waking
-workers through their rings get their cases here when they land. Each case prints one CSV
+(bytes moved from one stream to another inside the kernel). Receive bundles get their
+cases here when they land; waking workers through their rings was measured and not kept
+(below). Each case prints one CSV
 line; `ab.sh` runs variants interleaved, starting from a different one each round, appends
 the raw lines to `$OUT/raw.csv` (default `../results/pipelines/`) and prints the median per
 variant with its spread.
@@ -58,6 +59,36 @@ How the implementation got there (same machine, single runs, so only the directi
   empty pipes (only empty ones: a call dropped while its pipe holds bytes closes it), and
   calls of 4 KiB or less copy through a buffer, which leaves no case where `splice_to` costs
   more than the loop.
+
+## Results: wakes through `IORING_OP_MSG_RING`, 2026-11-29: not kept
+
+The same VM. The idea: a worker that wakes a sleeping worker sends a message
+into that worker's ring instead of writing its eventfd, so the woken ring gets
+a completion with nothing to read and no read to re-arm.
+
+- **The mechanism alone** (`raw-mechanism.rs`: two threads, rings set up as
+  giong's, 200,000 round trips, 7 interleaved rounds): 23.9 µs of CPU per round
+  trip through the eventfd, 21.8 µs through `MSG_RING` sent at once and 21.4 µs
+  sent with the next wait (-9% and -10%). Latency 28.1 vs 26.8 µs.
+- **Inside giong** (`prototype.patch` on main: the waker sends the message
+  right away when it runs on a worker and the driver is free, the eventfd
+  otherwise; `ping`, 200,000 round trips, 10 interleaved rounds):
+
+  | variant | CPU per round trip | spread | round trip | p99 |
+  |---|---:|---:|---:|---:|
+  | eventfd (main) | 25.0 µs | 24.0–26.7 | 28.4 µs | 61.1 µs |
+  | `MSG_RING` | 23.7 µs | 23.0–25.7 | 27.5 µs | 60.1 µs |
+
+  That is -5% CPU and -3% latency on the case built to show it, with the
+  spreads overlapping. `strace` confirms every eventfd write became a ring
+  enter (same number of system calls). The old draft measured -4%, and HTTP
+  neutral: thread-per-core serving rarely wakes another worker.
+
+Not kept: the gain is inside the run-to-run spread on its best case and
+nothing on serving, and it would add a descriptor per worker, a wake path that
+depends on the waker's thread, and a kernel floor (6.3, for the flags that keep
+the message out of the in-flight count). Raw lines in
+`../results/pipelines-msgring/`.
 
 ## To measure again on bare metal
 

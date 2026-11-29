@@ -1229,7 +1229,16 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
             .collect();
         let health = load(addr, "/health", Duration::from_millis(5), stop.clone());
         thread::sleep(Duration::from_millis(100));
-        let answer = tool(mcp, "slow_requests", json!({ "duration_ms": 1500 }));
+        // The p95 tail: the one request in ten that waits for a connection
+        // fills it, so it is about pool waits however the runner stalls. A
+        // stall while another task polls is blocked time for every request
+        // in flight; at p99 a few stalls of 65 ms (macOS, with timers late
+        // too) filled the eleven-request tail and made "worker_blocked" win.
+        let answer = tool(
+            mcp,
+            "slow_requests",
+            json!({ "duration_ms": 1500, "quantile": 0.95 }),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let served: usize = clients.into_iter().map(|c| c.join().unwrap()).sum();
         health.join().unwrap();
@@ -1279,7 +1288,7 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
         assert!(answer["summary"]
             .as_str()
             .unwrap()
-            .starts_with("POST /checkout: p99"));
+            .starts_with("POST /checkout: p95"));
         // Requests no code named.
         let health = route(&answer, "(no route)");
         assert!(health["requests"].as_u64().unwrap() > 10, "{answer}");
