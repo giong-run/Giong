@@ -405,6 +405,7 @@ struct Config {
     buf_size: usize,
     shutdown_grace: Duration,
     precise_timers: bool,
+    recv_bundles: bool,
     /// See [`Builder::sandbox`].
     sandbox: Option<crate::sandbox::Sandbox>,
 }
@@ -629,7 +630,7 @@ impl Worker {
     fn new(index: usize, rt: Arc<RuntimeShared>, cfg: &Config) -> io::Result<Rc<Self>> {
         let shared = rt.workers[index].clone();
         let pool = BufPool::new(cfg.buf_count, cfg.buf_size)?;
-        let (mut driver, choice, ring_lines) = Driver::new(
+        let (mut driver, mut choice, ring_lines) = Driver::new(
             cfg.driver,
             cfg.chosen_by,
             cfg.ring_entries,
@@ -649,6 +650,11 @@ impl Worker {
             let _ = shared.sandbox.set(crate::sandbox::finish(s, ring, thread)?);
         }
         driver.set_precise_timers(cfg.precise_timers);
+        if driver.set_recv_bundles(cfg.recv_bundles) {
+            choice
+                .io_uring_features
+                .push(crate::IoUringFeature::RecvBundles);
+        }
         // A worker instance is built once, so the slots are always empty
         // here.
         let _ = shared.wake.set(driver.waker());
@@ -1411,6 +1417,7 @@ pub struct Builder {
     compute_backlog: Option<usize>,
     open_files: bool,
     precise_timers: bool,
+    recv_bundles: bool,
     sandbox: Option<crate::sandbox::Sandbox>,
     /// Makes this worker panic before it reports that it started. A field
     /// of the builder, not a static, so that the runtimes of other tests
@@ -1446,6 +1453,7 @@ impl Builder {
             compute_backlog: None,
             open_files: true,
             precise_timers: false,
+            recv_bundles: false,
             sandbox: None,
             #[cfg(test)]
             panic_on_start: None,
@@ -1580,6 +1588,30 @@ impl Builder {
     /// the option.
     pub fn precise_timers(mut self, enable: bool) -> Self {
         self.precise_timers = enable;
+        self
+    }
+
+    /// Let stream receives take several pool buffers in one completion
+    /// where the kernel can (default: `false`):
+    /// [`IoUringFeature::RecvBundles`](crate::IoUringFeature::RecvBundles),
+    /// io_uring on Linux 6.18 and newer with packed buffers. A stream
+    /// that brings more than one buffer's worth at a time then costs
+    /// one pass through the socket and one completion instead of one
+    /// per buffer; `recv` still hands out one buffer at a time, and
+    /// `recv_into` stops the bundle so that a large body goes straight
+    /// into its buffer. Measured on a cloud VM (`bench/pipelines`,
+    /// `bench/results/pipelines-bundles`): 8 bulk streams into one
+    /// worker moved 2.9 times as many bytes per second with 61% less
+    /// CPU per GiB, 64 streams 2.4 times with 51% less; one stream
+    /// stayed level, and HTTP uploads of 16 and 64 KiB came within 2%.
+    /// The cost is on small messages: a TCP echo runs about 6% more
+    /// instructions per round trip and an HTTP/1 request 3% more. Turn
+    /// it on for services that receive in bulk (uploads, proxies,
+    /// replication, media). Other kernels, drivers and systems ignore
+    /// it; [`driver_choice`](crate::driver_choice) lists the feature where it is in
+    /// use, and `GIONG_IO_URING_OFF=recv-bundles` turns it off again.
+    pub fn recv_bundles(mut self, enable: bool) -> Self {
+        self.recv_bundles = enable;
         self
     }
 
@@ -1759,6 +1791,7 @@ impl Builder {
             buf_size: self.buf_size,
             shutdown_grace: self.shutdown_grace,
             precise_timers: self.precise_timers,
+            recv_bundles: self.recv_bundles,
             sandbox: match self.sandbox {
                 Some(s) => Some(s),
                 None => crate::sandbox::from_env()?,

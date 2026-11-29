@@ -1,0 +1,16 @@
+off  io_uring  tcp-echo         instructions        3218.0
+off  io_uring  tcp-echo         allocations            1.0
+off  io_uring  http1            instructions        6842.4
+off  io_uring  http1            allocations            0.0
+off  epoll     tcp-echo         instructions        4048.4
+off  epoll     tcp-echo         allocations            1.0
+off  epoll     http1            instructions        7652.5
+off  epoll     http1            allocations            0.0
+on  io_uring  tcp-echo         instructions        3414.0
+on  io_uring  tcp-echo         allocations            1.0
+on  io_uring  http1            instructions        7037.4
+on  io_uring  http1            allocations            0.0
+on  epoll     tcp-echo         instructions        4048.4
+on  epoll     tcp-echo         allocations            1.0
+on  epoll     http1            instructions        7658.2
+on  epoll     http1            allocations            0.0

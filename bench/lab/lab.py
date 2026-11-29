@@ -52,6 +52,7 @@ RUNTIMES = {
     # name: (crate dir, binary, port, extra environment)
     "giong": ("giong", "bench-giong", 3006, {}),
     "giong-epoll": ("giong", "bench-giong", 3006, {"GIONG_DRIVER": "epoll"}),
+    "giong-bundles": ("giong", "bench-giong", 3006, {"GIONG_IO_URING_ON": "recv-bundles"}),
     "tokio": ("tokio-raw", "bench-tokio-raw", 3005, {}),
     "monoio": ("monoio", "bench-monoio", 3007, {}),
     "glommio": ("glommio", "bench-glommio", 3008, {}),
@@ -490,7 +491,7 @@ class Lab:
                     continue
                 g = stats["giong"][metric][0]
                 others = [(stats[rt][metric][0], rt) for rt in rts
-                          if rt not in ("giong", "giong-epoll") and stats[rt].get(metric)]
+                          if rt not in ("giong", "giong-epoll", "giong-bundles") and stats[rt].get(metric)]
                 if others:
                     o, ort = (max if higher else min)(others)
                     ratio = g / o if o else float("inf")

@@ -554,7 +554,10 @@ fn io_uring_features_are_the_ones_the_kernel_has() {
             .unwrap();
         for f in IoUringFeature::ALL {
             let shown = line.contains(&format!("{f:?}"));
-            if off == "all" || off == f.name() {
+            // Receive bundles take packed buffers: turning those off turns
+            // bundles off too (on where GIONG_IO_URING_ON asks for them).
+            let needs_off = off == "packed-buffers" && *f == IoUringFeature::RecvBundles;
+            if off == "all" || off == f.name() || needs_off {
                 assert!(!shown, "{off}: {line}");
             } else {
                 assert_eq!(shown, got.contains(&f.name()), "{off}: {line}");
