@@ -1,0 +1,26 @@
+round=1 build=base n=100 Ir=10093004
+round=1 build=base n=600 Ir=39796931
+round=1 build=flushed n=100 Ir=10017615
+round=1 build=flushed n=600 Ir=39637569
+round=2 build=base n=100 Ir=10181824
+round=2 build=base n=600 Ir=39717938
+round=2 build=flushed n=100 Ir=10027803
+round=2 build=flushed n=600 Ir=39700227
+round=3 build=base n=100 Ir=10032839
+round=3 build=base n=600 Ir=39324091
+round=3 build=flushed n=100 Ir=10053223
+round=3 build=flushed n=600 Ir=39774174
+
+# Rejected first version (waiting in every request), same method, base c0b74dc
+round=1 build=base n=100 Ir=10031383
+round=1 build=base n=600 Ir=39737565
+round=1 build=per-request n=100 Ir=10182296
+round=1 build=per-request n=600 Ir=40636147
+round=2 build=base n=100 Ir=10064417
+round=2 build=base n=600 Ir=39332188
+round=2 build=per-request n=100 Ir=10242671
+round=2 build=per-request n=600 Ir=40780994
+round=3 build=base n=100 Ir=10049269
+round=3 build=base n=600 Ir=39666562
+round=3 build=per-request n=100 Ir=10205104
+round=3 build=per-request n=600 Ir=40756740

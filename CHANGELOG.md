@@ -8,7 +8,7 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
-## [1.6.0] - 2026-11-28
+## [1.6.0] - 2026-11-29
 
 HTTP/3 is stable, and work can now be bounded in time and in what it may touch. giong-http's
 HTTP/3 keeps its API for the rest of 1.x under the `http3` feature (`unstable-http3` stays
@@ -41,6 +41,10 @@ feature; no other stable API is removed or changed.
 
 ### Added
 
+- **giong-quic**: `Connection::flushed` waits until the peer has acknowledged every stream this
+  side finished or reset, and `SendStream::acknowledged` until it has acknowledged one finished
+  stream. Closing a connection drops what is still unsent or unacknowledged on its streams, so a
+  side that closes after its last writes waits for one of these first.
 - **giong-quic**: `SendStream::stopped` waits for the peer to ask for no more data
   (`STOP_SENDING`) and gives its code, so a sender with nothing to write yet learns it without
   writing.
@@ -159,6 +163,11 @@ feature; no other stable API is removed or changed.
 
 ### Fixed
 
+- **giong-http**: at the end of a shutdown, an HTTP/3 connection is closed only once the client
+  has acknowledged the last responses, for at most `write_timeout`. It was closed as soon as the
+  last handler returned, which dropped what QUIC had not sent yet: a 512 KiB response written
+  during a shutdown lost most of its bytes every time in a test, and a slow macOS runner lost a
+  small one ([#560](https://github.com/giong-run/Giong/issues/560)).
 - **giong**: `fs::OpenOptions::custom_flags` keeps `O_PATH` on musl. The access mode bits
   were cleared with `O_ACCMODE`, which on musl also holds `O_PATH` (as `O_SEARCH`), so an
   `O_PATH` open became an ordinary read-only open there: it needed read permission and gave a

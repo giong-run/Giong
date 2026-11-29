@@ -522,6 +522,10 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
             Either::Right(Err(_)) => return,
         }
     }
+    // Closing drops what is still unsent or unacknowledged: the client gets
+    // the last responses first. Bounded as a write is, for a client that
+    // stops acknowledging.
+    let _ = timeout(conn.cfg.write_timeout, conn.quic.flushed()).await;
     if !conn.closed.replace(true) {
         conn.quic.close(Code::NoError as u32, b"");
     }

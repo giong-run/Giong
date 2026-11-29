@@ -1366,6 +1366,115 @@ fn finishing_a_stream_the_peer_stopped_gives_its_code() {
         .unwrap();
 }
 
+#[test]
+fn acknowledged_waits_until_the_peer_has_the_whole_stream() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            giong::spawn(async move {
+                let conn = server.accept().await.unwrap();
+                // The first stream is stopped with code 9; the second is
+                // read whole.
+                let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                recv.stop(9);
+                let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                let read = recv.read_to_end(1 << 20).await.map(|all| all.len());
+                tx.send(read).unwrap();
+                // Held until the client closes it: dropping it would close
+                // it before the acknowledgement of the end went out.
+                let _ = conn.accept_bi().await;
+            });
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap();
+            let conn = client.connect(addr, "localhost", &cfg).await.unwrap();
+            let (mut stopped, _recv) = conn.open_bi().await.unwrap();
+            stopped.write_all(b"abc").await.unwrap();
+            let e = stopped
+                .acknowledged()
+                .await
+                .expect_err("stopped by the peer");
+            assert_eq!(giong_quic::reset_code(&e), Some(9), "{e}");
+            // Half a megabyte is mostly still to send when finish returns;
+            // once it is acknowledged, closing the connection loses none
+            // of it.
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(&vec![7; 512 << 10]).await.unwrap();
+            send.finish().unwrap();
+            send.acknowledged().await.unwrap();
+            conn.close(0, b"");
+            let mut read = None;
+            for _ in 0..400 {
+                read = rx.try_recv().ok();
+                if read.is_some() {
+                    break;
+                }
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            let read = read.expect("the server read the stream within 2 s");
+            assert_eq!(read.unwrap(), 512 << 10);
+        })
+        .unwrap();
+}
+
+#[test]
+fn flushed_waits_until_every_finished_stream_is_acknowledged() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            giong::spawn(async move {
+                let conn = server.accept().await.unwrap();
+                let mut total = 0;
+                for _ in 0..3 {
+                    let mut recv = conn.accept_uni().await.unwrap();
+                    total += recv.read_to_end(1 << 20).await.map_or(0, |all| all.len());
+                }
+                tx.send(total).unwrap();
+                let _ = conn.accept_bi().await;
+            });
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap();
+            let conn = client.connect(addr, "localhost", &cfg).await.unwrap();
+            // Three finished streams of 256 KiB, mostly still to send when
+            // they are dropped; once flushed, closing loses none of them.
+            for _ in 0..3 {
+                let mut send = conn.open_uni().await.unwrap();
+                send.write_all(&vec![7; 256 << 10]).await.unwrap();
+                send.finish().unwrap();
+            }
+            // A stream still being written is not waited for.
+            let mut open = conn.open_uni().await.unwrap();
+            open.write_all(b"more to come").await.unwrap();
+            conn.flushed().await;
+            conn.close(0, b"");
+            let mut total = None;
+            for _ in 0..400 {
+                total = rx.try_recv().ok();
+                if total.is_some() {
+                    break;
+                }
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(total, Some(3 * (256 << 10)));
+        })
+        .unwrap();
+}
+
 /// A relay from a local address to `target`, which can be switched.
 fn switchable_relay(target: Arc<std::sync::Mutex<SocketAddr>>) -> SocketAddr {
     let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());

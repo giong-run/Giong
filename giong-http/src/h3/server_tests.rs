@@ -117,6 +117,10 @@ impl Handler for App {
                 giong::time::sleep(std::time::Duration::from_millis(200)).await;
                 Response::text("slept")
             }
+            "/sleep-big" => {
+                giong::time::sleep(std::time::Duration::from_millis(100)).await;
+                Response::new(200).body(pattern(512 << 10))
+            }
             "/trailers" => {
                 // Reads the body, then answers with its size, the trailers
                 // it came with echoed in trailers of the response.
@@ -744,6 +748,19 @@ async fn closed_with(client: &Client) -> String {
     }
 }
 
+/// How the connection ended after a shutdown: requests the server refuses
+/// while it waits for the client to have its last responses (code 267,
+/// `H3_REQUEST_REJECTED`) are skipped.
+async fn closed_after_shutdown(client: &Client) -> String {
+    loop {
+        let end = closed_with(client).await;
+        if !end.contains("code 267") {
+            return end;
+        }
+        giong::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 #[test]
 fn breaking_the_protocol_closes_the_connection_with_its_code() {
     run(|| async {
@@ -1054,7 +1071,7 @@ fn shutdown_finishes_accepted_requests_and_rejects_later_ones() {
         assert_eq!((reply.status(), &reply.body[..]), (200, &b"slept"[..]));
         // ... and then the connection is closed without an error:
         // H3_NO_ERROR, 0x100 = 256.
-        let end = closed_with(&client).await;
+        let end = closed_after_shutdown(&client).await;
         assert!(end.contains("closed by peer: 256"), "{end}");
     });
 }
@@ -1088,8 +1105,32 @@ fn shutdown_in_two_steps_takes_the_requests_already_on_their_way() {
         assert!(text(&error).contains("code 267"), "{error}");
         let reply = parse(&recv.read_to_end(1 << 20).await.unwrap());
         assert_eq!((reply.status(), &reply.body[..]), (200, &b"slept"[..]));
-        let end = closed_with(&client).await;
+        let end = closed_after_shutdown(&client).await;
         assert!(end.contains("closed by peer: 256"), "{end}");
+    });
+}
+
+#[test]
+fn a_shutdown_closes_the_connection_only_once_the_last_response_has_arrived() {
+    run(|| async {
+        // Closing a QUIC connection drops what is still unsent or
+        // unacknowledged on its streams: half a megabyte written at once is
+        // still mostly in the send buffer when the request ends.
+        let client = connect_to(Server::new().shutdown_linger(Duration::ZERO)).await;
+        let mut control = ControlStream::accept(&client.conn).await;
+        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+        send.write_all(&get("/sleep-big")).await.unwrap();
+        send.finish().unwrap();
+        giong::time::sleep(Duration::from_millis(50)).await;
+        giong::handle().shutdown();
+        assert_eq!(control.goaway().await, 4);
+        // The response is read only once the server has closed the
+        // connection; requests sent until then are refused.
+        let end = closed_after_shutdown(&client).await;
+        assert!(end.contains("closed by peer: 256"), "{end}");
+        let reply = parse(&recv.read_to_end(1 << 20).await.unwrap());
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.body, pattern(512 << 10));
     });
 }
 
