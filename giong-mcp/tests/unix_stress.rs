@@ -68,7 +68,9 @@ fn client(path: &Path, split: bool) -> Result<String, String> {
 /// A bare giong server on its own thread: accept one connection, read the
 /// head, answer, close. `stage` says how far it got: 1 bound, 2 accepted,
 /// 3 read the head, 4 answered.
-fn bare_server(path: PathBuf, stage: Arc<AtomicU8>) -> mpsc::Receiver<()> {
+/// 5 dropped the stream. `keep`: the runtime keeps running 8 s after the
+/// drop; `shut`: shut the write side down before dropping.
+fn bare_server(path: PathBuf, stage: Arc<AtomicU8>, keep: bool, shut: bool) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = giong::Builder::new().block_on(async move {
@@ -95,12 +97,20 @@ fn bare_server(path: PathBuf, stage: Arc<AtomicU8>) -> mpsc::Receiver<()> {
                 .await;
             r.unwrap();
             stage.store(4, Ordering::SeqCst);
+            if shut {
+                s.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            drop(s);
+            stage.store(5, Ordering::SeqCst);
+            if keep {
+                giong::time::sleep(Duration::from_secs(8)).await;
+            }
         });
     });
     rx
 }
 
-fn bare(runs: usize, with_stale: bool, split: bool) -> String {
+fn bare(runs: usize, with_stale: bool, split: bool, keep: bool, shut: bool) -> String {
     let dir = dir();
     let mut failures = Vec::new();
     for i in 0..runs {
@@ -114,7 +124,7 @@ fn bare(runs: usize, with_stale: bool, split: bool) -> String {
             stale(&path);
         }
         let stage = Arc::new(AtomicU8::new(0));
-        let ready = bare_server(path.clone(), stage.clone());
+        let ready = bare_server(path.clone(), stage.clone(), keep, shut);
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         if let Err(e) = client(&path, split) {
             failures.push(format!(
@@ -125,7 +135,7 @@ fn bare(runs: usize, with_stale: bool, split: bool) -> String {
         let _ = std::fs::remove_file(&path);
     }
     format!(
-        "bare stale={with_stale} split={split}: {} of {runs} failed {:?}",
+        "bare stale={with_stale} split={split} keep={keep} shut={shut}: {} of {runs} failed {:?}",
         failures.len(),
         failures.iter().take(5).collect::<Vec<_>>()
     )
@@ -179,20 +189,28 @@ fn parallel(threads: usize, f: fn() -> String) -> String {
 
 #[test]
 fn diagnose_597() {
-    let mut lines = Vec::new();
-    for (stale, split) in [(false, false), (false, true), (true, false), (true, true)] {
-        lines.push(bare(40, stale, split));
-    }
-    for (stale, split) in [(false, true), (true, true), (true, false)] {
-        lines.push(mcp(40, stale, split));
-    }
-    lines.push(format!(
-        "parallel bare:\n  {}",
-        parallel(8, || bare(25, true, true))
-    ));
-    lines.push(format!(
-        "parallel mcp:\n  {}",
-        parallel(8, || mcp(25, true, true))
-    ));
+    let lines = [
+        format!(
+            "parallel bare:\n  {}",
+            parallel(8, || bare(25, true, true, false, false))
+        ),
+        format!(
+            "parallel bare, runtime kept:\n  {}",
+            parallel(8, || bare(25, true, true, true, false))
+        ),
+        format!(
+            "parallel bare, shutdown first:\n  {}",
+            parallel(8, || bare(25, true, true, false, true))
+        ),
+        format!(
+            "parallel bare, kept, shutdown first:\n  {}",
+            parallel(8, || bare(25, true, true, true, true))
+        ),
+        format!(
+            "parallel bare, no stale socket, whole writes:\n  {}",
+            parallel(8, || bare(25, false, false, false, false))
+        ),
+        format!("parallel mcp:\n  {}", parallel(8, || mcp(25, true, true))),
+    ];
     panic!("DIAGNOSTIC #597\n{}", lines.join("\n"));
 }
