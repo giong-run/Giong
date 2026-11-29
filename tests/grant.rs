@@ -588,3 +588,28 @@ fn live_grants_list_their_rules_and_decisions_can_be_read_without_taking_them() 
     // Dropped everywhere: no longer live.
     assert!(!grant::live().iter().any(|l| l.label() == "live-test"));
 }
+
+/// A root's metadata is checked against the root's path joined to the
+/// relative one, not against the current directory (on macOS the stat is
+/// made relative to the root's descriptor).
+#[cfg(unix)]
+#[test]
+fn a_roots_metadata_is_checked_beneath_the_root() {
+    let dir = scratch("root-meta");
+    std::fs::write(dir.join("in.txt"), b"inside").unwrap();
+    giong::block_on(async {
+        let g = Grant::builder("root-meta")
+            .files(&dir, Access::ReadOnly)
+            .build()
+            .unwrap();
+        Scope::new()
+            .grant(g)
+            .run(async {
+                let root = giong::fs::Root::new(&dir).await?;
+                assert_eq!(root.metadata("in.txt").await?.len(), 6);
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .unwrap();
+    });
+}
