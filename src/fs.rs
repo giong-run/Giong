@@ -118,9 +118,14 @@ fn sandbox_check(io: &Io, path: &CStr) -> io::Result<()> {
     };
     crate::sandbox::check(need, what, path)?;
     // An open under a grant is checked where it is made beneath the
-    // granted directory (`grant_open`), on Linux.
+    // granted directory (`grant_open`), on Linux. A stat relative to a
+    // root's descriptor is checked by `Root::metadata`, against the root's
+    // path joined to it.
     #[cfg(feature = "unstable-grants")]
-    if crate::grant::active() && !(cfg!(target_os = "linux") && matches!(io, Io::OpenAt { .. })) {
+    if crate::grant::active()
+        && !(cfg!(target_os = "linux") && matches!(io, Io::OpenAt { .. }))
+        && !matches!(*io, Io::Statx { dir, .. } if dir != libc::AT_FDCWD)
+    {
         grant_check(need, what, path)?;
     }
     Ok(())
@@ -935,6 +940,14 @@ impl Root {
         #[cfg(not(target_os = "linux"))]
         {
             self.check(path)?;
+            #[cfg(feature = "unstable-grants")]
+            if crate::grant::active() {
+                crate::grant::check(&crate::grant::Effect::Path {
+                    path: &self.path.join(path),
+                    write: false,
+                    what: "read the metadata of",
+                })?;
+            }
             let meta = statx(self.dir.fd, c_path(path)?, sys::AT_SYMLINK_NOFOLLOW_ANY)
                 .await
                 .map_err(|e| self.refused(path, e))?;
