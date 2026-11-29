@@ -1558,3 +1558,168 @@ fn a_connection_id_of_a_worker_that_is_gone_gets_a_stateless_reset() {
         })
         .unwrap();
 }
+
+#[test]
+fn acknowledged_after_a_reset_waits_for_the_reset_to_be_acknowledged() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            giong::spawn(async move {
+                let conn = server.accept().await.unwrap();
+                let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                let read = recv.read_to_end(1 << 20).await;
+                tx.send(read.err().and_then(|e| giong_quic::reset_code(&e)))
+                    .unwrap();
+                let _ = conn.accept_bi().await;
+            });
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap();
+            let conn = client.connect(addr, "localhost", &cfg).await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"abc").await.unwrap();
+            send.reset(5);
+            // quinn-proto gives no event for the acknowledgement of a reset;
+            // a round trip here takes well under a millisecond. (A future
+            // polled for another reason, such as a timeout running out,
+            // sees it, so the time is what tells.)
+            let start = std::time::Instant::now();
+            send.acknowledged().await.unwrap();
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            let mut code = None;
+            for _ in 0..400 {
+                code = rx.try_recv().ok();
+                if code.is_some() {
+                    break;
+                }
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(code.expect("the server saw the reset"), Some(5));
+        })
+        .unwrap();
+}
+
+#[test]
+fn flushed_does_not_wait_for_early_streams_not_accepted_yet() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            let config = ServerConfig::new(tls).unwrap().early_data(true);
+            let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+            let addr = server.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            giong::spawn(async move {
+                // The first connection only leaves a ticket behind.
+                let conn = server.accept().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _ = recv.read_to_end(64).await;
+                let _ = send.finish();
+                let _ = conn.accept_bi().await;
+                // The second one opens a stream in early data, which waits
+                // to be accepted while the server shuts the connection down.
+                let conn = server.accept().await.unwrap();
+                let early = conn.handshake().await.unwrap();
+                let flushed = giong::time::timeout(Duration::from_secs(2), conn.flushed())
+                    .await
+                    .is_ok();
+                let accepted = conn.accept_bi().await.map(|(_, recv)| recv.is_early());
+                tx.send((early, flushed, accepted.ok())).unwrap();
+                let _ = conn.accept_bi().await;
+            });
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap().early_data(true);
+            let conn = client.connect_early(addr, "localhost", &cfg).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"one").await.unwrap();
+            send.finish().unwrap();
+            let _ = recv.read_to_end(64).await;
+            assert!(!conn.handshake().await.unwrap());
+            conn.close(0, b"");
+            drop((send, recv, conn));
+
+            let conn = client.connect_early(addr, "localhost", &cfg).await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            assert!(send.is_early());
+            send.write_all(b"early").await.unwrap();
+            let mut seen = None;
+            for _ in 0..800 {
+                seen = rx.try_recv().ok();
+                if seen.is_some() {
+                    break;
+                }
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (early, flushed, accepted) = seen.expect("the server answered within 4 s");
+            assert!(early, "the stream came in early data");
+            assert_eq!(accepted, Some(true), "it waited to be accepted, early");
+            assert!(flushed, "flushed waited for a stream nobody had accepted");
+        })
+        .unwrap();
+}
+
+#[test]
+fn flushed_after_refused_early_data_waits_for_the_new_streams() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            // As in early_data_the_server_refuses_fails_its_streams_and_not_the_connection:
+            // a ticket of the first server means nothing to the second.
+            let mut other = tls.clone();
+            other.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+            let (first, _) = early_server(tls, true);
+            let config = ServerConfig::new(other).unwrap().early_data(true);
+            let second = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+            let second_addr = second.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            giong::spawn(async move {
+                let conn = second.accept().await.unwrap();
+                let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                let read = recv.read_to_end(1 << 20).await.map(|all| all.len());
+                tx.send(read).unwrap();
+                let _ = conn.accept_bi().await;
+            });
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap().early_data(true);
+            let conn = client.connect(first, "localhost", &cfg).await.unwrap();
+            assert_eq!(echo_on(&conn, b"one").await.unwrap(), b"eno");
+            conn.close(0, b"");
+            drop(conn);
+
+            let conn = client
+                .connect_early(second_addr, "localhost", &cfg)
+                .await
+                .unwrap();
+            // Opened in early data the server refuses, and held unfinished.
+            let (refused, _r) = conn.open_bi().await.unwrap();
+            assert!(refused.is_early());
+            assert!(!conn.handshake().await.unwrap());
+            // Half a megabyte is mostly still to send when finish returns.
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(&vec![7; 512 << 10]).await.unwrap();
+            send.finish().unwrap();
+            conn.flushed().await;
+            conn.close(0, b"");
+            let mut read = None;
+            for _ in 0..400 {
+                read = rx.try_recv().ok();
+                if read.is_some() {
+                    break;
+                }
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            let read = read.expect("the server read the stream within 2 s");
+            assert_eq!(read.unwrap(), 512 << 10);
+            drop(refused);
+        })
+        .unwrap();
+}

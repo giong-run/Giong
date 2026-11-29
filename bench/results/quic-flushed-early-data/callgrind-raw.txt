@@ -1,0 +1,21 @@
+# instructions of the h3 example's server after n requests (callgrind.sh, table 0); base = c4c2a87 (1.6.0), fix = this change
+round=1 build=base n=100 Ir=10022479
+round=1 build=base n=600 Ir=39920365
+round=2 build=base n=100 Ir=10138126
+round=2 build=base n=600 Ir=39955935
+round=3 build=base n=100 Ir=10127324
+round=3 build=base n=600 Ir=39544997
+round=1 build=fix n=100 Ir=10099187
+round=1 build=fix n=600 Ir=39786771
+round=2 build=fix n=100 Ir=10014091
+round=2 build=fix n=600 Ir=39868213
+round=3 build=fix n=100 Ir=10133169
+round=3 build=fix n=600 Ir=39944947
+
+# a first version woke the reset waiters without checking the list was empty (build=first)
+round=1 build=first n=100 Ir=10118549
+round=1 build=first n=600 Ir=39943213
+round=2 build=first n=100 Ir=10158631
+round=2 build=first n=600 Ir=40203969
+round=3 build=first n=100 Ir=10094898
+round=3 build=first n=600 Ir=39736915
