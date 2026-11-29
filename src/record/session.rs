@@ -57,7 +57,15 @@ fn any() -> bool {
 /// `true` if this thread records or replays.
 #[inline(always)]
 pub(crate) fn on() -> bool {
-    any() && MODE.with(Cell::get) != OFF
+    // The thread-local is read out of line: the caller's fast path is one
+    // load and a branch.
+    any() && mode_is_on()
+}
+
+#[cold]
+#[inline(never)]
+fn mode_is_on() -> bool {
+    MODE.with(Cell::get) != OFF
 }
 
 #[inline]
@@ -68,7 +76,13 @@ fn mode() -> u8 {
 /// `true` if this thread replays (or has replayed and now tears down).
 #[inline(always)]
 pub(crate) fn replaying() -> bool {
-    any() && matches!(mode(), REPLAYING | INERT)
+    any() && mode_is_replay()
+}
+
+#[cold]
+#[inline(never)]
+fn mode_is_replay() -> bool {
+    matches!(mode(), REPLAYING | INERT)
 }
 
 fn with_rec<R>(f: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
@@ -1024,6 +1038,7 @@ pub(crate) fn finish() {
     finish_slow()
 }
 
+#[cold]
 #[inline(never)]
 fn finish_slow() {
     match mode() {
@@ -1048,6 +1063,7 @@ pub(crate) fn close() {
     close_slow()
 }
 
+#[cold]
 #[inline(never)]
 fn close_slow() {
     if replaying() {
@@ -1132,6 +1148,7 @@ pub(crate) fn poll_task(task: usize) {
     poll_task_slow(task)
 }
 
+#[cold]
 #[inline(never)]
 fn poll_task_slow(task: usize) {
     match mode() {
@@ -1162,6 +1179,7 @@ pub(crate) fn turn() {
     turn_slow()
 }
 
+#[cold]
 #[inline(never)]
 fn turn_slow() {
     if mode() == RECORDING {
@@ -1178,6 +1196,7 @@ pub(crate) fn trim() {
     trim_slow()
 }
 
+#[cold]
 #[inline(never)]
 fn trim_slow() {
     if mode() == RECORDING {
@@ -1194,6 +1213,7 @@ pub(crate) fn drive_end() {
     drive_end_slow()
 }
 
+#[cold]
 #[inline(never)]
 fn drive_end_slow() {
     if mode() == RECORDING {
@@ -1210,6 +1230,7 @@ pub(crate) fn now() -> Instant {
     now_slow()
 }
 
+#[cold]
 #[inline(never)]
 fn now_slow() -> Instant {
     match mode() {
@@ -1245,6 +1266,7 @@ pub(crate) fn flag(what: u8, value: bool) -> bool {
     flag_slow(what, value)
 }
 
+#[cold]
 #[inline(never)]
 fn flag_slow(what: u8, value: bool) -> bool {
     match mode() {
@@ -1272,6 +1294,7 @@ pub(crate) fn value(what: u8, get: impl FnOnce() -> io::Result<u64>) -> io::Resu
     value_slow(what, get)
 }
 
+#[cold]
 #[inline(never)]
 fn value_slow(what: u8, get: impl FnOnce() -> io::Result<u64>) -> io::Result<u64> {
     let encode = |v: &io::Result<u64>| match v {
@@ -1326,6 +1349,7 @@ pub(crate) fn note(kind: u8, write: impl FnOnce(&mut Vec<u8>)) {
     note_slow(kind, write)
 }
 
+#[cold]
 #[inline(never)]
 fn note_slow(kind: u8, write: impl FnOnce(&mut Vec<u8>)) {
     match mode() {
@@ -1369,6 +1393,7 @@ pub(crate) fn blocking(ready: bool) -> bool {
     blocking_slow(ready)
 }
 
+#[cold]
 #[inline(never)]
 fn blocking_slow(ready: bool) -> bool {
     match mode() {
@@ -1401,6 +1426,7 @@ pub(crate) fn foreign(what: u8) {
     foreign_slow(what)
 }
 
+#[cold]
 #[inline(never)]
 fn foreign_slow(what: u8) {
     if mode() == RECORDING {
@@ -1410,6 +1436,7 @@ fn foreign_slow(what: u8) {
 
 // --------------------------------------------------------- driver hooks
 
+#[cold]
 #[inline(never)]
 pub(crate) fn start(d: &mut Driver, io: &Io, waker: &Waker) -> Start {
     match mode() {
@@ -1429,6 +1456,7 @@ pub(crate) fn start(d: &mut Driver, io: &Io, waker: &Waker) -> Start {
     }
 }
 
+#[cold]
 #[inline(never)]
 pub(crate) fn poll_op(
     d: &mut Driver,
@@ -1457,6 +1485,7 @@ pub(crate) fn poll_op(
 }
 
 /// `data` comes back for the caller to drop when replay owns it.
+#[cold]
 #[inline(never)]
 pub(crate) fn cancel_op(
     d: &mut Driver,
@@ -1475,6 +1504,7 @@ pub(crate) fn cancel_op(
     }
 }
 
+#[cold]
 #[inline(never)]
 pub(crate) fn new_multi(d: &mut Driver, kind: MultiKind) -> usize {
     if mode() == RECORDING {
@@ -1487,6 +1517,7 @@ pub(crate) fn new_multi(d: &mut Driver, kind: MultiKind) -> usize {
 }
 
 /// `true` if the real driver should arm it too.
+#[cold]
 #[inline(never)]
 pub(crate) fn arm_multi(key: usize, io: &MultiIo) -> bool {
     if mode() == RECORDING {
@@ -1500,6 +1531,7 @@ pub(crate) fn arm_multi(key: usize, io: &MultiIo) -> bool {
     }
 }
 
+#[cold]
 #[inline(never)]
 pub(crate) fn poll_multi(d: &mut Driver, key: usize, waker: &Waker) -> MultiPoll {
     match mode() {
@@ -1516,6 +1548,7 @@ pub(crate) fn poll_multi(d: &mut Driver, key: usize, waker: &Waker) -> MultiPoll
 }
 
 /// `true` if the real driver should drop it too.
+#[cold]
 #[inline(never)]
 pub(crate) fn drop_multi(key: usize) -> bool {
     if mode() == RECORDING {
@@ -1528,6 +1561,7 @@ pub(crate) fn drop_multi(key: usize) -> bool {
 }
 
 /// An immediate send (`try_send`, `try_send_to`, `try_sendmsg`) on `fd`.
+#[cold]
 #[inline(never)]
 pub(crate) fn try_send(fd: i64, send: impl FnOnce() -> Option<i32>) -> Option<i32> {
     match mode() {
@@ -1560,6 +1594,7 @@ pub(crate) fn try_send(fd: i64, send: impl FnOnce() -> Option<i32>) -> Option<i3
 }
 
 /// Whether a receive could get a pool buffer.
+#[cold]
 #[inline(never)]
 pub(crate) fn ensure_buf(check: impl FnOnce() -> bool) -> bool {
     match mode() {
@@ -1579,6 +1614,7 @@ pub(crate) fn ensure_buf(check: impl FnOnce() -> bool) -> bool {
 }
 
 /// A read from the page cache (`driver::read_cached`) into `buf`.
+#[cold]
 #[inline(never)]
 pub(crate) fn read_cached(
     fd: i64,
@@ -1635,6 +1671,7 @@ pub(crate) fn closing(fd: i64) {
     closing_slow(fd)
 }
 
+#[cold]
 #[inline(never)]
 fn closing_slow(fd: i64) {
     if replaying() {
@@ -1659,6 +1696,7 @@ pub(crate) fn recorded_header() -> Option<Recorded> {
     recorded_header_slow()
 }
 
+#[cold]
 #[inline(never)]
 fn recorded_header_slow() -> Option<Recorded> {
     if replaying() {

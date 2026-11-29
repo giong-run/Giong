@@ -799,11 +799,18 @@ fn send_now(mut send: impl FnMut() -> isize) -> Option<i32> {
 pub(crate) fn read_cached(fd: RawFile, buf: *mut u8, len: u32, offset: u64) -> Option<i32> {
     #[cfg(feature = "unstable-record")]
     if crate::record::on() {
-        return crate::record::read_cached(fd_num(fd), buf, len, || {
-            read_cached_now(fd, buf, len, offset)
-        });
+        return read_cached_recorded(fd, buf, len, offset);
     }
     read_cached_now(fd, buf, len, offset)
+}
+
+#[cfg(all(unix, feature = "unstable-record"))]
+#[cold]
+#[inline(never)]
+fn read_cached_recorded(fd: RawFile, buf: *mut u8, len: u32, offset: u64) -> Option<i32> {
+    crate::record::read_cached(fd_num(fd), buf, len, || {
+        read_cached_now(fd, buf, len, offset)
+    })
 }
 
 // Inlined into the read as without recording, which calls it once more.
@@ -1226,9 +1233,21 @@ impl Driver {
     ) -> Option<i32> {
         #[cfg(feature = "unstable-record")]
         if crate::record::on() {
-            return crate::record::try_send(fd_num(fd), || self.try_send_to_now(fd, buf, addr));
+            return self.try_send_to_recorded(fd, buf, addr);
         }
         self.try_send_to_now(fd, buf, addr)
+    }
+
+    #[cfg(feature = "unstable-record")]
+    #[cold]
+    #[inline(never)]
+    fn try_send_to_recorded(
+        &mut self,
+        fd: RawSock,
+        buf: &[u8],
+        addr: &socket2::SockAddr,
+    ) -> Option<i32> {
+        crate::record::try_send(fd_num(fd), || self.try_send_to_now(fd, buf, addr))
     }
 
     #[inline(always)]
@@ -1258,9 +1277,16 @@ impl Driver {
     pub(crate) fn try_send(&mut self, fd: RawSock, buf: &[u8]) -> Option<i32> {
         #[cfg(feature = "unstable-record")]
         if crate::record::on() {
-            return crate::record::try_send(fd_num(fd), || self.try_send_now(fd, buf));
+            return self.try_send_recorded(fd, buf);
         }
         self.try_send_now(fd, buf)
+    }
+
+    #[cfg(feature = "unstable-record")]
+    #[cold]
+    #[inline(never)]
+    fn try_send_recorded(&mut self, fd: RawSock, buf: &[u8]) -> Option<i32> {
+        crate::record::try_send(fd_num(fd), || self.try_send_now(fd, buf))
     }
 
     #[inline(always)]
