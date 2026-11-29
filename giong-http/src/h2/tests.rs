@@ -1497,8 +1497,13 @@ fn shutdown_lets_open_streams_finish() {
     }
     server.handle.shutdown();
     assert_eq!(c.reply(id).unwrap().text(), "slept");
-    let (last, code, _) = c.goaway.clone().expect("a GOAWAY");
-    assert_eq!((last, code), (id, 0));
+    // The GOAWAY usually comes first, but it may follow the answer: when the
+    // worker runs again only as the handler's sleep ends (a slow runner), it
+    // sees the shutdown and the handler's wake in the same turn, and the
+    // connection answers first (RFC 9113 allows either order).
+    assert_eq!(c.goaway(), Ended::GoAway(0, String::new()));
+    let (last, _, _) = c.goaway.clone().unwrap();
+    assert_eq!(last, id);
     assert!(c.read_frame().is_none());
     server.stop();
 }
