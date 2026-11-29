@@ -94,6 +94,54 @@ fn static_names(name: &[u8]) -> Option<(usize, usize)> {
     })
 }
 
+/// A name of the static table and where its entries are, found when the
+/// program is compiled (a name not in the table does not compile).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Known {
+    name: &'static [u8],
+    statics: (usize, usize),
+}
+
+impl Known {
+    pub(crate) const AUTHORITY: Self = Self::new(b":authority");
+    pub(crate) const METHOD: Self = Self::new(b":method");
+    pub(crate) const PATH: Self = Self::new(b":path");
+    pub(crate) const SCHEME: Self = Self::new(b":scheme");
+    pub(crate) const STATUS: Self = Self::new(b":status");
+    pub(crate) const CONTENT_LENGTH: Self = Self::new(b"content-length");
+    pub(crate) const DATE: Self = Self::new(b"date");
+
+    const fn new(name: &'static [u8]) -> Self {
+        let mut i = 0;
+        while i < STATIC.len() && !const_eq(STATIC[i].0.as_bytes(), name) {
+            i += 1;
+        }
+        assert!(i < STATIC.len(), "not a name of the static table");
+        let mut end = i;
+        while end < STATIC.len() && const_eq(STATIC[end].0.as_bytes(), name) {
+            end += 1;
+        }
+        Self {
+            name,
+            statics: (i, end),
+        }
+    }
+}
+
+const fn const_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The default size of a dynamic table, and the largest one we keep in
 /// either direction.
 pub(crate) const TABLE_SIZE: usize = 4096;
@@ -254,14 +302,22 @@ fn read_int(block: &[u8], pos: &mut usize, n: u8) -> Result<usize, Error> {
 }
 
 /// Writes `value` with an `n`-bit prefix; `first` holds the bits above it.
+#[inline]
 fn write_int(out: &mut Vec<u8>, first: u8, n: u8, value: usize) {
     let mask = (1u16 << n) as usize - 1;
     if value < mask {
         out.push(first | value as u8);
-        return;
+    } else {
+        write_long_int(out, first | mask as u8, value - mask);
     }
-    out.push(first | mask as u8);
-    let mut rest = value - mask;
+}
+
+/// The part of [`write_int`] that takes more than one byte: indexes past
+/// the prefix and long strings, the rare case.
+#[inline(never)]
+fn write_long_int(out: &mut Vec<u8>, first: u8, rest: usize) {
+    out.push(first);
+    let mut rest = rest;
     while rest >= 0x80 {
         out.push((rest as u8 & 0x7f) | 0x80);
         rest >>= 7;
@@ -532,7 +588,7 @@ impl Encoder {
                 digits[0] = b'0' + (status / 100 % 10) as u8;
                 digits[1] = b'0' + (status / 10 % 10) as u8;
                 digits[2] = b'0' + (status % 10) as u8;
-                self.field(b":status", &digits, Index::Yes, out);
+                self.known(Known::STATUS, &digits, Index::Yes, out);
                 return;
             }
         };
@@ -541,12 +597,30 @@ impl Encoder {
 
     /// Encodes one field. `name` must be lowercase.
     pub(crate) fn field(&mut self, name: &[u8], value: &[u8], index: Index, out: &mut Vec<u8>) {
+        self.encode(name, static_names(name), value, index, out);
+    }
+
+    /// Encodes one field whose name is in the static table, found when
+    /// the program was compiled: [`Encoder::field`] without looking the name
+    /// up, for the fields every request or response has.
+    pub(crate) fn known(&mut self, name: Known, value: &[u8], index: Index, out: &mut Vec<u8>) {
+        self.encode(name.name, Some(name.statics), value, index, out);
+    }
+
+    fn encode(
+        &mut self,
+        name: &[u8],
+        statics: Option<(usize, usize)>,
+        value: &[u8],
+        index: Index,
+        out: &mut Vec<u8>,
+    ) {
         let mut name_index = 0;
-        if let Some((first, end)) = static_names(name) {
+        if let Some((first, end)) = statics {
             if index != Index::Never {
-                for (i, &(_, v)) in STATIC.iter().enumerate().take(end).skip(first) {
+                for (i, &(_, v)) in STATIC[first..end].iter().enumerate() {
                     if v.as_bytes() == value {
-                        write_int(out, 0x80, 7, i + 1);
+                        write_int(out, 0x80, 7, first + i + 1);
                         return;
                     }
                 }
