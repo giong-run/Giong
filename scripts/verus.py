@@ -11,7 +11,9 @@
                                 check that Verus rejects it (a proof that
                                 accepts a planted bug proves nothing)
     scripts/verus.py install    download the pinned Verus release into
-                                target/verus and the Rust toolchain it needs
+                                target/verus and the Rust toolchain it needs,
+                                and the pinned Vest (vest_lib, and the `vest`
+                                compiler that generates verify/*_vest.rs)
     scripts/verus.py all        drift, prove, planted
     scripts/verus.py pins       print the pins as they are now (to update
                                 verify/pins.txt after reviewing a model)
@@ -27,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -49,11 +52,30 @@ VERUS_URL = (
     f"release/{VERUS_VERSION}/verus-{VERUS_VERSION}-x86-linux.zip"
 )
 
-# Each proof is a crate root Verus checks on its own.
-PROOFS = ["ipc_ring.rs", "wakeups.rs"]
+# Vest (https://github.com/secure-foundations/vest, USENIX Security 2025):
+# verified parser and serializer combinators (vest_lib) and the compiler of its
+# format DSL (vest). vest_lib is built against the vstd of the pinned Verus
+# (both are dated 2026-11-22). crates.io never replaces a published version and
+# cargo checks every crate against the index's checksum; vest_lib, which this
+# script downloads itself, is checked against the sha256 below as well.
+VEST_VERSION = "0.2.4"
+VEST_LIB_SHA256 = "77ae65527f8b709ca27f4a2c6e5779902be187255ee0749c0d36fe86fb5f14d0"
+VEST_LIB_URL = f"https://static.crates.io/crates/vest_lib/vest_lib-{VEST_VERSION}.crate"
 
-# Proof file -> the source file its `verus-mirror` section must equal.
-MIRRORS = {"ipc_ring.rs": "src/ipc/ring.rs"}
+# Each proof is a crate root Verus checks on its own.
+PROOFS = ["ipc_ring.rs", "wakeups.rs", "h2_frame.rs"]
+
+# Proofs that use vest_lib.
+USES_VEST = {"h2_frame.rs"}
+
+# Vest format specs -> the file `vest` generates from each (never edited by
+# hand: `prove` regenerates it and fails if it differs).
+VEST_SPECS = {"h2_frame.vest": "h2_frame_vest.rs"}
+
+# Proof file -> the source file its `verus-mirror` sections must equal: the
+# whole file (less its tests), or, where the source has `verus-mirror` markers
+# of its own, what is between them.
+MIRRORS = {"ipc_ring.rs": "src/ipc/ring.rs", "h2_frame.rs": "giong-http/src/h2/frame.rs"}
 
 # Where a proof may trust code instead of proving it. Anything else marked
 # `external_body` or `external`, and any `assume(`/`admit(`, fails `drift`.
@@ -71,6 +93,30 @@ TRUSTED = {
         # `const _: () = assert!(size_of::<Control>() <= DATA_OFFSET)`: rustc
         # checks it when it compiles the crate.
         "_",
+        # The trusted model of raw memory (`mod mem`): what Rust's pointer
+        # and slice primitives require and give, as their documentation
+        # states it.
+        "<*mut T>::add",
+        "std::ptr::copy_nonoverlapping::<T>",
+        "<[T]>::as_ptr",
+        "<[T]>::as_mut_ptr",
+        # A record head's bytes: their values do not matter to the proof.
+        "<u32>::to_le_bytes",
+    },
+    "h2_frame.rs": {
+        # `(1 << 24) - 1` and `(1 << 31) - 1`: Verus does not evaluate shifts
+        # outside its bit-vector mode, so it cannot see these constants do not
+        # overflow (rustc checks that when it compiles the crate). Neither is
+        # used by the code proven except as the bound `write_window_update`
+        # asserts, which its `requires` restates.
+        "MAX_FRAME_SIZE_LIMIT",
+        "MAX_WINDOW",
+        # vstd has no specification for the standard byte-order conversions:
+        # the proof states each as big-endian, as the standard library
+        # documents them.
+        "u32::from_be_bytes",
+        "u32::to_be_bytes",
+        "u16::to_be_bytes",
     },
 }
 
@@ -143,6 +189,50 @@ PLANTED = [
         if need > self.capacity - (self.pos - self.seen) {
             self.seen = self.checked_head()?;""",
         "postcondition not satisfied",
+    ),
+    (
+        "h2_frame.rs",
+        "Head::parse keeps the reserved bit of the stream identifier",
+        "            stream: u32::from_be_bytes([b[5], b[6], b[7], b[8]]) & 0x7fff_ffff,",
+        "            stream: u32::from_be_bytes([b[5], b[6], b[7], b[8]]),",
+        "postcondition not satisfied",
+    ),
+    (
+        "h2_frame.rs",
+        "Head::parse reads the length little-endian",
+        "            len: (b[0] as usize) << 16 | (b[1] as usize) << 8 | b[2] as usize,",
+        "            len: (b[2] as usize) << 16 | (b[1] as usize) << 8 | b[0] as usize,",
+        "postcondition not satisfied",
+    ),
+    (
+        "h2_frame.rs",
+        "unpad accepts padding as long as the payload",
+        "        Some(&pad) if (pad as usize) < payload.len() => Ok(()),",
+        "        Some(&pad) if (pad as usize) <= payload.len() => Ok(()),",
+        "postcondition not satisfied",
+    ),
+    (
+        "h2_frame.rs",
+        "write_head swaps two bytes of the length",
+        "    out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags]);",
+        "    out.extend_from_slice(&[(len >> 8) as u8, (len >> 16) as u8, len as u8, kind, flags]);",
+        "postcondition not satisfied",
+    ),
+    (
+        "h2_frame.rs",
+        "write_goaway sends the reserved bit of the last stream",
+        "    out.extend_from_slice(&(last & 0x7fff_ffff).to_be_bytes());",
+        "    out.extend_from_slice(&last.to_be_bytes());",
+        "assertion failed",
+    ),
+    (
+        "h2_frame.rs",
+        "write_settings writes the value before the identifier",
+        """        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&value.to_be_bytes());""",
+        """        out.extend_from_slice(&value.to_be_bytes());
+        out.extend_from_slice(&id.to_be_bytes());""",
+        "assertion failed",
     ),
 ]
 
@@ -277,22 +367,32 @@ def strip_verus(text):
         if re.match(r"\s*(assert|assume|admit)\b", line):
             fail(f"a proof statement outside a `proof {{ }}` block: {s}")
         line = re.sub(r"->\s*\(\w+:\s*(.*)\)\s*$", r"-> \1", line)
+        # `for x in it: e` names the loop's ghost iterator `it`.
+        line = re.sub(r"^(\s*for\b.*\bin\s+)\w+:\s+", r"\1", line)
         out.append(line)
         i += 1
     return "\n".join(out)
 
 
-def mirror_section(proof):
-    text = (VERIFY / proof).read_text()
-    begin, end = "// verus-mirror: begin\n", "// verus-mirror: end\n"
-    if text.count(begin) != 1 or text.count(end) != 1:
-        fail(f"verify/{proof}: needs one `{begin.strip()}` and one `{end.strip()}`")
-    return text[text.index(begin) + len(begin) : text.index(end)]
+MIRROR_BEGIN, MIRROR_END = "// verus-mirror: begin\n", "// verus-mirror: end\n"
+
+
+def mirror_sections(path):
+    """The text between each pair of `verus-mirror` markers, in order."""
+    text = path.read_text()
+    parts = re.findall(r"^// verus-mirror: (begin|end)\n", text, re.M)
+    if not parts or parts != ["begin", "end"] * (len(parts) // 2):
+        fail(f"{path.relative_to(ROOT)}: needs `{MIRROR_BEGIN.strip()}` and `{MIRROR_END.strip()}` in pairs")
+    return re.findall(r"^// verus-mirror: begin\n(.*?)^// verus-mirror: end\n", text, re.M | re.S)
 
 
 def check_mirror(proof, source):
-    proven = tokens(strip_verus(mirror_section(proof)))
-    src = drop_item(tokens((ROOT / source).read_text()), ["#", "[", "cfg", "(", "test", ")", "]", "mod"])
+    proven = tokens(strip_verus("".join(mirror_sections(VERIFY / proof))))
+    text = (ROOT / source).read_text()
+    if MIRROR_BEGIN in text:
+        src = tokens("".join(mirror_sections(ROOT / source)))
+    else:
+        src = drop_item(tokens(text), ["#", "[", "cfg", "(", "test", ")", "]", "mod"])
     if proven == src:
         return True
     k = next((k for k, (a, b) in enumerate(zip(proven, src)) if a != b), min(len(proven), len(src)))
@@ -317,6 +417,11 @@ def check_trusted(proof):
             print(f"drift: verify/{proof} trusts `{m.group(2).strip()}` without proof;"
                   " add it to TRUSTED in scripts/verus.py with the reason, or prove it",
                   file=sys.stderr)
+            ok = False
+    for m in re.finditer(r"\bassume_specification\s*(?:<[^>]*>)?\s*\[\s*(.*?)\s*\]\s*\(", text):
+        if m.group(1) not in TRUSTED.get(proof, set()):
+            print(f"drift: verify/{proof} trusts a specification of `{m.group(1)}` without proof;"
+                  " add it to TRUSTED in scripts/verus.py with the reason", file=sys.stderr)
             ok = False
     for m in re.finditer(r"\b(assume|admit)\s*\(", text):
         line = text.count("\n", 0, m.start()) + 1
@@ -405,16 +510,77 @@ def check_version(verus):
         fail(f"Verus {v} found, {VERUS_VERSION} pinned (scripts/verus.py install)")
 
 
-def run_verus(verus, root):
+VEST_DIR = ROOT / "target/verus/vest"
+
+
+def vest_args(proof):
+    if proof not in USES_VEST:
+        return []
+    return [
+        "--import", f"vest_lib={VEST_DIR / 'vest_lib.vir'}",
+        "--extern", f"vest_lib={VEST_DIR / 'libvest_lib.rlib'}",
+    ]
+
+
+def run_verus(verus, root, proof=None):
     t = time.monotonic()
-    r = subprocess.run([verus, str(root), "--crate-type=lib"], capture_output=True, text=True)
+    args = [verus, str(root), "--crate-type=lib"] + vest_args(proof or root.name)
+    r = subprocess.run(args, capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr, time.monotonic() - t
+
+
+def build_vest_lib(verus):
+    """Verifies vest_lib with the pinned Verus and exports it for the proofs
+    that use it (once per Verus and Vest version: about 90 s on 4 cores)."""
+    src = VEST_DIR / f"vest_lib-{VEST_VERSION}/src/lib.rs"
+    if not src.exists():
+        fail(f"vest_lib {VEST_VERSION} not found in {VEST_DIR}: run `scripts/verus.py install`")
+    stamp = VEST_DIR / "vest_lib.stamp"
+    want = f"{VERUS_VERSION} {VEST_VERSION}\n"
+    if stamp.exists() and stamp.read_text() == want:
+        return True
+    t = time.monotonic()
+    r = subprocess.run(
+        [verus, str(src), "--crate-type=lib", "--crate-name", "vest_lib",
+         "--cfg", 'feature="std"', "--cfg", 'feature="alloc"',
+         "--export", str(VEST_DIR / "vest_lib.vir"),
+         "--compile", "-o", str(VEST_DIR / "libvest_lib.rlib")],
+        capture_output=True, text=True,
+    )
+    out = r.stdout + r.stderr
+    result = re.findall(r"verification results:: .*", out)
+    print(f"vest_lib {VEST_VERSION}: {result[-1] if result else 'no result'} ({time.monotonic() - t:.1f} s)")
+    if r.returncode != 0:
+        print(out, file=sys.stderr)
+        return False
+    stamp.write_text(want)
+    return True
+
+
+def check_generated():
+    """Each verify/*_vest.rs is what the pinned `vest` generates from its spec."""
+    vest = VEST_DIR / "bin/vest"
+    if not vest.exists():
+        fail(f"vest {VEST_VERSION} not found in {VEST_DIR}: run `scripts/verus.py install`")
+    ok = True
+    with tempfile.TemporaryDirectory() as tmp:
+        for spec, generated in VEST_SPECS.items():
+            out = Path(tmp) / generated
+            r = subprocess.run([str(vest), str(VERIFY / spec), "-o", str(out)], capture_output=True, text=True)
+            if r.returncode != 0 or out.read_text() != (VERIFY / generated).read_text():
+                print(f"verify/{generated} is not what vest {VEST_VERSION} generates from verify/{spec};"
+                      f" regenerate it: {vest} verify/{spec} -o verify/{generated}", file=sys.stderr)
+                print(r.stdout + r.stderr, file=sys.stderr)
+                ok = False
+    return ok
 
 
 def prove():
     verus = verus_bin()
     check_version(verus)
-    ok = True
+    ok = check_generated()
+    if not build_vest_lib(verus):
+        return False
     for proof in PROOFS:
         code, out, secs = run_verus(verus, VERIFY / proof)
         result = re.findall(r"verification results:: .*", out)
@@ -428,6 +594,8 @@ def prove():
 def planted():
     verus = verus_bin()
     check_version(verus)
+    if not build_vest_lib(verus):
+        return False
     ok = True
     with tempfile.TemporaryDirectory() as tmp:
         for proof, what, old, new, expect in PLANTED:
@@ -439,13 +607,48 @@ def planted():
                 continue
             root = Path(tmp) / proof
             root.write_text(text.replace(old, new))
-            code, out, secs = run_verus(verus, root)
+            for spec, generated in VEST_SPECS.items():
+                if not (Path(tmp) / generated).exists():
+                    shutil.copy(VERIFY / generated, Path(tmp) / generated)
+            code, out, secs = run_verus(verus, root, proof)
             caught = code != 0 and expect in out
             print(f"planted: {'caught' if caught else 'MISSED'}: {what} ({secs:.1f} s)")
             if not caught:
                 print(out, file=sys.stderr)
                 ok = False
     return ok
+
+
+def install_vest():
+    VEST_DIR.mkdir(parents=True, exist_ok=True)
+    src = VEST_DIR / f"vest_lib-{VEST_VERSION}"
+    if not src.exists():
+        with urllib.request.urlopen(VEST_LIB_URL, timeout=300) as r:
+            data = r.read()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != VEST_LIB_SHA256:
+            fail(f"vest_lib from {VEST_LIB_URL} has sha256 {digest}, {VEST_LIB_SHA256} pinned"
+                 " (VEST_LIB_SHA256 in scripts/verus.py): not installing it")
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "vest_lib.crate"
+            archive.write_bytes(data)
+            with tarfile.open(archive) as t:
+                for m in t.getmembers():
+                    parts = PurePosixPath(m.name).parts
+                    if m.name.startswith("/") or ".." in parts or parts[0] != src.name or not (m.isfile() or m.isdir()):
+                        fail(f"the vest_lib archive holds {m.name!r}, outside {src.name}/: not installing it")
+                if hasattr(tarfile, "data_filter"):
+                    t.extractall(VEST_DIR, filter="data")
+                else:
+                    t.extractall(VEST_DIR)
+    if not (VEST_DIR / "bin/vest").exists():
+        subprocess.run(
+            ["cargo", f"+{VERUS_TOOLCHAIN}", "install", "--locked", "--quiet", "vest",
+             "--version", f"={VEST_VERSION}", "--root", str(VEST_DIR)],
+            check=True,
+        )
+    print(f"Vest {VEST_VERSION} (vest_lib and vest) in {VEST_DIR}")
+    return True
 
 
 def install():
@@ -455,7 +658,7 @@ def install():
         try:
             check_version(binary)
             print(f"Verus {VERUS_VERSION} already in {dest}")
-            return True
+            return install_vest()
         except SystemExit:
             shutil.rmtree(dest / "verus-x86-linux")
     dest.mkdir(parents=True, exist_ok=True)
@@ -483,7 +686,7 @@ def install():
         f.chmod(0o755)
     subprocess.run(["rustup", "toolchain", "install", "--profile", "minimal", VERUS_TOOLCHAIN], check=True)
     print(f"Verus {VERUS_VERSION} installed in {dest}")
-    return True
+    return install_vest()
 
 
 def drift():

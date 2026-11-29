@@ -127,7 +127,8 @@ fn pg_bind_formats(body: &[u8]) -> Vec<bool> {
     (0..n).map(|i| body[at + 2 + 2 * i + 1] == 1).collect()
 }
 
-pub async fn postgres_query(m: &Meter) {
+/// A client connected to a fake PostgreSQL server spawned on this worker.
+async fn postgres_client() -> giong_postgres::Client {
     let listener = giong::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("its address");
     let _server = giong::spawn(async move {
@@ -225,12 +226,38 @@ pub async fn postgres_query(m: &Meter) {
     let config =
         giong_postgres::Config::from_url(&format!("postgres://app@{addr}/shop?sslmode=disable"))
             .expect("a URL");
-    let client = giong_postgres::Client::connect(&config)
+    giong_postgres::Client::connect(&config)
         .await
-        .expect("connect");
+        .expect("connect")
+}
+
+pub async fn postgres_query(m: &Meter) {
+    let client = postgres_client().await;
     for _ in m.iter() {
         let rows = client
             .query("SELECT id, name FROM users WHERE id = $1", &[&42i32])
+            .await
+            .expect("query");
+        let row = rows.first().expect("one row");
+        let id: i32 = row.get(0).expect("id");
+        let name: &str = row.get(1).expect("name");
+        assert_eq!((id, name), (42, "hello"));
+    }
+}
+
+/// `postgres-query` with the rows in an arena made for each request
+/// (`--features arena`, Rust 1.100; `bench/arena.sh`).
+#[cfg(feature = "arena")]
+pub async fn postgres_query_in(m: &Meter) {
+    let client = postgres_client().await;
+    for _ in m.iter() {
+        let arena = giong::arena::Arena::new();
+        let rows = client
+            .query_in(
+                "SELECT id, name FROM users WHERE id = $1",
+                &[&42i32],
+                &arena,
+            )
             .await
             .expect("query");
         let row = rows.first().expect("one row");
@@ -284,7 +311,8 @@ const MY_CAPS: u32 = 1 // LONG_PASSWORD
     | 1 << 21 // PLUGIN_AUTH_LENENC_CLIENT_DATA
     | 1 << 24; // DEPRECATE_EOF
 
-pub async fn mysql_query(m: &Meter) {
+/// A client connected to a fake MySQL server spawned on this worker.
+async fn mysql_client() -> giong_mysql::Client {
     let listener = giong::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("its address");
     let _server = giong::spawn(async move {
@@ -383,12 +411,34 @@ pub async fn mysql_query(m: &Meter) {
     let config =
         giong_mysql::Config::from_url(&format!("mysql://app@{addr}/shop?ssl-mode=DISABLED"))
             .expect("a URL");
-    let client = giong_mysql::Client::connect(&config)
+    giong_mysql::Client::connect(&config)
         .await
-        .expect("connect");
+        .expect("connect")
+}
+
+pub async fn mysql_query(m: &Meter) {
+    let client = mysql_client().await;
     for _ in m.iter() {
         let rows = client
             .query("SELECT id, name FROM users WHERE id = ?", &[&42i32])
+            .await
+            .expect("query");
+        let row = rows.first().expect("one row");
+        let id: i32 = row.get(0).expect("id");
+        let name: &str = row.get(1).expect("name");
+        assert_eq!((id, name), (42, "hello"));
+    }
+}
+
+/// `mysql-query` with the rows in an arena made for each request
+/// (`--features arena`, Rust 1.100; `bench/arena.sh`).
+#[cfg(feature = "arena")]
+pub async fn mysql_query_in(m: &Meter) {
+    let client = mysql_client().await;
+    for _ in m.iter() {
+        let arena = giong::arena::Arena::new();
+        let rows = client
+            .query_in("SELECT id, name FROM users WHERE id = ?", &[&42i32], &arena)
             .await
             .expect("query");
         let row = rows.first().expect("one row");

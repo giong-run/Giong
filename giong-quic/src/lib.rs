@@ -394,6 +394,20 @@ impl SendStream {
         self.sh.write(self.h, self.id, data).await
     }
 
+    /// Sends all of `data` as [`write_all`](Self::write_all) does, without
+    /// copying it: the stream keeps `data` itself (a reference count) until
+    /// the peer has acknowledged it. Bulk senders with their bytes already
+    /// in [`Bytes`] (a file read, a cached response, a `Bytes::from_static`
+    /// body) save a copy of every byte sent: serving 16 MiB answers took
+    /// about a quarter less CPU per byte than with `write_all` in
+    /// `bench/results/quic-write-chunk`.
+    ///
+    /// Not cancel safe: if the future is dropped, a first part of `data`
+    /// may have been sent and the rest not; how much is not known.
+    pub async fn write_chunk(&mut self, data: Bytes) -> io::Result<()> {
+        self.sh.write_chunk(self.h, self.id, data).await
+    }
+
     /// Waits until the peer asks this side to stop sending
     /// (`STOP_SENDING`) and gives the code it sent: a sender with nothing
     /// to write yet learns that nothing more is wanted without writing.

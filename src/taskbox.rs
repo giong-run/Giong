@@ -87,7 +87,7 @@ fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> Option<R> {
 /// for the compiler to inline it into its caller, and the future was then
 /// built on the stack and copied (+46 instructions for a single spawn).
 #[inline(never)]
-fn take(layout: Layout) -> NonNull<u8> {
+pub(crate) fn take(layout: Layout) -> NonNull<u8> {
     let reused = with_cache(|cache| {
         let block = cache
             .sizes
@@ -119,7 +119,7 @@ fn allocate(layout: Layout) -> NonNull<u8> {
 /// Kept apart from the rest: the usual case, a block for a size already
 /// seen whose list has room, calls nothing.
 #[inline(never)]
-fn give(block: NonNull<u8>, layout: Layout) {
+pub(crate) fn give(block: NonNull<u8>, layout: Layout) {
     let kept = with_cache(|cache| {
         if cache.bytes + layout.size() > KEEP_TOTAL {
             return false;

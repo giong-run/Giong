@@ -73,7 +73,11 @@ pub mod fuzzing;
 mod pool;
 mod protocol;
 mod row;
+// Needs Rust 1.100 with the `allocator-api` feature (the stable `Allocator`
+// trait), above the crate's `rust-version`: Clippy checks it against that.
 mod session;
+#[cfg_attr(feature = "allocator-api", clippy::msrv = "1.100")]
+mod store;
 mod text;
 mod tls;
 pub mod types;

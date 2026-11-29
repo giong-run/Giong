@@ -28,7 +28,7 @@
 #   wake-ups (src/notify.rs, the executor's injector)
 #                             scripts/check.sh loom
 #   a proof, or a file one proves or models (verify/, scripts/verus.py, src/ipc/ring.rs,
-#   the pinned files of verify/pins.txt)
+#   giong-http/src/h2/frame.rs, the pinned files of verify/pins.txt)
 #                             scripts/verus.py drift (also --quick), then
 #                             scripts/verus.py all (scripts/verus.py install)
 #   code that parses bytes from the network
@@ -183,7 +183,7 @@ for f in "${FILES[@]}"; do
         src/notify.rs|src/executor.rs) LOOM=1 ;;
     esac
     case "$f" in
-        verify/*|scripts/verus.py|src/ipc/ring.rs) VERUS=1 ;;
+        verify/*|scripts/verus.py|src/ipc/ring.rs|giong-http/src/h2/frame.rs) VERUS=1 ;;
     esac
     if [ -f verify/pins.txt ] && grep -q " $f " verify/pins.txt; then VERUS=1; fi
     case "$f" in
