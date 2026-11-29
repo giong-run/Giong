@@ -45,3 +45,8 @@ unsafe_code = "deny"
 giong = { path = "..", version = "1.6.2" }
 giong-web = { path = "../giong-web", version = "1.6.2", features = ["dev"] }
 giong-mcp = { path = "../giong-mcp", version = "1.6.2", features = ["web"] }
+
+# The e2e tests hold a port bound without listening (tests/e2e/bench.rs),
+# which the standard library cannot do; on Unix socket2 is a dependency.
+[target.'cfg(windows)'.dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
