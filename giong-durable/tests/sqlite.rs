@@ -96,3 +96,31 @@ fn rusqlite_count(path: &std::path::Path) -> i64 {
         _ => 64 * 7, // no sqlite3 binary: the recover check above stands
     }
 }
+
+#[test]
+fn a_duplicate_start_fails_alone_and_leaves_its_batch_written() {
+    use giong_durable::Code;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    giong::block_on(async {
+        let d = Durable::new(SqliteJournal::open(&path).unwrap());
+        d.start(1, &1u64).await.unwrap();
+        // Three starts in one batch, the middle one a duplicate.
+        let (a, b, c) = (d.clone(), d.clone(), d.clone());
+        let ha = giong::spawn(async move { a.start(2, &2u64).await.map(|_| ()) });
+        let hb = giong::spawn(async move { b.start(1, &9u64).await.map(|_| ()) });
+        let hc = giong::spawn(async move { c.start(3, &3u64).await.map(|_| ()) });
+        assert!(ha.await.unwrap().is_ok());
+        assert_eq!(hb.await.unwrap().unwrap_err().code(), Code::AlreadyStarted);
+        assert!(hc.await.unwrap().is_ok());
+        assert!(d.journal().stats().max_batch >= 3);
+        let runs = d.recover().await.unwrap();
+        let ids: Vec<u64> = runs.iter().map(|r| r.id()).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(
+            runs[0].input::<u64>().unwrap(),
+            1,
+            "the first start's input stays"
+        );
+    });
+}

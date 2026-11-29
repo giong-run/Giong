@@ -54,26 +54,30 @@ impl SqliteJournal {
 }
 
 impl Backend for Writer {
-    async fn commit(&self, batch: Vec<Entry>) -> Result<(), Error> {
+    async fn commit(&self, batch: &[Entry]) -> Result<Vec<bool>, Error> {
         let conn = self.conn.clone();
-        giong::spawn_blocking(move || -> rusqlite::Result<()> {
+        let batch = batch.to_vec();
+        giong::spawn_blocking(move || -> rusqlite::Result<Vec<bool>> {
             let mut conn = conn.lock().unwrap_or_else(|p| p.into_inner());
             let tx = conn.transaction()?;
+            let mut written = Vec::with_capacity(batch.len());
             {
                 let mut insert = tx.prepare_cached(
-                    "INSERT INTO journal (workflow, seq, kind, name, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR IGNORE INTO journal (workflow, seq, kind, name, data) VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
                 for e in &batch {
-                    insert.execute(params![
+                    let n = insert.execute(params![
                         e.workflow as i64,
                         e.seq,
                         e.kind as i64,
                         e.name,
                         e.data
                     ])?;
+                    written.push(n == 1);
                 }
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(written)
         })
         .await
         .map_err(|_| Error::journal("the journal's writer panicked"))?

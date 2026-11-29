@@ -104,3 +104,18 @@ fn a_deferred_start_is_written_before_the_first_plain_step_runs() {
         assert!(d.recover().await.unwrap().is_empty());
     });
 }
+
+#[test]
+fn a_second_start_or_a_second_execution_is_refused() {
+    giong::block_on(async {
+        let d = Durable::new(MemoryJournal::default());
+        let mut a = d.start(1, &()).await.unwrap();
+        let e = d.start(1, &()).await.err().unwrap();
+        assert_eq!(e.code(), Code::AlreadyStarted);
+        // Two executions of the same workflow: the second to record a step loses.
+        let mut b = d.recover().await.unwrap().pop().unwrap();
+        a.step("x", || async { 1u64 }).await.unwrap();
+        let e = b.step("x", || async { 2u64 }).await.unwrap_err();
+        assert_eq!(e.code(), Code::Conflict);
+    });
+}

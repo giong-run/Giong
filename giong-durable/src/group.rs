@@ -16,8 +16,10 @@ use crate::{Entry, Error};
 
 /// Where a batch goes.
 pub(crate) trait Backend: 'static {
-    /// Makes every entry durable, in one commit.
-    fn commit(&self, batch: Vec<Entry>) -> impl Future<Output = Result<(), Error>>;
+    /// Makes every entry durable, in one commit, and says for each whether
+    /// it was written (`false`: the journal already held an entry at its
+    /// place, which is left as it was).
+    fn commit(&self, batch: &[Entry]) -> impl Future<Output = Result<Vec<bool>, Error>>;
 }
 
 /// Counters, for the benchmarks.
@@ -113,10 +115,14 @@ async fn flush<B: Backend>(gc: Rc<GroupCommit<B>>) {
             st.stats.max_batch = st.stats.max_batch.max(batch.len() as u64);
             (batch, slots)
         };
-        let result = gc.backend.commit(batch).await;
-        for slot in slots {
+        let result = gc.backend.commit(&batch).await;
+        for (i, slot) in slots.into_iter().enumerate() {
             let mut s = slot.borrow_mut();
-            s.result = Some(result.clone());
+            s.result = Some(match &result {
+                Ok(written) if written.get(i) == Some(&true) => Ok(()),
+                Ok(_) => Err(Error::duplicate(&batch[i])),
+                Err(e) => Err(e.clone()),
+            });
             if let Some(w) = s.waker.take() {
                 w.wake();
             }

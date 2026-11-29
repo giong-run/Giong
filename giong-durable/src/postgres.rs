@@ -66,30 +66,52 @@ impl PgJournal {
     }
 }
 
-fn push_row(sql: &mut String, e: &Entry) {
-    // Only integers and hex digits go into the text: nothing to escape.
-    let _ = write!(
-        sql,
-        "({},{},{},{},'\\x",
-        e.workflow as i64, e.seq as i32, e.kind as i16, e.name as i32
-    );
-    for b in &e.data {
-        let _ = write!(sql, "{b:02x}");
+impl Backend for Writer {
+    async fn commit(&self, batch: &[Entry]) -> Result<Vec<bool>, Error> {
+        let mut written_keys = Vec::with_capacity(batch.len());
+        if batch.len() <= MAX_ROWS {
+            // One statement, in its own implicit transaction: one round trip.
+            let cols = int_cols(batch);
+            let rows = self
+                .pool
+                .query(insert_sql(batch.len(), true), &params(&cols, batch))
+                .await
+                .map_err(Error::journal)?;
+            for r in &rows {
+                written_keys.push(key(r)?);
+            }
+        } else {
+            let mut c = self.pool.get().await.map_err(Error::journal)?;
+            let tx = c.transaction().await.map_err(Error::journal)?;
+            for chunk in batch.chunks(MAX_ROWS) {
+                let cols = int_cols(chunk);
+                let rows = tx
+                    .query(insert_sql(chunk.len(), true), &params(&cols, chunk))
+                    .await
+                    .map_err(Error::journal)?;
+                for r in &rows {
+                    written_keys.push(key(r)?);
+                }
+            }
+            tx.commit().await.map_err(Error::journal)?;
+        }
+        written_keys.sort_unstable();
+        Ok(batch
+            .iter()
+            .map(|e| {
+                written_keys
+                    .binary_search(&(e.workflow as i64, e.seq as i32))
+                    .is_ok()
+            })
+            .collect())
     }
-    sql.push_str("'::bytea)");
 }
 
-impl Backend for Writer {
-    async fn commit(&self, batch: Vec<Entry>) -> Result<(), Error> {
-        let mut sql = format!("INSERT INTO {TABLE} (workflow, seq, kind, name, data) VALUES ");
-        for (i, e) in batch.iter().enumerate() {
-            if i > 0 {
-                sql.push(',');
-            }
-            push_row(&mut sql, e);
-        }
-        self.pool.batch_execute(&sql).await.map_err(Error::journal)
-    }
+fn key(r: &giong_postgres::Row) -> Result<(i64, i32), Error> {
+    Ok((
+        r.get::<i64>(0).map_err(Error::journal)?,
+        r.get::<i32>(1).map_err(Error::journal)?,
+    ))
 }
 
 impl Journal for PgJournal {
@@ -125,12 +147,19 @@ impl Journal for PgJournal {
     }
 }
 
-/// `INSERT INTO <TABLE> ... VALUES ($1, ..., $5), ...` for 1 to 3 rows, made
-/// once each, so the prepared statements are reused.
-fn insert_sql(rows: usize) -> &'static str {
+/// The most rows one prepared `INSERT` carries.
+const MAX_ROWS: usize = 64;
+
+/// `INSERT INTO <TABLE> ... VALUES ($1, ..., $5), ...` for 1 to [`MAX_ROWS`]
+/// rows, made once each, so the prepared statements are reused. `ignore`
+/// adds `ON CONFLICT DO NOTHING RETURNING workflow, seq`: rows the journal
+/// already holds are left as they were, and the rows written come back.
+fn insert_sql(rows: usize, ignore: bool) -> &'static str {
     use std::sync::OnceLock;
-    static SQL: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-    SQL[rows - 1].get_or_init(|| {
+    static PLAIN: [OnceLock<String>; MAX_ROWS] = [const { OnceLock::new() }; MAX_ROWS];
+    static IGNORE: [OnceLock<String>; MAX_ROWS] = [const { OnceLock::new() }; MAX_ROWS];
+    let cell = if ignore { &IGNORE } else { &PLAIN };
+    cell[rows - 1].get_or_init(|| {
         let mut sql = format!("INSERT INTO {TABLE} (workflow, seq, kind, name, data) VALUES ");
         for r in 0..rows {
             if r > 0 {
@@ -147,8 +176,42 @@ fn insert_sql(rows: usize) -> &'static str {
                 b + 5
             );
         }
+        if ignore {
+            sql.push_str(" ON CONFLICT DO NOTHING RETURNING workflow, seq");
+        }
         sql
     })
+}
+
+/// The integer columns of `rows`, which the parameters borrow.
+fn int_cols(rows: &[Entry]) -> Vec<(i64, i32, i16, i32)> {
+    rows.iter()
+        .map(|e| {
+            (
+                e.workflow as i64,
+                e.seq as i32,
+                e.kind as i16,
+                e.name as i32,
+            )
+        })
+        .collect()
+}
+
+fn params<'a>(
+    cols: &'a [(i64, i32, i16, i32)],
+    rows: &'a [Entry],
+) -> Vec<&'a dyn giong_postgres::ToSql> {
+    let mut p: Vec<&dyn giong_postgres::ToSql> = Vec::with_capacity(rows.len() * 5);
+    for (c, e) in cols.iter().zip(rows) {
+        p.extend([
+            &c.0 as &dyn giong_postgres::ToSql,
+            &c.1,
+            &c.2,
+            &c.3,
+            &e.data,
+        ]);
+    }
+    p
 }
 
 /// The future a transactional step's body returns.
@@ -245,30 +308,18 @@ impl Run<PgJournal> {
                 data,
             });
         }
-        let cols: Vec<(i64, i32, i16, i32)> = rows
-            .iter()
-            .map(|e| {
-                (
-                    e.workflow as i64,
-                    e.seq as i32,
-                    e.kind as i16,
-                    e.name as i32,
-                )
-            })
-            .collect();
-        let mut params: Vec<&dyn giong_postgres::ToSql> = Vec::with_capacity(rows.len() * 5);
-        for (c, e) in cols.iter().zip(&rows) {
-            params.extend([
-                &c.0 as &dyn giong_postgres::ToSql,
-                &c.1,
-                &c.2,
-                &c.3,
-                &e.data,
-            ]);
-        }
-        tx.commit_after(insert_sql(rows.len()), &params)
+        let cols = int_cols(&rows);
+        if let Err(e) = tx
+            .commit_after(insert_sql(rows.len(), false), &params(&cols, &rows))
             .await
-            .map_err(Error::journal)?;
+        {
+            // The journal already holds one of these places: the step's
+            // writes were rolled back with the insert.
+            if e.server_code() == Some("23505") {
+                return Err(Error::duplicate(&rows[0]));
+            }
+            return Err(Error::journal(e));
+        }
         self.unstarted = false;
         self.next += 1;
         Ok(value)

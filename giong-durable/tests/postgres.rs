@@ -239,3 +239,69 @@ fn tx_finish_after_a_crash_records_the_finish_on_replay() {
         assert!(d.recover().await.unwrap().is_empty());
     });
 }
+
+#[test]
+fn duplicates_and_concurrent_executions_are_refused() {
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_dup").await;
+        let d = Durable::new(PgJournal::new(p.clone()));
+        let mut a = d.start(1, &1u64).await.unwrap();
+        assert_eq!(
+            d.start(1, &1u64).await.err().unwrap().code(),
+            Code::AlreadyStarted
+        );
+        // A deferred duplicate start fails in its first step's transaction,
+        // and the step's write is rolled back with it.
+        let mut dup = d.start_deferred(1, &1u64);
+        let e = dup
+            .tx_step("a", |tx| {
+                Box::pin(async move {
+                    tx.execute("UPDATE stock SET n = n - 1 WHERE sku = 1", &[])
+                        .await?;
+                    Ok(0u64)
+                })
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::AlreadyStarted);
+        let n = p
+            .query_one("SELECT n FROM stock WHERE sku = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(n.get::<i32>(0).unwrap(), 10);
+
+        // Two executions of workflow 1: plain and transactional steps.
+        let mut b = d.recover().await.unwrap().pop().unwrap();
+        a.step("x", || async { 1u64 }).await.unwrap();
+        assert_eq!(
+            b.step("x", || async { 2u64 }).await.unwrap_err().code(),
+            Code::Conflict
+        );
+        let mut c = d.recover().await.unwrap().pop().unwrap();
+        let _: u64 = c.step("x", || async { panic!("replays") }).await.unwrap();
+        a.tx_step("y", |_tx| Box::pin(async move { Ok(5u64) }))
+            .await
+            .unwrap();
+        let e = c
+            .tx_step("y", |tx| {
+                Box::pin(async move {
+                    tx.execute("UPDATE stock SET n = n - 1 WHERE sku = 1", &[])
+                        .await?;
+                    Ok(6u64)
+                })
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::Conflict);
+        let n = p
+            .query_one("SELECT n FROM stock WHERE sku = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            n.get::<i32>(0).unwrap(),
+            10,
+            "the losing step's write rolled back"
+        );
+    });
+}

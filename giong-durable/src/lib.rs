@@ -381,7 +381,14 @@ impl MemoryJournal {
 
 impl Journal for MemoryJournal {
     async fn append(&self, entry: Entry) -> Result<(), Error> {
-        self.entries.borrow_mut().push(entry);
+        let mut entries = self.entries.borrow_mut();
+        if entries
+            .iter()
+            .any(|e| e.workflow == entry.workflow && e.seq == entry.seq)
+        {
+            return Err(Error::duplicate(&entry));
+        }
+        entries.push(entry);
         Ok(())
     }
 

@@ -21,6 +21,10 @@ pub enum Code {
     Step = 703,
     /// The workflow already finished: its journal holds its output.
     Finished = 704,
+    /// A workflow with this id was already started.
+    AlreadyStarted = 705,
+    /// Another execution of the same workflow recorded this step first.
+    Conflict = 706,
 }
 
 /// An error from a durable workflow.
@@ -48,6 +52,28 @@ impl Error {
              may have happened, so run the workflow again from the journal (recover) rather \
              than from the start.",
         )
+    }
+
+    /// The error for an entry the journal already held.
+    pub(crate) fn duplicate(e: &crate::Entry) -> Self {
+        if e.kind == crate::Kind::Start {
+            Error::new(
+                Code::AlreadyStarted,
+                format!("workflow {} was already started", e.workflow),
+                "workflow ids are unique: pick a new id, or, to continue the workflow that \
+                 has it, run it from Durable::recover.",
+            )
+        } else {
+            Error::new(
+                Code::Conflict,
+                format!(
+                    "another execution of workflow {} recorded its step {} first",
+                    e.workflow, e.seq
+                ),
+                "the same workflow runs twice at once (recovered by two processes, or \
+                 started twice): stop this execution; the other one owns the workflow.",
+            )
+        }
     }
 
     /// The error's code.

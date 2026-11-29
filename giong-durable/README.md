@@ -43,6 +43,16 @@ for mut run in durable.recover().await? {
 | `Run::tx_step` on `PgJournal` | `postgres` | The record is inserted **inside the step's own transaction**: the step's writes and its record commit together, so the step never runs twice and never half-happens. |
 | `MemoryJournal` | | In memory, for tests. |
 
+A workflow made only of transactional steps needs no durable write of its own:
+`Durable::start_deferred` writes the start record in the first step's transaction (a plain
+step still makes it durable before it runs), `Run::tx_finish` writes the finish in the last
+step's, and each step's records go to PostgreSQL with its `COMMIT` in one round trip
+(giong-postgres `Transaction::commit_after`).
+
+Every journal refuses a second record at the same place: a second start of an id fails
+alone with `GIONG-E0705` (the rest of its batch is written), and when two executions of one
+workflow race, the second to record a step gets `GIONG-E0706`.
+
 Group commit per worker tick: the first append of a batch spawns a flusher task that yields
 once, so every other task that is ready in the same turn appends to the same batch, then
 commits the batch and wakes every task waiting on it. While a commit is in flight, new
@@ -71,10 +81,11 @@ commit per step.
 | E0701 | Replay divergence: the workflow asked for a different step than it recorded |
 | E0702 | A recorded value does not decode as the type the step asks for |
 | E0703 | A transactional step's own statements failed; it was rolled back, nothing recorded |
+| E0705 | A workflow with this id was already started |
+| E0706 | Another execution of the same workflow recorded this step first (two processes recovered it, say); the losing step's transaction is rolled back |
 
 ## Known limits of the prototype
 
-- A second `start` of the same workflow id is not detected.
 - Finished workflows stay in the journal (no compaction or retention yet).
 - Workflow code upgrades for in-flight workflows have no versioning beyond step names.
 - Steps are explicit (`run.step`). Journaling below the step level, from giong's own I/O
