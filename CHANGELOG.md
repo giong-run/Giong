@@ -8,6 +8,19 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+A QPACK security fix, QUIC sends without a copy, and per-request arenas. With a QPACK dynamic
+table (`qpack_table_size`, off by default), an encoder-stream instruction that arrives in pieces
+is decoded only once it is whole: a peer that sent it a byte at a time held a worker for about
+15 s of CPU per 98 KB sent with a 64 KiB table, and 1.1 ms now. giong-quic's new
+`SendStream::write_chunk` sends owned `Bytes` without copying them: with 4 connections of
+16 MiB, the server spends 24% less CPU per KiB than with `write_all` (970 ns instead of 1,273;
+quinn 1,109) and sends 8.35 Gbit/s (quinn 7.33). One connection is still 5% slower than quinn
+(6.87 against 7.25 Gbit/s, ranges overlapping). The new `allocator-api` feature (off by
+default, Rust 1.100) adds `giong::arena::Arena`, a per-request bump arena, and `query_in` in
+giong-postgres and giong-mysql, which puts a query's rows in it: 3 allocations fewer per query
+and 2.5% fewer instructions with glibc's malloc (0.2% with a cheap allocator), and no smaller
+memory. No API is removed or changed.
+
 ## [1.6.1] - 2026-11-29
 
 Cheaper spawns and three QUIC fixes. A spawned task's memory now comes from blocks the worker
