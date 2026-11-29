@@ -471,7 +471,11 @@ impl Resolver {
             inner: &self.inner,
             key: &key,
         };
-        let result = self.resolve(host, &key).await;
+        // Boxed: the queries' state is kilobytes, and kept inline it would
+        // make every lookup's future (and every connect's by name) that
+        // large, in every task that connects. Only a lookup that goes to the
+        // network allocates it; one allocation is nothing next to a query.
+        let result = Box::pin(self.resolve(host, &key)).await;
         for waiter in flight.land() {
             let _ = waiter.send(copy_result(&result));
         }
