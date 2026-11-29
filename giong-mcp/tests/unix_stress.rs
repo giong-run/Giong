@@ -155,6 +155,7 @@ fn bare(runs: usize, with_stale: bool, split: bool, keep: bool, shut: bool) -> S
     )
 }
 
+#[allow(dead_code)]
 fn mcp(runs: usize, with_stale: bool, split: bool) -> String {
     let rt = giong::Builder::new().workers(1).build().unwrap();
     let handle = rt.handle();
@@ -192,6 +193,66 @@ fn mcp(runs: usize, with_stale: bool, split: bool) -> String {
     )
 }
 
+/// The same request from a giong client on a runtime of its own: does
+/// giong's receive see the end of the stream, or miss it as a blocked
+/// Winsock read does?
+fn giong_client(path: &Path) -> Result<(), String> {
+    let path = path.to_path_buf();
+    giong::Builder::new()
+        .block_on(async move {
+            let s = giong::net::UnixStream::connect(&path)
+                .await
+                .map_err(|e| format!("connect: {e}"))?;
+            let (r, _) = s.write_all(REQUEST.as_bytes().to_vec()).await;
+            r.map_err(|e| format!("write: {e}"))?;
+            let mut got = 0;
+            let read_all = async {
+                loop {
+                    let buf = s.recv().await.map_err(|e| e.to_string())?;
+                    if buf.is_empty() {
+                        return Ok::<_, String>(());
+                    }
+                    got += buf.len();
+                }
+            };
+            match giong::time::timeout(Duration::from_secs(5), read_all).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let again = giong::time::timeout(Duration::from_secs(2), s.recv())
+                        .await
+                        .map(|r| r.map(|b| b.len()).map_err(|e| e.to_string()));
+                    Err(format!(
+                        "giong read timed out after {got} bytes; asked again: {again:?}"
+                    ))
+                }
+            }
+        })
+        .unwrap()
+}
+
+fn bare_giong_client(runs: usize) -> String {
+    let dir = dir();
+    let mut failures = Vec::new();
+    for i in 0..runs {
+        let path = dir.join(format!("g-{}.sock", next()));
+        let stage = Arc::new(AtomicU8::new(0));
+        let ready = bare_server(path.clone(), stage.clone(), false, false);
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        if let Err(e) = giong_client(&path) {
+            failures.push(format!(
+                "#{i}: {e}, server stage {}",
+                stage.load(Ordering::SeqCst)
+            ));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    format!(
+        "bare server, giong client: {} of {runs} failed {:?}",
+        failures.len(),
+        failures.iter().take(5).collect::<Vec<_>>()
+    )
+}
+
 /// `f` on `threads` threads at once, as the test meets other tests' load.
 fn parallel(threads: usize, f: fn() -> String) -> String {
     let hs: Vec<_> = (0..threads).map(|_| thread::spawn(f)).collect();
@@ -205,26 +266,17 @@ fn parallel(threads: usize, f: fn() -> String) -> String {
 fn diagnose_597() {
     let lines = [
         format!(
-            "parallel bare:\n  {}",
-            parallel(8, || bare(25, true, true, false, false))
-        ),
-        format!(
-            "parallel bare, runtime kept:\n  {}",
-            parallel(8, || bare(25, true, true, true, false))
-        ),
-        format!(
-            "parallel bare, shutdown first:\n  {}",
-            parallel(8, || bare(25, true, true, false, true))
-        ),
-        format!(
-            "parallel bare, kept, shutdown first:\n  {}",
-            parallel(8, || bare(25, true, true, true, true))
-        ),
-        format!(
-            "parallel bare, no stale socket, whole writes:\n  {}",
+            "parallel bare, blocking client:\n  {}",
             parallel(8, || bare(25, false, false, false, false))
         ),
-        format!("parallel mcp:\n  {}", parallel(8, || mcp(25, true, true))),
+        format!(
+            "parallel bare, giong client:\n  {}",
+            parallel(8, || bare_giong_client(25))
+        ),
+        format!(
+            "parallel bare, giong client (second round):\n  {}",
+            parallel(8, || bare_giong_client(25))
+        ),
     ];
     panic!("DIAGNOSTIC #597\n{}", lines.join("\n"));
 }
