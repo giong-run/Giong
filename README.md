@@ -786,8 +786,11 @@ Also:
   it, for any number of tasks and waking threads (a model of `src/notify.rs` and the run
   queue, pinned to the code). Each proof catches planted bugs in CI.
 - **Soak** (`scripts/check.sh soak`, `tests/soak.rs`): TCP clients on every worker that
-  close cleanly, abort, half-close or cancel receives, with UDP, file and cross-worker
-  traffic alongside; afterwards no descriptor, memory or driver state may be left over.
+  close cleanly, abort, half-close or cancel receives, with UDP, file, cross-worker and
+  `splice_to` proxy traffic alongside (whole streams, limits, splices after `recv`, splices
+  dropped mid-wait, every byte checked); afterwards no descriptor, memory or driver state
+  may be left over, and on Linux `splice_to`'s 1 MiB pipes stay within their share of the
+  pipe budget and are granted again afterwards.
   30 minutes on four workers: 39.5 million connections, resident memory flat at 15.5–15.7
   MB. A second soak (`giong-tls/tests/soak.rs`) does the same over TLS 1.3 and 1.2 with a
   `TlsStream` at both ends, with kernel TLS on half the stream ends where the `tls` module
