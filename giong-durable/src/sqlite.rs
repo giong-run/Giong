@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, Connection};
 
 use crate::group::{Backend, GroupCommit, GroupStats};
-use crate::{group_unfinished, Entry, Error, Journal, Kind};
+use std::time::Duration;
+
+use crate::{group_unfinished, Entry, Error, Journal, Kind, WorkflowId};
 
 /// A journal in one SQLite file. Open one per worker, each on its own file:
 /// SQLite has one writer per file.
@@ -36,8 +38,10 @@ impl SqliteJournal {
                  kind INTEGER NOT NULL,
                  name INTEGER NOT NULL,
                  data BLOB NOT NULL,
+                 at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
                  PRIMARY KEY (workflow, seq)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS journal_finished ON journal (at) WHERE kind = 2;",
         )
         .map_err(Error::journal)?;
         Ok(SqliteJournal {
@@ -85,7 +89,65 @@ impl Backend for Writer {
     }
 }
 
+impl SqliteJournal {
+    /// Runs `f` on the connection, on the blocking lane.
+    async fn with_conn<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, Error> {
+        let conn = self.gc.backend().conn.clone();
+        giong::spawn_blocking(move || {
+            let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+            f(&conn)
+        })
+        .await
+        .map_err(|_| Error::journal("the journal's reader panicked"))?
+        .map_err(Error::journal)
+    }
+}
+
+/// The workflows finished before `?1` milliseconds ago.
+const FINISHED_BEFORE: &str = "SELECT workflow FROM journal WHERE kind = 2 \
+     AND at < CAST(unixepoch('subsec') * 1000 AS INTEGER) - ?1";
+
 impl Journal for SqliteJournal {
+    async fn output(&self, workflow: WorkflowId) -> Result<Option<Vec<u8>>, Error> {
+        self.with_conn(move |c| {
+            use rusqlite::OptionalExtension;
+            c.query_row(
+                "SELECT data FROM journal WHERE workflow = ?1 AND kind = 2",
+                [workflow as i64],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .await
+    }
+
+    async fn compact(&self, older_than: Duration) -> Result<u64, Error> {
+        let ms = older_than.as_millis() as i64;
+        self.with_conn(move |c| {
+            c.execute(
+                &format!("DELETE FROM journal WHERE kind = 1 AND workflow IN ({FINISHED_BEFORE})"),
+                [ms],
+            )
+            .map(|n| n as u64)
+        })
+        .await
+    }
+
+    async fn forget(&self, older_than: Duration) -> Result<u64, Error> {
+        let ms = older_than.as_millis() as i64;
+        self.with_conn(move |c| {
+            c.execute(
+                &format!("DELETE FROM journal WHERE workflow IN ({FINISHED_BEFORE})"),
+                [ms],
+            )
+            .map(|n| n as u64)
+        })
+        .await
+    }
+
     async fn append(&self, entry: Entry) -> Result<(), Error> {
         self.gc.append(entry).await
     }

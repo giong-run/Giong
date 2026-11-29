@@ -46,6 +46,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 pub use error::{Code, Error};
 pub use group::GroupStats;
@@ -101,6 +102,21 @@ pub trait Journal: 'static {
     /// Every entry of every workflow that has no `Finish` entry, grouped by
     /// workflow and in order of `seq`.
     fn unfinished(&self) -> impl Future<Output = Result<Vec<Vec<Entry>>, Error>>;
+
+    /// The output a finished workflow recorded, or `None` if it has not
+    /// finished (or is not in the journal).
+    fn output(&self, workflow: WorkflowId) -> impl Future<Output = Result<Option<Vec<u8>>, Error>>;
+
+    /// Deletes the step records of workflows that finished more than
+    /// `older_than` ago, keeping their start and finish: a second start of
+    /// their id is still refused, and [`output`](Self::output) still answers.
+    /// Returns the number of records deleted.
+    fn compact(&self, older_than: Duration) -> impl Future<Output = Result<u64, Error>>;
+
+    /// Deletes every record of workflows that finished more than
+    /// `older_than` ago: their ids can be started again. Returns the number
+    /// of records deleted.
+    fn forget(&self, older_than: Duration) -> impl Future<Output = Result<u64, Error>>;
 }
 
 /// FNV-1a: stable across builds and platforms, unlike `std`'s hasher.
@@ -188,6 +204,16 @@ impl<J: Journal> Durable<J> {
             input: data,
             replay: VecDeque::new(),
             unstarted: true,
+        }
+    }
+
+    /// The output of workflow `id`, if it finished.
+    ///
+    /// Cancel safe: it only reads the journal.
+    pub async fn output<T: Value>(&self, id: WorkflowId) -> Result<Option<T>, Error> {
+        match self.journal.output(id).await? {
+            Some(data) => T::decode(&data).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -362,20 +388,44 @@ impl<J: Journal> Run<J> {
 /// A journal in memory, for tests: nothing survives the process.
 #[derive(Default)]
 pub struct MemoryJournal {
-    entries: RefCell<Vec<Entry>>,
+    entries: RefCell<Vec<(Entry, Instant)>>,
 }
 
 impl MemoryJournal {
     /// Every entry appended so far.
     pub fn entries(&self) -> Vec<Entry> {
-        self.entries.borrow().clone()
+        self.entries
+            .borrow()
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect()
     }
 
-    /// A journal holding `entries`, as if they had been appended.
+    /// A journal holding `entries`, as if they had been appended now.
     pub fn with_entries(entries: Vec<Entry>) -> Self {
+        let now = Instant::now();
         MemoryJournal {
-            entries: RefCell::new(entries),
+            entries: RefCell::new(entries.into_iter().map(|e| (e, now)).collect()),
         }
+    }
+
+    /// The workflows that finished more than `older_than` ago.
+    fn finished_before(&self, older_than: Duration) -> Vec<WorkflowId> {
+        let now = Instant::now();
+        self.entries
+            .borrow()
+            .iter()
+            .filter(|(e, at)| e.kind == Kind::Finish && now.duration_since(*at) > older_than)
+            .map(|(e, _)| e.workflow)
+            .collect()
+    }
+
+    fn delete(&self, older_than: Duration, keep: impl Fn(&Entry) -> bool) -> u64 {
+        let ids = self.finished_before(older_than);
+        let mut entries = self.entries.borrow_mut();
+        let before = entries.len();
+        entries.retain(|(e, _)| !ids.contains(&e.workflow) || keep(e));
+        (before - entries.len()) as u64
     }
 }
 
@@ -384,16 +434,33 @@ impl Journal for MemoryJournal {
         let mut entries = self.entries.borrow_mut();
         if entries
             .iter()
-            .any(|e| e.workflow == entry.workflow && e.seq == entry.seq)
+            .any(|(e, _)| e.workflow == entry.workflow && e.seq == entry.seq)
         {
             return Err(Error::duplicate(&entry));
         }
-        entries.push(entry);
+        entries.push((entry, Instant::now()));
         Ok(())
     }
 
+    async fn output(&self, workflow: WorkflowId) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .entries
+            .borrow()
+            .iter()
+            .find(|(e, _)| e.workflow == workflow && e.kind == Kind::Finish)
+            .map(|(e, _)| e.data.clone()))
+    }
+
+    async fn compact(&self, older_than: Duration) -> Result<u64, Error> {
+        Ok(self.delete(older_than, |e| e.kind != Kind::Step))
+    }
+
+    async fn forget(&self, older_than: Duration) -> Result<u64, Error> {
+        Ok(self.delete(older_than, |_| false))
+    }
+
     async fn unfinished(&self) -> Result<Vec<Vec<Entry>>, Error> {
-        Ok(group_unfinished(self.entries.borrow().clone()))
+        Ok(group_unfinished(self.entries()))
     }
 }
 

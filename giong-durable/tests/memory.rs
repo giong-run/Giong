@@ -119,3 +119,42 @@ fn a_second_start_or_a_second_execution_is_refused() {
         assert_eq!(e.code(), Code::Conflict);
     });
 }
+
+#[test]
+fn compaction_keeps_start_and_finish_and_forgetting_frees_the_id() {
+    use std::time::Duration;
+    giong::block_on(async {
+        let d = Durable::new(MemoryJournal::default());
+        let mut run = d.start(1, &()).await.unwrap();
+        run.step("a", || async { 1u64 }).await.unwrap();
+        run.step("b", || async { 2u64 }).await.unwrap();
+        run.finish(7u64).await.unwrap();
+        let mut open = d.start(2, &()).await.unwrap();
+        open.step("a", || async { 1u64 }).await.unwrap();
+        assert_eq!(d.output::<u64>(1).await.unwrap(), Some(7));
+        assert_eq!(d.output::<u64>(2).await.unwrap(), None);
+        // Too recent: nothing goes.
+        assert_eq!(
+            d.journal().compact(Duration::from_secs(60)).await.unwrap(),
+            0
+        );
+        assert_eq!(d.journal().compact(Duration::ZERO).await.unwrap(), 2);
+        assert_eq!(d.output::<u64>(1).await.unwrap(), Some(7));
+        assert_eq!(
+            d.start(1, &()).await.err().unwrap().code(),
+            Code::AlreadyStarted
+        );
+        assert_eq!(d.journal().forget(Duration::ZERO).await.unwrap(), 2);
+        assert_eq!(d.output::<u64>(1).await.unwrap(), None);
+        assert!(d.start(1, &()).await.is_ok(), "the id is free again");
+        // The unfinished workflow kept everything.
+        assert_eq!(
+            d.journal()
+                .entries()
+                .iter()
+                .filter(|e| e.workflow == 2)
+                .count(),
+            2
+        );
+    });
+}

@@ -124,3 +124,38 @@ fn a_duplicate_start_fails_alone_and_leaves_its_batch_written() {
         );
     });
 }
+
+#[test]
+fn compaction_and_forgetting_in_the_file() {
+    use giong_durable::Code;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    giong::block_on(async {
+        let d = Durable::new(SqliteJournal::open(&path).unwrap());
+        let ran = Cell::new(0);
+        let mut run = d.start(1, &1u64).await.unwrap();
+        let out = five_steps(&mut run, &ran).await;
+        run.finish(out).await.unwrap();
+        assert_eq!(
+            d.journal().compact(Duration::from_secs(60)).await.unwrap(),
+            0
+        );
+        giong::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            d.journal().compact(Duration::from_millis(1)).await.unwrap(),
+            5
+        );
+        assert_eq!(d.output::<u64>(1).await.unwrap(), Some(6));
+        assert_eq!(
+            d.start(1, &1u64).await.err().unwrap().code(),
+            Code::AlreadyStarted
+        );
+        assert_eq!(
+            d.journal().forget(Duration::from_millis(1)).await.unwrap(),
+            2
+        );
+        assert_eq!(d.output::<u64>(1).await.unwrap(), None);
+        d.start(1, &1u64).await.unwrap();
+    });
+}

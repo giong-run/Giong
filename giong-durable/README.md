@@ -59,6 +59,15 @@ commits the batch and wakes every task waiting on it. While a commit is in fligh
 appends gather in the next batch, so batches grow with load and a lone workflow pays one
 commit per step.
 
+## Retention
+
+Finished workflows stay in the journal until the application removes them:
+`journal().compact(older_than)` deletes the step records of workflows finished more than
+`older_than` ago and keeps their start and finish, so a second start of the id is still
+refused and `Durable::output(id)` still returns the output; `journal().forget(older_than)`
+deletes them entirely, freeing the ids. Each journal stamps records with its database's
+clock (`at`, milliseconds) and indexes finish records by it.
+
 ## Rules a workflow follows
 
 - The choice of steps depends only on the input and on earlier steps' values. On replay,
@@ -86,7 +95,6 @@ commit per step.
 
 ## Known limits of the prototype
 
-- Finished workflows stay in the journal (no compaction or retention yet).
 - Workflow code upgrades for in-flight workflows have no versioning beyond step names.
 - Steps are explicit (`run.step`). Journaling below the step level, from giong's own I/O
   completions through the record/replay hooks, is the follow-up this prototype prepares.

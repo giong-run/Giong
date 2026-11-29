@@ -14,7 +14,9 @@ use std::rc::Rc;
 use giong_postgres::{Pool, Transaction};
 
 use crate::group::{Backend, GroupCommit, GroupStats};
-use crate::{name_hash, Code, Entry, Error, Journal, Kind, Run, Value};
+use std::time::Duration;
+
+use crate::{name_hash, Code, Entry, Error, Journal, Kind, Run, Value, WorkflowId};
 
 /// The table the journal lives in.
 pub const TABLE: &str = "giong_durable_journal";
@@ -41,8 +43,12 @@ impl PgJournal {
                  kind SMALLINT NOT NULL,
                  name INT NOT NULL,
                  data BYTEA NOT NULL,
+                 at BIGINT NOT NULL DEFAULT (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
                  PRIMARY KEY (workflow, seq)
-             )"
+             );
+             ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS
+                 at BIGINT NOT NULL DEFAULT (extract(epoch FROM clock_timestamp()) * 1000)::bigint;
+             CREATE INDEX IF NOT EXISTS {TABLE}_finished ON {TABLE} (at) WHERE kind = 2"
         ))
         .await
         .map_err(Error::journal)
@@ -114,7 +120,56 @@ fn key(r: &giong_postgres::Row) -> Result<(i64, i32), Error> {
     ))
 }
 
+/// The workflows finished before `$1` milliseconds ago.
+fn finished_before() -> String {
+    format!(
+        "SELECT workflow FROM {TABLE} WHERE kind = 2 \
+         AND at < (extract(epoch FROM clock_timestamp()) * 1000)::bigint - $1"
+    )
+}
+
 impl Journal for PgJournal {
+    async fn output(&self, workflow: WorkflowId) -> Result<Option<Vec<u8>>, Error> {
+        let row = self
+            .pool()
+            .query_opt(
+                &format!("SELECT data FROM {TABLE} WHERE workflow = $1 AND kind = 2"),
+                &[&(workflow as i64)],
+            )
+            .await
+            .map_err(Error::journal)?;
+        row.map(|r| r.get::<Vec<u8>>(0).map_err(Error::journal))
+            .transpose()
+    }
+
+    async fn compact(&self, older_than: Duration) -> Result<u64, Error> {
+        let ms = older_than.as_millis() as i64;
+        self.pool()
+            .execute(
+                &format!(
+                    "DELETE FROM {TABLE} WHERE kind = 1 AND workflow IN ({})",
+                    finished_before()
+                ),
+                &[&ms],
+            )
+            .await
+            .map_err(Error::journal)
+    }
+
+    async fn forget(&self, older_than: Duration) -> Result<u64, Error> {
+        let ms = older_than.as_millis() as i64;
+        self.pool()
+            .execute(
+                &format!(
+                    "DELETE FROM {TABLE} WHERE workflow IN ({})",
+                    finished_before()
+                ),
+                &[&ms],
+            )
+            .await
+            .map_err(Error::journal)
+    }
+
     async fn append(&self, entry: Entry) -> Result<(), Error> {
         self.gc.append(entry).await
     }

@@ -305,3 +305,46 @@ fn duplicates_and_concurrent_executions_are_refused() {
         );
     });
 }
+
+#[test]
+fn compaction_and_forgetting_in_postgres() {
+    use std::time::Duration;
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_retention").await;
+        // An existing table without the `at` column gains it.
+        PgJournal::migrate(&p).await.unwrap();
+        let d = Durable::new(PgJournal::new(p.clone()));
+        let mut run = d.start(1, &1u64).await.unwrap();
+        for s in ["a", "b", "c"] {
+            run.step(s, || async { 1u64 }).await.unwrap();
+        }
+        run.finish(9u64).await.unwrap();
+        let mut open = d.start(2, &2u64).await.unwrap();
+        open.step("a", || async { 1u64 }).await.unwrap();
+        assert_eq!(
+            d.journal().compact(Duration::from_secs(60)).await.unwrap(),
+            0
+        );
+        giong::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            d.journal().compact(Duration::from_millis(1)).await.unwrap(),
+            3
+        );
+        assert_eq!(d.output::<u64>(1).await.unwrap(), Some(9));
+        assert_eq!(
+            d.start(1, &1u64).await.err().unwrap().code(),
+            Code::AlreadyStarted
+        );
+        assert_eq!(
+            d.journal().forget(Duration::from_millis(1)).await.unwrap(),
+            2
+        );
+        assert_eq!(d.output::<u64>(1).await.unwrap(), None);
+        assert_eq!(
+            d.recover().await.unwrap().len(),
+            1,
+            "workflow 2 is untouched"
+        );
+    });
+}
