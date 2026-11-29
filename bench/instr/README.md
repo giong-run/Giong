@@ -52,22 +52,22 @@ instructions per request.
 | `tcp-echo` | 64 bytes to an echo task and back over TCP | 3,196 | 4,134 |
 | `udp-echo` | a 64-byte datagram to an echo task and back | 3,712 | 4,454 |
 | `file-read` | read 4 KiB at an offset of an open file (page cache) | 190 | 242 |
-| `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,496 | 7,317 |
-| `http1-client` | giong-http client and server, HTTP/1.1 | 18,057 | 19,067 |
-| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 27,208 | 28,245 |
-| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 216,483 | 217,743 |
-| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 28,943 | 29,934 |
+| `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,495 | 7,316 |
+| `http1-client` | giong-http client and server, HTTP/1.1 | 18,036 | 19,040 |
+| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 27,112 | 28,133 |
+| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 216,497 | 217,679 |
+| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 28,917 | 29,913 |
 | `web` | a giong-web router with a path parameter, raw client | 9,023 | 9,844 |
-| `redis-get` | giong-redis `GET` against a fake server | 7,181 | 7,826 |
+| `redis-get` | giong-redis `GET` against a fake server | 7,177 | 7,825 |
 | `postgres-query` | giong-postgres query, one parameter, one row, fake server | 9,542 | 10,368 |
 | `mysql-query` | giong-mysql query, one parameter, one row, fake server | 13,034 | 13,861 |
 
 A worker reads the clock once when it wakes up, and its timers fire by that reading in
 nanoseconds instead of a second read turned into an `Instant`; a turn that ends in the
 millisecond of the last check skips the timer wheel (`changelog.d/perf-turn-clock.md`):
-`redis-get` 7,746 to 7,181 on io_uring (−7.3%) and 8,391 to 7,826 on epoll (−6.7%), `http1`
-−5.0% and −4.4%, `web` −3.6% and −3.3%, `http1-client` −1.6% and −1.4%, `h2` −1.2%, `https`
-−0.9%; the cases with no timer armed are unchanged
+`redis-get` 7,746 to 7,177 on io_uring (−7.3%) and 8,391 to 7,825 on epoll (−6.7%), `http1`
+−5.0% and −4.4%, `web` −3.6% and −3.4%, `http1-client` −1.7% and −1.6%, `h2` −1.6%, `https`
+−1.0%, `h2-streams` −0.2%; the cases with no timer armed are unchanged
 ([`bench/results/turn-clock/`](../results/turn-clock/README.md)).
 
 A TLS receive on an established connection stopped holding room for the handshake's sends,

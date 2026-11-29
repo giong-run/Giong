@@ -22,7 +22,14 @@ Now:
 - the reading that ends a sleep (3., which the pulse takes anyway) is the clock of the turn
   that follows: the timers fire by it, and 4. is gone;
 - the turn's `Instant` (for `Sleep`, giong-http's `Alarm` and `Date`) is made from that
-  reading when first asked for, an addition instead of a clock read;
+  reading when first asked for, an addition instead of a clock read. A `Sleep` polled for
+  the first time, or within a tick of its deadline, still reads a real `Instant::now`
+  (`Worker::refresh_clock`): a made `Instant` lags the real time by the moment between the
+  wheel's two start readings, and a zero timeout, whose deadline is an `Instant::now` taken
+  earlier in the turn, must have passed by it. Windows CI caught that with the first
+  version of this change (`a_zero_timeout_late_in_a_long_turn_ends_at_once`: on Windows the
+  first `clock_ns` reading starts its epoch, a long gap); the timers still fire by the
+  nanosecond reading, which is no later than that `Instant`;
 - a turn that ends in the millisecond of the last check, with nothing on the due list due,
   returns before looking at the levels (exact: every timer in a level is due at a tick after
   the one the wheel has reached).
@@ -42,13 +49,13 @@ VM (Intel Xeon 6975P-C, Linux 6.18, rustc 1.97.0, valgrind 3.22.0). Output:
 
 | case | io_uring, main | change | | epoll, main | change | |
 |---|---:|---:|---:|---:|---:|---:|
-| `http1` | 6,836.4 | 6,496.0 | −5.0% | 7,652.5 | 7,316.5 | −4.4% |
-| `web` | 9,358.2 | 9,023.1 | −3.6% | 10,184.5 | 9,844.0 | −3.3% |
-| `redis-get` | 7,746.1 | 7,180.7 | −7.3% | 8,390.8 | 7,826.3 | −6.7% |
-| `h2` | 27,548.8 | 27,207.6 | −1.2% | 28,580.8 | 28,244.9 | −1.2% |
-| `http1-client` | 18,341.4 | 18,056.8 | −1.6% | 19,343.5 | 19,066.8 | −1.4% |
-| `https` | 29,205.9 | 28,942.5 | −0.9% | 30,205.8 | 29,933.5 | −0.9% |
-| `h2-streams` | 216,945.0 | 216,910.5 | −0.02% | 218,106.5 | 217,995.2 | −0.05% |
+| `http1` | 6,836.4 | 6,495.4 | −5.0% | 7,652.5 | 7,316.2 | −4.4% |
+| `web` | 9,358.2 | 9,022.5 | −3.6% | 10,184.5 | 9,843.6 | −3.3% |
+| `redis-get` | 7,746.1 | 7,176.7 | −7.3% | 8,390.8 | 7,825.0 | −6.7% |
+| `h2` | 27,548.8 | 27,112.3 | −1.6% | 28,580.8 | 28,132.5 | −1.6% |
+| `http1-client` | 18,341.4 | 18,036.1 | −1.7% | 19,343.5 | 19,039.7 | −1.6% |
+| `https` | 29,205.9 | 28,917.2 | −1.0% | 30,205.8 | 29,913.3 | −1.0% |
+| `h2-streams` | 216,945.0 | 216,497.1 | −0.2% | 218,106.5 | 217,678.7 | −0.2% |
 
 Every other instruction row (`spawn`, `yield`, `oneshot`, `channel`, `timeout`, `tcp-echo`,
 `udp-echo`, `file-read`, `postgres-query`, `mysql-query`) is the same count to the decimal on

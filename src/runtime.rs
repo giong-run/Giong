@@ -1304,10 +1304,16 @@ impl Worker {
     }
 
     /// Reads the clock again and keeps the new time for the rest of the turn.
+    /// A real `Instant::now`, not one made from a nanosecond reading: a
+    /// deadline taken from `Instant::now` earlier in the turn (a zero
+    /// timeout) must have passed by it, and a made one lags the real time by
+    /// the moment between the wheel's two start readings. The timers keep
+    /// firing by the turn's nanosecond reading, which is no later.
     pub(crate) fn refresh_clock(&self) -> Instant {
-        let ns = crate::observe::clock_ns();
-        self.now_ns.set(ns);
-        self.instant_at(ns)
+        let ns = self.clock_ns();
+        let now = Instant::now();
+        self.now.set((ns, now));
+        now
     }
 
     /// Wakes the tasks whose timers expired. Called on every turn, usually
