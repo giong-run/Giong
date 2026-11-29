@@ -1,0 +1,4 @@
+io_uring  http1-browser    instructions       21096.8
+io_uring  http1-browser    allocations            0.0
+epoll     http1-browser    instructions       21873.1
+epoll     http1-browser    allocations            0.0

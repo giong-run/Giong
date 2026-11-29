@@ -194,6 +194,11 @@
 # -6.7%, http1-client -1.7% and -1.6%, h2 -1.6%, https -1.0%, h2-streams
 # -0.2%; every other row the same count to the decimal, allocations and heap
 # rows unchanged.
+# http1-browser (new) and the instruction rows of http1, http1-client, h2,
+# h2-streams, https and web: scripts/instr.py measure, 3 rounds, on a 4-vCPU
+# cloud VM (Linux 6.18, the same rustc) with heads scanned eight bytes at a time
+# (changelog.d/perf-header-scan.md, bench/results/header-scan/); the other rows
+# matched main b123975 there.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1083.4,1
 io_uring,spawn,allocations,0.000,1
@@ -211,17 +216,19 @@ io_uring,udp-echo,instructions,3720.4,1
 io_uring,udp-echo,allocations,1.000,1
 io_uring,file-read,instructions,190.2,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6495.4,1
+io_uring,http1,instructions,6418.6,1
 io_uring,http1,allocations,0.000,1
-io_uring,http1-client,instructions,18036.1,1
+io_uring,http1-browser,instructions,13958.0,1
+io_uring,http1-browser,allocations,0.000,1
+io_uring,http1-client,instructions,16984.8,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,27112.3,1
+io_uring,h2,instructions,26685.4,1
 io_uring,h2,allocations,13.001,1
-io_uring,h2-streams,instructions,216497.1,0.5
+io_uring,h2-streams,instructions,212276.1,0.5
 io_uring,h2-streams,allocations,130.004,0.5
-io_uring,https,instructions,28917.2,1
+io_uring,https,instructions,27863.7,1
 io_uring,https,allocations,12.035,1
-io_uring,web,instructions,9022.5,1
+io_uring,web,instructions,8917.2,1
 io_uring,web,allocations,2.000,1
 io_uring,redis-get,instructions,7176.7,1
 io_uring,redis-get,allocations,2.000,1
@@ -257,17 +264,19 @@ epoll,udp-echo,instructions,4440.6,1
 epoll,udp-echo,allocations,1.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
-epoll,http1,instructions,7316.2,1
+epoll,http1,instructions,7238.4,1
 epoll,http1,allocations,0.000,1
-epoll,http1-client,instructions,19039.7,1
+epoll,http1-browser,instructions,14737.3,1
+epoll,http1-browser,allocations,0.000,1
+epoll,http1-client,instructions,17987.9,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,28132.5,1
+epoll,h2,instructions,27716.3,1
 epoll,h2,allocations,13.000,1
-epoll,h2-streams,instructions,217678.7,0.5
+epoll,h2-streams,instructions,213343.6,0.5
 epoll,h2-streams,allocations,130.004,0.5
-epoll,https,instructions,29913.3,1
+epoll,https,instructions,28848.2,1
 epoll,https,allocations,12.000,1
-epoll,web,instructions,9843.6,1
+epoll,web,instructions,9740.0,1
 epoll,web,allocations,2.000,1
 epoll,redis-get,instructions,7825.0,1
 epoll,redis-get,allocations,2.000,1
