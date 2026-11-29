@@ -382,11 +382,17 @@ impl<T: Send + 'static> RemoteJoinHandle<T> {
             }),
         });
         let guard = RemoteGuard(state.clone());
+        // The task runs under the capability grant of the work that started
+        // it, on whichever worker it lands.
+        #[cfg(feature = "unstable-grants")]
+        let grant = crate::grant::current_node();
         let job = Box::new(move || {
             let guard = guard;
             if guard.0.aborted.load(Ordering::Acquire) {
                 return;
             }
+            #[cfg(feature = "unstable-grants")]
+            let _grant = grant.as_ref().map(crate::grant::enter);
             match panic::catch_unwind(AssertUnwindSafe(f)) {
                 Ok(fut) => drop(runtime::with_worker(|w| {
                     w.spawn_local(RemoteTask::new(fut, guard), location)
@@ -649,6 +655,40 @@ fn charged(
     unsafe { TaskBox::new(Charged { task, charge }).unsize(|p| p as *mut Shared<dyn Runnable>) }
 }
 
+/// A task spawned under a capability grant: polled with the grant chain of
+/// the task that spawned it in force (see [`crate::grant`]).
+#[cfg(feature = "unstable-grants")]
+struct Granted {
+    task: TaskBox<dyn Runnable>,
+    node: std::sync::Arc<crate::grant::Node>,
+}
+
+#[cfg(feature = "unstable-grants")]
+impl Runnable for Granted {
+    fn run(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let _in = crate::grant::enter(&self.node);
+        self.task.run(cx)
+    }
+
+    fn cancel(&self) {
+        self.task.cancel();
+    }
+}
+
+/// `task` wrapped so that its polls run under the grant chain in force.
+#[cfg(feature = "unstable-grants")]
+#[cold]
+#[inline(never)]
+fn granted(task: TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable> {
+    match crate::grant::current_node() {
+        // SAFETY: the cast only unsizes.
+        Some(node) => unsafe {
+            TaskBox::new(Granted { task, node }).unsize(|p| p as *mut Shared<dyn Runnable>)
+        },
+        None => task,
+    }
+}
+
 impl Worker {
     pub(crate) fn spawn_local<F>(&self, fut: F, location: Location) -> JoinHandle<F::Output>
     where
@@ -659,6 +699,15 @@ impl Worker {
         // out of line without the future's type, so that a spawn outside
         // budgets pays one test and no copy.
         self.spawn_wrapped(fut, location, |task| {
+            // A task started under a capability grant runs under it too: a
+            // grant a plain spawn could leave would hold nothing. Wrapped
+            // the same way as a budget's task, without the future's type.
+            #[cfg(feature = "unstable-grants")]
+            let task = if crate::grant::active() {
+                granted(task)
+            } else {
+                task
+            };
             let budget = self.budget.get();
             if budget.is_null() {
                 task

@@ -1,0 +1,499 @@
+//! Capability grants on task scopes (`unstable-grants`): each effect allowed
+//! and refused, narrowing, inheritance into spawned tasks, DNS rebinding,
+//! symbolic links out of a granted directory, secrets, audit mode.
+#![cfg(feature = "unstable-grants")]
+
+use std::io;
+#[cfg(unix)]
+use std::path::PathBuf;
+
+use giong::error::{self, Code};
+use giong::grant::{self, Access, Grant, Secret, Verdict};
+use giong::net::{TcpListener, TcpStream, UdpSocket};
+use giong::task::{Scope, TaskGroup};
+
+fn code(e: &io::Error) -> Option<Code> {
+    error::code(e)
+}
+
+fn expect_denied<T: std::fmt::Debug>(r: io::Result<T>, code_wanted: Code) -> io::Error {
+    let e = r.expect_err("the grant should have refused this");
+    assert_eq!(code(&e), Some(code_wanted), "{e}");
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    e
+}
+
+/// A listener on loopback and its port.
+fn listener() -> (TcpListener, u16) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    (l, port)
+}
+
+/// A fresh directory under the system's temporary directory.
+#[cfg(unix)]
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("giong-grant-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(dir).unwrap()
+}
+
+#[test]
+fn connect_by_name_and_by_address() {
+    giong::block_on(async {
+        let (l, port) = listener();
+        let accept = giong::spawn(async move {
+            for _ in 0..2 {
+                drop(l.accept().await.unwrap());
+            }
+        });
+        let by_name = Grant::builder("by-name")
+            .connect(&format!("localhost:{port}"))
+            .build()
+            .unwrap();
+        Scope::new()
+            .grant(by_name.clone())
+            .run(async {
+                TcpStream::connect(("localhost", port)).await?;
+                // Another port of the same host is not granted.
+                let other = TcpStream::connect(("localhost", port.wrapping_add(1))).await;
+                expect_denied(other, Code::GrantDenied);
+                // An address no rule names, and that no granted name
+                // resolved to for this port.
+                let e = expect_denied(
+                    TcpStream::connect("10.255.255.1:80").await,
+                    Code::GrantDenied,
+                );
+                assert!(e.to_string().contains("by-name"), "{e}");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let by_net = Grant::builder("by-net")
+            .connect_net("127.0.0.0/8", Some(port))
+            .build()
+            .unwrap();
+        Scope::new()
+            .grant(by_net)
+            .run(async {
+                TcpStream::connect(("127.0.0.1", port)).await?;
+                expect_denied(
+                    TcpStream::connect(("localhost", port)).await,
+                    Code::GrantDenied,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        accept.await.unwrap();
+    });
+}
+
+#[test]
+fn nothing_is_checked_without_a_grant() {
+    giong::block_on(async {
+        let (l, port) = listener();
+        let accept = giong::spawn(async move { drop(l.accept().await.unwrap()) });
+        assert!(grant::current().is_none());
+        TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        accept.await.unwrap();
+    });
+}
+
+#[test]
+fn a_granted_name_cannot_rebind_to_loopback() {
+    giong::block_on(async {
+        // Names under .localhost resolve to loopback (RFC 6761), as a
+        // rebound name would.
+        let g = Grant::builder("rebind")
+            .connect("app.localhost:*")
+            .build()
+            .unwrap();
+        Scope::new()
+            .grant(g)
+            .run(async {
+                let e = expect_denied(
+                    giong::net::lookup_host("app.localhost:80").await,
+                    Code::GrantDenied,
+                );
+                assert!(e.to_string().contains("rebinding"), "{e}");
+                expect_denied(
+                    TcpStream::connect("app.localhost:80").await,
+                    Code::GrantDenied,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn an_inner_grant_only_narrows() {
+    giong::block_on(async {
+        let (l, a) = listener();
+        let (_l2, b) = listener();
+        let accept = giong::spawn(async move { drop(l.accept().await.unwrap()) });
+        let outer = Grant::builder("outer")
+            .connect_net("127.0.0.1", Some(a))
+            .connect_net("127.0.0.1", Some(b))
+            .build()
+            .unwrap();
+        let inner = Grant::builder("inner")
+            .connect_net("127.0.0.1", Some(a))
+            .connect_net("127.0.0.1", Some(9))
+            .build()
+            .unwrap();
+        Scope::new()
+            .grant(outer)
+            .run(async {
+                Scope::new()
+                    .grant(inner)
+                    .run(async {
+                        TcpStream::connect(("127.0.0.1", a)).await?;
+                        // The outer grant allows b, the inner one does not.
+                        let e = expect_denied(
+                            TcpStream::connect(("127.0.0.1", b)).await,
+                            Code::GrantDenied,
+                        );
+                        assert!(e.to_string().contains("\"inner\""), "{e}");
+                        // The inner grant allows 9, the outer one does not.
+                        let e = expect_denied(
+                            TcpStream::connect(("127.0.0.1", 9)).await,
+                            Code::GrantDenied,
+                        );
+                        assert!(e.to_string().contains("\"outer\""), "{e}");
+                        Ok(())
+                    })
+                    .await
+            })
+            .await
+            .unwrap();
+        accept.await.unwrap();
+    });
+}
+
+#[test]
+fn spawned_tasks_and_task_groups_inherit_the_grant() {
+    giong::block_on(async {
+        let none = Grant::builder("none").build().unwrap();
+        Scope::new()
+            .grant(none)
+            .run(async {
+                // A plain spawn cannot leave the grant.
+                let spawned = giong::spawn(async { TcpStream::connect("127.0.0.1:9").await });
+                expect_denied(spawned.await.unwrap(), Code::GrantDenied);
+                let mut group = TaskGroup::new();
+                group.spawn(async { TcpStream::connect("127.0.0.1:9").await.map(drop) });
+                expect_denied(group.join_next().await.unwrap().unwrap(), Code::GrantDenied);
+                // Nor can a task spawned by a spawned task.
+                let nested = giong::spawn(async {
+                    giong::spawn(async { TcpStream::connect("127.0.0.1:9").await })
+                        .await
+                        .unwrap()
+                });
+                expect_denied(nested.await.unwrap(), Code::GrantDenied);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Outside the scope, nothing is inherited any more.
+        assert!(grant::current().is_none());
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn an_aborted_task_under_a_grant_leaves_nothing_behind() {
+    giong::block_on(async {
+        let before = giong::observe::worker_stats();
+        let none = Grant::builder("none").build().unwrap();
+        Scope::new()
+            .grant(none)
+            .run(async {
+                // Parked on a read that never completes, then aborted.
+                let (a, _b) = giong::net::UnixStream::pair()?;
+                let task = giong::spawn(async move {
+                    let mut buf = vec![0u8; 16];
+                    a.read(std::mem::take(&mut buf)).await.0.map(drop)
+                });
+                giong::time::sleep(std::time::Duration::from_millis(10)).await;
+                task.abort();
+                assert!(task.await.is_err());
+                Ok::<_, std::io::Error>(())
+            })
+            .await
+            .unwrap();
+        giong::time::sleep(std::time::Duration::from_millis(10)).await;
+        let after = giong::observe::worker_stats();
+        assert_eq!(after.tasks, before.tasks);
+        assert_eq!(after.tracked_ops, before.tracked_ops);
+        assert!(grant::current().is_none());
+    });
+}
+
+#[test]
+fn tasks_sent_to_another_worker_inherit_the_grant() {
+    giong::Builder::new()
+        .workers(2)
+        .build()
+        .unwrap()
+        .run(|worker| async move {
+            if worker != 0 {
+                giong::shutdown_signal().await;
+                return;
+            }
+            let handle = giong::handle();
+            let none = Grant::builder("none").build().unwrap();
+            let h = handle.clone();
+            Scope::new()
+                .grant(none)
+                .run(async move {
+                    let remote = h.spawn_on(1, || async {
+                        let refused = TcpStream::connect("127.0.0.1:9").await;
+                        error::code(&refused.unwrap_err())
+                    });
+                    assert_eq!(remote.await.unwrap(), Some(Code::GrantDenied));
+                    Ok::<_, io::Error>(())
+                })
+                .await
+                .unwrap();
+            handle.shutdown();
+        })
+        .unwrap();
+}
+
+#[test]
+fn listening_needs_a_rule() {
+    giong::block_on(async {
+        let g = Grant::builder("listen")
+            .listen("127.0.0.1:*")
+            .build()
+            .unwrap();
+        let none = Grant::builder("none").build().unwrap();
+        Scope::new()
+            .grant(none)
+            .run(async {
+                expect_denied(TcpListener::bind("127.0.0.1:0"), Code::GrantDenied);
+                expect_denied(UdpSocket::bind("127.0.0.1:5353"), Code::GrantDenied);
+                // A UDP socket on port 0 only sends: its sends are checked.
+                let udp = UdpSocket::bind("127.0.0.1:0")?;
+                let (res, _) = udp.send_to(vec![1u8], "127.0.0.1:9".parse().unwrap()).await;
+                expect_denied(res, Code::GrantDenied);
+                expect_denied(udp.connect("127.0.0.1:9"), Code::GrantDenied);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        Scope::new()
+            .grant(g)
+            .run(async {
+                TcpListener::bind("127.0.0.1:0")?;
+                expect_denied(TcpListener::bind("[::1]:0"), Code::GrantDenied);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+}
+
+// giong::fs on Windows does not check grants yet (docs/design/capability-grants.md).
+#[cfg(unix)]
+#[test]
+fn files_beneath_a_granted_directory_only() {
+    let dir = scratch("files");
+    let outside = scratch("files-outside");
+    std::fs::write(dir.join("in.txt"), b"in").unwrap();
+    std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).unwrap();
+    std::fs::create_dir(dir.join("rw")).unwrap();
+    giong::block_on(async {
+        let g = Grant::builder("files")
+            .files(&dir, Access::ReadOnly)
+            .files(dir.join("rw"), Access::ReadWrite)
+            .build()
+            .unwrap();
+        let (dir, outside) = (dir.clone(), outside.clone());
+        Scope::new()
+            .grant(g)
+            .run(async {
+                assert_eq!(giong::fs::read(dir.join("in.txt")).await?, b"in");
+                // `..` that stays inside is fine; one that leaves is not.
+                assert_eq!(giong::fs::read(dir.join("rw/../in.txt")).await?, b"in");
+                expect_denied(
+                    giong::fs::read(dir.join("../files-outside/secret.txt")).await,
+                    Code::GrantDenied,
+                );
+                expect_denied(
+                    giong::fs::read(outside.join("secret.txt")).await,
+                    Code::GrantDenied,
+                );
+                // Read-only where granted read-only.
+                expect_denied(
+                    giong::fs::write(dir.join("new.txt"), &b"x"[..]).await,
+                    Code::GrantDenied,
+                );
+                giong::fs::write(dir.join("rw/new.txt"), &b"x"[..]).await?;
+                giong::fs::remove_file(dir.join("rw/new.txt")).await?;
+                expect_denied(
+                    giong::fs::remove_file(dir.join("in.txt")).await,
+                    Code::GrantDenied,
+                );
+                expect_denied(
+                    giong::fs::rename(dir.join("rw/x"), outside.join("x")).await,
+                    Code::GrantDenied,
+                );
+                // A link planted inside the granted tree that leads out of
+                // it: the kernel refuses it during the open (Linux).
+                #[cfg(target_os = "linux")]
+                expect_denied(
+                    giong::fs::read(dir.join("link.txt")).await,
+                    Code::GrantDenied,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn processes_need_a_rule() {
+    giong::block_on(async {
+        let none = Grant::builder("none").build().unwrap();
+        let run = Grant::builder("run").run("true").build().unwrap();
+        Scope::new()
+            .grant(none)
+            .run(async {
+                expect_denied(
+                    giong::process::Command::new("true").spawn().map(drop),
+                    Code::GrantDenied,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        Scope::new()
+            .grant(run)
+            .run(async {
+                let status = giong::process::Command::new("true").spawn()?.wait().await?;
+                assert!(status.success());
+                expect_denied(
+                    giong::process::Command::new("/bin/sh").spawn().map(drop),
+                    Code::GrantDenied,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn secrets_go_only_where_they_are_bound() {
+    giong::block_on(async {
+        let (l, port) = listener();
+        let accept = giong::spawn(async move {
+            for _ in 0..2 {
+                drop(l.accept().await.unwrap());
+            }
+        });
+        let key = Secret::new("KEY", b"hunter2".to_vec());
+        let other = Secret::new("OTHER", b"elsewhere".to_vec());
+        assert!(!format!("{key:?}").contains("hunter2"));
+        expect_denied(grant::secret("KEY"), Code::SecretDenied);
+        let g = Grant::builder("secrets")
+            .connect(&format!("localhost:{port}"))
+            .connect_net("127.0.0.1", Some(port))
+            .secret(&key, &format!("localhost:{port}"))
+            .secret(&other, "api.example.com:443")
+            .build()
+            .unwrap();
+        Scope::new()
+            .grant(g)
+            .run(async {
+                let stream = TcpStream::connect(("localhost", port)).await?;
+                let key = grant::secret("KEY")?;
+                let seen = key.reveal_to(&stream, |b| b.to_vec())?;
+                assert_eq!(seen, b"hunter2");
+                // Bound elsewhere.
+                let other = grant::secret("OTHER")?;
+                expect_denied(other.reveal_to(&stream, |_| ()), Code::SecretDenied);
+                // Not in the grant at all.
+                expect_denied(grant::secret("NOPE"), Code::SecretDenied);
+                // A stream connected by address: where it goes is not known.
+                let by_addr = TcpStream::connect(("127.0.0.1", port)).await?;
+                expect_denied(key.reveal_to(&by_addr, |_| ()), Code::SecretDenied);
+                // An inner grant without the secret narrows it away.
+                let inner = Grant::builder("inner").build().unwrap();
+                Scope::new()
+                    .grant(inner)
+                    .run(async {
+                        expect_denied(grant::secret("KEY"), Code::SecretDenied);
+                        Ok::<_, io::Error>(())
+                    })
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        accept.await.unwrap();
+    });
+}
+
+#[test]
+fn audit_mode_refuses_nothing_and_journals_it() {
+    giong::block_on(async {
+        let (l, port) = listener();
+        let accept = giong::spawn(async move { drop(l.accept().await.unwrap()) });
+        let g = Grant::builder("audit-journal").audit().build().unwrap();
+        assert!(g.is_audit());
+        let strict = Grant::builder("strict-journal").build().unwrap();
+        Scope::new()
+            .grant(g)
+            .run(async {
+                TcpStream::connect(("127.0.0.1", port)).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        Scope::new()
+            .grant(strict)
+            .run(async {
+                expect_denied(
+                    TcpStream::connect(("127.0.0.1", port)).await,
+                    Code::GrantDenied,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let decisions = grant::decisions();
+        let target = format!("127.0.0.1:{port}");
+        assert!(decisions.iter().any(|d| d.grant == "audit-journal"
+            && d.target == target
+            && d.verdict == Verdict::Audited));
+        assert!(decisions.iter().any(|d| d.grant == "strict-journal"
+            && d.target == target
+            && d.verdict == Verdict::Refused));
+        accept.await.unwrap();
+    });
+}
+
+#[test]
+fn bad_rules_fail_to_build() {
+    for g in [
+        Grant::builder("x").connect("no-port.example.com"),
+        Grant::builder("x").connect("bad host:1"),
+        Grant::builder("x").connect_net("10.0.0.0/40", None),
+        Grant::builder("x").listen("example.com:80"),
+        Grant::builder("x").files("/does/not/exist/giong", Access::ReadOnly),
+    ] {
+        let e = g.build().unwrap_err();
+        assert_eq!(code(&e), Some(Code::InvalidConfig), "{e}");
+    }
+}

@@ -112,6 +112,8 @@ pub mod fs;
 #[cfg(windows)]
 #[path = "fs/windows.rs"]
 pub mod fs;
+#[cfg(feature = "unstable-grants")]
+pub mod grant;
 #[cfg(target_os = "linux")]
 pub mod ipc;
 pub mod lane;

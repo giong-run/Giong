@@ -84,6 +84,9 @@ pub struct Scope<'env, E: 'env = io::Error> {
     children: RefCell<Slab<Child<'env>>>,
     deadline: Option<Instant>,
     running: Cell<bool>,
+    /// The capability grant the scope's work runs under (`unstable-grants`).
+    #[cfg(feature = "unstable-grants")]
+    grant: Option<crate::grant::Grant>,
 }
 
 struct Child<'env> {
@@ -172,7 +175,19 @@ impl<'env, E: 'env> Scope<'env, E> {
             children: RefCell::new(Slab::new()),
             deadline,
             running: Cell::new(false),
+            #[cfg(feature = "unstable-grants")]
+            grant: None,
         }
+    }
+
+    /// Runs the scope's work under `grant`: its body, its children, every
+    /// task they start and every library they call can only have the
+    /// effects the grant allows, and those every grant around it allows
+    /// (see [`giong::grant`](crate::grant)). `unstable-grants`.
+    #[cfg(feature = "unstable-grants")]
+    pub fn grant(mut self, grant: crate::grant::Grant) -> Self {
+        self.grant = Some(grant);
+        self
     }
 
     fn shared(&self) -> &Rc<Shared<E>> {
@@ -262,6 +277,8 @@ impl<'env, E: 'env> Scope<'env, E> {
             timer: None,
             armed: None,
             kernel: None,
+            #[cfg(feature = "unstable-grants")]
+            grant: None,
             started: false,
             body_solo: false,
             woken: Vec::new(),
@@ -397,6 +414,9 @@ pub struct Run<'s, 'env, E: 'env, T, B> {
     timer: Option<Sleep>,
     armed: Option<Waker>,
     kernel: Option<DeadlineAt>,
+    /// The scope's grant on top of the chain in force at the first poll.
+    #[cfg(feature = "unstable-grants")]
+    grant: Option<Arc<crate::grant::Node>>,
     started: bool,
     /// The body was last polled with the run's own waker, as it is while
     /// the scope has no children: it is then polled at every poll of the
@@ -461,6 +481,14 @@ where
             let _deadline = scope.deadline.map(|at| {
                 context::enter_deadline(*this.kernel.get_or_insert_with(|| DeadlineAt::new(at)))
             });
+            #[cfg(feature = "unstable-grants")]
+            let _grant = match &scope.grant {
+                Some(g) => Some(crate::grant::enter(
+                    this.grant
+                        .get_or_insert_with(|| crate::grant::Node::push(g.clone())),
+                )),
+                None => None,
+            };
             let had_shared = scope.shared.get().is_some();
             if let Some(shared) = scope.shared.get() {
                 shared.flags.ready.set_parent(cx.waker());

@@ -204,6 +204,10 @@ pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> io::Result<Vec<SocketAddr
     match addr.target()? {
         Target::Resolved(addrs) => Ok(addrs),
         Target::Host(host, port) => {
+            #[cfg(feature = "unstable-grants")]
+            if crate::grant::active() {
+                return lookup_granted(host, port, true).await;
+            }
             let resolver = dns::system_resolver().await?;
             let ips = resolver.lookup_ip(host).await?;
             Ok(ips
@@ -212,6 +216,31 @@ pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> io::Result<Vec<SocketAddr
                 .collect())
         }
     }
+}
+
+/// [`lookup_host`] of a name under a capability grant: the name and port are
+/// checked first, the resolver's own queries run outside the grant (see
+/// `Resolver::lookup_ip_unchecked`), and the
+/// addresses go through `grant::admit_resolved` (special addresses, the
+/// resolution set).
+#[cfg(feature = "unstable-grants")]
+#[inline(never)]
+pub(crate) async fn lookup_granted(
+    host: &str,
+    port: u16,
+    keep_in_set: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    crate::grant::check(&crate::grant::Effect::Resolve {
+        host,
+        port: Some(port),
+    })?;
+    let resolver = dns::system_resolver().await?;
+    let ips = resolver.lookup_ip_unchecked(host).await?;
+    let ips = crate::grant::admit_resolved(host, Some(port), ips, keep_in_set)?;
+    Ok(ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
 }
 
 /// How long one connection attempt gets before the next address is tried
