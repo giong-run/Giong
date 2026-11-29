@@ -54,14 +54,21 @@ instructions per request.
 | `file-read` | read 4 KiB at an offset of an open file (page cache) | 190 | 242 |
 | `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,419 | 7,238 |
 | `http1-browser` | the same with a browser's request: 15 header fields, 767 bytes | 13,958 | 14,737 |
-| `http1-client` | giong-http client and server, HTTP/1.1 | 16,985 | 17,988 |
-| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 26,108 | 27,128 |
-| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 206,636 | 207,597 |
-| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 27,864 | 28,848 |
+| `http1-client` | giong-http client and server, HTTP/1.1 | 16,341 | 17,344 |
+| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 25,469 | 26,500 |
+| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 199,900 | 201,152 |
+| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 27,172 | 28,164 |
 | `web` | a giong-web router with a path parameter, raw client | 8,917 | 9,740 |
 | `redis-get` | giong-redis `GET` against a fake server | 7,177 | 7,825 |
 | `postgres-query` | giong-postgres query, one parameter, one row, fake server | 9,542 | 10,368 |
 | `mysql-query` | giong-mysql query, one parameter, one row, fake server | 13,034 | 13,861 |
+
+The giong-http client remembers the route of its last request, times idle connections by
+the worker's clock of the turn, and reads a URL's authority and host in one pass each
+(`changelog.d/perf-client-request.md`): `http1-client` 16,994 to 16,341 on io_uring
+(−3.8%) and 17,997 to 17,344 on epoll (−3.6%), `h2-streams` −3.3% and −3.1%, `https` −2.5%
+and −2.4%, `h2` −2.4% and −2.3%
+([`bench/results/client-request/`](../results/client-request/README.md)).
 
 The HTTP/2 header encoder finds the fixed names of every request and response
 (`:method`, `:scheme`, `:authority`, `:path`, `:status`, `date`, `content-length`) in the

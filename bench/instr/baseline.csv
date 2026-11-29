@@ -204,6 +204,12 @@
 # fixed names found when compiling (changelog.d/perf-hpack-encode.md,
 # bench/results/hpack-encode/): h2 -2.2% and -2.1%, h2-streams -2.6% and
 # -2.7%; every other row within 0.1%, allocations and heap rows unchanged.
+# The instruction rows of http1-client, h2, h2-streams and https: the same,
+# on top of that, with the client's last route remembered, idle times by the
+# turn's clock and one-pass URLs (changelog.d/perf-client-request.md,
+# bench/results/client-request/): http1-client -3.8% and -3.6%, h2-streams
+# -3.3% and -3.1%, https -2.5% and -2.4%, h2 -2.4% and -2.3%; every other row
+# within 0.1%, allocations and heap rows unchanged.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1083.4,1
 io_uring,spawn,allocations,0.000,1
@@ -225,13 +231,13 @@ io_uring,http1,instructions,6418.6,1
 io_uring,http1,allocations,0.000,1
 io_uring,http1-browser,instructions,13958.0,1
 io_uring,http1-browser,allocations,0.000,1
-io_uring,http1-client,instructions,16984.8,1
+io_uring,http1-client,instructions,16340.9,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,26107.8,1
+io_uring,h2,instructions,25468.7,1
 io_uring,h2,allocations,13.001,1
-io_uring,h2-streams,instructions,206635.7,0.5
+io_uring,h2-streams,instructions,199899.8,0.5
 io_uring,h2-streams,allocations,130.004,0.5
-io_uring,https,instructions,27863.7,1
+io_uring,https,instructions,27171.6,1
 io_uring,https,allocations,12.035,1
 io_uring,web,instructions,8917.2,1
 io_uring,web,allocations,2.000,1
@@ -273,13 +279,13 @@ epoll,http1,instructions,7238.4,1
 epoll,http1,allocations,0.000,1
 epoll,http1-browser,instructions,14737.3,1
 epoll,http1-browser,allocations,0.000,1
-epoll,http1-client,instructions,17987.9,1
+epoll,http1-client,instructions,17344.4,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,27127.7,1
+epoll,h2,instructions,26500.0,1
 epoll,h2,allocations,13.000,1
-epoll,h2-streams,instructions,207596.7,0.5
+epoll,h2-streams,instructions,201152.3,0.5
 epoll,h2-streams,allocations,130.004,0.5
-epoll,https,instructions,28848.2,1
+epoll,https,instructions,28163.9,1
 epoll,https,allocations,12.000,1
 epoll,web,instructions,9740.0,1
 epoll,web,allocations,2.000,1
