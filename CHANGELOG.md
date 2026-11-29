@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-29
+
 HTTP/3 is stable, and work can now be bounded in time and in what it may touch. giong-http's
 HTTP/3 keeps its API for the rest of 1.x under the `http3` feature (`unstable-http3` stays
 as an alias), and giong-quic joins the stability promise with a configuration that needs no
@@ -36,6 +38,164 @@ transfer with 21% less CPU; writing a new file on Windows is slower (64 MiB in 6
 of 22 ms); an idle HTTP/3 connection closes up to `shutdown_linger` later in a shutdown.
 giong-quic's `ServerConfig::new` and `ClientConfig::new` now need its `unstable-rustls`
 feature; no other stable API is removed or changed.
+
+### Added
+
+- **giong-quic**: `Connection::flushed` waits until the peer has acknowledged every stream this
+  side finished or reset, and `SendStream::acknowledged` until it has acknowledged one finished
+  stream. Closing a connection drops what is still unsent or unacknowledged on its streams, so a
+  side that closes after its last writes waits for one of these first.
+- **giong-quic**: `SendStream::stopped` waits for the peer to ask for no more data
+  (`STOP_SENDING`) and gives its code, so a sender with nothing to write yet learns it without
+  writing.
+- **giong-http**: the HTTP/3 client sends streamed request bodies (`RequestBuilder::streamed_body`)
+  with their trailer fields, full duplex: the response is read while the body is still being
+  written, and what is left of the body after the response head goes out from a task of its own.
+  A body the producer aborts resets the stream with `H3_REQUEST_CANCELLED`; a server that answers
+  without reading (STOP_SENDING with `H3_NO_ERROR`) gets no more of it and the producer is told;
+  a request rejected before anything of its body was taken is sent again. A response given up
+  before it ends (dropped, or the request timed out) cancels the rest of the body too. Such requests used to
+  be refused with prior knowledge and sent over TCP otherwise.
+- **giong-http**: `Server::serve_h3` schedules responses by RFC 9218 priorities: the urgency of
+  a request's `priority` header field, a PRIORITY_UPDATE frame from the client (buffered for up
+  to 64 requests not read yet), or the response's own `priority` field when the handler sets
+  one. More urgent responses are sent first; responses of equal urgency share the connection in
+  turn, so the incremental flag is accepted and not used. PRIORITY_UPDATE on a request stream,
+  or for a stream that is not a request stream, is the connection error RFC 9218 names. The
+  server's control stream goes ahead of every response. On a connection carrying four 1 MiB
+  responses over an 8 MB/s path, a fifth 1 MiB response asked for with `priority: u=0` arrives in
+  157 ms instead of 655 ms (−76%); the four others end 0.6% later. Cost: 73 instructions per
+  request (+0.12%). See `bench/results/h3-priorities/`.
+- **giong-quic**: `SendStream::set_priority` and `Connection::set_priority` (by stream ID): of
+  the streams with data to send, those with the highest priority go first.
+- **giong-http**: `Server::qpack_table_size` (feature `http3`) allows HTTP/3 clients a
+  QPACK dynamic table (RFC 9204), off by default. A client then sends a field it repeats (a
+  cookie, its `user-agent`, the `:authority`) once and refers to it after: with aioquic's
+  encoder, 50 requests carrying a 200-byte cookie took 1,168 bytes of field sections and encoder
+  stream instead of 12,350 (−90.5%), and the server spent 13% fewer instructions per request. A
+  connection holds at most the configured bytes of table, at most 16 requests may wait for
+  insertions, a request that gives up waiting is cancelled for the client's encoder, and a
+  client that leaves more than 16 KiB of acknowledgments unread has its connection closed
+  (`H3_EXCESSIVE_LOAD`).
+  Responses still use the static table alone.
+- **giong-http**: `ClientBuilder::qpack_table_size` (feature `http3`) does the same for
+  responses: an HTTP/3 server may fill a dynamic table of that size, off by default. Against an
+  aioquic server repeating `server`, `cache-control`, a 150-byte `set-cookie` and more, 100
+  response heads took 1,737 bytes instead of 23,391 (−92.6%), and the client spent 12% fewer
+  instructions per request. Requests still use the static table alone.
+- **giong-http**: the `h3_get` example, an HTTP/3 client for trying other servers.
+- **giong-http**: HTTP/3 is stable: the `http3` feature (`Server::serve_h3`, and with `client`
+  the client's `http3` and `http3_prior_knowledge`) keeps its API for the rest of 1.x, as the
+  rest of giong-http does. `unstable-http3`, its name before, stays as an alias.
+- **giong-quic**: joins the stability promise, with a configuration that needs no rustls types:
+  `ServerConfig::from_pem` and `with_single_cert`, `ClientConfig::with_root_pem` and
+  `with_roots`, and `alpn` on both. The re-exported `CertificateDer` and `PrivateKeyDer` come
+  from rustls-pki-types, which stays at 1.x.
+- **giong-tls**: `system_roots()`, the certificate authorities `TlsConnector::with_system_roots`
+  trusts, for other clients such as giong-quic's (`ClientConfig::with_roots`).
+- **giong**: `Builder::sandbox` and the `giong::sandbox` module, a sandbox that keeps io_uring.
+  Seccomp cannot see io_uring's operations, which is why container runtimes block io_uring
+  outright; giong restricts io_uring itself instead. Each worker's ring is created disabled,
+  limited to the operations giong submits (`IORING_REGISTER_RESTRICTIONS`), then enabled; on
+  Linux 7.0 every ring a covered thread creates later is limited the same way (per-task
+  restrictions, with `no_new_privs` set), and `FileAccess::ReadOnly` adds classic BPF filters
+  that refuse opens for writing in the kernel. Operations by path (`giong::fs`) are allowed as
+  far as `Sandbox::files(FileAccess)` says, `None` by default, and refused otherwise with
+  `GIONG-E0051` before the kernel is asked; the network and operations on open descriptors are
+  untouched. `Sandbox::require` fails start with `GIONG-E0050` where a layer is missing (it
+  needs Linux 7.0 for now), `Sandbox::best_effort` applies what the kernel has and says what it
+  could not, and `Sandbox::audit` refuses nothing and logs each operation it would refuse once,
+  as a JSON line. `giong::sandbox::report()` tells what a worker got; `GIONG_SANDBOX=none|
+  read-only|read-write` gives a best-effort sandbox to a runtime that has none. Off by default:
+  without it no operation pays anything. Seccomp, Landlock and dropping privileges are the next
+  layers.
+- **giong**: `giong::task`, structured concurrency. `Scope` runs futures that may borrow
+  local data as children of one call: none outlives `Scope::run`, and the first error
+  cancels the rest. `Scope::with_deadline` and `Scope::with_timeout` give a piece of work a
+  deadline that everything inside it obeys: on io_uring the operations that wait on a peer
+  (connect, one-off reads, waiting for a writable or readable descriptor) carry it into the
+  kernel as a linked timeout, so the kernel cancels them at the deadline even while the
+  worker is busy and data that arrives later stays in the socket; on the other drivers the
+  scope's timer ends them. `deadline()` and `remaining()` let libraries pass the time left
+  on. `TaskGroup` owns a changing set of tasks, gives results as they finish and aborts the
+  rest on drop; its tasks inherit the deadline and task-local values. `task_local!` declares
+  values every call inside a piece of work can read. New codes `GIONG-E0024` (deadline
+  passed), `GIONG-E0025` (scope cancelled), `GIONG-E0026` (a scope run twice at once);
+  `JoinError::DeadlineExceeded`; `IoUringFeature::LinkedDeadlines`
+  (`GIONG_IO_URING_OFF=linked-deadlines` turns it off). Code that uses none of it runs as
+  before: at most +0.3% instructions on the io_uring cases of `scripts/instr.py`, idle
+  memory unchanged. `giong::spawn` and `giong::time::timeout` are unchanged.
+
+### Changed
+
+- **giong-http**: an HTTP/3 connection now shuts down in two steps, as RFC 9114 (section 5.2)
+  recommends: a first GOAWAY that refuses nothing stops new requests, the requests the client
+  sent before it heard of it are still taken for `Server::shutdown_linger` (default 100 ms, at
+  least a round trip), and then the GOAWAY that names the first request refused. Before, those
+  requests got `H3_REQUEST_REJECTED` and had to be retried elsewhere. The cost, stated: an idle
+  HTTP/3 connection closes up to `shutdown_linger` later in a shutdown, as an idle HTTP/1.1
+  connection already did. `shutdown_linger(Duration::ZERO)` keeps the single GOAWAY.
+- **giong-quic**: `ServerConfig::new` and `ClientConfig::new`, which take rustls'
+  configurations, need the new `unstable-rustls` feature, as `giong-tls`'s `from_rustls` do:
+  rustls' types follow the rustls version giong-quic uses, which a minor release may raise.
+  Code that calls them adds `features = ["unstable-rustls"]` to its giong-quic dependency, or
+  moves to the constructors above.
+- **giong-http** (performance): an HTTP/1.1 connection's write timeout waits on the
+  connection's alarm, the one its reads wait on, instead of arming a timer of its own for
+  every write that has to wait (which every write does while a busy worker batches its sends)
+  and cancelling it; and `Request::method` and `Request::target` check their bytes as ASCII
+  instead of UTF-8. Under load on one worker (bench/giong-http's `/json`, 32 connections) the
+  server spends 3.8% fewer instructions per request: 5,381 instead of 5,593, of which timers
+  175 fewer and the two text checks 52 fewer. In `bench/instr`, giong-web's router takes 3.4%
+  fewer instructions per request (9,346 instead of 9,676 on io_uring), and an idle HTTP/1.1
+  connection 24 bytes less (1,080 bytes on io_uring). Method and raw data:
+  `bench/results/http-write-alarm/`.
+- **giong-quic** (performance): an endpoint's driver sends quinn-proto's datagrams from the
+  buffer they were built in, instead of copying each batch into another buffer; sends a batch
+  in its own turn when the socket has room, instead of spawning a task for every batch (only
+  a send that has to wait becomes a task); and waits for its connections' next deadline on
+  one alarm kept armed from one wait to the next, instead of a new timer every turn. A stream
+  round trip costs the server 7.4% fewer instructions (28,308 instead of 30,567; quinn 0.11
+  takes 29,354), and under load a request costs 21% fewer syscalls (0.48 instead of 0.61;
+  quinn 0.58). A 16 MiB answer costs 5.9% less CPU per KiB on a 4-vCPU VM; quinn's
+  zero-copy `write_chunk` still sends it with 21% less. HTTP/3 in giong-http runs on it.
+  Method and raw data: `bench/results/quic-send-path/`.
+
+### Fixed
+
+- **giong-http**: at the end of a shutdown, an HTTP/3 connection is closed only once the client
+  has acknowledged the last responses, for at most `write_timeout`. It was closed as soon as the
+  last handler returned, which dropped what QUIC had not sent yet: a 512 KiB response written
+  during a shutdown lost most of its bytes every time in a test, and a slow macOS runner lost a
+  small one ([#560](https://github.com/giong-run/Giong/issues/560)).
+- **giong**: `fs::OpenOptions::custom_flags` keeps `O_PATH` on musl. The access mode bits
+  were cleared with `O_ACCMODE`, which on musl also holds `O_PATH` (as `O_SEARCH`), so an
+  `O_PATH` open became an ordinary read-only open there: it needed read permission and gave a
+  descriptor that reads. Only `O_WRONLY` and `O_RDWR` are cleared now, on every C library.
+- **giong-quic**: `Endpoint::connect` returns the connection when the handshake finished,
+  even if the server closed it before the connecting task ran (a server that closes right
+  after accepting). It failed with `GIONG-E3602` as if the handshake had not finished, which
+  a client slowed by ThreadSanitizer hit in the test suite; the close now shows on the
+  connection's first use, as `Connection::handshake` already reported it.
+- **giong**: on Windows, a worker no longer stops for as long as the disk takes when a task
+  closes a file it wrote to or writes past the end of a file. `CloseHandle` on a written file
+  runs the file system's cleanup and the filter drivers' scans, and NTFS runs a write past
+  the data already written synchronously even on an overlapped handle; both ran on the
+  worker, and in CI either took up to 0.85 s, during which the worker served nothing else
+  (a cross-worker job waited 5 s, [#483](https://github.com/giong-run/Giong/issues/483)).
+  Both now run on a blocking thread. In a 60 s soak the longest worker stall went from
+  295-1192 ms to 18-100 ms, and the soak moved 20% more datagrams. Writing a new file is
+  slower: 64 MiB in 64 KiB writes took 60 ms instead of 22 ms on `windows-2022`. A write
+  inside the file, and the close of a file opened only for reading, stay on the worker.
+  Dropping a file that was written to now returns before the file is closed: until the
+  blocking thread has closed it, Windows may refuse to rename it, remove it or its directory,
+  or open it without sharing, so await `File::close` before that.
+- **giong-http**: the HTTP/3 client races a host's addresses as Happy Eyeballs does (RFC 8305):
+  the next address starts 250 ms after the previous one, or as soon as it fails, and the first
+  connection made wins. Before, each address got its share of the connect timeout in turn, so
+  `https://localhost` to a server listening on 127.0.0.1 waited 5 s on systems that resolve
+  `localhost` to ::1 first (Windows), and a host with one dead address of two waited half of
+  `connect_timeout` on every new connection.
 
 ## [1.5.7] - 2026-11-28
 
@@ -4247,7 +4407,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.5.7...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/giong-run/Giong/compare/v1.5.7...v1.6.0
 [1.5.7]: https://github.com/giong-run/Giong/compare/v1.5.6...v1.5.7
 [1.5.6]: https://github.com/giong-run/Giong/compare/v1.5.5...v1.5.6
 [1.5.5]: https://github.com/giong-run/Giong/compare/v1.5.4...v1.5.5
