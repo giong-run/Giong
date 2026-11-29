@@ -19,13 +19,13 @@ pub fn deadline() -> Option<Instant> {
 /// The time left until [`deadline`], or `None` without one. Zero once it
 /// has passed.
 pub fn remaining() -> Option<Duration> {
-    deadline().map(|at| at.saturating_duration_since(Instant::now()))
+    deadline().map(|at| at.saturating_duration_since(crate::record::now()))
 }
 
 /// `now + duration`, or a time 30 years away when that does not fit in an
 /// `Instant`.
 pub(crate) fn after(duration: Duration) -> Instant {
-    let now = Instant::now();
+    let now = crate::record::now();
     now.checked_add(duration)
         .unwrap_or_else(|| now + Duration::from_secs(86400 * 365 * 30))
 }

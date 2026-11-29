@@ -449,7 +449,7 @@ where
             }
         }
         if let Some(at) = scope.deadline {
-            if Instant::now() >= at {
+            if crate::record::now() >= at {
                 self.as_mut().finish();
                 return Poll::Ready(Err(E::from(Cancelled::deadline())));
             }

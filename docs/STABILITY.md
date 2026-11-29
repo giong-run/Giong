@@ -42,7 +42,8 @@ Ten published crates: `giong`, `giong-http`, `giong-tls`, `giong-postgres`,
   `--cfg fuzzing`. They are public only so that the crates of this workspace can reach
   each other; they may change or go in any release. cargo-semver-checks ignores them too.
 - **Features named `unstable-*`**, such as the `unstable-rustls` features of `giong-tls` and
-  `giong-quic`, which expose rustls' own types. Their items follow the version of the
+  `giong-quic`, which expose rustls' own types, and giong's `unstable-record` (record and
+  replay, whose file format may change too). Their items follow the version of the
   dependency giong uses and may change in a minor release; the CHANGELOG says so when they
   do. giong-http's `unstable-http3` is the exception: it is the name `http3` had before
   1.6.0, kept as an alias for the rest of 1.x, and is as stable as `http3`.

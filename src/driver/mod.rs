@@ -49,6 +49,8 @@ use crate::buf::{BufPool, RecvBuf};
 use crate::error::Code;
 use crate::sys::{MsgHdr, PathChar, RawFile, RawSock, SockAddr, SockLen};
 
+#[cfg(feature = "unstable-record")]
+pub(crate) use budget::{budget_left, set_budget_left};
 pub(crate) use budget::{refill_budget, spend_budget, spend_or_yield};
 
 /// Which I/O driver a worker uses: io_uring, the default, or epoll where
@@ -740,8 +742,25 @@ macro_rules! split {
     };
 }
 
+/// A descriptor or socket as the number a recording keeps.
+#[cfg(feature = "unstable-record")]
+#[inline]
+fn fd_num<T: Copy>(fd: T) -> i64 {
+    // Descriptors (`i32`), sockets and handles (pointer-sized) are plain
+    // numbers in fields of those sizes.
+    // SAFETY: `T` is one of those, as large as the integer read.
+    unsafe {
+        match std::mem::size_of::<T>() {
+            4 => i64::from(std::mem::transmute_copy::<T, i32>(&fd)),
+            _ => std::mem::transmute_copy::<T, isize>(&fd) as i64,
+        }
+    }
+}
+
 /// Runs a non-blocking send for [`Driver::try_send_to`]: its result, or
 /// `None` when the socket is full or the task's budget is spent.
+// Inlined into the send as without recording, which calls it once more.
+#[cfg_attr(feature = "unstable-record", inline(always))]
 fn send_now(mut send: impl FnMut() -> isize) -> Option<i32> {
     if !budget::spend_budget() {
         return None;
@@ -776,7 +795,21 @@ fn send_now(mut send: impl FnMut() -> isize) -> Option<i32> {
 /// other way (the driver's operation then reports the error as before), or
 /// the task's budget is spent, so a loop over cached reads still yields.
 #[cfg(unix)]
+#[cfg_attr(feature = "unstable-record", inline(always))]
 pub(crate) fn read_cached(fd: RawFile, buf: *mut u8, len: u32, offset: u64) -> Option<i32> {
+    #[cfg(feature = "unstable-record")]
+    if crate::record::on() {
+        return crate::record::read_cached(fd_num(fd), buf, len, || {
+            read_cached_now(fd, buf, len, offset)
+        });
+    }
+    read_cached_now(fd, buf, len, offset)
+}
+
+// Inlined into the read as without recording, which calls it once more.
+#[cfg(unix)]
+#[cfg_attr(feature = "unstable-record", inline(always))]
+fn read_cached_now(fd: RawFile, buf: *mut u8, len: u32, offset: u64) -> Option<i32> {
     // Miri cannot run `preadv2`: every read goes through the driver there.
     if cfg!(miri) || len == 0 || offset > i64::MAX as u64 || !budget::spend_budget() {
         return None;
@@ -1031,6 +1064,12 @@ impl Driver {
     }
 
     pub(crate) fn kind(&self) -> DriverKind {
+        // A replay runs on a stand-in driver: the program sees the
+        // recorded one, and takes the same paths.
+        #[cfg(feature = "unstable-record")]
+        if let Some(h) = crate::record::recorded_header() {
+            return h.driver;
+        }
         match self {
             #[cfg(target_os = "linux")]
             Driver::Uring(_) => DriverKind::IoUring,
@@ -1054,6 +1093,16 @@ impl Driver {
     /// timer wheel ends it.
     #[inline]
     pub(crate) fn start(&mut self, io: &Io, waker: &Waker) -> Start {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::start(self, io, waker);
+        }
+        self.start_now(io, waker)
+    }
+
+    /// [`start`](Self::start) on this driver, without recording or replay.
+    #[inline]
+    pub(crate) fn start_now(&mut self, io: &Io, waker: &Waker) -> Start {
         split!(
             self,
             d => {
@@ -1080,14 +1129,25 @@ impl Driver {
         waker: &Waker,
         hold: &mut Option<Box<ZeroCopyHold>>,
     ) -> Poll<(i32, u32)> {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::poll_op(self, key, waker, hold);
+        }
+        self.poll_op_now(key, waker, hold)
+    }
+
+    pub(crate) fn poll_op_now(
+        &mut self,
+        key: usize,
+        waker: &Waker,
+        hold: &mut Option<Box<ZeroCopyHold>>,
+    ) -> Poll<(i32, u32)> {
         split!(self, d => d.poll_op(key, waker, hold), {
             let _ = &hold;
             d.poll_op(key, waker)
         })
     }
 
-    /// The future of a single-shot operation was dropped before its result
-    /// was collected. `data` are the resources the operation may still use.
     /// The future of a single-shot operation was dropped before its result
     /// was collected. `data` are the resources the kernel may still use;
     /// `result_is_fd` says the result will be a descriptor nobody owns (see
@@ -1101,10 +1161,40 @@ impl Driver {
         result_is_fd: bool,
         finish: bool,
     ) {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            // What replay hands back is dropped outside the replay's state.
+            drop(crate::record::cancel_op(
+                self,
+                key,
+                data,
+                result_is_fd,
+                finish,
+            ));
+            return;
+        }
+        self.cancel_op_now(key, data, result_is_fd, finish)
+    }
+
+    pub(crate) fn cancel_op_now(
+        &mut self,
+        key: usize,
+        data: Option<Box<dyn Any>>,
+        result_is_fd: bool,
+        finish: bool,
+    ) {
         each!(self, d => d.cancel_op(key, data, result_is_fd, finish))
     }
 
     pub(crate) fn new_multi(&mut self, kind: MultiKind) -> usize {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::new_multi(self, kind);
+        }
+        self.new_multi_now(kind)
+    }
+
+    pub(crate) fn new_multi_now(&mut self, kind: MultiKind) -> usize {
         each!(self, d => d.new_multi(kind))
     }
 
@@ -1134,6 +1224,20 @@ impl Driver {
         buf: &[u8],
         addr: &socket2::SockAddr,
     ) -> Option<i32> {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::try_send(fd_num(fd), || self.try_send_to_now(fd, buf, addr));
+        }
+        self.try_send_to_now(fd, buf, addr)
+    }
+
+    #[inline(always)]
+    fn try_send_to_now(
+        &mut self,
+        fd: RawSock,
+        buf: &[u8],
+        addr: &socket2::SockAddr,
+    ) -> Option<i32> {
         if self.has_queued_submissions() {
             return None;
         }
@@ -1152,6 +1256,15 @@ impl Driver {
     /// [`try_send_to`](Self::try_send_to) for a connected socket: `send(2)`.
     #[inline(always)]
     pub(crate) fn try_send(&mut self, fd: RawSock, buf: &[u8]) -> Option<i32> {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::try_send(fd_num(fd), || self.try_send_now(fd, buf));
+        }
+        self.try_send_now(fd, buf)
+    }
+
+    #[inline(always)]
+    fn try_send_now(&mut self, fd: RawSock, buf: &[u8]) -> Option<i32> {
         if self.has_queued_submissions() {
             return None;
         }
@@ -1163,14 +1276,30 @@ impl Driver {
     /// Linux 6.1 on with io_uring. Without it, a datagram to an address goes
     /// as an [`Io::SendMsg`].
     pub(crate) fn sends_to(&self) -> bool {
+        #[cfg(feature = "unstable-record")]
+        if let Some(h) = crate::record::recorded_header() {
+            return h.sends_to;
+        }
         split!(self, d => d.sends_to(), true)
     }
 
     pub(crate) fn arm_multi(&mut self, key: usize, io: MultiIo) {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() && !crate::record::arm_multi(key, &io) {
+            return;
+        }
         each!(self, d => d.arm_multi(key, io))
     }
 
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::poll_multi(self, key, waker);
+        }
+        self.poll_multi_now(key, waker)
+    }
+
+    pub(crate) fn poll_multi_now(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         each!(self, d => d.poll_multi(key, waker))
     }
 
@@ -1198,6 +1327,10 @@ impl Driver {
     /// reader's next poll starts it again (io_uring; the epoll driver reads
     /// when the socket is readable and misses nothing).
     pub(crate) fn restart_multi(&mut self, key: usize) {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            return;
+        }
         split!(self, d => d.restart_multi(key), {
             let _ = key;
         })
@@ -1207,6 +1340,15 @@ impl Driver {
     /// data such as `UDP_SEGMENT`): `sendmsg(2)`.
     #[cfg(feature = "unstable-udp-offload")]
     pub(crate) fn try_sendmsg(&mut self, fd: RawSock, msg: *const MsgHdr) -> Option<i32> {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::try_send(fd_num(fd), || self.try_sendmsg_now(fd, msg));
+        }
+        self.try_sendmsg_now(fd, msg)
+    }
+
+    #[cfg(feature = "unstable-udp-offload")]
+    fn try_sendmsg_now(&mut self, fd: RawSock, msg: *const MsgHdr) -> Option<i32> {
         if self.has_queued_submissions() {
             return None;
         }
@@ -1217,6 +1359,10 @@ impl Driver {
     /// A future that waited on multishot operation `key` with `waker` was
     /// dropped (see `net::Waiting`).
     pub(crate) fn leave_multi(&mut self, key: usize, waker: &Waker) {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            return;
+        }
         // A readiness edge wakes every waiting task.
         split!(self, d => d.leave_multi(key, waker), {
             let _ = (key, waker);
@@ -1225,6 +1371,10 @@ impl Driver {
 
     /// The owner of a multishot operation (listener, stream) goes away.
     pub(crate) fn drop_multi(&mut self, key: usize) {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() && !crate::record::drop_multi(key) {
+            return;
+        }
         each!(self, d => d.drop_multi(key))
     }
 
@@ -1260,6 +1410,8 @@ impl Driver {
 
     /// Closes a descriptor the caller gives up.
     pub(crate) fn close_fd(&mut self, fd: RawFile) {
+        #[cfg(feature = "unstable-record")]
+        crate::record::closing(fd_num(fd));
         each!(self, d => d.close_fd(fd))
     }
 
@@ -1299,6 +1451,14 @@ impl Driver {
     /// armed (`whole`: a receive of datagrams, or a stream receive of one
     /// buffer; else a multishot stream receive). `false` if none is free.
     pub(crate) fn ensure_recv_buffer(&self, whole: bool) -> bool {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::ensure_buf(|| self.ensure_recv_buffer_now(whole));
+        }
+        self.ensure_recv_buffer_now(whole)
+    }
+
+    fn ensure_recv_buffer_now(&self, whole: bool) -> bool {
         split!(self, d => d.ensure_recv_buffer(whole), {
             let _ = whole;
             d.pool().ensure_published(None)
@@ -1309,6 +1469,10 @@ impl Driver {
     /// sends are always copied (epoll, or io_uring without
     /// [`IoUringFeature::ZeroCopySend`]).
     pub(crate) fn zero_copy_min(&self) -> Option<usize> {
+        #[cfg(feature = "unstable-record")]
+        if let Some(h) = crate::record::recorded_header() {
+            return h.zero_copy_min;
+        }
         split!(self, d => d.zero_copy_min(), None)
     }
 

@@ -377,6 +377,26 @@ impl<T> Future for BlockingHandle<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut state = lock(&self.slot.state);
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            if crate::record::blocking(state.result.is_some()) {
+                // A replay reruns the job: wait for it where the recorded
+                // run found it finished.
+                let start = std::time::Instant::now();
+                while state.result.is_none() {
+                    drop(state);
+                    if start.elapsed() > std::time::Duration::from_secs(60) {
+                        crate::record::blocking_lost();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    state = lock(&self.slot.state);
+                }
+            } else if state.result.is_some() {
+                // Finished sooner than in the recorded run: not seen yet.
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
         if let Some(result) = state.result.take() {
             state.taken = true;
             return Poll::Ready(result);
