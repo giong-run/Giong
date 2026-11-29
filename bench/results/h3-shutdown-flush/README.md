@@ -49,6 +49,7 @@ The figures are the same in all three rounds:
 ## Rejected: waiting in every request
 
 The first version kept each request active until `SendStream::acknowledged`, bounded by
-`write_timeout`. That cost about 1,000 instructions per request (+2%), the same in all three
-rounds: a timer armed and cancelled per request, plus a wake-up when the acknowledgement
-arrives. The connection-wide wait above costs nothing until the shutdown.
+`write_timeout`. In total that cost 1,495, 2,541 and 1,869 more instructions per request in
+the three rounds (+2.5% to +4.3%; raw data at the end of `callgrind-raw.txt`). About 1,100 of
+those were in the same functions every round: a timer armed and cancelled per request, and a
+wake-up when the acknowledgement arrives. The connection-wide wait above costs nothing until the shutdown.
