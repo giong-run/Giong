@@ -60,8 +60,22 @@ fn client(path: &Path, split: bool) -> Result<String, String> {
     }
     let mut out = String::new();
     let mut r = &s;
-    r.read_to_string(&mut out)
-        .map_err(|e| format!("read after {:?}: {e} (got {out:?})", start.elapsed()))?;
+    if let Err(e) = r.read_to_string(&mut out) {
+        // Did the end of the stream come and the blocked read miss it, or
+        // has it not come at all? Ask again, and once more without blocking.
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut more = [0u8; 64];
+        let again = r.read(&mut more).map_err(|e| e.raw_os_error());
+        s.set_nonblocking(true).unwrap();
+        let nonblocking = r.read(&mut more).map_err(|e| e.raw_os_error());
+        return Err(format!(
+            "read after {:?}: {e}, then {again:?}, then without blocking {nonblocking:?} \
+             (got {} bytes, whole answer {})",
+            start.elapsed(),
+            out.len(),
+            out.ends_with("ok") || out.ends_with('}'),
+        ));
+    }
     Ok(out)
 }
 
