@@ -15,6 +15,12 @@ use socket2::{Domain, SockAddr, Socket, Type};
 
 const REQUEST: &str = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 40\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
 
+/// A number for a socket path no other run in this process uses.
+fn next() -> usize {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
 fn dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("giong-stress-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -72,7 +78,9 @@ fn bare_server(path: PathBuf, stage: Arc<AtomicU8>) -> mpsc::Receiver<()> {
             let s = l.accept().await.unwrap();
             stage.store(2, Ordering::SeqCst);
             let mut head = Vec::new();
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            // The whole request, body too: closing with unread input resets
+            // the connection, which drops the answer in flight.
+            while head.len() < REQUEST.len() {
                 let buf = s.recv().await.unwrap();
                 if buf.is_empty() {
                     return;
@@ -96,7 +104,12 @@ fn bare(runs: usize, with_stale: bool, split: bool) -> String {
     let dir = dir();
     let mut failures = Vec::new();
     for i in 0..runs {
-        let path = dir.join(format!("b{}{}-{i}.sock", with_stale as u8, split as u8));
+        let path = dir.join(format!(
+            "b{}{}-{}.sock",
+            with_stale as u8,
+            split as u8,
+            next()
+        ));
         if with_stale {
             stale(&path);
         }
@@ -124,7 +137,12 @@ fn mcp(runs: usize, with_stale: bool, split: bool) -> String {
     let dir = dir();
     let mut failures = Vec::new();
     for i in 0..runs {
-        let path = dir.join(format!("m{}{}-{i}.sock", with_stale as u8, split as u8));
+        let path = dir.join(format!(
+            "m{}{}-{}.sock",
+            with_stale as u8,
+            split as u8,
+            next()
+        ));
         if with_stale {
             let sock = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
             sock.bind(&SockAddr::unix(&path).unwrap()).unwrap();
@@ -150,14 +168,31 @@ fn mcp(runs: usize, with_stale: bool, split: bool) -> String {
     )
 }
 
+/// `f` on `threads` threads at once, as the test meets other tests' load.
+fn parallel(threads: usize, f: fn() -> String) -> String {
+    let hs: Vec<_> = (0..threads).map(|_| thread::spawn(f)).collect();
+    hs.into_iter()
+        .map(|h| h.join().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n  ")
+}
+
 #[test]
 fn diagnose_597() {
     let mut lines = Vec::new();
     for (stale, split) in [(false, false), (false, true), (true, false), (true, true)] {
-        lines.push(bare(60, stale, split));
+        lines.push(bare(40, stale, split));
     }
     for (stale, split) in [(false, true), (true, true), (true, false)] {
-        lines.push(mcp(60, stale, split));
+        lines.push(mcp(40, stale, split));
     }
+    lines.push(format!(
+        "parallel bare:\n  {}",
+        parallel(8, || bare(25, true, true))
+    ));
+    lines.push(format!(
+        "parallel mcp:\n  {}",
+        parallel(8, || mcp(25, true, true))
+    ));
     panic!("DIAGNOSTIC #597\n{}", lines.join("\n"));
 }
