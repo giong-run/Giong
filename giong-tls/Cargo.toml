@@ -25,6 +25,10 @@ unstable-rustls = []
 # and X25519MLKEM768 offered first, on the server and the client. Building
 # aws-lc-rs needs a C compiler and CMake.
 post-quantum = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+# `TlsStream` implements `giong::grant::Destination` (capability grants,
+# giong's `unstable-grants`): a secret bound to a host can be revealed to a
+# TLS connection to it. Off by default; unstable like giong's feature.
+unstable-grants = ["giong/unstable-grants"]
 
 [dependencies]
 giong = { path = "..", version = "1.6.1" }

@@ -3,6 +3,8 @@
 
 mod client;
 mod connect;
+#[cfg(feature = "unstable-grants")]
+mod grants;
 mod pool;
 mod pubsub;
 mod server;

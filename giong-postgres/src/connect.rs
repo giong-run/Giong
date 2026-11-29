@@ -480,6 +480,39 @@ fn statement_timeout_ms(config: &Config) -> Result<Option<String>, Error> {
     Ok(Some(ms.to_string()))
 }
 
+/// The password secret's bytes, if the grants that gave the handle bind it
+/// to where `stream` goes.
+#[cfg(feature = "unstable-grants")]
+fn reveal_password(
+    secret: &giong::grant::SecretRef,
+    stream: &Stream,
+) -> Result<crate::config::Password, Error> {
+    secret
+        .reveal_to(stream, |bytes| {
+            std::str::from_utf8(bytes).map(crate::config::Password::new)
+        })
+        .map_err(|e| Error::io(ErrorKind::Auth, "the password secret was not revealed", e))?
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::Auth,
+                format!("the password secret {:?} is not UTF-8", secret.name()),
+            )
+        })
+}
+
+/// Where the connection goes, for a password secret: a TCP connection made
+/// by host name inside a grant, or TLS over one with that name.
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for Stream {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        match self {
+            Stream::Tcp(tcp) => tcp.peer(),
+            Stream::Tls(tls) => tls.peer(),
+            Stream::Unix(_) => None,
+        }
+    }
+}
+
 /// Sends the startup message and authenticates.
 pub(crate) async fn startup(stream: Stream, config: &Config) -> Result<Startup, Error> {
     let user = config.user.as_deref().ok_or_else(|| {
@@ -509,7 +542,17 @@ pub(crate) async fn startup(stream: Stream, config: &Config) -> Result<Startup, 
     let mut buf = ReadBuf::new();
     let mut scram: Option<Scram> = None;
     let mut method = AuthMethod::None;
+    #[cfg(feature = "unstable-grants")]
+    let revealed = std::cell::OnceCell::new();
     let password = || {
+        #[cfg(feature = "unstable-grants")]
+        if let (None, Some(secret)) = (&config.password, &config.password_secret) {
+            if revealed.get().is_none() {
+                let p = reveal_password(secret, &stream)?;
+                let _ = revealed.set(p);
+            }
+            return Ok(&**revealed.get().expect("set above"));
+        }
         config.password.as_deref().ok_or_else(|| {
             Error::new(
                 ErrorKind::Auth,

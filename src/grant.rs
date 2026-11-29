@@ -237,6 +237,77 @@ impl Grant {
     }
 }
 
+/// Every grant built and not yet dropped, for [`live`]. Building a grant
+/// is rare next to the checks it makes, so a lock here costs nothing that
+/// matters.
+static LIVE: Mutex<Vec<std::sync::Weak<Rules>>> = Mutex::new(Vec::new());
+
+/// The grants built in this process that something still holds (a scope
+/// running under one, a task it spawned, a clone kept for later), oldest
+/// first: for tools that show what a service's work may do, such as
+/// giong-mcp's `grants`.
+pub fn live() -> Vec<Grant> {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.retain(|w| w.strong_count() > 0);
+    live.iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|rules| Grant { rules })
+        .collect()
+}
+
+impl Grant {
+    /// The grant's rules, one line each, in the builder's terms:
+    /// `connect api.example.com:443`, `connect_net 10.0.0.0/8 port 5432`,
+    /// `files /srv/data read-only`, `secret KEY to api.example.com:443`.
+    /// A secret's bytes are never shown.
+    pub fn rules(&self) -> Vec<String> {
+        fn port(p: Option<u16>) -> String {
+            p.map_or_else(|| "*".to_owned(), |p| p.to_string())
+        }
+        fn host(h: &HostRule) -> String {
+            let name = match &h.host {
+                HostPat::Exact(n) => n.clone(),
+                HostPat::Suffix(s) => format!("*{s}"),
+            };
+            if name.contains(':') {
+                format!("[{name}]:{}", port(h.port))
+            } else {
+                format!("{name}:{}", port(h.port))
+            }
+        }
+        let r = &self.rules;
+        let mut out = Vec::new();
+        out.extend(r.hosts.iter().map(|h| format!("connect {}", host(h))));
+        out.extend(r.nets.iter().map(|n| match n.port {
+            Some(p) => format!("connect_net {}/{} port {p}", n.net, n.prefix),
+            None => format!("connect_net {}/{} any port", n.net, n.prefix),
+        }));
+        out.extend(r.unix.iter().map(|p| format!("unix {}", p.display())));
+        out.extend(r.listen.iter().map(|l| match l.ip {
+            IpAddr::V6(ip) => format!("listen [{ip}]:{}", port(l.port)),
+            IpAddr::V4(ip) => format!("listen {ip}:{}", port(l.port)),
+        }));
+        out.extend(r.files.iter().map(|f| {
+            let access = match f.access {
+                Access::ReadOnly => "read-only",
+                Access::ReadWrite => "read-write",
+            };
+            format!("files {} {access}", f.dir.display())
+        }));
+        out.extend(
+            r.programs
+                .iter()
+                .map(|p| format!("run {}", p.to_string_lossy())),
+        );
+        for s in &r.secrets {
+            for to in &s.to {
+                out.push(format!("secret {} to {}", s.secret.name(), host(to)));
+            }
+        }
+        out
+    }
+}
+
 /// What a grant decided so far: see [`Grant::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -434,7 +505,11 @@ impl GrantBuilder {
                 }
             }
         }
-        Ok(Grant { rules: Arc::new(r) })
+        let rules = Arc::new(r);
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|w| w.strong_count() > 0);
+        live.push(Arc::downgrade(&rules));
+        Ok(Grant { rules })
     }
 }
 
@@ -521,6 +596,7 @@ fn parse_cidr(s: &str) -> io::Result<(IpAddr, u8)> {
     Ok((ip, prefix))
 }
 
+#[inline]
 fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
     match (ip, net) {
         (IpAddr::V4(a), IpAddr::V4(n)) => {
@@ -692,6 +768,7 @@ pub trait Destination {
 
 /// A handle to a [`Secret`] the grants in force let the work use: see
 /// [`secret`] and [`reveal_to`](Self::reveal_to).
+#[derive(Clone)]
 pub struct SecretRef {
     secret: Secret,
     chain: Arc<Node>,
@@ -1008,6 +1085,34 @@ pub fn check(effect: &Effect<'_>) -> io::Result<()> {
     check_slow(effect)
 }
 
+/// [`check`] of a connect to (or a datagram sent to) `addr`: the same
+/// decision, in a function of its own, which costs a fraction of the
+/// general one (that one loads what every kind of effect needs first).
+#[inline]
+pub(crate) fn check_connect(addr: SocketAddr) -> io::Result<()> {
+    if !active() {
+        return Ok(());
+    }
+    check_connect_slow(addr)
+}
+
+#[inline(never)]
+fn check_connect_slow(addr: SocketAddr) -> io::Result<()> {
+    with_chain(|chain| {
+        let mut node = Some(chain);
+        while let Some(n) = node {
+            let r = &n.grant.rules;
+            if !net_allows(r, addr) && !resolved_allows(r, addr) {
+                refused(&n.grant, &Effect::ConnectAddr(addr))?;
+            }
+            node = n.parent.as_deref();
+        }
+        chain.grant.rules.allowed.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
+}
+
 #[inline(never)]
 fn check_slow(effect: &Effect<'_>) -> io::Result<()> {
     with_chain(|chain| decide(chain, effect, |r| allows(r, effect))).unwrap_or(Ok(()))
@@ -1081,6 +1186,15 @@ fn host_matches(rule: &HostRule, host: &str, port: Option<u16>) -> bool {
 /// `host` as an IP address, if it is one. Names are told apart first by
 /// their characters, so that the usual case (a name) skips the parser.
 fn ip_literal(host: &str) -> Option<IpAddr> {
+    // Most names end with a letter no address can end with (g to z): the
+    // usual case needs no scan.
+    if host
+        .as_bytes()
+        .last()
+        .is_some_and(|&c| c.to_ascii_lowercase() > b'f' && c.is_ascii_alphabetic())
+    {
+        return None;
+    }
     let looks_like_ip = host.contains(':') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     if looks_like_ip {
         host.parse().ok()
@@ -1106,6 +1220,20 @@ fn net_allows(r: &Rules, addr: SocketAddr) -> bool {
         .any(|n| in_net(addr.ip(), n.net, n.prefix) && port_ok(n.port, Some(addr.port())))
 }
 
+/// `addr` is one a name of `r`'s host rules resolved to (its resolution
+/// set), with a port the rule allows.
+fn resolved_allows(r: &Rules, addr: SocketAddr) -> bool {
+    if r.hosts.is_empty() {
+        return false;
+    }
+    let resolved = r.resolved.lock().unwrap_or_else(|e| e.into_inner());
+    resolved.get(&canonical_ip(addr.ip())).is_some_and(|rules| {
+        rules
+            .iter()
+            .any(|&i| port_ok(r.hosts[i as usize].port, Some(addr.port())))
+    })
+}
+
 fn allows(r: &Rules, effect: &Effect<'_>) -> bool {
     match *effect {
         Effect::Resolve { host, port } => {
@@ -1118,20 +1246,7 @@ fn allows(r: &Rules, effect: &Effect<'_>) -> bool {
             }
             r.hosts.iter().any(|h| host_matches(h, host, port))
         }
-        Effect::ConnectAddr(addr) => {
-            if net_allows(r, addr) {
-                return true;
-            }
-            if r.hosts.is_empty() {
-                return false;
-            }
-            let resolved = r.resolved.lock().unwrap_or_else(|e| e.into_inner());
-            resolved.get(&canonical_ip(addr.ip())).is_some_and(|rules| {
-                rules
-                    .iter()
-                    .any(|&i| port_ok(r.hosts[i as usize].port, Some(addr.port())))
-            })
-        }
+        Effect::ConnectAddr(addr) => net_allows(r, addr) || resolved_allows(r, addr),
         Effect::ConnectUnix(path) => match lexical(path) {
             Ok(p) => r.unix.iter().any(|u| *u == *p),
             Err(_) => false,
@@ -1303,29 +1418,151 @@ pub(crate) fn admit_resolved(
         });
         if ips.is_empty() {
             if let Some((grant, ip)) = refused_by {
-                let target = format!("{host} -> {ip}");
-                grant.rules.refused.fetch_add(1, Ordering::Relaxed);
-                log(grant, "resolve", &target, Verdict::Refused);
-                return Err(raise(
-                    Code::GrantDenied,
-                    format!(
-                        "grant {:?} refused {host}: it resolves to {ip}, a loopback, \
-                         link-local, unspecified, broadcast or multicast address, which a \
-                         granted name cannot reach (this is how DNS rebinding and request \
-                         forgery reach internal services)",
-                        grant.label()
-                    ),
-                    format!(
-                        "if {host} really is a local service, grant its address: \
-                         .connect_net(\"{ip}\", ..) on the grant"
-                    ),
-                ));
+                return Err(rebind_refused(grant, host, ip));
             }
         }
         Ok(())
     })
     .unwrap_or(Ok(()))?;
     Ok(ips)
+}
+
+/// The refusal of a name all of whose addresses are special (see
+/// [`is_special`]).
+#[cold]
+#[inline(never)]
+fn rebind_refused(grant: &Grant, host: &str, ip: IpAddr) -> io::Error {
+    let target = format!("{host} -> {ip}");
+    grant.rules.refused.fetch_add(1, Ordering::Relaxed);
+    log(grant, "resolve", &target, Verdict::Refused);
+    raise(
+        Code::GrantDenied,
+        format!(
+            "grant {:?} refused {host}: it resolves to {ip}, a loopback, \
+             link-local, unspecified, broadcast or multicast address, which a \
+             granted name cannot reach (this is how DNS rebinding and request \
+             forgery reach internal services)",
+            grant.label()
+        ),
+        format!(
+            "if {host} really is a local service, grant its address: \
+             .connect_net(\"{ip}\", ..) on the grant"
+        ),
+    )
+}
+
+/// What the grants in force decided about a connect to a name, before it
+/// is resolved: made in one walk of the chain, so that the addresses it
+/// resolves to need no second look at the host rules (see
+/// [`check_name`]).
+pub(crate) struct NameTicket {
+    /// Bit `i`: the `i`th grant of the chain (innermost first) takes any
+    /// address of the name, special ones too (its rule for the name is
+    /// `localhost`, or it is in audit mode).
+    open: u64,
+    /// Grants in the chain.
+    depth: u32,
+    /// A grant in force has secrets (see [`has_secrets`]).
+    pub(crate) secrets: bool,
+}
+
+/// Checks a connect to `host` (a name, not an address) and `port` against
+/// every grant in force. `Ok(None)` when the walk does not apply (an
+/// address, or a chain deeper than 64): the caller then makes the full
+/// checks.
+pub(crate) fn check_name(host: &str, port: u16) -> io::Result<Option<NameTicket>> {
+    with_chain(|chain| {
+        let host = unbracket(host);
+        if ip_literal(host).is_some() {
+            return Ok(None);
+        }
+        let mut t = NameTicket {
+            open: 0,
+            depth: 0,
+            secrets: false,
+        };
+        let mut node = Some(chain);
+        while let Some(n) = node {
+            if t.depth == 64 {
+                return Ok(None);
+            }
+            let r = &n.grant.rules;
+            let mut matched = false;
+            let mut localhost = false;
+            for h in &r.hosts {
+                if host_matches(h, host, Some(port)) {
+                    matched = true;
+                    localhost |= matches!(&h.host, HostPat::Exact(x) if x == "localhost");
+                }
+            }
+            if !matched {
+                refused(
+                    &n.grant,
+                    &Effect::Resolve {
+                        host,
+                        port: Some(port),
+                    },
+                )?;
+            }
+            if localhost || r.audit {
+                t.open |= 1 << t.depth;
+            }
+            t.secrets |= !r.secrets.is_empty();
+            t.depth += 1;
+            node = n.parent.as_deref();
+        }
+        chain.grant.rules.allowed.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(t))
+    })
+    .unwrap_or(Ok(None))
+}
+
+impl NameTicket {
+    /// Keeps the addresses `host` resolved to that every grant takes:
+    /// all but the special ones, which only a grant that is open to the
+    /// name or has an address rule for them takes. Fails with
+    /// `GIONG-E0053` when none is kept.
+    pub(crate) fn admit(&self, host: &str, mut ips: Vec<IpAddr>) -> io::Result<Vec<IpAddr>> {
+        let all = if self.depth == 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.depth) - 1
+        };
+        if self.open == all || !ips.iter().any(|&ip| is_special(canonical_ip(ip))) {
+            return Ok(ips);
+        }
+        with_chain(|chain| {
+            let mut refused_by: Option<(&Grant, IpAddr)> = None;
+            ips.retain(|&ip| {
+                let ip = canonical_ip(ip);
+                if !is_special(ip) {
+                    return true;
+                }
+                let mut node = Some(chain);
+                let mut i = 0;
+                while let Some(n) = node {
+                    let r = &n.grant.rules;
+                    if self.open & (1 << i) == 0
+                        && !r.nets.iter().any(|x| in_net(ip, x.net, x.prefix))
+                    {
+                        refused_by.get_or_insert((&n.grant, ip));
+                        return false;
+                    }
+                    i += 1;
+                    node = n.parent.as_deref();
+                }
+                true
+            });
+            match refused_by {
+                Some((grant, ip)) if ips.is_empty() => {
+                    Err(rebind_refused(grant, unbracket(host), ip))
+                }
+                _ => Ok(()),
+            }
+        })
+        .unwrap_or(Ok(()))?;
+        Ok(ips)
+    }
 }
 
 type Resolved = HashMap<IpAddr, Vec<u32>, BuildHasherDefault<IpHasher>>;
@@ -1391,6 +1628,10 @@ pub(crate) fn open_beneath(
     what: &'static str,
 ) -> io::Result<Option<Beneath>> {
     with_chain(|chain| {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(fast) = open_beneath_fast(chain, path.as_os_str().as_bytes(), write) {
+            return Ok(Some(fast));
+        }
         let effect = Effect::Path { path, write, what };
         let lex = match lexical(path) {
             Ok(p) => p,
@@ -1404,7 +1645,6 @@ pub(crate) fn open_beneath(
         let Some(rule) = file_rule_for(&chain.grant.rules, &lex, write) else {
             return Ok(None);
         };
-        use std::os::unix::ffi::OsStrExt;
         let (p, d) = (lex.as_os_str().as_bytes(), rule.dir.as_os_str().as_bytes());
         // Past the directory and the slash after it (the root has its own).
         let start = if d == b"/" { 1 } else { d.len() + 1 };
@@ -1422,6 +1662,55 @@ pub(crate) fn open_beneath(
         }))
     })
     .unwrap_or(Ok(None))
+}
+
+/// [`open_beneath`] for the usual open: an absolute path whose bytes
+/// start with a directory each grant of the chain grants, none in audit
+/// mode. No lexical walk: the open is made beneath the deepest of those
+/// directories (all the others contain it), and the kernel resolves `.`
+/// and `..` itself, refusing (`EXDEV`) one that would leave it. `None`
+/// sends the open to the full check.
+#[cfg(target_os = "linux")]
+#[inline]
+fn open_beneath_fast(chain: &Node, p: &[u8], write: bool) -> Option<Beneath> {
+    use std::os::unix::ffi::OsStrExt;
+    if p.first() != Some(&b'/') {
+        return None;
+    }
+    let mut deepest: Option<&FileRule> = None;
+    let mut node = Some(chain);
+    while let Some(n) = node {
+        let r = &n.grant.rules;
+        if r.audit {
+            return None;
+        }
+        let f = r.files.iter().find(|f| {
+            (!write || f.access >= Access::ReadWrite) && prefix_dir(p, f.dir.as_os_str().as_bytes())
+        })?;
+        if deepest.map_or(true, |d| f.dir.as_os_str().len() > d.dir.as_os_str().len()) {
+            deepest = Some(f);
+        }
+        node = n.parent.as_deref();
+    }
+    let rule = deepest?;
+    let d = rule.dir.as_os_str().len();
+    // Past the directory and the slash after it (the root has its own).
+    let start = if d == 1 { 1 } else { d + 1 };
+    if start >= p.len() {
+        return None;
+    }
+    chain.grant.rules.allowed.fetch_add(1, Ordering::Relaxed);
+    Some(Beneath {
+        dir: rule.fd.clone(),
+        rel: Rel::Offset(start),
+    })
+}
+
+/// `p` names `dir` (canonical) or something beneath it, by its bytes.
+#[cfg(target_os = "linux")]
+#[inline]
+fn prefix_dir(p: &[u8], dir: &[u8]) -> bool {
+    dir == b"/" || (p.len() > dir.len() && p[dir.len()] == b'/' && p.starts_with(dir))
 }
 
 fn hint(effect: &Effect<'_>, target: &str) -> String {
@@ -1607,6 +1896,17 @@ fn json(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The decisions in the journal, oldest first, without taking them out of
+/// it (as [`decisions`] does): for tools that only look, such as
+/// giong-mcp's `grants`.
+pub fn recent_decisions() -> Vec<Decision> {
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    match j.as_ref() {
+        Some(j) => j.decisions.iter().cloned().collect(),
+        None => Vec::new(),
+    }
 }
 
 /// Takes the decisions the journal holds, oldest first (the last 1024 of

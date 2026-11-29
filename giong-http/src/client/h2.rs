@@ -121,6 +121,17 @@ pub(crate) struct Connection {
 struct Inner {
     state: RefCell<State>,
     notify: Box<dyn Fn(Event)>,
+    /// Where the connection goes, for secret headers (see
+    /// [`Destination`](giong::grant::Destination)).
+    #[cfg(feature = "unstable-grants")]
+    peer: Option<giong::grant::Peer>,
+}
+
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for Connection {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        self.inner.peer.as_ref()
+    }
 }
 
 impl Inner {
@@ -151,6 +162,8 @@ impl Connection {
         let inner = Rc::new(Inner {
             state: RefCell::new(state),
             notify,
+            #[cfg(feature = "unstable-grants")]
+            peer: giong::grant::Destination::peer(&socket).cloned(),
         });
         drop(giong::spawn(drive(socket, inner.clone(), settings)));
         Self { inner }

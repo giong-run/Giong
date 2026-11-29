@@ -707,7 +707,7 @@ impl UdpSocket {
         let mut last_err = None;
         for addr in resolved(&addr, "UdpSocket::connect")? {
             #[cfg(feature = "unstable-grants")]
-            crate::grant::check(&crate::grant::Effect::ConnectAddr(addr))?;
+            crate::grant::check_connect(addr)?;
             // Connecting a UDP socket only records the address: it never blocks.
             match self.sock.connect(&addr.into()) {
                 Ok(()) => {
@@ -927,7 +927,7 @@ impl UdpSocket {
     /// sent.
     pub async fn send_to<B: IoBuf>(&self, buf: B, addr: SocketAddr) -> (io::Result<usize>, B) {
         #[cfg(feature = "unstable-grants")]
-        if let Err(e) = crate::grant::check(&crate::grant::Effect::ConnectAddr(addr)) {
+        if let Err(e) = crate::grant::check_connect(addr) {
             return (Err(e), buf);
         }
         let addr = SockAddr::from(addr);
@@ -1446,7 +1446,7 @@ impl UdpSocket {
         options: &SendOptions,
     ) -> (io::Result<usize>, B) {
         #[cfg(feature = "unstable-grants")]
-        if let Err(e) = crate::grant::check(&crate::grant::Effect::ConnectAddr(addr)) {
+        if let Err(e) = crate::grant::check_connect(addr) {
             return (Err(e), buf);
         }
         let (segment_size, ecn) = (options.segment_size, options.ecn);

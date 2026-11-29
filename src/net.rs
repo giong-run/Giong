@@ -1800,38 +1800,39 @@ impl TcpStream {
     /// so no connection is left behind (the server may have seen one open and
     /// close).
     pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
+        // Under a capability grant: the name is checked before it is
+        // resolved, an address before it is connected to, and a stream
+        // connected by name remembers where it goes, for secrets. Both ways
+        // share one `connect_first`, so that its code (and this future) is
+        // not doubled by the feature.
         #[cfg(feature = "unstable-grants")]
-        if crate::grant::active() {
-            return Self::connect_granted(addr).await;
-        }
+        let (addrs, peer) = if crate::grant::active() {
+            use addr::sealed::Target;
+            match addr.target()? {
+                Target::Host(host, port) => {
+                    let (addrs, secrets) = addr::lookup_granted_for_connect(host, port).await?;
+                    let peer = secrets.then(|| Box::new(crate::grant::Peer::new(host, port)));
+                    (addrs, peer)
+                }
+                Target::Resolved(addrs) => {
+                    for a in &addrs {
+                        crate::grant::check_connect(*a)?;
+                    }
+                    (addrs, None)
+                }
+            }
+        } else {
+            (lookup_host(addr).await?, None)
+        };
+        #[cfg(not(feature = "unstable-grants"))]
         let addrs = lookup_host(addr).await?;
-        addr::connect_first(addrs, Self::connect_addr).await
-    }
-
-    /// [`connect`](Self::connect) under a capability grant: the name is
-    /// checked before it is resolved (by `lookup_host`), an address before
-    /// it is connected to, and a stream connected by name remembers where
-    /// it goes, for secrets.
-    #[cfg(feature = "unstable-grants")]
-    #[inline(never)]
-    async fn connect_granted<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
-        use addr::sealed::Target;
-        match addr.target()? {
-            Target::Host(host, port) => {
-                let addrs = addr::lookup_granted(host, port, false).await?;
-                let mut stream = addr::connect_first(addrs, Self::connect_addr).await?;
-                if crate::grant::has_secrets() {
-                    stream.peer = Some(Box::new(crate::grant::Peer::new(host, port)));
-                }
-                Ok(stream)
-            }
-            Target::Resolved(addrs) => {
-                for a in &addrs {
-                    crate::grant::check(&crate::grant::Effect::ConnectAddr(*a))?;
-                }
-                addr::connect_first(addrs, Self::connect_addr).await
-            }
+        #[cfg_attr(not(feature = "unstable-grants"), allow(unused_mut))]
+        let mut stream = addr::connect_first(addrs, Self::connect_addr).await?;
+        #[cfg(feature = "unstable-grants")]
+        {
+            stream.peer = peer;
         }
+        Ok(stream)
     }
 
     /// Connects to exactly this address, without name resolution.

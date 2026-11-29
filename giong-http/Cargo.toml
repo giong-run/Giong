@@ -23,6 +23,10 @@ client = ["dep:giong-tls", "dep:libc", "dep:miniz_oxide"]
 http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
 # The name of `http3` before 1.6.0, kept for the rest of 1.x.
 unstable-http3 = ["http3"]
+# With `client`: `RequestBuilder::header_secret`, a header whose value is a
+# capability grant's secret, revealed only to the origin it is bound to
+# (giong's `unstable-grants`). Off by default; unstable like giong's feature.
+unstable-grants = ["client", "giong/unstable-grants", "giong-tls/unstable-grants"]
 
 [dependencies]
 giong = { path = "..", version = "1.6.1" }
@@ -77,6 +81,10 @@ required-features = ["client", "tls"]
 [[test]]
 name = "client_h2"
 required-features = ["client", "tls"]
+
+[[test]]
+name = "client_grants"
+required-features = ["unstable-grants", "tls"]
 
 [[test]]
 name = "tracing"

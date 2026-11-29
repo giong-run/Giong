@@ -767,6 +767,39 @@ fn first_response(plugin: &str, password: &str, nonce: &[u8]) -> Option<Vec<u8>>
 }
 
 /// Logs in on a connection whose greeting has been read.
+/// The password secret's bytes, if the grants that gave the handle bind it
+/// to where `stream` goes.
+#[cfg(feature = "unstable-grants")]
+fn reveal_password(
+    secret: &giong::grant::SecretRef,
+    stream: &Stream,
+) -> Result<Zeroizing<String>, Error> {
+    secret
+        .reveal_to(stream, |bytes| {
+            std::str::from_utf8(bytes).map(|p| Zeroizing::new(p.to_owned()))
+        })
+        .map_err(|e| Error::io(ErrorKind::Auth, "the password secret was not revealed", e))?
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::Auth,
+                format!("the password secret {:?} is not UTF-8", secret.name()),
+            )
+        })
+}
+
+/// Where the connection goes, for a password secret: a TCP connection made
+/// by host name inside a grant, or TLS over one with that name.
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for Stream {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        match self {
+            Stream::Tcp(tcp) => tcp.peer(),
+            Stream::Tls(tls) => tls.peer(),
+            _ => None,
+        }
+    }
+}
+
 async fn authenticate(
     config: &Config,
     setup: &mut Setup,
@@ -779,6 +812,18 @@ async fn authenticate(
             "no user to log in as; put it in the URL (mysql://USER@host/db) or call Config::user",
         )
     })?;
+    #[cfg(feature = "unstable-grants")]
+    let revealed = match (&config.password, &config.password_secret) {
+        (None, Some(secret)) => Some(reveal_password(secret, &setup.stream)?),
+        _ => None,
+    };
+    #[cfg(feature = "unstable-grants")]
+    let password = revealed
+        .as_ref()
+        .map(|p| p.as_str())
+        .or(config.password.as_deref())
+        .unwrap_or("");
+    #[cfg(not(feature = "unstable-grants"))]
     let password = config.password.as_deref().unwrap_or("");
     // Start with the server's default plugin when this crate knows it, so
     // that a login usually takes one round trip.

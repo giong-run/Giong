@@ -11,6 +11,11 @@ documentation = "https://docs.rs/giong-redis"
 keywords = ["redis", "valkey", "io-uring", "async", "cache"]
 categories = ["database", "network-programming", "asynchronous"]
 
+[features]
+# `Config::password_secret`: the password as a capability grant's secret,
+# revealed only to the server it is bound to (giong's `unstable-grants`).
+unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
+
 [dependencies]
 giong = { path = "..", version = "1.6.1" }
 giong-tls = { path = "../giong-tls", version = "1.6.1" }

@@ -171,6 +171,13 @@ link. A path operation inside a grant is allowed when:
    [`fs::Root`](../../src/fs.rs). A link planted inside the granted tree that points outside
    it is refused by the kernel during the open itself, with no window between check and use.
 
+On Linux an open under a grant takes a fast path first: when the path is absolute and its
+bytes begin with a granted directory (with a `/` after it) in every grant in force, none of
+them in audit mode, it is opened beneath the deepest such directory with no lexical walk at
+all. The kernel resolves the rest, `..` included, and refuses with `EXDEV` (reported as
+`GIONG-E0053`) a path that would leave the directory, so `dir/sub/../x` stays allowed and
+`dir/../etc/passwd` does not. Other paths (relative, or with an audit grant) go through (1).
+
 The prototype implements (1) for every operation by path and (2) for opens on Linux, on both
 drivers (on epoll, where seccomp may hide `openat2`, the component-by-component `O_NOFOLLOW`
 fallback `fs::Root` uses applies). Metadata, remove, rename and create-directory under a grant
@@ -197,16 +204,42 @@ work without secrets does not pay); a connection made elsewhere has none, and `r
 refuses it. `conn` is anything that implements `grant::Destination`, a trait whose
 only method returns a `&Peer`, which only giong can make: giong-tls's `TlsStream`, giong-http's
 client connection and the database clients implement it by returning their TCP stream's peer.
-The companion crates take a `SecretRef` where they take a credential today (an HTTP header
-value, a PostgreSQL password, a Redis `AUTH`), so in the normal case the bytes go from the
-`Secret` into the connection's write buffer without passing through tool code at all
-(phase 2).
+The companion crates take a `SecretRef` where they take a credential, so the bytes go from
+the `Secret` into the connection's write buffer without passing through tool code at all
+(see [Companion crates](#companion-crates)).
 
 The guarantee is about where the program **routes** the secret, which is what a prompt
 injection controls: a tool that is told to send the key to `attacker.example` cannot, because
 that connection's peer does not match. Code that deliberately copies the bytes out of `f` gets
 them; that is visible in review, and `unsafe` code can read process memory anyway (see the
 threat model).
+
+### Companion crates
+
+Each has an `unstable-grants` feature that turns on giong's (off by default):
+
+- **giong-tls**: `TlsStream` implements `Destination`. The client side says where it goes
+  only when `TlsConnector::connect` was given, as the server's name, the host its TCP
+  connection was made to by name (case and a trailing dot aside). Otherwise a server sharing
+  the address (a CDN, a virtual host) could present its own valid certificate for another
+  name and receive a secret bound to the first. The server side never says.
+- **giong-postgres, giong-mysql, giong-redis**: `Config::password_secret(SecretRef)`. The
+  password is revealed to the connection (TCP, or TLS as above; never a Unix socket) when the
+  server asks for it, PostgreSQL only then, MySQL and Redis at the start of logging in; a
+  refusal fails the login with `ErrorKind::Auth` and `GIONG-E0054` in its source. A password
+  given with `Config::password` is used first. A pool's connections reveal it each time they
+  log in, so a pool made under a grant keeps that grant's binding.
+- **giong-http's client**: `RequestBuilder::header_secret(name, SecretRef)`. The value is
+  revealed for each connection the request goes over (HTTP/1.1 and HTTP/2; the HTTP/2
+  connection keeps its TCP or TLS stream's peer), only when the request names the bound host
+  (a `Host` header naming another host on the same server is refused, which closes domain
+  fronting). Such a request does not use HTTP/3 (a QUIC connection does not say where it goes
+  yet) and fails through a proxy (the connection goes to the proxy). A redirect to another
+  origin drops the header, as it drops `Authorization`. `Host` cannot be a secret header.
+
+Tests: `giong-tls` (the TLS name must match the TCP host), `giong-http/tests/client_grants.rs`
+(HTTP/1.1, HTTP/2 over cleartext and TLS, by address, a `Host` naming another host), and one
+test per database client against its real server (`tests/*/grants.rs`).
 
 ### Audit mode
 
@@ -241,9 +274,10 @@ grant's label. Decisions go to:
 
 ## giong-mcp
 
-A new read-only tool, `grants`, lists the grants seen (label, rules, allowed and refused counts)
-and the latest decisions, refusals first, each with its coded error text and the line that
-spawned the task. An agent debugging "why did my tool fail" reads the refusal and the rule that
+A read-only tool, `grants` (giong-mcp's `unstable-grants` feature), lists the grants alive in
+the process (`grant::live()`: label, rules as `Grant::rules()` writes them, allowed, refused and
+audited counts) and the latest decisions (`grant::recent_decisions()`, which leaves the journal
+as it was), refusals first, newest first. An agent debugging "why did my tool fail" reads the refusal and the rule that
 would fix it, in the same place it already reads tasks and slow requests. Grants are never
 created or widened through MCP: giong-mcp only reads (its existing rule).
 
@@ -301,8 +335,13 @@ Additions only; nothing existing changes meaning.
 | `Secret` | `Secret::new(name, bytes)`, `name()`; zeroed on drop; `Debug` shows the name only |
 | `SecretRef` | `grant::secret(name) -> io::Result<SecretRef>`; `reveal_to(&impl Destination, f)` |
 | `Destination`, `Peer` | the trait a connection implements to say where it goes; `Peer` only giong makes |
+| giong-tls `impl Destination for TlsStream` | when the TLS name is the TCP connection's host |
+| giong-postgres, giong-mysql, giong-redis `Config::password_secret(SecretRef)` | the password as a secret |
+| giong-http `RequestBuilder::header_secret(name, SecretRef)` | a header value as a secret |
 | `Decision`, `Verdict`, `grant::decisions() -> Vec<Decision>` | the journal (refusals and audited effects) |
 | `Grant::stats() -> GrantStats` | allowed, refused and audited counts |
+| `Grant::rules() -> Vec<String>`, `grant::live() -> Vec<Grant>` | the rules as text, the grants alive (for giong-mcp) |
+| `grant::recent_decisions() -> Vec<Decision>` | the journal, left as it was |
 | `Code::GrantDenied` (`E0053`), `Code::SecretDenied` (`E0054`) | the two new codes |
 
 No question for K is needed before the prototype: every item is behind an unstable feature,
@@ -318,29 +357,48 @@ without a grant.
 
 | Build or mode | connect by address | connect by name | file open | spawn |
 |---|---:|---:|---:|---:|
-| default (`unstable-grants` off), instructions | 5,035 | 6,878 | 1,811 | 1,080 |
-| inside a grant of one rule, added instructions | +290 (6%) | +749 (11%) | +670 (37%) | +171 (16%) |
+| default (`unstable-grants` off), instructions | 5,069 | 6,892 | 1,807 | 1,080 |
+| feature on, no grant, added instructions | +39 (0.8%) | +152 (2.2%) | +56 (3.1%) | +16 (1.5%) |
+| inside a grant of one rule, added instructions | +112 (2.2%) | +212 (3.0%) | +286 (14.5%) | +177 (14.7%) |
+| the same, first prototype | +290 | +749 | +670 | +171 |
 
 - **Feature off**: the code is not compiled. `scripts/instr.py check` passes on every row
-  (within 0.05% of the baseline), so the default build costs nothing.
+  (within 0.15% of the baseline), so the default build costs nothing.
 - **Feature on, no grant in force**: one thread-local read and a branch per connect,
   resolve, open, bind, process start and spawn. `scripts/instr.py check` on a `bench/instr`
-  built with `giong/unstable-grants` passes on every row (the largest change +0.67%). A task
+  built with `giong/unstable-grants` passes on every row (the largest change +0.70%,
+  `udp-echo`). The `bench/grants` rows above are larger because the compiler inlines
+  differently around the extra branch (for a connect by name, `lookup_ip` and the hosts
+  lookup are no longer inlined into the connect, since the granted path calls them too; for
+  an open, about 20 of the 56 are the benchmark's own loop laid out differently). A task
   spawned under a grant is wrapped out of line, as a budget's task is, so each spawned
   future's poll is compiled once (an inline wrapper cost +1.6% on the `channel` row), and
   `TcpStream` grows by one pointer (the peer for secrets, boxed: 8 bytes, not 24).
-- **Inside a grant**: the chain check (byte compares of the names, a byte-prefix compare of
-  the path, the `openat2` beneath the directory descriptor), counters instead of a log line
-  for each allowed effect. **It misses the 1% target.** In instructions the decision costs
-  750 for a connect by name and 670 for a file open, against operations of 6,900 and 1,800.
-  In wall time, a file open went from 1,000 to 1,113 ns (+11%, median of 15 alternating
-  runs); a loopback connect's run-to-run spread in the container (about 10%) is larger than
-  the grant's cost, so only its instructions are resolved, and over a real network a
-  connect takes a round trip. A spawn under a grant costs +171 instructions (the wrapper's
-  allocation). What is left to cut: the allocation of the `open_how` for each open, the
-  rule lookup (`file_rule_for`, 90 instructions), and for a name the admission of the
-  resolved addresses. Phase 2 can cache the decision per (grant, host) and per directory
-  descriptor.
+- **Inside a grant**: what made the first prototype's checks cost what they did, and what
+  replaced it:
+  - *Opens* (+670 to +286): a byte-prefix fast path (see [Files](#files)) instead of the
+    lexical walk and the rule lookup; the kernel resolves `..` beneath the directory
+    descriptor; the `open_how` comes from a per-thread free list instead of an allocation;
+    the check is made before the open's future starts, so the plain open keeps its one
+    operation type and stays inlined.
+  - *Connects by name* (+749 to +212): one walk of the grant chain for the name and its
+    resolved addresses (`check_name`), which walks again only when a special address comes
+    back; the DNS lookup under a grant is boxed so the plain lookup's future keeps its size;
+    the connect's two paths share one `connect_first`.
+  - *Connects by address* (+290 to +112): a check for addresses alone instead of the generic
+    one, which loaded every effect's fields first.
+  - *Spawns* (+171 to +177, unchanged): the out-of-line wrapper's allocation.
+
+  **It still misses the 1% target in instructions** (2-15% of each operation's own
+  instructions). In wall time, the file open no longer shows a difference: 1,110 ns inside a
+  scope and 1,081 ns inside a grant (median of 15 alternating runs of 20,000 opens; the first
+  prototype measured +11%), because the kernel's `openat2` beneath a directory descriptor
+  costs no more than the plain open and the added instructions are a few percent of the
+  system call. A loopback connect's run-to-run spread in the container (about 10%) is larger
+  than the grant's cost, so only its instructions are resolved; over a real network a connect
+  takes a round trip. What is left: the spawn wrapper's allocation (a grant pointer in the
+  task header instead would cost every task 8 bytes), and per-(grant, host) and
+  per-directory decision caches.
 
 ## Measuring it
 
@@ -364,12 +422,13 @@ without a grant.
    chain checks, inheritance, TCP/UDP/Unix/listen/files/process checks, special addresses and
    the resolution set, secrets and `reveal_to` for `TcpStream`, the decision log, the two codes,
    tests, cost measurements.
-2. **Companion crates.** `Destination` for giong-tls, giong-http's client, the database
-   clients; `SecretRef` accepted for credentials; `database(...)` rules; pools as capabilities
-   (a pool opens its connections outside the caller's grant, since handing a task the pool is
-   handing it the target); budgets on grants; metadata/remove/rename beneath the directory
-   descriptor; the record/replay event.
-3. **giong-mcp and the ceiling.** The `grants` tool, `Tool::grant`, `Builder::grant_ceiling`
+2. **Companion crates.** Done in this pull request: the overhead cut above, `Destination`
+   for giong-tls, giong-http's client and the database clients, `SecretRef` accepted for
+   database passwords and HTTP header values, giong-mcp's `grants` tool. Still to do:
+   `database(...)` rules; pools as capabilities (a pool opens its connections outside the
+   caller's grant, since handing a task the pool is handing it the target); budgets on
+   grants; metadata/remove/rename beneath the directory descriptor; the record/replay event.
+3. **giong-mcp and the ceiling.** `Tool::grant`, `Builder::grant_ceiling`
    compiled into the sandbox's Landlock and io_uring layers.
 4. **Confined lanes**, then fork-template processes (research report #5), and the AgentDojo-
    style measurement.

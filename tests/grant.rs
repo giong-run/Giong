@@ -23,6 +23,10 @@ fn expect_denied<T: std::fmt::Debug>(r: io::Result<T>, code_wanted: Code) -> io:
     e
 }
 
+/// Taken by the tests that read the journal: `grant::decisions` empties
+/// it, so two such tests at once would take each other's decisions.
+static JOURNAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A listener on loopback and its port.
 fn listener() -> (TcpListener, u16) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -336,6 +340,42 @@ fn files_beneath_a_granted_directory_only() {
                 );
                 giong::fs::write(dir.join("rw/new.txt"), &b"x"[..]).await?;
                 giong::fs::remove_file(dir.join("rw/new.txt")).await?;
+                // Write access granted beneath rw/ does not reach its parent
+                // through `..`.
+                expect_denied(
+                    giong::fs::write(dir.join("rw/../new.txt"), &b"x"[..]).await,
+                    Code::GrantDenied,
+                );
+                // An inner grant wider than the outer one: the outer still
+                // holds, `..` or not.
+                let inner = Grant::builder("wider")
+                    .files(&dir, Access::ReadOnly)
+                    .build()?;
+                let dir2 = dir.clone();
+                Scope::new()
+                    .grant(
+                        Grant::builder("rw only")
+                            .files(dir.join("rw"), Access::ReadOnly)
+                            .build()?,
+                    )
+                    .run(async move {
+                        Scope::new()
+                            .grant(inner)
+                            .run(async move {
+                                expect_denied(
+                                    giong::fs::read(dir2.join("rw/../in.txt")).await,
+                                    Code::GrantDenied,
+                                );
+                                expect_denied(
+                                    giong::fs::read(dir2.join("in.txt")).await,
+                                    Code::GrantDenied,
+                                );
+                                Ok::<_, std::io::Error>(())
+                            })
+                            .await
+                    })
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
                 expect_denied(
                     giong::fs::remove_file(dir.join("in.txt")).await,
                     Code::GrantDenied,
@@ -447,6 +487,7 @@ fn secrets_go_only_where_they_are_bound() {
 
 #[test]
 fn audit_mode_refuses_nothing_and_journals_it() {
+    let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     giong::block_on(async {
         let (l, port) = listener();
         let accept = giong::spawn(async move { drop(l.accept().await.unwrap()) });
@@ -496,4 +537,54 @@ fn bad_rules_fail_to_build() {
         let e = g.build().unwrap_err();
         assert_eq!(code(&e), Some(Code::InvalidConfig), "{e}");
     }
+}
+
+#[test]
+fn live_grants_list_their_rules_and_decisions_can_be_read_without_taking_them() {
+    let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let key = Secret::new("LIVE_KEY", b"never shown".to_vec());
+    let g = Grant::builder("live-test")
+        .connect("api.example.com:443")
+        .connect("*.example.org:*")
+        .connect_net("10.0.0.0/8", Some(5432))
+        .listen("127.0.0.1:8080")
+        .secret(&key, "api.example.com:443")
+        .build()
+        .unwrap();
+    let rules = g.rules();
+    for want in [
+        "connect api.example.com:443",
+        "connect *.example.org:*",
+        "connect_net 10.0.0.0/8 port 5432",
+        "listen 127.0.0.1:8080",
+        "secret LIVE_KEY to api.example.com:443",
+    ] {
+        assert!(rules.iter().any(|r| r == want), "{want:?} not in {rules:?}");
+    }
+    assert!(!rules.concat().contains("never shown"));
+    assert!(grant::live().iter().any(|l| l.label() == "live-test"));
+    giong::block_on(async {
+        Scope::new()
+            .grant(g)
+            .run(async {
+                expect_denied(
+                    TcpStream::connect("refused.example.net:80").await,
+                    Code::GrantDenied,
+                );
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .unwrap();
+    });
+    let seen = |ds: &[grant::Decision]| {
+        ds.iter()
+            .any(|d| d.grant == "live-test" && d.target.contains("refused.example.net"))
+    };
+    // Looking leaves the journal as it was; taking empties it.
+    assert!(seen(&grant::recent_decisions()));
+    assert!(seen(&grant::recent_decisions()));
+    assert!(seen(&grant::decisions()));
+    assert!(!seen(&grant::recent_decisions()));
+    // Dropped everywhere: no longer live.
+    assert!(!grant::live().iter().any(|l| l.label() == "live-test"));
 }
