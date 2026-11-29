@@ -1,6 +1,11 @@
 //! HTTP/2 frames (RFC 9113, section 4 and 6): the 9-byte frame header, the
 //! payloads, and writers for the frames we send.
 
+// The code between each pair of `verus-mirror` markers is copied into
+// verify/h2_frame.rs, which proves it reads and writes exactly the formats
+// in verify/h2_frame.vest (docs/verus.md): change both together.
+
+// verus-mirror: begin
 /// What every client sends first on an HTTP/2 connection.
 pub(crate) const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -108,7 +113,9 @@ impl Reason {
         }
     }
 }
+// verus-mirror: end
 
+// verus-mirror: begin
 /// A frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Head {
@@ -208,6 +215,7 @@ pub(crate) fn write_window_update(out: &mut Vec<u8>, stream: u32, increment: u32
     write_head(out, 4, WINDOW_UPDATE, 0, stream);
     out.extend_from_slice(&increment.to_be_bytes());
 }
+// verus-mirror: end
 
 /// Writes a header block as one HEADERS frame and as many CONTINUATION
 /// frames as `max_frame` makes necessary.

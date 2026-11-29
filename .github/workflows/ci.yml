@@ -906,9 +906,12 @@ jobs:
 
   # Verus proofs (docs/verus.md): for every capacity, any number of calls and
   # anything the peer writes, the ipc ring stays inside its mapping, never
-  # panics and never loops for ever; each planted bug must be rejected.
-  # Verus is pinned in scripts/verus.py and runs on the toolchain it was built
-  # with, which is RUST_STABLE. On a pull request only when it changes a proof.
+  # panics and never loops for ever; the HTTP/2 frame code reads and writes
+  # exactly the formats Vest proves round-trip; each planted bug must be
+  # rejected. Verus and Vest are pinned in scripts/verus.py and run on the
+  # toolchain Verus was built with, which is RUST_STABLE. On a pull request
+  # only when it changes a proof. vest_lib is verified once per pinned
+  # version (about two minutes) and kept in the cache with the `vest` compiler.
   verus:
     needs: plan
     if: needs.plan.outputs.verus == 'true'
@@ -919,6 +922,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_STABLE }}
+      - name: "net: restore Vest"
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/verus/vest
+          key: vest-${{ hashFiles('scripts/verus.py') }}-${{ runner.os }}
       - name: "net: install Verus"
         run: scripts/ci-net.sh retry -n 4 -t 300 -- python3 scripts/verus.py install
       - run: python3 scripts/verus.py all

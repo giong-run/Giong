@@ -1,0 +1,54 @@
+// The HTTP/2 frame layer (RFC 9113, sections 4.1 and 6) in the Vest DSL
+// (https://secure-foundations.github.io/vest/). `vest` 0.2.4 turns it into
+// verify/h2_frame_vest.rs, whose parsers and serializers Verus proves
+// round-trip and non-malleable; verify/h2_frame.rs proves that
+// giong-http/src/h2/frame.rs reads and writes exactly these formats.
+// See docs/verus.md.
+//
+// The reserved bit in front of each 31-bit stream identifier and window
+// increment is part of the first `u32`: the code ignores it when it reads,
+// and the proof says so.
+
+!BIG_ENDIAN
+
+// Section 4.1: every frame starts with these 9 bytes.
+frame_header = {
+  length: u24,
+  kind: u8,
+  flags: u8,
+  stream: u32,
+}
+
+// Section 6.5.1: a SETTINGS payload is a run of these.
+setting = {
+  identifier: u16,
+  value: u32,
+}
+
+// Section 6.3, and the priority fields of HEADERS (section 6.2).
+priority = {
+  dependency: u32,
+  weight: u8,
+}
+
+// Section 6.4.
+rst_stream = {
+  code: u32,
+}
+
+// Section 6.7.
+ping = {
+  opaque: [u8; 8],
+}
+
+// Section 6.8.
+goaway = {
+  last_stream: u32,
+  code: u32,
+  debug: Tail,
+}
+
+// Section 6.9.
+window_update = {
+  increment: u32,
+}
