@@ -94,13 +94,47 @@ connection within the step. A step boundary is a point where nothing live crosse
 is where replay can stop and the workflow can go on for real. To debug a workflow that
 failed, record its worker with giong's record/replay and replay it there.
 
+## Waiting: durable sleep and messages
+
+A workflow can wait for days, through restarts, without holding anything but its task:
+
+```rust
+// Remind the customer in three days, counted from the first time the workflow got here.
+run.sleep("reminder", Duration::from_secs(3 * 86_400)).await?;
+run.step("remind", || mail.remind(order)).await?;
+
+// Wait up to a week for an approval; None if it does not come.
+let approved: Option<bool> = run.recv("approval", Duration::from_secs(7 * 86_400)).await?;
+
+// From the approval webhook (retried by its sender, hence the key):
+durable.send(order_id, "approval", &true, Some(&webhook_delivery_id)).await?;
+```
+
+- `Run::sleep(name, duration)` records the deadline (wall clock, milliseconds) as a step the
+  first time the workflow gets there. A workflow recovered after a crash waits only for what
+  is left; one recovered after the deadline does not wait.
+- `Run::recv(topic, timeout)` records its deadline the same way, then the message (or its
+  absence) as a step. Messages are taken in the order they were stored, each once: the
+  receiver records the message, then marks it consumed; a message recorded but not marked
+  (a kill between the two) is marked when the step replays.
+- `Durable::send(to, topic, value, key)` stores the message durably; a second send with the
+  same key stores nothing. `Run::send(to, topic, value)` sends from inside a workflow as a
+  step, keyed with that step, so a workflow that runs the step again does not send twice.
+- Receivers in the same process, on any worker, wake as soon as a message is stored.
+  Messages stored by other processes are found at the next poll: once a second by default,
+  `Durable::with_poll` to change it; each poll is one query per waiting workflow.
+- Messages live in the journal's database (`messages` in the SQLite file,
+  `giong_durable_messages` in PostgreSQL) and are deleted with their workflow by
+  `compact` and `forget`.
+
 ## Retention
 
 Finished workflows stay in the journal until the application removes them:
 `journal().compact(older_than)` deletes the step records of workflows finished more than
 `older_than` ago and keeps their start and finish, so a second start of the id is still
 refused and `Durable::output(id)` still returns the output; `journal().forget(older_than)`
-deletes them entirely, freeing the ids. Each journal stamps records with its database's
+deletes them entirely, freeing the ids. Both also delete the finished workflows'
+messages. Each journal stamps records with its database's
 clock (`at`, milliseconds) and indexes finish records by it.
 
 ## Rules a workflow follows
@@ -118,6 +152,8 @@ clock (`at`, milliseconds) and indexes finish records by it.
   `run.version("change", latest)` where the code changed. A workflow that older code
   recorded past that point gets 0 and keeps to its recorded path. A workflow that reaches
   it for the first time records `latest` and takes the new path, on every replay too.
+  `Durable::versions("change")` counts the unfinished workflows that recorded each version,
+  and those that recorded none, to tell when a branch can go.
 
 ## Error codes
 
@@ -138,8 +174,15 @@ clock (`at`, milliseconds) and indexes finish records by it.
 
 ## Known limits
 
-- Versioning is per change point (`Run::version`). Nothing tells when the last workflow on
-  an old branch has finished, so the application decides when to drop that branch.
+- Versioning is per change point (`Run::version`). `Durable::versions` cannot tell a
+  workflow that older code took past the change point from one that has not reached it
+  yet: both count as `unrecorded`. Version 0's branch can go once every workflow it counts
+  was started by the new code.
+- Deadlines follow the wall clock: setting it back lengthens every wait by as much.
+- A message is stored in the journal it is sent through. With SQLite (one file per worker),
+  send through the worker that runs the receiving workflow; with PostgreSQL, any worker.
+- Messages between processes arrive at the receiver's next poll, not at once: PostgreSQL's
+  `LISTEN`/`NOTIFY` is not used yet.
 - Steps are explicit: `run.step`, `run.tx_step`, `run.http`. There is no journaling below
   the step level, for the reason given under "Why requests".
 - The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first with a current
@@ -151,10 +194,13 @@ clock (`at`, milliseconds) and indexes finish records by it.
 moments, again and again, until a run finishes them all, then checks that each
 transactional step's write happened exactly once, that each plain step's effect (keyed with
 `Run::key()`) exists exactly once however often the step ran, and that every workflow
-finished with the right output. Measured 2026-11-29 with 20,000 workflows of 5 steps:
-1,000 kills on the SQLite journal (4,873 steps ran again after a kill) and 1,000 on the
-PostgreSQL journal (2,381 plain steps ran again; every transactional step exactly once), no
-violation. The default run is 40 kills of 200 workflows:
+finished with the right output. Each workflow also sends itself a message, sleeps, and
+receives it: the test checks that it got it exactly once, and that one message per
+workflow was stored. Measured 2026-11-30 with 20,000 workflows of 5 steps: 1,000 kills on
+the SQLite journal (2,115 steps ran again after a kill) and 1,000 on the PostgreSQL journal
+(1,121 plain steps ran again; every transactional step exactly once), no violation, no
+message received twice or left unmarked. On bare metal (AMD EPYC 4345P, before messages
+were added): 1,000 kills on each, passed. The default run is 40 kills of 200 workflows:
 
 ```bash
 GIONG_DURABLE_CRASH_KILLS=1000 GIONG_DURABLE_CRASH_WORKFLOWS=20000 \

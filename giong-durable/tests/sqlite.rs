@@ -162,3 +162,56 @@ fn compaction_and_forgetting_in_the_file() {
         d.start(1, &1u64).await.unwrap();
     });
 }
+
+#[test]
+fn messages_and_deadlines_survive_reopening() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    giong::block_on(async {
+        let d = Durable::new(SqliteJournal::open(&path).unwrap());
+        d.send(1, "approve", &1u64, Some("hook-1")).await.unwrap();
+        d.send(1, "approve", &1u64, Some("hook-1")).await.unwrap();
+        d.send(1, "approve", &2u64, None).await.unwrap();
+        let mut run = d.start(1, &()).await.unwrap();
+        let got: Option<u64> = run.recv("approve", Duration::from_secs(60)).await.unwrap();
+        assert_eq!(got, Some(1));
+        // Crash while asleep.
+        let nap = giong::time::timeout(
+            Duration::from_millis(20),
+            run.sleep("nap", Duration::from_secs(3600)),
+        )
+        .await;
+        assert!(nap.is_err());
+    });
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let (stored, consumed): (i64, i64) = db
+        .query_row("SELECT count(*), sum(consumed) FROM messages", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        (stored, consumed),
+        (2, 1),
+        "the keyed message was stored once"
+    );
+    giong::block_on(async {
+        let d = Durable::new(SqliteJournal::open(&path).unwrap());
+        let mut run = d.recover().await.unwrap().pop().unwrap();
+        let got: Option<u64> = run.recv("approve", Duration::from_secs(60)).await.unwrap();
+        assert_eq!(got, Some(1), "replayed from the journal");
+        let nap = giong::time::timeout(
+            Duration::from_millis(20),
+            run.sleep("nap", Duration::from_secs(3600)),
+        )
+        .await;
+        assert!(nap.is_err(), "the hour counts from the first time");
+        // Messages are per workflow.
+        let mut other = d.start(2, &()).await.unwrap();
+        let none: Option<u64> = other
+            .recv("approve", Duration::from_millis(20))
+            .await
+            .unwrap();
+        assert_eq!(none, None);
+    });
+}

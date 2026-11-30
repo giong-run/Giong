@@ -345,3 +345,55 @@ fn compaction_and_forgetting_in_postgres() {
         );
     });
 }
+
+#[test]
+fn messages_in_postgres_are_received_once_and_forgotten_with_their_workflow() {
+    use giong_durable::postgres::MESSAGES;
+    use std::time::Duration;
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_messages").await;
+        let d = Durable::new(PgJournal::new(p.clone()));
+        d.send(1, "approve", &1u64, Some("hook-1")).await.unwrap();
+        d.send(1, "approve", &1u64, Some("hook-1")).await.unwrap();
+        d.send(1, "approve", &2u64, None).await.unwrap();
+        let mut run = d.start(1, &()).await.unwrap();
+        let got: Option<u64> = run.recv("approve", Duration::from_secs(60)).await.unwrap();
+        assert_eq!(got, Some(1));
+        drop(run);
+
+        // Recovered: the first receive replays, the second takes message 2,
+        // the third finds nothing.
+        let mut run = d.recover().await.unwrap().pop().unwrap();
+        let a: Option<u64> = run.recv("approve", Duration::from_secs(60)).await.unwrap();
+        let b: Option<u64> = run.recv("approve", Duration::from_secs(60)).await.unwrap();
+        let c: Option<u64> = run
+            .recv("approve", Duration::from_millis(20))
+            .await
+            .unwrap();
+        assert_eq!((a, b, c), (Some(1), Some(2), None));
+        let row = p
+            .query_one(
+                &format!("SELECT count(*), count(*) FILTER (WHERE consumed) FROM {MESSAGES}"),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()),
+            (2, 2)
+        );
+
+        d.send(2, "approve", &3u64, None).await.unwrap();
+        run.finish(()).await.unwrap();
+        let deleted = d.journal().forget(Duration::ZERO).await.unwrap();
+        // Workflow 1's two messages, its start, six steps (a deadline and a
+        // receive for each of three receives) and its finish.
+        let left = p
+            .query_one(&format!("SELECT count(*) FROM {MESSAGES}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(left.get::<i64>(0).unwrap(), 1, "workflow 2's message stays");
+        assert_eq!(deleted, 10);
+    });
+}

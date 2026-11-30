@@ -25,6 +25,11 @@
 //!   a PostgreSQL table, plus [`Run::tx_step`], whose record commits in the
 //!   step's own transaction, so the step's writes and its record are atomic.
 //!
+//! A workflow can also wait: [`Run::sleep`] until a deadline recorded the
+//! first time it got there, and [`Run::recv`] for a message that
+//! [`Durable::send`] (or another workflow's [`Run::send`]) stored for it.
+//! Both keep their deadline across crashes.
+//!
 //! What a step does outside its own transaction may happen again after a
 //! crash (between the effect and its record): give such effects an
 //! idempotency key, for example [`Run::key`].
@@ -37,6 +42,7 @@
 pub mod error;
 mod group;
 mod value;
+mod wait;
 
 #[cfg(feature = "http")]
 pub mod http;
@@ -54,6 +60,7 @@ use std::time::{Duration, Instant};
 pub use error::{Code, Error};
 pub use group::GroupStats;
 pub use value::Value;
+pub use wait::{Message, Versions};
 
 /// A workflow's id, chosen by the application (an order number, say).
 pub type WorkflowId = u64;
@@ -120,6 +127,24 @@ pub trait Journal: 'static {
     /// `older_than` ago: their ids can be started again. Returns the number
     /// of records deleted.
     fn forget(&self, older_than: Duration) -> impl Future<Output = Result<u64, Error>>;
+
+    /// Stores `message` durably. A message whose key the journal already
+    /// holds is not stored again.
+    fn send(&self, message: Message) -> impl Future<Output = Result<(), Error>>;
+
+    /// The oldest message for `workflow` on `topic` that is not marked
+    /// [`consumed`](Self::consumed) and whose number is not in `skip`, as its
+    /// number and value. Numbers grow in the order messages are stored.
+    fn receive(
+        &self,
+        workflow: WorkflowId,
+        topic: &str,
+        skip: &[u64],
+    ) -> impl Future<Output = Result<Option<(u64, Vec<u8>)>, Error>>;
+
+    /// Marks message `id` as received, so [`receive`](Self::receive) passes
+    /// over it.
+    fn consumed(&self, id: u64) -> impl Future<Output = Result<(), Error>>;
 }
 
 /// FNV-1a: stable across builds and platforms, unlike `std`'s hasher.
@@ -135,12 +160,18 @@ fn name_hash(name: &str) -> u32 {
 /// The entry point: one per worker, over that worker's journal.
 pub struct Durable<J> {
     journal: Rc<J>,
+    poll: Duration,
 }
+
+/// How often [`Run::recv`] looks in the journal for messages from other
+/// processes, unless [`Durable::with_poll`] says otherwise.
+pub const DEFAULT_POLL: Duration = Duration::from_secs(1);
 
 impl<J> Clone for Durable<J> {
     fn clone(&self) -> Self {
         Durable {
             journal: self.journal.clone(),
+            poll: self.poll,
         }
     }
 }
@@ -150,6 +181,35 @@ impl<J: Journal> Durable<J> {
     pub fn new(journal: J) -> Self {
         Durable {
             journal: Rc::new(journal),
+            poll: DEFAULT_POLL,
+        }
+    }
+
+    /// Makes [`Run::recv`] look in the journal every `every` for messages
+    /// stored by other processes ([`DEFAULT_POLL`], one second, by default).
+    /// Messages sent in this process wake receivers at once, whatever this
+    /// says. Each look is one query per waiting workflow.
+    pub fn with_poll(mut self, every: Duration) -> Self {
+        self.poll = every.max(Duration::from_millis(1));
+        self
+    }
+
+    fn run(
+        &self,
+        id: WorkflowId,
+        input: Vec<u8>,
+        replay: VecDeque<Entry>,
+        unstarted: bool,
+    ) -> Run<J> {
+        Run {
+            journal: self.journal.clone(),
+            id,
+            next: 1,
+            input,
+            replay,
+            unstarted,
+            poll: self.poll,
+            skip: Vec::new(),
         }
     }
 
@@ -178,14 +238,7 @@ impl<J: Journal> Durable<J> {
                 data: data.clone(),
             })
             .await?;
-        Ok(Run {
-            journal: self.journal.clone(),
-            id,
-            next: 1,
-            input: data,
-            replay: VecDeque::new(),
-            unstarted: false,
-        })
+        Ok(self.run(id, data, VecDeque::new(), false))
     }
 
     /// Starts workflow `id` with `input`, writing its start record together
@@ -201,14 +254,7 @@ impl<J: Journal> Durable<J> {
     pub fn start_deferred<T: Value>(&self, id: WorkflowId, input: &T) -> Run<J> {
         let mut data = Vec::new();
         input.encode(&mut data);
-        Run {
-            journal: self.journal.clone(),
-            id,
-            next: 1,
-            input: data,
-            replay: VecDeque::new(),
-            unstarted: true,
-        }
+        self.run(id, data, VecDeque::new(), true)
     }
 
     /// The output of workflow `id`, if it finished.
@@ -238,14 +284,7 @@ impl<J: Journal> Durable<J> {
                     start.workflow
                 )));
             }
-            runs.push(Run {
-                journal: self.journal.clone(),
-                id: start.workflow,
-                next: 1,
-                input: start.data,
-                replay: entries,
-                unstarted: false,
-            });
+            runs.push(self.run(start.workflow, start.data, entries, false));
         }
         Ok(runs)
     }
@@ -262,6 +301,11 @@ pub struct Run<J> {
     /// Started with [`Durable::start_deferred`], and the start record is not
     /// written yet.
     unstarted: bool,
+    /// How often `recv` polls the journal.
+    poll: Duration,
+    /// Messages this execution received but may not have marked consumed,
+    /// by topic: `recv` passes over them.
+    skip: Vec<(String, u64)>,
 }
 
 impl<J: Journal> Run<J> {
@@ -457,6 +501,8 @@ impl<J: Journal> Run<J> {
 #[derive(Default)]
 pub struct MemoryJournal {
     entries: RefCell<Vec<(Entry, Instant)>>,
+    /// Messages, by number, with whether they were consumed.
+    messages: RefCell<Vec<(u64, Message, bool)>>,
 }
 
 impl MemoryJournal {
@@ -474,7 +520,28 @@ impl MemoryJournal {
         let now = Instant::now();
         MemoryJournal {
             entries: RefCell::new(entries.into_iter().map(|e| (e, now)).collect()),
+            messages: RefCell::default(),
         }
+    }
+
+    /// Every message stored so far, with whether it was consumed.
+    pub fn messages(&self) -> Vec<(Message, bool)> {
+        self.messages
+            .borrow()
+            .iter()
+            .map(|(_, m, c)| (m.clone(), *c))
+            .collect()
+    }
+
+    /// The same journal with `messages` stored in it, consumed or not, as
+    /// [`messages`](Self::messages) returns them.
+    pub fn with_messages(self, messages: Vec<(Message, bool)>) -> Self {
+        *self.messages.borrow_mut() = messages
+            .into_iter()
+            .enumerate()
+            .map(|(i, (m, c))| (i as u64 + 1, m, c))
+            .collect();
+        self
     }
 
     /// The workflows that finished more than `older_than` ago.
@@ -490,10 +557,15 @@ impl MemoryJournal {
 
     fn delete(&self, older_than: Duration, keep: impl Fn(&Entry) -> bool) -> u64 {
         let ids = self.finished_before(older_than);
+        let mut messages = self.messages.borrow_mut();
+        let before = messages.len();
+        messages.retain(|(_, m, _)| !ids.contains(&m.workflow));
+        let mut deleted = before - messages.len();
         let mut entries = self.entries.borrow_mut();
         let before = entries.len();
         entries.retain(|(e, _)| !ids.contains(&e.workflow) || keep(e));
-        (before - entries.len()) as u64
+        deleted += before - entries.len();
+        deleted as u64
     }
 }
 
@@ -529,6 +601,39 @@ impl Journal for MemoryJournal {
 
     async fn unfinished(&self) -> Result<Vec<Vec<Entry>>, Error> {
         Ok(group_unfinished(self.entries()))
+    }
+
+    async fn send(&self, message: Message) -> Result<(), Error> {
+        let mut messages = self.messages.borrow_mut();
+        if message.key.is_some() && messages.iter().any(|(_, m, _)| m.key == message.key) {
+            return Ok(());
+        }
+        let id = messages.last().map_or(1, |(id, _, _)| id + 1);
+        messages.push((id, message, false));
+        Ok(())
+    }
+
+    async fn receive(
+        &self,
+        workflow: WorkflowId,
+        topic: &str,
+        skip: &[u64],
+    ) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        Ok(self
+            .messages
+            .borrow()
+            .iter()
+            .find(|(id, m, consumed)| {
+                !consumed && m.workflow == workflow && m.topic == topic && !skip.contains(id)
+            })
+            .map(|(id, m, _)| (*id, m.data.clone())))
+    }
+
+    async fn consumed(&self, id: u64) -> Result<(), Error> {
+        if let Some(m) = self.messages.borrow_mut().iter_mut().find(|m| m.0 == id) {
+            m.2 = true;
+        }
+        Ok(())
     }
 }
 

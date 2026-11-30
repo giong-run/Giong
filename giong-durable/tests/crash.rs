@@ -159,6 +159,20 @@ where
     }
 }
 
+/// A message to itself, a nap and the message back, before the steps: the
+/// message is sent once (keyed with its step) and received once (recorded,
+/// then marked), however the kills fall.
+async fn talk<J: Journal>(run: &mut Run<J>) -> Result<(), Error> {
+    let id = run.id();
+    run.send(id, "self", &id).await?;
+    run.sleep("nap", Duration::from_millis(1)).await?;
+    let got: Option<u64> = run.recv("self", Duration::from_secs(60)).await?;
+    assert_eq!(got, Some(id), "workflow {id} got its message");
+    let again: Option<u64> = run.recv("self", Duration::ZERO).await?;
+    assert_eq!(again, None, "workflow {id} got its message twice");
+    Ok(())
+}
+
 fn expected(id: u64) -> u64 {
     id * 10 + STEPS as u64
 }
@@ -192,6 +206,7 @@ mod sqlite {
             drive(&d, move |mut run| {
                 let fx = fx.clone();
                 async move {
+                    talk(&mut run).await?;
                     let mut v: u64 = run.input::<u64>()? * 10;
                     for s in 0..STEPS {
                         let key = run.key();
@@ -244,8 +259,18 @@ mod sqlite {
                 assert_eq!(d.output::<u64>(id).await.unwrap(), Some(expected(id)));
             }
         });
+        let journal = rusqlite::Connection::open(dir.path().join("journal.db")).unwrap();
+        let (sent, unmarked): (i64, i64) = journal
+            .query_row(
+                "SELECT count(*), coalesce(sum(1 - consumed), 0) FROM messages",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sent, workflows() as i64, "one message per workflow");
         eprintln!(
-            "sqlite: {killed} kills, {} steps ran again after a kill",
+            "sqlite: {killed} kills, {} steps ran again after a kill, \
+             {unmarked} messages received but left unmarked by a kill",
             attempts - n
         );
         assert!(killed > 0, "no kill landed: the test proved nothing");
@@ -270,6 +295,7 @@ mod postgres {
             drive(&d, move |mut run| {
                 let pool = pool.clone();
                 async move {
+                    talk(&mut run).await?;
                     let id = run.id() as i64;
                     let mut v: u64 = run.input::<u64>()? * 10;
                     for s in 0..STEPS as i32 {
@@ -392,8 +418,21 @@ mod postgres {
             for id in 0..workflows() {
                 assert_eq!(d.output::<u64>(id).await.unwrap(), Some(expected(id)));
             }
+            let m = p
+                .query_one(
+                    &format!(
+                        "SELECT count(*), count(*) FILTER (WHERE NOT consumed) FROM {}",
+                        giong_durable::postgres::MESSAGES
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap();
+            let (sent, unmarked) = (m.get::<i64>(0).unwrap(), m.get::<i64>(1).unwrap());
+            assert_eq!(sent, workflows() as i64, "one message per workflow");
             eprintln!(
-                "postgres: {killed} kills, {} plain steps ran again after a kill",
+                "postgres: {killed} kills, {} plain steps ran again after a kill, \
+                 {unmarked} messages received but left unmarked by a kill",
                 attempts - n
             );
         });

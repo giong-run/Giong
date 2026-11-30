@@ -16,10 +16,13 @@ use giong_postgres::{Pool, Transaction};
 use crate::group::{Backend, GroupCommit, GroupStats};
 use std::time::Duration;
 
-use crate::{name_hash, Code, Entry, Error, Journal, Kind, Run, Value, WorkflowId};
+use crate::{name_hash, Code, Entry, Error, Journal, Kind, Message, Run, Value, WorkflowId};
 
 /// The table the journal lives in.
 pub const TABLE: &str = "giong_durable_journal";
+
+/// The table messages for workflows wait in.
+pub const MESSAGES: &str = "giong_durable_messages";
 
 /// A journal in a PostgreSQL table, written through one worker's pool.
 pub struct PgJournal {
@@ -48,7 +51,17 @@ impl PgJournal {
              );
              ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS
                  at BIGINT NOT NULL DEFAULT (extract(epoch FROM clock_timestamp()) * 1000)::bigint;
-             CREATE INDEX IF NOT EXISTS {TABLE}_finished ON {TABLE} (at) WHERE kind = 2"
+             CREATE INDEX IF NOT EXISTS {TABLE}_finished ON {TABLE} (at) WHERE kind = 2;
+             CREATE TABLE IF NOT EXISTS {MESSAGES} (
+                 id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                 workflow BIGINT NOT NULL,
+                 topic TEXT NOT NULL,
+                 key TEXT UNIQUE,
+                 data BYTEA NOT NULL,
+                 consumed BOOLEAN NOT NULL DEFAULT false
+             );
+             CREATE INDEX IF NOT EXISTS {MESSAGES}_waiting ON {MESSAGES} (workflow, topic, id)
+                 WHERE NOT consumed"
         ))
         .await
         .map_err(Error::journal)
@@ -128,6 +141,29 @@ fn finished_before() -> String {
     )
 }
 
+impl PgJournal {
+    /// Deletes the messages and the records matching `which` of workflows
+    /// finished more than `older_than` ago, in one statement.
+    async fn delete(&self, older_than: Duration, which: &str) -> Result<u64, Error> {
+        let ms = older_than.as_millis() as i64;
+        let row = self
+            .pool()
+            .query_one(
+                &format!(
+                    "WITH done AS ({}),
+                     m AS (DELETE FROM {MESSAGES} WHERE workflow IN (SELECT workflow FROM done) RETURNING 1),
+                     j AS (DELETE FROM {TABLE} WHERE {which} AND workflow IN (SELECT workflow FROM done) RETURNING 1)
+                     SELECT (SELECT count(*) FROM m) + (SELECT count(*) FROM j)",
+                    finished_before()
+                ),
+                &[&ms],
+            )
+            .await
+            .map_err(Error::journal)?;
+        row.get::<i64>(0).map(|n| n as u64).map_err(Error::journal)
+    }
+}
+
 impl Journal for PgJournal {
     async fn output(&self, workflow: WorkflowId) -> Result<Option<Vec<u8>>, Error> {
         let row = self
@@ -143,30 +179,63 @@ impl Journal for PgJournal {
     }
 
     async fn compact(&self, older_than: Duration) -> Result<u64, Error> {
-        let ms = older_than.as_millis() as i64;
-        self.pool()
-            .execute(
-                &format!(
-                    "DELETE FROM {TABLE} WHERE kind = 1 AND workflow IN ({})",
-                    finished_before()
-                ),
-                &[&ms],
-            )
-            .await
-            .map_err(Error::journal)
+        self.delete(older_than, "kind = 1").await
     }
 
     async fn forget(&self, older_than: Duration) -> Result<u64, Error> {
-        let ms = older_than.as_millis() as i64;
+        self.delete(older_than, "true").await
+    }
+
+    async fn send(&self, m: Message) -> Result<(), Error> {
         self.pool()
             .execute(
                 &format!(
-                    "DELETE FROM {TABLE} WHERE workflow IN ({})",
-                    finished_before()
+                    "INSERT INTO {MESSAGES} (workflow, topic, key, data) VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (key) DO NOTHING"
                 ),
-                &[&ms],
+                &[&(m.workflow as i64), &m.topic, &m.key, &m.data],
             )
             .await
+            .map(|_| ())
+            .map_err(Error::journal)
+    }
+
+    async fn receive(
+        &self,
+        workflow: WorkflowId,
+        topic: &str,
+        skip: &[u64],
+    ) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        // Among the first skip.len() + 1 waiting messages, at least one is
+        // not skipped, if any is.
+        let rows = self
+            .pool()
+            .query(
+                &format!(
+                    "SELECT id, data FROM {MESSAGES} WHERE workflow = $1 AND topic = $2 \
+                     AND NOT consumed ORDER BY id LIMIT $3"
+                ),
+                &[&(workflow as i64), &topic, &(skip.len() as i64 + 1)],
+            )
+            .await
+            .map_err(Error::journal)?;
+        for r in &rows {
+            let id = r.get::<i64>(0).map_err(Error::journal)? as u64;
+            if !skip.contains(&id) {
+                return Ok(Some((id, r.get::<Vec<u8>>(1).map_err(Error::journal)?)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn consumed(&self, id: u64) -> Result<(), Error> {
+        self.pool()
+            .execute(
+                &format!("UPDATE {MESSAGES} SET consumed = true WHERE id = $1"),
+                &[&(id as i64)],
+            )
+            .await
+            .map(|_| ())
             .map_err(Error::journal)
     }
 

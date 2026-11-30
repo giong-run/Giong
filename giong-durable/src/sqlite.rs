@@ -13,7 +13,7 @@ use rusqlite::{params, Connection};
 use crate::group::{Backend, GroupCommit, GroupStats};
 use std::time::Duration;
 
-use crate::{group_unfinished, Entry, Error, Journal, Kind, WorkflowId};
+use crate::{group_unfinished, Entry, Error, Journal, Kind, Message, WorkflowId};
 
 /// A journal in one SQLite file. Open one per worker, each on its own file:
 /// SQLite has one writer per file.
@@ -41,7 +41,17 @@ impl SqliteJournal {
                  at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
                  PRIMARY KEY (workflow, seq)
              ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS journal_finished ON journal (at) WHERE kind = 2;",
+             CREATE INDEX IF NOT EXISTS journal_finished ON journal (at) WHERE kind = 2;
+             CREATE TABLE IF NOT EXISTS messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 workflow INTEGER NOT NULL,
+                 topic TEXT NOT NULL,
+                 key TEXT UNIQUE,
+                 data BLOB NOT NULL,
+                 consumed INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS messages_waiting ON messages (workflow, topic, id)
+                 WHERE consumed = 0;",
         )
         .map_err(Error::journal)?;
         Ok(SqliteJournal {
@@ -90,6 +100,26 @@ impl Backend for Writer {
 }
 
 impl SqliteJournal {
+    /// Deletes the messages and the records matching `which` of workflows
+    /// finished more than `older_than` ago, in one transaction.
+    async fn delete(&self, older_than: Duration, which: &'static str) -> Result<u64, Error> {
+        let ms = older_than.as_millis() as i64;
+        self.with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let mut n = tx.execute(
+                &format!("DELETE FROM messages WHERE workflow IN ({FINISHED_BEFORE})"),
+                [ms],
+            )?;
+            n += tx.execute(
+                &format!("DELETE FROM journal WHERE {which} AND workflow IN ({FINISHED_BEFORE})"),
+                [ms],
+            )?;
+            tx.commit()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
     /// Runs `f` on the connection, on the blocking lane.
     async fn with_conn<T: Send + 'static>(
         &self,
@@ -125,25 +155,58 @@ impl Journal for SqliteJournal {
     }
 
     async fn compact(&self, older_than: Duration) -> Result<u64, Error> {
-        let ms = older_than.as_millis() as i64;
+        self.delete(older_than, "kind = 1").await
+    }
+
+    async fn forget(&self, older_than: Duration) -> Result<u64, Error> {
+        self.delete(older_than, "true").await
+    }
+
+    async fn send(&self, m: Message) -> Result<(), Error> {
         self.with_conn(move |c| {
-            c.execute(
-                &format!("DELETE FROM journal WHERE kind = 1 AND workflow IN ({FINISHED_BEFORE})"),
-                [ms],
-            )
-            .map(|n| n as u64)
+            c.prepare_cached(
+                "INSERT OR IGNORE INTO messages (workflow, topic, key, data) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![m.workflow as i64, m.topic, m.key, m.data])
+            .map(|_| ())
         })
         .await
     }
 
-    async fn forget(&self, older_than: Duration) -> Result<u64, Error> {
-        let ms = older_than.as_millis() as i64;
+    async fn receive(
+        &self,
+        workflow: WorkflowId,
+        topic: &str,
+        skip: &[u64],
+    ) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        let (topic, skip) = (topic.to_owned(), skip.to_vec());
         self.with_conn(move |c| {
-            c.execute(
-                &format!("DELETE FROM journal WHERE workflow IN ({FINISHED_BEFORE})"),
-                [ms],
-            )
-            .map(|n| n as u64)
+            // Among the first skip.len() + 1 waiting messages, at least one
+            // is not skipped, if any is.
+            let mut q = c.prepare_cached(
+                "SELECT id, data FROM messages WHERE workflow = ?1 AND topic = ?2 AND consumed = 0 \
+                 ORDER BY id LIMIT ?3",
+            )?;
+            let rows = q.query_map(
+                params![workflow as i64, topic, skip.len() as i64 + 1],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)),
+            )?;
+            for row in rows {
+                let (id, data) = row?;
+                if !skip.contains(&id) {
+                    return Ok(Some((id, data)));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+
+    async fn consumed(&self, id: u64) -> Result<(), Error> {
+        self.with_conn(move |c| {
+            c.prepare_cached("UPDATE messages SET consumed = 1 WHERE id = ?1")?
+                .execute([id as i64])
+                .map(|_| ())
         })
         .await
     }
