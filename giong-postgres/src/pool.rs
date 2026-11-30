@@ -14,6 +14,8 @@ use giong::time::Instant;
 use crate::client::{Client, Transaction};
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
+#[cfg(feature = "listen")]
+use crate::listen::Listener;
 use crate::row::Row;
 use crate::types::ToSql;
 
@@ -632,6 +634,30 @@ impl Pool {
         refuse_on_shared(sql, true)?;
         let client = self.shared().await?;
         client.batch_execute(sql).await
+    }
+
+    /// Opens a connection of its own to the pool's server, outside the
+    /// pool's connections, and listens to `channel` on it: a [`Listener`]
+    /// whose [`recv`](Listener::recv) returns the notifications sent to the
+    /// channel with `NOTIFY channel, 'payload'` or
+    /// `SELECT pg_notify('channel', 'payload')`. Built with the `listen`
+    /// feature.
+    ///
+    /// The channel name is taken as it is (quoted), as `pg_notify` takes
+    /// it: `"Jobs"` and `"jobs"` are two channels. Notifications sent once
+    /// this returns are received; read the state they report on after it
+    /// returns, so that no change falls in between.
+    ///
+    /// Fails as [`Client::connect`] does, with [`ErrorKind::Statement`] for
+    /// a channel name that is empty, longer than 63 bytes or contains a NUL
+    /// byte (nothing is sent), and with the server's error if it refuses
+    /// `LISTEN` (a standby does).
+    ///
+    /// Cancel safe: if the future is dropped, the connection being opened is
+    /// closed.
+    #[cfg(feature = "listen")]
+    pub async fn listen(&self, channel: &str) -> Result<Listener, Error> {
+        Listener::open(self.inner.config.clone(), channel).await
     }
 
     /// Takes a connection for this task alone, for a transaction, session
