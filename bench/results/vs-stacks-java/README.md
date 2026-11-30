@@ -57,11 +57,15 @@ Saturated req/s comes from wrk on the same machine; it is indicative only.
 | Spring Boot native image + the 6 JDK `.so` files `native-image` puts beside it | 94.41 (72x) |
 | Spring Boot, JDK 21 + fat jar | 319.78 (245x) |
 
+A profile-guided native build, run afterwards: [`../vs-stacks-java-pgo/`](../vs-stacks-java-pgo/README.md).
+PGO gives the native image 23% more throughput and 27% less RSS, but it still serves about
+a third of the JVM's saturated throughput.
+
 ## Limits
 
 - Only `-Xmx` was tried. Other JVM settings that shrink RSS (fewer Tomcat threads, a
   smaller `-Xss`, `-XX:MaxMetaspaceSize`, a smaller code cache, `-XX:+UseSerialGC`, CDS
-  or CRaC) and native-image options (`-R:MaxHeapSize`, G1 on Oracle GraalVM, PGO) were
+  or CRaC) and native-image options (`-R:MaxHeapSize`, G1 on Oracle GraalVM) were
   not, and would move these numbers.
 - One small VM, loopback, a small JSON API. See [`vs-stacks`](../vs-stacks/README.md) for
   the other stacks and the method.
