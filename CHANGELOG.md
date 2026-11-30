@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-11-30
+
 Receive bundles, and a leaner HTTP stack. The new `Builder::recv_bundles(true)` (off by
 default; io_uring on Linux 6.18 and newer with packed buffers) lets a stream receive take
 several pool buffers in one completion: one worker receiving 8 bulk streams moved 2.9 times as
@@ -22,6 +24,46 @@ header names when giong-http is compiled (about 2% fewer). The client remembers 
 its last request and parses URLs in one pass: its HTTP/1.1 requests take 3.8% fewer
 instructions, HTTPS 2.5% and HTTP/2 2.4%. Every head, header block and URL comes out the same
 as before. No API is removed or changed.
+
+### Added
+
+- **giong**: `Builder::recv_bundles(true)` lets a stream receive take several pool buffers in
+  one completion (`IoUringFeature::RecvBundles`, io_uring on Linux 6.18 and newer with packed
+  buffers). A stream that brings more than one buffer's worth at a time then costs one pass
+  through the socket and one completion instead of one per buffer; `recv` still hands out one
+  buffer at a time, and `recv_into` stops the bundle so that a large body still goes straight
+  into its own buffer. One worker receiving 8 bulk streams moved 2.9 times as many bytes per
+  second with 61% less CPU per GiB, 64 streams 2.4 times with 51% less; one stream stayed
+  level, and HTTP uploads of 16 and 64 KiB came within 2% (inside the spread of the runs). The
+  cost is on small messages: a TCP echo runs about 6% more instructions per round trip and an
+  HTTP/1 request 3% more, so it is off by default and meant for services that receive in bulk.
+  Other kernels, drivers and systems ignore it, and `GIONG_IO_URING_OFF=recv-bundles` turns it
+  off again. Method and raw data: `bench/pipelines`, `bench/results/pipelines-bundles/`.
+
+### Changed
+
+- **giong-http**: the client remembers the route of its last request (comparing it costs a
+  tenth of hashing it), times its idle connections by the worker's clock of the turn instead
+  of a clock read per request, and reads a URL's authority and host in one pass each.
+  HTTP/1.1 requests from the client take 3.8% fewer instructions, HTTPS 2.5% and HTTP/2
+  2.4%; every URL parses to the same answer as before (`bench/results/client-request/`).
+- **giong-http**: an HTTP/2 connection, served or opened by the client, waits for its
+  deadlines (and, served, for the shutdown) on one alarm armed from one wait to the next,
+  instead of a timer taken out of the wheel and put back whenever its deadline moved
+  (twice a request) and a separate shutdown registration. An HTTP/2 request and response
+  take 3.0% fewer instructions, and an idle HTTP/2 connection keeps 88 bytes less (−3.7%)
+  (`bench/results/h2-alarm/`).
+- **giong-http**: request and response heads are scanned eight bytes at a time: the search
+  for the end of a head, the colon after each field name and the check of each field value
+  (HTTP/1.1, and the field values of HTTP/2 and HTTP/3). A browser's request (15 headers,
+  767 bytes) takes a third fewer instructions to serve, the client's HTTP/1.1 requests 6%
+  fewer; the verdict on every head is the same (`bench/results/header-scan/`).
+- **giong-http**: the HTTP/2 header encoder finds the fixed names of every request and
+  response (`:method`, `:scheme`, `:authority`, `:path`, `:status`, `date`,
+  `content-length`) in the static table when giong-http is compiled instead of looking them
+  up per field, and writes one-byte integers without a call. An HTTP/2 request and response
+  take about 2% fewer instructions; the blocks are the same bytes as before
+  (`bench/results/hpack-encode/`).
 
 ## [1.6.2] - 2026-11-29
 
@@ -4577,7 +4619,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.2...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.3...HEAD
+[1.6.3]: https://github.com/giong-run/Giong/compare/v1.6.2...v1.6.3
 [1.6.2]: https://github.com/giong-run/Giong/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/giong-run/Giong/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/giong-run/Giong/compare/v1.5.7...v1.6.0
