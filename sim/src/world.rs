@@ -85,6 +85,9 @@ pub(crate) struct World {
     pub(crate) keep: usize,
     pub(crate) full: Option<Vec<String>>,
     pub(crate) injected: FaultCounts,
+    /// Every clock jump of the run: where it started and how long it was,
+    /// in nanoseconds (see [`clock_jumps_since`](crate::clock_jumps_since)).
+    pub(crate) jumps: Vec<(u64, u64)>,
     pub(crate) limit_ns: u64,
     pub(crate) failure: Option<String>,
     /// `steps` when the running thread got the baton (for time slices).
@@ -227,6 +230,7 @@ impl World {
             keep,
             full: full.then(Vec::new),
             injected: BTreeMap::new(),
+            jumps: Vec::new(),
             limit_ns,
             failure: None,
             slice_from: 0,
@@ -341,6 +345,7 @@ impl World {
         self.now += cost;
         if self.faults.clock_jump > 0.0 && self.fault(self.faults.clock_jump, "clock-jump") {
             let jump = self.between(1, 30) * 1_000_000_000;
+            self.jumps.push((self.now, jump));
             self.now += jump;
         }
         self.run_due();
