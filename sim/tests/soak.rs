@@ -18,6 +18,9 @@
 //! while a request is on its way can use up the server's request timeout,
 //! and then the server's 408 is the right answer, so it counts as an error,
 //! but only when the request really took that long on the client's clock.
+//! A timer may then be late by the jumps that came after its deadline (one
+//! that carried the clock past it, and any before its task ran), and by
+//! less than a second more.
 //!
 //! `GIONG_SIM_SOAK_DAYS` sets the length (default 90 days; the hostile runs
 //! take a seventh of that each, over `GIONG_SIM_SEEDS` seeds, default 10,
@@ -65,6 +68,42 @@ fn alive() -> Alive {
     }
 }
 
+/// How late a timer may wake beyond the clock's jumps after its deadline.
+const SLACK: Duration = Duration::from_millis(50);
+
+/// How long after `due` it is now, and how much of that the clock jumped
+/// (zero without clock jumps).
+fn late(due: Instant) -> (Duration, Duration) {
+    let now = Instant::now();
+    assert!(now >= due, "woke {:?} early", due - now);
+    (now - due, giong_sim::clock_jumps_since(due))
+}
+
+/// Before the first run of a test binary: two hours without faults, so
+/// that every run starts from the same process (see
+/// [`giong_sim::warm_up`]) and a failing seed replays alone, in a fresh
+/// process, as it ran among others.
+fn warm_up() {
+    giong_sim::warm_up(0, &Faults::none(), || {
+        soak(2, false);
+    });
+}
+
+/// Prints how to replay a hostile run when it panics.
+struct Hint(u64);
+
+impl Drop for Hint {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "soak: replay with GIONG_SIM_SEED={} GIONG_SIM_SOAK_DAYS={} cargo test --release --test soak -- --exact days_of_uptime_under_hostile_faults",
+                self.0,
+                days()
+            );
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Outcome {
     ok: usize,
@@ -73,8 +112,8 @@ struct Outcome {
 }
 
 /// `jumps`: the monotonic clock may jump forward (a stalled host), so
-/// timers can be late by as much as one jump (30 s), never early.
-fn soak(days: u64, jumps: bool) -> Outcome {
+/// timers can be late by the jumps after their deadline, never early.
+fn soak(hours: u64, jumps: bool) -> Outcome {
     giong::block_on(async move {
         let listener = TcpListener::bind("127.0.0.1:8080").unwrap();
         // The low-memory refusal reads the host's free memory, which must
@@ -96,10 +135,12 @@ fn soak(days: u64, jumps: bool) -> Outcome {
         // Timers that span the run: a sleep for half of it, and a
         // 10-minute ticker.
         let start = Instant::now();
-        let half = Duration::from_secs(days * 43_200);
+        let half = Duration::from_secs(hours * 1800);
         let long = giong::spawn(async move {
-            giong::time::sleep(half).await;
-            start.elapsed()
+            let sleep = giong::time::sleep(half);
+            let due = sleep.deadline();
+            sleep.await;
+            (due.duration_since(start), late(due))
         });
         let ticks = giong::spawn(async move {
             let mut n = 0u64;
@@ -108,8 +149,8 @@ fn soak(days: u64, jumps: bool) -> Outcome {
                 next += Duration::from_secs(600);
                 giong::time::sleep_until(next).await;
                 n += 1;
-                if next.duration_since(start) >= Duration::from_secs(days * 86_400) {
-                    return (n, Instant::now().duration_since(next));
+                if next.duration_since(start) >= Duration::from_secs(hours * 3600) {
+                    return (n, late(next));
                 }
             }
         });
@@ -118,7 +159,7 @@ fn soak(days: u64, jumps: bool) -> Outcome {
         giong::time::sleep(Duration::from_millis(10)).await;
         let startup = alive();
         let mut out = Outcome::default();
-        for hour in 0..days * 24 {
+        for hour in 0..hours {
             let tasks: Vec<_> = (0..BURST)
                 .map(|t| {
                     let client = client.clone();
@@ -203,15 +244,19 @@ fn soak(days: u64, jumps: bool) -> Outcome {
             "at the end: {end:?}, at startup {startup:?}"
         );
 
-        let slept = long.await.unwrap();
-        let slack = Duration::from_secs(if jumps { 31 } else { 1 });
+        let (due, (late, jumped)) = long.await.unwrap();
+        assert!(due >= half, "a sleep of {half:?} was due after {due:?}");
         assert!(
-            slept >= half && slept < half + slack,
-            "a sleep of {half:?} took {slept:?}"
+            late < SLACK + jumped,
+            "a sleep of {half:?} woke {late:?} after its deadline, {jumped:?} of it clock jumps"
         );
-        let (n, late) = ticks.await.unwrap();
-        assert_eq!(n, days * 24 * 6, "10-minute ticks");
-        assert!(late < slack, "the last tick was {late:?} late");
+        assert!(jumps || jumped.is_zero());
+        let (n, (late, jumped)) = ticks.await.unwrap();
+        assert_eq!(n, hours * 6, "10-minute ticks");
+        assert!(
+            late < SLACK + jumped,
+            "the last tick was {late:?} late, {jumped:?} of it clock jumps"
+        );
         out
     })
 }
@@ -226,11 +271,12 @@ fn days() -> u64 {
 #[test]
 fn weeks_of_uptime_under_benign_faults() {
     let days = days();
+    warm_up();
     let real = Instant::now();
     let (out, r) = Sim::new(giong_sim::replay_seed().unwrap_or(7))
         .faults(Faults::benign())
         .time_limit(Duration::from_secs((days + 1) * 86_400))
-        .run(move || soak(days, false));
+        .run(move || soak(days * 24, false));
     assert_eq!(out.errors, 0, "{out:?}");
     assert_eq!(out.ok, days as usize * 24 * BURST);
     assert!(r.open.is_empty(), "left open: {:?}", r.open);
@@ -260,14 +306,19 @@ fn days_of_uptime_under_hostile_faults() {
         Some(s) => vec![s],
         None => (from..from + seeds).collect(),
     };
+    warm_up();
     for seed in seeds {
+        // The length is part of the replay: giong-sim's own line names the
+        // seed only.
+        let hint = Hint(seed);
         let (out, r) = Sim::new(seed)
             .faults(Faults::hostile())
             .time_limit(Duration::from_secs((days + 1) * 86_400))
-            .run(move || soak(days, true));
+            .run(move || soak(days * 24, true));
         assert_eq!(out.ok + out.errors, days as usize * 24 * BURST);
         assert!(r.open.is_empty(), "seed {seed}: left open: {:?}", r.open);
         simulated += r.virtual_time;
+        std::mem::forget(hint);
     }
     eprintln!(
         "soak: {:.1} simulated days under hostile faults, {:?} real",
