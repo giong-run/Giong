@@ -32,6 +32,11 @@ fn workflows() -> u64 {
 const STEPS: u32 = 5;
 const CONCURRENCY: usize = 16;
 
+/// A child is killed `KILL_FROM_US` to `KILL_FROM_US + KILL_SPAN_US`
+/// microseconds after it starts.
+const KILL_FROM_US: u64 = 3_000;
+const KILL_SPAN_US: u64 = 40_000;
+
 fn kills() -> usize {
     std::env::var("GIONG_DURABLE_CRASH_KILLS")
         .ok()
@@ -75,9 +80,9 @@ fn run_with_kills(case: &str, env: &[(&str, String)]) -> usize {
         }
         let mut child = cmd.spawn().unwrap();
         if killed < target {
-            // Most kills land while workflows run; a child usually needs
-            // 100-300 ms to start up and finish everything.
-            let wait = Duration::from_micros(3_000 + rng.next() % 40_000);
+            // Most kills land while workflows run: a fresh run's workflows
+            // take at least twice the latest kill moment (see `talk`).
+            let wait = Duration::from_micros(KILL_FROM_US + rng.next() % KILL_SPAN_US);
             let deadline = Instant::now() + wait;
             loop {
                 if let Some(status) = child.try_wait().unwrap() {
@@ -162,7 +167,15 @@ where
 /// A message to itself, a nap and the message back, before the steps: the
 /// message is sent once (keyed with its step) and received once (recorded,
 /// then marked), however the kills fall.
+///
+/// Each execution also pauses (not durably) for long enough that a run
+/// doing every workflow lasts at least twice the latest kill moment: on a
+/// fast machine the work alone can finish before it, and the first kill
+/// would never land (#625).
 async fn talk<J: Journal>(run: &mut Run<J>) -> Result<(), Error> {
+    let per_task = workflows().div_ceil(CONCURRENCY as u64).max(1);
+    let pause = 2 * (KILL_FROM_US + KILL_SPAN_US) / per_task;
+    giong::time::sleep(Duration::from_micros(pause)).await;
     let id = run.id();
     run.send(id, "self", &id).await?;
     run.sleep("nap", Duration::from_millis(1)).await?;
