@@ -564,9 +564,10 @@ fn the_statement_timeout_is_enforced_by_the_server() {
         // runners acts on its 100 ms limit late: more than 5 s on a
         // windows-2022 runner, 31.4 s on a windows-2025 one where the cancel
         // test, the same query on the same server shortly before, stopped
-        // in under 3 s. The wait is on the server's side, not the client's,
-        // so the bound there only says it did not hang.
-        let bound = Duration::from_secs(if cfg!(windows) { 120 } else { 5 });
+        // in under 3 s. MySQL 9.1 on a Linux runner once took 6.5 s (#613).
+        // The wait is on the server's side, not the client's, so the bound
+        // only says it did not hang.
+        let bound = Duration::from_secs(if cfg!(windows) { 120 } else { 30 });
         assert!(started.elapsed() < bound, "{:?}", started.elapsed());
         assert_eq!(
             client
