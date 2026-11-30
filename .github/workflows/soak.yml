@@ -31,6 +31,9 @@ on:
       sandbox:
         description: GIONG_SANDBOX for the runtime soak on the runner's kernel (read-only or read-write; empty for no sandbox)
         default: ""
+      io_uring_on:
+        description: GIONG_IO_URING_ON for the Linux soaks, to soak an opt-in io_uring feature (recv-bundles; empty for the defaults)
+        default: ""
 
 permissions:
   contents: read
@@ -56,6 +59,9 @@ jobs:
       GIONG_KTLS_REQUIRED: 1
       # A run by hand can soak the runtime under giong's sandbox.
       GIONG_SANDBOX: ${{ matrix.workload == 'runtime' && inputs.sandbox || '' }}
+      # A run by hand can soak an opt-in io_uring feature, which the
+      # defaults never take (Builder::recv_bundles: recv-bundles).
+      GIONG_IO_URING_ON: ${{ inputs.io_uring_on || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master

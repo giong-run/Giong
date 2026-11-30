@@ -126,6 +126,10 @@ pub struct Config {
     pub(crate) port: u16,
     pub(crate) user: Option<String>,
     pub(crate) password: Option<Password>,
+    /// The password as a capability grant's secret, revealed only to a
+    /// server it is bound to (`password_secret`).
+    #[cfg(feature = "unstable-grants")]
+    pub(crate) password_secret: Option<giong::grant::SecretRef>,
     pub(crate) database: Option<String>,
     pub(crate) application_name: Option<String>,
     pub(crate) session: Vec<(String, String)>,
@@ -177,6 +181,8 @@ impl Config {
             port: 3306,
             user: None,
             password: None,
+            #[cfg(feature = "unstable-grants")]
+            password_secret: None,
             database: None,
             application_name: None,
             session: Vec::new(),
@@ -227,6 +233,18 @@ impl Config {
     /// from memory when dropped; the string passed in is the caller's.
     pub fn password(mut self, password: &str) -> Self {
         self.password = Some(Password(Zeroizing::new(password.to_owned())));
+        self
+    }
+
+    /// The password as a capability grant's secret (see
+    /// [`giong::grant::secret`]): it is revealed only if every grant that
+    /// gave the handle binds the secret to the server's host and port, and
+    /// the connection was made to that host by name (over TLS, with that
+    /// name as the server's); otherwise logging in fails with `GIONG-E0054`.
+    /// A password set with [`password`](Self::password) is used first.
+    #[cfg(feature = "unstable-grants")]
+    pub fn password_secret(mut self, secret: giong::grant::SecretRef) -> Self {
+        self.password_secret = Some(secret);
         self
     }
 

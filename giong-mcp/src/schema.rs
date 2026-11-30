@@ -478,3 +478,34 @@ pub(crate) fn slow_requests() -> Value {
         ],
     )
 }
+
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn grants() -> Value {
+    object(
+        json!({
+            "grants": array(object(
+                json!({
+                    "label": text(),
+                    "audit": { "type": "boolean" },
+                    "rules": array(text()),
+                    "allowed": int(),
+                    "refused": int(),
+                    "audited": int(),
+                }),
+                &["label", "audit", "rules", "allowed", "refused", "audited"],
+            )),
+            "decisions": array(object(
+                json!({
+                    "unix_ms": int(),
+                    "grant": text(),
+                    "effect": text(),
+                    "target": text(),
+                    "verdict": { "type": "string", "enum": ["refused", "audited", "allowed"] },
+                }),
+                &["unix_ms", "grant", "effect", "target", "verdict"],
+            )),
+            "note": text(),
+        }),
+        &["grants", "decisions"],
+    )
+}

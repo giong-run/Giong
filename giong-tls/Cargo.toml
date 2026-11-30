@@ -1,6 +1,6 @@
 [package]
 name = "giong-tls"
-version = "1.6.1"
+version = "1.6.3"
 edition = "2021"
 rust-version = "1.80"
 description = "TLS for the giong thread-per-core runtime, built on rustls"
@@ -25,9 +25,13 @@ unstable-rustls = []
 # and X25519MLKEM768 offered first, on the server and the client. Building
 # aws-lc-rs needs a C compiler and CMake.
 post-quantum = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+# `TlsStream` implements `giong::grant::Destination` (capability grants,
+# giong's `unstable-grants`): a secret bound to a host can be revealed to a
+# TLS connection to it. Off by default; unstable like giong's feature.
+unstable-grants = ["giong/unstable-grants"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.1" }
+giong = { path = "..", version = "1.6.3" }
 libc = "0.2.172"
 rustls = { version = "0.23.33", default-features = false, features = ["ring", "std", "tls12"] }
 # `CertificateDer`, the one type from outside the crate in the stable API:

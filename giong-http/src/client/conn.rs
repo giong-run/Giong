@@ -101,6 +101,25 @@ pub(crate) struct Conn {
     pub(crate) idle_since: Instant,
 }
 
+/// Where the connection goes, for a secret header: a TCP connection made by
+/// host name inside a grant, or TLS over one with that name.
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for Stream {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        match self {
+            Stream::Tcp(tcp) => tcp.peer(),
+            Stream::Tls(tls) => tls.peer(),
+        }
+    }
+}
+
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for Conn {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        self.stream.peer()
+    }
+}
+
 /// Where the bytes of a response come from: a connection's socket or, for
 /// the `response_body` fuzz target and its randomised test, bytes in
 /// memory. Reading a response ([`read_answer`], [`Body::read`]) needs

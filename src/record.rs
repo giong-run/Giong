@@ -73,7 +73,7 @@ pub use format::{Event, Events, Recording};
 // Some are used by Unix-only code.
 #[cfg_attr(windows, allow(unused_imports))]
 pub(crate) use format::{
-    Header, FLAG_END_MISSED, FLAG_OTHERS_RUNNABLE, FLAG_SHUTDOWN, FOREIGN_JOB, FOREIGN_RUN,
-    VALUE_FILE_LEN,
+    Header, FLAG_END_MISSED, FLAG_OTHERS_RUNNABLE, FLAG_RECV_ONCE, FLAG_SHUTDOWN, FOREIGN_JOB,
+    FOREIGN_RUN, VALUE_FILE_LEN,
 };
 pub(crate) use session::*;

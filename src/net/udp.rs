@@ -599,6 +599,11 @@ impl UdpSocket {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let mut last_err = None;
         for addr in resolved(&addr, "UdpSocket::bind")? {
+            // Port 0 is a socket that only sends: its datagrams are checked.
+            #[cfg(feature = "unstable-grants")]
+            if addr.port() != 0 {
+                crate::grant::check(&crate::grant::Effect::Listen(addr))?;
+            }
             match Self::bind_addr(addr) {
                 Ok(socket) => return Ok(socket),
                 Err(e) => last_err = Some(e),
@@ -701,6 +706,8 @@ impl UdpSocket {
     pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
         let mut last_err = None;
         for addr in resolved(&addr, "UdpSocket::connect")? {
+            #[cfg(feature = "unstable-grants")]
+            crate::grant::check_connect(addr)?;
             // Connecting a UDP socket only records the address: it never blocks.
             match self.sock.connect(&addr.into()) {
                 Ok(()) => {
@@ -919,6 +926,10 @@ impl UdpSocket {
     /// Not cancel safe: if the future is dropped, the datagram may have been
     /// sent.
     pub async fn send_to<B: IoBuf>(&self, buf: B, addr: SocketAddr) -> (io::Result<usize>, B) {
+        #[cfg(feature = "unstable-grants")]
+        if let Err(e) = crate::grant::check_connect(addr) {
+            return (Err(e), buf);
+        }
         let addr = SockAddr::from(addr);
         let fd = self.sock.as_raw_fd();
         // At once where the socket has room (see `Driver::try_send_to`),
@@ -1434,6 +1445,10 @@ impl UdpSocket {
         addr: SocketAddr,
         options: &SendOptions,
     ) -> (io::Result<usize>, B) {
+        #[cfg(feature = "unstable-grants")]
+        if let Err(e) = crate::grant::check_connect(addr) {
+            return (Err(e), buf);
+        }
         let (segment_size, ecn) = (options.segment_size, options.ecn);
         #[cfg(target_os = "macos")]
         if segment_size > 0 && segment_size < buf.len() {

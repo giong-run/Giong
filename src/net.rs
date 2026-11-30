@@ -757,7 +757,7 @@ impl StreamSocket {
                         return Poll::Ready(Ok(buf));
                     }
                     MultiPoll::NeedArm => {
-                        let once = self.bulk.get() > 0;
+                        let once = self.bulk.get() > 0 || driver.recv_once();
                         if !wait_for_pool(&mut driver, cx, once) {
                             return Poll::Pending;
                         }
@@ -867,6 +867,7 @@ impl StreamSocket {
             if driver.kind() != crate::DriverKind::IoUring {
                 return Poll::Ready(Stopped::Empty);
             }
+            driver.stop_bundle(key);
             match driver.poll_multi(key, cx.waker()) {
                 MultiPoll::Item(res) => Poll::Ready(Stopped::Item(res)),
                 MultiPoll::Data(buf) => Poll::Ready(Stopped::Data(buf)),
@@ -1513,6 +1514,8 @@ impl TcpListener {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let mut last_err = None;
         for addr in addr::resolved(&addr, "TcpListener::bind")? {
+            #[cfg(feature = "unstable-grants")]
+            crate::grant::check(&crate::grant::Effect::Listen(addr))?;
             match Self::bind_addr(addr) {
                 Ok(listener) => return Ok(listener),
                 Err(e) => last_err = Some(e),
@@ -1664,6 +1667,8 @@ impl TcpListener {
         };
         Ok(TcpStream {
             inner: StreamSocket::new(inner),
+            #[cfg(feature = "unstable-grants")]
+            peer: None,
         })
     }
 
@@ -1772,6 +1777,9 @@ pub(crate) fn inet_addr(addr: SockAddr) -> io::Result<SocketAddr> {
 /// only one may write at any given time.
 pub struct TcpStream {
     inner: StreamSocket,
+    /// Where it was connected by name under a capability grant.
+    #[cfg(feature = "unstable-grants")]
+    peer: Option<Box<crate::grant::Peer>>,
 }
 
 impl TcpStream {
@@ -1801,15 +1809,50 @@ impl TcpStream {
     /// so no connection is left behind (the server may have seen one open and
     /// close).
     pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
+        // Under a capability grant: the name is checked before it is
+        // resolved, an address before it is connected to, and a stream
+        // connected by name remembers where it goes, for secrets. Both ways
+        // share one `connect_first`, so that its code (and this future) is
+        // not doubled by the feature.
+        #[cfg(feature = "unstable-grants")]
+        let (addrs, peer) = if crate::grant::active() {
+            use addr::sealed::Target;
+            match addr.target()? {
+                Target::Host(host, port) => {
+                    let (addrs, secrets) = addr::lookup_granted_for_connect(host, port).await?;
+                    let peer = secrets.then(|| Box::new(crate::grant::Peer::new(host, port)));
+                    (addrs, peer)
+                }
+                Target::Resolved(addrs) => {
+                    for a in &addrs {
+                        crate::grant::check_connect(*a)?;
+                    }
+                    (addrs, None)
+                }
+            }
+        } else {
+            (lookup_host(addr).await?, None)
+        };
+        #[cfg(not(feature = "unstable-grants"))]
         let addrs = lookup_host(addr).await?;
-        addr::connect_first(addrs, Self::connect_addr).await
+        #[cfg_attr(not(feature = "unstable-grants"), allow(unused_mut))]
+        let mut stream = addr::connect_first(addrs, Self::connect_addr).await?;
+        #[cfg(feature = "unstable-grants")]
+        {
+            stream.peer = peer;
+        }
+        Ok(stream)
     }
 
     /// Connects to exactly this address, without name resolution.
     pub(crate) async fn connect_addr(addr: SocketAddr) -> io::Result<Self> {
         let make = || Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP));
         let inner = StreamSocket::connect_new(make, addr.into()).await?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            #[cfg(feature = "unstable-grants")]
+            peer: None,
+        })
     }
 
     /// Wraps a connected stream created by the standard library.
@@ -1823,6 +1866,8 @@ impl TcpStream {
         drop(sock.set_nosigpipe(true));
         Self {
             inner: StreamSocket::new(sock),
+            #[cfg(feature = "unstable-grants")]
+            peer: None,
         }
     }
 
@@ -2140,6 +2185,13 @@ impl std::os::fd::AsFd for TcpStream {
 impl std::os::windows::io::AsRawSocket for TcpStream {
     fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
         std::os::windows::io::AsRawSocket::as_raw_socket(self.inner.socket())
+    }
+}
+
+#[cfg(feature = "unstable-grants")]
+impl crate::grant::Destination for TcpStream {
+    fn peer(&self) -> Option<&crate::grant::Peer> {
+        self.peer.as_deref()
     }
 }
 

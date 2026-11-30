@@ -64,6 +64,7 @@ Where the code is:
 | `src/error.rs` | `Code`: every `GIONG-Exxxx` code, of every crate |
 | `src/notify.rs` | the cross-thread wake-up handshakes, model-checked with loom |
 | `src/sandbox.rs`, `src/sandbox/linux.rs` | `Builder::sandbox`: io_uring restrictions on each worker's ring, Linux 7.0's per-task restrictions and open filters, the check `giong::fs` makes before an operation by path, audit mode |
+| `src/grant.rs` | capability grants (`unstable-grants`): `Grant`, the chain of grants a task runs under, the checks the network, `giong::fs` and `Command` make, secrets, the journal of refusals |
 | `src/observe.rs` | `Handle::pulse`, `snapshot`, profiles and `Source`s: what giong-mcp reads |
 | `src/observe/requests.rs` | request tracing: `RequestTrace`, `wait`, `set_route`, `take_requests` |
 | `tests/` | integration tests, one file per area; `tests/cancel.rs` for dropped operations |
@@ -206,7 +207,9 @@ minute on every pull request.
 run, `GIONG_IO_URING_OFF=all` (or a list of names such as `packed-buffers`) turns off the
 optional io_uring features that newer kernels have (`giong::IoUringFeature`), and
 `GIONG_DRIVER=epoll` picks the epoll driver; `scripts/check.sh fallback` does all three for
-you. `GIONG_SANDBOX=read-write` runs every runtime of a test run in a best-effort sandbox
+you. `GIONG_RECV_MODE=single` (or `multishot`) fixes how io_uring arms stream receives, which
+otherwise follows the worker's load: multishot while it keeps up, single-shot while it is
+saturated (`Uring::recv_once`); the `coop` fallback tier runs with `single`. `GIONG_SANDBOX=read-write` runs every runtime of a test run in a best-effort sandbox
 (`giong::sandbox`): a new io_uring operation or SQE flag the driver submits needs its rule in
 `src/sandbox/linux.rs` (`every_operation_giong_submits_has_a_sandbox_rule` checks the opcodes),
 or the suite fails under it with `EACCES`. `GIONG_ZERO_COPY_MIN=<bytes>` moves the size from which TCP sends from bytes that cannot

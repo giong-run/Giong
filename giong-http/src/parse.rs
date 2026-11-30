@@ -33,7 +33,7 @@ pub(crate) struct Head {
 /// Position just past the `\r\n\r\n` that ends a head, searching from `from`.
 pub(crate) fn find_head_end(buf: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
-    while let Some(off) = buf.get(i..)?.iter().position(|&b| b == b'\n') {
+    while let Some(off) = find_byte(buf.get(i..)?, b'\n') {
         let nl = i + off;
         if nl >= 3 && &buf[nl - 3..nl] == b"\r\n\r" {
             return Some(nl + 1);
@@ -41,6 +41,31 @@ pub(crate) fn find_head_end(buf: &[u8], from: usize) -> Option<usize> {
         i = nl + 1;
     }
     None
+}
+
+/// The position of the first `needle` in `bytes`, looked for eight bytes at
+/// a time: every byte of every head goes through here (`\n` for its end,
+/// `:` after each field name), and a browser's head is most of a kilobyte.
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0;
+    while let Some(chunk) = bytes.get(i..i + 8) {
+        // Bytes equal to `needle` become zero. The lowest flagged byte is
+        // the first zero byte (a flag above it can be a borrow's, never one
+        // below), and in little-endian order it is the first in memory.
+        let word = u64::from_le_bytes(chunk.try_into().ok()?) ^ (ONES * u64::from(needle));
+        let zero = word.wrapping_sub(ONES) & !word & HIGH;
+        if zero != 0 {
+            return Some(i + zero.trailing_zeros() as usize / 8);
+        }
+        i += 8;
+    }
+    bytes[i..]
+        .iter()
+        .position(|&b| b == needle)
+        .map(|off| i + off)
 }
 
 pub(crate) fn is_token(b: u8) -> bool {
@@ -67,8 +92,18 @@ pub(crate) fn is_token_str(s: &[u8]) -> bool {
 }
 
 /// Header values: visible ASCII, space, tab and obs-text. No other controls.
+/// Eight bytes at a time (HTTP/2 and HTTP/3 fields, the careful path of
+/// HTTP/1.1): only a word with a control in it is looked at byte by byte.
 pub(crate) fn is_field_value(s: &[u8]) -> bool {
-    s.iter().all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+    let byte_ok = |&b: &u8| b == b'\t' || (b >= 0x20 && b != 0x7f);
+    let mut words = s.chunks_exact(8);
+    for word in &mut words {
+        let bytes: [u8; 8] = word.try_into().expect("eight bytes");
+        if has_control(u64::from_ne_bytes(bytes)) && !word.iter().all(byte_ok) {
+            return false;
+        }
+    }
+    words.remainder().iter().all(byte_ok)
 }
 
 pub(crate) fn trim(mut s: &[u8]) -> &[u8] {
@@ -79,6 +114,22 @@ pub(crate) fn trim(mut s: &[u8]) -> &[u8] {
         s = rest;
     }
     s
+}
+
+/// Whether one of the eight bytes of `word` is a control (below 0x20: CR,
+/// LF and tab among them) or DEL: a byte a field value cannot have, or one
+/// that ends it or needs a closer look. The classic "has a byte less than
+/// n" test (exact for n <= 128: without such a byte, no subtraction
+/// borrows), and "has a zero byte" for DEL; obs-text (0x80 and up) is
+/// neither.
+#[inline]
+fn has_control(word: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let below = word.wrapping_sub(ONES * 0x20) & !word;
+    let del = word ^ (ONES * 0x7f);
+    let is_del = del.wrapping_sub(ONES) & !del;
+    (below | is_del) & HIGH != 0
 }
 
 /// A header line read by [`quick_field`]. Ranges are relative to the
@@ -99,36 +150,40 @@ pub(crate) struct QuickField {
 /// went over each byte three times.
 pub(crate) fn quick_field(head: &[u8], pos: usize) -> Option<QuickField> {
     let line = head.get(pos..)?;
-    let mut i = 0;
-    while *line.get(i)? != b':' {
-        if !is_token(line[i]) {
-            return None;
-        }
-        i += 1;
-    }
-    if i == 0 {
+    // The colon first, then the name before it: a CR or LF on the way is
+    // not a token byte either.
+    let colon = find_byte(line, b':')?;
+    if colon == 0 || !line[..colon].iter().all(|&b| is_token(b)) {
         return None;
     }
-    let colon = i;
-    i += 1;
+    let mut i = colon + 1;
     while matches!(line.get(i), Some(b' ' | b'\t')) {
         i += 1;
     }
     let value_start = i;
-    let mut value_end = i;
+    // Eight bytes at a time while none of them needs a look: a long value
+    // (a user agent, a cookie) is mostly visible ASCII and spaces.
+    while let Some(chunk) = line.get(i..i + 8) {
+        if has_control(u64::from_ne_bytes(chunk.try_into().ok()?)) {
+            break;
+        }
+        i += 8;
+    }
     loop {
         match *line.get(i)? {
             b'\r' => break,
-            b' ' | b'\t' => i += 1,
+            b'\t' => i += 1,
             b if b < 0x20 || b == 0x7f => return None,
-            _ => {
-                i += 1;
-                value_end = i;
-            }
+            _ => i += 1,
         }
     }
     if line.get(i + 1) != Some(&b'\n') {
         return None;
+    }
+    // Without the spaces and tabs before the CR.
+    let mut value_end = i;
+    while value_end > value_start && matches!(line[value_end - 1], b' ' | b'\t') {
+        value_end -= 1;
     }
     Some(QuickField {
         name: pos..pos + colon,
@@ -678,6 +733,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn find_byte_finds_the_first_one() {
+        for len in 0..40 {
+            for nl in (0..len).map(Some).chain([None]) {
+                for filler in [b'a', b'\r', 0x0b, 0x09, 0x8a, 0xff, 0x00] {
+                    let mut bytes = vec![filler; len];
+                    if let Some(at) = nl {
+                        bytes[at] = b'\n';
+                        // A second one later must not be found first.
+                        if at + 1 < len {
+                            bytes[len - 1] = b'\n';
+                        }
+                    }
+                    assert_eq!(find_byte(&bytes, b'\n'), nl, "{len} {nl:?} {filler:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn is_field_value_refuses_every_control_but_tab_anywhere() {
+        for len in 0..24 {
+            for at in 0..len {
+                for b in 0..=255u8 {
+                    let mut value = vec![b'v'; len];
+                    value[at] = b;
+                    let ok = b == b'\t' || (b >= 0x20 && b != 0x7f);
+                    assert_eq!(is_field_value(&value), ok, "{b:#x} at {at} of {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn has_control_finds_every_control_and_del_at_every_position() {
+        for filler in [b'a', b' ', 0x80, 0xff, 0x7e, 0x21] {
+            for at in 0..8 {
+                for b in 0..=255u8 {
+                    let mut word = [filler; 8];
+                    word[at] = b;
+                    assert_eq!(
+                        has_control(u64::from_ne_bytes(word)),
+                        b < 0x20 || b == 0x7f,
+                        "byte {b:#x} at {at} among {filler:#x}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The fast paths read the common request line and header line in one
     /// pass and leave everything else to the careful code: on any head, the
     /// verdict, and every range of a parsed head, must be what the careful
@@ -747,6 +852,14 @@ mod tests {
             b"X-A: a\rb",
             b"X-A: a\nb",
             b"X-\x80: b",
+            b"User-Agent: Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/146.0",
+            b"Cookie: a=0123456789abcdef; b=\x80\xff\x80\xff\x80\xff\x80\xff;  ",
+            b"X-Long: 0123456789abcdef0123456789abcdef\t ",
+            b"X-Long: 0123456789abcdef\t0123456789abcdef",
+            b"X-Long: 0123456789abcde\x01f0123456789abcdef",
+            b"X-Long: 0123456789abcdef0123456\x7f89abcdef",
+            b"X-Long: 0123456789abcdef01234567\r89abcdef",
+            b"X-Long: 01234567        ",
         ];
         let separators: &[&[u8]] = &[b" ", b" ", b" ", b"  ", b"\t"];
         let ends: &[&[u8]] = &[b"\r\n", b"\r\n", b"\r\n", b"\n", b"\r"];

@@ -249,6 +249,16 @@ codes! {
     /// a different [`Sandbox`](crate::sandbox::Sandbox), and a thread keeps
     /// the first restriction it gets.
     SandboxConflict = 52, InvalidInput, "another sandbox is already applied";
+    /// An effect (a connection, a resolution, an operation by path, a
+    /// listening socket, a process) outside the capability grant of the
+    /// work that asked for it (`giong::grant`, `unstable-grants`). Nothing
+    /// happened; the message names the grant and the rule that would allow
+    /// it.
+    GrantDenied = 53, PermissionDenied, "the grant refused the effect";
+    /// A secret held by handle was asked for, or was to be written to a
+    /// connection, where no grant in force lets it go (`giong::grant`,
+    /// `unstable-grants`). The secret was not revealed.
+    SecretDenied = 54, PermissionDenied, "the grant refused the secret";
 
     // ------------------------------------------------------------ Windows
     /// `UnixListener::bind` on Windows found a file already at the path. A

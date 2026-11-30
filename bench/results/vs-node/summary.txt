@@ -1,0 +1,66 @@
+Resident memory (RSS, MiB), median of 3 rounds; a fresh server per scenario.
+cold = just started; warm = after a warm-up, no traffic; idle1k/idle10k = 1,000/10,000
+idle keep-alive connections; rate = steady RSS at 2000 req/s of GET /users;
+peak = highest RSS over the whole run (VmHWM) in the rate / saturate scenario.
+
+server                cold     warm   idle1k  idle10k     rate  rate pk   sat pk  sat req/s
+giong-web              3.4      3.7      4.9     15.2      3.9      3.9      4.5      31549
+giong-http             3.7      4.0      5.1     15.6      4.2     18.7     18.7      49832
+node-http             51.0     78.4     87.3    190.9     79.6     79.7    114.7      12881
+fastify               72.6     91.7    101.3    205.9     99.1    100.2    156.4      12993
+express               68.9     92.6    101.9    218.5     97.8     97.9    126.5       9796
+giong-web-4w           4.0      5.0      6.4     16.8      5.6      5.6      6.9      96702
+fastify-cluster4     337.5    405.6    410.2    523.3    402.5    410.5    526.7      49696
+
+PSS (shared pages split between processes), MiB, median:
+server                warm  idle10k     rate
+giong-web              2.1     13.6      2.4
+giong-http             2.5     13.9      2.6
+node-http             76.5    189.0     77.7
+fastify               89.8    203.9     97.2
+express               90.7    216.5     96.0
+giong-web-4w           3.4     15.1      4.0
+fastify-cluster4     211.4    322.8    210.8
+
+Connections still open when idle1k / idle10k were counted (min over rounds):
+  giong-web         1000 / 10000
+  giong-http        1000 / 10000
+  node-http         1000 / 10000
+  fastify           1000 / 10000
+  express           1000 / 10000
+  giong-web-4w      1000 / 10000
+  fastify-cluster4  1000 / 10000
+
+Fixed rate (2000 req/s, 50 connections): req/s reached, success rate, p99 latency (median):
+  giong-web            2000 req/s  ok 1.0000  p99 0.52 ms
+  giong-http           2000 req/s  ok 1.0000  p99 0.42 ms
+  node-http            2000 req/s  ok 1.0000  p99 0.74 ms
+  fastify              2000 req/s  ok 1.0000  p99 0.82 ms
+  express              2000 req/s  ok 1.0000  p99 1.13 ms
+  giong-web-4w         2000 req/s  ok 1.0000  p99 0.52 ms
+  fastify-cluster4     2000 req/s  ok 1.0000  p99 0.77 ms
+
+Range over rounds (min-max RSS MiB), idle10k and rate:
+  giong-web         15.2-15.2   3.9-3.9
+  giong-http        15.6-15.7   4.1-4.2
+  node-http         186.8-192.0   78.4-79.7
+  fastify           204.1-208.4   98.6-99.6
+  express           214.2-218.7   91.3-100.5
+  giong-web-4w      16.6-16.8   5.4-5.6
+  fastify-cluster4  522.5-524.3   401.7-404.9
+
+Node RSS / giong RSS (how many times more memory Node uses), from the medians:
+pair                                 cold     warm   idle1k  idle10k     rate  rate pk   sat pk
+fastify / giong-web                 21.6x    24.7x    20.8x    13.5x    25.3x    25.4x    34.6x
+express / giong-web                 20.5x    24.9x    20.9x    14.4x    25.0x    24.8x    28.0x
+node-http / giong-http              13.8x    19.4x    17.0x    12.3x    19.2x     4.3x     6.1x
+fastify-cluster4 / giong-web-4w     84.8x    81.5x    64.3x    31.2x    72.3x    73.8x    76.3x
+
+Deploy size (size.csv):
+  giong-web binary (stripped)               1.30 MB
+  giong-http binary (stripped)              2.75 MB
+  node binary                             150.35 MB
+  node binary (stripped)                  116.98 MB
+  node_modules (express + fastify)         10.90 MB
+  node_modules files                           2695
+  node app sources                           2758 B

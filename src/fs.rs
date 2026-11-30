@@ -81,6 +81,15 @@ fn c_path(path: &Path) -> io::Result<KernelBox<CString>> {
 /// Runs an operation whose only resource is one path.
 async fn path_op(path: KernelBox<CString>, io: Io) -> io::Result<i32> {
     sandbox_check(&io, path.get())?;
+    #[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+    if let Io::OpenAt { flags, mode, .. } = io {
+        if crate::grant::active() {
+            // `None`: allowed by a grant in audit mode only, opened as asked.
+            if let Some(beneath) = grant_beneath(&path, flags)? {
+                return grant_open(path, beneath, flags, mode).await;
+            }
+        }
+    }
     // SAFETY: the operation's only pointer is to the path in its
     // `KernelBox`.
     let (res, _, _path) = unsafe { Op::new(io, path) }.await;
@@ -107,7 +116,138 @@ fn sandbox_check(io: &Io, path: &CStr) -> io::Result<()> {
         Io::RenameAt { .. } => (Need::Write, "rename"),
         _ => return Ok(()),
     };
-    crate::sandbox::check(need, what, path)
+    crate::sandbox::check(need, what, path)?;
+    // An open under a grant is checked where it is made beneath the
+    // granted directory (`grant_open`), on Linux. A stat relative to a
+    // root's descriptor is checked by `Root::metadata`, against the root's
+    // path joined to it.
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active()
+        && !(cfg!(target_os = "linux") && matches!(io, Io::OpenAt { .. }))
+        && !matches!(*io, Io::Statx { dir, .. } if dir != libc::AT_FDCWD)
+    {
+        grant_check(need, what, path)?;
+    }
+    Ok(())
+}
+
+/// Checks an operation by path against the capability grant in force, if
+/// any (see [`crate::grant`]).
+#[cfg(feature = "unstable-grants")]
+#[inline(never)]
+fn grant_check(need: crate::sandbox::Need, what: &'static str, path: &CStr) -> io::Result<()> {
+    crate::grant::check(&crate::grant::Effect::Path {
+        path: Path::new(std::ffi::OsStr::from_bytes(path.to_bytes())),
+        write: need == crate::sandbox::Need::Write,
+        what,
+    })
+}
+
+/// Checks an open under a capability grant against every grant in force,
+/// and says where to make it (see [`crate::grant::open_beneath`]).
+#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+#[inline(never)]
+fn grant_beneath(
+    path: &KernelBox<CString>,
+    flags: i32,
+) -> io::Result<Option<crate::grant::Beneath>> {
+    let (need, what) = open_need(flags);
+    let full = Path::new(OsStr::from_bytes(path.get().to_bytes()));
+    crate::grant::open_beneath(full, need == crate::sandbox::Need::Write, what)
+}
+
+/// An open under a capability grant, made by the kernel beneath the
+/// directory descriptor of the innermost grant's rule, without following
+/// symbolic links or `..` (as [`Root`] opens), so that a link planted in
+/// the granted tree cannot lead out of it.
+#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+async fn grant_open(
+    path: KernelBox<CString>,
+    beneath: crate::grant::Beneath,
+    flags: i32,
+    mode: u32,
+) -> io::Result<i32> {
+    use crate::grant::Rel;
+    // The relative path: the end of the path as given (no copy), or a
+    // path of its own when the given one had `.` or `..` in it.
+    let (mut name, offset) = match beneath.rel {
+        Rel::Offset(n) => (path, n),
+        Rel::Owned(rel) => (c_path(&rel)?, 0),
+    };
+    let mut how = take_how(sys::open_how(flags, mode));
+    let mut attempts = 1;
+    loop {
+        // SAFETY: `offset` is at most the length of the C string, whose
+        // bytes and NUL stay where they are in its `KernelBox`.
+        let path = unsafe { name.c_ptr().add(offset) };
+        let io = Io::OpenBeneath {
+            dir: std::os::fd::AsRawFd::as_raw_fd(&*beneath.dir),
+            path,
+            how: how.as_ptr(),
+        };
+        // SAFETY: the operation's pointers are into the path and to `how`,
+        // both in `KernelBox`es; the directory's descriptor goes with them,
+        // so it stays open until the operation is done.
+        let (res, _, back) = unsafe { Op::new(io, (name, how, beneath.dir.clone())) }.await;
+        (name, how, _) = back;
+        if res >= 0 {
+            give_how(how);
+            return Ok(res);
+        }
+        if res == -libc::EAGAIN && attempts < ROOT_ATTEMPTS {
+            attempts += 1;
+            continue;
+        }
+        give_how(how);
+        return Err(match -res {
+            libc::ELOOP | libc::EXDEV => raise(
+                Code::GrantDenied,
+                format!(
+                    "the capability grant refused to open {:?}: the path goes through a \
+                     symbolic link or a `..`, either of which could lead out of the granted \
+                     directory",
+                    Path::new(OsStr::from_bytes(name.get().to_bytes()))
+                ),
+                "open the file by a path without symbolic links or `..` that leave the granted \
+                 directory (the granted directories are canonical: write paths beneath them as \
+                 they really are)",
+            ),
+            _ => os_err(res),
+        });
+    }
+}
+
+#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+thread_local! {
+    /// `open_how`s of finished opens under a grant, for the next ones: an
+    /// open then costs no allocation for it.
+    static HOWS: std::cell::RefCell<Vec<KernelBox<sys::OpenHow>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A `KernelBox` holding `how`: a spare one when the thread has one.
+#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+fn take_how(how: sys::OpenHow) -> KernelBox<sys::OpenHow> {
+    match HOWS.try_with(|h| h.borrow_mut().pop()).ok().flatten() {
+        Some(b) => {
+            // SAFETY: a spare box belongs to no operation (it was given
+            // back once its open was done), so nothing else reads it.
+            unsafe { b.as_ptr().write(how) };
+            b
+        }
+        None => KernelBox::new(how),
+    }
+}
+
+/// Keeps `how` (its operation is done) for the next open, up to a few.
+#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+fn give_how(how: KernelBox<sys::OpenHow>) {
+    let _ = HOWS.try_with(|h| {
+        let mut h = h.borrow_mut();
+        if h.len() < 8 {
+            h.push(how);
+        }
+    });
 }
 
 /// What an open with `flags` needs from the sandbox, and its name.
@@ -807,6 +947,14 @@ impl Root {
         #[cfg(not(target_os = "linux"))]
         {
             self.check(path)?;
+            #[cfg(feature = "unstable-grants")]
+            if crate::grant::active() {
+                crate::grant::check(&crate::grant::Effect::Path {
+                    path: &self.path.join(path),
+                    write: false,
+                    what: "read the metadata of",
+                })?;
+            }
             let meta = statx(self.dir.fd, c_path(path)?, sys::AT_SYMLINK_NOFOLLOW_ANY)
                 .await
                 .map_err(|e| self.refused(path, e))?;
@@ -860,6 +1008,14 @@ impl Root {
         let mut name = c_path(path)?;
         let (need, what) = open_need(flags);
         crate::sandbox::check(need, what, name.get())?;
+        #[cfg(feature = "unstable-grants")]
+        if crate::grant::active() {
+            crate::grant::check(&crate::grant::Effect::Path {
+                path: &self.path.join(path),
+                write: need == crate::sandbox::Need::Write,
+                what,
+            })?;
+        }
         let mut how = KernelBox::new(sys::open_how(flags, mode));
         let mut attempts = 1;
         loop {
@@ -1151,6 +1307,10 @@ pub async fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Resul
         to: paths.1.c_ptr(),
     };
     sandbox_check(&io, paths.0.get())?;
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        grant_check(crate::sandbox::Need::Write, "rename to", paths.1.get())?;
+    }
     // SAFETY: both paths are in `KernelBox`es.
     let (res, _, _paths) = unsafe { Op::new(io, paths) }.await;
     if res < 0 {

@@ -5,6 +5,8 @@
 mod arena;
 mod auth;
 mod client;
+#[cfg(feature = "unstable-grants")]
+mod grants;
 mod pgbouncer;
 mod pool;
 mod server;

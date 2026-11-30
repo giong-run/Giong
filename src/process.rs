@@ -206,6 +206,8 @@ impl Command {
     pub fn spawn(&mut self) -> io::Result<Child> {
         // Panics here, with GIONG-E0011, rather than after the child runs.
         runtime::with_worker(|_| ());
+        #[cfg(feature = "unstable-grants")]
+        crate::grant::check(&crate::grant::Effect::Run(self.std.get_program()))?;
         let mut child = self.std.spawn()?;
         let pid = child.id();
         let pidfd = match sys::pidfd_open(pid) {

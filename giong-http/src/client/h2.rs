@@ -25,12 +25,12 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use giong::time::sleep_until;
+use giong::time::{turn_clock, Alarm};
 
 use super::conn::Stream as Socket;
 use crate::body::{Next, StreamBody};
 use crate::h2::frame::{self, Head, Reason, PREFACE};
-use crate::h2::hpack::{Decoder, Encoder, Index, TABLE_SIZE};
+use crate::h2::hpack::{Decoder, Encoder, Index, Known, TABLE_SIZE};
 use crate::parse::{is_field_value, is_token_str};
 use crate::trailers::Trailers;
 
@@ -121,6 +121,17 @@ pub(crate) struct Connection {
 struct Inner {
     state: RefCell<State>,
     notify: Box<dyn Fn(Event)>,
+    /// Where the connection goes, for secret headers (see
+    /// [`Destination`](giong::grant::Destination)).
+    #[cfg(feature = "unstable-grants")]
+    peer: Option<giong::grant::Peer>,
+}
+
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for Connection {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        self.inner.peer.as_ref()
+    }
 }
 
 impl Inner {
@@ -151,6 +162,8 @@ impl Connection {
         let inner = Rc::new(Inner {
             state: RefCell::new(state),
             notify,
+            #[cfg(feature = "unstable-grants")]
+            peer: giong::grant::Destination::peer(&socket).cloned(),
         });
         drop(giong::spawn(drive(socket, inner.clone(), settings)));
         Self { inner }
@@ -746,10 +759,10 @@ impl State {
         let mut block = Vec::with_capacity(64 + req.path.len());
         let e = &mut self.encoder;
         e.begin(&mut block);
-        e.field(b":method", req.method.as_bytes(), Index::Yes, &mut block);
-        e.field(b":scheme", req.scheme.as_bytes(), Index::Yes, &mut block);
-        e.field(
-            b":authority",
+        e.known(Known::METHOD, req.method.as_bytes(), Index::Yes, &mut block);
+        e.known(Known::SCHEME, req.scheme.as_bytes(), Index::Yes, &mut block);
+        e.known(
+            Known::AUTHORITY,
             req.authority.as_bytes(),
             Index::Yes,
             &mut block,
@@ -759,7 +772,7 @@ impl State {
         } else {
             Index::Yes
         };
-        e.field(b":path", req.path.as_bytes(), path_index, &mut block);
+        e.known(Known::PATH, req.path.as_bytes(), path_index, &mut block);
         for (name, value) in req.fields {
             let index = match &**name {
                 "authorization" | "cookie" | "proxy-authorization" => Index::Never,
@@ -1834,7 +1847,10 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
     let mut recv = pin!(Some(socket.recv()));
     let mut write = pin!(None);
     let mut write_deadline: Option<Instant> = None;
-    let mut timer = pin!(sleep_until(Instant::now() + settings.idle_timeout));
+    // Armed from one wait to the next: a deadline that moves later is noted
+    // in its entry, where a `Sleep` reset left the wheel and joined it again
+    // (twice a request: the write's deadline, then the idle one).
+    let mut alarm = Alarm::new();
     if false {
         // Names the type of the write future for `write`.
         write.set(Some(socket.write_all_back(Vec::new())));
@@ -1867,7 +1883,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
         };
         if let Some(out) = out {
             write.set(Some(socket.write_all_back(out)));
-            write_deadline = Some(Instant::now() + settings.write_timeout);
+            write_deadline = Some(turn_clock() + settings.write_timeout);
         }
         if over && write.is_none() {
             break;
@@ -1878,10 +1894,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             .into_iter()
             .flatten()
             .min()
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-        if timer.deadline() != deadline {
-            timer.as_mut().get_mut().reset(deadline);
-        }
+            .unwrap_or_else(|| turn_clock() + Duration::from_secs(3600));
         let woke = poll_fn(|cx| {
             if let Some(w) = write.as_mut().as_pin_mut() {
                 if let Poll::Ready(done) = w.poll(cx) {
@@ -1903,7 +1916,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
                 }
                 st.driver = Some(cx.waker().clone());
             }
-            if timer.as_mut().poll(cx).is_ready() {
+            if alarm.poll_deadline(deadline, cx).is_ready() {
                 return Poll::Ready(Wake::Timer);
             }
             Poll::Pending

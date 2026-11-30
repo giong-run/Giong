@@ -1,6 +1,6 @@
 [package]
 name = "giong-redis"
-version = "1.6.1"
+version = "1.6.3"
 edition = "2021"
 rust-version = "1.80"
 description = "A Redis client, pipelining across tasks, with Pub/Sub and a pool, for the giong thread-per-core runtime"
@@ -11,9 +11,14 @@ documentation = "https://docs.rs/giong-redis"
 keywords = ["redis", "valkey", "io-uring", "async", "cache"]
 categories = ["database", "network-programming", "asynchronous"]
 
+[features]
+# `Config::password_secret`: the password as a capability grant's secret,
+# revealed only to the server it is bound to (giong's `unstable-grants`).
+unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
+
 [dependencies]
-giong = { path = "..", version = "1.6.1" }
-giong-tls = { path = "../giong-tls", version = "1.6.1" }
+giong = { path = "..", version = "1.6.3" }
+giong-tls = { path = "../giong-tls", version = "1.6.3" }
 # TCP keepalive and TCP_USER_TIMEOUT on the connection, to notice a server
 # that vanished without closing. Already a dependency of giong.
 socket2 = { version = "0.6", features = ["all"] }

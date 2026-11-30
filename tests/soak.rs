@@ -706,14 +706,16 @@ async fn splice_round(
         Some(Err(err)) => return counters.unexpected("splice sink accept", err),
         None => return,
     };
+    // What arrived, and the error that ended the stream if it did not end
+    // cleanly.
     let reader = giong::spawn(async move {
         let mut got = Vec::new();
         loop {
-            let data = sink.recv().await?;
-            if data.is_empty() {
-                return Ok::<_, std::io::Error>(got);
+            match sink.recv().await {
+                Ok(data) if data.is_empty() => return (got, None),
+                Ok(data) => got.extend_from_slice(&data),
+                Err(err) => return (got, Some(err)),
             }
-            got.extend_from_slice(&data);
         }
     });
 
@@ -773,11 +775,20 @@ async fn splice_round(
     }
     drop((src, dst));
     match within(counters, "splice reader", reader).await {
-        Some(Ok(Ok(got))) => {
+        Some(Ok((got, err))) => {
             // A cut ends the stream wherever it fell: what arrived is a
-            // prefix, never stale or misplaced bytes.
-            let whole = cut || got.len() == forwarded;
-            if !whole || got[..] != data[..got.len()] {
+            // prefix, never stale or misplaced bytes. On Windows it may end
+            // with a reset (#584): the cut can leave a send of the copy loop
+            // in flight on `dst`, the drop above closes `dst`, and
+            // `closesocket` aborts a connection with a send still pending.
+            let reset_by_cut = cut
+                && cfg!(windows)
+                && err
+                    .as_ref()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset);
+            if let Some(err) = err.filter(|_| !reset_by_cut) {
+                counters.unexpected("splice reader", err);
+            } else if !(cut || got.len() == forwarded) || got[..] != data[..got.len()] {
                 counters.unexpected(
                     "splice reader",
                     format!(
@@ -787,7 +798,6 @@ async fn splice_round(
                 );
             }
         }
-        Some(Ok(Err(err))) => counters.unexpected("splice reader", err),
         Some(Err(err)) => counters.unexpected("splice reader", err),
         None => {}
     }

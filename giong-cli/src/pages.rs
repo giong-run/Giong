@@ -547,6 +547,46 @@ Another runtime of this process already started with a sandbox that allows a dif
 
 [All error codes](README.md)
 "#),
+    (53, r#"# GIONG-E0053: the grant refused the effect
+
+Raised by giong's networking (`TcpStream::connect`, `lookup_host`, `Resolver::lookup_ip`, `UdpSocket::connect`, `send_to`, `TcpListener::bind`, `UdpSocket::bind`, `UnixStream::connect`), files (`giong::fs`) and processes (`Command::spawn`), and by `giong::grant::check`, when the work runs under a capability grant (`Scope::grant`, feature `unstable-grants`). In code: `giong::error::Code::GrantDenied`. The error's kind is `PermissionDenied`.
+
+## What happened
+
+The work that asked for the effect runs in a scope with a `Grant`, or in a task started from such work, and the grant does not allow it. giong refused it before anything happened: no name was resolved, no socket connected, no file opened, no process started. The message names the grant (its label), the effect, the target, and what the grant allows.
+
+Every grant in force must allow an effect: a scope inside a granted scope can only narrow what the outer one allows.
+
+A host name that resolves to a loopback, link-local (such as `169.254.169.254`, the cloud metadata service), unspecified, broadcast or multicast address is refused with this code even when the name is granted, unless a rule names that address (`connect_net`) or the host is `localhost`. That is how DNS rebinding and server-side request forgery are stopped.
+
+## How to fix it
+
+- If the work needs this effect, add the rule the message suggests where the grant is built (`.connect("host:port")`, `.files(dir, Access::ReadOnly)`, `.listen(..)`, `.unix(..)`, `.run(..)`), and to every grant around it.
+- To find every rule a piece of work needs, build its grant with `.audit()` and run it once: nothing is refused, and each effect that would be is logged in `giong::grant::decisions()` and once on stderr as a JSON line.
+- If the effect should not happen, find what asked for it: this is the grant doing its job (a prompt-injected tool, a request parameter steering a fetch, a dependency calling home).
+
+[All error codes](README.md)
+"#),
+    (54, r#"# GIONG-E0054: the grant refused the secret
+
+Raised by `giong::grant::secret` and `SecretRef::reveal_to` (feature `unstable-grants`). In code: `giong::error::Code::SecretDenied`. The error's kind is `PermissionDenied`.
+
+## What happened
+
+Secrets reach work only through a capability grant, bound to destinations: `Grant::builder(..).secret(&secret, "api.example.com:443")`. One of these happened, and the secret was not revealed:
+
+- the secret was asked for outside any grant, or a grant in force has no secret of that name (a grant inside another can use only the secrets both have);
+- it was to be written to a connection whose destination it is not bound to;
+- the connection was not made by giong by host name inside a grant (a stream made from an address, or from the standard library), so where it goes is not known.
+
+## How to fix it
+
+- If the destination should get the secret, bind it where the grant is built: `.secret(&secret, "host:port")` (several calls bind several destinations).
+- Connect by name inside the granted scope (`TcpStream::connect("host:port")` or a giong client) and pass that connection to `reveal_to`.
+- If the request should not go there, find what sent it: a request carrying a key to an unexpected host is what this check exists to stop.
+
+[All error codes](README.md)
+"#),
     (60, r#"# GIONG-E0060: a file is already at the Unix socket path
 
 Raised by `UnixListener::bind` on Windows. In code: `giong::error::Code::UnixSocketInUse`. The error kind is `AddrInUse`, and Winsock's `WSAEADDRINUSE` is the `source()`.

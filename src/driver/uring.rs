@@ -73,6 +73,105 @@ fn recv_backlog_limit(pool: &BufPool) -> usize {
     (pool.count() as usize / 8).max(8)
 }
 
+/// The saturation score of [`Uring::recv_once`]: a turn that found work
+/// waiting adds one, any other takes `BUSY_QUIET` away, so the score only
+/// climbs while more than 8 turns in 9 are busy. The worker counts as
+/// saturated once the score reaches the threshold (`BUSY_ON` at first), and
+/// stops two quiet turns below it.
+const BUSY_ON: u16 = 24;
+const BUSY_QUIET: u16 = 8;
+/// The most the threshold backs off to (see [`Saturation::note`]).
+const BUSY_ON_MAX: u16 = 1536;
+/// Stream receive completions a park must bring for its turn to count as
+/// busy (see [`Uring::note_busy`]).
+const BUSY_BATCH: u32 = 16;
+
+/// Whether a worker is saturated (see [`Uring::recv_once`]): the score of
+/// [`BUSY_ON`], with its hysteresis and back-off.
+#[derive(Debug)]
+struct Saturation {
+    score: u16,
+    on: bool,
+    /// The score at which it switches on.
+    threshold: u16,
+    /// Since it switched on, single-shot receives have shown that they pay
+    /// off (see [`Uring::note_busy_now`]).
+    confirmed: bool,
+}
+
+impl Default for Saturation {
+    fn default() -> Self {
+        Saturation {
+            score: 0,
+            on: false,
+            threshold: BUSY_ON,
+            confirmed: false,
+        }
+    }
+}
+
+impl Saturation {
+    /// One turn: `busy` if it found work waiting; `confirmed` if, besides,
+    /// single-shot receives completed as they were submitted.
+    ///
+    /// A saturated spell that ends without one confirmed turn was a
+    /// mistake: the work waiting was not data for readers (sends completing
+    /// on a worker that writes large answers, say), and single-shot
+    /// receives only added a turn to each. The next spell then needs twice
+    /// as long a run of busy turns, up to [`BUSY_ON_MAX`], so that a worker
+    /// that looks busy that way stays multishot nearly all the time; a
+    /// confirmed spell brings the threshold back to [`BUSY_ON`].
+    #[inline]
+    fn note(&mut self, busy: bool, confirmed: bool) {
+        self.score = if busy {
+            (self.score + 1).min(self.threshold + BUSY_QUIET)
+        } else {
+            self.score.saturating_sub(BUSY_QUIET)
+        };
+        if !self.on {
+            if self.score >= self.threshold {
+                self.on = true;
+                self.confirmed = false;
+            }
+        } else {
+            self.confirmed |= confirmed;
+            if self.score + 2 * BUSY_QUIET <= self.threshold {
+                self.on = false;
+                self.threshold = if self.confirmed {
+                    BUSY_ON
+                } else {
+                    (self.threshold * 2).min(BUSY_ON_MAX)
+                };
+                self.score = 0;
+            }
+        }
+    }
+}
+
+/// How stream receives are armed (see [`Uring::recv_once`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecvMode {
+    /// Multishot while the worker keeps up, single-shot while it is
+    /// saturated: the default.
+    Adaptive,
+    /// Always multishot (`GIONG_RECV_MODE=multishot`).
+    Multishot,
+    /// Always single-shot (`GIONG_RECV_MODE=single`), so that a test run
+    /// takes the saturated path everywhere.
+    Single,
+}
+
+impl RecvMode {
+    /// Test and benchmark hook: `GIONG_RECV_MODE=adaptive|multishot|single`.
+    fn from_env() -> Self {
+        match std::env::var("GIONG_RECV_MODE").as_deref() {
+            Ok("multishot") => RecvMode::Multishot,
+            Ok("single") => RecvMode::Single,
+            _ => RecvMode::Adaptive,
+        }
+    }
+}
+
 /// A multishot accept is paused once this many accepted connections are
 /// waiting for the application; further connections then wait in the
 /// kernel's listen backlog instead of piling up as open descriptors.
@@ -152,8 +251,14 @@ struct Multi {
     /// Armed as a multishot stream receive, which takes data for as long as
     /// the pool has buffers (not a single-buffer one).
     multishot: bool,
+    /// Armed as a multishot stream receive that takes buffer bundles
+    /// ([`IoUringFeature::RecvBundles`]).
+    bundle: bool,
     /// The owner is gone; release whatever still arrives.
     orphan: bool,
+    /// The turn of the park that submits the receive, for a single-shot
+    /// stream receive (see [`Uring::note_busy`]).
+    armed_turn: u32,
 }
 
 /// The tasks waiting on a shared multishot operation `key` after `m.waker`,
@@ -235,6 +340,31 @@ pub(crate) struct Uring {
     to_pause: Vec<usize>,
     /// A receive ran out of pool buffers during the current batch.
     starved: bool,
+    /// Whether the worker is saturated (see [`Uring::recv_once`]).
+    saturation: Saturation,
+    /// The worker may be getting busy: the saturation score is above zero,
+    /// or the last park brought a batch of completions. Only then does a
+    /// park look for waiting work (see [`Uring::note_busy`]).
+    watch: bool,
+    /// Stream receives are armed single-shot (see [`Uring::recv_once`]):
+    /// saturated, or `GIONG_RECV_MODE=single`.
+    once_now: bool,
+    recv_mode: RecvMode,
+    /// Single-shot stream receives completed since the saturation score was
+    /// last updated, and how many of them in the park that submitted them
+    /// (see [`Uring::note_busy`]).
+    once_done: u32,
+    once_inline: u32,
+    /// Receive completions that brought data since the last park (see
+    /// [`Uring::note_busy`]).
+    recv_reaped: u32,
+    /// Tests: holds the saturation on or off whatever the load.
+    #[cfg(test)]
+    force_saturation: Option<bool>,
+    /// Tests: stream receives armed multishot, armed single-shot, and
+    /// multishot ones ended to switch (`settle_recv`).
+    #[cfg(test)]
+    recv_counts: [u64; 3],
     /// Queued receive completions that hold a piece of a pool buffer.
     pooled_queued: usize,
     /// [`recv_backlog_limit`] of the pool.
@@ -275,12 +405,28 @@ pub(crate) struct Uring {
     link_next: usize,
     /// [`IoUringFeature::LinkedDeadlines`] is in use.
     link_deadlines: bool,
+    /// The kernel can take stream receives as bundles the way giong reads
+    /// them (see [`has_recv_bundles`]).
+    bundles_supported: bool,
+    /// [`IoUringFeature::RecvBundles`] is in use: asked for, and supported.
+    recv_bundles: bool,
     wake_fd: RawFd,
     /// Owns `wake_fd`; other threads ring it through [`Uring::waker`].
     wake: std::sync::Arc<crate::sys::Bell>,
     wake_buf: Box<u64>,
     wake_armed: bool,
     closing: bool,
+}
+
+/// `true` if stream receives can take buffer bundles from the packed ring
+/// the way giong reads them: the kernel has `IORING_RECVSEND_BUNDLE` (6.10)
+/// and commits a packed ring's buffers on every path of a bundle, retries
+/// included, which it does from Linux 6.18 ("io_uring/net: commit partial
+/// buffers on retry"; earlier kernels could leave the ring and giong's count
+/// of it apart). A probe cannot see the second, hence the version.
+fn has_recv_bundles(ring: &IoUring) -> bool {
+    ring.params().is_feature_recvsend_bundle()
+        && kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 18))
 }
 
 /// The io_uring setup tiers, best first. `build_ring` starts at the first tier
@@ -1115,7 +1261,11 @@ impl Uring {
         if link_deadlines {
             features.push(IoUringFeature::LinkedDeadlines);
         }
+        let bundles_supported = features.contains(&IoUringFeature::PackedBuffers)
+            && super::feature_enabled(IoUringFeature::RecvBundles)
+            && has_recv_bundles(&ring);
         let recv_limit = recv_backlog_limit(&pool);
+        let recv_mode = RecvMode::from_env();
         // Linux 6.0 refuses a destination address on `IORING_OP_SEND` with
         // `EINVAL`, which cannot be told from a bad address: go by version.
         let send_to = kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 1));
@@ -1134,6 +1284,17 @@ impl Uring {
             cqes: Vec::with_capacity(256),
             to_pause: Vec::new(),
             starved: false,
+            saturation: Saturation::default(),
+            watch: false,
+            recv_mode,
+            once_now: recv_mode == RecvMode::Single,
+            once_done: 0,
+            once_inline: 0,
+            recv_reaped: 0,
+            #[cfg(test)]
+            force_saturation: None,
+            #[cfg(test)]
+            recv_counts: [0; 3],
             pooled_queued: 0,
             recv_limit,
             recv_copied: 0,
@@ -1144,6 +1305,8 @@ impl Uring {
             link_ts: Box::new([]),
             link_next: 0,
             link_deadlines,
+            bundles_supported,
+            recv_bundles: false,
             wake_fd: wake.read_fd(),
             wake,
             wake_buf: Box::new(0),
@@ -1309,6 +1472,20 @@ impl Uring {
 
     // ------------------------------------------------------------- multishot
 
+    /// Turns [`IoUringFeature::RecvBundles`] on where the kernel supports
+    /// it: asked for with `enable` (`Builder::recv_bundles`) or by
+    /// `GIONG_IO_URING_ON`. Called once, before the first receive; `true` if
+    /// bundles are now in use.
+    pub(crate) fn set_recv_bundles(&mut self, enable: bool) -> bool {
+        let on = self.bundles_supported
+            && (enable || super::feature_forced_on(IoUringFeature::RecvBundles));
+        if on && !self.recv_bundles {
+            self.features.push(IoUringFeature::RecvBundles);
+        }
+        self.recv_bundles = on;
+        on
+    }
+
     pub(crate) fn new_multi(&mut self, kind: MultiKind) -> usize {
         self.ops.insert(OpState::Multi(Multi {
             kind,
@@ -1319,7 +1496,9 @@ impl Uring {
             armed: false,
             pausing: false,
             multishot: false,
+            bundle: false,
             orphan: false,
+            armed_turn: 0,
         }))
     }
 
@@ -1361,6 +1540,13 @@ impl Uring {
             io => io,
         };
         let multishot = matches!(io, MultiIo::Recv { once: false, .. });
+        #[cfg(test)]
+        if matches!(io, MultiIo::Recv { .. }) {
+            self.recv_counts[usize::from(!multishot)] += 1;
+        }
+        // Bundles only from the packed ring: on the ring of whole buffers,
+        // a bundle the kernel retried cannot be told apart from one buffer.
+        let bundle = multishot && self.recv_bundles && stream_ring == RingId::Packed;
         let (sqe, ring) = match io {
             MultiIo::Accept { fd } => (
                 opcode::AcceptMulti::new(types::Fd(fd))
@@ -1386,6 +1572,10 @@ impl Uring {
                     .flags(squeue::Flags::BUFFER_SELECT),
                 RingId::Whole,
             ),
+            MultiIo::Recv { fd, once: false } if bundle => (
+                opcode::RecvMultiBundle::new(types::Fd(fd), stream_ring.group()).build(),
+                stream_ring,
+            ),
             MultiIo::Recv { fd, once: false } => (
                 opcode::RecvMulti::new(types::Fd(fd), stream_ring.group()).build(),
                 stream_ring,
@@ -1401,6 +1591,9 @@ impl Uring {
                 m.ring = ring;
                 m.shared = shared;
                 m.multishot = multishot;
+                // Submitted by the next park, which counts one turn more.
+                m.armed_turn = self.turn.wrapping_add(1);
+                m.bundle = bundle;
             }
             _ => panic!("giong: arming an invalid multishot operation"),
         }
@@ -1419,6 +1612,9 @@ impl Uring {
             Some(Queued::Piece { bid, off, len, .. }) => {
                 self.pooled_queued -= 1;
                 let pool = self.pool.clone();
+                if self.once_now {
+                    self.settle_recv(key);
+                }
                 return MultiPoll::Data(RecvBuf::pooled(pool, bid, off, len));
             }
             Some(Queued::Heap(data)) => {
@@ -1453,6 +1649,19 @@ impl Uring {
                 .build()
                 .user_data(UD_IGNORE),
         );
+    }
+
+    /// [`restart_multi`](Self::restart_multi) for a receive bundle, at once,
+    /// whatever it holds. A bundle takes everything the socket has in one
+    /// completion, so a stream that turns to `recv_into` for a large body
+    /// would otherwise get the rest of it, and every later body, through
+    /// the pool and copy it out (64 KiB uploads: -10% requests per second).
+    /// After the stop the stream's next receive takes one buffer, like any
+    /// stream that has used `recv_into`.
+    pub(crate) fn stop_bundle(&mut self, key: usize) {
+        if matches!(self.ops.get(key), Some(OpState::Multi(m)) if m.bundle) {
+            self.restart_multi(key);
+        }
     }
 
     /// Puts `data` back at the front of multishot receive `key`'s queue: the
@@ -1755,6 +1964,107 @@ impl Uring {
         !self.ring.completion().is_empty()
     }
 
+    /// Updates the saturation score after a park that brought completions.
+    /// `waiting`: completions, or task work that makes them, had arrived
+    /// while the worker ran its tasks, before the park entered the kernel.
+    #[inline]
+    fn note_busy(&mut self, waiting: bool) {
+        let reaped = mem::replace(&mut self.recv_reaped, 0);
+        if reaped >= BUSY_BATCH || self.watch {
+            self.note_busy_now(waiting, reaped);
+        }
+    }
+
+    #[inline(never)]
+    fn note_busy_now(&mut self, waiting: bool, reaped: u32) {
+        // A busy turn brought data for many readers, and found it waiting:
+        // multishot receives show it as data that arrived while the worker
+        // ran its tasks; single-shot ones (which wait in no poll) as
+        // receives that completed in the park that submitted them, nearly
+        // all of them (on a worker that keeps up, a quarter of them waiting
+        // for their data costs more than multishot receives). A turn with
+        // few receive completions is never busy, however many other ones it
+        // brought: a single-shot receive costs the reader a turn before its
+        // data comes back, which only pays off when that turn serves many
+        // streams. (Counting every completion switched a server writing
+        // 64 KiB answers to 16 clients, its sends completing all the time,
+        // and raised its median latency by a tenth.)
+        let batch = reaped >= BUSY_BATCH;
+        // Once single-shot receives run, they are the measure: a turn in
+        // which more than an eighth of them waited for their data is not
+        // busy, whatever else was waiting.
+        let busy = batch
+            && match self.once_done {
+                0 => waiting,
+                done => self.once_inline * 8 >= done * 7,
+            };
+        let confirmed = busy && self.once_done > 0;
+        // Single-shot receives completed in quiet turns before this one
+        // count with it: they were not busy either.
+        self.once_done = 0;
+        self.once_inline = 0;
+        self.saturation.note(busy, confirmed);
+        #[cfg(test)]
+        if let Some(on) = self.force_saturation {
+            self.saturation = Saturation {
+                score: if on { BUSY_ON + BUSY_QUIET } else { 0 },
+                on,
+                ..Saturation::default()
+            };
+        }
+        self.once_now = match self.recv_mode {
+            RecvMode::Adaptive => self.saturation.on,
+            RecvMode::Multishot => false,
+            RecvMode::Single => true,
+        };
+        self.watch = self.saturation.score != 0 || batch;
+    }
+
+    /// Whether a stream's receive is armed single-shot now.
+    ///
+    /// A multishot receive stays in the socket's wait queue: each message
+    /// that arrives wakes it, the kernel runs the receive as task work at
+    /// the next `io_uring_enter`, then tries again to find the socket empty.
+    /// That is the cheapest way while the worker keeps up, since a reader
+    /// usually asks before its data is there. On a saturated worker (most
+    /// turns lately found new work waiting when they ended) a reader asks
+    /// late, its data is already in the socket, and a single-shot receive
+    /// armed then completes as it is submitted, with no wake-up and no
+    /// retry. Single-shot receives take whole pool buffers, so they are
+    /// used only while at least a quarter of the pool is free, and while the
+    /// ring of whole buffers can get one: the free buffers may all sit in
+    /// the packed ring, published to the kernel for multishot receives,
+    /// and a reader that waited for a whole one would wait for ever (no
+    /// multishot receive left to take the packed ones and hand them back).
+    #[inline]
+    pub(crate) fn recv_once(&self) -> bool {
+        self.once_now
+            && (self.recv_mode == RecvMode::Single
+                || (self.pool.free() * 4 >= self.pool.count() as usize
+                    && self.pool.ensure_published(Some(RingId::Whole))))
+    }
+
+    /// Ends multishot stream receive `key` while receives are armed
+    /// single-shot (see [`recv_once`](Self::recv_once)), so that the
+    /// stream's next receive is armed that way. Called as its reader takes
+    /// data, so a stream switches on its next message.
+    #[cold]
+    #[inline(never)]
+    fn settle_recv(&mut self, key: usize) {
+        if !self.recv_once() {
+            return;
+        }
+        if let Some(OpState::Multi(m)) = self.ops.get(key) {
+            if m.multishot && m.armed && !m.pausing {
+                self.restart_multi(key);
+                #[cfg(test)]
+                {
+                    self.recv_counts[2] += 1;
+                }
+            }
+        }
+    }
+
     fn arm_wake(&mut self) {
         let buf = &mut *self.wake_buf as *mut u64 as *mut u8;
         let sqe = opcode::Read::new(types::Fd(self.wake_fd), buf, 8)
@@ -1771,6 +2081,9 @@ impl Uring {
         if !self.wake_armed && !self.closing {
             self.arm_wake();
         }
+        // Whether work arrived while the worker ran its tasks (see
+        // `note_busy`). A worker that polls has more tasks to run anyway.
+        let mut waiting = true;
         let res = match mode {
             Park::Poll => {
                 let (queued, pending) = {
@@ -1783,7 +2096,14 @@ impl Uring {
                     Ok(())
                 }
             }
-            Park::Wait(timeout) => self.enter(1, timeout),
+            Park::Wait(timeout) => {
+                // Only looked at while the worker may be getting busy.
+                if self.watch {
+                    waiting =
+                        self.ring.submission().taskrun() || !self.ring.completion().is_empty();
+                }
+                self.enter(1, timeout)
+            }
         };
         if let Err(e) = res {
             match e.raw_os_error() {
@@ -1792,7 +2112,12 @@ impl Uring {
                 _ => super::event_loop_failed("io_uring_enter", e),
             }
         }
-        self.reap();
+        // `reap`, and the saturation score of a park that brought
+        // completions (one that brought none changes nothing).
+        if !self.ring.completion().is_empty() {
+            self.reap_now();
+            self.note_busy(waiting);
+        }
         mem::take(&mut self.graveyard)
     }
 
@@ -1885,15 +2210,18 @@ impl Uring {
                 break;
             }
             for &(user_data, res, flags) in batch.iter() {
+                // Out of the way of `dispatch`: a bundle's completion becomes
+                // the completion of its last piece, after the pieces before
+                // it are queued.
+                let (res, flags) = if self.recv_bundles {
+                    self.unbundle(user_data, res, flags)
+                } else {
+                    (res, flags)
+                };
                 self.dispatch(user_data, res, flags);
             }
-            let to_pause = mem::take(&mut self.to_pause);
-            for key in to_pause {
-                self.push(
-                    opcode::AsyncCancel::new(key as u64)
-                        .build()
-                        .user_data(UD_IGNORE),
-                );
+            if !self.to_pause.is_empty() {
+                self.pause_now();
             }
             // Free buffers that are not in the ring yet go in before the
             // kernel can take more; only when there are none is the data of
@@ -1907,6 +2235,90 @@ impl Uring {
             self.pool.refill();
         }
         self.cqes = batch;
+    }
+
+    /// Cancels the multishot receives that `dispatch` found too far ahead
+    /// of their readers (rare: out of line).
+    #[cold]
+    #[inline(never)]
+    fn pause_now(&mut self) {
+        let mut to_pause = mem::take(&mut self.to_pause);
+        for &key in &to_pause {
+            self.push(
+                opcode::AsyncCancel::new(key as u64)
+                    .build()
+                    .user_data(UD_IGNORE),
+            );
+        }
+        to_pause.clear();
+        self.to_pause = to_pause;
+    }
+
+    /// With [`IoUringFeature::RecvBundles`]: turns the completion of a
+    /// receive bundle into the completion of its last piece, as a single
+    /// receive into that buffer would have posted it (its bytes, its buffer,
+    /// `IORING_CQE_F_BUF_MORE` if the buffer has room left), after queueing
+    /// the pieces before it on the receive. [`dispatch`](Self::dispatch)
+    /// then deals with that last piece as with any other. Other completions
+    /// pass through unchanged. Out of line, so that `dispatch` stays as it
+    /// was.
+    ///
+    /// The leading pieces follow the rule `dispatch` applies to every piece:
+    /// while the reader is behind (its oldest piece came in an earlier turn)
+    /// and the pool is low, they go to the heap instead of holding pool
+    /// buffers. A bundle can take up to 256 buffers.
+    #[inline(never)]
+    fn unbundle(&mut self, user_data: u64, res: i32, flags: u32) -> (i32, u32) {
+        if res <= 0 || user_data >= UD_LINK {
+            return (res, flags);
+        }
+        let Some(bid) = cqueue::buffer_select(flags) else {
+            return (res, flags);
+        };
+        let Some(OpState::Multi(m)) = self.ops.get_mut(user_data as usize) else {
+            return (res, flags);
+        };
+        if !m.bundle {
+            return (res, flags);
+        }
+        let turn = self.turn;
+        let pool = &self.pool;
+        // Whether leading pieces go to the heap: worked out at the first
+        // one, since most bundles (small messages) have none.
+        let mut to_heap = None;
+        let (last_bid, last_len, room_left) = pool.received_bundle(bid, res, |bid, off, len| {
+            let to_heap = *to_heap.get_or_insert_with(|| {
+                matches!(
+                    m.queue.front(),
+                    Some(Queued::Piece { turn: t, .. }) if *t != turn
+                ) && pool.free() * 4 < pool.count() as usize
+            });
+            if m.orphan {
+                pool.release(bid);
+            } else if to_heap {
+                m.queue
+                    .push_back(Queued::Heap(pool.copy_out(bid, off, len)));
+                pool.release(bid);
+                self.recv_copied += u64::from(len);
+                self.heap_queued += len as usize;
+            } else {
+                m.queue.push_back(Queued::Piece {
+                    bid,
+                    off,
+                    len,
+                    turn,
+                });
+                self.pooled_queued += 1;
+            }
+        });
+        // The buffer id sits in the upper 16 bits (`IORING_CQE_BUFFER_SHIFT`).
+        let mut flags = (flags & 0xffff) | (u32::from(last_bid) << 16);
+        if room_left {
+            flags |= F_BUF_MORE;
+        } else {
+            flags &= !F_BUF_MORE;
+        }
+        (last_len as i32, flags)
     }
 
     fn dispatch(&mut self, user_data: u64, res: i32, flags: u32) {
@@ -1938,11 +2350,20 @@ impl Uring {
                     Some(OpState::Multi(m)) => {
                         if !more {
                             m.armed = false;
+                            if !m.multishot && m.kind == MultiKind::Recv && !m.shared {
+                                // A single-shot stream receive: did it find
+                                // its data in the socket when submitted?
+                                self.once_done = self.once_done.saturating_add(1);
+                                if m.armed_turn == self.turn {
+                                    self.once_inline = self.once_inline.saturating_add(1);
+                                }
+                            }
                         }
                         // What a receive brought: account for its buffer
                         // first, in the order the kernel posted completions.
                         let item = match cqueue::buffer_select(flags) {
                             Some(bid) if m.kind == MultiKind::Recv => {
+                                self.recv_reaped = self.recv_reaped.wrapping_add(1);
                                 let more_in_buf = flags & F_BUF_MORE != 0;
                                 match self.pool.received(m.ring, bid, res, more_in_buf) {
                                     Received::Data { bid, off, len } => Queued::Piece {
@@ -2241,6 +2662,76 @@ mod tests {
             .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
             .filter(|target| target == path)
             .count()
+    }
+
+    /// A worker counts as saturated only after a run of busy turns, stays
+    /// so through a few quiet ones, and stops after a run of quiet turns.
+    #[test]
+    fn saturation_needs_a_run_of_busy_turns_and_has_hysteresis() {
+        let mut s = Saturation::default();
+        for _ in 0..BUSY_ON - 1 {
+            s.note(true, false);
+        }
+        assert!(!s.on, "not yet saturated after {} busy turns", BUSY_ON - 1);
+        s.note(true, true);
+        assert!(s.on);
+        // One quiet turn in twenty keeps it on.
+        for _ in 0..100 {
+            for _ in 0..19 {
+                s.note(true, true);
+            }
+            s.note(false, false);
+        }
+        assert!(s.on);
+        // So does a single quiet turn from the top ...
+        s.note(false, false);
+        assert!(s.on);
+        // ... but not a run of them.
+        s.note(false, false);
+        s.note(false, false);
+        assert!(!s.on);
+        // A confirmed spell leaves the threshold where it was.
+        assert_eq!(s.threshold, BUSY_ON);
+        // One quiet turn in five never gets there: a worker that keeps up
+        // most of the time is not saturated.
+        let mut s = Saturation::default();
+        for _ in 0..1000 {
+            for _ in 0..4 {
+                s.note(true, false);
+            }
+            s.note(false, false);
+        }
+        assert!(!s.on);
+    }
+
+    /// A saturated spell in which single-shot receives never paid off
+    /// doubles the run of busy turns the next one needs, up to a limit; a
+    /// spell in which they did brings it back.
+    #[test]
+    fn unconfirmed_saturation_backs_off() {
+        let mut s = Saturation::default();
+        let spell = |s: &mut Saturation, confirmed: bool| -> u16 {
+            let mut turns = 0;
+            while !s.on {
+                s.note(true, false);
+                turns += 1;
+            }
+            s.note(true, confirmed);
+            while s.on {
+                s.note(false, false);
+            }
+            turns
+        };
+        assert_eq!(spell(&mut s, false), BUSY_ON);
+        assert_eq!(spell(&mut s, false), 2 * BUSY_ON);
+        assert_eq!(spell(&mut s, false), 4 * BUSY_ON);
+        for _ in 0..10 {
+            spell(&mut s, false);
+        }
+        assert_eq!(s.threshold, BUSY_ON_MAX);
+        assert_eq!(spell(&mut s, true), BUSY_ON_MAX);
+        assert_eq!(s.threshold, BUSY_ON);
+        assert_eq!(spell(&mut s, false), BUSY_ON);
     }
 
     /// A close whose future is dropped once it was submitted still closes
@@ -2938,6 +3429,221 @@ mod tests {
         unsafe {
             libc::close(r);
             libc::close(w);
+        }
+    }
+
+    /// Stream receives follow the saturation: multishot while the worker
+    /// keeps up, single-shot while it is saturated (multishot ones end on
+    /// their next message), multishot again after; no byte lost or
+    /// reordered on the way.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn stream_receives_follow_the_saturation_and_keep_their_data() {
+        use crate::driver::Driver;
+        use crate::net::{TcpListener, TcpStream};
+
+        fn with_uring<R>(f: impl FnOnce(&mut Uring) -> R) -> Option<R> {
+            crate::runtime::with_worker(|w| match &mut *w.driver.borrow_mut() {
+                Driver::Uring(u) => Some(f(u)),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })
+        }
+        fn force(on: Option<bool>) {
+            with_uring(|u| {
+                u.force_saturation = on;
+                u.once_now = on == Some(true);
+                u.watch = true;
+            });
+        }
+        fn counts() -> [u64; 3] {
+            with_uring(|u| u.recv_counts).unwrap()
+        }
+        fn message(stream: usize, seq: u64) -> Vec<u8> {
+            (0..64u64)
+                .map(|i| (seq.wrapping_mul(31) ^ (stream as u64 * 7 + i)) as u8)
+                .collect()
+        }
+        /// Each client sends a message and reads its echo, `rounds` times.
+        async fn exchange(clients: &[TcpStream], rounds: u64, seq: &mut u64) {
+            for _ in 0..rounds {
+                *seq += 1;
+                for (i, c) in clients.iter().enumerate() {
+                    let (res, _) = c.write_all(message(i, *seq)).await;
+                    res.unwrap();
+                }
+                for (i, c) in clients.iter().enumerate() {
+                    let mut got = Vec::new();
+                    while got.len() < 64 {
+                        let chunk = c.recv().await.unwrap();
+                        assert!(!chunk.is_empty(), "the echo server closed");
+                        got.extend_from_slice(&chunk);
+                    }
+                    assert_eq!(got, message(i, *seq), "stream {i}, message {seq}");
+                }
+            }
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                if with_uring(|u| u.recv_mode) != Some(RecvMode::Adaptive) {
+                    eprintln!("skipped: needs io_uring with adaptive receives");
+                    return;
+                }
+                const STREAMS: usize = 8;
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = crate::spawn(async move {
+                    for _ in 0..STREAMS {
+                        let s = listener.accept().await.unwrap();
+                        crate::spawn(async move {
+                            loop {
+                                let buf = s.recv().await.unwrap();
+                                if buf.is_empty() {
+                                    return;
+                                }
+                                let (res, _) = s.write_all(buf.to_vec()).await;
+                                res.unwrap();
+                            }
+                        });
+                    }
+                });
+                let mut clients = Vec::new();
+                for _ in 0..STREAMS {
+                    clients.push(TcpStream::connect(addr).await.unwrap());
+                }
+                let mut seq = 0;
+
+                force(Some(false));
+                exchange(&clients, 20, &mut seq).await;
+                let quiet = counts();
+                assert!(quiet[0] >= 2 * STREAMS as u64, "multishot first: {quiet:?}");
+                assert_eq!(quiet[1], 0, "no single-shot receive while quiet: {quiet:?}");
+
+                force(Some(true));
+                exchange(&clients, 20, &mut seq).await;
+                let busy = counts();
+                assert!(
+                    busy[2] >= 2 * STREAMS as u64,
+                    "every stream switches on its next message: {busy:?}"
+                );
+                assert!(
+                    busy[1] - quiet[1] >= 20 * STREAMS as u64,
+                    "then receives single-shot: {busy:?}"
+                );
+
+                force(Some(false));
+                exchange(&clients, 5, &mut seq).await;
+                let back = counts();
+                assert!(
+                    back[0] - busy[0] >= 2 * STREAMS as u64,
+                    "multishot again: {back:?}"
+                );
+                exchange(&clients, 20, &mut seq).await;
+                let after = counts();
+                assert_eq!(after[1], back[1], "and stays so: {after:?}");
+                assert_eq!(after[2], back[2]);
+
+                drop(clients);
+                server.await.unwrap();
+            });
+        match run {
+            // Blocked (Docker's seccomp profile, gVisor), missing or too old
+            // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
+    /// A worker that becomes saturated while bulk streams have every free
+    /// buffer published in the packed ring keeps receiving: a stream that
+    /// cannot get a whole buffer stays multishot rather than wait for one
+    /// that only a multishot receive would free (`bench/pipelines bulk`
+    /// hung so with 4 to 8 streams).
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn saturation_with_every_buffer_in_the_packed_ring_does_not_stall() {
+        use crate::driver::Driver;
+        use std::io::Write;
+
+        const STREAMS: usize = 8;
+        const BYTES: usize = 32 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writers: Vec<_> = (0..STREAMS)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    // Refused when there is no io_uring worker to accept.
+                    let Ok(mut s) = std::net::TcpStream::connect(addr) else {
+                        return;
+                    };
+                    let chunk = vec![7u8; 64 * 1024];
+                    for _ in 0..BYTES / chunk.len() {
+                        if s.write_all(&chunk).is_err() {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async move {
+                let adaptive = crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                    Driver::Uring(u) => u.recv_mode == RecvMode::Adaptive,
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                });
+                let listener = crate::net::TcpListener::from_std(listener);
+                let mut tasks = Vec::new();
+                for _ in 0..STREAMS {
+                    let s = listener.accept().await.unwrap();
+                    tasks.push(crate::spawn(async move {
+                        let mut n = 0;
+                        loop {
+                            let b = s.recv().await.unwrap();
+                            if b.is_empty() {
+                                return n;
+                            }
+                            n += b.len();
+                            if n >= BYTES / 8 && adaptive {
+                                // Saturated from here on, whatever the load.
+                                crate::runtime::with_worker(|w| {
+                                    if let Driver::Uring(u) = &mut *w.driver.borrow_mut() {
+                                        u.force_saturation = Some(true);
+                                        u.once_now = true;
+                                        u.watch = true;
+                                    }
+                                });
+                            }
+                        }
+                    }));
+                }
+                let all = async {
+                    let mut total = 0;
+                    for t in tasks {
+                        total += t.await.unwrap();
+                    }
+                    total
+                };
+                let total = crate::time::timeout(Duration::from_secs(60), all)
+                    .await
+                    .expect("the streams stalled");
+                assert_eq!(total, STREAMS * BYTES);
+            });
+        match run {
+            // Blocked (Docker's seccomp profile, gVisor), missing or too old
+            // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+        for w in writers {
+            w.join().unwrap();
         }
     }
 }

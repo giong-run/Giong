@@ -1,9 +1,9 @@
 # io_uring pipelines: what each one buys
 
 Benchmarks for the ways giong lets the kernel do more of the work. Today: `splice_to`
-(bytes moved from one stream to another inside the kernel). Receive bundles get their
-cases here when they land; waking workers through their rings was measured and not kept
-(below). Each case prints one CSV
+(bytes moved from one stream to another inside the kernel) and receive bundles (one
+completion for several pool buffers); waking workers through their rings was measured and
+not kept (below). Each case prints one CSV
 line; `ab.sh` runs variants interleaved, starting from a different one each round, appends
 the raw lines to `$OUT/raw.csv` (default `../results/pipelines/`) and prints the median per
 variant with its spread.
@@ -21,7 +21,8 @@ OUT=../results/pipelines-splice bench/pipelines/ab.sh 5 bodies 65536 10000 4 -- 
 |---|---|---|
 | `proxy <MiB> <conns>` | `conns` std clients each send `MiB` MiB through a one-worker proxy to std sinks; the proxy forwards each stream with a `read` + `write_all` loop through its own 256 KiB buffer (`read`), the same with `recv_into` (`recv_into`), `recv` plus a copy into a `Vec` (`copy`), or one `splice_to(.., u64::MAX)` (`splice`) | the proxy worker; per GiB |
 | `bodies <size> <count> <conns>` | `conns` kept-alive connections each forward `count` bodies of `size` bytes, one at a time: one `splice_to(.., size)` per body (`splice`) or a `read` + `write_all` loop that stops at `size` (`read`). The proxy writes one byte back after each body and the client sends the next only then, so every call starts on a socket that holds one body: what forwarding one request body costs | the proxy worker; per body |
-| `ping`, `ping-busy`, `bulk` | cross-worker wake-ups and bulk receive, for the features still to come | the workers |
+| `bulk <MiB> <conns>` | `conns` std threads each write `MiB` MiB in 64 KiB writes to one giong worker, which `recv`s and drops the bytes: the receive path of an upload, proxy or replication stream. `GIONG_IO_URING_ON=recv-bundles` turns receive bundles on | the worker; per GiB |
+| `ping`, `ping-busy` | cross-worker wake-ups | the workers |
 
 CPU is `getrusage(RUSAGE_THREAD)` of the giong worker threads, user and kernel: the load
 generator is not counted.
@@ -59,6 +60,34 @@ How the implementation got there (same machine, single runs, so only the directi
   empty pipes (only empty ones: a call dropped while its pipe holds bytes closes it), and
   calls of 4 KiB or less copy through a buffer, which leaves no case where `splice_to` costs
   more than the loop.
+
+## Results: receive bundles, 2026-11-29
+
+The same VM, Linux 6.18.44, one binary with and without
+`GIONG_IO_URING_ON=recv-bundles` (what `Builder::recv_bundles(true)` turns on):
+
+```sh
+OUT=../results/pipelines-bundles bench/pipelines/ab.sh 5 bulk 4096 8 -- \
+  main: bundles:GIONG_IO_URING_ON=recv-bundles
+python3 bench/results/pipelines-bundles/upload_ab.py 65536 6 16   # the lab's /upload
+```
+
+| case | bytes per second | CPU per GiB | spread |
+|---|---:|---:|---|
+| 8 streams | 2.9x | -61% | none overlap |
+| 64 streams | 2.4x | -51% | none overlap |
+| 1 stream | level | level | overlap |
+
+HTTP uploads through `bench-giong`, which takes each body with `recv_into`: 64 KiB bodies
+on 16 and on 4 connections -2.1% and -2.2% requests per second, 16 KiB on 16 connections
++1.4%, all inside the spread of six interleaved rounds. Before `recv_into` learned to stop a
+bundle, 64 KiB uploads lost 10%: a bundle armed early stayed armed and took every later body
+into the pool, so `recv_into` copied it out.
+
+The cost is on small messages: on io_uring a TCP echo runs 6.1% more instructions per round
+trip (3,218 -> 3,414) and an HTTP/1 request 2.9% more, so the option is off by default. With
+it off every row of the instruction gate stays within its limit. Raw lines and the full
+summary in `../results/pipelines-bundles/`.
 
 ## Results: wakes through `IORING_OP_MSG_RING`, 2026-11-29: not kept
 

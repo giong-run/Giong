@@ -52,15 +52,44 @@ instructions per request.
 | `tcp-echo` | 64 bytes to an echo task and back over TCP | 3,196 | 4,134 |
 | `udp-echo` | a 64-byte datagram to an echo task and back | 3,712 | 4,454 |
 | `file-read` | read 4 KiB at an offset of an open file (page cache) | 190 | 242 |
-| `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,495 | 7,316 |
-| `http1-client` | giong-http client and server, HTTP/1.1 | 18,036 | 19,040 |
-| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 27,112 | 28,133 |
-| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 216,497 | 217,679 |
-| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 28,917 | 29,913 |
-| `web` | a giong-web router with a path parameter, raw client | 9,023 | 9,844 |
+| `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,419 | 7,238 |
+| `http1-browser` | the same with a browser's request: 15 header fields, 767 bytes | 13,958 | 14,737 |
+| `http1-client` | giong-http client and server, HTTP/1.1 | 16,341 | 17,344 |
+| `h2` | giong-http client and server, HTTP/2 (prior knowledge) | 24,704 | 25,722 |
+| `h2-streams` | ten HTTP/2 requests at once on one connection, client and server | 199,141 | 200,420 |
+| `https` | giong-http client and server over TLS (rustls), HTTP/1.1 | 27,172 | 28,164 |
+| `web` | a giong-web router with a path parameter, raw client | 8,917 | 9,740 |
 | `redis-get` | giong-redis `GET` against a fake server | 7,177 | 7,825 |
 | `postgres-query` | giong-postgres query, one parameter, one row, fake server | 9,542 | 10,368 |
 | `mysql-query` | giong-mysql query, one parameter, one row, fake server | 13,034 | 13,861 |
+
+An HTTP/2 connection, served or opened by the client, waits for its deadlines and the
+shutdown on one alarm instead of resetting a `Sleep` twice a request
+(`changelog.d/perf-h2-alarm.md`): `h2` 25,469 to 24,704 on io_uring (−3.0%) and 26,500 to
+25,722 on epoll (−2.9%), `h2-streams` −0.4%, and 88 heap bytes fewer per idle HTTP/2
+connection ([`bench/results/h2-alarm/`](../results/h2-alarm/README.md)).
+
+The giong-http client remembers the route of its last request, times idle connections by
+the worker's clock of the turn, and reads a URL's authority and host in one pass each
+(`changelog.d/perf-client-request.md`): `http1-client` 16,994 to 16,341 on io_uring
+(−3.8%) and 17,997 to 17,344 on epoll (−3.6%), `h2-streams` −3.3% and −3.1%, `https` −2.5%
+and −2.4%, `h2` −2.4% and −2.3%
+([`bench/results/client-request/`](../results/client-request/README.md)).
+
+The HTTP/2 header encoder finds the fixed names of every request and response
+(`:method`, `:scheme`, `:authority`, `:path`, `:status`, `date`, `content-length`) in the
+static table when giong-http is compiled, and writes one-byte integers without a call
+(`changelog.d/perf-hpack-encode.md`): `h2` 26,684 to 26,108 on io_uring (−2.2%) and 27,717
+to 27,128 on epoll (−2.1%), `h2-streams` −2.6% and −2.7%
+([`bench/results/hpack-encode/`](../results/hpack-encode/README.md)).
+
+Request and response heads are scanned eight bytes at a time: the `\n` that ends a head,
+the colon after each name, and each value's check for control bytes
+(`changelog.d/perf-header-scan.md`). `http1-browser`, a request as Chrome sends it, went
+from 21,097 to 13,958 on io_uring (−33.8%) and from 21,873 to 14,737 on epoll (−32.6%).
+`http1-client` −5.8% and −5.5% (two heads per request), `https` −3.6%, `h2-streams` −2.0%,
+`h2` −1.6%, `web` and `http1` −1.1 to −1.2%
+([`bench/results/header-scan/`](../results/header-scan/README.md)).
 
 A worker reads the clock once when it wakes up, and its timers fire by that reading in
 nanoseconds instead of a second read turned into an `Instant`; a turn that ends in the
@@ -192,9 +221,9 @@ moves bytes to the heap depending on timing, which made the heap per connection 
 | case | heap per connection | resident set per connection |
 |---|---:|---:|
 | `idle-http1` (io_uring / epoll) | 1,080 / 1,193 bytes | 1,186 / 1,313 bytes |
-| `idle-h2` (io_uring / epoll) | 2,398 / 2,415 bytes | 2,734 / 2,751 bytes |
+| `idle-h2` (io_uring / epoll) | 2,310 / 2,326 bytes | 2,632 / 2,585 bytes |
 | `idle-https` (io_uring / epoll) | 5,005 / 5,022 bytes | 5,423 / 5,329 bytes |
-| `idle-h2-tls` (io_uring / epoll) | 6,277 / 6,294 bytes | 6,849 / 6,730 bytes |
+| `idle-h2-tls` (io_uring / epoll) | 6,187 / 6,204 bytes | 6,752 / 6,603 bytes |
 
 The instruction counts above were measured on a 4-vCPU Xeon VM (Linux 6.18), last on 2026-11-27,
 and are the same on CI's runners; `http1`, `h2-streams`, `web` and the `idle-http1` and
@@ -212,7 +241,10 @@ buffer, `idle-https` was 10,834 bytes
 heap rows are 8 bytes lower since a shutdown signal holds no reference to the runtime, and every
 heap row 112 bytes lower since a connection's timeouts are one alarm and the connections of a
 worker share the server's settings (both measured on the same kind of VM, 2026-11-27). The
-resident-set column is from the merge queue's CI run of that last change. What CI compares against is `baseline.csv`.
+`idle-h2` and `idle-h2-tls` rows are 88 bytes lower again since an HTTP/2 connection waits for
+its deadlines and the shutdown on one alarm, and their resident-set column is from that
+measurement (4-vCPU VM, 2026-11-29, [`bench/results/h2-alarm/`](../results/h2-alarm/README.md)).
+The other resident-set rows are from the merge queue's CI run of the change before it. What CI compares against is `baseline.csv`.
 
 ## When the check fails
 

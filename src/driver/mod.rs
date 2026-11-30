@@ -195,6 +195,14 @@ pub enum IoUringFeature {
     /// the operation would complete with data that arrived after its
     /// deadline, and 6.2 to 6.7 were not tested.
     LinkedDeadlines,
+    /// A stream receive takes as many packed buffers as the data that
+    /// arrived fills, in one completion (`IORING_RECVSEND_BUNDLE` on the
+    /// packed ring, used from Linux 6.18), instead of one completion and one
+    /// pass through the socket per buffer. Each buffer still reaches `recv`
+    /// as its own [`RecvBuf`](crate::buf::RecvBuf). Off unless
+    /// [`Builder::recv_bundles`](crate::Builder::recv_bundles) turns it on;
+    /// needs [`PackedBuffers`](Self::PackedBuffers).
+    RecvBundles,
 }
 
 impl IoUringFeature {
@@ -205,6 +213,7 @@ impl IoUringFeature {
         IoUringFeature::RegisteredRing,
         IoUringFeature::ZeroCopySend,
         IoUringFeature::LinkedDeadlines,
+        IoUringFeature::RecvBundles,
     ];
 
     /// A stable short name, such as `"packed-buffers"`.
@@ -214,6 +223,7 @@ impl IoUringFeature {
             IoUringFeature::RegisteredRing => "registered-ring",
             IoUringFeature::ZeroCopySend => "zero-copy-send",
             IoUringFeature::LinkedDeadlines => "linked-deadlines",
+            IoUringFeature::RecvBundles => "recv-bundles",
         }
     }
 }
@@ -232,6 +242,21 @@ pub(crate) fn feature_enabled(feature: IoUringFeature) -> bool {
     match std::env::var("GIONG_IO_URING_OFF") {
         Err(_) => true,
         Ok(off) => !off
+            .split(',')
+            .map(str::trim)
+            .any(|name| name == "all" || name == feature.name()),
+    }
+}
+
+/// `true` if `GIONG_IO_URING_ON` turns on `feature`, one that is off unless
+/// asked for (such as [`IoUringFeature::RecvBundles`]), in every runtime: a
+/// test and benchmark hook, the opposite of `GIONG_IO_URING_OFF`, which
+/// still wins. A comma-separated list of feature names, or `all`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // io_uring only
+pub(crate) fn feature_forced_on(feature: IoUringFeature) -> bool {
+    match std::env::var("GIONG_IO_URING_ON") {
+        Err(_) => false,
+        Ok(on) => on
             .split(',')
             .map(str::trim)
             .any(|name| name == "all" || name == feature.name()),
@@ -1048,6 +1073,17 @@ impl Driver {
         Ok((driver, choice, sandbox_lines))
     }
 
+    /// Lets stream receives take buffer bundles where the kernel can
+    /// ([`IoUringFeature::RecvBundles`]); see
+    /// [`Builder::recv_bundles`](crate::Builder::recv_bundles). The
+    /// readiness drivers ignore it. `true` if bundles are now in use.
+    pub(crate) fn set_recv_bundles(&mut self, enable: bool) -> bool {
+        split!(self, d => d.set_recv_bundles(enable), {
+            let _ = enable;
+            false
+        })
+    }
+
     /// Times short waits in [`park`](Self::park) exactly, without the
     /// kernel's timer slack: see [`Builder::precise_timers`]. Only kqueue
     /// has that slack; the other drivers ignore it.
@@ -1349,6 +1385,37 @@ impl Driver {
         each!(self, d => d.take_accepted(key))
     }
 
+    /// Whether a stream's receive is armed single-shot now (io_uring only;
+    /// see `Uring::recv_once`).
+    #[inline]
+    pub(crate) fn recv_once(&self) -> bool {
+        // The driver's load, which a replay cannot see: it follows the
+        // recorded answer.
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return self.recv_once_recorded();
+        }
+        self.recv_once_now()
+    }
+
+    #[cfg(feature = "unstable-record")]
+    #[cold]
+    #[inline(never)]
+    fn recv_once_recorded(&self) -> bool {
+        let now = !crate::record::replaying() && self.recv_once_now();
+        crate::record::flag(crate::record::FLAG_RECV_ONCE, now)
+    }
+
+    #[inline]
+    fn recv_once_now(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(d) => d.recv_once(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// Stops a multishot receive that is waiting in the kernel, so that the
     /// reader's next poll starts it again (io_uring; the epoll driver reads
     /// when the socket is readable and misses nothing).
@@ -1358,6 +1425,15 @@ impl Driver {
             return;
         }
         split!(self, d => d.restart_multi(key), {
+            let _ = key;
+        })
+    }
+
+    /// Stops multishot receive `key` now if it is a receive bundle, even
+    /// while it still holds data: `recv_into` calls it so that the rest of
+    /// a large body stays in the socket for it (io_uring only).
+    pub(crate) fn stop_bundle(&mut self, key: usize) {
+        split!(self, d => d.stop_bundle(key), {
             let _ = key;
         })
     }
