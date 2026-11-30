@@ -725,6 +725,55 @@ fn transactions_commit_roll_back_and_roll_back_when_dropped() {
 }
 
 #[test]
+fn commit_after_commits_the_last_statement_with_the_rest() {
+    run(|s| async move {
+        let mut client = connect(s).await;
+        table(&client, "tx_after", "id int primary key").await;
+        let tx = client.transaction().await.unwrap();
+        tx.execute("INSERT INTO tx_after VALUES (1)", &[])
+            .await
+            .unwrap();
+        let n = tx
+            .commit_after("INSERT INTO tx_after VALUES ($1), ($2)", &[&2i32, &3i32])
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(count(&client, "tx_after").await, 3);
+
+        // The last statement fails: nothing of the transaction stays.
+        let tx = client.transaction().await.unwrap();
+        tx.execute("INSERT INTO tx_after VALUES (4)", &[])
+            .await
+            .unwrap();
+        let e = tx
+            .commit_after("INSERT INTO tx_after VALUES ($1)", &[&1i32])
+            .await
+            .unwrap_err();
+        assert_eq!(e.server_code(), Some("23505"), "{e}");
+        assert_eq!(count(&client, "tx_after").await, 3);
+
+        // An earlier failure: the commit is refused and says so.
+        let tx = client.transaction().await.unwrap();
+        assert!(tx.execute("SELECT 1/0", &[]).await.is_err());
+        let e = tx
+            .commit_after("INSERT INTO tx_after VALUES (5)", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(e.server_code(), Some("25P02"), "{e}");
+        assert_eq!(count(&client, "tx_after").await, 3);
+
+        // The connection is usable after each.
+        client.batch_execute("SELECT 1").await.unwrap();
+        let e = client.batch_execute("SAVEPOINT s").await.unwrap_err();
+        assert_eq!(
+            e.server_code(),
+            Some("25P01"),
+            "no transaction left open: {e}"
+        );
+    });
+}
+
+#[test]
 fn a_statement_given_up_inside_a_transaction_stops_the_commit() {
     run(|s| async move {
         let mut client = connect(s).await;

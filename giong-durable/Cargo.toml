@@ -1,0 +1,37 @@
+[package]
+name = "giong-durable"
+version = "0.1.0"
+edition = "2021"
+# The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first
+# with a current SQLite); everything else builds on giong's 1.80. See
+# scripts/msrv.sh.
+rust-version = "1.80"
+description = "Durable workflows on giong, journaled in SQLite or in the application's own PostgreSQL transactions"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/giong-run/Giong"
+publish = false
+
+[features]
+default = []
+# The SQLite journal (bundled SQLite, WAL, group commit per worker tick).
+sqlite = ["dep:rusqlite"]
+# The PostgreSQL journal, and steps whose record commits in the step's own
+# transaction.
+postgres = ["dep:giong-postgres"]
+# HTTP requests as steps (`Run::http`), through giong-http's client, each with
+# the step's idempotency key.
+http = ["dep:giong-http"]
+# PostgreSQL LISTEN/NOTIFY for waiting workflows: `PgJournal::with_notifications`
+# and `PgJournal::listener`, so messages and finishes from other processes wake
+# `Run::recv` and `Run::join` at once.
+listen = ["postgres", "giong-postgres/listen"]
+
+[dependencies]
+giong = { path = ".." }
+giong-http = { path = "../giong-http", features = ["client"], optional = true }
+giong-postgres = { path = "../giong-postgres", optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+libc = "0.2"
+tempfile = "3"

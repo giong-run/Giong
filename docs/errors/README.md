@@ -112,6 +112,18 @@ when it is no longer raised.
 | [GIONG-E0204](E0204.md) | `FileTooLarge` | file too large to read into memory |
 | [GIONG-E0205](E0205.md) | `OutsideRoot` | the path leads outside the root |
 
+## giong-durable
+
+| Code | `Code::` | Meaning |
+|---|---|---|
+| [GIONG-E0700](E0700.md) | `DurableJournal` | the durable journal could not be written or read |
+| [GIONG-E0701](E0701.md) | `DurableDivergence` | the workflow took another path than its journal |
+| [GIONG-E0702](E0702.md) | `DurableDecode` | a recorded step value does not decode |
+| [GIONG-E0703](E0703.md) | `DurableStep` | a transactional step failed and was rolled back |
+| [GIONG-E0705](E0705.md) | `DurableAlreadyStarted` | the workflow was already started |
+| [GIONG-E0706](E0706.md) | `DurableConflict` | another execution of the workflow recorded this step |
+| [GIONG-E0707](E0707.md) | `DurableRequest` | a request step failed before it had a response |
+
 ## giong-http
 
 | Code | `Code::` | Meaning |

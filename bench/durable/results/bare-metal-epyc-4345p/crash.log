@@ -1,0 +1,15 @@
+    Finished `release` profile [optimized] target(s) in 0.02s
+     Running tests/crash.rs (/home/user/giong/target/release/deps/crash-0450e0c4f9146e71)
+
+running 4 tests
+test postgres::pg_crash_child ... ok
+test postgres::pg_journal_survives_random_kills ... crash seed 1796010773797658451
+postgres: 1000 kills, 1333 plain steps ran again after a kill
+ok
+test sqlite::sqlite_crash_child ... ok
+test sqlite::sqlite_journal_survives_random_kills ... crash seed 1796010797345032017
+sqlite: 1000 kills, 2725 steps ran again after a kill
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.22s
+

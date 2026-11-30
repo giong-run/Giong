@@ -1,0 +1,11 @@
+# Restate's defaults (RocksDB WAL fsync on, replicated loglet, replication 1),
+# except that this container has no IPv6, so every listener binds 127.0.0.1.
+base-dir = "/home/user/restate-data"
+bind-address = "127.0.0.1:5122"
+advertised-address = "http://127.0.0.1:5122/"
+
+[ingress]
+bind-address = "127.0.0.1:8080"
+
+[admin]
+bind-address = "127.0.0.1:9070"

@@ -1904,6 +1904,43 @@ impl Transaction<'_> {
         }
     }
 
+    /// Runs one last statement and commits, sending the statement and the
+    /// `COMMIT` together: one round trip for both. Returns the number of
+    /// rows the statement inserted, updated or deleted.
+    ///
+    /// If the statement fails, the transaction is rolled back and its error
+    /// is returned. Use it to write a record that must commit with the rest
+    /// of the transaction, such as an outbox row or a journal entry.
+    ///
+    /// Not cancel safe: if the future is dropped, the transaction may have
+    /// been committed or rolled back, and the caller does not learn which.
+    pub async fn commit_after(mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, Error> {
+        if self.client.conn.tx.get() == Tx::Abandoned {
+            return Err(abandoned());
+        }
+        let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        let stmt = self.client.send(sql, params, false).await?;
+        self.end();
+        let commit = self
+            .client
+            .conn
+            .enqueue(Kind::Simple, |out| protocol::query(out, "COMMIT"))?;
+        let rows = Wait { slot: stmt }.await;
+        let done = Wait { slot: commit }.await;
+        let rows = match rows? {
+            Response::Rows(_, tag) => tag.map_or(0, |t| t.rows),
+            _ => unreachable!("an execute slot ends with rows"),
+        };
+        match done? {
+            Response::Done(Some(tag)) if tag.rollback => Err(Error::with_sqlstate(
+                "25P02",
+                "the transaction was rolled back instead of committed, because a statement in \
+                 it failed earlier",
+            )),
+            _ => Ok(rows),
+        }
+    }
+
     /// Rolls the transaction back and waits for the server to confirm.
     ///
     /// Cancel safe: if the future is dropped, the transaction is rolled back
