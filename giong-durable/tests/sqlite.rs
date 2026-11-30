@@ -182,7 +182,7 @@ fn messages_and_deadlines_survive_reopening() {
             run.sleep("nap", Duration::from_secs(3600)),
         )
         .await;
-        assert!(nap.is_err());
+        assert!(nap.is_err(), "still asleep: {nap:?}");
     });
     let db = rusqlite::Connection::open(&path).unwrap();
     let (stored, consumed): (i64, i64) = db
@@ -205,7 +205,7 @@ fn messages_and_deadlines_survive_reopening() {
             run.sleep("nap", Duration::from_secs(3600)),
         )
         .await;
-        assert!(nap.is_err(), "the hour counts from the first time");
+        assert!(nap.is_err(), "the hour counts from the first time: {nap:?}");
         // Messages are per workflow.
         let mut other = d.start(2, &()).await.unwrap();
         let none: Option<u64> = other
@@ -214,4 +214,30 @@ fn messages_and_deadlines_survive_reopening() {
             .unwrap();
         assert_eq!(none, None);
     });
+}
+
+/// Another connection holding the write lock, as the writer of a journal
+/// just dropped may still be committing: the journal's writes wait for it
+/// instead of failing with SQLITE_BUSY.
+#[test]
+fn writes_wait_for_another_connections_write_lock() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let d = Durable::new(SqliteJournal::open(&path).unwrap());
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    giong::block_on(async {
+        let mut run = d.start(1, &()).await.expect("waits for the lock");
+        let v = run.step("s", || async { 3u64 }).await.unwrap();
+        assert_eq!(v, 3);
+        d.send(1, "t", &1u64, None)
+            .await
+            .expect("waits for the lock");
+    });
+    release.join().unwrap();
 }
