@@ -53,11 +53,18 @@ for s in servers:
     print(f"{s:13}" + "".join(f"{c:>9}" for c in cells))
 
 print()
-print(f"Fixed rate ({rate} req/s, 50 connections): req/s reached, success rate, p99 (median):")
+print(f"Fixed rate ({rate} req/s, 50 connections): req/s reached, success rate and latency in ms,")
+print("median over rounds (p50 and p99.9 only where recorded), and the p99 range:")
 for s in servers:
     rps, ok, p99 = med(s, "rate", "rps"), med(s, "rate", "ok"), med(s, "rate", "p99_ms")
-    if rps is not None:
-        print(f"  {s:13} {rps:>7.0f} req/s  ok {ok:.4f}  p99 {p99:.2f} ms")
+    if rps is None:
+        continue
+    extra = ""
+    if "p50_ms" in rows[0]:
+        p50, p999 = med(s, "rate", "p50_ms"), med(s, "rate", "p999_ms")
+        extra = f"  p50 {p50:.2f}  p99.9 {p999:.2f}"
+    lo = min(vals(s, "rate", "p99_ms")); hi = max(vals(s, "rate", "p99_ms"))
+    print(f"  {s:13} {rps:>7.0f} req/s  ok {ok:.4f}  p99 {p99:.2f} ({lo:.2f}-{hi:.2f}){extra}")
 
 print()
 print("Connections still open when counted, idle1k / idle10k (min over rounds):")
