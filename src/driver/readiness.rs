@@ -129,6 +129,59 @@ fn push_inline(list: &mut Vec<Waker>, w: Waker) {
     }
 }
 
+/// The tasks waiting to read a descriptor: nearly always one, kept in
+/// place, so that a waiting stream costs no allocation of its own (an idle
+/// connection's list would otherwise sit among task memory for as long as
+/// it waits, and keep that memory's pages from going back to the system).
+#[derive(Default)]
+struct Readers {
+    first: Option<Waker>,
+    /// The others; keeps its capacity when drained.
+    rest: Vec<Waker>,
+}
+
+impl Readers {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline(always)]
+    fn add(&mut self, waker: &Waker) {
+        match &self.first {
+            None => self.first = Some(waker.clone()),
+            Some(first) => {
+                if !first.will_wake(waker) && !self.rest.iter().any(|w| w.will_wake(waker)) {
+                    push_inline(&mut self.rest, waker.clone());
+                }
+            }
+        }
+    }
+
+    /// Makes `waker` the only one waiting.
+    #[inline(always)]
+    fn only(&mut self, waker: &Waker) {
+        match &mut self.first {
+            Some(first) if first.will_wake(waker) => {}
+            first => *first = Some(waker.clone()),
+        }
+        if !self.rest.is_empty() {
+            self.rest.clear();
+        }
+    }
+
+    /// Wakes every waiting task.
+    #[inline(always)]
+    fn wake(&mut self) {
+        if let Some(first) = self.first.take() {
+            first.wake();
+            for waker in self.rest.drain(..) {
+                waker.wake();
+            }
+        }
+    }
+}
+
 /// Adds `fd`, a datagram socket that left the poller's set while busy, back
 /// to it before a task waits on it. Adding reports readiness that is already
 /// there, so nothing is missed while it was out. `false` (and `waker` woken,
@@ -182,7 +235,7 @@ struct Registration {
     /// Matches the upper half of the token, so that events for a
     /// descriptor number that has since been closed and reused are ignored.
     gen: u32,
-    readers: Vec<Waker>,
+    readers: Readers,
     writers: Vec<Waker>,
     /// In the poller's set. A busy datagram socket leaves it (see
     /// [`QUIET_AFTER`]) and comes back when a task has to wait for it.
@@ -448,7 +501,7 @@ impl<P: Poller> Readiness<P> {
             i,
             Slot::Pollable(Registration {
                 gen,
-                readers: Vec::new(),
+                readers: Readers::default(),
                 writers: Vec::new(),
                 armed: true,
                 datagrams: 0,
@@ -543,13 +596,35 @@ impl<P: Poller> Readiness<P> {
         if !reg.armed && !rearm(poller, reg, fd, waker) {
             return;
         }
-        let list = match dir {
-            Dir::Read => &mut reg.readers,
-            Dir::Write => &mut reg.writers,
-        };
-        if !list.iter().any(|w| w.will_wake(waker)) {
-            push_inline(list, waker.clone());
+        match dir {
+            Dir::Read => reg.readers.add(waker),
+            Dir::Write => {
+                if !reg.writers.iter().any(|w| w.will_wake(waker)) {
+                    push_inline(&mut reg.writers, waker.clone());
+                }
+            }
         }
+    }
+
+    /// [`wait`](Self::wait) to read a stream's multishot receive: one
+    /// reader at a time, so the latest poll's waker replaces the ones
+    /// before, as under io_uring (a stream's `poll_recv` wakes only the
+    /// waker of its latest call). A waker left behind would keep its task's
+    /// state alive, and the list's memory, for as long as the stream waits:
+    /// a parked giong-http connection waits for minutes with a waker of its
+    /// own.
+    #[inline(always)]
+    fn wait_alone(&mut self, fd: RawFd, waker: &Waker) {
+        let poller = &self.poller;
+        let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) else {
+            // As in `wait`.
+            waker.wake_by_ref();
+            return;
+        };
+        if !reg.armed && !rearm(poller, reg, fd, waker) {
+            return;
+        }
+        reg.readers.only(waker);
     }
 
     /// Closes a descriptor the caller gives up: now, or when the last
@@ -1003,11 +1078,16 @@ impl<P: Poller> Readiness<P> {
             self.disarm(key);
             return MultiPoll::Item(e);
         }
-        let outcome = match io {
-            MultiIo::Accept { fd } => self.accept(fd),
-            _ => self.recv_into_pool(fd),
-        };
-        self.received(key, fd, outcome, waker)
+        match io {
+            MultiIo::Accept { fd } => {
+                let outcome = self.accept(fd);
+                self.received(key, fd, outcome, waker, false)
+            }
+            _ => {
+                let outcome = self.recv_into_pool(fd);
+                self.received(key, fd, outcome, waker, true)
+            }
+        }
     }
 
     /// [`poll_multi`](Self::poll_multi) for a datagram socket's receive:
@@ -1043,10 +1123,13 @@ impl<P: Poller> Readiness<P> {
             return MultiPoll::Item(e);
         }
         let outcome = self.recvmsg_into_pool(key, fd, hdr);
-        self.received(key, fd, outcome, waker)
+        // Several tasks may wait on one datagram socket.
+        self.received(key, fd, outcome, waker, false)
     }
 
     /// What a receive on multishot operation `key` (on `fd`) came to.
+    /// `alone`: a stream's receive, which one task reads at a time (see
+    /// [`wait_alone`](Self::wait_alone)).
     #[inline(always)]
     fn received(
         &mut self,
@@ -1054,6 +1137,7 @@ impl<P: Poller> Readiness<P> {
         fd: RawFd,
         outcome: Option<Result<(i32, u32), i32>>,
         waker: &Waker,
+        alone: bool,
     ) -> MultiPoll {
         match outcome {
             Some(Ok((res, flags))) => match super::buffer_id(flags) {
@@ -1064,7 +1148,11 @@ impl<P: Poller> Readiness<P> {
                 _ => MultiPoll::Item(res),
             },
             Some(Err(res)) if is_would_block(res) => {
-                self.wait(fd, Dir::Read, waker);
+                if alone {
+                    self.wait_alone(fd, waker);
+                } else {
+                    self.wait(fd, Dir::Read, waker);
+                }
                 MultiPoll::Pending
             }
             Some(Err(res)) => {
@@ -1342,9 +1430,7 @@ impl<P: Poller> Readiness<P> {
     #[inline(never)]
     fn wake_readers(&mut self, fd: RawFd) {
         if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
-            for waker in reg.readers.drain(..) {
-                waker.wake();
-            }
+            reg.readers.wake();
         }
     }
 
@@ -1497,9 +1583,7 @@ impl<P: Poller> Readiness<P> {
                         continue;
                     }
                     if readable {
-                        for waker in reg.readers.drain(..) {
-                            waker.wake();
-                        }
+                        reg.readers.wake();
                     }
                     if writable {
                         for waker in reg.writers.drain(..) {

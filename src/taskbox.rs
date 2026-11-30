@@ -183,6 +183,21 @@ fn give_slowly(block: NonNull<u8>, layout: Layout) {
     }
 }
 
+/// Gives this thread's free blocks back to the allocator (see
+/// `runtime::release_free_memory`): a burst of tasks has ended.
+pub(crate) fn release() {
+    with_cache(|cache| {
+        for blocks in &mut cache.sizes {
+            for block in blocks.free.drain(..) {
+                // SAFETY: allocated in `allocate` with exactly this layout.
+                unsafe { dealloc(block.as_ptr(), blocks.layout) };
+            }
+            blocks.free = Vec::new();
+        }
+        cache.bytes = 0;
+    });
+}
+
 /// What a [`TaskBox`] points to: its count and its value, in one block.
 ///
 /// `repr(C)`, as std's `RcBox` is: the value stays the last field, so the
@@ -423,6 +438,20 @@ mod tests {
         let huge = Layout::new::<Shared<[u8; KEEP_BYTES]>>();
         drop(TaskBox::with(|| [0u8; KEEP_BYTES]));
         assert_eq!(free_blocks(huge), 0);
+    }
+
+    #[test]
+    fn release_gives_every_free_block_back() {
+        let layout = Layout::new::<Shared<[u8; 200]>>();
+        let boxes: Vec<_> = (0..4).map(|_| TaskBox::new([0u8; 200])).collect();
+        drop(boxes);
+        assert!(free_blocks(layout) >= 4);
+        release();
+        assert_eq!(free_blocks(layout), 0);
+        assert_eq!(with_cache(|c| c.bytes).unwrap(), 0);
+        // And the cache works again after.
+        drop(TaskBox::new([0u8; 200]));
+        assert_eq!(free_blocks(layout), 1);
     }
 
     #[test]

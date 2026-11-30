@@ -1,0 +1,9 @@
+label,driver,idle_s,requests,median_us,p90_us
+main,io_uring,0.2,200,147,223
+main,io_uring,1.5,200,313,402
+main,epoll,0.2,200,102,177
+main,epoll,1.5,200,271,343
+park,io_uring,0.2,200,128,182
+park,io_uring,1.5,200,254,328
+park,epoll,0.2,200,97,146
+park,epoll,1.5,200,273,352

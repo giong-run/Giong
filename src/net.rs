@@ -726,6 +726,19 @@ impl StreamSocket {
         poll_fn(|cx| self.poll_recv(cx)).await
     }
 
+    /// See [`TcpStream::recv_idle`].
+    pub(crate) fn recv_idle(&self) {
+        runtime::try_with_worker(|w| {
+            if self.recv.is_active(w) {
+                if let Some((key, _)) = self.recv.key.get() {
+                    if let Ok(mut driver) = w.driver.try_borrow_mut() {
+                        driver.shrink_multi(key);
+                    }
+                }
+            }
+        });
+    }
+
     pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<io::Result<RecvBuf>> {
         runtime::with_worker(|w| {
             let key = self.recv.key(w);
@@ -1874,6 +1887,18 @@ impl TcpStream {
     /// the meantime is returned by the next call.
     pub async fn recv(&self) -> io::Result<RecvBuf> {
         self.inner.recv().await
+    }
+
+    /// Says that the stream is about to wait a long time for its next data
+    /// (giong-http parks an idle connection): on io_uring, its receive's
+    /// queue of results, empty, gives its memory back (96 bytes). Nothing
+    /// else changes; a receive afterwards works as before.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-http`.
+    #[doc(hidden)]
+    pub fn recv_idle(&self) {
+        self.inner.recv_idle();
     }
 
     /// The poll form of [`recv`](Self::recv), for futures written by hand

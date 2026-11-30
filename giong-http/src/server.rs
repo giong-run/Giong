@@ -25,6 +25,7 @@ use crate::budget::{self, Charge, FREE};
 use crate::chunked::{Decoder, Progress};
 use crate::h2::PREFACE;
 use crate::heap::HeapFuture;
+use crate::park::{Parking, Reserved, Revive};
 use crate::parse::{find_head_end, parse_head, Head};
 use crate::request::{BodyBytes, Request};
 use crate::response::{Body, Response};
@@ -520,6 +521,9 @@ pub(crate) struct Config {
     pub(crate) http2_budget: u64,
     pub(crate) max_buffered_request_bytes: BufferedLimit,
     pub(crate) min_body_rate: crate::body::MinRate,
+    /// `Server::park_idle_after` for the connections of `Server::serve`
+    /// that may park, `Duration::ZERO` for the others (see `Parking`).
+    pub(crate) park_after: Duration,
 }
 
 thread_local! {
@@ -627,6 +631,9 @@ pub struct Server {
     /// `Duration::ZERO` for none. Only the accept loop needs it: a
     /// connection keeps the deadline it gives in its `deadline`.
     first_request_timeout: Duration,
+    /// See [`park_idle_after`](Self::park_idle_after). Only the accept loop
+    /// needs it: its connections find it in their slot's `Parking`.
+    park_idle_after: Duration,
 }
 
 impl Default for Server {
@@ -651,6 +658,7 @@ impl Server {
                 http2_prior_knowledge: true,
                 max_concurrent_streams: 100,
                 qpack_table_size: 0,
+                park_after: Duration::ZERO,
                 http2_budget: 0,
                 max_buffered_request_bytes: BufferedLimit::AUTO,
                 min_body_rate: crate::body::MinRate {
@@ -661,6 +669,7 @@ impl Server {
             min_free_memory: u64::MAX,
             max_connections_per_ip: 0,
             first_request_timeout: Duration::ZERO,
+            park_idle_after: Duration::from_secs(1),
         }
     }
 
@@ -668,6 +677,26 @@ impl Server {
     /// closed (default: 60 s).
     pub fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.idle_timeout = crate::bounded(timeout);
+        self
+    }
+
+    /// How long a plain HTTP/1.1 keep-alive connection of
+    /// [`serve`](Self::serve) waits for its next request before it is
+    /// parked (default: 1 s).
+    ///
+    /// A parked connection gives up its task: only its socket, still
+    /// watched for the next request, and its place under
+    /// [`max_connections`](Self::max_connections) are kept: about 190 bytes
+    /// of resident memory per idle connection instead of 1.2 KiB. When the client sends its next request (or
+    /// closes), a new task serves the connection as the old one would have.
+    /// The idle timeout is unchanged. A connection that receives a request
+    /// at least once per `park_idle_after` never parks, so busy connections
+    /// pay nothing for it; a parked one pays for a task spawn when it wakes
+    /// up. Zero, or a value of at least [`idle_timeout`](Self::idle_timeout),
+    /// turns parking off. TLS, HTTP/2 and Unix socket connections are not
+    /// parked.
+    pub fn park_idle_after(mut self, after: Duration) -> Self {
+        self.park_idle_after = crate::bounded(after);
         self
     }
 
@@ -1041,9 +1070,30 @@ impl Server {
     /// connections already accepted go on as their own tasks.
     pub async fn serve<H: Handler>(&self, listener: TcpListener, handler: H) {
         let handler = Rc::new(handler);
-        let cfg = shared_config(&self.cfg);
+        // The waker of a parked connection names it in 64 bits.
+        let parks = cfg!(target_pointer_width = "64")
+            && !self.park_idle_after.is_zero()
+            && self.park_idle_after < self.cfg.idle_timeout;
+        let cfg = if parks {
+            shared_config(&Config {
+                park_after: self.park_idle_after,
+                ..self.cfg
+            })
+        } else {
+            shared_config(&self.cfg)
+        };
         let first = self.first_request_timeout;
         let accept = || listener.accept();
+        let revive: Option<Revive> = parks.then(|| {
+            let (cfg, handler) = (cfg.clone(), handler.clone());
+            Box::new(move |stream: TcpStream, slot: Slot| {
+                drop(giong::spawn(
+                    Conn::new(stream, cfg.clone(), Some(slot))
+                        .revived()
+                        .serve(handler.clone()),
+                ));
+            }) as Revive
+        });
         self.accept_loop(
             accept,
             fd_of,
@@ -1057,6 +1107,7 @@ impl Server {
                 ));
             },
             refuse,
+            revive,
         )
         .await;
     }
@@ -1093,6 +1144,7 @@ impl Server {
                 ));
             },
             refuse,
+            None,
         )
         .await;
     }
@@ -1188,6 +1240,7 @@ impl Server {
             // Nothing can be said before the handshake, which is what
             // costs memory: just close.
             |stream, _| drop(stream),
+            None,
         )
         .await;
     }
@@ -1285,6 +1338,7 @@ impl Server {
             },
             // Memory is low: H3_EXCESSIVE_LOAD (RFC 9114, section 8.1).
             |conn: giong_quic::Connection, _| conn.close(0x107, b""),
+            None,
         )
         .await;
     }
@@ -1302,6 +1356,7 @@ impl Server {
         peer_ip: impl Fn(&S) -> Option<IpAddr>,
         spawn: impl Fn(S, Slot),
         refuse: impl Fn(S, &'static [u8]),
+        revive: Option<Revive>,
     ) where
         A: Future<Output = io::Result<S>>,
     {
@@ -1330,7 +1385,9 @@ impl Server {
                 spawn(stream, slot);
             }
         };
-        let slots = Rc::new(Slots::new(self.cfg.max_connections, max_per_ip));
+        let mut slots = Slots::new(self.cfg.max_connections, max_per_ip);
+        slots.parking = revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive));
+        let slots = Rc::new(slots);
         // The client's address, only for `max_connections_per_ip`.
         let ip_of = |stream: &S| {
             if max_per_ip == 0 {
@@ -1437,6 +1494,9 @@ struct Slots {
     evicting: Cell<usize>,
     /// `max_connections_per_ip`, when it is on.
     per_ip: Option<PerIp>,
+    /// Where idle connections park (`Server::park_idle_after`), for an
+    /// accept loop whose connections may.
+    parking: Option<Rc<Parking>>,
 }
 
 /// The counts behind `Server::max_connections_per_ip`, in [`Slots`].
@@ -1499,6 +1559,7 @@ impl Slots {
                 open: RefCell::new(HashMap::new()),
                 keys: RefCell::new(Vec::new()),
             }),
+            parking: None,
         }
     }
 
@@ -1655,6 +1716,23 @@ impl Slot {
     /// connection waiting for its first request is not idle, as its client
     /// would not retry a request lost on it (clients retry only on a
     /// connection they have used before).
+    /// Marks the connection idle again after `set_idle(false)`, keeping
+    /// its place in the order: it went on waiting (it parks).
+    #[cold]
+    pub(crate) fn stay_idle(&self) {
+        if self.place == NO_PLACE {
+            return;
+        }
+        let place = self.place as usize;
+        let slots = &*self.slots;
+        slots.idle.borrow_mut()[place / 64] |= 1u64 << (place % 64);
+        if slots.full() {
+            if let Some(waker) = slots.waiter.take() {
+                waker.wake();
+            }
+        }
+    }
+
     pub(crate) fn set_idle(&self, idle: bool) {
         if !idle {
             self.ready.set(true);
@@ -1685,7 +1763,23 @@ impl Slot {
     }
 }
 
+impl Drop for Slots {
+    fn drop(&mut self) {
+        // The accept loop and its connections are gone: the sweeper ends
+        // once nothing is parked.
+        if let Some(parking) = &self.parking {
+            parking.wake_sweeper();
+        }
+    }
+}
+
 impl Slot {
+    /// Where the connection parks when it has been idle for a while, if it
+    /// may.
+    pub(crate) fn parking(&self) -> Option<&Rc<Parking>> {
+        self.slots.parking.as_ref()
+    }
+
     /// Lets the connection be marked idle before it receives anything: an
     /// HTTP/2 connection closes with a `GOAWAY` that tells its client which
     /// requests were not served, and so may be retried.
@@ -2081,6 +2175,9 @@ enum Wait {
 enum Waited<C> {
     Received(io::Result<C>),
     TimedOut,
+    /// Idle for `Server::park_idle_after`: the socket's receive now wakes
+    /// the entry reserved for the connection in its slot's `Parking`.
+    Park(Reserved),
 }
 
 /// Why a connection stops reading requests.
@@ -2094,6 +2191,18 @@ enum End {
     /// The worker holds as many request bytes as it may
     /// (`max_buffered_request_bytes`): answer `503`, then close.
     Busy,
+    /// Idle long enough to park (see `Waited::Park`).
+    Park(Reserved),
+}
+
+/// How [`Conn::run`] ended, for what follows in the connection's task.
+enum Ran {
+    /// The connection is done with.
+    Done,
+    /// The connection is HTTP/2: what has been received of it.
+    Http2(Vec<u8>),
+    /// The connection parks, in the entry reserved for it.
+    Park(Reserved),
 }
 
 /// The answer to a request refused because the worker holds as many
@@ -2450,9 +2559,51 @@ impl<T: Transport> Conn<T> {
     fn serve<H: Handler>(self, handler: Rc<H>) -> impl Future<Output = ()> {
         let mut conn = self;
         async move {
-            if let Some(input) = conn.run(&*handler).await {
-                conn.hand_over_to_h2(handler, input);
+            match conn.run(&*handler).await {
+                Ran::Done => {}
+                Ran::Http2(input) => conn.hand_over_to_h2(handler, input),
+                Ran::Park(reserved) => conn.park(reserved),
             }
+        }
+    }
+
+    /// A connection that parked, served again (see [`Parking`]): it has
+    /// had its first request.
+    fn revived(mut self) -> Self {
+        self.first = false;
+        if let Some(slot) = &self._slot {
+            slot.allow_idle();
+        }
+        self
+    }
+
+    /// Hands the socket and the slot to the slot's `Parking`; the task then
+    /// ends. Out of line, as `hand_over_to_h2`.
+    #[cold]
+    #[inline(never)]
+    fn park(self, reserved: Reserved) {
+        let Conn {
+            stream,
+            _slot: Some(slot),
+            ..
+        } = self
+        else {
+            unreachable!("only a connection with a slot parks");
+        };
+        let parking = slot.parking().expect("parks only with a Parking").clone();
+        slot.stay_idle();
+        let mut stream = Some(stream);
+        let tcp = (&mut stream as &mut dyn std::any::Any)
+            .downcast_mut::<Option<TcpStream>>()
+            .and_then(Option::take);
+        match tcp {
+            Some(tcp) => {
+                tcp.recv_idle();
+                parking.park(reserved, tcp, slot);
+            }
+            // Not reached: only `serve`'s connections, over TCP, have a
+            // `Parking` (see `parks`).
+            None => parking.unreserve(reserved),
         }
     }
 
@@ -2487,7 +2638,7 @@ impl<T: Transport> Conn<T> {
     /// been received of an HTTP/2 connection, which the caller serves, if
     /// the connection is an accept loop's (it has a slot); any other
     /// connection is served to the end here.
-    async fn run<H: Handler>(&mut self, handler: &H) -> Option<Vec<u8>> {
+    async fn run<H: Handler>(&mut self, handler: &H) -> Ran {
         // Set when the connection closes with part of a request body unread.
         let mut linger = false;
         // Why the connection stops reading requests. Nothing is awaited
@@ -2553,7 +2704,7 @@ impl<T: Transport> Conn<T> {
                                     // it would be kept across the waits.
                                     drop(first);
                                     if self.flush().await.is_err() {
-                                        return None;
+                                        return Ran::Done;
                                     }
                                     fut.await
                                 }
@@ -2580,7 +2731,7 @@ impl<T: Transport> Conn<T> {
                     });
                     match answer.await {
                         Ok(answered) => answered,
-                        Err(_) => return None,
+                        Err(_) => return Ran::Done,
                     }
                 }
             };
@@ -2636,7 +2787,7 @@ impl<T: Transport> Conn<T> {
                     .await
                     .is_err()
                 {
-                    return None;
+                    return Ran::Done;
                 }
             }
             if !keep_alive {
@@ -2646,7 +2797,7 @@ impl<T: Transport> Conn<T> {
             // Nothing may be appended after a separate body: send it now.
             let send_now = self.out.len() >= FLUSH_AT || !matches!(self.body, Body::Empty);
             if send_now && self.flush().await.is_err() {
-                return None;
+                return Ran::Done;
             }
         };
         match end {
@@ -2664,7 +2815,7 @@ impl<T: Transport> Conn<T> {
                 self.release_read_buffer_all();
                 self.charge.shrink_to(0);
                 if self._slot.is_some() {
-                    return Some(input);
+                    return Ran::Http2(input);
                 }
                 HeapFuture::with(|| {
                     crate::h2::serve(&self.stream, &self.cfg, &self.peer, handler, input, None)
@@ -2677,8 +2828,9 @@ impl<T: Transport> Conn<T> {
                     self.lingering_close().await;
                 }
             }
+            End::Park(reserved) => return Ran::Park(reserved),
         }
-        None
+        Ran::Done
     }
 
     /// Writes the answer to a request that is refused without its handler
@@ -3216,15 +3368,27 @@ impl<T: Transport> Conn<T> {
             // and is closed without an answer when it passes. Otherwise the
             // idle timeout, from the worker's clock of this turn: never more
             // than the turn has run so far before now.
-            let deadline = match self.deadline {
-                Some(deadline) => deadline,
-                None => giong::time::turn_clock() + self.cfg.idle_timeout,
+            // Once it has had a request, a connection of `serve` parks if
+            // it is still idle after `cfg.park_after` (see `Parking`): the
+            // wait then ends at the park time, and goes on parked until the
+            // idle timeout.
+            let (deadline, parks) = match self.deadline {
+                Some(deadline) => (deadline, false),
+                None => {
+                    let parks = self.parks();
+                    let wait = if parks {
+                        self.cfg.park_after
+                    } else {
+                        self.cfg.idle_timeout
+                    };
+                    (giong::time::turn_clock() + wait, parks)
+                }
             };
             // Shutting down: a request that was already on its way is still
             // answered (with `Connection: close`, as every response once the
             // shutdown has begun), then the connection closes.
             let waited = self
-                .recv_until(deadline, Some(self.cfg.shutdown_linger))
+                .recv_until(deadline, Some(self.cfg.shutdown_linger), parks)
                 .await;
             if let Some(slot) = &self._slot {
                 slot.set_idle(false);
@@ -3232,6 +3396,8 @@ impl<T: Transport> Conn<T> {
             match waited {
                 Waited::Received(received) => received,
                 Waited::TimedOut => return Err(End::Close),
+                // Marked idle again as it parks.
+                Waited::Park(reserved) => return Err(End::Park(reserved)),
             }
         } else {
             let request_timeout = self.cfg.request_timeout;
@@ -3240,9 +3406,9 @@ impl<T: Transport> Conn<T> {
                 .get_or_insert_with(|| Instant::now() + request_timeout);
             // Unlike the wait for a request, the rest of one is not cut
             // short by a shutdown: it is answered.
-            match self.recv_until(deadline, None).await {
+            match self.recv_until(deadline, None, false).await {
                 Waited::Received(received) => received,
-                Waited::TimedOut => return Err(End::Status(408)),
+                Waited::TimedOut | Waited::Park(_) => return Err(End::Status(408)),
             }
         };
         match received {
@@ -3256,6 +3422,16 @@ impl<T: Transport> Conn<T> {
         }
     }
 
+    /// Whether the connection parks once idle for `cfg.park_after`: a
+    /// plain TCP connection of `serve` (see `Parking`) whose requests are
+    /// not being traced.
+    #[inline(always)]
+    fn parks(&self) -> bool {
+        std::any::TypeId::of::<T>() == std::any::TypeId::of::<TcpStream>()
+            && !self.cfg.park_after.is_zero()
+            && self.traces.0 == 0
+    }
+
     /// Receives the next chunk unless `deadline` passes first, with the
     /// connection's alarm: a wait arms no timer and registers no shutdown
     /// waker of its own, and a later deadline than the last wait's costs
@@ -3264,13 +3440,23 @@ impl<T: Transport> Conn<T> {
     /// the wait (it is dropped with the connection), so between requests
     /// the task may be woken once by an old deadline: every await of the
     /// connection is fine with a spurious wake-up.
+    ///
+    /// With `parks`, `deadline` is the park time (`cfg.park_after`): a wait
+    /// still going on then parks the connection, unless a shutdown has
+    /// begun. Its receive is polled once more with the waker of an entry
+    /// reserved in the slot's `Parking`, with the rest of the idle timeout
+    /// as its deadline, and unless that receives something, the wait ends
+    /// with `Waited::Park`.
     fn recv_until(
         &mut self,
         mut deadline: Instant,
         mut linger: Option<Duration>,
+        mut parks: bool,
     ) -> impl Future<Output = Waited<T::Chunk>> + '_ {
         let recv = self.stream.recv();
         let alarm = &mut self.alarm;
+        let slot = &self._slot;
+        let cfg = &self.cfg;
         let mut shut = false;
         async move {
             let mut recv = pin!(recv);
@@ -3290,8 +3476,24 @@ impl<T: Transport> Conn<T> {
                     };
                     match rang {
                         Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Rang::Deadline) if parks => {
+                            parks = false;
+                            deadline += cfg.idle_timeout - cfg.park_after;
+                            if let Some(parking) = slot.as_ref().and_then(Slot::parking) {
+                                let (reserved, waker) = parking.reserve(deadline);
+                                let mut cx = Context::from_waker(&waker);
+                                return Poll::Ready(match recv.as_mut().poll(&mut cx) {
+                                    Poll::Ready(received) => {
+                                        parking.unreserve(reserved);
+                                        Waited::Received(received)
+                                    }
+                                    Poll::Pending => Waited::Park(reserved),
+                                });
+                            }
+                        }
                         Poll::Ready(Rang::Deadline) => return Poll::Ready(Waited::TimedOut),
                         Poll::Ready(Rang::Shutdown) => {
+                            parks = false;
                             shut = true;
                             if let Some(linger) = linger.take() {
                                 deadline = Instant::now() + linger;
