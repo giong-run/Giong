@@ -13,6 +13,7 @@ import json, statistics, sys
 from collections import defaultdict
 
 path = sys.argv[1] if len(sys.argv) > 1 else "results/raw.jsonl"
+dest = sys.argv[2] if len(sys.argv) > 2 else "results/summary.md"
 rows = [json.loads(l) for l in open(path) if l.strip()]
 groups = defaultdict(list)
 for r in rows:
@@ -90,5 +91,5 @@ for steps in ("plain", "tx"):
                     continue
                 w(f"| {LABEL[('giong', j)]} | {c} | {(a['p50']-b['p50'])/1000:.2f} | {(a['cpu']-b['cpu'])/1000:.3f} | "
                   f"{a['wf_per_s']/b['wf_per_s']*100:.0f}% |")
-open("results/summary.md", "w").write("\n".join(out) + "\n")
+open(dest, "w").write("\n".join(out) + "\n")
 print("\n".join(out))
