@@ -66,35 +66,42 @@ used two cores, the others one. [`bench/run.sh`](../../run.sh) measures throughp
 ## Latency at a rate every server handles
 
 Asked on X after the first run: how does p99 compare at a rate every server can serve?
-At 2,000 req/s FastAPI could not keep up, and at 1,000 req/s it still fell short in two
-of three rounds (810 and 947 req/s). So the `rate` scenario was run again on its own,
-same machine and versions (giong at 819e2d4 and 4d76ed3: the runtime code of 2b6b8b6, only an
-error code added), 30 s each, 50 connections, `GET /users`:
+At 2,000 req/s FastAPI could not keep up. So the `rate` scenario was run again on its own,
+same machine and versions, 30 s each, 50 connections, `GET /users`, servers interleaved
+within each round:
 
 - `RATE=500 SCENARIOS=rate bench/vs-stacks.sh 5`: [`../vs-stacks-500/`](../vs-stacks-500/summary.txt)
-- `RATE=1000 SCENARIOS=rate bench/vs-stacks.sh 3`: [`../vs-stacks-1000/`](../vs-stacks-1000/summary.txt)
-  (p99 only: p50 and p99.9 were added to the script after this run)
+  (giong at 819e2d4 and 4d76ed3)
+- `RATE=1000 SCENARIOS=rate bench/vs-stacks.sh 10`: [`../vs-stacks-1000/`](../vs-stacks-1000/summary.txt)
+  (giong at 1effeb9)
+
+Both giong commits carry the runtime code of 2b6b8b6; only an error code and
+giong-postgres changed. A first 1,000 req/s run of three rounds put giong's p99 at 1.41 ms,
+behind Deno, Go and Bun; ten rounds (this table) and a separate twelve-round run of giong,
+Go and Bun on another VM (giong 0.87, Go 1.02, Bun 1.08 ms) did not reproduce that gap.
+Every server's p99 moved by 0.4 ms or more between rounds, so three rounds were too few.
 
 Latency in ms, median over rounds (p99 range in parentheses):
 
-| Server | 500 req/s p50 | 500 req/s p99 | 500 req/s p99.9 | 1,000 req/s p99 |
-|---|---:|---:|---:|---:|
-| **giong-web** | **0.22** | 0.81 (0.50-1.03) | 5.17 | 1.41 (0.65-1.44) |
-| Deno | 0.26 | **0.73** (0.56-0.81) | 4.03 | **0.55** (0.55-3.44) |
-| Go + Gin | 0.33 | 0.76 (0.73-0.86) | 3.20 | 0.82 (0.70-0.93) |
-| Bun | 0.25 | 0.78 (0.76-0.88) | 4.80 | 0.80 (0.76-1.29) |
-| Node + Fastify | 0.30 | 0.84 (0.66-0.99) | 5.09 | 1.56 (0.89-3.38) |
-| Go `net/http` | 0.33 | 0.90 (0.71-0.98) | 3.85 | 0.75 (0.68-0.90) |
-| Bun + Hono | 0.27 | 0.94 (0.89-1.01) | **3.09** | 0.94 (0.88-1.17) |
-| Java, Spring Boot | 0.41 | 2.15 (1.78-2.60) | 5.32 | 2.27 (1.79-2.65) |
-| Python, FastAPI | 1.69 | 4.46 (3.31-10.67) | 20.42 | 92.88 (79.55-102.68), at 947 req/s |
+| Server | 500 req/s p50 | 500 req/s p99 | 500 req/s p99.9 | 1,000 req/s p50 | 1,000 req/s p99 | 1,000 req/s p99.9 |
+|---|---:|---:|---:|---:|---:|---:|
+| **giong-web** | **0.22** | 0.81 (0.50-1.03) | 5.17 | **0.24** | **1.02** (0.75-1.66) | 5.12 |
+| Deno | 0.26 | **0.73** (0.56-0.81) | 4.03 | 0.29 | 1.06 (0.71-1.39) | **3.65** |
+| Go + Gin | 0.33 | 0.76 (0.73-0.86) | 3.20 | 0.33 | 1.06 (0.91-1.26) | 3.67 |
+| Go `net/http` | 0.33 | 0.90 (0.71-0.98) | 3.85 | 0.34 | 1.08 (0.87-1.32) | 4.10 |
+| Bun | 0.25 | 0.78 (0.76-0.88) | 4.80 | 0.29 | 1.17 (0.96-1.80) | 6.45 |
+| Node + Fastify | 0.30 | 0.84 (0.66-0.99) | 5.09 | 0.34 | 1.23 (0.85-3.14) | 5.88 |
+| Bun + Hono | 0.27 | 0.94 (0.89-1.01) | **3.09** | 0.30 | 1.41 (1.08-1.52) | 4.49 |
+| Java, Spring Boot | 0.41 | 2.15 (1.78-2.60) | 5.32 | 0.45 | 2.74 (2.20-3.44) | 8.62 |
+| Python, FastAPI | 1.69 | 4.46 (3.31-10.67) | 20.42 | 1.94 | 70.23 (50.36-79.81) | 109.38 |
 
-- **At these rates giong does not win on tail latency.** At 500 req/s its p99 is level
-  with Deno, Gin, Bun, Fastify and `net/http` (0.73 to 0.94 ms, with ranges that overlap),
-  and its p99.9 (5.17 ms) is among the highest. It has the lowest p50 (0.22 ms).
-- **At 1,000 req/s giong's p99 (1.41 ms) is behind Deno, Go and Bun** (0.55 to 0.94 ms).
-  Its rounds spread from 0.65 to 1.44 ms, so three rounds are not enough to say why; a
-  worker that parks between requests at a low, steady rate is the first thing to check.
+- **p99 is a tie.** At 1,000 req/s giong's median p99 is the lowest (1.02 ms), but Deno,
+  Gin and `net/http` are within 0.06 ms and every range overlaps. At 500 req/s Deno, Gin
+  and Bun are a little lower. Neither run ranks them.
+- **giong has the lowest p50 at both rates** (0.22 and 0.24 ms).
+- **giong's p99.9 is not the best**: 5.12 to 5.17 ms, against 3.1 to 4.1 ms for Deno, Go
+  and Bun + Hono.
+- FastAPI held 1,000 req/s in all ten rounds this time, but with a p99 of 70 ms.
 - p99 on a shared 4-vCPU VM with the load generator on the same machine is noisy (see the
   ranges); these are indications, not a ranking.
 
@@ -105,9 +112,14 @@ Latency in ms, median over rounds (p99 range in parentheses):
   connections, and Bun less beyond that. At 10,000 the gap is only 2.7x.
 - **Go starts close**: 3.8x at rest and under load, and its binary is only 5x bigger. The
   gap grows with idle connections (19 KiB each: a goroutine and its buffers).
-- giong's saturated peak (7.3 MiB) is higher than in the 1.6.3 run (4.5 MiB). The likely
-  cause is #583's adaptive receive, which keeps more receive buffers while a worker is
-  saturated.
+- giong's saturated peak (7.3 MiB) is higher than in the 1.6.3 run (4.5 MiB). An A/B of
+  the same binary (main at 2b6b8b6, one worker, 256 unthrottled connections on `/users`,
+  two rounds) puts #583's adaptive receive at about +1.6 MiB of peak (VmHWM 7,776 and
+  7,696 KiB against 6,084 and 6,068 KiB with plain multishot receive), within the 2 MiB
+  bound #583 documents. The rest of the gap comes from comparing two separate runs.
+- Spring Boot with a 256 MiB heap cap and as a GraalVM native image, run after this one:
+  [`../vs-stacks-java/`](../vs-stacks-java/README.md). The cap barely moves steady RSS;
+  the native image brings it to 87 MiB at 2,000 req/s (23x giong-web).
 - One small VM, loopback, small JSON bodies, defaults. A service holding real data adds it
   to every stack, so its ratios are smaller. Tuning (a JVM heap limit, Node heap flags,
   `GOMEMLIMIT`, a slim image or jlink) changes the others' numbers and was not tested.
