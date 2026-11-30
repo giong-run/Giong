@@ -1,0 +1,8 @@
+{
+  "name": "bench-vs-stacks-bun",
+  "private": true,
+  "description": "The bench/giong-web API on Bun and Hono (bench/vs-stacks.sh)",
+  "dependencies": {
+    "hono": "4.13.23"
+  }
+}
