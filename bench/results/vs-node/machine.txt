@@ -1,0 +1,11 @@
+date: 2026-11-30T05:53:42Z
+cpu: Intel(R) Xeon(R) Processor @ 2.10GHz x 4
+memory: 16473316 kB
+kernel: 6.18.44-fc-v880
+glibc: ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
+giong: 1.6.3 at fe0bdec
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+node: v26.13.1
+npm packages: express:express@5.3.0 fastify:fastify@5.12.8 
+wrk: wrk debian/4.1.0-4build2 [epoll] Copyright (C) 2012 Will Glozer
+oha: oha 1.17.0
