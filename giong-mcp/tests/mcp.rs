@@ -451,12 +451,15 @@ fn overview_workers_tasks_and_sources() {
 
 #[test]
 fn a_blocked_worker_is_reported_with_its_task() {
+    // Every worker gets the snapshot timeout, the healthy one too: 200 ms
+    // was too little for it on a loaded Windows runner (#606). Worker 1
+    // stays blocked through both calls below (0.5 s + 1 s + 1 s).
     with_service(
-        open().snapshot_timeout(Duration::from_millis(200)),
+        open().snapshot_timeout(Duration::from_secs(1)),
         |addr, handle| {
             let line = line!() + 1;
             let blocker = handle.spawn_on(1, || async {
-                std::thread::sleep(Duration::from_millis(1500));
+                std::thread::sleep(Duration::from_millis(4000));
             });
             thread::sleep(Duration::from_millis(500));
 
