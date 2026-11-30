@@ -4,8 +4,8 @@ An [MCP](https://modelcontextprotocol.io) server that lets an AI agent look insi
 
 ```toml
 [dependencies]
-giong = "1.6.3"
-giong-mcp = "1.6.3"
+giong = "1.6.4"
+giong-mcp = "1.6.4"
 ```
 
 ```rust,no_run
