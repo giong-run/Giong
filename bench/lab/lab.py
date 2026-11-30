@@ -52,6 +52,9 @@ RUNTIMES = {
     # name: (crate dir, binary, port, extra environment)
     "giong": ("giong", "bench-giong", 3006, {}),
     "giong-epoll": ("giong", "bench-giong", 3006, {"GIONG_DRIVER": "epoll"}),
+    # Stream receives always multishot, as in 1.6.2 and earlier: the
+    # reference for the adaptive receive (bench/results/adaptive-recv).
+    "giong-multishot": ("giong", "bench-giong", 3006, {"GIONG_RECV_MODE": "multishot"}),
     "giong-bundles": ("giong", "bench-giong", 3006, {"GIONG_IO_URING_ON": "recv-bundles"}),
     "tokio": ("tokio-raw", "bench-tokio-raw", 3005, {}),
     "monoio": ("monoio", "bench-monoio", 3007, {}),

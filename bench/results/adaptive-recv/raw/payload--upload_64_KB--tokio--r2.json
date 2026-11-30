@@ -1,0 +1,43 @@
+{
+ "conns": 16,
+ "threads": 3,
+ "rate": 0,
+ "duration_s": 6,
+ "requests": 282861,
+ "rps": 47143.5,
+ "goodput_rps": 47146.2,
+ "errors": 0,
+ "connect_errors": 0,
+ "unfinished": 14,
+ "non_2xx": 0,
+ "mb_in_per_s": 6.34,
+ "latency": {
+  "count": 282861,
+  "p50_us": 353.3,
+  "p90_us": 412.7,
+  "p99_us": 500.7,
+  "p999_us": 1200.1,
+  "p9999_us": 3039.2,
+  "max_us": 5977.2
+ },
+ "paths": [
+  {
+   "path": "/upload",
+   "requests": 282861,
+   "latency": {
+    "count": 282861,
+    "p50_us": 353.3,
+    "p90_us": 412.7,
+    "p99_us": 500.7,
+    "p999_us": 1200.1,
+    "p9999_us": 3039.2,
+    "max_us": 5977.2
+   }
+  }
+ ],
+ "server_cpu_s": 5.97,
+ "server_rss_kib": 4716,
+ "server_hwm_kib": 4716,
+ "cpu_us_per_req": 21.105,
+ "payload_mb_s": 3089.6
+}

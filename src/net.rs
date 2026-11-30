@@ -754,7 +754,7 @@ impl StreamSocket {
                         return Poll::Ready(Ok(buf));
                     }
                     MultiPoll::NeedArm => {
-                        let once = self.bulk.get() > 0;
+                        let once = self.bulk.get() > 0 || driver.recv_once();
                         if !wait_for_pool(&mut driver, cx, once) {
                             return Poll::Pending;
                         }
