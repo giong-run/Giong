@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::conn::Conn;
 use super::h2;
@@ -134,7 +134,7 @@ pub(crate) async fn acquire(
                 }
             } else {
                 while let Some(conn) = p.idle.pop() {
-                    if conn.idle_since.elapsed() >= idle_timeout || conn.is_spoiled() {
+                    if idle_for(conn.idle_since) >= idle_timeout || conn.is_spoiled() {
                         p.open -= 1;
                         continue;
                     }
@@ -183,7 +183,7 @@ pub(crate) fn put_back(pool: &Shared, conn: Conn, idle_timeout: Duration) {
         return;
     }
     let before = p.idle.len();
-    p.idle.retain(|c| c.idle_since.elapsed() < idle_timeout);
+    p.idle.retain(|c| idle_for(c.idle_since) < idle_timeout);
     p.open -= before - p.idle.len();
     p.idle.push(conn);
 }
@@ -193,7 +193,7 @@ pub(crate) fn put_back(pool: &Shared, conn: Conn, idle_timeout: Duration) {
 pub(crate) fn sweep(pool: &Shared, idle_timeout: Duration) -> bool {
     let mut p = pool.borrow_mut();
     let before = p.idle.len();
-    p.idle.retain(|c| c.idle_since.elapsed() < idle_timeout);
+    p.idle.retain(|c| idle_for(c.idle_since) < idle_timeout);
     p.open -= before - p.idle.len();
     p.open == 0 && p.waiters.is_empty()
 }
@@ -327,4 +327,13 @@ impl Drop for InLine<'_> {
                 .retain(|w| !Rc::ptr_eq(w, &self.waiter)),
         }
     }
+}
+
+/// How long a connection put back at `since` has been idle, by the
+/// worker's clock of this turn (`giong::time::turn_clock`), which also
+/// stamps connections as they are put back: one clock read a turn, not one
+/// for every request. That clock is behind the real time by at most the
+/// turn so far, at both ends.
+fn idle_for(since: Instant) -> Duration {
+    giong::time::turn_clock().saturating_duration_since(since)
 }

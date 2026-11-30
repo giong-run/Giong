@@ -54,6 +54,8 @@ when it is no longer raised.
 | [GIONG-E0050](E0050.md) | `SandboxUnavailable` | the sandbox cannot be applied here |
 | [GIONG-E0051](E0051.md) | `SandboxDenied` | the sandbox refused the operation |
 | [GIONG-E0052](E0052.md) | `SandboxConflict` | another sandbox is already applied |
+| [GIONG-E0053](E0053.md) | `GrantDenied` | the grant refused the effect |
+| [GIONG-E0054](E0054.md) | `SecretDenied` | the grant refused the secret |
 | [GIONG-E0080](E0080.md) | `BudgetFull` | the budget is at its limit |
 | [GIONG-E0081](E0081.md) | `BudgetTooSmall` | a reservation larger than the budget |
 

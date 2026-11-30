@@ -547,6 +547,7 @@ impl ClientBuilder {
                 tls: OnceCell::new(),
                 config: self,
                 hosts: RefCell::new(HashMap::new()),
+                last: RefCell::new(None),
                 swept: Cell::new(Instant::now()),
                 #[cfg(feature = "http3")]
                 h3: H3Pool::default(),
@@ -566,7 +567,12 @@ pub struct Client {
 struct Shared {
     config: ClientBuilder,
     tls: OnceCell<Result<TlsConnector, Error>>,
-    hosts: RefCell<HashMap<Route, pool::Shared>>,
+    hosts: RefCell<HashMap<Rc<Route>, pool::Shared>>,
+    /// The route of the last request and its pool: a client's requests
+    /// mostly go where the last one went, and comparing the route costs a
+    /// tenth of hashing it. Forgotten whenever the routes are swept, so
+    /// that it keeps no route alive.
+    last: RefCell<Option<(Rc<Route>, pool::Shared)>>,
     /// When the idle connections of every route were last looked at.
     swept: Cell<Instant>,
     #[cfg(feature = "http3")]
@@ -661,7 +667,7 @@ impl Lease {
     /// Puts the connection back for the next request.
     fn give_back(mut self, idle_timeout: Duration) {
         if let Some(mut conn) = self.conn.take() {
-            conn.idle_since = std::time::Instant::now();
+            conn.idle_since = giong::time::turn_clock();
             pool::put_back(&self.pool, conn, idle_timeout);
         }
     }
@@ -766,6 +772,8 @@ impl Client {
                 .map_or_else(|| Cow::Owned(method.to_owned()), Cow::Borrowed),
             url,
             headers: Vec::new(),
+            #[cfg(feature = "unstable-grants")]
+            secrets: Vec::new(),
             body: None,
             source: None,
             timeout: None,
@@ -1063,12 +1071,24 @@ impl Client {
 
     fn host(&self, route: &Route) -> pool::Shared {
         self.sweep();
+        if let Some((last, pool)) = &*self.shared.last.borrow() {
+            if **last == *route {
+                return pool.clone();
+            }
+        }
         let mut hosts = self.shared.hosts.borrow_mut();
         // Looked up first so that the route is only copied the first time.
-        if let Some(pool) = hosts.get(route) {
-            return pool.clone();
-        }
-        hosts.entry(route.clone()).or_default().clone()
+        let (route, pool) = match hosts.get_key_value(route) {
+            Some((route, pool)) => (route.clone(), pool.clone()),
+            None => {
+                let route = Rc::new(route.clone());
+                let pool = pool::Shared::default();
+                hosts.insert(route.clone(), pool.clone());
+                (route, pool)
+            }
+        };
+        *self.shared.last.borrow_mut() = Some((route, pool.clone()));
+        pool
     }
 
     /// Closes the connections of every route (an origin, directly or
@@ -1080,10 +1100,14 @@ impl Client {
     fn sweep(&self) {
         let shared = &self.shared;
         let idle_timeout = shared.config.idle_timeout;
-        if shared.swept.get().elapsed() < SWEEP_EVERY.min(idle_timeout) {
+        // The worker's clock of this turn, as for the idle times of
+        // connections: no clock read of its own for every request.
+        let now = giong::time::turn_clock();
+        if now.saturating_duration_since(shared.swept.get()) < SWEEP_EVERY.min(idle_timeout) {
             return;
         }
-        shared.swept.set(Instant::now());
+        shared.swept.set(now);
+        shared.last.take();
         // A route some request still holds is kept, even when empty.
         shared
             .hosts
@@ -1182,11 +1206,13 @@ impl Client {
     /// following redirects. An idempotent request that finds its
     /// kept-alive connection closed under it is sent again on a new
     /// connection; so is any request an HTTP/2 server refused unprocessed.
+    #[cfg_attr(feature = "unstable-grants", allow(clippy::too_many_arguments))]
     async fn execute(
         &self,
         method: &str,
         url: &Url,
         headers: &[(String, String)],
+        #[cfg(feature = "unstable-grants")] secrets: &[(String, giong::grant::SecretRef)],
         body: Option<&[u8]>,
         source: &mut Option<StreamBody>,
         trailers: bool,
@@ -1199,8 +1225,14 @@ impl Client {
             && !headers
                 .iter()
                 .any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"));
+        // A request with a secret header goes over TCP, whose connections
+        // say where they go.
+        #[cfg(all(feature = "http3", feature = "unstable-grants"))]
+        let http3 = config.http3.as_ref().filter(|_| secrets.is_empty());
+        #[cfg(all(feature = "http3", not(feature = "unstable-grants")))]
+        let http3 = config.http3.as_ref();
         #[cfg(feature = "http3")]
-        if let (Some(http3), true, None) = (&config.http3, url.https, &route.proxy) {
+        if let (Some(http3), true, None) = (http3, url.https, &route.proxy) {
             let origin = url.origin();
             let to = if http3.prior_knowledge {
                 Some((origin.port, config.connect_timeout))
@@ -1240,6 +1272,24 @@ impl Client {
                 Checkout::Shared(conn) => (conn, true),
                 Checkout::H2(conn) => (conn, false),
                 Checkout::H1(mut lease) => {
+                    // A secret is revealed to each connection anew.
+                    #[cfg(feature = "unstable-grants")]
+                    if !secrets.is_empty() {
+                        let all = reveal_headers(headers, secrets, url, lease.conn(), &what)?;
+                        request = Some(encode_request(
+                            method,
+                            url,
+                            &all,
+                            if streamed {
+                                Payload::Streamed
+                            } else {
+                                Payload::Whole(body)
+                            },
+                            &config.user_agent,
+                            route.absolute_form(),
+                            decompress,
+                        ));
+                    }
                     let request = request.get_or_insert_with(|| {
                         encode_request(
                             method,
@@ -1325,6 +1375,15 @@ impl Client {
                         Err(failure) => return Err(failure.into_error()),
                     }
                 }
+            };
+            #[cfg(feature = "unstable-grants")]
+            let revealed;
+            #[cfg(feature = "unstable-grants")]
+            let headers = if secrets.is_empty() {
+                headers
+            } else {
+                revealed = reveal_headers(headers, secrets, url, &conn, &what)?;
+                &revealed[..]
             };
             let fields = h2_fields(
                 method,
@@ -1799,11 +1858,13 @@ impl Client {
 
     /// Sends a request and follows its redirects, up to the head of the
     /// last response.
+    #[cfg_attr(feature = "unstable-grants", allow(clippy::too_many_arguments))]
     async fn run(
         &self,
         method: &str,
         first: &Url,
         mut headers: Vec<(String, String)>,
+        #[cfg(feature = "unstable-grants")] mut secrets: Vec<(String, giong::grant::SecretRef)>,
         mut body: Option<Vec<u8>>,
         mut source: Option<StreamBody>,
         trailers: bool,
@@ -1822,6 +1883,8 @@ impl Client {
                     &method,
                     url,
                     &headers,
+                    #[cfg(feature = "unstable-grants")]
+                    &secrets,
                     body.as_deref(),
                     &mut source,
                     trailers,
@@ -1875,6 +1938,9 @@ impl Client {
                     !n.eq_ignore_ascii_case("host")
                         && !CREDENTIAL_HEADERS.iter().any(|c| n.eq_ignore_ascii_case(c))
                 });
+                // A secret was bound to where the request was sent.
+                #[cfg(feature = "unstable-grants")]
+                secrets.clear();
             }
             // The redirect's own body is read and dropped, so that its
             // connection can serve the next request.
@@ -2394,6 +2460,73 @@ enum Payload<'a> {
     Streamed,
 }
 
+/// `headers` and the secret headers with their values, revealed to `conn`:
+/// each secret only if the grants that gave its handle bind it to where
+/// `conn` goes, and the request names that host.
+#[cfg(feature = "unstable-grants")]
+fn reveal_headers(
+    headers: &[(String, String)],
+    secrets: &[(String, giong::grant::SecretRef)],
+    url: &Url,
+    conn: &dyn giong::grant::Destination,
+    what: &str,
+) -> Result<Vec<(String, String)>, Error> {
+    // The host the server reads the request as for: a `Host` header set
+    // for another would steer a secret bound to this one elsewhere on the
+    // same server.
+    let named = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("host"))
+        .map_or(&*url.host, |(_, v)| host_of(v));
+    let named = named.strip_suffix('.').unwrap_or(named);
+    if let Some(peer) = conn.peer() {
+        if !named.eq_ignore_ascii_case(peer.host()) {
+            return Err(Error::request(format!(
+                "{what}: the request names the host {named:?} but its connection goes to {:?}; \
+                 a secret header is sent only to the host it is bound to",
+                peer.host()
+            )));
+        }
+    }
+    let mut all = headers.to_vec();
+    for (name, secret) in secrets {
+        let value = secret
+            .reveal_to(conn, |bytes| std::str::from_utf8(bytes).map(str::to_owned))
+            .map_err(|e| {
+                Error::io(
+                    ErrorKind::Request,
+                    format!("{what}: the secret for the {name} header was not revealed"),
+                    e,
+                )
+            })?
+            .map_err(|_| {
+                Error::request(format!(
+                    "{what}: the secret {:?} for the {name} header is not UTF-8",
+                    secret.name()
+                ))
+            })?;
+        if !is_field_value(value.as_bytes()) || value.contains(['\r', '\n']) {
+            return Err(Error::request(format!(
+                "{what}: the secret {:?} for the {name} header has a control character in it",
+                secret.name()
+            )));
+        }
+        all.push((name.clone(), value));
+    }
+    Ok(all)
+}
+
+/// The host of a `Host` header's value: without the port, and an IPv6
+/// address without its brackets.
+#[cfg(feature = "unstable-grants")]
+fn host_of(value: &str) -> &str {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    value.rsplit_once(':').map_or(value, |(h, _)| h)
+}
+
 fn encode_request(
     method: &str,
     url: &Url,
@@ -2471,6 +2604,9 @@ pub struct RequestBuilder {
     method: Cow<'static, str>,
     url: Result<Url, Error>,
     headers: Vec<(String, String)>,
+    /// Headers whose values are capability grants' secrets.
+    #[cfg(feature = "unstable-grants")]
+    secrets: Vec<(String, giong::grant::SecretRef)>,
     body: Option<Vec<u8>>,
     /// The receiving half of a streamed body.
     source: Option<StreamBody>,
@@ -2507,6 +2643,40 @@ impl RequestBuilder {
         } else {
             self.headers
                 .push((name.to_owned(), value.trim().to_owned()));
+        }
+        self
+    }
+
+    /// Adds a header whose value is a capability grant's secret (see
+    /// [`giong::grant::secret`]), such as `Authorization` with a bearer
+    /// token. The value is revealed for each connection the request goes
+    /// over, only if every grant that gave the handle binds the secret to
+    /// that connection's host and port, the connection was made to that
+    /// host by name (over TLS, with that name as the server's), and the
+    /// request names that host (no `Host` header naming another); otherwise
+    /// `send` fails with an error whose source is `GIONG-E0054`.
+    ///
+    /// Such a request goes over HTTP/1.1 or HTTP/2, not HTTP/3 (whose
+    /// connections do not say where they go yet), and not through a proxy
+    /// (the connection then goes to the proxy). A redirect to another
+    /// origin drops the header, as it drops `Authorization`.
+    #[cfg(feature = "unstable-grants")]
+    pub fn header_secret(mut self, name: &str, secret: giong::grant::SecretRef) -> Self {
+        if self.error.is_some() {
+            return self;
+        }
+        if !is_token_str(name.as_bytes()) {
+            self.error = Some(Error::request(format!(
+                "{name:?} is not a valid header name"
+            )));
+        } else if MANAGED_HEADERS.iter().any(|m| name.eq_ignore_ascii_case(m))
+            || name.eq_ignore_ascii_case("host")
+        {
+            self.error = Some(Error::request(format!(
+                "the {name} header cannot hold a secret"
+            )));
+        } else {
+            self.secrets.push((name.to_owned(), secret));
         }
         self
     }
@@ -2631,6 +2801,19 @@ impl RequestBuilder {
         let (client, method) = (self.client, self.method);
         let timeout = self.timeout.unwrap_or(client.shared.config.timeout);
         let run = async {
+            #[cfg(feature = "unstable-grants")]
+            let pending = client
+                .run(
+                    &method,
+                    &url,
+                    self.headers,
+                    self.secrets,
+                    self.body,
+                    self.source,
+                    false,
+                )
+                .await?;
+            #[cfg(not(feature = "unstable-grants"))]
             let pending = client
                 .run(&method, &url, self.headers, self.body, self.source, false)
                 .await?;
@@ -2662,6 +2845,17 @@ impl RequestBuilder {
         let url = self.url?;
         let (client, method) = (self.client, self.method);
         let timeout = self.timeout.unwrap_or(client.shared.config.timeout);
+        #[cfg(feature = "unstable-grants")]
+        let run = client.run(
+            &method,
+            &url,
+            self.headers,
+            self.secrets,
+            self.body,
+            self.source,
+            true,
+        );
+        #[cfg(not(feature = "unstable-grants"))]
         let run = client.run(&method, &url, self.headers, self.body, self.source, true);
         match giong::time::timeout(timeout, run).await {
             Ok(Ok(pending)) => Ok(StreamingResponse {

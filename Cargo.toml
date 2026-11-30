@@ -1,6 +1,6 @@
 [package]
 name = "giong"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2021"
 rust-version = "1.80"
 description = "Gióng — a thread-per-core async runtime for Linux, built on io_uring, with an epoll fallback"
@@ -25,7 +25,7 @@ libc = "0.2.172"
 socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-io-uring = "0.7.2"
+io-uring = "0.7.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -58,6 +58,11 @@ dev = []
 # clients that use it. Needs Rust 1.100 (the stable `Allocator` API); the rest
 # of giong keeps its minimum Rust (1.80).
 allocator-api = []
+# Capability grants on task scopes (`giong::grant`, `Scope::grant`): the
+# effects a piece of work may have, checked where giong resolves, connects,
+# opens and starts processes. Not part of the 1.0 API: may change until it is
+# stabilised. Compiled out by default. docs/design/capability-grants.md.
+unstable-grants = []
 
 [lints.rust]
 # Set by scripts/check.sh for ThreadSanitizer builds (see Driver::close_fd).

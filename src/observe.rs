@@ -101,7 +101,8 @@ const OPENING_WAIT: Duration = Duration::from_millis(20);
 
 /// Nanoseconds on a clock that is the same for every thread of the process,
 /// below 2^63 (292 years): what a sleep in progress is measured on, by the
-/// worker that sleeps and by the threads that read its pulse.
+/// worker that sleeps and by the threads that read its pulse, and what the
+/// worker's timers fire by (`Worker::clock_ns`).
 ///
 /// On Unix it is the clock `Instant` reads (`CLOCK_MONOTONIC`, macOS's
 /// `CLOCK_UPTIME_RAW`), read directly: a worker reads it twice per sleep,
@@ -116,14 +117,14 @@ const OPENING_WAIT: Duration = Duration::from_millis(20);
 /// instructions more, sleeping or not.
 #[cfg(unix)]
 #[inline(never)]
-fn clock_ns() -> u64 {
+pub(crate) fn clock_ns() -> u64 {
     crate::sys::instant_ns() & !ASLEEP
 }
 
 /// Nanoseconds on a clock that is the same for every thread of the process
 /// (see the Unix version).
 #[cfg(not(unix))]
-fn clock_ns() -> u64 {
+pub(crate) fn clock_ns() -> u64 {
     use std::sync::OnceLock;
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let since = EPOCH.get_or_init(Instant::now).elapsed();
@@ -354,11 +355,15 @@ impl Counters {
     }
 
     /// The sleep announced with [`sleeping`](Self::sleeping) is over.
-    pub(crate) fn woke(&self) {
+    /// Returns the clock reading that ended it ([`clock_ns`]), which the
+    /// worker goes on with as its clock of the turn.
+    pub(crate) fn woke(&self) -> u64 {
         Self::bump(&self.parks, 1);
         let open = self.idle_ns.load(Ordering::Relaxed);
+        let now = clock_ns();
         self.idle_ns
-            .store(open.wrapping_add(clock_ns()) & !ASLEEP, Ordering::Relaxed);
+            .store(open.wrapping_add(now) & !ASLEEP, Ordering::Relaxed);
+        now
     }
 
     /// Nanoseconds asleep so far, the sleep in progress included.

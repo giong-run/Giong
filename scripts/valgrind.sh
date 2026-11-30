@@ -29,6 +29,18 @@
 #   * udp::a_reply_to_a_send_after_a_cancelled_read_from_is_not_lost and
 #     udp::a_reply_to_a_batched_send_after_a_cancelled_read_from_is_not_lost
 #   * net::connections_reset_before_they_are_accepted_do_not_end_the_accept_loop
+#   * net::a_write_to_a_peer_that_stopped_reading_waits_for_it,
+#     net::recv_into_follows_recv_and_keeps_the_order and
+#     unix::the_end_of_the_stream_is_seen_after_data_that_was_waiting: a std
+#     thread writes or reads the other end
+#   * udp::a_shared_port_keeps_each_sender_on_one_socket and its _with_read_from
+#     twin, which run four workers with a std client on the main thread
+#
+# Run with --fair-sched=yes: valgrind runs one thread at a time, and by default
+# a thread that gives up its lock often takes it straight back, so a task that
+# keeps yielding starves a std thread on the other side for as long as the test
+# waits (io_completes_while_another_task_keeps_yielding, the batched udp reply
+# above). With the fair lock each of them takes a few seconds.
 #
 # Note that valgrind cannot see the kernel writing into memory, so a clean run
 # does not by itself prove cancellation safety; tests/cancel.rs covers that.
@@ -49,6 +61,11 @@ SKIP+=" a_child_woken_from_another_thread_runs"
 EPOLL="a_reply_to_a_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" a_reply_to_a_batched_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" connections_reset_before_they_are_accepted_do_not_end_the_accept_loop"
+EPOLL+=" a_write_to_a_peer_that_stopped_reading_waits_for_it"
+EPOLL+=" recv_into_follows_recv_and_keeps_the_order"
+EPOLL+=" the_end_of_the_stream_is_seen_after_data_that_was_waiting"
+EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket"
+EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket_with_read_from"
 TIMEOUT=${TIMEOUT:-300}
 
 total=0
@@ -68,7 +85,7 @@ for suite in "${SUITES[@]}"; do
     driver=()
     case " $EPOLL " in *" $t "*) driver=(env GIONG_DRIVER=epoll) ;; esac
     log=$(mktemp)
-    timeout -s KILL "$TIMEOUT" "${driver[@]}" valgrind -q \
+    timeout -s KILL "$TIMEOUT" "${driver[@]}" valgrind -q --fair-sched=yes \
       --undef-value-errors=no --leak-check=full --show-leak-kinds=definite \
       "$bin" --exact "$t" --test-threads=1 >"$log" 2>&1
     rc=$?

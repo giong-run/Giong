@@ -326,6 +326,44 @@ fn idle_connections_of_origins_no_longer_asked_for_are_closed() {
 }
 
 #[test]
+fn the_route_of_the_last_request_is_forgotten_with_its_idle_connection() {
+    giong::block_on(async {
+        let closed = Rc::new(Cell::new(0));
+        let script = |closed: Rc<Cell<usize>>| {
+            move |_, stream: TcpStream| {
+                let closed = closed.clone();
+                async move {
+                    let mut buf = Vec::new();
+                    while read_request(&stream, &mut buf).await.is_some() {
+                        write(&stream, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    }
+                    closed.set(closed.get() + 1);
+                }
+            }
+        };
+        let first = scripted(script(closed.clone()));
+        let other = scripted(script(Rc::new(Cell::new(0))));
+        let client = Client::builder()
+            .idle_timeout(Duration::from_millis(100))
+            .build();
+        // The client remembers the first origin's route as its last one:
+        // the sweep the next request makes must not keep it for that.
+        client.get(&first).send().await.unwrap();
+        sleep(Duration::from_millis(150)).await;
+        client.get(&other).send().await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(client.connections(&first), (0, 0));
+        assert_eq!(
+            closed.get(),
+            1,
+            "the first origin's connection is still open"
+        );
+        let debug = format!("{client:?}");
+        assert!(debug.contains("origins: 1"), "{debug}");
+    });
+}
+
+#[test]
 fn a_kept_alive_connection_closing_as_the_request_goes_is_retried_only_when_safe() {
     giong::block_on(async {
         // The first connection answers one request, then reads the next one

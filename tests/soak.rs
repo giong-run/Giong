@@ -1,7 +1,8 @@
 //! Soak test: hours of churn, then a check that nothing piled up.
 //!
 //! Every worker runs a TCP echo server and clients that connect to all of
-//! them, plus UDP, file and cross-worker traffic. Clients mix clean closes,
+//! them, plus UDP, file and cross-worker traffic, and a proxy that forwards
+//! streams with `splice_to`. Clients mix clean closes,
 //! aborts with unread data, half-closes and receives cancelled by a timeout.
 //! A thread outside the runtime samples the process's open descriptors and
 //! resident memory once a second.
@@ -70,6 +71,14 @@ struct Counters {
     datagrams: AtomicU64,
     files: AtomicU64,
     cross_worker: AtomicU64,
+    /// Streams forwarded whole or to their limit by `splice_to`, and their
+    /// bytes.
+    splices: AtomicU64,
+    spliced_bytes: AtomicU64,
+    /// Splices dropped while they waited.
+    splice_cuts: AtomicU64,
+    /// The most pipe ends of 1 MiB open at once (Linux).
+    large_pipe_ends: AtomicU64,
     /// Messages the server got in more than one receive.
     split: AtomicU64,
     /// Connects answered "connection refused" although every listener was
@@ -598,6 +607,295 @@ async fn cross_worker(workers: usize, deadline: Instant, counters: Arc<Counters>
     }
 }
 
+/// What a round of [`splice_proxy`] does.
+#[derive(Clone, Copy, PartialEq)]
+enum SpliceRound {
+    /// The whole stream, to its end.
+    Whole,
+    /// A `recv` first, forwarded by hand, then a splice of the rest: the
+    /// splice starts with the receive's queue.
+    AfterRecv,
+    /// A splice that stops at a limit inside the stream; the rest is read
+    /// with `recv`.
+    Limit,
+    /// A splice dropped while it waits for a writer that paused: its pipe
+    /// may hold bytes, and must then be closed instead of kept.
+    Cut,
+}
+
+/// The byte at `at` of a spliced stream: different at every offset of a
+/// pipe's or a buffer's length, so a piece out of place shows.
+fn spliced_byte(seed: u8, at: usize) -> u8 {
+    ((at as u32).wrapping_mul(2_654_435_761) >> 13) as u8 ^ seed
+}
+
+/// Forwards streams with `splice_to`, the way a proxy does: a writer, the
+/// proxy's two connections and a reader, all on this worker. Sizes mix the
+/// copy path (4 KiB or less), small pipes and the 1 MiB pipes; every byte
+/// that arrives is checked, and pipes are counted by the sampler.
+async fn splice_proxy(deadline: Instant, rng: Rng, counters: Arc<Counters>) {
+    let sources = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let sinks = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addrs = (sources.local_addr().unwrap(), sinks.local_addr().unwrap());
+    while Instant::now() < deadline {
+        // Two connections a round: paced on Windows as the clients are.
+        #[cfg(windows)]
+        let next = Instant::now() + WINDOWS_CONNECT_GAP;
+        let len = match rng.below(3) {
+            0 => 1 + rng.below(4096),
+            1 => 4097 + rng.below(60 * 1024),
+            _ => 64 * 1024 + rng.below(2 * 1024 * 1024),
+        } as usize;
+        let round = match rng.below(4) {
+            0 => SpliceRound::Whole,
+            1 => SpliceRound::AfterRecv,
+            2 => SpliceRound::Limit,
+            _ => SpliceRound::Cut,
+        };
+        let limit = 1 + rng.below(len as u64);
+        let seed = rng.below(256) as u8;
+        splice_round(&sources, &sinks, addrs, len, round, limit, seed, &counters).await;
+        #[cfg(windows)]
+        sleep(next.saturating_duration_since(Instant::now())).await;
+        #[cfg(not(windows))]
+        sleep(Duration::from_micros(100)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn splice_round(
+    sources: &TcpListener,
+    sinks: &TcpListener,
+    (source_addr, sink_addr): (SocketAddr, SocketAddr),
+    len: usize,
+    round: SpliceRound,
+    limit: u64,
+    seed: u8,
+    counters: &Counters,
+) {
+    let data: Rc<Vec<u8>> = Rc::new((0..len).map(|at| spliced_byte(seed, at)).collect());
+    let cut = round == SpliceRound::Cut;
+    // The whole stream and a half-close; for a cut, half of it and a pause
+    // longer than the cut's timeout.
+    let writer = giong::spawn({
+        let data = data.clone();
+        async move {
+            let stream = TcpStream::connect(source_addr).await?;
+            if cut {
+                stream.write_all(data[..len / 2].to_vec()).await.0?;
+                sleep(Duration::from_millis(50)).await;
+                return Ok(());
+            }
+            stream.write_all(data.to_vec()).await.0?;
+            stream.shutdown(Shutdown::Write)
+        }
+    });
+    let accepted = within(counters, "splice accept", sources.accept()).await;
+    let Some(Ok(src)) = accepted else {
+        if let Some(Err(err)) = accepted {
+            counters.unexpected("splice accept", err);
+        }
+        return;
+    };
+    let dst = match TcpStream::connect(sink_addr).await {
+        Ok(dst) => dst,
+        Err(err) => return counters.unexpected("splice connect", err),
+    };
+    let sink = match within(counters, "splice sink accept", sinks.accept()).await {
+        Some(Ok(sink)) => sink,
+        Some(Err(err)) => return counters.unexpected("splice sink accept", err),
+        None => return,
+    };
+    // What arrived, and the error that ended the stream if it did not end
+    // cleanly.
+    let reader = giong::spawn(async move {
+        let mut got = Vec::new();
+        loop {
+            match sink.recv().await {
+                Ok(data) if data.is_empty() => return (got, None),
+                Ok(data) => got.extend_from_slice(&data),
+                Err(err) => return (got, Some(err)),
+            }
+        }
+    });
+
+    let mut forwarded = 0;
+    if round == SpliceRound::AfterRecv {
+        let first = match within(counters, "recv before splice", src.recv()).await {
+            Some(Ok(first)) => first.to_vec(),
+            Some(Err(err)) => return counters.unexpected("recv before splice", err),
+            None => return,
+        };
+        forwarded = first.len();
+        if let (Err(err), _) = dst.write_all(first).await {
+            return counters.unexpected("splice forward", err);
+        }
+    }
+    let limit = if round == SpliceRound::Limit {
+        limit
+    } else {
+        u64::MAX
+    };
+    if cut {
+        match timeout(Duration::from_millis(10), src.splice_to(&dst, limit)).await {
+            Err(_) => Counters::bump(&counters.splice_cuts),
+            // The pause outlasted by a stall: the writer closed first.
+            Ok(Ok(n)) => forwarded += n as usize,
+            Ok(Err(err)) => counters.unexpected("cut splice", err),
+        }
+    } else {
+        match within(counters, "splice", src.splice_to(&dst, limit)).await {
+            Some(Ok(n)) => {
+                let want = (len - forwarded).min(limit.min(usize::MAX as u64) as usize);
+                if n as usize != want {
+                    counters.unexpected("splice", format!("moved {n} bytes of {want}"));
+                }
+                forwarded += n as usize;
+                Counters::bump(&counters.splices);
+                counters.spliced_bytes.fetch_add(n, Ordering::Relaxed);
+            }
+            Some(Err(err)) => counters.unexpected("splice", err),
+            None => {}
+        }
+        // What the limit left is still the source's, in order.
+        if round == SpliceRound::Limit && forwarded < len {
+            match within(
+                counters,
+                "recv after splice",
+                recv_exact(&src, len - forwarded),
+            )
+            .await
+            {
+                Some(Ok(rest)) if rest[..] == data[forwarded..] => {}
+                Some(Ok(_)) => counters.unexpected("recv after splice", "bytes out of place"),
+                Some(Err(err)) => counters.unexpected("recv after splice", err),
+                None => {}
+            }
+        }
+    }
+    drop((src, dst));
+    match within(counters, "splice reader", reader).await {
+        Some(Ok((got, err))) => {
+            // A cut ends the stream wherever it fell: what arrived is a
+            // prefix, never stale or misplaced bytes. On Windows it may end
+            // with a reset (#584): the cut can leave a send of the copy loop
+            // in flight on `dst`, the drop above closes `dst`, and
+            // `closesocket` aborts a connection with a send still pending.
+            let reset_by_cut = cut
+                && cfg!(windows)
+                && err
+                    .as_ref()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset);
+            if let Some(err) = err.filter(|_| !reset_by_cut) {
+                counters.unexpected("splice reader", err);
+            } else if !(cut || got.len() == forwarded) || got[..] != data[..got.len()] {
+                counters.unexpected(
+                    "splice reader",
+                    format!(
+                        "{} bytes arrived, {forwarded} forwarded, not in place",
+                        got.len()
+                    ),
+                );
+            }
+        }
+        Some(Err(err)) => counters.unexpected("splice reader", err),
+        None => {}
+    }
+    match within(counters, "splice writer", writer).await {
+        // A cut drops the source under the writer.
+        Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(_))) if cut => {}
+        Some(Ok(Err(err))) => counters.unexpected("splice writer", err),
+        Some(Err(err)) => counters.unexpected("splice writer", err),
+        None => {}
+    }
+}
+
+/// Open pipe ends of 1 MiB or more: the pipes `splice_to` enlarged.
+#[cfg(target_os = "linux")]
+fn large_pipe_ends() -> u64 {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return 0;
+    };
+    dir.flatten()
+        .filter(|e| {
+            std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().starts_with("pipe:"))
+        })
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        // SAFETY: F_GETPIPE_SZ only reads; a descriptor closed meanwhile
+        // fails with EBADF, and one reused by something else with EINVAL.
+        .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) } >= 1 << 20)
+        .count() as u64
+}
+
+/// The most 1 MiB pipes `splice_to` keeps per process: a quarter of the
+/// user's soft pipe budget (`fs.pipe-user-pages-soft`, in 4 KiB pages).
+#[cfg(target_os = "linux")]
+fn large_pipes_allowed() -> Option<u64> {
+    let soft: u64 = std::fs::read_to_string("/proc/sys/fs/pipe-user-pages-soft")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(if soft == 0 { 256 } else { soft / 4 / 256 })
+}
+
+/// After the soak, a new runtime still gets a 1 MiB pipe: the count of
+/// large pipes went back down as they closed, so the budget was not used
+/// up by pipes that are gone.
+#[cfg(target_os = "linux")]
+fn large_pipes_are_granted_again() {
+    let (l, addr) = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        (l, addr)
+    };
+    let (sink_l, sink_addr) = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        (l, addr)
+    };
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(&vec![1u8; 256 * 1024]).unwrap();
+        // The splice waits here with its pipe open.
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut s = sink_l.accept().unwrap().0;
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        out.len()
+    });
+    let seen = Arc::new(AtomicU64::new(0));
+    let (l, seen2) = (Mutex::new(Some(l)), seen.clone());
+    giong::Builder::new()
+        .workers(1)
+        .build()
+        .unwrap()
+        .run(move |_| {
+            let l = TcpListener::from_std(l.lock().unwrap().take().unwrap());
+            let seen = seen2.clone();
+            async move {
+                let src = l.accept().await.unwrap();
+                let dst = TcpStream::connect(sink_addr).await.unwrap();
+                let splice = giong::spawn(async move { src.splice_to(&dst, u64::MAX).await });
+                sleep(Duration::from_millis(150)).await;
+                seen.store(large_pipe_ends(), Ordering::Relaxed);
+                assert_eq!(splice.await.unwrap().unwrap(), 256 * 1024);
+            }
+        })
+        .unwrap();
+    writer.join().unwrap();
+    assert_eq!(reader.join().unwrap(), 256 * 1024);
+    assert!(
+        seen.load(Ordering::Relaxed) >= 2,
+        "a splice after the soak got no 1 MiB pipe: the large pipe budget was used up"
+    );
+}
+
 #[cfg(unix)]
 fn open_fds() -> usize {
     // macOS lists a process's own descriptors in /dev/fd.
@@ -1061,6 +1359,21 @@ fn soak() {
     assert!(c.cancelled_recvs.load(Ordering::Relaxed) > 0);
     assert!(c.deadline_cuts.load(Ordering::Relaxed) > 0);
     assert!(c.deadline_trips.load(Ordering::Relaxed) > 0);
+    assert!(c.splices.load(Ordering::Relaxed) > 0);
+    assert!(c.splice_cuts.load(Ordering::Relaxed) > 0);
+    // splice_to's large pipes stay within its share of the user's budget,
+    // and the share is still there after the soak.
+    #[cfg(target_os = "linux")]
+    if let Some(allowed) = large_pipes_allowed() {
+        let ends = c.large_pipe_ends.load(Ordering::Relaxed);
+        assert!(
+            ends <= 2 * allowed,
+            "{ends} ends of 1 MiB pipes open at once, more than {allowed} pipes"
+        );
+        if allowed > 0 {
+            large_pipes_are_granted_again();
+        }
+    }
 
     // 2. Every worker's driver went back to idle.
     for (worker, stats, quiet) in &idle {
@@ -1170,11 +1483,15 @@ fn run(workers: usize, secs: u64) -> Run {
                 std::thread::sleep(Duration::from_secs(1));
                 let (fds, rss) = (open_fds() as u64, rss_kib());
                 samples.lock().unwrap().push((fds, rss));
+                #[cfg(target_os = "linux")]
+                counters
+                    .large_pipe_ends
+                    .fetch_max(large_pipe_ends(), Ordering::Relaxed);
                 let t = start.elapsed().as_secs();
                 if t % 10 == 0 {
                     eprintln!(
                         "soak: {t:>5}s  fds {fds:>4}  rss {:>6} KiB  conns {:>9}  echoes {:>9}  \
-                         cancelled {:>8}  split {:>8}  datagrams {:>9}  files {:>7}  hops {:>8}",
+                         cancelled {:>8}  split {:>8}  datagrams {:>9}  files {:>7}  hops {:>8}  splices {:>7}",
                         rss,
                         counters.connections.load(Ordering::Relaxed),
                         counters.round_trips.load(Ordering::Relaxed),
@@ -1183,6 +1500,7 @@ fn run(workers: usize, secs: u64) -> Run {
                         counters.datagrams.load(Ordering::Relaxed),
                         counters.files.load(Ordering::Relaxed),
                         counters.cross_worker.load(Ordering::Relaxed),
+                        counters.splices.load(Ordering::Relaxed),
                     );
                 }
             }
@@ -1252,6 +1570,11 @@ fn run(workers: usize, secs: u64) -> Run {
                     )));
                     tasks.push(giong::spawn(files(dir, deadline, counters.clone())));
                     tasks.push(giong::spawn(heartbeat(deadline, counters.clone())));
+                    tasks.push(giong::spawn(splice_proxy(
+                        deadline,
+                        Rng::new(1_000_000 + worker as u64),
+                        counters.clone(),
+                    )));
                     tasks.push(giong::spawn(cross_worker(
                         workers,
                         deadline,
@@ -1297,7 +1620,8 @@ fn run(workers: usize, secs: u64) -> Run {
         "soak: done after {secs}s on {workers} workers: {} connections, {} echoes, \
          {} cancelled receives, {} reads cut by a deadline ({} more not checked after a \
          stall), {} round trips under a deadline, {} messages received in pieces, {} datagrams, {} files, \
-         {} cross-worker hops, {} connects refused by the kernel, {} connects that \
+         {} cross-worker hops, {} splices ({} MiB, {} cut while waiting, at most {} \
+         1 MiB pipe ends open), {} connects refused by the kernel, {} connects that \
          found no free local port",
         c.connections.load(Ordering::Relaxed),
         c.round_trips.load(Ordering::Relaxed),
@@ -1309,6 +1633,10 @@ fn run(workers: usize, secs: u64) -> Run {
         c.datagrams.load(Ordering::Relaxed),
         c.files.load(Ordering::Relaxed),
         c.cross_worker.load(Ordering::Relaxed),
+        c.splices.load(Ordering::Relaxed),
+        c.spliced_bytes.load(Ordering::Relaxed) >> 20,
+        c.splice_cuts.load(Ordering::Relaxed),
+        c.large_pipe_ends.load(Ordering::Relaxed),
         c.connects_refused.load(Ordering::Relaxed),
         c.ports_used_up.load(Ordering::Relaxed),
     );

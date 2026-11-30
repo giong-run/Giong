@@ -232,7 +232,7 @@ async fn open(config: &Config) -> Result<Startup, Error> {
 /// `SELECT`. The password is in them: each buffer it goes through is sized
 /// so that it never moves (which would leave a copy behind), the command's
 /// own is wiped here, and the caller wipes the one returned once written.
-fn hello(config: &Config) -> Result<Vec<u8>, Error> {
+fn hello(config: &Config, password: Option<&str>) -> Result<Vec<u8>, Error> {
     // Checked before the password is in a buffer that would then need wiping.
     if let Some(name) = &config.client_name {
         if name.is_empty() || name.bytes().any(|b| b <= b' ' || b > b'~') {
@@ -241,18 +241,18 @@ fn hello(config: &Config) -> Result<Vec<u8>, Error> {
             )));
         }
     }
-    if config.user.is_some() && config.password.is_none() {
+    if config.user.is_some() && password.is_none() {
         return Err(Error::config(
             "a user name was given without a password; Redis logs in with both",
         ));
     }
     let user = config.user.as_deref().unwrap_or("default");
     let name_len = config.client_name.as_ref().map_or(0, String::len);
-    let password_len = config.password.as_deref().map_or(0, str::len);
+    let password_len = password.map_or(0, str::len);
     // 256 is more than the fixed arguments and the framing of all seven take.
     let room = 256 + user.len() + password_len + name_len;
     let mut hello = Cmd::with_capacity("HELLO", room).arg(3);
-    if let Some(password) = config.password.as_deref() {
+    if let Some(password) = password {
         hello = hello.arg("AUTH").arg(user).arg(password);
     }
     if let Some(name) = &config.client_name {
@@ -275,10 +275,55 @@ fn hello(config: &Config) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// The password secret's bytes, if the grants that gave the handle bind it
+/// to where `stream` goes.
+#[cfg(feature = "unstable-grants")]
+fn reveal_password(
+    secret: &giong::grant::SecretRef,
+    stream: &Stream,
+) -> Result<zeroize::Zeroizing<String>, Error> {
+    secret
+        .reveal_to(stream, |bytes| {
+            std::str::from_utf8(bytes).map(|p| zeroize::Zeroizing::new(p.to_owned()))
+        })
+        .map_err(|e| Error::io(ErrorKind::Auth, "the password secret was not revealed", e))?
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::Auth,
+                format!("the password secret {:?} is not UTF-8", secret.name()),
+            )
+        })
+}
+
+/// Where the connection goes, for a password secret: a TCP connection made
+/// by host name inside a grant, or TLS over one with that name.
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for Stream {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        match self {
+            Stream::Tcp(tcp) => tcp.peer(),
+            Stream::Tls(tls) => tls.peer(),
+            _ => None,
+        }
+    }
+}
+
 /// `HELLO 3` with the credentials and the client name, then `SELECT`, sent
 /// together.
 async fn handshake(config: &Config, stream: Stream) -> Result<Startup, Error> {
-    let out = hello(config)?;
+    #[cfg(feature = "unstable-grants")]
+    let revealed = match (&config.password, &config.password_secret) {
+        (None, Some(secret)) => Some(reveal_password(secret, &stream)?),
+        _ => None,
+    };
+    #[cfg(feature = "unstable-grants")]
+    let password = revealed
+        .as_ref()
+        .map(|p| p.as_str())
+        .or(config.password.as_deref());
+    #[cfg(not(feature = "unstable-grants"))]
+    let password = config.password.as_deref();
+    let out = hello(config, password)?;
     let (written, mut out) = stream.write_all(out).await;
     // It holds the password.
     out.zeroize();
@@ -444,14 +489,14 @@ mod tests {
                 .password(password)
                 .client_name(name)
                 .database(15);
-            let out = hello(&config).unwrap();
+            let out = hello(&config, config.password.as_deref()).unwrap();
             let text = String::from_utf8(out).unwrap();
             assert!(text.starts_with("*7\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n"));
             assert!(text.contains(password) && text.ends_with("$6\r\nSELECT\r\n$2\r\n15\r\n"));
         }
-        let out = hello(&Config::new()).unwrap();
+        let out = hello(&Config::new(), None).unwrap();
         assert_eq!(out, b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n");
-        assert!(hello(&Config::new().user("u")).is_err());
-        assert!(hello(&Config::new().password("p").client_name("a b")).is_err());
+        assert!(hello(&Config::new().user("u"), None).is_err());
+        assert!(hello(&Config::new().password("p").client_name("a b"), Some("p")).is_err());
     }
 }

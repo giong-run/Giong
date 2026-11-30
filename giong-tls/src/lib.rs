@@ -976,12 +976,18 @@ impl TlsConnector {
     /// closed; nothing else changes.
     pub async fn connect(&self, server_name: &str, tcp: TcpStream) -> io::Result<TlsStream> {
         let name = parse_server_name(server_name)?;
+        #[cfg(feature = "unstable-grants")]
+        let named = names_peer(&tcp, server_name);
         let tcp = match &self.ktls {
             ktls::Plan::Off => tcp,
             ktls::Plan::Try { required } => {
                 let start = ktls::Start::Client(self.config.clone(), name.clone());
                 match ktls::handshake(tcp, start, self.handshake_timeout).await? {
-                    ktls::Outcome::Kernel(tls) => return Ok(*tls),
+                    ktls::Outcome::Kernel(tls) => {
+                        #[cfg(feature = "unstable-grants")]
+                        tls.named.set(named);
+                        return Ok(*tls);
+                    }
                     ktls::Outcome::Declined(_, e) if *required => return Err(e),
                     ktls::Outcome::Declined(tcp, _) => {
                         self.ktls.stayed();
@@ -997,9 +1003,42 @@ impl TlsConnector {
         let conn = UnbufferedClientConnection::new(self.config.clone(), name)
             .and_then(User::client)
             .map_err(tls_error)?;
-        TlsStream::new(tcp, conn)
+        let stream = TlsStream::new(tcp, conn);
+        #[cfg(feature = "unstable-grants")]
+        stream.named.set(named);
+        stream
             .handshake(self.handshake_timeout, Duration::ZERO, None)
             .await
+    }
+}
+
+/// `true` when `tcp` was connected by host name inside a capability grant
+/// and `server_name` is that name. A TLS name other than the TCP
+/// connection's would let a server sharing the address (a CDN, a virtual
+/// host) present its own valid certificate, so the stream then says nothing
+/// about where it goes.
+#[cfg(feature = "unstable-grants")]
+fn names_peer(tcp: &TcpStream, server_name: &str) -> bool {
+    use giong::grant::Destination;
+    tcp.peer().is_some_and(|peer| {
+        let name = server_name.strip_suffix('.').unwrap_or(server_name);
+        name.eq_ignore_ascii_case(peer.host())
+    })
+}
+
+/// Where the connection goes, for
+/// [`SecretRef::reveal_to`](giong::grant::SecretRef::reveal_to): its TCP
+/// connection's [`Peer`](giong::grant::Peer), when the client side was made
+/// by [`TlsConnector::connect`] with that connection's host name as the
+/// server's name; `None` otherwise (and always on the server side).
+#[cfg(feature = "unstable-grants")]
+impl giong::grant::Destination for TlsStream {
+    fn peer(&self) -> Option<&giong::grant::Peer> {
+        if self.named.get() {
+            self.tcp.peer()
+        } else {
+            None
+        }
     }
 }
 
@@ -1291,6 +1330,11 @@ pub struct TlsStream {
     /// take at once (see [`flush_now`](Self::flush_now)): the next bytes this
     /// stream sends, ahead of anything rustls has queued since.
     unsent: RefCell<Vec<u8>>,
+    /// The client side was given, as the server's name, the host name its
+    /// TCP connection was made to inside a capability grant: only then does
+    /// the stream say where it goes (see [`Destination`](giong::grant::Destination)).
+    #[cfg(feature = "unstable-grants")]
+    named: Cell<bool>,
 }
 
 /// Who encrypts and decrypts a [`TlsStream`].
@@ -1356,6 +1400,8 @@ impl TlsStream {
             failed: Cell::new(None),
             waiters: RefCell::new(Vec::new()),
             unsent: RefCell::new(Vec::new()),
+            #[cfg(feature = "unstable-grants")]
+            named: Cell::new(false),
         }
     }
 
@@ -2600,5 +2646,73 @@ mod tests {
         let pq = rustls::NamedGroup::X25519MLKEM768;
         assert_eq!(first == pq, cfg!(feature = "post-quantum"), "{first:?}");
         assert_eq!(provider_aes128_first().kx_groups[0].name(), first);
+    }
+
+    #[cfg(feature = "unstable-grants")]
+    #[test]
+    fn a_secret_goes_over_tls_only_to_the_name_connected_to() {
+        use giong::grant::{self, Grant, Secret};
+        // The certificate is valid for both names: a server sharing the
+        // address (a CDN, a virtual host) that presents a valid certificate
+        // for another name must not be given the secret bound to this one.
+        let key = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "other.test".to_string(),
+        ])
+        .unwrap();
+        let cert = key.cert.pem();
+        let acceptor = TlsAcceptor::with_certificates(
+            &Certificates::from_pem(cert.as_bytes(), key.key_pair.serialize_pem().as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        let connector = TlsConnector::with_root_pem(cert.as_bytes()).unwrap();
+        giong::block_on(async move {
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = giong::spawn(async move {
+                for _ in 0..3 {
+                    let tcp = listener.accept().await.unwrap();
+                    let tls = acceptor.accept(tcp).await.unwrap();
+                    // The server side never says where it goes.
+                    assert!(giong::grant::Destination::peer(&tls).is_none());
+                }
+            });
+            let secret = Secret::new("TOKEN", b"t0ken".to_vec());
+            let g = Grant::builder("tls")
+                .connect(&format!("localhost:{port}"))
+                .connect_net("127.0.0.1", Some(port))
+                .secret(&secret, &format!("localhost:{port}"))
+                .build()
+                .unwrap();
+            giong::task::Scope::new()
+                .grant(g)
+                .run(async {
+                    let token = grant::secret("TOKEN")?;
+                    let tcp = TcpStream::connect(("localhost", port)).await?;
+                    let tls = connector.connect("LocalHost.", tcp).await?;
+                    assert_eq!(token.reveal_to(&tls, |b| b.to_vec())?, b"t0ken");
+                    // Another TLS name over the same TCP host.
+                    let tcp = TcpStream::connect(("localhost", port)).await?;
+                    let tls = connector.connect("other.test", tcp).await?;
+                    let e = token.reveal_to(&tls, |_| ()).unwrap_err();
+                    assert_eq!(
+                        giong::error::code(&e),
+                        Some(giong::error::Code::SecretDenied)
+                    );
+                    // TCP connected by address: unknown destination.
+                    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+                    let tls = connector.connect("localhost", tcp).await?;
+                    let e = token.reveal_to(&tls, |_| ()).unwrap_err();
+                    assert_eq!(
+                        giong::error::code(&e),
+                        Some(giong::error::Code::SecretDenied)
+                    );
+                    Ok::<_, io::Error>(())
+                })
+                .await
+                .unwrap();
+            server.await.unwrap();
+        });
     }
 }

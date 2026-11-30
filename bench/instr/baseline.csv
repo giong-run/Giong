@@ -183,6 +183,39 @@
 # worker has a free block of its size (spawn -1.3% / -1.4% instructions; one
 # allocation fewer per HTTP/2 stream task and per idle HTTP/2 connection). Other
 # rows within 0.3% of main.
+# The instruction rows of http1, web, redis-get, h2, h2-streams, http1-client
+# and https:
+# a worker reads the clock once when it wakes up and its timers fire by that
+# reading in nanoseconds, and a turn in the millisecond of the last check
+# skips the wheel (changelog.d/perf-turn-clock.md). scripts/instr.py, 3
+# rounds, on a 4-vCPU cloud VM (Linux 6.18, the same rustc and valgrind),
+# main a51d257 against the change (bench/results/turn-clock/): http1 -5.0%
+# (io_uring) and -4.4% (epoll), web -3.6% and -3.3%, redis-get -7.3% and
+# -6.7%, http1-client -1.7% and -1.6%, h2 -1.6%, https -1.0%, h2-streams
+# -0.2%; every other row the same count to the decimal, allocations and heap
+# rows unchanged.
+# http1-browser (new) and the instruction rows of http1, http1-client, h2,
+# h2-streams, https and web: scripts/instr.py measure, 3 rounds, on a 4-vCPU
+# cloud VM (Linux 6.18, the same rustc) with heads scanned eight bytes at a time
+# (changelog.d/perf-header-scan.md, bench/results/header-scan/); the other rows
+# matched main b123975 there.
+# The h2 and h2-streams instruction rows: scripts/instr.py measure, 3 rounds,
+# on the same VM, on main 408ed51 with #588 and with the HTTP/2 encoder's
+# fixed names found when compiling (changelog.d/perf-hpack-encode.md,
+# bench/results/hpack-encode/): h2 -2.2% and -2.1%, h2-streams -2.6% and
+# -2.7%; every other row within 0.1%, allocations and heap rows unchanged.
+# The instruction rows of http1-client, h2, h2-streams and https: the same,
+# on top of that, with the client's last route remembered, idle times by the
+# turn's clock and one-pass URLs (changelog.d/perf-client-request.md,
+# bench/results/client-request/): http1-client -3.8% and -3.6%, h2-streams
+# -3.3% and -3.1%, https -2.5% and -2.4%, h2 -2.4% and -2.3%; every other row
+# within 0.1%, allocations and heap rows unchanged.
+# The h2 and h2-streams instruction rows and the heap and resident-set rows
+# of idle-h2 and idle-h2-tls: the same, on top of that, with HTTP/2
+# connections waiting on one alarm (changelog.d/perf-h2-alarm.md,
+# bench/results/h2-alarm/): h2 -3.0% and -2.9%, h2-streams -0.4%, 88 heap
+# bytes fewer per idle HTTP/2 connection (-3.7%; -1.4% over TLS); every
+# other row within 0.1%, allocations unchanged.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1083.4,1
 io_uring,spawn,allocations,0.000,1
@@ -200,19 +233,21 @@ io_uring,udp-echo,instructions,3720.4,1
 io_uring,udp-echo,allocations,1.000,1
 io_uring,file-read,instructions,190.2,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6825.7,1
+io_uring,http1,instructions,6418.6,1
 io_uring,http1,allocations,0.000,1
-io_uring,http1-client,instructions,18357.1,1
+io_uring,http1-browser,instructions,13958.0,1
+io_uring,http1-browser,allocations,0.000,1
+io_uring,http1-client,instructions,16340.9,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,27525.1,1
+io_uring,h2,instructions,24703.8,1
 io_uring,h2,allocations,13.001,1
-io_uring,h2-streams,instructions,216893.0,0.5
+io_uring,h2-streams,instructions,199141.2,0.5
 io_uring,h2-streams,allocations,130.004,0.5
-io_uring,https,instructions,29221.9,1
+io_uring,https,instructions,27171.6,1
 io_uring,https,allocations,12.035,1
-io_uring,web,instructions,9352.9,1
+io_uring,web,instructions,8917.2,1
 io_uring,web,allocations,2.000,1
-io_uring,redis-get,instructions,7730.1,1
+io_uring,redis-get,instructions,7176.7,1
 io_uring,redis-get,allocations,2.000,1
 io_uring,postgres-query,instructions,9550.6,1
 io_uring,postgres-query,allocations,14.000,1
@@ -221,14 +256,14 @@ io_uring,mysql-query,allocations,23.000,1
 io_uring,idle-http1,heap_bytes,1080.0,1
 io_uring,idle-http1,rss_bytes,1185.8,10
 io_uring,idle-http1,allocations,3.030,1
-io_uring,idle-h2,heap_bytes,2397.9,1
-io_uring,idle-h2,rss_bytes,2734.1,10
+io_uring,idle-h2,heap_bytes,2310.2,1
+io_uring,idle-h2,rss_bytes,2631.7,10
 io_uring,idle-h2,allocations,23.040,1
 io_uring,idle-https,heap_bytes,5004.9,1
 io_uring,idle-https,rss_bytes,5423.1,10
 io_uring,idle-https,allocations,121.180,1
-io_uring,idle-h2-tls,heap_bytes,6276.8,1
-io_uring,idle-h2-tls,rss_bytes,6848.5,10
+io_uring,idle-h2-tls,heap_bytes,6186.8,1
+io_uring,idle-h2-tls,rss_bytes,6752.3,10
 io_uring,idle-h2-tls,allocations,141.220,1
 epoll,spawn,instructions,979.5,1
 epoll,spawn,allocations,0.000,1
@@ -246,19 +281,21 @@ epoll,udp-echo,instructions,4440.6,1
 epoll,udp-echo,allocations,1.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
-epoll,http1,instructions,7647.3,1
+epoll,http1,instructions,7238.4,1
 epoll,http1,allocations,0.000,1
-epoll,http1-client,instructions,19340.6,1
+epoll,http1-browser,instructions,14737.3,1
+epoll,http1-browser,allocations,0.000,1
+epoll,http1-client,instructions,17344.4,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,28566.3,1
+epoll,h2,instructions,25722.4,1
 epoll,h2,allocations,13.000,1
-epoll,h2-streams,instructions,217742.9,0.5
+epoll,h2-streams,instructions,200419.7,0.5
 epoll,h2-streams,allocations,130.004,0.5
-epoll,https,instructions,30201.8,1
+epoll,https,instructions,28163.9,1
 epoll,https,allocations,12.000,1
-epoll,web,instructions,10179.8,1
+epoll,web,instructions,9740.0,1
 epoll,web,allocations,2.000,1
-epoll,redis-get,instructions,8382.8,1
+epoll,redis-get,instructions,7825.0,1
 epoll,redis-get,allocations,2.000,1
 epoll,postgres-query,instructions,10242.7,1
 epoll,postgres-query,allocations,14.000,1
@@ -267,12 +304,12 @@ epoll,mysql-query,allocations,23.000,1
 epoll,idle-http1,heap_bytes,1192.6,1
 epoll,idle-http1,rss_bytes,1312.8,10
 epoll,idle-http1,allocations,4.020,1
-epoll,idle-h2,heap_bytes,2414.6,1
-epoll,idle-h2,rss_bytes,2750.5,10
+epoll,idle-h2,heap_bytes,2326.2,1
+epoll,idle-h2,rss_bytes,2584.6,10
 epoll,idle-h2,allocations,23.040,1
 epoll,idle-https,heap_bytes,5021.6,1
 epoll,idle-https,rss_bytes,5328.9,10
 epoll,idle-https,allocations,121.160,1
-epoll,idle-h2-tls,heap_bytes,6293.5,1
-epoll,idle-h2-tls,rss_bytes,6729.7,10
+epoll,idle-h2-tls,heap_bytes,6203.5,1
+epoll,idle-h2-tls,rss_bytes,6602.8,10
 epoll,idle-h2-tls,allocations,141.150,1
