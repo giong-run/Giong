@@ -400,3 +400,53 @@ fn static_names_finds_the_entries_a_scan_of_the_table_finds() {
         assert_eq!(static_names(name.as_bytes()), None, "{name:?}");
     }
 }
+
+#[test]
+fn a_known_name_encodes_as_the_same_name_looked_up() {
+    let known = [
+        Known::AUTHORITY,
+        Known::METHOD,
+        Known::PATH,
+        Known::SCHEME,
+        Known::STATUS,
+        Known::CONTENT_LENGTH,
+        Known::DATE,
+    ];
+    for k in known {
+        assert_eq!(static_names(k.name), Some(k.statics));
+        for value in ["", "GET", "/", "http", "200", "0", "x-long-value"] {
+            for index in [Index::Yes, Index::No, Index::Never] {
+                let (mut a, mut b) = (Encoder::new(), Encoder::new());
+                let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+                // Twice: the second time the dynamic table may have it.
+                for _ in 0..2 {
+                    a.field(k.name, value.as_bytes(), index, &mut out_a);
+                    b.known(k, value.as_bytes(), index, &mut out_b);
+                }
+                assert_eq!(out_a, out_b);
+            }
+        }
+    }
+}
+
+#[test]
+fn integers_encode_as_rfc_7541_shows() {
+    // C.1.1 to C.1.3: 10 in a 5-bit prefix, 1337 in a 5-bit prefix, 42 at
+    // an octet boundary; and the edges of a prefix.
+    let cases: [(u8, usize, &[u8]); 6] = [
+        (5, 10, &[0x0a]),
+        (5, 1337, &[0x1f, 0x9a, 0x0a]),
+        (8, 42, &[0x2a]),
+        (5, 30, &[0x1e]),
+        (5, 31, &[0x1f, 0x00]),
+        (7, 127 + 128, &[0x7f, 0x80, 0x01]),
+    ];
+    for (n, value, want) in cases {
+        let mut out = Vec::new();
+        write_int(&mut out, 0, n, value);
+        assert_eq!(out, want, "{value} in {n} bits");
+        let mut pos = 0;
+        assert_eq!(read_int(&out, &mut pos, n).unwrap(), value);
+        assert_eq!(pos, out.len());
+    }
+}

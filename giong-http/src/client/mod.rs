@@ -547,6 +547,7 @@ impl ClientBuilder {
                 tls: OnceCell::new(),
                 config: self,
                 hosts: RefCell::new(HashMap::new()),
+                last: RefCell::new(None),
                 swept: Cell::new(Instant::now()),
                 #[cfg(feature = "http3")]
                 h3: H3Pool::default(),
@@ -566,7 +567,12 @@ pub struct Client {
 struct Shared {
     config: ClientBuilder,
     tls: OnceCell<Result<TlsConnector, Error>>,
-    hosts: RefCell<HashMap<Route, pool::Shared>>,
+    hosts: RefCell<HashMap<Rc<Route>, pool::Shared>>,
+    /// The route of the last request and its pool: a client's requests
+    /// mostly go where the last one went, and comparing the route costs a
+    /// tenth of hashing it. Forgotten whenever the routes are swept, so
+    /// that it keeps no route alive.
+    last: RefCell<Option<(Rc<Route>, pool::Shared)>>,
     /// When the idle connections of every route were last looked at.
     swept: Cell<Instant>,
     #[cfg(feature = "http3")]
@@ -661,7 +667,7 @@ impl Lease {
     /// Puts the connection back for the next request.
     fn give_back(mut self, idle_timeout: Duration) {
         if let Some(mut conn) = self.conn.take() {
-            conn.idle_since = std::time::Instant::now();
+            conn.idle_since = giong::time::turn_clock();
             pool::put_back(&self.pool, conn, idle_timeout);
         }
     }
@@ -1065,12 +1071,24 @@ impl Client {
 
     fn host(&self, route: &Route) -> pool::Shared {
         self.sweep();
+        if let Some((last, pool)) = &*self.shared.last.borrow() {
+            if **last == *route {
+                return pool.clone();
+            }
+        }
         let mut hosts = self.shared.hosts.borrow_mut();
         // Looked up first so that the route is only copied the first time.
-        if let Some(pool) = hosts.get(route) {
-            return pool.clone();
-        }
-        hosts.entry(route.clone()).or_default().clone()
+        let (route, pool) = match hosts.get_key_value(route) {
+            Some((route, pool)) => (route.clone(), pool.clone()),
+            None => {
+                let route = Rc::new(route.clone());
+                let pool = pool::Shared::default();
+                hosts.insert(route.clone(), pool.clone());
+                (route, pool)
+            }
+        };
+        *self.shared.last.borrow_mut() = Some((route, pool.clone()));
+        pool
     }
 
     /// Closes the connections of every route (an origin, directly or
@@ -1082,10 +1100,14 @@ impl Client {
     fn sweep(&self) {
         let shared = &self.shared;
         let idle_timeout = shared.config.idle_timeout;
-        if shared.swept.get().elapsed() < SWEEP_EVERY.min(idle_timeout) {
+        // The worker's clock of this turn, as for the idle times of
+        // connections: no clock read of its own for every request.
+        let now = giong::time::turn_clock();
+        if now.saturating_duration_since(shared.swept.get()) < SWEEP_EVERY.min(idle_timeout) {
             return;
         }
-        shared.swept.set(Instant::now());
+        shared.swept.set(now);
+        shared.last.take();
         // A route some request still holds is kept, even when empty.
         shared
             .hosts
