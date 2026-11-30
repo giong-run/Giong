@@ -30,13 +30,13 @@ fn other_unix_listener(path: &std::path::Path) -> socket2::Socket {
     sock
 }
 
-/// A blocking connection to the Unix socket `path`, whose reads give up
-/// after 30 s: a server that never answers fails the test instead of
-/// hanging it.
+/// A blocking connection to the Unix socket `path`, whose reads wait at
+/// most 200 ms each: see [`read_answer`].
 #[cfg(unix)]
 fn unix_connect(path: &std::path::Path) -> std::os::unix::net::UnixStream {
     let s = std::os::unix::net::UnixStream::connect(path).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     s
 }
 
@@ -45,9 +45,38 @@ fn unix_connect(path: &std::path::Path) -> socket2::Socket {
     let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
     sock.connect(&socket2::SockAddr::unix(path).unwrap())
         .unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(30)))
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     sock
+}
+
+/// Reads `s` to the end of the stream, within 30 s.
+///
+/// Each read waits at most 200 ms (see [`unix_connect`]) and is then made
+/// again: on Windows, a blocking read of an `AF_UNIX` socket can miss the
+/// end of the stream that arrives while it waits, and never return,
+/// though the next read returns it at once (#597).
+fn read_answer(mut s: impl Read) -> String {
+    let start = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) && start.elapsed() < Duration::from_secs(30) => {}
+            Err(e) => panic!(
+                "{e} after {:?}, with {:?} read",
+                start.elapsed(),
+                String::from_utf8_lossy(&out)
+            ),
+        }
+    }
+    String::from_utf8(out).unwrap()
 }
 
 /// Runs `test` on a thread of its own and fails, naming the step it was
@@ -422,12 +451,15 @@ fn overview_workers_tasks_and_sources() {
 
 #[test]
 fn a_blocked_worker_is_reported_with_its_task() {
+    // Every worker gets the snapshot timeout, the healthy one too: 200 ms
+    // was too little for it on a loaded Windows runner (#606). Worker 1
+    // stays blocked through both calls below (0.5 s + 1 s + 1 s).
     with_service(
-        open().snapshot_timeout(Duration::from_millis(200)),
+        open().snapshot_timeout(Duration::from_secs(1)),
         |addr, handle| {
             let line = line!() + 1;
             let blocker = handle.spawn_on(1, || async {
-                std::thread::sleep(Duration::from_millis(1500));
+                std::thread::sleep(Duration::from_millis(4000));
             });
             thread::sleep(Duration::from_millis(500));
 
@@ -647,7 +679,7 @@ fn only_local_callers_and_proper_requests_are_answered() {
 
 #[test]
 fn it_listens_on_loopback_or_a_unix_socket_only() {
-    // It hung once on windows-2025 for 34 minutes (#597).
+    // A missed end of stream once held it for 34 minutes (#597).
     within(
         Duration::from_secs(60),
         listens_on_loopback_or_a_unix_socket_only,
@@ -692,8 +724,7 @@ fn listens_on_loopback_or_a_unix_socket_only(step: &dyn Fn(&'static str)) {
     )
     .unwrap();
     step("read the answer");
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
+    let out = read_answer(&s);
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
     assert!(out.contains(r#""id":7"#), "{out}");
     step("stop");
