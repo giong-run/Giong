@@ -15,11 +15,12 @@ row a worker serves 12% more requests per second than 1.6.1 at 11% less CPU per 
 measured with 256 connections). The new `unstable-record` feature (off by default; without it
 nothing is compiled) records what each worker sees (the order it polls its tasks, every I/O
 result with its bytes, every clock read) and replays one worker's recording exactly, so a
-failure seen once repeats on any machine. giong-postgres gains `LISTEN`/`NOTIFY` behind its new
-`listen` feature, with a listener that opens its connection again by itself and says when
-notifications may have been missed, and `Transaction::commit_after`, which sends a last
-statement and the `COMMIT` in one round trip. New error codes cover giong-durable, the durable
-workflows crate now in the workspace but not published. No API is removed or changed.
+failure seen once runs again, exactly, as often as needed (Linux and macOS). giong-postgres
+gains `LISTEN`/`NOTIFY` behind its new `listen` feature, with a listener that opens its
+connection again by itself and says when notifications may have been missed, and
+`Transaction::commit_after`, which sends a last statement and the `COMMIT` in one round trip.
+New error codes cover giong-durable, the durable workflows crate now in the workspace but not
+published. No API is removed or changed.
 
 ## [1.6.3] - 2026-11-30
 
