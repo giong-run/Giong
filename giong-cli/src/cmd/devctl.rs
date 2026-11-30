@@ -1151,7 +1151,17 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert_eq!(project_status(&root).0["running"], false);
+        let running = &project_status(&root).0["running"];
+        // A recurrence should say why `sleep` passed for a runner.
+        assert_eq!(
+            running,
+            false,
+            "pid {pid}: program {:?}, exe {:?}, this test {:?}, started {started:?} then {:?}",
+            super::super::dev::program_name(pid),
+            fs::read_link(format!("/proc/{pid}/exe")),
+            std::env::current_exe(),
+            super::super::dev::started(pid),
+        );
         let mut stopped = Vec::new();
         stop_project(&root, &mut Report::new("dev"), &mut stopped);
         assert!(stopped.is_empty() && matches!(other.try_wait(), Ok(None)));

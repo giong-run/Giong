@@ -2004,7 +2004,7 @@ pub(crate) fn is_service(pid: Option<u64>, when: &Value, runner: u64) -> bool {
 }
 
 /// The file name of the program `pid` runs.
-fn program_name(pid: u64) -> Option<String> {
+pub(crate) fn program_name(pid: u64) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
