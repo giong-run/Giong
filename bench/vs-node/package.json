@@ -1,0 +1,9 @@
+{
+  "name": "bench-vs-node",
+  "private": true,
+  "description": "The same JSON API as bench/giong-web, on node:http, Fastify and Express (bench/vs-node.sh)",
+  "dependencies": {
+    "express": "5.3.0",
+    "fastify": "5.12.8"
+  }
+}

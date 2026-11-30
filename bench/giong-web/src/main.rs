@@ -7,7 +7,8 @@
 //! (bench/request-tracing.sh). `BENCH_HOST` (default 127.0.0.1) lets a load
 //! generator on another machine reach it. Built with `--features fast-gzip`,
 //! the gzip of small bodies goes through libdeflate
-//! (bench/results/web-fast-gzip).
+//! (bench/results/web-fast-gzip). `GIONG_WORKERS=N` runs N workers instead of
+//! one per CPU.
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -71,7 +72,13 @@ async fn compute(req: Req) -> Result<Response, Error> {
 
 fn main() -> std::io::Result<()> {
     let middleware = std::env::var_os("MIDDLEWARE").is_some();
-    let rt = giong::Builder::new()
+    // GIONG_WORKERS=N: N workers instead of one per CPU (bench/vs-node.sh
+    // compares one worker with one Node process).
+    let mut builder = giong::Builder::new();
+    if let Some(n) = std::env::var("GIONG_WORKERS").ok().and_then(|v| v.parse().ok()) {
+        builder = builder.workers(n);
+    }
+    let rt = builder
         .shutdown_on_signals(true)
         .shutdown_grace(Duration::from_secs(5))
         .build()?;

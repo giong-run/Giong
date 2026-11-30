@@ -175,6 +175,30 @@ the others are from 0.4's run on the same kind of VM.
 - Throughput under load is in the other tables; here the servers and `wrk` share four
   vCPUs.
 
+## Memory against Node
+
+[`bench/vs-node.sh`](../bench/vs-node.sh): the same JSON API (`/json`, `/users`,
+`/users/:id`) on giong-web 1.6.3 with one worker and on Node 26.13.1 LTS in one process,
+with Fastify 5.12.8, Express 5.3.0 and plain `node:http`; every server with its defaults,
+except that Node keeps idle keep-alive connections 60 s as giong-http does. Resident
+memory in MiB, median of three rounds on the 4-vCPU VM, a fresh server per scenario. Raw
+data, giong-http, a four-worker/four-process run and every caveat:
+[`bench/results/vs-node/`](../bench/results/vs-node/README.md).
+
+| Server | Warm, no traffic | 10,000 idle conns | 2,000 req/s steady | Peak, saturated | Deploy size |
+|---|---|---|---|---|---|
+| **giong-web** | **3.7** | **15.2** | **3.9** | **4.5** | **1.3 MB** binary |
+| Fastify | 91.7 (24.7x) | 205.9 (13.5x) | 99.1 (25.3x) | 156.4 (34.6x) | 150 MB node + 10.9 MB `node_modules` |
+| Express | 92.6 (24.9x) | 218.5 (14.4x) | 97.8 (25.0x) | 126.5 (28.0x) | same |
+
+- **The gap is smallest with many idle connections**, 13.5x against Fastify at 10,000,
+  where each connection (about 1.1 KiB on giong, 11 to 13 KiB on Node) counts more than
+  the runtime's fixed cost. A service holding real data adds it to both sides, so its
+  ratio will be smaller.
+- Four giong-web workers against Fastify in four `node:cluster` processes: 5.6 against
+  402.5 MiB at 2,000 req/s (72x by RSS; by PSS, which counts the shared node binary once,
+  4.0 against 210.8).
+
 ## Where the time goes
 
 `bench/syscalls.sh`, `/json` and `/users`, 50 connections, one run:
@@ -776,7 +800,7 @@ not been measured.
 
 Reproduce with `bench/run.sh`, `bench/scale.sh`, `bench/workers.sh`, `bench/syscalls.sh`,
 `bench/tls.sh`, `bench/fs.sh`, `bench/core.sh`, `bench/postgres.sh`, `bench/mysql.sh`,
-`bench/redis.sh`, `bench/http-client.sh`, `bench/web.sh`, `bench/memory.sh`, `bench/compat.sh`,
+`bench/redis.sh`, `bench/http-client.sh`, `bench/web.sh`, `bench/memory.sh`, `bench/vs-node.sh`, `bench/compat.sh`,
 `bench/udp-echo.sh`, `bench/grpc.sh`, `bench/quic.sh`, `bench/db-path.sh`,
 `bench/tenants.sh` (as root, for its cgroup) and `bench/lab/lab.py`; two cores with
 `SERVER_CPU=2,3 LOAD_CPU=0,1 WRK_THREADS=2 CONNS=100 OUT=results/2core bench/run.sh 3`.
