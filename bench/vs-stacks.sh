@@ -41,6 +41,11 @@
 #                 here without an OutOfMemoryError (128 MiB did not)
 #   spring-native the same app as a GraalVM native image (GRAALVM_HOME,
 #                 `mvn -Pnative native:compile`), default settings
+#   spring-native-pgo   the same native image built with profile-guided
+#                 optimization (Oracle GraalVM): an instrumented image is run
+#                 for about 90 s on this benchmark's own requests (wrk on
+#                 /users, /json and /users/:id, then 2,000 req/s of /users),
+#                 and its profile feeds the final build
 #
 # Every server is pinned to CPUs 0-1 and the load generators to CPUs 2-3.
 # Go's runtime and the JVM size their thread pools from those two CPUs; the
@@ -49,7 +54,7 @@
 # Requires: cargo, wrk, oha, ss, python3, `ulimit -n` >= 10100, and the
 # stacks: NODE, BUN, DENO, GO (with GOTOOLCHAIN if set), PYTHON (an
 # interpreter for the FastAPI venv, built with uv), JAVA and mvn, and
-# GRAALVM_HOME for spring-native.
+# GRAALVM_HOME for spring-native and spring-native-pgo.
 # Results: bench/results/vs-stacks/ (or $OUT).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -65,7 +70,7 @@ RATE=${RATE:-2000}
 RATE_SECS=${RATE_SECS:-30}
 SCENARIOS=${SCENARIOS:-cold warm idle1k idle10k rate saturate}
 OUT=${OUT:-results/vs-stacks}
-read -r -a NAMES <<<"${SERVERS:-giong-web fastify bun bun-hono deno fastapi go-nethttp go-gin spring-boot spring-boot-xmx256m spring-native}"
+read -r -a NAMES <<<"${SERVERS:-giong-web fastify bun bun-hono deno fastapi go-nethttp go-gin spring-boot spring-boot-xmx256m spring-native spring-native-pgo}"
 mkdir -p "$OUT"
 CSV="$OUT/raw.csv"
 S=vs-stacks
@@ -85,6 +90,21 @@ echo "building..." >&2
 if [[ " ${NAMES[*]} " == *" spring-native "* ]]; then
   (cd $S/java && JAVA_HOME="$GRAALVM_HOME" PATH="$GRAALVM_HOME/bin:$PATH" mvn -q -B -Pnative native:compile -DskipTests)
 fi
+if [[ " ${NAMES[*]} " == *" spring-native-pgo "* ]]; then
+  native() { (cd $S/java && JAVA_HOME="$GRAALVM_HOME" PATH="$GRAALVM_HOME/bin:$PATH" \
+    mvn -q -B -Pnative native:compile -DskipTests "$@"); }
+  native -DimageName=bench-spring-pgo-inst -DbuildArgs=--pgo-instrument
+  # The instrumented image writes default.iprof to its working directory on exit.
+  (cd $S/java/target && rm -f default.iprof && exec env PORT=3084 taskset -c 0-1 ./bench-spring-pgo-inst >/dev/null) &
+  until curl -sf -o /dev/null http://127.0.0.1:3084/json; do sleep 0.2; done
+  for path in /users /json /users/42; do
+    taskset -c 2-3 wrk -t2 -c64 -d20s "http://127.0.0.1:3084$path" >/dev/null
+  done
+  taskset -c 2-3 oha --no-tui -z 30s -c 50 -q 2000 http://127.0.0.1:3084/users >/dev/null
+  pkill -TERM -f bench-spring-pgo-inst
+  wait
+  native -DimageName=bench-spring-pgo -DbuildArgs=--pgo=$PWD/$S/java/target/default.iprof
+fi
 (cd $S/java && mvn -q -B package -DskipTests)
 "$DENO" cache -q $S/deno/server.ts
 # The container's JAVA_TOOL_OPTIONS / _JAVA_OPTIONS (proxy, disabled
@@ -103,10 +123,11 @@ declare -A CMD=(
   [spring-boot]="$JVM PORT=3081 taskset -c 0-1 $JAVA -jar $S/java/target/bench-spring.jar"
   [spring-boot-xmx256m]="$JVM PORT=3082 taskset -c 0-1 $JAVA -Xmx256m -jar $S/java/target/bench-spring.jar"
   [spring-native]="env PORT=3083 taskset -c 0-1 $S/java/target/bench-spring"
+  [spring-native-pgo]="env PORT=3085 taskset -c 0-1 $S/java/target/bench-spring-pgo"
 )
 declare -A PORT=([giong-web]=3011 [fastify]=3022 [bun]=3051 [bun-hono]=3052 [deno]=3061
   [fastapi]=3031 [go-nethttp]=3041 [go-gin]=3042 [spring-boot]=3081 [spring-boot-xmx256m]=3082
-  [spring-native]=3083)
+  [spring-native]=3083 [spring-native-pgo]=3085)
 LOAD="taskset -c 2-3"
 
 pids() { # root pid -> the pid and its children
@@ -264,6 +285,10 @@ java_home=$(dirname "$(dirname "$(readlink -f "$JAVA")")")
   if [[ -x $S/java/target/bench-spring ]]; then
     echo "spring-native,native image (as built),$(stat -c %s $S/java/target/bench-spring)"
     echo "spring-native,JDK libraries shipped beside it,$(cat $S/java/target/*.so | wc -c)"
+  fi
+  if [[ -x $S/java/target/bench-spring-pgo ]]; then
+    echo "spring-native-pgo,native image with PGO (as built),$(stat -c %s $S/java/target/bench-spring-pgo)"
+    echo "spring-native-pgo,JDK libraries shipped beside it,$(cat $S/java/target/*.so | wc -c)"
   fi
 } >"$OUT/size.csv"
 rm -rf "$OUT"/.*.stripped "$fastify_mods"

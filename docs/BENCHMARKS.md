@@ -225,7 +225,9 @@ worker, every server on the same two CPUs. RSS in MiB, median of three rounds; g
 - **Java's floor is the native image**: capping the JVM heap at 256 MiB moves its steady
   RSS only from 282 to 260 MiB; the GraalVM native image runs at 87 MiB, but at half the
   JVM's throughput and with a p99 of 8.5 ms at 2,000 req/s. Separate run, same machine:
-  [`bench/results/vs-stacks-java/`](../bench/results/vs-stacks-java/README.md).
+  [`bench/results/vs-stacks-java/`](../bench/results/vs-stacks-java/README.md). A
+  profile-guided native build brings it to 61 MiB and 23% more throughput, still about a
+  third of the JVM's: [`bench/results/vs-stacks-java-pgo/`](../bench/results/vs-stacks-java-pgo/README.md).
 
 ## Where the time goes
 
