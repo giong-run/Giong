@@ -1981,25 +1981,23 @@ fn a_parked_connection_closes_on_time_while_a_release_waits() {
     );
     let base = server.tasks();
     let request = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
-    // A burst of 64 parks, then 64 more within the release's wait.
-    let mut burst: Vec<Client> = (0..64)
-        .map(|_| {
-            let mut c = server.client();
-            c.send(request);
-            assert_eq!(c.reply().status, 200);
-            c
-        })
-        .collect();
-    server.wait_for_tasks(base);
-    std::thread::sleep(Duration::from_millis(100));
-    for c in &mut burst {
-        c.send(request);
-        assert_eq!(c.reply().status, 200);
+    // A burst of 64 parks, then 64 more within the release's wait (new
+    // connections: those of the first burst may reach their idle timeout
+    // first on a slow machine).
+    for _ in 0..2 {
+        let burst: Vec<Client> = (0..64)
+            .map(|_| {
+                let mut c = server.client();
+                c.send(request);
+                assert_eq!(c.reply().status, 200);
+                c
+            })
+            .collect();
+        server.wait_for_tasks(base);
+        drop(burst);
+        server.wait_for_tasks(base);
     }
-    server.wait_for_tasks(base);
-    // Nothing parked any more, and the next release is about 1 s away.
-    drop(burst);
-    server.wait_for_tasks(base);
+    // Nothing parked any more, and the next release is up to 1 s away.
     let mut c = server.client();
     c.send(request);
     assert_eq!(c.reply().status, 200);

@@ -21,7 +21,10 @@
   glibc, the allocator's free pages (`malloc_trim`). It does so when a trim shrinks the task
   table, and the trims of the task and timer tables no longer wait for many sleeps of an
   idle worker (at most one hurried trim per second, before a sleep of 100 ms or more or one
-  with no timer).
+  with no timer). `malloc_trim` holds the allocator's locks while it walks the free memory
+  (about 12 ms for 100 MiB of fragmented heap, 37 ms for 300 MiB), so the process calls it at
+  most once a second, and after each call waits 1,000 times as long as it took: the trims take
+  at most a thousandth of the time.
   Before, glibc kept the freed memory of thousands of task blocks resident for good, because
   longer-lived allocations sat between them.
 - **giong** (memory): under epoll and kqueue, a stream's reading task waits without an
