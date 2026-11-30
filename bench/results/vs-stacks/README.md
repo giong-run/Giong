@@ -73,12 +73,14 @@ within each round:
 - `RATE=500 SCENARIOS=rate bench/vs-stacks.sh 5`: [`../vs-stacks-500/`](../vs-stacks-500/summary.txt)
   (giong at 819e2d4 and 4d76ed3)
 - `RATE=1000 SCENARIOS=rate bench/vs-stacks.sh 10`: [`../vs-stacks-1000/`](../vs-stacks-1000/summary.txt)
-  (giong at 1effeb9)
+  (giong at 1effeb9; the earlier 3-round run it replaces is in
+  [`raw.csv` at 1c98c22](https://github.com/giong-run/giong/blob/1c98c2228b747a714d9284cbbb77806047a3575f/bench/results/vs-stacks-1000/raw.csv))
 
 Both giong commits carry the runtime code of 2b6b8b6; only an error code and
 giong-postgres changed. A first 1,000 req/s run of three rounds put giong's p99 at 1.41 ms,
 behind Deno, Go and Bun; ten rounds (this table) and a separate twelve-round run of giong,
-Go and Bun on another VM (giong 0.87, Go 1.02, Bun 1.08 ms) did not reproduce that gap.
+Go and Bun on another VM (giong 0.87, Go 1.02, Bun 1.08 ms;
+[`../vs-stacks-1000-recheck/`](../vs-stacks-1000-recheck/README.md)) did not reproduce that gap.
 Every server's p99 moved by 0.4 ms or more between rounds, so three rounds were too few.
 
 Latency in ms, median over rounds (p99 range in parentheses):
