@@ -3437,6 +3437,7 @@ mod tests {
     /// their next message), multishot again after; no byte lost or
     /// reordered on the way.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
     fn stream_receives_follow_the_saturation_and_keep_their_data() {
         use crate::driver::Driver;
         use crate::net::{TcpListener, TcpStream};
@@ -3483,7 +3484,7 @@ mod tests {
             }
         }
 
-        crate::runtime::Builder::new()
+        let run = crate::runtime::Builder::new()
             .driver(crate::DriverKind::IoUring)
             .block_on(async {
                 if with_uring(|u| u.recv_mode) != Some(RecvMode::Adaptive) {
@@ -3546,8 +3547,15 @@ mod tests {
 
                 drop(clients);
                 server.await.unwrap();
-            })
-            .unwrap();
+            });
+        match run {
+            // Blocked (Docker's seccomp profile, gVisor), missing or too old
+            // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
     }
 
     /// A worker that becomes saturated while bulk streams have every free
@@ -3556,6 +3564,7 @@ mod tests {
     /// that only a multishot receive would free (`bench/pipelines bulk`
     /// hung so with 4 to 8 streams).
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
     fn saturation_with_every_buffer_in_the_packed_ring_does_not_stall() {
         use crate::driver::Driver;
         use std::io::Write;
@@ -3567,7 +3576,10 @@ mod tests {
         let writers: Vec<_> = (0..STREAMS)
             .map(|_| {
                 std::thread::spawn(move || {
-                    let mut s = std::net::TcpStream::connect(addr).unwrap();
+                    // Refused when there is no io_uring worker to accept.
+                    let Ok(mut s) = std::net::TcpStream::connect(addr) else {
+                        return;
+                    };
                     let chunk = vec![7u8; 64 * 1024];
                     for _ in 0..BYTES / chunk.len() {
                         if s.write_all(&chunk).is_err() {
@@ -3577,7 +3589,7 @@ mod tests {
                 })
             })
             .collect();
-        crate::runtime::Builder::new()
+        let run = crate::runtime::Builder::new()
             .driver(crate::DriverKind::IoUring)
             .block_on(async move {
                 let adaptive = crate::runtime::with_worker(|w| match &*w.driver.borrow() {
@@ -3621,8 +3633,15 @@ mod tests {
                     .await
                     .expect("the streams stalled");
                 assert_eq!(total, STREAMS * BYTES);
-            })
-            .unwrap();
+            });
+        match run {
+            // Blocked (Docker's seccomp profile, gVisor), missing or too old
+            // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
         for w in writers {
             w.join().unwrap();
         }
