@@ -16,9 +16,15 @@ ROOT=/home/user/giong
 OUT=/home/user/out
 BRANCH=${BRANCH:-claude/project-thread-9283w7}
 export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
+# A download that stalls is tried again rather than failing the setup.
+export CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60
 
 setup() {
   export DEBIAN_FRONTEND=noninteractive
+  # Prefer IPv4: a machine with an IPv6 address but no IPv6 route stalls on
+  # every IPv6 connection first.
+  grep -q '^precedence ::ffff:0:0/96' /etc/gai.conf 2>/dev/null ||
+    echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
   apt-get update -q
   apt-get install -yq build-essential pkg-config git curl tmux sqlite3 xz-utils \
     python3-venv postgresql-16 postgresql-client-16 nvme-cli
@@ -37,6 +43,8 @@ setup() {
   if [ ! -d "$ROOT" ]; then
     git clone --branch "$BRANCH" --single-branch https://github.com/giong-run/Giong.git "$ROOT"
   fi
+  git -C "$ROOT" pull -q --ff-only || true
+  (cd "$ROOT" && cargo fetch -q)
   cd "$ROOT/bench/durable"
   ./pg.sh start
   psql -h 127.0.0.1 -p 5433 -U postgres -qc "CREATE DATABASE dbos_app" 2>/dev/null || true

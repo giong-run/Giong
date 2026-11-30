@@ -21,7 +21,9 @@ max_connections = 400
 shared_buffers = 512MB
 CONF
   fi
-  as_pg "$BIN/pg_ctl" -D "$PGDIR" -l "$PGDIR/log" -w start >/dev/null
+  # Already running: nothing to do.
+  as_pg "$BIN/pg_ctl" -D "$PGDIR" status >/dev/null 2>&1 ||
+    as_pg "$BIN/pg_ctl" -D "$PGDIR" -l "$PGDIR/log" -w start >/dev/null
   psql -h 127.0.0.1 -p "$PGPORT" -U postgres -tAc "SELECT 'postgres ' || version()" | cut -c1-40
   ;;
 stop) as_pg "$BIN/pg_ctl" -D "$PGDIR" -m fast -w stop >/dev/null ;;
