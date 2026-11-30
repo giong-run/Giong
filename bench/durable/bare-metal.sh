@@ -90,7 +90,11 @@ crash() {
 }
 
 pack() {
-  tar -C "$OUT" -cJf "$OUT/out.tar.xz" --exclude out.tar.xz .
+  # Written outside OUT first: tar fails ("file changed as we read it") when
+  # the archive grows inside the folder it is reading.
+  rm -f "$OUT/out.tar.xz"
+  tar -C "$OUT" -cJf /home/user/out.tar.xz .
+  mv /home/user/out.tar.xz "$OUT/out.tar.xz"
   sha256sum "$OUT/out.tar.xz"
 }
 

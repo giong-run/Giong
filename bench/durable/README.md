@@ -5,7 +5,9 @@ What does one durable step cost? The same 5-step workflow, run by
 against the same PostgreSQL. Measured 2026-11-29, again after the v1 changes (folded start
 and finish records, record and `COMMIT` in one round trip, duplicate checks). Raw data:
 [`results/raw.jsonl`](results/raw.jsonl) (one line per run, 3 rounds per cell, 10 s each
-after 2 s warm-up); tables: [`results/summary.md`](results/summary.md) (medians).
+after 2 s warm-up); tables: [`results/summary.md`](results/summary.md) (medians). The same
+matrix on bare metal (AMD EPYC 4345P, 2026-11-30) is in its own section below, with its
+data in [`results/bare-metal-epyc-4345p/`](results/bare-metal-epyc-4345p/).
 
 ## Verdict
 
@@ -62,6 +64,75 @@ the same p50 (2.15 ms against 2.21 ms). B pays two more group commits per workfl
 the start and the finish. A pays a second fsync per step: when the steps write PostgreSQL
 anyway, the journal belongs in the same transaction.
 
+## Bare metal: AMD EPYC 4345P, 2026-11-30
+
+The same matrix on a dedicated machine (commit `7d571ca`, `bench/durable/bare-metal.sh`):
+AMD EPYC 4345P (8 cores, 16 threads), 64 GB, KIOXIA data-center NVMe with ext4,
+fdatasync 16 µs (`pg_test_fsync`), Ubuntu 24.04 with Linux 6.8, PostgreSQL 16.15, Node
+22.23, Python 3.12. Raw data, tables, machine details and the crash run:
+[`results/bare-metal-epyc-4345p/`](results/bare-metal-epyc-4345p/). The cpufreq governor
+read `powersave` under amd-pstate-epp, with the energy-performance preference at
+`performance` on cpu0; it was left as Vultr ships it.
+
+| Plain steps, added per durable step | conc 1 | conc 8 | conc 64 |
+|---|---:|---:|---:|
+| giong-durable SQLite (A): latency / CPU | 18 µs / 8 µs | 35 µs / 4 µs | 154 µs / 3 µs |
+| giong-durable PostgreSQL (B): latency / CPU | 25 µs / 15 µs | 36 µs / 6 µs | 116 µs / 3 µs |
+| Restate 1.8.1 (TS SDK): latency / CPU | 218 µs / 196 µs | 423 µs / 225 µs | 2,269 µs / 205 µs |
+| DBOS 5.7.0 (TypeScript): latency / CPU | 234 µs / 252 µs | 503 µs / 273 µs | 5,257 µs / 364 µs |
+| DBOS 3.7.0 (Python): latency / CPU | 833 µs / 865 µs | 8,085 µs / 1,398 µs | 71,276 µs / 1,621 µs |
+| **Best giong vs best other** | **12x less latency, 23x less CPU** | **12x, 53x** | **20x, 74x** |
+
+| Whole 5-step workflows | giong-durable | Restate | DBOS TS | DBOS Python |
+|---|---:|---:|---:|---:|
+| Plain steps, conc 64: workflows/s | **74,368** (B; A: 51,552) | 2,985 | 1,926 | 141 |
+| Plain steps, conc 1: p50 latency | **0.13 ms** (A; B: 0.17 ms) | 2.96 ms | 1.61 ms | 4.82 ms |
+| PostgreSQL steps, conc 1: workflows/s | **3,307** (B'; B: 2,744) | 313 | 373 | 85 |
+| PostgreSQL steps, conc 64: workflows/s | **25,794** (B'; B: 23,213) | 2,053 | 1,250 | 73 |
+| PostgreSQL steps, conc 8: CPU per workflow | **0.30 ms** (B') | 2.50 ms | 2.89 ms | 16.1 ms |
+| PostgreSQL steps, conc 8: PostgreSQL server CPU per workflow | **0.22 ms** (B') | n/a | 2.21 ms | 2.43 ms |
+
+On PostgreSQL steps the per-step gap is smaller (5x to 9x in latency, 6x in CPU) because
+each step's own transaction now dominates: with no journal at all it already costs 51 µs
+and 43 µs of CPU at conc 1.
+
+Against the same PostgreSQL steps with no journal (throughput):
+
+| Journal | conc 1 | conc 8 | conc 64 |
+|---|---:|---:|---:|
+| B' (start and finish folded in) | **85%** | **80%** | **81%** |
+| B | 71% | 68% | 72% |
+| A | 59% | 53% | 50% |
+
+What changed from the VM: with a 16 µs fdatasync, SQLite (A) costs 18 µs per plain step at
+conc 1 (VM: 152 µs), and every system runs about 5x to 8x faster. B' no longer matches
+no-journal throughput at conc 1 (85%, VM: 100%): on this machine the no-journal path is
+fast enough that the extra row per transaction shows. The ratios against Restate and DBOS
+grew rather than shrank.
+
+**Crash injection** on the same machine: 1,000 SIGKILLs per journal over 20,000 workflows,
+4 of 4 tests passed in 48 s. PostgreSQL: 1,333 plain steps ran again after a kill, every
+transactional step's write happened exactly once, every plain effect keyed with
+`Run::key()` exactly once, every workflow finished with the expected output. SQLite: 2,725
+steps ran again, same checks. Each kill lands 3 to 43 ms after the child starts (see
+`tests/crash.rs`), so 1,000 kills take about 23 s per journal; the steps that ran again
+show the kills landed while workflows were running.
+
+Bare-metal losses and caveats:
+
+- **SQLite (A) tail at conc 64 on PostgreSQL steps**: p99 24.05 ms against a p50 of 3.63
+  ms (B: 5.21 ms). One writer and one fsync queue per worker; A throughput is 50% of no
+  journal there.
+- **Restate's p99 at conc 1** is bimodal: in 2 of 3 rounds the 5-step workflow's p99 was
+  about 22.6 ms (p50 about 3 ms), in the third 3.5 ms. Not investigated; the p50 and CPU
+  numbers above do not depend on it.
+- **"giong, no journal" on plain steps** does almost no work (a few nanoseconds per
+  workflow), so it is not a baseline there; the plain-step table compares the durable
+  engines only.
+- **The drive's fsync is fast** (16 µs; data-center NVMe). A drive with a slower fsync
+  moves A toward the VM numbers; B and B' depend on PostgreSQL's WAL fsync the same way.
+- The load generator runs on the same machine as the engines and PostgreSQL.
+
 ## Losses and limits, stated
 
 - **SQLite (A) at high concurrency**: one writer and one fsync queue per worker, so added
@@ -74,7 +145,7 @@ anyway, the journal belongs in the same transaction.
 - **The machine**: a 4-vCPU cloud VM (Intel Xeon 2.1 GHz, Linux 6.18, ext4 on virtio,
   fdatasync about 194 µs), with the load generator on the same machine. Restate, DBOS and
   PostgreSQL saturate the CPU at conc 64, so those cells measure CPU limits as much as
-  design. Not bare metal: rerun there before quoting absolute numbers outside this report.
+  design. See the bare-metal section above for the same matrix on a dedicated machine.
 - **Defaults**: Restate runs its default configuration (RocksDB WAL fsync on, 24
   partitions, replication 1; only the listen addresses changed, see `restate/restate.toml`),
   which may be tuned for larger machines. DBOS runs with READ COMMITTED transactions (its
@@ -82,8 +153,8 @@ anyway, the journal belongs in the same transaction.
   synchronous_commit on) plus `shared_buffers = 512MB`, `max_connections = 400`.
 - **Features are not equal**: Restate and DBOS are complete products (multi-node, queues,
   UIs, versioning). giong-durable has duplicate-start and concurrent-execution checks,
-  retention (`compact`, `forget`) and crash injection tests, but no versioning beyond step
-  names, no queues and no UI. The comparison is of the per-step mechanism.
+  retention (`compact`, `forget`), crash injection tests and version points
+  (`Run::version`), but no queues and no UI. The comparison is of the per-step mechanism.
 
 ## Running it
 
