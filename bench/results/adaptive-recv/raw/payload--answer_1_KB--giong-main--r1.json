@@ -1,0 +1,43 @@
+{
+ "conns": 16,
+ "threads": 3,
+ "rate": 0,
+ "duration_s": 6,
+ "requests": 639026,
+ "rps": 106504.3,
+ "goodput_rps": 106507.0,
+ "errors": 0,
+ "connect_errors": 0,
+ "unfinished": 13,
+ "non_2xx": 0,
+ "mb_in_per_s": 161.25,
+ "latency": {
+  "count": 639026,
+  "p50_us": 141.8,
+  "p90_us": 203.3,
+  "p99_us": 314.4,
+  "p999_us": 437.2,
+  "p9999_us": 1001.5,
+  "max_us": 11344.5
+ },
+ "paths": [
+  {
+   "path": "/bytes?n=1024",
+   "requests": 639026,
+   "latency": {
+    "count": 639026,
+    "p50_us": 141.8,
+    "p90_us": 203.3,
+    "p99_us": 314.4,
+    "p999_us": 437.2,
+    "p9999_us": 1001.5,
+    "max_us": 11344.5
+   }
+  }
+ ],
+ "server_cpu_s": 6.0,
+ "server_rss_kib": 3260,
+ "server_hwm_kib": 3260,
+ "cpu_us_per_req": 9.389,
+ "payload_mb_s": 109.1
+}

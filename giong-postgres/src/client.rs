@@ -137,6 +137,10 @@ struct Conn {
     user_prepared: Cell<bool>,
     /// The state of the [`Transaction`] open on this connection.
     tx: Cell<Tx>,
+    /// The notifications received, kept for a `Listener`;
+    /// `None` on other connections, which throw them away.
+    #[cfg(feature = "listen")]
+    inbox: RefCell<Option<crate::listen::Inbox>>,
 }
 
 /// Where a [`Transaction`] stands, as the client sees it.
@@ -496,6 +500,8 @@ impl Client {
             retire: Cell::new(false),
             user_prepared: Cell::new(false),
             tx: Cell::new(Tx::None),
+            #[cfg(feature = "listen")]
+            inbox: RefCell::new(None),
             state: RefCell::new(State {
                 out: Vec::new(),
                 writer: None,
@@ -1233,6 +1239,8 @@ impl Conn {
             inner.wakers.wake_all();
         }
         self.wake_idle();
+        #[cfg(feature = "listen")]
+        self.wake_inbox();
         self.stream.shutdown(Shutdown::Both);
     }
 
@@ -1255,7 +1263,13 @@ impl Conn {
                     // A notice or a notification (nobody reads them), or
                     // COPY TO STDOUT output (thrown away, and the statement
                     // fails anyway).
-                    b'N' | b'A' | b'd' => {}
+                    b'N' | b'A' | b'd' =>
+                    {
+                        #[cfg(feature = "listen")]
+                        if tag == b'A' {
+                            self.lost_notification();
+                        }
+                    }
                     // The statement's error: it fails with this one instead,
                     // and the connection stays usable.
                     b'E' => {
@@ -1305,7 +1319,11 @@ impl Conn {
     fn handle(&self, tag: u8, body: &[u8]) -> Result<(), Error> {
         let msg = parse_backend(tag, body)?;
         match msg {
-            Backend::NoticeResponse | Backend::NotificationResponse => return Ok(()),
+            Backend::NoticeResponse => return Ok(()),
+            #[cfg(not(feature = "listen"))]
+            Backend::NotificationResponse => return Ok(()),
+            #[cfg(feature = "listen")]
+            Backend::NotificationResponse => return self.notification(body),
             Backend::ParameterStatus { name, value } => {
                 if name == "client_encoding" && !value.eq_ignore_ascii_case("UTF8") {
                     return Err(Error::closed(format!(
@@ -1700,6 +1718,75 @@ impl Conn {
                 // A batch must end `out` to take more statements.
                 st.batch = None;
             }
+        }
+    }
+}
+
+/// What a [`Listener`](crate::Listener) finds on its connection.
+#[cfg(feature = "listen")]
+pub(crate) enum Next {
+    Notification(crate::listen::Notification),
+    /// Notifications were thrown away: more waited than the limit allows.
+    Missed,
+    /// The connection is closed, for this reason.
+    Closed(Error),
+}
+
+#[cfg(feature = "listen")]
+impl Client {
+    /// Keeps the notifications the connection receives from now on, up to
+    /// `limit` bytes of them, for [`poll_notification`](Self::poll_notification).
+    pub(crate) fn keep_notifications(&self, limit: usize) {
+        *self.conn.inbox.borrow_mut() = Some(crate::listen::Inbox::new(limit));
+    }
+
+    /// The next notification, in the order received; then, once they are
+    /// all taken, why the connection closed.
+    pub(crate) fn poll_notification(&self, cx: &mut Context<'_>) -> Poll<Next> {
+        let mut inbox = self.conn.inbox.borrow_mut();
+        let Some(inbox) = inbox.as_mut() else {
+            unreachable!("a listener's connection keeps its notifications")
+        };
+        if let Some(next) = inbox.take() {
+            return Poll::Ready(next);
+        }
+        if let Some(e) = &self.conn.state.borrow().broken {
+            return Poll::Ready(Next::Closed(e.clone()));
+        }
+        inbox.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+#[cfg(feature = "listen")]
+impl Conn {
+    #[cold]
+    #[inline(never)]
+    fn notification(&self, body: &[u8]) -> Result<(), Error> {
+        let (process_id, channel, payload) = protocol::notification(body)?;
+        if let Some(inbox) = self.inbox.borrow_mut().as_mut() {
+            inbox.push(process_id, channel, payload);
+        }
+        Ok(())
+    }
+
+    /// A notification too large to read was skipped.
+    #[cold]
+    #[inline(never)]
+    fn lost_notification(&self) {
+        if let Some(inbox) = self.inbox.borrow_mut().as_mut() {
+            inbox.lose();
+        }
+    }
+
+    fn wake_inbox(&self) {
+        let waker = self
+            .inbox
+            .borrow_mut()
+            .as_mut()
+            .and_then(|inbox| inbox.waker.take());
+        if let Some(w) = waker {
+            w.wake();
         }
     }
 }

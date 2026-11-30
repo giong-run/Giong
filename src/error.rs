@@ -589,6 +589,9 @@ codes! {
     /// The statement cannot be sent this way, such as `BEGIN` on the
     /// connections a pool shares between tasks; nothing was sent.
     PostgresStatement = 3011, InvalidInput, "statement refused before sending";
+    /// A `giong_postgres::Listener` may have missed notifications: its
+    /// connection closed and a new one listens, or too many waited.
+    PostgresNotificationsMissed = 3012, Other, "PostgreSQL notifications may have been missed";
 
     // ------------------------------------------------------- giong-mysql
     /// The configuration or connection URL is not valid.

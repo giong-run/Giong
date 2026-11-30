@@ -207,7 +207,9 @@ minute on every pull request.
 run, `GIONG_IO_URING_OFF=all` (or a list of names such as `packed-buffers`) turns off the
 optional io_uring features that newer kernels have (`giong::IoUringFeature`), and
 `GIONG_DRIVER=epoll` picks the epoll driver; `scripts/check.sh fallback` does all three for
-you. `GIONG_SANDBOX=read-write` runs every runtime of a test run in a best-effort sandbox
+you. `GIONG_RECV_MODE=single` (or `multishot`) fixes how io_uring arms stream receives, which
+otherwise follows the worker's load: multishot while it keeps up, single-shot while it is
+saturated (`Uring::recv_once`); the `coop` fallback tier runs with `single`. `GIONG_SANDBOX=read-write` runs every runtime of a test run in a best-effort sandbox
 (`giong::sandbox`): a new io_uring operation or SQE flag the driver submits needs its rule in
 `src/sandbox/linux.rs` (`every_operation_giong_submits_has_a_sandbox_rule` checks the opcodes),
 or the suite fails under it with `EACCES`. `GIONG_ZERO_COPY_MIN=<bytes>` moves the size from which TCP sends from bytes that cannot

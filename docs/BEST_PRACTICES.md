@@ -170,7 +170,9 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
 - **Standalone statements on the pool, everything else on a taken connection.**
   `pool.query(..)` and friends refuse statements that change the session (`BEGIN`, `SET`,
   `LISTEN`, temporary tables, `USE`). Run transactions and session changes on
-  `pool.get().await?`; the connection comes back with its session reset.
+  `pool.get().await?`; the connection comes back with its session reset. For `LISTEN`,
+  use `pool.listen(channel)` (giong-postgres's `listen` feature): a connection of its own
+  that opens again by itself and says when notifications may have been missed.
 - **Batched reads** (`Config::batch_reads(true)` in giong-postgres) pay off when the
   database is the busy side: 3.4 times the one-row lookups on one server core. Leave them
   off where row-level security or other settings are made per request inside a function.

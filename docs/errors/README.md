@@ -222,6 +222,7 @@ when it is no longer raised.
 | [GIONG-E3009](E3009.md) | `PostgresPoolTimeout` | PostgreSQL pool wait timed out |
 | [GIONG-E3010](E3010.md) | `PostgresProtocol` | PostgreSQL protocol error |
 | [GIONG-E3011](E3011.md) | `PostgresStatement` | statement refused before sending |
+| [GIONG-E3012](E3012.md) | `PostgresNotificationsMissed` | PostgreSQL notifications may have been missed |
 
 ## giong-mysql
 

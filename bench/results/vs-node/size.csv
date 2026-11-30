@@ -1,0 +1,8 @@
+item,bytes
+giong-web binary (stripped),1302184
+giong-http binary (stripped),2751104
+node binary,150348872
+node binary (stripped),116982480
+node_modules (express + fastify),10896355
+node_modules files,2695
+node app sources,2758

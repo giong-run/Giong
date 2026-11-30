@@ -83,6 +83,7 @@ fn seed_stream() -> Vec<u8> {
         b"SERROR\0VERROR\0C23505\0Mduplicate key\0Dkey (id)=(1)\0\0",
     ));
     s.extend(message(b'Z', b"T"));
+    s.extend(message(b'A', b"\0\0\x01\x02jobs\0{\"id\":7}\0"));
     s
 }
 

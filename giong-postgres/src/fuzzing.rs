@@ -56,6 +56,8 @@ pub(crate) fn messages(input: &[u8], cut: usize) {
         let mut rows = RowsBuilder::default();
         let _ = rows.push(&bytes, 2, 1 << 16);
         let _ = data_row(&bytes, 1, |_| {});
+        #[cfg(feature = "listen")]
+        let _ = crate::protocol::notification(&bytes);
     }
 }
 
