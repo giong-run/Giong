@@ -66,8 +66,9 @@ pub(crate) struct Parking {
     ready: RefCell<Vec<(u32, Option<u32>)>>,
     /// The sweeper task's waker, while it waits.
     sweeper: Cell<Option<Waker>>,
-    /// The sweeper waits with no alarm armed: a park must wake it.
-    unarmed: Cell<bool>,
+    /// When the sweeper's alarm rings, in milliseconds from `epoch` (`u32::MAX`
+    /// for no alarm): a park with an earlier deadline must wake it.
+    armed: Cell<u32>,
     /// Connections parked since the allocator was last asked to give free
     /// memory back (see `giong::release_free_memory`), when the first of them
     /// parked, and when the last did.
@@ -144,7 +145,7 @@ impl Parking {
             inner: RefCell::new(Inner::default()),
             ready: RefCell::new(Vec::new()),
             sweeper: Cell::new(None),
-            unarmed: Cell::new(true),
+            armed: Cell::new(u32::MAX),
             unreleased: Cell::new(0),
             first_unreleased: Cell::new(None),
             last_park: Cell::new(None),
@@ -193,7 +194,7 @@ impl Parking {
     /// at most.
     pub(crate) fn park(&self, reserved: Reserved, stream: TcpStream, slot: Slot) {
         let idx = reserved.0;
-        {
+        let deadline = {
             let mut inner = self.inner.borrow_mut();
             let entry = &mut inner.entries[idx as usize];
             debug_assert!(entry.conn.is_none());
@@ -205,7 +206,8 @@ impl Parking {
                 deadline,
             });
             inner.parked += 1;
-        }
+            deadline
+        };
         let now = giong::time::turn_clock();
         self.last_park.set(Some(now));
         if self.first_unreleased.get().is_none() {
@@ -213,9 +215,9 @@ impl Parking {
         }
         let unreleased = self.unreleased.get() + 1;
         self.unreleased.set(unreleased);
-        // The sweeper waits for no deadline, or is to arm its alarm for the
-        // release (see `release_at`).
-        if self.unarmed.get() || unreleased == RELEASE_MIN {
+        // The sweeper's alarm rings after this deadline (or is not armed), or
+        // it is to arm its alarm for the release (see `release_at`).
+        if deadline < self.armed.get() || unreleased == RELEASE_MIN {
             self.wake_sweeper();
         }
     }
@@ -423,7 +425,7 @@ fn sweep(parking: Rc<Parking>) -> impl Future<Output = ()> {
             };
             let rang = match (next, shut_at) {
                 (None, Some(_)) => {
-                    parking.unarmed.set(true);
+                    parking.armed.set(u32::MAX);
                     return Poll::Pending;
                 }
                 // Not armed for a deadline, but for the shutdown.
@@ -431,7 +433,9 @@ fn sweep(parking: Rc<Parking>) -> impl Future<Output = ()> {
                 (Some(next), Some(_)) => alarm.poll_deadline(next, cx),
                 (Some(next), None) => alarm.poll_until(next, cx),
             };
-            parking.unarmed.set(next.is_none());
+            parking
+                .armed
+                .set(next.map_or(u32::MAX, |at| parking.millis(at)));
             match rang {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Rang::Deadline) => {}

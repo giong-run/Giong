@@ -1968,6 +1968,50 @@ fn parked_connections_close_at_their_idle_timeout() {
     server.wait_for_tasks(base);
 }
 
+/// A connection that parks while the sweeper waits only for the release of
+/// a burst's memory (nothing else parked) still closes at its idle timeout,
+/// not at the release.
+#[test]
+fn a_parked_connection_closes_on_time_while_a_release_waits() {
+    let server = TestServer::start(
+        Server::new()
+            .park_idle_after(Duration::from_millis(50))
+            .idle_timeout(Duration::from_millis(200)),
+        echo,
+    );
+    let base = server.tasks();
+    let request = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+    // A burst of 64 parks, then 64 more within the release's wait.
+    let mut burst: Vec<Client> = (0..64)
+        .map(|_| {
+            let mut c = server.client();
+            c.send(request);
+            assert_eq!(c.reply().status, 200);
+            c
+        })
+        .collect();
+    server.wait_for_tasks(base);
+    std::thread::sleep(Duration::from_millis(100));
+    for c in &mut burst {
+        c.send(request);
+        assert_eq!(c.reply().status, 200);
+    }
+    server.wait_for_tasks(base);
+    // Nothing parked any more, and the next release is about 1 s away.
+    drop(burst);
+    server.wait_for_tasks(base);
+    let mut c = server.client();
+    c.send(request);
+    assert_eq!(c.reply().status, 200);
+    let start = Instant::now();
+    c.expect_closed();
+    assert!(
+        start.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 /// The shutdown closes parked connections (after `shutdown_linger`).
 #[test]
 fn shutdown_closes_parked_connections() {
