@@ -340,7 +340,9 @@ fn datagrams_channels_and_deadlines_replay_as_recorded() {
 }
 
 /// Descriptors passed over a Unix socket: the replay hands the program
-/// stand-ins it owns, and reads through them replay as recorded.
+/// stand-ins it owns, and reads through them replay as recorded. Passing
+/// descriptors over a stream socket is Linux-only (`send_with_fds`).
+#[cfg(target_os = "linux")]
 async fn passing_descriptors(file: PathBuf) -> Vec<String> {
     use std::os::fd::{AsFd, OwnedFd};
     let mut log = Vec::new();
@@ -364,6 +366,7 @@ async fn passing_descriptors(file: PathBuf) -> Vec<String> {
     log
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn passed_descriptors_replay_as_stand_ins() {
     let dir = scratch("fds");
