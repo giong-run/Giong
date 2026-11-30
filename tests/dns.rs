@@ -711,20 +711,23 @@ fn a_silent_aaaa_query_does_not_hold_the_ipv4_addresses() {
 
 #[test]
 fn a_slow_server_gets_a_grace_as_long_as_its_first_answer() {
-    // Both answers are slow; the AAAA one comes 150 ms after the A one,
-    // within the grace, which is as long as the A answer took.
+    // Both answers are slow; the AAAA one comes 300 ms after the A one,
+    // far past the 50 ms floor of the grace but within the grace, which is
+    // as long as the A answer took. The grace ends 500 ms after the AAAA
+    // answer is due: a loaded macOS runner woke the fake server's thread
+    // 151 ms late (#608).
     let dns = FakeDns::start(vec![
         (
             ("far.test", A),
             Reply::Late(
-                Duration::from_millis(300),
+                Duration::from_millis(800),
                 vec![a("far.test", [192, 0, 2, 6], 60)],
             ),
         ),
         (
             ("far.test", AAAA),
             Reply::Late(
-                Duration::from_millis(450),
+                Duration::from_millis(1100),
                 vec![aaaa("far.test", "2001:db8::6", 60)],
             ),
         ),
@@ -734,8 +737,8 @@ fn a_slow_server_gets_a_grace_as_long_as_its_first_answer() {
         let got = dns.resolver("").lookup_ip("far.test").await.unwrap();
         // On a miss, when each answer left the server and when the lookup
         // ended tell a lost or failed exchange (the lookup ends with the
-        // other answer, ~450 ms) from one that never saw its answer (the
-        // grace ends it, ~900 ms) and from a late server.
+        // other answer, ~1,100 ms) from one that never saw its answer (the
+        // grace ends it, ~1,600 ms) and from a late server.
         assert_eq!(
             got,
             ips(&["2001:db8::6", "192.0.2.6"]),
