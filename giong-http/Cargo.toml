@@ -1,6 +1,6 @@
 [package]
 name = "giong-http"
-version = "1.6.3"
+version = "1.6.4"
 edition = "2021"
 rust-version = "1.80"
 description = "A small, strict HTTP/1.1 and HTTP/2 server and client for the giong thread-per-core runtime"
@@ -29,9 +29,9 @@ unstable-http3 = ["http3"]
 unstable-grants = ["client", "giong/unstable-grants", "giong-tls/unstable-grants"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.3" }
-giong-tls = { path = "../giong-tls", version = "1.6.3", optional = true }
-giong-quic = { path = "../giong-quic", version = "1.6.3", optional = true }
+giong = { path = "..", version = "1.6.4" }
+giong-tls = { path = "../giong-tls", version = "1.6.4", optional = true }
+giong-quic = { path = "../giong-quic", version = "1.6.4", optional = true }
 libc = { version = "0.2.172", optional = true }
 miniz_oxide = { version = "0.9", optional = true }
 
@@ -60,7 +60,7 @@ rustls = { version = "0.23.33", default-features = false, features = ["ring", "s
 # A TCP socket that is bound but does not listen. Already a dependency of giong.
 socket2 = "0.6"
 # Tests build their QUIC configurations from rustls ones.
-giong-quic = { path = "../giong-quic", version = "1.6.3", features = ["unstable-rustls"] }
+giong-quic = { path = "../giong-quic", version = "1.6.4", features = ["unstable-rustls"] }
 # An HTTP/3 client that is not giong's own, on Tokio in a thread of its own,
 # against `Server::serve_h3`.
 bytes = "1.9"

@@ -376,8 +376,13 @@ pub fn sweep(seeds: std::ops::Range<u64>, faults: Faults, f: impl Fn(u64) + Sync
 }
 
 /// The first time in a process, one run of `f` whose report is thrown away
-/// (see [`sweep`]).
-fn warm_up(seed: u64, faults: &Faults, f: impl FnOnce() + Send) {
+/// (see [`sweep`]). A test that calls [`Sim::run`] itself and may share its
+/// process with other runs calls this first, or a failure it reports may
+/// not replay: the first run in a process makes calls that later runs skip
+/// (Gióng finds out once whether a port can be shared, say), so a seed that
+/// failed as the second run takes another path when replayed alone. A
+/// warm-up without faults makes the same calls whatever its seed.
+pub fn warm_up(seed: u64, faults: &Faults, f: impl FnOnce() + Send) {
     // A lock, not a flag: a test running beside this one (tests share the
     // process) must not start its runs before the warm-up has finished.
     static WARM: Mutex<bool> = Mutex::new(false);
@@ -515,6 +520,28 @@ pub fn run_test(name: &str, should_panic: bool, f: fn()) {
             r.steps, r.virtual_time, r.hash
         );
     }
+}
+
+/// How much of the clock's jumps ([`Faults::clock_jump`]) in the current
+/// run came after `since`, a time read in that run: what a timer due at
+/// `since` may be late by on that account alone, since nothing can wake up
+/// for a deadline that a jump carried the clock past. A jump that began
+/// before `since` and ended after it counts only from `since`. Zero outside
+/// a run.
+pub fn clock_jumps_since(since: std::time::Instant) -> Duration {
+    // Read before taking the world: reading the clock enters it too.
+    let ago = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let g = world::Guard::lock();
+    let Some(w) = g.as_ref() else {
+        return Duration::ZERO;
+    };
+    let since = w.now.saturating_sub(ago);
+    let ns = w
+        .jumps
+        .iter()
+        .map(|&(at, len)| (at + len).saturating_sub(since.max(at)))
+        .sum();
+    Duration::from_nanos(ns)
 }
 
 /// Inside a run: how many descriptors the run has open now (simulated

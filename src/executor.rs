@@ -824,6 +824,9 @@ impl Worker {
 
     /// Polls every task that was runnable when the call started. Tasks woken in
     /// the meantime wait for the next tick, so I/O is polled in between.
+    // One copy in the event loop, as without the replay loop that also
+    // calls it: an outlined call costs every batch.
+    #[cfg_attr(feature = "unstable-record", inline(always))]
     pub(crate) fn run_tasks(&self, poll_main: &mut dyn FnMut()) {
         // Read once per batch, and two copies of the loop, so that profiling
         // and request tracing turned off cost no clock reads and no branches
@@ -849,6 +852,25 @@ impl Worker {
         }
     }
 
+    /// A timed poll of task `id` starts: when it is profiled or traced, the
+    /// time it starts at. A recording notes the poll here, so the batch
+    /// that is not timed has no branch for it.
+    #[inline(always)]
+    fn timing(&self, id: usize, measuring: u8) -> Option<Instant> {
+        #[cfg(feature = "unstable-record")]
+        if measuring & runtime::RECORDING != 0 {
+            crate::record::poll_task(id);
+        }
+        crate::observe::clear_entered();
+        #[cfg(feature = "unstable-record")]
+        return (measuring & (runtime::PROFILING | runtime::TRACING) != 0).then(Instant::now);
+        #[cfg(not(feature = "unstable-record"))]
+        {
+            let _ = (id, measuring);
+            Some(Instant::now())
+        }
+    }
+
     /// One timed poll is over: adds it to the profile, and notes it for
     /// request tracing if it was long.
     #[cold]
@@ -864,6 +886,7 @@ impl Worker {
         }
     }
 
+    #[cfg_attr(feature = "unstable-record", inline(always))]
     fn run_batch<const TIMED: bool>(&self, poll_main: &mut dyn FnMut(), measuring: u8) {
         let budget = self.queue.borrow().len();
         let counters = &self.shared.counters;
@@ -875,10 +898,11 @@ impl Worker {
             if id == MAIN_TASK {
                 let location = self.main_location();
                 counters.polling(location);
-                if TIMED {
-                    crate::observe::clear_entered();
-                }
-                let start = TIMED.then(Instant::now);
+                let start = if TIMED {
+                    self.timing(id, measuring)
+                } else {
+                    None
+                };
                 poll_main();
                 if let Some(start) = start {
                     self.timed(location, start, measuring);
@@ -897,10 +921,11 @@ impl Worker {
 
             task.state.clear_queued();
             counters.polling(location);
-            if TIMED {
-                crate::observe::clear_entered();
-            }
-            let start = TIMED.then(Instant::now);
+            let start = if TIMED {
+                self.timing(id, measuring)
+            } else {
+                None
+            };
             let finished = {
                 // SAFETY: a waker that borrows the task's reference: made from
                 // the `Arc`'s own pointer without a count of its own, and never

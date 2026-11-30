@@ -25,10 +25,18 @@ struct Writer {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// How long a write waits for another connection's write lock.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl SqliteJournal {
     /// Opens (or creates) the journal at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let conn = Connection::open(path.as_ref()).map_err(Error::journal)?;
+        // Another connection to the file (another journal, a sender in
+        // another process, or the last writer of a journal just dropped,
+        // still committing on the blocking lane) may hold the write lock:
+        // wait for it instead of failing at once with SQLITE_BUSY.
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(Error::journal)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;

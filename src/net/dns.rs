@@ -538,7 +538,7 @@ impl Resolver {
     fn cached(&self, key: &str) -> Option<Vec<IpAddr>> {
         let mut cache = self.inner.cache.borrow_mut();
         match cache.get(key) {
-            Some((addrs, expires)) if *expires > Instant::now() => Some(addrs.clone()),
+            Some((addrs, expires)) if *expires > crate::record::now() => Some(addrs.clone()),
             Some(_) => {
                 cache.remove(key);
                 None
@@ -550,7 +550,7 @@ impl Resolver {
     fn known_missing(&self, name: &str) -> bool {
         let mut missing = self.inner.missing.borrow_mut();
         match missing.get(name) {
-            Some(expires) if *expires > Instant::now() => true,
+            Some(expires) if *expires > crate::record::now() => true,
             Some(_) => {
                 missing.remove(name);
                 false
@@ -569,7 +569,7 @@ impl Resolver {
             return;
         }
         let mut missing = self.inner.missing.borrow_mut();
-        let now = Instant::now();
+        let now = crate::record::now();
         if missing.len() >= MAX_CACHE_ENTRIES {
             missing.retain(|_, expires| *expires > now);
             if missing.len() >= MAX_CACHE_ENTRIES {
@@ -586,13 +586,13 @@ impl Resolver {
         }
         let mut cache = self.inner.cache.borrow_mut();
         if cache.len() >= MAX_CACHE_ENTRIES {
-            let now = Instant::now();
+            let now = crate::record::now();
             cache.retain(|_, (_, expires)| *expires > now);
             if cache.len() >= MAX_CACHE_ENTRIES {
                 cache.clear();
             }
         }
-        cache.insert(key, (addrs, Instant::now() + ttl));
+        cache.insert(key, (addrs, crate::record::now() + ttl));
     }
 
     /// Asks the servers for `name`, trying each in turn, `attempts` rounds.
@@ -918,7 +918,7 @@ where
     fn has_addrs(r: &Option<io::Result<Answer>>) -> bool {
         matches!(r, Some(Ok(answer)) if answer.rcode == RCODE_NOERROR && !answer.addrs.is_empty())
     }
-    let started = Instant::now();
+    let started = crate::record::now();
     let (mut a, mut b) = (pin!(a), pin!(b));
     let (mut ra, mut rb) = (None, None);
     let mut grace: Option<crate::time::Sleep> = None;
@@ -1352,7 +1352,7 @@ fn interface_index(name: &str) -> Option<u32> {
 /// `/etc/resolv.conf` or `/etc/hosts` change (checked every few seconds; on
 /// Windows, the hosts file and what the adapters report).
 pub(crate) async fn system_resolver() -> io::Result<Resolver> {
-    let now = Instant::now();
+    let now = crate::record::now();
     let fresh = SYSTEM.with(|slot| {
         slot.borrow()
             .as_ref()

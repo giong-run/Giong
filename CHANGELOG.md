@@ -8,6 +8,72 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.4] - 2026-11-30
+
+Adaptive receive, record and replay, and PostgreSQL notifications. On io_uring, a saturated
+worker now arms stream receives single-shot, as its readers ask: in the benchmark lab's 1-core
+row a worker serves 12% more requests per second than 1.6.1 at 11% less CPU per request, with a
+21% lower median latency, and a saturated worker's peak memory grows by up to 2 MiB (+1.6 MiB
+measured with 256 connections). The new `unstable-record` feature (off by default; without it
+nothing is compiled) records what each worker sees (the order it polls its tasks, every I/O
+result with its bytes, every clock read) and replays one worker's recording exactly, so a
+failure seen once runs again, exactly, as often as needed (Linux and macOS). giong-postgres
+gains `LISTEN`/`NOTIFY` behind its new `listen` feature, with a listener that opens its
+connection again by itself and says when notifications may have been missed, and
+`Transaction::commit_after`, which sends a last statement and the `COMMIT` in one round trip.
+New error codes cover giong-durable, the durable workflows crate now in the workspace but not
+published. No API is removed or changed.
+
+### Added
+
+- **giong**: error codes `GIONG-E0700` to `GIONG-E0707` (`Code::DurableJournal`,
+  `DurableDivergence`, `DurableDecode`, `DurableStep`, `DurableAlreadyStarted`,
+  `DurableConflict`, `DurableRequest`), each with its page under `docs/errors/`, for
+  giong-durable, the durable workflows crate now in the workspace (not published yet)
+  ([#574](https://github.com/giong-run/Giong/pull/574)).
+- **giong-postgres**: `Transaction::commit_after(sql, params)` runs one last statement and
+  commits, sending both in one round trip, for a record that must commit with the rest of
+  the transaction (an outbox row, a journal entry)
+  ([#574](https://github.com/giong-run/Giong/pull/574)).
+- **giong-postgres**: `LISTEN`/`NOTIFY`, with the new `listen` feature (off by default; without
+  it nothing of it is compiled). `Pool::listen(channel)` opens a connection of its own,
+  outside the pool's connections, and returns a `Listener`: `recv()` returns the next
+  `Notification` (`channel()`, `payload()`, `process_id()`), `listen()` and `unlisten()`
+  change its channels. When the connection closes, `recv` opens a new one, listens to the
+  same channels and returns the new `ErrorKind::NotificationsMissed` (`GIONG-E3012`) so the
+  caller reads its state again; the same error reports notifications thrown away when more
+  than `Config::max_result_size` bytes of them waited. Channel names that PostgreSQL would
+  change are refused before sending (`GIONG-E3011`).
+- **giong**: `error::Code::PostgresNotificationsMissed` (`GIONG-E3012`).
+- **giong**: record and replay, behind the new `unstable-record` feature (off by default; without
+  it nothing is compiled and the runtime is unchanged). `Builder::record(dir)`, or
+  `GIONG_RECORD=dir` with no code change, makes each worker write what it sees to
+  `dir/worker-N.giongrec`: the order it polls its tasks, every I/O result with the bytes the
+  kernel wrote for it, and every clock read giong's timers and deadlines make, on io_uring and
+  epoll alike. `Builder::replay(file)`, or `GIONG_REPLAY=file`, runs the same program against
+  one worker's recording instead of the kernel, exactly as recorded, so a failure seen once
+  becomes a run that repeats on any machine; the first request that differs stops it with
+  `GIONG-E0042`, and the end of a recording (where a crashed process stopped) with
+  `GIONG-E0044`. `record::Recording` reads, dumps and compares recordings. Replay covers what a
+  worker does on its own; work sent from another thread stops it with `GIONG-E0043`. New codes
+  `GIONG-E0040` to `GIONG-E0044`.
+
+### Changed
+
+- **giong** (performance): on io_uring, a saturated worker arms stream receives single-shot,
+  as its readers ask, instead of keeping one multishot receive per connection. On a
+  saturated worker the data is already in the socket when the reader asks, and a single-shot
+  receive then completes as it is submitted, without the multishot receive's wake-up, task
+  work and retry. The worker switches after a run of turns that each brought 16 or more
+  receive completions with data waiting, stays single-shot only while nearly all of them
+  complete as submitted, and switches back when it keeps up again. In the benchmark lab's
+  1-core row (64 connections, closed loop) a worker serves 12% more requests per second than
+  1.6.1 (152,387 against 135,610) at 11% less CPU per request (6.5 µs against 7.3), with a
+  21% lower median latency; the other rows stay within their noise. A saturated worker's
+  peak memory grows by at most one page per pool buffer (up to 2 MiB with the default 512
+  buffers; 0.7 MiB in the 1-core row). `GIONG_RECV_MODE=multishot` or `single` fixes the
+  mode. Method and raw data: `bench/results/adaptive-recv/`.
+
 ## [1.6.3] - 2026-11-30
 
 Receive bundles, and a leaner HTTP stack. The new `Builder::recv_bundles(true)` (off by
@@ -4619,7 +4685,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.3...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.4...HEAD
+[1.6.4]: https://github.com/giong-run/Giong/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/giong-run/Giong/compare/v1.6.2...v1.6.3
 [1.6.2]: https://github.com/giong-run/Giong/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/giong-run/Giong/compare/v1.6.0...v1.6.1

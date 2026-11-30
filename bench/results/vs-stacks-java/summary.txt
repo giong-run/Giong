@@ -1,0 +1,61 @@
+Resident memory (RSS, MiB), median of 3 rounds; a fresh server per scenario.
+rate = steady RSS at 2000 req/s of GET /users; pk = peak (VmHWM). See bench/vs-stacks.sh.
+
+server                   cold     warm   idle1k  idle10k     rate  rate pk   sat pk  sat req/s
+giong-web                 3.3      3.7      4.8     15.2      3.8      3.9      7.3      32375
+spring-boot             158.9    247.3    281.5    389.4    281.8    294.2    545.1      10500
+spring-boot-xmx256m     159.9    243.7    247.0    377.0    260.3    263.1    292.8      10131
+spring-native            79.4    106.1    113.4    264.2     87.2    162.1    197.5       5633
+
+How many times more memory than giong-web (from the medians):
+server                   cold     warm   idle1k  idle10k     rate  rate pk   sat pk
+spring-boot             48.1x    67.6x    58.1x    25.6x    73.5x    75.7x    74.7x
+spring-boot-xmx256m     48.4x    66.7x    51.0x    24.7x    67.9x    67.7x    40.1x
+spring-native           24.1x    29.0x    23.4x    17.3x    22.8x    41.7x    27.1x
+
+Fixed rate (2000 req/s, 50 connections): req/s reached, success rate and latency in ms,
+median over rounds (p50 and p99.9 only where recorded), and the p99 range:
+  giong-web               2000 req/s  ok 1.0000  p99 0.79 (0.76-0.94)  p50 0.24  p99.9 3.22
+  spring-boot             2000 req/s  ok 1.0000  p99 3.69 (2.90-5.50)  p50 0.43  p99.9 20.54
+  spring-boot-xmx256m     2000 req/s  ok 1.0000  p99 2.56 (2.41-3.55)  p50 0.42  p99.9 6.95
+  spring-native           2000 req/s  ok 1.0000  p99 8.47 (8.04-11.50)  p50 0.83  p99.9 25.78
+
+Connections still open when counted, idle1k / idle10k (min over rounds):
+  giong-web            1000 / 10000
+  spring-boot          1000 / 10000
+  spring-boot-xmx256m  1000 / 10000
+  spring-native        1000 / 10000
+
+Range over rounds (min-max RSS MiB), warm / idle10k / rate:
+  giong-web            3.7-3.7   15.2-15.2   3.8-4.0
+  spring-boot          244.4-272.7   387.5-401.9   258.0-319.2
+  spring-boot-xmx256m  198.0-254.0   359.4-382.5   255.3-264.6
+  spring-native        100.1-111.0   259.9-281.0   86.7-87.6
+
+Deploy size (size.csv), MB:
+  giong-web            binary (stripped)                                               1.30
+  fastify              node binary                                                   150.35
+  fastify              node_modules (fastify only)                                     8.58
+  bun                  bun binary                                                    107.39
+  bun-hono             bun binary                                                    107.39
+  bun-hono             node_modules (hono)                                             1.32
+  deno                 deno binary                                                    95.60
+  fastapi              python install (/root/.local/share/uv/python/cpython-3.14.6-linux-x86_64-gnu)    105.37
+  fastapi              site-packages (fastapi + uvicorn[standard])                    38.76
+  go-nethttp           binary (-ldflags=-s -w)                                         6.70
+  go-gin               binary (-ldflags=-s -w)                                        15.02
+  spring-boot          JDK (/usr/lib/jvm/java-21-openjdk-amd64)                      299.41
+  spring-boot          fat jar                                                        20.37
+  spring-native        native image (as built)                                        92.87
+  spring-native        JDK libraries shipped beside it                                 1.54
+
+  giong-web            total      1.30 MB
+  fastify              total    158.93 MB  (122x)
+  bun                  total    107.39 MB  (82x)
+  bun-hono             total    108.72 MB  (83x)
+  deno                 total     95.60 MB  (73x)
+  fastapi              total    144.14 MB  (111x)
+  go-nethttp           total      6.70 MB  (5x)
+  go-gin               total     15.02 MB  (12x)
+  spring-boot          total    319.78 MB  (245x)
+  spring-native        total     94.41 MB  (72x)

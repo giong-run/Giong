@@ -137,7 +137,7 @@ impl Parking {
     /// documentation for why it starts now).
     pub(crate) fn start(linger: Duration, revive: Revive) -> Rc<Self> {
         let parking = Rc::new(Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id: unused_id(),
             linger,
             epoch: giong::time::turn_clock(),
             revive,
@@ -245,11 +245,14 @@ impl Parking {
         })
     }
 
+    /// Asks for the release; if another release in the process ran too
+    /// recently, asks again [`RELEASE_WAIT`] later.
     fn release(&self, now: Instant) {
-        self.unreleased.set(0);
-        self.first_unreleased.set(None);
         self.released.set(Some(now));
-        giong::release_free_memory();
+        if giong::release_free_memory() {
+            self.unreleased.set(0);
+            self.first_unreleased.set(None);
+        }
     }
 
     fn woken(&self, idx: u32, generation: Option<u32>) {
@@ -341,6 +344,22 @@ impl Drop for Parking {
             }
         });
     }
+}
+
+/// An id no live `Parking` of this thread has: ids wrap after 65,536, and
+/// a waker must not reach another `Parking` than its own. (One that was
+/// dropped left no waker behind: it closed its sockets.)
+fn unused_id() -> u16 {
+    REGISTRY.with(|r| {
+        let mut r = r.borrow_mut();
+        r.retain(|(_, p)| p.strong_count() > 0);
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            if r.iter().all(|(i, _)| *i != id) {
+                return id;
+            }
+        }
+    })
 }
 
 fn free(inner: &mut Inner, idx: u32) {

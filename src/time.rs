@@ -647,7 +647,7 @@ impl fmt::Debug for Sleep {
 /// sleeps shorter than 1 ms takes about 1 ms a turn (see the [module
 /// documentation](self)).
 pub fn sleep(duration: Duration) -> Sleep {
-    let now = Instant::now();
+    let now = crate::record::now();
     // Saturate instead of panicking on absurd durations.
     let deadline = now
         .checked_add(duration)

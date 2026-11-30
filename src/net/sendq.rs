@@ -259,6 +259,12 @@ impl Drop for Guard {
 /// fast path.
 #[inline]
 pub(crate) fn wanted(w: &runtime::Worker) -> bool {
+    // A recording sees each send's result when its task does: the queue's
+    // results come from the event loop, which replay does not follow.
+    #[cfg(feature = "unstable-record")]
+    if crate::record::on() {
+        return false;
+    }
     w.sends_waiting.get() || !w.queue.borrow().is_empty()
 }
 

@@ -125,7 +125,7 @@ pub(crate) fn kernel_deadline() -> Option<(u64, u32)> {
 #[inline(never)]
 pub(crate) fn restart_after_cut() -> bool {
     match current_deadline() {
-        Some(d) => d.at > std::time::Instant::now(),
+        Some(d) => d.at > crate::record::now(),
         None => true,
     }
 }

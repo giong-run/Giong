@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::error::{raise, Code};
 use crate::net::dns;
-use crate::time::{sleep, Instant};
+use crate::time::sleep;
 
 /// An address argument: a `SocketAddr`, an `(IpAddr, u16)` pair, a
 /// `"host:port"` string, a `(host, port)` pair or a slice of addresses.
@@ -325,7 +325,7 @@ where
         if start_next {
             if let Some(next) = queue.next() {
                 running.push(Box::pin(connect(next)));
-                timer.reset(Instant::now() + ATTEMPT_DELAY);
+                timer.reset(crate::record::now() + ATTEMPT_DELAY);
                 continue;
             }
         }

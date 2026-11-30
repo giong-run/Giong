@@ -3,7 +3,6 @@ use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
 
 use super::context::Snapshot;
 use super::deadline::poll_timer;
@@ -200,7 +199,7 @@ impl<F: Future> Future for Captured<F> {
         // are `Unpin`.
         let this = unsafe { self.get_unchecked_mut() };
         if let Some(d) = this.snapshot.deadline {
-            if Instant::now() >= d.at {
+            if crate::record::now() >= d.at {
                 return Poll::Ready(Err(Cancelled::deadline()));
             }
         }

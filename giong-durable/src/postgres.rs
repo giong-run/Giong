@@ -397,8 +397,22 @@ impl Journal for PgJournal {
     }
 
     async fn unfinished(&self) -> Result<Vec<Vec<Entry>>, Error> {
-        let rows = self
-            .pool()
+        // A process killed after sending its last write leaves the server to
+        // run and commit it anyway, possibly after this read: the recovered
+        // execution would then run those steps again and find their records
+        // taken (E0706) with no other execution alive. SHARE mode waits for
+        // every transaction that has written to the journal to end, and
+        // holds new writes back until this read is done, so the read sees
+        // such a write or it never happens. What it cannot wait for is a
+        // statement the server has not started yet: one still unread in the
+        // dead client's socket, which the server picks up within
+        // microseconds, long before a new process starts and connects.
+        let mut c = self.pool().get().await.map_err(Error::journal)?;
+        let tx = c.transaction().await.map_err(Error::journal)?;
+        tx.batch_execute(&format!("LOCK TABLE {TABLE} IN SHARE MODE"))
+            .await
+            .map_err(Error::journal)?;
+        let rows = tx
             .query(
                 &format!(
                     "SELECT workflow, seq, kind, name, data FROM {TABLE} j
@@ -409,6 +423,7 @@ impl Journal for PgJournal {
             )
             .await
             .map_err(Error::journal)?;
+        tx.commit().await.map_err(Error::journal)?;
         let mut entries = Vec::with_capacity(rows.len());
         for r in &rows {
             let get = |e: giong_postgres::Error| Error::journal(e);

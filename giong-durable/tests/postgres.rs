@@ -401,6 +401,55 @@ fn messages_in_postgres_are_received_once_and_forgotten_with_their_workflow() {
     });
 }
 
+/// A killed process's last write, still running on the server, commits
+/// after the next process starts recovering: recovery waits for it and
+/// replays the step, instead of running it again and finding its record
+/// taken (#624).
+#[test]
+fn recovery_waits_for_a_write_still_in_flight() {
+    use std::time::Duration;
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_fence").await;
+        let d = Durable::new(PgJournal::new(p.clone()));
+        let mut run = d.start(1, &()).await.unwrap();
+        run.step("s", || async { 5u64 }).await.unwrap();
+        drop(run);
+        // The step's record, taken out and written again by a transaction
+        // that has not committed yet: the dead process's last write.
+        p.batch_execute(&format!(
+            "CREATE TABLE saved AS SELECT * FROM {TABLE} WHERE workflow = 1 AND seq = 2;
+             DELETE FROM {TABLE} WHERE workflow = 1 AND seq = 2"
+        ))
+        .await
+        .unwrap();
+        let mut c = p.get().await.unwrap();
+        let tx = c.transaction().await.unwrap();
+        tx.batch_execute(&format!("INSERT INTO {TABLE} SELECT * FROM saved"))
+            .await
+            .unwrap();
+
+        let fresh_d = Durable::new(PgJournal::new(p.clone()));
+        let recovering = giong::spawn(async move { fresh_d.recover().await });
+        giong::time::sleep(Duration::from_millis(100)).await;
+        assert!(!recovering.is_finished(), "recovery waits for the write");
+        tx.commit().await.unwrap();
+        let mut runs = giong::time::timeout(Duration::from_secs(60), recovering)
+            .await
+            .expect("recovery goes on after the commit")
+            .unwrap()
+            .unwrap();
+        let mut run = runs.pop().unwrap();
+        let v: u64 = run
+            .step("s", || async {
+                panic!("the step is replayed, not run again")
+            })
+            .await
+            .unwrap();
+        assert_eq!(v, 5);
+    });
+}
+
 #[test]
 fn a_child_finished_by_tx_finish_wakes_its_parent() {
     use std::time::Duration;
