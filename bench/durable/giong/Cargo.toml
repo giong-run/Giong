@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 giong = { path = "../../.." }
 giong-postgres = { path = "../../../giong-postgres" }
-giong-durable = { path = "../../../giong-durable", features = ["sqlite", "postgres"] }
+giong-durable = { path = "../../../giong-durable", features = ["sqlite", "postgres", "listen"] }
 
 [profile.release]
 debug = 1

@@ -21,6 +21,10 @@ postgres = ["dep:giong-postgres"]
 # HTTP requests as steps (`Run::http`), through giong-http's client, each with
 # the step's idempotency key.
 http = ["dep:giong-http"]
+# PostgreSQL LISTEN/NOTIFY for waiting workflows: `PgJournal::with_notifications`
+# and `PgJournal::listener`, so messages and finishes from other processes wake
+# `Run::recv` and `Run::join` at once.
+listen = ["postgres", "giong-postgres/listen"]
 
 [dependencies]
 giong = { path = ".." }

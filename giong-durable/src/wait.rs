@@ -64,15 +64,24 @@ fn millis(d: Duration) -> u64 {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The tasks of this process waiting for a message or a child, by
 /// registration.
-static WAITERS: Mutex<Vec<(u64, Waker)>> = Mutex::new(Vec::new());
+static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
+
+/// A task waiting for news of one workflow: a message for it, or its
+/// finish.
+struct Waiter {
+    id: u64,
+    workflow: WorkflowId,
+    waker: Waker,
+}
 /// How many entries `WAITERS` holds, read without the lock: a finish with
 /// nobody waiting costs one atomic increment and one load.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 static NEXT_WAITER: AtomicU64 = AtomicU64::new(0);
 
-/// Wakes every task waiting in [`Run::recv`] or [`Run::join`] in this
-/// process, on any worker: each looks in its journal again.
-pub(crate) fn wake_waiters() {
+/// Wakes the tasks of this process, on any worker, waiting in [`Run::recv`]
+/// or [`Run::join`] for news of `workflow` (every one of them for `None`):
+/// each looks in its journal again.
+pub(crate) fn wake_waiters(workflow: Option<WorkflowId>) {
     GENERATION.fetch_add(1, Ordering::SeqCst);
     // A waiter counts itself before it reads the generation, and this reads
     // the count after bumping the generation: either it sees the waiter, or
@@ -84,7 +93,8 @@ pub(crate) fn wake_waiters() {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .map(|(_, w)| w.clone())
+        .filter(|w| workflow.map_or(true, |id| id == w.workflow))
+        .map(|w| w.waker.clone())
         .collect();
     for w in wakers {
         w.wake();
@@ -95,6 +105,7 @@ pub(crate) fn wake_waiters() {
 /// process since `seen` was read from [`GENERATION`].
 struct Stored {
     seen: u64,
+    workflow: WorkflowId,
     id: Option<u64>,
 }
 
@@ -105,13 +116,17 @@ impl Future for Stored {
         let mut waiters = WAITERS.lock().unwrap_or_else(|p| p.into_inner());
         match self.id {
             Some(id) => {
-                if let Some((_, w)) = waiters.iter_mut().find(|(i, _)| *i == id) {
-                    w.clone_from(cx.waker());
+                if let Some(w) = waiters.iter_mut().find(|w| w.id == id) {
+                    w.waker.clone_from(cx.waker());
                 }
             }
             None => {
                 let id = NEXT_WAITER.fetch_add(1, Ordering::Relaxed);
-                waiters.push((id, cx.waker().clone()));
+                waiters.push(Waiter {
+                    id,
+                    workflow: self.workflow,
+                    waker: cx.waker().clone(),
+                });
                 WAITING.fetch_add(1, Ordering::SeqCst);
                 self.id = Some(id);
             }
@@ -128,16 +143,22 @@ impl Drop for Stored {
     fn drop(&mut self) {
         if let Some(id) = self.id {
             let mut waiters = WAITERS.lock().unwrap_or_else(|p| p.into_inner());
-            waiters.retain(|(i, _)| *i != id);
+            waiters.retain(|w| w.id != id);
             WAITING.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
 
 /// Waits until `until` (wall-clock milliseconds) for `look` to find
-/// something, looking again whenever a message is stored or a workflow
-/// finishes in this process, and every `poll`.
-async fn wait_for<T, F, Fut>(until: u64, poll: Duration, mut look: F) -> Result<Option<T>, Error>
+/// something about `workflow`, looking again whenever a message for it is
+/// stored or it finishes (in this process, or reported by a journal's
+/// listener), and every `poll`.
+async fn wait_for<T, F, Fut>(
+    workflow: WorkflowId,
+    until: u64,
+    poll: Duration,
+    mut look: F,
+) -> Result<Option<T>, Error>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<T>, Error>>,
@@ -152,14 +173,20 @@ where
             return Ok(None);
         }
         let wait = Duration::from_millis(until - now).min(poll);
-        let _ = giong::time::timeout(wait, Stored { seen, id: None }).await;
+        let stored = Stored {
+            seen,
+            workflow,
+            id: None,
+        };
+        let _ = giong::time::timeout(wait, stored).await;
     }
 }
 
 /// Stores `message`, then wakes this process's receivers.
 async fn deliver<J: Journal>(journal: &J, message: Message) -> Result<(), Error> {
+    let to = message.workflow;
     journal.send(message).await?;
-    wake_waiters();
+    wake_waiters(Some(to));
     Ok(())
 }
 
@@ -378,7 +405,7 @@ impl<J: Journal> Run<J> {
             .map(|(_, id)| *id)
             .collect();
         let (journal, id) = (&*self.journal, self.id);
-        let got = wait_for(until, self.poll, || journal.receive(id, topic, &skip)).await?;
+        let got = wait_for(id, until, self.poll, || journal.receive(id, topic, &skip)).await?;
         let value = got.as_ref().map(|(_, data)| T::decode(data)).transpose()?;
         let mut data = Vec::new();
         let id = got.as_ref().map(|(id, _)| *id);
@@ -462,7 +489,7 @@ impl<J: Journal> Run<J> {
         let (journal, poll) = (self.journal.clone(), self.poll);
         let Joined(output) = self
             .try_step(&format!("join {child}"), || async move {
-                let output = wait_for(until, poll, || journal.output(child)).await?;
+                let output = wait_for(child, until, poll, || journal.output(child)).await?;
                 Ok::<_, Error>(Joined(output))
             })
             .await??;

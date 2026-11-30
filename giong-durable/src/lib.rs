@@ -40,6 +40,8 @@
 #![warn(missing_docs)]
 
 pub mod error;
+// Only the journals with a database behind them group their commits.
+#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
 mod group;
 mod value;
 mod wait;
@@ -493,7 +495,7 @@ impl<J: Journal> Run<J> {
                 data,
             })
             .await?;
-        wait::wake_waiters();
+        wait::wake_waiters(Some(self.id));
         Ok(output)
     }
 }

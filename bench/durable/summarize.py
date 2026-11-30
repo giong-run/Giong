@@ -42,6 +42,8 @@ LABEL = {
     ("giong", "sqlite"): "giong-durable, SQLite (A)",
     ("giong", "pg"): "giong-durable, PostgreSQL (B)",
     ("giong", "pg-fold"): "giong-durable, PostgreSQL, start and finish folded (B')",
+    ("giong", "pg-notify"): "giong-durable, PostgreSQL (B), notifying finishes",
+    ("giong", "pg-fold-notify"): "giong-durable, PostgreSQL (B'), notifying finishes",
     ("restate", "restate-1.8.1"): "Restate 1.8.1 (TS SDK)",
     ("dbos-ts", "dbos-sdk-5.7.0"): "DBOS 5.7.0 (TypeScript)",
     ("dbos", "dbos-3.7.0"): "DBOS 3.7.0 (Python)",

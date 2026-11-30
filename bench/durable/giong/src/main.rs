@@ -14,6 +14,8 @@
 //! `sqlite` journals into one SQLite file per worker (a `tx` step's record is
 //! a separate SQLite commit after the PostgreSQL one), `pg` journals into
 //! PostgreSQL (a `tx` step's record commits in the step's own transaction),
+//! `pg-notify` and `pg-fold-notify` are `pg` and `pg-fold` with
+//! `PgJournal::with_notifications`: each finish also sends a `pg_notify`.
 //! `pg-fold` also folds the start and finish records into the first and last
 //! steps' transactions (`tx` steps only).
 
@@ -130,7 +132,7 @@ fn update<'t>(
 async fn workflow_pg_tx(d: &Durable<PgJournal>, a: &Args, id: u64) {
     // `pg-fold`: the start record rides in the first step's transaction and
     // the finish in the last one's (start_deferred + tx_finish).
-    let fold = a.journal == "pg-fold";
+    let fold = a.journal.starts_with("pg-fold");
     let mut run = if fold {
         d.start_deferred(id, &id)
     } else {
@@ -227,6 +229,10 @@ fn main() {
                     SqliteJournal::open(format!("{}/journal-{w}.db", a.dir)).unwrap(),
                 )),
                 "pg" | "pg-fold" => J::Pg(Durable::new(PgJournal::new(pool.clone()))),
+                // The same, notifying waiting workflows of each finish.
+                "pg-notify" | "pg-fold-notify" => J::Pg(Durable::new(
+                    PgJournal::new(pool.clone()).with_notifications(),
+                )),
                 other => panic!("unknown journal {other}"),
             });
             let lat = Rc::new(RefCell::new(Vec::<u32>::with_capacity(1 << 20)));

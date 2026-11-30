@@ -151,6 +151,19 @@ Bare-metal losses and caveats:
   which may be tuned for larger machines. DBOS runs with READ COMMITTED transactions (its
   default is SERIALIZABLE) to match giong. PostgreSQL 16 runs its defaults (fsync on,
   synchronous_commit on) plus `shared_buffers = 512MB`, `max_connections = 400`.
+- **Cross-process notifications cost about 10% on transactional steps when on**
+  (`--journal pg-notify` and `pg-fold-notify`, feature `listen`; same VM, 3 rounds,
+  medians, raw data in `results/notify-2026-11-30.jsonl`). Throughput, off -> on:
+
+  | steps | conc 1 | conc 8 | conc 64 |
+  |---|---|---|---|
+  | B' (tx steps, folded) | 260 -> 233 (-10.4%) | 1,618 -> 1,448 (-10.5%) | 2,645 -> 2,346 (-11.3%) |
+  | B (plain steps) | 395 -> 508 (noise) | 2,680 -> 2,509 (-6.4%) | 11,898 -> 11,661 (-2.0%) |
+
+  Finishes are notified in one extra transaction per worker turn (with
+  `synchronous_commit = off`), not inside the finishing transaction: notifying inside it
+  cost 45% at conc 64, because PostgreSQL serializes notifying commits on one lock. Off
+  (the default), nothing changes.
 - **Features are not equal**: Restate and DBOS are complete products (multi-node, queues,
   UIs, versioning). giong-durable has duplicate-start and concurrent-execution checks,
   retention (`compact`, `forget`), crash injection tests and version points
@@ -169,7 +182,7 @@ python3 bench/durable/summarize.py                # results/summary.md
 
 | File | What |
 |---|---|
-| `giong/` | the giong side (`--journal none|sqlite|pg|pg-fold`, `--steps plain|tx`, `--nsteps`, `--conc`) |
+| `giong/` | the giong side (`--journal none|sqlite|pg|pg-fold|pg-notify|pg-fold-notify`, `--steps plain|tx`, `--nsteps`, `--conc`) |
 | `restate/` | the Restate service (TypeScript SDK, `ctx.run` per step), `restate.toml`, an undici load generator |
 | `dbos/` | the DBOS Python workflow (`@DBOS.step`, datasource transactions), driven in-process |
 | `dbos-ts/` | the same on DBOS Transact for TypeScript |

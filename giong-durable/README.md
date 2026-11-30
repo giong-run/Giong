@@ -122,12 +122,25 @@ durable.send(order_id, "approval", &true, Some(&webhook_delivery_id)).await?;
   step, keyed with that step, so a workflow that runs the step again does not send twice.
 - Receivers in the same process, on any worker, wake as soon as a message is stored.
   Messages stored by other processes are found at the next poll: once a second by default,
-  `Durable::with_poll` to change it; each poll is one query per waiting workflow.
+  `Durable::with_poll` to change it; each poll is one query per waiting workflow. With
+  PostgreSQL, the `listen` feature removes the wait (below).
 - `Run::start_child(id, input)` starts another workflow as a step and returns its `Run`
   to run, or `None` when an earlier execution started it already (it is then finished, or
   `Durable::recover` hands it back). `Run::join(child, timeout)` waits for its output with
   a recorded deadline, then records the output (or its absence) as a step. Workflows
   finishing in the same process wake the parent at once.
+- Across processes, with PostgreSQL (feature `listen`): journals built with
+  `PgJournal::new(pool).with_notifications()` send a `pg_notify` on the `giong_durable`
+  channel, with the workflow's id, for every message they store and every finish they
+  record, in the same statement. `PgJournal::listener()`, spawned once per process, listens
+  on its own connection and wakes only the workflows waiting on the id it hears, on every
+  worker; when its connection is opened again (notifications may have been lost), it wakes
+  every waiting workflow, which looks again. With a listener running, the poll only covers
+  that case and can be set much longer. Off by default, notifications cost nothing. On,
+  they cost about 10% of throughput on transactional steps (B') at conc 1, 8 and 64, and
+  2-6% on plain steps at conc 8 and 64 (4-vCPU VM, `bench/durable/README.md`): finishes
+  are notified a batch per worker turn, because notifying inside each finishing
+  transaction cost 45% at conc 64 (PostgreSQL serializes notifying commits).
 - Messages live in the journal's database (`messages` in the SQLite file,
   `giong_durable_messages` in PostgreSQL) and are deleted with their workflow by
   `compact` and `forget`.
@@ -186,8 +199,8 @@ clock (`at`, milliseconds) and indexes finish records by it.
 - Deadlines follow the wall clock: setting it back lengthens every wait by as much.
 - A message is stored in the journal it is sent through. With SQLite (one file per worker),
   send through the worker that runs the receiving workflow; with PostgreSQL, any worker.
-- Messages and finished children from other processes are found at the waiting
-  workflow's next poll, not at once: giong-postgres has no `LISTEN`/`NOTIFY` yet.
+- Without the `listen` feature (and always with SQLite), messages and finished children
+  from other processes are found at the waiting workflow's next poll, not at once.
 - Steps are explicit: `run.step`, `run.tx_step`, `run.http`. There is no journaling below
   the step level, for the reason given under "Why requests".
 - The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first with a current

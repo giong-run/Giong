@@ -6,6 +6,7 @@
 //! own transaction instead, so the step's writes and its record commit or
 //! roll back together and the step never runs twice.
 
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
@@ -24,6 +25,11 @@ pub const TABLE: &str = "giong_durable_journal";
 /// The table messages for workflows wait in.
 pub const MESSAGES: &str = "giong_durable_messages";
 
+/// The channel a journal [`with_notifications`](PgJournal::with_notifications)
+/// notifies, with the workflow's id as the payload, when a message for a
+/// workflow is stored or a workflow finishes.
+pub const CHANNEL: &str = "giong_durable";
+
 /// A journal in a PostgreSQL table, written through one worker's pool.
 pub struct PgJournal {
     gc: Rc<GroupCommit<Writer>>,
@@ -31,6 +37,67 @@ pub struct PgJournal {
 
 struct Writer {
     pool: Pool,
+    /// Set by `with_notifications`: tells [`CHANNEL`] of finishes.
+    notifier: RefCell<Option<Rc<Notifier>>>,
+}
+
+/// Tells [`CHANNEL`] which workflows finished, a batch per worker turn, the
+/// way the group commit writes records: one `pg_notify` statement for the
+/// finishes of one turn, outside any transaction, so that the transactions
+/// that finish workflows do not queue on the lock PostgreSQL takes for
+/// notifying commits. Nothing waits for it: a notification is a hint, and a
+/// lost one costs a waiting workflow its poll interval.
+struct Notifier {
+    pool: Pool,
+    pending: RefCell<Vec<WorkflowId>>,
+    flushing: Cell<bool>,
+}
+
+impl Notifier {
+    fn finished(self: &Rc<Self>, workflow: WorkflowId) {
+        self.pending.borrow_mut().push(workflow);
+        if !self.flushing.replace(true) {
+            giong::spawn(notify_finishes(self.clone()));
+        }
+    }
+}
+
+/// The most bytes of workflow ids one notification carries (PostgreSQL's
+/// limit is 8000).
+const PAYLOAD: usize = 7900;
+
+async fn notify_finishes(n: Rc<Notifier>) {
+    loop {
+        giong::yield_now().await;
+        let ids = std::mem::take(&mut *n.pending.borrow_mut());
+        if ids.is_empty() {
+            n.flushing.set(false);
+            return;
+        }
+        let mut payload = String::new();
+        let mut payloads = Vec::new();
+        for id in ids {
+            if payload.len() + 21 > PAYLOAD {
+                payloads.push(std::mem::take(&mut payload));
+            }
+            if !payload.is_empty() {
+                payload.push(',');
+            }
+            let _ = write!(payload, "{id}");
+        }
+        payloads.push(payload);
+        // One round trip, and no WAL flush to wait for: a notification is a
+        // hint, so its transaction need not be durable. The payloads are
+        // digits and commas, safe in a literal.
+        let mut sql = String::from("BEGIN; SET LOCAL synchronous_commit = off;");
+        for p in &payloads {
+            let _ = write!(sql, " SELECT pg_notify('{CHANNEL}', '{p}');");
+        }
+        sql.push_str(" COMMIT");
+        // If it is lost, waiting workflows find the finishes at their next
+        // poll.
+        let _ = n.pool.batch_execute(&sql).await;
+    }
 }
 
 impl PgJournal {
@@ -70,7 +137,79 @@ impl PgJournal {
     /// A journal written through `pool` (this worker's pool).
     pub fn new(pool: Pool) -> Self {
         PgJournal {
-            gc: GroupCommit::new(Writer { pool }),
+            gc: GroupCommit::new(Writer {
+                pool,
+                notifier: RefCell::new(None),
+            }),
+        }
+    }
+
+    /// Makes this journal notify [`CHANNEL`] when it stores a message for a
+    /// workflow or records a workflow's finish, with the workflow's id as
+    /// the payload, so that [`listener`](Self::listener)s in other processes
+    /// wake the workflows waiting on it in [`Run::recv`] and [`Run::join`]
+    /// at once instead of at their next poll.
+    ///
+    /// Costs nothing when off (the default). When on, a message is stored
+    /// with its notification in one statement, and finishes are notified a
+    /// batch per worker turn: one more statement, outside any transaction,
+    /// that nothing waits for (a comma-separated list of ids, up to 7,900
+    /// bytes per notification). Measured on a 4-vCPU VM, that costs about
+    /// 10% of throughput on transactional steps and 2-6% on plain steps
+    /// (`bench/durable/README.md`); notifying inside each finishing
+    /// transaction instead cost 45% at 64 concurrent workflows, because
+    /// PostgreSQL serializes notifying commits on one lock.
+    #[cfg(feature = "listen")]
+    pub fn with_notifications(self) -> Self {
+        let pool = self.pool().clone();
+        *self.gc.backend().notifier.borrow_mut() = Some(Rc::new(Notifier {
+            pool,
+            pending: RefCell::new(Vec::new()),
+            flushing: Cell::new(false),
+        }));
+        self
+    }
+
+    /// Listens to [`CHANNEL`] on a connection of its own and wakes the
+    /// workflows of this process waiting for the workflow each notification
+    /// names; when notifications may have been missed (the connection was
+    /// opened again), wakes every waiting workflow, so each looks again.
+    /// One per process is enough: it wakes waiting workflows on every
+    /// worker.
+    ///
+    /// Spawn it, and keep it running; it ends only with an error that is
+    /// not transient. Journals that store messages or finish workflows
+    /// waited on in another process need
+    /// [`with_notifications`](Self::with_notifications). With a listener
+    /// running, [`Durable::with_poll`](crate::Durable::with_poll) can be
+    /// set much longer: it only covers what a lost connection hides.
+    ///
+    /// Cancel safe: dropping it closes its connection.
+    #[cfg(feature = "listen")]
+    pub fn listener(&self) -> impl Future<Output = Error> + 'static {
+        use giong_postgres::ErrorKind;
+        let pool = self.pool().clone();
+        async move {
+            let mut listener = match pool.listen(CHANNEL).await {
+                Ok(l) => l,
+                Err(e) => return Error::journal(e),
+            };
+            // What was stored before the listener started is looked at again.
+            crate::wait::wake_waiters(None);
+            loop {
+                match listener.recv().await {
+                    Ok(n) => {
+                        for id in n.payload().split(',') {
+                            crate::wait::wake_waiters(id.parse().ok());
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotificationsMissed => {
+                        crate::wait::wake_waiters(None)
+                    }
+                    Err(e) if e.is_transient() => {}
+                    Err(e) => return Error::journal(e),
+                }
+            }
         }
     }
 
@@ -115,14 +254,22 @@ impl Backend for Writer {
             tx.commit().await.map_err(Error::journal)?;
         }
         written_keys.sort_unstable();
-        Ok(batch
+        let written: Vec<bool> = batch
             .iter()
             .map(|e| {
                 written_keys
                     .binary_search(&(e.workflow as i64, e.seq as i32))
                     .is_ok()
             })
-            .collect())
+            .collect();
+        if let Some(n) = &*self.notifier.borrow() {
+            for (e, w) in batch.iter().zip(&written) {
+                if *w && e.kind == Kind::Finish {
+                    n.finished(e.workflow);
+                }
+            }
+        }
+        Ok(written)
     }
 }
 
@@ -187,14 +334,20 @@ impl Journal for PgJournal {
     }
 
     async fn send(&self, m: Message) -> Result<(), Error> {
-        self.pool()
-            .execute(
-                &format!(
-                    "INSERT INTO {MESSAGES} (workflow, topic, key, data) VALUES ($1, $2, $3, $4) \
-                     ON CONFLICT (key) DO NOTHING"
-                ),
-                &[&(m.workflow as i64), &m.topic, &m.key, &m.data],
+        let insert = format!(
+            "INSERT INTO {MESSAGES} (workflow, topic, key, data) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (key) DO NOTHING"
+        );
+        let sql = if self.gc.backend().notifier.borrow().is_some() {
+            format!(
+                "WITH m AS ({insert} RETURNING workflow) \
+                 SELECT pg_notify('{CHANNEL}', workflow::text) FROM m"
             )
+        } else {
+            insert
+        };
+        self.pool()
+            .execute(&sql, &[&(m.workflow as i64), &m.topic, &m.key, &m.data])
             .await
             .map(|_| ())
             .map_err(Error::journal)
@@ -433,6 +586,10 @@ impl Run<PgJournal> {
             });
         }
         let cols = int_cols(&rows);
+        // A finish is notified after the commit, in the worker's batch, not
+        // inside this transaction: notifying transactions queue on one lock
+        // in PostgreSQL, which cost 45% of throughput at 64 concurrent
+        // workflows when each finishing transaction notified.
         if let Err(e) = tx
             .commit_after(insert_sql(rows.len(), false), &params(&cols, &rows))
             .await
@@ -447,7 +604,10 @@ impl Run<PgJournal> {
         self.unstarted = false;
         self.next += 1;
         if finish {
-            crate::wait::wake_waiters();
+            if let Some(n) = &*self.journal.gc.backend().notifier.borrow() {
+                n.finished(self.id);
+            }
+            crate::wait::wake_waiters(Some(self.id));
         }
         Ok(value)
     }

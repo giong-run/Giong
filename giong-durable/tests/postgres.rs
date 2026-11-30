@@ -435,3 +435,73 @@ fn a_child_finished_by_tx_finish_wakes_its_parent() {
         assert_eq!(task.await.unwrap(), 9);
     });
 }
+
+/// Another process's journal, simulated: it stores and finishes through the
+/// journal alone, so nothing in this process wakes the waiting workflows,
+/// and only the listener's notifications can.
+#[cfg(feature = "listen")]
+#[test]
+fn notifications_wake_workflows_waiting_on_another_process() {
+    use giong_durable::{Entry, Kind, Message, Value};
+    use std::time::Duration;
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_listen").await;
+        let other = Durable::new(PgJournal::new(p.clone()).with_notifications());
+        let d = Durable::new(PgJournal::new(p.clone())).with_poll(Duration::from_secs(3600));
+        let listener = giong::spawn(d.journal().listener());
+        let mut child = other.start(2, &()).await.unwrap();
+        child.step("work", || async { 7u64 }).await.unwrap();
+        let mut run = d.start(1, &()).await.unwrap();
+
+        let sender = giong::spawn(async move {
+            giong::time::sleep(Duration::from_millis(50)).await;
+            other
+                .journal()
+                .send(Message {
+                    workflow: 1,
+                    topic: "go".into(),
+                    key: None,
+                    data: {
+                        let mut v = Vec::new();
+                        5u64.encode(&mut v);
+                        v
+                    },
+                })
+                .await
+                .unwrap();
+            giong::time::sleep(Duration::from_millis(50)).await;
+            let mut out = Vec::new();
+            9u64.encode(&mut out);
+            other
+                .journal()
+                .append(Entry {
+                    workflow: 2,
+                    seq: 2,
+                    kind: Kind::Finish,
+                    name: 0,
+                    data: out,
+                })
+                .await
+                .unwrap();
+        });
+        let got: Option<u64> = giong::time::timeout(
+            Duration::from_secs(60),
+            run.recv("go", Duration::from_secs(3600)),
+        )
+        .await
+        .expect("woken by the notification")
+        .unwrap();
+        assert_eq!(got, Some(5));
+        let out: Option<u64> = giong::time::timeout(
+            Duration::from_secs(60),
+            run.join(2, Duration::from_secs(3600)),
+        )
+        .await
+        .expect("woken by the notification")
+        .unwrap();
+        assert_eq!(out, Some(9));
+        sender.await.unwrap();
+        drop(listener);
+    });
+}
