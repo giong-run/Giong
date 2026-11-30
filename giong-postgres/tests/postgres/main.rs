@@ -7,6 +7,8 @@ mod auth;
 mod client;
 #[cfg(feature = "unstable-grants")]
 mod grants;
+#[cfg(feature = "listen")]
+mod listen;
 mod pgbouncer;
 mod pool;
 mod server;

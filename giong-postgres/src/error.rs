@@ -77,11 +77,17 @@ pub enum ErrorKind {
     /// [`Pool`](crate::Pool) shares between tasks. The message says what to
     /// use instead.
     Statement,
+    /// A `Listener` may have missed notifications: its
+    /// connection closed and a new one now listens, or more notifications
+    /// waited than it keeps. Not a failure: read the state the notifications
+    /// report on again, then call `recv` again. Only with the `listen`
+    /// feature.
+    NotificationsMissed,
 }
 
 impl ErrorKind {
     /// The giong error code for errors of this kind, `GIONG-E3001` to
-    /// `GIONG-E3011`.
+    /// `GIONG-E3012`.
     pub fn giong_code(self) -> Code {
         match self {
             ErrorKind::Config => Code::PostgresConfig,
@@ -95,6 +101,7 @@ impl ErrorKind {
             ErrorKind::PoolTimeout => Code::PostgresPoolTimeout,
             ErrorKind::Protocol => Code::PostgresProtocol,
             ErrorKind::Statement => Code::PostgresStatement,
+            ErrorKind::NotificationsMissed => Code::PostgresNotificationsMissed,
         }
     }
 }
@@ -240,7 +247,8 @@ impl Error {
     /// transaction that failed with `40001` or `40P01` is retried from its
     /// start, not from the failed statement. A statement stopped by the
     /// statement timeout (`57014`) is not counted: it would most likely run
-    /// as long again.
+    /// as long again. Nor is [`NotificationsMissed`](ErrorKind::NotificationsMissed):
+    /// it asks for the state to be read again, which a retry loop would skip.
     pub fn is_transient(&self) -> bool {
         match self.0.kind {
             ErrorKind::Connect | ErrorKind::Closed | ErrorKind::PoolTimeout => true,
@@ -545,6 +553,7 @@ mod tests {
             ErrorKind::Auth,
             ErrorKind::Type,
             ErrorKind::Statement,
+            ErrorKind::NotificationsMissed,
         ] {
             assert!(!Error::new(kind, "x").is_transient(), "{kind:?}");
         }
@@ -565,6 +574,7 @@ mod tests {
             ErrorKind::PoolTimeout,
             ErrorKind::Protocol,
             ErrorKind::Statement,
+            ErrorKind::NotificationsMissed,
         ];
         let codes: std::collections::HashSet<_> = kinds.iter().map(|k| k.giong_code()).collect();
         assert_eq!(codes.len(), kinds.len());

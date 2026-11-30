@@ -2152,24 +2152,59 @@ The server sent something that is not the PostgreSQL protocol, or that giong-pos
 "#),
     (3011, r#"# GIONG-E3011: statement refused before sending
 
-Raised by giong-postgres, `Pool::query`, `Pool::query_one`, `Pool::query_opt`, `Pool::execute` and `Pool::batch_execute`. In code: `giong::error::Code::PostgresStatement`.
+Raised by giong-postgres, `Pool::query`, `Pool::query_one`, `Pool::query_opt`, `Pool::execute` and `Pool::batch_execute`; and by `Pool::listen`, `Listener::listen` and `Listener::unlisten` (the `listen` feature) for a channel name PostgreSQL would change. In code: `giong::error::Code::PostgresStatement`.
 
 ## What happened
 
 The statement was refused before anything was sent. The pool's own methods run statements on connections that several tasks share at once, and this statement would have reached the other tasks:
 
 - It controls a transaction (`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE TRANSACTION`): a transaction begun there would take in the statements of the other tasks, and a `COMMIT` there commits nothing of yours. `batch_execute` accepts these, see below.
-- It changes the session (`SET` without `LOCAL`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `RESET`, `DISCARD`, `LISTEN`, `UNLISTEN`, `PREPARE`, `DEALLOCATE`, `DECLARE`, `LOAD`, `CREATE TEMP TABLE` and the other temporary objects): every statement of every task that runs on the connection afterwards would see the change.
+- It changes the session (`SET` without `LOCAL`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `RESET`, `DISCARD`, `LISTEN` (use `Pool::listen`, with the `listen` feature), `UNLISTEN`, `PREPARE`, `DEALLOCATE`, `DECLARE`, `LOAD`, `CREATE TEMP TABLE` and the other temporary objects): every statement of every task that runs on the connection afterwards would see the change.
 - It is `COPY ... FROM STDIN`, which giong-postgres does not support yet and which would close the shared connection, failing the statements of the other tasks.
 
 Statements are recognised by their first words, outside comments and quoted text. Functions that change the session (`set_config(.., false)`, `pg_advisory_lock`) cannot be recognised this way and are not refused, but belong on a connection from `Pool::get` all the same.
 
+A channel name given to `Pool::listen`, `Listener::listen` or `Listener::unlisten` is refused, with nothing sent, when it is empty, longer than 63 bytes (PostgreSQL cuts identifiers there, and the notifications would name another channel) or contains a NUL byte.
+
 ## How to fix it
 
+- For a channel name, use 1 to 63 bytes without NUL: the same name `NOTIFY` or `pg_notify` sends to. It is taken as it is (quoted), so `Jobs` and `jobs` are two channels.
 - Take a connection for the task with `Pool::get`. Run a transaction on it with `transaction()`: dropping the transaction without `commit` rolls it back. Session settings made on it last until it goes back to the pool, where the session is reset.
 - For a setting every connection should have (`search_path`, `TimeZone`...), use `Config::param`; it survives the reset.
 - For a setting that should last one transaction, use `SET LOCAL` inside it.
 - A whole transaction in one string (`BEGIN; ...; COMMIT`) can go through `Pool::batch_execute`; if it leaves a transaction open, the connection is closed and everything since `BEGIN` is rolled back (GIONG-E3008).
+
+[All error codes](README.md)
+"#),
+    (3012, r#"# GIONG-E3012: PostgreSQL notifications may have been missed
+
+Raised by giong-postgres, `Listener::recv` (the `listen` feature). In code: `giong::error::Code::PostgresNotificationsMissed`. Its `ErrorKind` is `NotificationsMissed`.
+
+## What happened
+
+A `Listener` (made by `Pool::listen`) may have missed notifications sent to its channels. This is not a failure: the listener works, and the next `recv` returns the next notification. It happens in two cases, which the message tells apart:
+
+- **Its connection closed and a new one was opened.** The server restarted, the network failed, or an administrator ended the session (the message says why). `recv` returned the notifications already received, opened a new connection with the same configuration and listened to the same channels on it. PostgreSQL does not keep notifications for a session that is gone, so those sent in between are lost. This error comes once the new connection listens, so nothing sent after it is missed.
+- **More notifications waited than the listener keeps.** Notifications wait in the listener until `recv` takes them, up to `Config::max_result_size` bytes (64 MiB by default). The one that would have gone beyond it threw away all those waiting; the ones received after it are kept.
+
+## How to fix it
+
+- Treat a notification as a hint that something changed, and keep what changed in tables. On this error, read the state the notifications report on again (the jobs still queued, the rows changed since a time), then call `recv` again:
+
+  ```rust
+  loop {
+      match listener.recv().await {
+          Ok(n) => handle(n),
+          Err(e) if e.kind() == ErrorKind::NotificationsMissed => recheck().await?,
+          Err(e) if e.is_transient() => log(e), // opening a new connection failed; recv tries again
+          Err(e) => return Err(e),
+      }
+  }
+  ```
+
+- `is_transient()` is false for this error on purpose: a loop that retries transient errors would skip the re-check.
+- If it comes from notifications waiting, call `recv` more often (hand slow work to another task), or raise `Config::max_result_size` on the pool's `Config`.
+- If it comes from the connection closing often, look at what closes it: the server's log, an idle timeout in a proxy or load balancer in between (the client sends TCP keepalives), or `idle_session_timeout` on the server.
 
 [All error codes](README.md)
 "#),

@@ -40,10 +40,13 @@
 //! * **Limits everywhere**, all finite and documented on [`Config`]: connect
 //!   timeout, statement timeout (enforced by the server), result size,
 //!   statement cache, pool wait.
+//! * **`LISTEN`/`NOTIFY`**, with the `listen` feature: `Pool::listen` gives a
+//!   `Listener` on a connection of its own, which opens again by itself and
+//!   says when notifications may have been missed.
 //!
 //! ## What it does not do (yet)
 //!
-//! `COPY`, `LISTEN`/`NOTIFY`, streaming rows one at a time, arrays and other
+//! `COPY`, streaming rows one at a time, arrays and other
 //! types beyond those listed in [`types`] (read them as strings), channel
 //! binding (`SCRAM-SHA-256-PLUS`), several hosts with failover, and SASLprep
 //! normalization of non-ASCII passwords.
@@ -62,6 +65,8 @@ mod fuzz_tests;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzzing;
+#[cfg(feature = "listen")]
+mod listen;
 mod pool;
 mod protocol;
 mod row;
@@ -75,6 +80,8 @@ pub mod types;
 pub use client::{CancelToken, Client, Transaction};
 pub use config::{AuthMethod, Config, Tls};
 pub use error::{DbError, Error, ErrorKind};
+#[cfg(feature = "listen")]
+pub use listen::{Listener, Notification};
 pub use pool::{Pool, PoolStats, PooledClient};
 pub use row::{Column, Row, RowIndex};
 pub use types::{FromSql, ToSql, Type};

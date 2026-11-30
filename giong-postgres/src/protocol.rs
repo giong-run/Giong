@@ -340,6 +340,18 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Takes apart the body of a `NotificationResponse`: the process ID of the
+/// session that sent it, the channel and the payload.
+#[cfg(feature = "listen")]
+pub(crate) fn notification(body: &[u8]) -> Result<(i32, &str, &str), Error> {
+    let mut c = Cursor::new(body, "NotificationResponse");
+    let process_id = c.i32()?;
+    let channel = c.cstr()?;
+    let payload = c.cstr()?;
+    c.end()?;
+    Ok((process_id, channel, payload))
+}
+
 /// Takes apart one message: `tag` and its body (without the length).
 pub(crate) fn parse_backend(tag: u8, body: &[u8]) -> Result<Backend<'_>, Error> {
     use Backend::*;
