@@ -1,0 +1,83 @@
+Resident memory (RSS, MiB), median of 3 rounds; a fresh server per scenario.
+rate = steady RSS at 1000 req/s of GET /users; pk = peak (VmHWM). See bench/vs-stacks.sh.
+
+server            cold     warm   idle1k  idle10k     rate  rate pk   sat pk  sat req/s
+giong-web            -        -        -        -      3.8      3.9        -          -
+fastify              -        -        -        -     97.3     97.3        -          -
+bun                  -        -        -        -     36.0     37.6        -          -
+bun-hono             -        -        -        -     39.9     43.4        -          -
+deno                 -        -        -        -     44.7     44.7        -          -
+fastapi              -        -        -        -     54.0     54.0        -          -
+go-nethttp           -        -        -        -     14.7     14.9        -          -
+go-gin               -        -        -        -     18.2     18.3        -          -
+spring-boot          -        -        -        -    283.3    289.1        -          -
+
+How many times more memory than giong-web (from the medians):
+server            cold     warm   idle1k  idle10k     rate  rate pk   sat pk
+fastify              -        -        -        -    25.7x    25.1x        -
+bun                  -        -        -        -     9.5x     9.7x        -
+bun-hono             -        -        -        -    10.5x    11.2x        -
+deno                 -        -        -        -    11.8x    11.6x        -
+fastapi              -        -        -        -    14.3x    13.9x        -
+go-nethttp           -        -        -        -     3.9x     3.9x        -
+go-gin               -        -        -        -     4.8x     4.7x        -
+spring-boot          -        -        -        -    74.8x    74.7x        -
+
+Fixed rate (1000 req/s, 50 connections): req/s reached, success rate and latency in ms,
+median over rounds (p50 and p99.9 only where recorded), and the p99 range:
+  giong-web        1000 req/s  ok 1.0000  p99 1.41 (0.65-1.44)
+  fastify          1000 req/s  ok 1.0000  p99 1.56 (0.89-3.38)
+  bun              1000 req/s  ok 1.0000  p99 0.80 (0.76-1.29)
+  bun-hono         1000 req/s  ok 1.0000  p99 0.94 (0.88-1.17)
+  deno             1000 req/s  ok 1.0000  p99 0.55 (0.55-3.44)
+  fastapi           947 req/s  ok 1.0000  p99 92.88 (79.55-102.68)
+  go-nethttp       1000 req/s  ok 1.0000  p99 0.75 (0.68-0.90)
+  go-gin           1000 req/s  ok 1.0000  p99 0.82 (0.70-0.93)
+  spring-boot      1000 req/s  ok 1.0000  p99 2.27 (1.79-2.65)
+
+Connections still open when counted, idle1k / idle10k (min over rounds):
+  giong-web     - / -
+  fastify       - / -
+  bun           - / -
+  bun-hono      - / -
+  deno          - / -
+  fastapi       - / -
+  go-nethttp    - / -
+  go-gin        - / -
+  spring-boot   - / -
+
+Range over rounds (min-max RSS MiB), warm / idle10k / rate:
+  giong-web     -   -   3.8-3.9
+  fastify       -   -   95.9-98.3
+  bun           -   -   35.7-36.7
+  bun-hono      -   -   39.7-40.1
+  deno          -   -   44.1-45.3
+  fastapi       -   -   53.8-54.0
+  go-nethttp    -   -   14.7-14.7
+  go-gin        -   -   18.2-18.3
+  spring-boot   -   -   278.0-319.6
+
+Deploy size (size.csv), MB:
+  giong-web     binary (stripped)                                               1.30
+  fastify       node binary                                                   150.35
+  fastify       node_modules (fastify only)                                     8.58
+  bun           bun binary                                                    107.39
+  bun-hono      bun binary                                                    107.39
+  bun-hono      node_modules (hono)                                             1.32
+  deno          deno binary                                                    95.60
+  fastapi       python install (/root/.local/share/uv/python/cpython-3.14.6-linux-x86_64-gnu)    105.37
+  fastapi       site-packages (fastapi + uvicorn[standard])                    38.76
+  go-nethttp    binary (-ldflags=-s -w)                                         6.70
+  go-gin        binary (-ldflags=-s -w)                                        15.02
+  spring-boot   JDK (/usr/lib/jvm/java-21-openjdk-amd64)                      299.41
+  spring-boot   fat jar                                                        20.17
+
+  giong-web     total      1.30 MB
+  fastify       total    158.93 MB  (122x)
+  bun           total    107.39 MB  (82x)
+  bun-hono      total    108.72 MB  (83x)
+  deno          total     95.60 MB  (73x)
+  fastapi       total    144.14 MB  (111x)
+  go-nethttp    total      6.70 MB  (5x)
+  go-gin        total     15.02 MB  (12x)
+  spring-boot   total    319.59 MB  (245x)

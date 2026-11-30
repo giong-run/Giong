@@ -173,7 +173,7 @@ hold() { # name conns -> "rss_kib pss_kib open_conns"
   echo "$rss $pss $open"
 }
 
-rate() { # -> "steady_rss_kib peak_kib pss_kib ok_rate p99_ms"
+rate() { # -> "steady_rss_kib peak_kib pss_kib rps ok_rate p99_ms p50_ms p999_ms"
   local json samples=() half steady peak pss
   json=$(mktemp)
   $LOAD oha --no-tui --output-format json -z "${RATE_SECS}s" -c 50 -q "$RATE" "$URL/users" >"$json" 2>/dev/null &
@@ -191,8 +191,9 @@ import json, sys
 path, steady, peak, pss = sys.argv[1:]
 d = json.load(open(path))
 s = d["summary"]
-p99 = d["latencyPercentiles"]["p99"]
-print(steady, peak, pss, f"{s['requestsPerSec']:.0f}", f"{s['successRate']:.4f}", f"{(p99 or 0) * 1000:.2f}")
+lat = d["latencyPercentiles"]
+ms = lambda k: f"{(lat[k] or 0) * 1000:.2f}"
+print(steady, peak, pss, f"{s['requestsPerSec']:.0f}", f"{s['successRate']:.4f}", ms("p99"), ms("p50"), ms("p99.9"))
 EOF
   rm -f "$json"
 }
@@ -249,37 +250,37 @@ java_home=$(dirname "$(dirname "$(readlink -f "$JAVA")")")
 } >"$OUT/size.csv"
 rm -rf "$OUT"/.*.stripped "$fastify_mods"
 
-echo "server,scenario,round,rss_kib,pss_kib,peak_kib,conns,rps,ok,p99_ms" >"$CSV"
+echo "server,scenario,round,rss_kib,pss_kib,peak_kib,conns,rps,ok,p99_ms,p50_ms,p999_ms" >"$CSV"
 for round in $(seq 1 "$ROUNDS"); do
   for name in "${NAMES[@]}"; do
     for scenario in $SCENARIOS; do
       start_server "$name"
       if ! alive; then
         echo "$name did not start" >&2
-        echo "$name,$scenario,$round,nan,nan,,,,," >>"$CSV"
+        echo "$name,$scenario,$round,nan,nan,,,,,,," >>"$CSV"
         continue
       fi
       row=
       case $scenario in
-        cold) sleep 1; row="$(rss_kb "$SERVER_PID"),$(pss_kb "$SERVER_PID"),,,,," ;;
-        warm) warm_up; row="$(rss_kb "$SERVER_PID"),$(pss_kb "$SERVER_PID"),$(hwm_kb "$SERVER_PID"),,,," ;;
+        cold) sleep 1; row="$(rss_kb "$SERVER_PID"),$(pss_kb "$SERVER_PID"),,,,,,," ;;
+        warm) warm_up; row="$(rss_kb "$SERVER_PID"),$(pss_kb "$SERVER_PID"),$(hwm_kb "$SERVER_PID"),,,,,," ;;
         idle1k|idle10k)
           warm_up
           n=1000; [[ $scenario == idle10k ]] && n=10000
           read -r rss pss open < <(hold "$name" "$n")
-          row="$rss,$pss,$(hwm_kb "$SERVER_PID"),$open,,," ;;
+          row="$rss,$pss,$(hwm_kb "$SERVER_PID"),$open,,,,," ;;
         rate)
           warm_up
-          read -r steady peak pss rps ok p99 < <(rate)
-          row="$steady,$pss,$peak,,$rps,$ok,$p99" ;;
+          read -r steady peak pss rps ok p99 p50 p999 < <(rate)
+          row="$steady,$pss,$peak,,$rps,$ok,$p99,$p50,$p999" ;;
         saturate)
           warm_up
           read -r peak rps < <(saturate)
-          row="$(rss_kb "$SERVER_PID"),$(pss_kb "$SERVER_PID"),$peak,,$rps,," ;;
+          row="$(rss_kb "$SERVER_PID"),$(pss_kb "$SERVER_PID"),$peak,,$rps,,,," ;;
       esac
       if ! alive; then
         echo "$name exited during $scenario" >&2
-        row="nan,nan,,,,,"
+        row="nan,nan,,,,,,,"
       fi
       stop_server "$name"
       echo "$name,$scenario,$round,$row" >>"$CSV"
