@@ -29,6 +29,11 @@
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-maven-plugin</artifactId>
       </plugin>
+      <!-- `mvn -Pnative native:compile` with GraalVM: target/bench-spring, a native image. -->
+      <plugin>
+        <groupId>org.graalvm.buildtools</groupId>
+        <artifactId>native-maven-plugin</artifactId>
+      </plugin>
     </plugins>
   </build>
 </project>

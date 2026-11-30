@@ -35,6 +35,12 @@
 #   go-nethttp    Go net/http (ServeMux patterns)
 #   go-gin        Gin
 #   spring-boot   Spring Boot (Spring MVC on Tomcat), default JVM settings
+#   spring-boot-xmx256m   the same jar with -Xmx256m: the JVM sizes its heap
+#                 from the machine's RAM by default (a quarter of it); 256 MiB
+#                 is the smallest power of two that held 10,000 connections
+#                 here without an OutOfMemoryError (128 MiB did not)
+#   spring-native the same app as a GraalVM native image (GRAALVM_HOME,
+#                 `mvn -Pnative native:compile`), default settings
 #
 # Every server is pinned to CPUs 0-1 and the load generators to CPUs 2-3.
 # Go's runtime and the JVM size their thread pools from those two CPUs; the
@@ -42,7 +48,8 @@
 #
 # Requires: cargo, wrk, oha, ss, python3, `ulimit -n` >= 10100, and the
 # stacks: NODE, BUN, DENO, GO (with GOTOOLCHAIN if set), PYTHON (an
-# interpreter for the FastAPI venv, built with uv), JAVA and mvn.
+# interpreter for the FastAPI venv, built with uv), JAVA and mvn, and
+# GRAALVM_HOME for spring-native.
 # Results: bench/results/vs-stacks/ (or $OUT).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -58,7 +65,7 @@ RATE=${RATE:-2000}
 RATE_SECS=${RATE_SECS:-30}
 SCENARIOS=${SCENARIOS:-cold warm idle1k idle10k rate saturate}
 OUT=${OUT:-results/vs-stacks}
-read -r -a NAMES <<<"${SERVERS:-giong-web fastify bun bun-hono deno fastapi go-nethttp go-gin spring-boot}"
+read -r -a NAMES <<<"${SERVERS:-giong-web fastify bun bun-hono deno fastapi go-nethttp go-gin spring-boot spring-boot-xmx256m spring-native}"
 mkdir -p "$OUT"
 CSV="$OUT/raw.csv"
 S=vs-stacks
@@ -75,6 +82,9 @@ echo "building..." >&2
 (cd $S/bun && "$BUN" install --frozen-lockfile --silent)
 (cd $S/python && uv venv -q --allow-existing -p "$PYTHON" .venv && uv pip install -q -r requirements.txt --python .venv/bin/python)
 (cd $S/go && "$GO" build -ldflags="-s -w" -o bin/nethttp ./nethttp && "$GO" build -ldflags="-s -w" -o bin/gin ./gin)
+if [[ " ${NAMES[*]} " == *" spring-native "* ]]; then
+  (cd $S/java && JAVA_HOME="$GRAALVM_HOME" PATH="$GRAALVM_HOME/bin:$PATH" mvn -q -B -Pnative native:compile -DskipTests)
+fi
 (cd $S/java && mvn -q -B package -DskipTests)
 "$DENO" cache -q $S/deno/server.ts
 # The container's JAVA_TOOL_OPTIONS / _JAVA_OPTIONS (proxy, disabled
@@ -91,9 +101,12 @@ declare -A CMD=(
   [go-nethttp]="env PORT=3041 taskset -c 0-1 $S/go/bin/nethttp"
   [go-gin]="env PORT=3042 taskset -c 0-1 $S/go/bin/gin"
   [spring-boot]="$JVM PORT=3081 taskset -c 0-1 $JAVA -jar $S/java/target/bench-spring.jar"
+  [spring-boot-xmx256m]="$JVM PORT=3082 taskset -c 0-1 $JAVA -Xmx256m -jar $S/java/target/bench-spring.jar"
+  [spring-native]="env PORT=3083 taskset -c 0-1 $S/java/target/bench-spring"
 )
 declare -A PORT=([giong-web]=3011 [fastify]=3022 [bun]=3051 [bun-hono]=3052 [deno]=3061
-  [fastapi]=3031 [go-nethttp]=3041 [go-gin]=3042 [spring-boot]=3081)
+  [fastapi]=3031 [go-nethttp]=3041 [go-gin]=3042 [spring-boot]=3081 [spring-boot-xmx256m]=3082
+  [spring-native]=3083)
 LOAD="taskset -c 2-3"
 
 pids() { # root pid -> the pid and its children
@@ -219,6 +232,7 @@ saturate() { # -> "peak_kib rps"
   echo "python: $($S/python/.venv/bin/python -V), $($S/python/.venv/bin/python -c 'import fastapi, uvicorn; print("fastapi", fastapi.__version__, "uvicorn", uvicorn.__version__)')"
   echo "go: $($GO version), $(awk '/gin-gonic\/gin / {print "gin", $NF}' $S/go/go.mod)"
   echo "java: $($JVM $JAVA -version 2>&1 | head -1), spring boot $(sed -n 's:.*<version>\(.*\)</version>.*:\1:p' $S/java/pom.xml | head -1)"
+  [[ -n ${GRAALVM_HOME:-} ]] && echo "graalvm: $($JVM "$GRAALVM_HOME/bin/native-image" --version 2>&1 | head -1)"
   echo "wrk: $(wrk -v 2>&1 | head -1)"
   echo "oha: $(oha --version)"
 } >"$OUT/machine.txt"
@@ -247,6 +261,10 @@ java_home=$(dirname "$(dirname "$(readlink -f "$JAVA")")")
   echo "go-gin,binary (-ldflags=-s -w),$(stat -c %s $S/go/bin/gin)"
   echo "spring-boot,JDK ($java_home),$(du -sb "$java_home" | cut -f1)"
   echo "spring-boot,fat jar,$(stat -c %s $S/java/target/bench-spring.jar)"
+  if [[ -x $S/java/target/bench-spring ]]; then
+    echo "spring-native,native image (as built),$(stat -c %s $S/java/target/bench-spring)"
+    echo "spring-native,JDK libraries shipped beside it,$(cat $S/java/target/*.so | wc -c)"
+  fi
 } >"$OUT/size.csv"
 rm -rf "$OUT"/.*.stripped "$fastify_mods"
 
