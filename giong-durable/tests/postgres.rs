@@ -386,7 +386,10 @@ fn messages_in_postgres_are_received_once_and_forgotten_with_their_workflow() {
 
         d.send(2, "approve", &3u64, None).await.unwrap();
         run.finish(()).await.unwrap();
-        let deleted = d.journal().forget(Duration::ZERO).await.unwrap();
+        // The journal's clock counts milliseconds: let the finish be older
+        // than the one asked for.
+        giong::time::sleep(Duration::from_millis(20)).await;
+        let deleted = d.journal().forget(Duration::from_millis(1)).await.unwrap();
         // Workflow 1's two messages, its start, six steps (a deadline and a
         // receive for each of three receives) and its finish.
         let left = p

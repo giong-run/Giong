@@ -225,7 +225,8 @@ fn forgetting_a_workflow_deletes_its_messages() {
         d.send(2, "t", &1u64, None).await.unwrap();
         let run = d.start(1, &()).await.unwrap();
         run.finish(()).await.unwrap();
-        let deleted = d.journal().forget(Duration::ZERO).await.unwrap();
+        giong::time::sleep(Duration::from_millis(20)).await;
+        let deleted = d.journal().forget(Duration::from_millis(1)).await.unwrap();
         assert_eq!(deleted, 3, "a start, a finish and a message");
         let left = d.journal().messages();
         assert_eq!(left.len(), 1);
