@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Receive bundles, and a leaner HTTP stack. The new `Builder::recv_bundles(true)` (off by
+default; io_uring on Linux 6.18 and newer with packed buffers) lets a stream receive take
+several pool buffers in one completion: one worker receiving 8 bulk streams moved 2.9 times as
+many bytes per second with 61% less CPU per GiB, 64 streams 2.4 times with 51% less, and one
+stream stayed level. Small messages pay for it (a TCP echo runs about 6% more instructions per
+round trip, an HTTP/1 request 3% more), so it is meant for services that receive in bulk.
+giong-http scans request and response heads eight bytes at a time: a browser's request (15
+headers, 767 bytes) takes a third fewer instructions to serve, and the client's HTTP/1.1
+requests 6% fewer. HTTP/2 connections wait for their deadlines on one alarm (3.0% fewer
+instructions per request and response, 88 bytes less per idle connection) and find their fixed
+header names when giong-http is compiled (about 2% fewer). The client remembers the route of
+its last request and parses URLs in one pass: its HTTP/1.1 requests take 3.8% fewer
+instructions, HTTPS 2.5% and HTTP/2 2.4%. Every head, header block and URL comes out the same
+as before. No API is removed or changed.
+
 ## [1.6.2] - 2026-11-29
 
 A QPACK security fix, zero-copy sends for QUIC and proxies, and per-request arenas. With a
