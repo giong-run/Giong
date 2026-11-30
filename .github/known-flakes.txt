@@ -7,3 +7,5 @@
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
 504 the_descriptor_count_is_flat_over_runtime_lives
+624 postgres::pg_journal_survives_random_kills
+625 sqlite::sqlite_journal_survives_random_kills
