@@ -199,6 +199,29 @@ data, giong-http, a four-worker/four-process run and every caveat:
   402.5 MiB at 2,000 req/s (72x by RSS; by PSS, which counts the shared node binary once,
   4.0 against 210.8).
 
+## Memory against other stacks
+
+[`bench/vs-stacks.sh`](../bench/vs-stacks.sh): the same API on the latest Bun, Deno, Python
+(FastAPI), Go (`net/http`, Gin) and Java (Spring Boot), each with its defaults, one giong
+worker, every server on the same two CPUs. RSS in MiB, median of three rounds; giong is
+1.6.3 plus the unreleased #583. Raw data and every caveat:
+[`bench/results/vs-stacks/`](../bench/results/vs-stacks/README.md).
+
+| Server | Warm | 10,000 idle conns | 2,000 req/s steady | Deploy size |
+|---|---:|---:|---:|---:|
+| **giong-web** | **3.7** | **15.3** | **3.9** | **1.3 MB** |
+| Bun | 38.4 | 41.1 | 38.6 | 107 MB |
+| Go `net/http` | 14.3 | 199.6 | 14.8 | 6.7 MB |
+| Deno | 46.7 | 205.0 | 47.4 | 96 MB |
+| Python, FastAPI | 55.4 | 162.3 | 56.0 (at 1,021 req/s, its maximum) | 144 MB |
+| Node + Fastify | 89.9 | 205.1 | 96.4 | 159 MB |
+| Java, Spring Boot | 274.7 | 385.8 | 283.4 | 320 MB |
+
+- **Bun holds an idle connection for less**: 0.28 KiB against giong's 1.19 KiB, so past
+  about 39,000 idle connections Bun would use less memory in total.
+- **Go is closest at rest** (3.8x) and ships the smallest binary after giong (5x); its
+  idle connections cost 19 KiB each.
+
 ## Where the time goes
 
 `bench/syscalls.sh`, `/json` and `/users`, 50 connections, one run:
@@ -800,7 +823,7 @@ not been measured.
 
 Reproduce with `bench/run.sh`, `bench/scale.sh`, `bench/workers.sh`, `bench/syscalls.sh`,
 `bench/tls.sh`, `bench/fs.sh`, `bench/core.sh`, `bench/postgres.sh`, `bench/mysql.sh`,
-`bench/redis.sh`, `bench/http-client.sh`, `bench/web.sh`, `bench/memory.sh`, `bench/vs-node.sh`, `bench/compat.sh`,
+`bench/redis.sh`, `bench/http-client.sh`, `bench/web.sh`, `bench/memory.sh`, `bench/vs-node.sh`, `bench/vs-stacks.sh`, `bench/compat.sh`,
 `bench/udp-echo.sh`, `bench/grpc.sh`, `bench/quic.sh`, `bench/db-path.sh`,
 `bench/tenants.sh` (as root, for its cgroup) and `bench/lab/lab.py`; two cores with
 `SERVER_CPU=2,3 LOAD_CPU=0,1 WRK_THREADS=2 CONNS=100 OUT=results/2core bench/run.sh 3`.
