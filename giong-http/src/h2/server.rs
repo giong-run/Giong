@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use giong::error::Code;
 use giong::observe::RequestTrace;
-use giong::time::sleep_until;
+use giong::time::{turn_clock, Alarm, Rang};
 
 use super::frame::{self, Head, Reason, PREFACE};
 use super::hpack::{Decoder, Encoder, Index, Known, TABLE_SIZE};
@@ -2649,8 +2649,10 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         // The bytes of the write in flight that count against the budget for
         // responses (`Session::take_out`).
         let mut writing = 0;
-        let mut timer = pin!(sleep_until(Instant::now() + cfg.idle_timeout));
-        let mut shutdown = pin!(giong::until_shutdown(std::future::pending::<()>()));
+        // One registration for the deadlines and the shutdown, armed from
+        // one wait to the next: a deadline that moves later is noted in its
+        // entry, where a `Sleep` reset left the wheel and joined it again.
+        let mut alarm = Alarm::new();
         let mut shutting_down = false;
         if false {
             // Names the type of the write future for `write`.
@@ -2728,7 +2730,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 let (out, counted) = s.take_out();
                 writing = counted;
                 write.set(Some(io.write_all(out)));
-                write_deadline = Some(Instant::now() + cfg.write_timeout);
+                write_deadline = Some(turn_clock() + cfg.write_timeout);
             }
             if s.finished() && write.is_none() {
                 break;
@@ -2762,10 +2764,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 .into_iter()
                 .flatten()
                 .min()
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-            if timer.deadline() != deadline {
-                timer.as_mut().get_mut().reset(deadline);
-            }
+                .unwrap_or_else(|| turn_clock() + Duration::from_secs(3600));
             let reading = !s.failed() && !s.paused() && !s.finished();
             let woke = poll_fn(|cx| {
                 if let Some(w) = write.as_mut().as_pin_mut() {
@@ -2783,13 +2782,16 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 if s.wakers.take(cx.waker(), &mut polls) {
                     return Poll::Ready(Wake::Streams);
                 }
-                if !shutting_down && shutdown.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Wake::Shutdown);
+                let rang = if shutting_down {
+                    alarm.poll_deadline(deadline, cx)
+                } else {
+                    alarm.poll_until(deadline, cx)
+                };
+                match rang {
+                    Poll::Ready(Rang::Shutdown) => Poll::Ready(Wake::Shutdown),
+                    Poll::Ready(Rang::Deadline) => Poll::Ready(Wake::Timer),
+                    Poll::Pending => Poll::Pending,
                 }
-                if timer.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Wake::Timer);
-                }
-                Poll::Pending
             })
             .await;
             match woke {
