@@ -400,3 +400,38 @@ fn messages_in_postgres_are_received_once_and_forgotten_with_their_workflow() {
         assert_eq!(deleted, 10);
     });
 }
+
+#[test]
+fn a_child_finished_by_tx_finish_wakes_its_parent() {
+    use std::time::Duration;
+    let Some(admin) = pool() else { return };
+    giong::block_on(async {
+        let p = fresh(&admin, "durable_child").await;
+        let d = Durable::new(PgJournal::new(p.clone())).with_poll(Duration::from_secs(3600));
+        let mut parent = d.start(1, &()).await.unwrap();
+        let child = parent.start_child(2, &1i32).await.unwrap().expect("new");
+        let task = giong::spawn(async move {
+            giong::time::sleep(Duration::from_millis(20)).await;
+            child
+                .tx_finish("reserve", |tx| {
+                    Box::pin(async move {
+                        let row = tx
+                            .query_one("UPDATE stock SET n = n - 1 WHERE sku = 1 RETURNING n", &[])
+                            .await?;
+                        row.get::<i32>(0).map(|n| n as u64)
+                    })
+                })
+                .await
+                .unwrap()
+        });
+        let left: Option<u64> = giong::time::timeout(
+            Duration::from_secs(60),
+            parent.join(2, Duration::from_secs(3600)),
+        )
+        .await
+        .expect("woken by the finish")
+        .unwrap();
+        assert_eq!(left, Some(9));
+        assert_eq!(task.await.unwrap(), 9);
+    });
+}

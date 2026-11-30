@@ -233,3 +233,70 @@ fn forgetting_a_workflow_deletes_its_messages() {
         assert_eq!(left[0].0.workflow, 2);
     });
 }
+
+async fn double(mut child: Run<MemoryJournal>) -> u64 {
+    let n: u64 = child.input().unwrap();
+    let v = child.step("double", || async move { n * 2 }).await.unwrap();
+    child.finish(v).await.unwrap()
+}
+
+#[test]
+fn a_parent_starts_a_child_and_joins_its_output() {
+    giong::block_on(async {
+        let d = Durable::new(MemoryJournal::default()).with_poll(Duration::from_secs(3600));
+        let mut parent = d.start(1, &()).await.unwrap();
+        let child = parent.start_child(2, &21u64).await.unwrap().expect("new");
+        // The child finishes on another task: the parent wakes at once,
+        // although its poll interval is an hour.
+        let task = giong::spawn(async move {
+            giong::time::sleep(Duration::from_millis(20)).await;
+            double(child).await
+        });
+        let out: Option<u64> = giong::time::timeout(
+            Duration::from_secs(60),
+            parent.join(2, Duration::from_secs(3600)),
+        )
+        .await
+        .expect("woken by the finish")
+        .unwrap();
+        assert_eq!(out, Some(42));
+        task.await.unwrap();
+
+        // Replayed: the child is not started again and the output comes
+        // from the journal.
+        drop(parent);
+        let d = crashed(&d);
+        let mut runs = d.recover().await.unwrap();
+        let mut parent = take(&mut runs, 1);
+        assert!(runs.is_empty(), "the child finished");
+        assert!(parent.start_child(2, &21u64).await.unwrap().is_none());
+        let out: Option<u64> = parent.join(2, Duration::from_secs(3600)).await.unwrap();
+        assert_eq!(out, Some(42));
+    });
+}
+
+#[test]
+fn a_child_started_before_a_crash_is_recovered_not_started_again() {
+    giong::block_on(async {
+        let d = Durable::new(MemoryJournal::default());
+        // The crash came after the child's start, before the parent's
+        // record of it.
+        let parent = d.start(1, &()).await.unwrap();
+        drop(d.start(2, &5u64).await.unwrap());
+        drop(parent);
+        let d = crashed(&d);
+        let mut runs = d.recover().await.unwrap();
+        let mut parent = take(&mut runs, 1);
+        let child = take(&mut runs, 2);
+        assert!(parent.start_child(2, &5u64).await.unwrap().is_none());
+        double(child).await;
+        let out: Option<u64> = parent.join(2, Duration::from_secs(60)).await.unwrap();
+        assert_eq!(out, Some(10));
+
+        // A child that does not finish in time gives None.
+        let mut other = d.start(3, &()).await.unwrap();
+        let _idle = other.start_child(4, &1u64).await.unwrap().expect("new");
+        let late: Option<u64> = other.join(4, Duration::from_millis(20)).await.unwrap();
+        assert_eq!(late, None);
+    });
+}

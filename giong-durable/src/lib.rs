@@ -493,6 +493,7 @@ impl<J: Journal> Run<J> {
                 data,
             })
             .await?;
+        wait::wake_waiters();
         Ok(output)
     }
 }

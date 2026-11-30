@@ -1,6 +1,7 @@
-//! Waiting inside a workflow: durable timers ([`Run::sleep`]) and messages
-//! ([`Durable::send`], [`Run::send`], [`Run::recv`]), and the count of
-//! workflows on each version of a change ([`Durable::versions`]).
+//! Waiting inside a workflow: durable timers ([`Run::sleep`]), messages
+//! ([`Durable::send`], [`Run::send`], [`Run::recv`]) and child workflows
+//! ([`Run::start_child`], [`Run::join`]), and the count of workflows on each
+//! version of a change ([`Durable::versions`]).
 //!
 //! A deadline is recorded as a step, in milliseconds of the wall clock, the
 //! first time a workflow reaches it: a workflow recovered after a crash
@@ -14,7 +15,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -58,16 +59,27 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Bumped after every message stored in this process.
+/// Bumped after every message stored and every workflow finished in this
+/// process.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// The tasks of this process waiting for a message, by registration.
+/// The tasks of this process waiting for a message or a child, by
+/// registration.
 static WAITERS: Mutex<Vec<(u64, Waker)>> = Mutex::new(Vec::new());
+/// How many entries `WAITERS` holds, read without the lock: a finish with
+/// nobody waiting costs one atomic increment and one load.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
 static NEXT_WAITER: AtomicU64 = AtomicU64::new(0);
 
-/// Wakes every task waiting in [`Run::recv`] in this process, on any worker:
-/// each looks in its journal again.
-fn wake_receivers() {
+/// Wakes every task waiting in [`Run::recv`] or [`Run::join`] in this
+/// process, on any worker: each looks in its journal again.
+pub(crate) fn wake_waiters() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
+    // A waiter counts itself before it reads the generation, and this reads
+    // the count after bumping the generation: either it sees the waiter, or
+    // the waiter sees the new generation.
+    if WAITING.load(Ordering::SeqCst) == 0 {
+        return;
+    }
     let wakers: Vec<Waker> = WAITERS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -79,8 +91,8 @@ fn wake_receivers() {
     }
 }
 
-/// Ready once a message has been stored in this process since `seen` was
-/// read from [`GENERATION`].
+/// Ready once a message has been stored or a workflow finished in this
+/// process since `seen` was read from [`GENERATION`].
 struct Stored {
     seen: u64,
     id: Option<u64>,
@@ -91,11 +103,6 @@ impl Future for Stored {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut waiters = WAITERS.lock().unwrap_or_else(|p| p.into_inner());
-        // Read under the lock: a send that bumps the generation after this
-        // finds the waker below.
-        if GENERATION.load(Ordering::SeqCst) != self.seen {
-            return Poll::Ready(());
-        }
         match self.id {
             Some(id) => {
                 if let Some((_, w)) = waiters.iter_mut().find(|(i, _)| *i == id) {
@@ -105,8 +112,13 @@ impl Future for Stored {
             None => {
                 let id = NEXT_WAITER.fetch_add(1, Ordering::Relaxed);
                 waiters.push((id, cx.waker().clone()));
+                WAITING.fetch_add(1, Ordering::SeqCst);
                 self.id = Some(id);
             }
+        }
+        // Read after registering (see `wake_waiters`).
+        if GENERATION.load(Ordering::SeqCst) != self.seen {
+            return Poll::Ready(());
         }
         Poll::Pending
     }
@@ -117,15 +129,66 @@ impl Drop for Stored {
         if let Some(id) = self.id {
             let mut waiters = WAITERS.lock().unwrap_or_else(|p| p.into_inner());
             waiters.retain(|(i, _)| *i != id);
+            WAITING.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+}
+
+/// Waits until `until` (wall-clock milliseconds) for `look` to find
+/// something, looking again whenever a message is stored or a workflow
+/// finishes in this process, and every `poll`.
+async fn wait_for<T, F, Fut>(until: u64, poll: Duration, mut look: F) -> Result<Option<T>, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<T>, Error>>,
+{
+    loop {
+        let seen = GENERATION.load(Ordering::SeqCst);
+        if let Some(found) = look().await? {
+            return Ok(Some(found));
+        }
+        let now = now_ms();
+        if now >= until {
+            return Ok(None);
+        }
+        let wait = Duration::from_millis(until - now).min(poll);
+        let _ = giong::time::timeout(wait, Stored { seen, id: None }).await;
     }
 }
 
 /// Stores `message`, then wakes this process's receivers.
 async fn deliver<J: Journal>(journal: &J, message: Message) -> Result<(), Error> {
     journal.send(message).await?;
-    wake_receivers();
+    wake_waiters();
     Ok(())
+}
+
+/// What a join step records: the child's output, or nothing when the time
+/// ran out.
+struct Joined(Option<Vec<u8>>);
+
+impl Value for Joined {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match &self.0 {
+            None => out.push(0),
+            Some(data) => {
+                out.push(1);
+                out.extend_from_slice(data);
+            }
+        }
+    }
+    fn decode(b: &[u8]) -> Result<Self, Error> {
+        match b {
+            [0] => Ok(Joined(None)),
+            [1, data @ ..] => Ok(Joined(Some(data.to_vec()))),
+            _ => Err(Error::new(
+                crate::Code::DurableDecode,
+                format!("a recorded join of {} bytes is malformed", b.len()),
+                "the journal was written by another program or damaged; recover the \
+                 workflow's journal from a backup, or forget the workflow.",
+            )),
+        }
+    }
 }
 
 /// What a receive step records: the message's number and value, or nothing
@@ -308,24 +371,14 @@ impl<J: Journal> Run<J> {
                 None => Ok(None),
             };
         }
-        let got = loop {
-            let seen = GENERATION.load(Ordering::SeqCst);
-            let skip: Vec<u64> = self
-                .skip
-                .iter()
-                .filter(|(t, _)| t == topic)
-                .map(|(_, id)| *id)
-                .collect();
-            if let Some(m) = self.journal.receive(self.id, topic, &skip).await? {
-                break Some(m);
-            }
-            let now = now_ms();
-            if now >= until {
-                break None;
-            }
-            let wait = Duration::from_millis(until - now).min(self.poll);
-            let _ = giong::time::timeout(wait, Stored { seen, id: None }).await;
-        };
+        let skip: Vec<u64> = self
+            .skip
+            .iter()
+            .filter(|(t, _)| t == topic)
+            .map(|(_, id)| *id)
+            .collect();
+        let (journal, id) = (&*self.journal, self.id);
+        let got = wait_for(until, self.poll, || journal.receive(id, topic, &skip)).await?;
         let value = got.as_ref().map(|(_, data)| T::decode(data)).transpose()?;
         let mut data = Vec::new();
         let id = got.as_ref().map(|(id, _)| *id);
@@ -348,6 +401,72 @@ impl<J: Journal> Run<J> {
             }
         }
         Ok(value)
+    }
+
+    /// Starts the child workflow `id` with `input`, as a step named
+    /// `"child {id}"`, and returns its `Run` for the caller to run (spawn it,
+    /// say), or `None` when it was started before: by an earlier execution
+    /// of this workflow, which recorded the step, or by one that crashed
+    /// between starting the child and recording the step. Such a child is
+    /// finished already, or [`Durable::recover`] hands it back with the
+    /// other unfinished workflows.
+    ///
+    /// Wait for its output with [`join`](Self::join).
+    ///
+    /// Not cancel safe, like [`step`](Self::step): the child may be started
+    /// although the future was dropped.
+    pub async fn start_child<T: Value>(
+        &mut self,
+        id: WorkflowId,
+        input: &T,
+    ) -> Result<Option<Run<J>>, Error> {
+        let durable = Durable {
+            journal: self.journal.clone(),
+            poll: self.poll,
+        };
+        let mut fresh = None;
+        let slot = &mut fresh;
+        self.try_step(&format!("child {id}"), || async move {
+            match durable.start(id, input).await {
+                Ok(run) => {
+                    *slot = Some(run);
+                    Ok(())
+                }
+                Err(e) if e.code() == crate::Code::DurableAlreadyStarted => Ok(()),
+                Err(e) => Err(e),
+            }
+        })
+        .await??;
+        Ok(fresh)
+    }
+
+    /// Waits for workflow `child` to finish, for at most `timeout` after the
+    /// first time this workflow got here, and returns its output; `None` if
+    /// it had not finished by then.
+    ///
+    /// Two steps record it: the deadline (`"join-deadline {child}"`) and the
+    /// output, or its absence (`"join {child}"`). Workflows finishing in
+    /// this process wake the wait at once; others are found at the next
+    /// poll ([`Durable::with_poll`]). The child is any workflow in the same
+    /// journal, usually one [`start_child`](Self::start_child) started.
+    ///
+    /// Not cancel safe, like [`recv`](Self::recv).
+    pub async fn join<T: Value>(
+        &mut self,
+        child: WorkflowId,
+        timeout: Duration,
+    ) -> Result<Option<T>, Error> {
+        let until = self
+            .deadline(&format!("join-deadline {child}"), timeout)
+            .await?;
+        let (journal, poll) = (self.journal.clone(), self.poll);
+        let Joined(output) = self
+            .try_step(&format!("join {child}"), || async move {
+                let output = wait_for(until, poll, || journal.output(child)).await?;
+                Ok::<_, Error>(Joined(output))
+            })
+            .await??;
+        output.map(|data| T::decode(&data)).transpose()
     }
 
     /// Sends `value` to workflow `to` on `topic`, as a step named

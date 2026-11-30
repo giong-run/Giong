@@ -123,6 +123,11 @@ durable.send(order_id, "approval", &true, Some(&webhook_delivery_id)).await?;
 - Receivers in the same process, on any worker, wake as soon as a message is stored.
   Messages stored by other processes are found at the next poll: once a second by default,
   `Durable::with_poll` to change it; each poll is one query per waiting workflow.
+- `Run::start_child(id, input)` starts another workflow as a step and returns its `Run`
+  to run, or `None` when an earlier execution started it already (it is then finished, or
+  `Durable::recover` hands it back). `Run::join(child, timeout)` waits for its output with
+  a recorded deadline, then records the output (or its absence) as a step. Workflows
+  finishing in the same process wake the parent at once.
 - Messages live in the journal's database (`messages` in the SQLite file,
   `giong_durable_messages` in PostgreSQL) and are deleted with their workflow by
   `compact` and `forget`.
@@ -181,8 +186,8 @@ clock (`at`, milliseconds) and indexes finish records by it.
 - Deadlines follow the wall clock: setting it back lengthens every wait by as much.
 - A message is stored in the journal it is sent through. With SQLite (one file per worker),
   send through the worker that runs the receiving workflow; with PostgreSQL, any worker.
-- Messages between processes arrive at the receiver's next poll, not at once: PostgreSQL's
-  `LISTEN`/`NOTIFY` is not used yet.
+- Messages and finished children from other processes are found at the waiting
+  workflow's next poll, not at once: giong-postgres has no `LISTEN`/`NOTIFY` yet.
 - Steps are explicit: `run.step`, `run.tx_step`, `run.http`. There is no journaling below
   the step level, for the reason given under "Why requests".
 - The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first with a current

@@ -446,6 +446,9 @@ impl Run<PgJournal> {
         }
         self.unstarted = false;
         self.next += 1;
+        if finish {
+            crate::wait::wake_waiters();
+        }
         Ok(value)
     }
 }
