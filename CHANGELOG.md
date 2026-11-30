@@ -8,6 +8,20 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Adaptive receive, record and replay, and PostgreSQL notifications. On io_uring, a saturated
+worker now arms stream receives single-shot, as its readers ask: in the benchmark lab's 1-core
+row a worker serves 12% more requests per second than 1.6.1 at 11% less CPU per request, with a
+21% lower median latency, and a saturated worker's peak memory grows by up to 2 MiB (+1.6 MiB
+measured with 256 connections). The new `unstable-record` feature (off by default; without it
+nothing is compiled) records what each worker sees (the order it polls its tasks, every I/O
+result with its bytes, every clock read) and replays one worker's recording exactly, so a
+failure seen once runs again, exactly, as often as needed (Linux and macOS). giong-postgres
+gains `LISTEN`/`NOTIFY` behind its new `listen` feature, with a listener that opens its
+connection again by itself and says when notifications may have been missed, and
+`Transaction::commit_after`, which sends a last statement and the `COMMIT` in one round trip.
+New error codes cover giong-durable, the durable workflows crate now in the workspace but not
+published. No API is removed or changed.
+
 ## [1.6.3] - 2026-11-30
 
 Receive bundles, and a leaner HTTP stack. The new `Builder::recv_bundles(true)` (off by
