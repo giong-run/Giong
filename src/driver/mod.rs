@@ -1212,7 +1212,9 @@ impl Driver {
 
     /// See `Uring::shrink_multi`; the other drivers keep no queue.
     pub(crate) fn shrink_multi(&mut self, key: usize) {
-        split!(self, d => d.shrink_multi(key), ())
+        split!(self, d => d.shrink_multi(key), {
+            let _ = key;
+        })
     }
 
     /// Lets a multishot operation run out (see `Iocp::finish_multi`).
