@@ -170,7 +170,7 @@ pub(crate) mod nobufs {
     impl Backoff {
         pub(crate) fn new() -> Self {
             Self {
-                since: Instant::now(),
+                since: crate::record::now(),
                 step: Duration::ZERO,
             }
         }
@@ -605,8 +605,11 @@ impl StreamSocket {
             // SAFETY: one valid `pollfd`, and a timeout of zero: this only reads
             // the socket's state.
             let ready = unsafe { libc::poll(&mut fd, 1, 0) };
-            ready > 0
-                && fd.revents & (crate::sys::POLL_PEER_CLOSED | libc::POLLHUP | libc::POLLERR) != 0
+            let missed = ready > 0
+                && fd.revents & (crate::sys::POLL_PEER_CLOSED | libc::POLLHUP | libc::POLLERR) != 0;
+            #[cfg(feature = "unstable-record")]
+            let missed = crate::record::flag(crate::record::FLAG_END_MISSED, missed);
+            missed
         }
     }
 
@@ -1349,7 +1352,12 @@ impl StreamSocket {
             return None;
         }
         runtime::with_worker(|w| {
-            if !w.queue.borrow().is_empty() {
+            let others = !w.queue.borrow().is_empty();
+            // Which tasks are runnable is the schedule's, which a replay
+            // follows from the recording.
+            #[cfg(feature = "unstable-record")]
+            let others = crate::record::flag(crate::record::FLAG_OTHERS_RUNNABLE, others);
+            if others {
                 return None;
             }
             let mut driver = w.driver.try_borrow_mut().ok()?;

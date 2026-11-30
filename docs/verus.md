@@ -85,7 +85,10 @@ follows the classic WF1 rule from a wake-up to the poll: a waker that published 
 the doorbell; a worker asleep after the ring is woken because one waker saw `sleeping` and
 writes the eventfd; the worker comes round to `drain_injected`; and a task in the run queue
 gets nearer the front with each pop (entries are only ever added behind it) until its poll
-reads the new state. `assumptions_are_satisfiable` builds an execution that meets every
+reads the new state. A replay (feature `unstable-record`) is outside the model: `drive`
+hands the worker to `drive_replay`, which polls the tasks a recording names in its order,
+so the wake-ups that mattered are the recorded ones; the recording hooks in `run_batch`
+and `drain_injected` touch only the worker's own thread-locals. `assumptions_are_satisfiable` builds an execution that meets every
 assumption with a task waiting, so the theorem is not vacuously true.
 
 The code it models is pinned: `verify/pins.txt` holds a hash of the tokens of each

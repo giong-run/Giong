@@ -51,6 +51,11 @@ when it is no longer raised.
 | [GIONG-E0024](E0024.md) | `DeadlineExceeded` | the deadline passed |
 | [GIONG-E0025](E0025.md) | `ScopeCancelled` | the scope was cancelled |
 | [GIONG-E0026](E0026.md) | `ScopeAlreadyRunning` | the scope is already running |
+| [GIONG-E0040](E0040.md) | `RecordFailed` | the recording could not be written |
+| [GIONG-E0041](E0041.md) | `RecordingInvalid` | not a recording giong can read |
+| [GIONG-E0042](E0042.md) | `ReplayDiverged` | the replay diverged from the recording |
+| [GIONG-E0043](E0043.md) | `ReplayUnsupported` | replay cannot recreate this recording |
+| [GIONG-E0044](E0044.md) | `ReplayEnded` | replay reached the end of the recording |
 | [GIONG-E0050](E0050.md) | `SandboxUnavailable` | the sandbox cannot be applied here |
 | [GIONG-E0051](E0051.md) | `SandboxDenied` | the sandbox refused the operation |
 | [GIONG-E0052](E0052.md) | `SandboxConflict` | another sandbox is already applied |

@@ -206,6 +206,34 @@ codes! {
     /// `raw_os_error` stays reachable.
     NetworkBuffersExhausted = 28, OutOfMemory, "the system ran out of network buffers";
 
+    // ----------------------------------------------------- record, replay
+    /// A recording (feature `unstable-record`, `Builder::record` or
+    /// `GIONG_RECORD`) could not be created or written: the directory cannot
+    /// be made, the file cannot be created, or a write failed. The runtime
+    /// does not start when the file cannot be created; a write that fails
+    /// later is reported once on standard error and the service runs on.
+    RecordFailed = 40, Other, "the recording could not be written";
+    /// A file given to replay (`Builder::replay`, `GIONG_REPLAY`) or to
+    /// `record::Recording::open` is not a recording, or was written by a
+    /// version of the format this giong does not read.
+    RecordingInvalid = 41, InvalidData, "not a recording giong can read";
+    /// Replay stopped because the program asked for something other than
+    /// what the recording holds at that point (another operation, another
+    /// descriptor, a clock read where the recorded run polled a task). It
+    /// panics with this code; the message names the event and the ones
+    /// before it.
+    ReplayDiverged = 42, Other, "the replay diverged from the recording";
+    /// The recording holds something replay cannot recreate, such as work
+    /// sent to the worker from another thread, or replay was asked for on a
+    /// platform it does not support (Windows). It panics with this code
+    /// when replay reaches it, or fails to start.
+    ReplayUnsupported = 43, Unsupported, "replay cannot recreate this recording";
+    /// Replay reached the end of the recording while the program went on:
+    /// the recorded process stopped there (crashed, killed, or still
+    /// running), or recording stopped because the disk fell behind.
+    /// Everything before was replayed as recorded. It panics with this code.
+    ReplayEnded = 44, UnexpectedEof, "replay reached the end of the recording";
+
     // ------------------------------------------------------------ sandbox
     /// [`Sandbox::require`](crate::sandbox::Sandbox::require) asked for a
     /// layer of the sandbox that this kernel or platform does not have

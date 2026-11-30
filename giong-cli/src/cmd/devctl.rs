@@ -1102,6 +1102,19 @@ mod tests {
             return; // no sleep here (CI's docker job)
         };
         let pid = u64::from(other.id());
+        // spawn returns once the child is past vfork, which the kernel
+        // signals before the child swaps in sleep's memory map: until then
+        // /proc/<pid>/exe still names this test binary, and the child would
+        // pass for a runner. Wait for the exec to finish.
+        #[cfg(target_os = "linux")]
+        {
+            let own = std::env::current_exe().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|e| e == own) {
+                assert!(std::time::Instant::now() < deadline, "sleep never started");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         let root = std::env::temp_dir().join(format!("giong-devctl-stale-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join(".giong")).unwrap();

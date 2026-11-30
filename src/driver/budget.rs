@@ -49,6 +49,18 @@ fn spent(left: &Cell<u32>) -> bool {
     true
 }
 
+/// What is left of the budget, for a recording (see `crate::record`).
+#[cfg(feature = "unstable-record")]
+pub(crate) fn budget_left() -> u32 {
+    LEFT.with(Cell::get)
+}
+
+/// Sets what is left of the budget to what a recording says it was.
+#[cfg(feature = "unstable-record")]
+pub(crate) fn set_budget_left(left: u32) {
+    LEFT.with(|l| l.set(left));
+}
+
 /// Returns a unit taken by [`spend_budget`] for work that was not done.
 pub(crate) fn give_back_budget() {
     LEFT.with(|left| left.set(left.get().saturating_add(1).min(BUDGET)));

@@ -959,6 +959,12 @@ impl RecvBuf {
         Self { inner: Inner::Eof }
     }
 
+    /// `true` for the end-of-stream marker [`eof`](Self::eof) makes.
+    #[cfg(feature = "unstable-record")]
+    pub(crate) fn is_eof(&self) -> bool {
+        matches!(self.inner, Inner::Eof)
+    }
+
     /// The received bytes.
     pub fn as_slice(&self) -> &[u8] {
         match &self.inner {

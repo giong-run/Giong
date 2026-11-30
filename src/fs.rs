@@ -732,10 +732,17 @@ impl File {
     /// returns the same number, together with everything else, through the
     /// ring.
     pub fn len(&self) -> io::Result<u64> {
-        // SAFETY: borrows the descriptor for the duration of the call; the
-        // `ManuallyDrop` keeps the temporary `std::fs::File` from closing it.
-        let file = mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.fd) });
-        Ok(file.metadata()?.len())
+        let len = || {
+            // SAFETY: borrows the descriptor for the duration of the call;
+            // the `ManuallyDrop` keeps the temporary `std::fs::File` from
+            // closing it.
+            let file = mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.fd) });
+            Ok(file.metadata()?.len())
+        };
+        #[cfg(feature = "unstable-record")]
+        return crate::record::value(crate::record::VALUE_FILE_LEN, len);
+        #[cfg(not(feature = "unstable-record"))]
+        len()
     }
 
     /// `true` if the file is empty.

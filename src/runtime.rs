@@ -179,6 +179,14 @@ pub(crate) const PROFILING: u8 = 1;
 /// In [`RuntimeShared::measuring`]: workers trace requests for
 /// [`observe::take_requests`], and time every task poll to find long ones.
 pub(crate) const TRACING: u8 = 2;
+/// In `Worker::now` during a replay: the time there is the recorded one
+/// for this turn (no reading on the nanosecond clock is 1).
+#[cfg(feature = "unstable-record")]
+const REPLAYED: u64 = 1;
+/// In [`RuntimeShared::measuring`]: workers record or replay every task
+/// poll ([`crate::record`]), so the batch that does not costs nothing.
+#[cfg(feature = "unstable-record")]
+pub(crate) const RECORDING: u8 = 4;
 
 impl RuntimeShared {
     fn new(workers: usize, lanes: LaneConfig) -> io::Result<Arc<Self>> {
@@ -408,6 +416,9 @@ struct Config {
     recv_bundles: bool,
     /// See [`Builder::sandbox`].
     sandbox: Option<crate::sandbox::Sandbox>,
+    /// See [`Builder::record`] and [`Builder::replay`].
+    #[cfg(feature = "unstable-record")]
+    record: Option<crate::record::Plan>,
 }
 
 /// Everything a worker thread owns. Reached through a thread-local.
@@ -637,6 +648,36 @@ impl Worker {
             pool.clone(),
             cfg.sandbox.as_ref(),
         )?;
+        #[cfg(feature = "unstable-record")]
+        let driver_kind = match &cfg.record {
+            None => driver.kind(),
+            // Before the sandbox: the file is created and the writer thread
+            // started while the thread may still do both.
+            Some(crate::record::Plan::Record(dir)) => {
+                crate::record::begin_record(
+                    dir,
+                    crate::record::Header {
+                        worker: index,
+                        workers: rt.workers.len(),
+                        driver: driver.kind(),
+                        sends_to: driver.sends_to(),
+                        zero_copy_min: driver.zero_copy_min(),
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                    },
+                )?;
+                driver.kind()
+            }
+            Some(crate::record::Plan::Replay(rec)) => {
+                crate::record::begin_replay(rec.clone());
+                rec.driver()
+            }
+        };
+        #[cfg(feature = "unstable-record")]
+        if cfg.record.is_some() {
+            rt.set_measuring(RECORDING, true);
+        }
+        #[cfg(not(feature = "unstable-record"))]
+        let driver_kind = driver.kind();
         // The worker's ring is restricted by now; the thread's own layers
         // come next, before any task runs.
         if let Some(s) = &cfg.sandbox {
@@ -667,7 +708,7 @@ impl Worker {
             index,
             shared,
             rt,
-            driver_kind: driver.kind(),
+            driver_kind,
             driver: RefCell::new(driver),
             deferred: RefCell::new(Deferred::default()),
             deferred_waiting: Cell::new(false),
@@ -840,6 +881,10 @@ impl Worker {
     /// `poll_main` polls the main future and returns `true` once it is done.
     /// `idle` is checked after every batch of tasks and also ends the loop.
     fn drive(&self, poll_main: &mut dyn FnMut() -> bool, idle: &dyn Fn() -> bool) {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            return self.drive_replay(poll_main);
+        }
         let mut done = false;
         let mut tick: u32 = 0;
         let readiness = matches!(self.driver_kind, DriverKind::Epoll | DriverKind::Kqueue);
@@ -869,6 +914,8 @@ impl Worker {
             }
             self.publish_load();
             if done || idle() {
+                #[cfg(feature = "unstable-record")]
+                crate::record::drive_end();
                 break;
             }
 
@@ -954,6 +1001,45 @@ impl Worker {
         }
     }
 
+    /// The event loop of a replay (see [`crate::record`]): polls the tasks
+    /// the recording names, in its order, instead of asking the kernel
+    /// what is ready. Every operation they start completes from the
+    /// recording.
+    #[cfg(feature = "unstable-record")]
+    #[cold]
+    fn drive_replay(&self, poll_main: &mut dyn FnMut() -> bool) {
+        use crate::record::Step;
+        loop {
+            // Descriptors and multishot operations given up: closed (or
+            // forgotten) here as in the recorded loop, which records none
+            // of it.
+            self.close_deferred();
+            match crate::record::step() {
+                Step::Poll(id) => {
+                    {
+                        // Wake-ups decide nothing in a replay: the recording
+                        // says which task runs next.
+                        let mut queue = self.queue.borrow_mut();
+                        queue.clear();
+                        queue.push_back(id);
+                    }
+                    let before = crate::record::position();
+                    self.run_tasks(&mut || {
+                        poll_main();
+                    });
+                    if crate::record::position() == before {
+                        crate::record::poll_missed(id);
+                    }
+                }
+                Step::Turn => self.now.set((0, self.epoch.0)),
+                Step::Clock(now) => self.now.set((REPLAYED, now)),
+                Step::Trim => self.trim_tables(),
+                Step::DriveEnd => break,
+            }
+        }
+        self.queue.borrow_mut().clear();
+    }
+
     /// Keeps [`PARK_PROBES`] in `park_work` in step with the probes left.
     fn note_probes(&self, left: usize) {
         let work = self.park_work.get() & !PARK_PROBES;
@@ -977,6 +1063,8 @@ impl Worker {
     /// The queue is empty here: the event loop only sleeps with nothing to
     /// run. Clears [`PARK_TRIM`] once neither table is big any more.
     fn trim_tables(&self) {
+        #[cfg(feature = "unstable-record")]
+        crate::record::trim();
         let mut tasks = self.tasks.borrow_mut();
         if tasks.trim_due() && tasks.trim() {
             self.queue.borrow_mut().shrink_to(tasks.len());
@@ -1242,6 +1330,8 @@ impl Worker {
     /// Starts one queued balanced job on this worker, if there is one.
     fn take_balanced_job(&self) {
         if let Some(job) = self.rt.take_job() {
+            #[cfg(feature = "unstable-record")]
+            crate::record::foreign(crate::record::FOREIGN_JOB);
             // Like an injected job: a panic building the future must not
             // take the worker down.
             drop(panic::catch_unwind(panic::AssertUnwindSafe(job)));
@@ -1259,6 +1349,8 @@ impl Worker {
                 // A panic while building the future is treated like a panic in
                 // a task: it must not take the worker down.
                 Inject::Run(f) => {
+                    #[cfg(feature = "unstable-record")]
+                    crate::record::foreign(crate::record::FOREIGN_RUN);
                     self.rt.received(self.index);
                     drop(panic::catch_unwind(panic::AssertUnwindSafe(f)));
                 }
@@ -1271,6 +1363,10 @@ impl Worker {
     /// The current time, read at most once per turn of the event loop: the
     /// first timer polled in a turn reads the clock and the others reuse it.
     pub(crate) fn clock(&self) -> Instant {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            return self.replayed_clock();
+        }
         let ns = self.clock_ns();
         match self.now.get() {
             (seen, now) if seen == ns => now,
@@ -1286,8 +1382,27 @@ impl Worker {
     fn instant_at(&self, ns: u64) -> Instant {
         let (start, start_ns) = self.epoch;
         let now = start + Duration::from_nanos(ns.saturating_sub(start_ns));
+        // What the program sees: a replay hands it back (`replayed_clock`).
+        #[cfg(feature = "unstable-record")]
+        crate::record::clock_seen(now);
         self.now.set((ns, now));
         now
+    }
+
+    /// [`clock`](Self::clock) in a replay: the turn's time as recorded. A
+    /// turn of the replay (see `drive_replay`) forgets it, as a turn of the
+    /// recorded loop did, and the next reading takes the recorded one.
+    #[cfg(feature = "unstable-record")]
+    #[cold]
+    fn replayed_clock(&self) -> Instant {
+        match self.now.get() {
+            (REPLAYED, now) => now,
+            _ => {
+                let now = crate::record::now();
+                self.now.set((REPLAYED, now));
+                now
+            }
+        }
     }
 
     /// The clock of this turn on [`clock_ns`](crate::observe::clock_ns),
@@ -1306,7 +1421,10 @@ impl Worker {
     /// `true` once a [`ShutdownSignal`] polled on this worker resolves: the
     /// runtime is shutting down, or the worker is draining its tasks.
     pub(crate) fn shutting_down(&self) -> bool {
-        self.rt.shutdown.load(Ordering::SeqCst) || self.draining.get()
+        let down = self.rt.shutdown.load(Ordering::SeqCst) || self.draining.get();
+        #[cfg(feature = "unstable-record")]
+        let down = crate::record::flag(crate::record::FLAG_SHUTDOWN, down);
+        down
     }
 
     /// Reads the clock again and keeps the new time for the rest of the turn.
@@ -1316,8 +1434,14 @@ impl Worker {
     /// the moment between the wheel's two start readings. The timers keep
     /// firing by the turn's nanosecond reading, which is no later.
     pub(crate) fn refresh_clock(&self) -> Instant {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            let now = crate::record::now();
+            self.now.set((REPLAYED, now));
+            return now;
+        }
         let ns = self.clock_ns();
-        let now = Instant::now();
+        let now = crate::record::now();
         self.now.set((ns, now));
         now
     }
@@ -1326,6 +1450,8 @@ impl Worker {
     /// with no timer armed: the test is inline and the work out of line.
     #[inline]
     fn fire_timers(&self) {
+        #[cfg(feature = "unstable-record")]
+        crate::record::turn();
         // Time has passed in the kernel: the next read is a fresh one.
         self.now_ns.set(0);
         if self.timers.borrow().len() != 0 {
@@ -1337,6 +1463,8 @@ impl Worker {
     /// the new turn: `now`, on [`clock_ns`](crate::observe::clock_ns).
     #[inline]
     fn fire_timers_at(&self, now: u64) {
+        #[cfg(feature = "unstable-record")]
+        crate::record::turn();
         self.now_ns.set(now);
         if self.timers.borrow().len() != 0 {
             self.fire_timers_now();
@@ -1352,6 +1480,10 @@ impl Worker {
     }
 
     fn teardown(self: &Rc<Self>) {
+        // 0. The recording ends here; a replay answers what is left
+        //    without reading it.
+        #[cfg(feature = "unstable-record")]
+        crate::record::finish();
         // 1. Stop accepting cross-thread work.
         self.shared.close();
         // 2. Drop every task while the worker is still reachable, so that their
@@ -1377,6 +1509,8 @@ impl Worker {
             mem::forget(self.clone());
         }
         // 4. Detach from the thread.
+        #[cfg(feature = "unstable-record")]
+        crate::record::close();
         let _ = WORKER.try_with(|w| w.borrow_mut().take());
         let _ = CURRENT_UID.try_with(|c| c.set(0));
     }
@@ -1419,6 +1553,8 @@ pub struct Builder {
     precise_timers: bool,
     recv_bundles: bool,
     sandbox: Option<crate::sandbox::Sandbox>,
+    #[cfg(feature = "unstable-record")]
+    record: Option<RecordChoice>,
     /// Makes this worker panic before it reports that it started. A field
     /// of the builder, not a static, so that the runtimes of other tests
     /// running at the same time are not touched.
@@ -1455,6 +1591,8 @@ impl Builder {
             precise_timers: false,
             recv_bundles: false,
             sandbox: None,
+            #[cfg(feature = "unstable-record")]
+            record: None,
             #[cfg(test)]
             panic_on_start: None,
         }
@@ -1761,6 +1899,75 @@ impl Builder {
     }
 
     /// The lane settings, with the defaults filled in.
+    /// Records what each worker sees into `dir`, one file per worker
+    /// (`worker-<index>.giongrec`), for [`replay`](Self::replay): see
+    /// [`crate::record`]. Without this, the `GIONG_RECORD` environment
+    /// variable names the directory, so a deployed binary built with the
+    /// feature can record without a change to its code.
+    ///
+    /// **Unstable** (feature `unstable-record`).
+    ///
+    /// The runtime fails to start with `GIONG-E0040`
+    /// ([`Code::RecordFailed`]) if the directory or a file cannot be
+    /// created.
+    #[cfg(feature = "unstable-record")]
+    pub fn record(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.record = Some(RecordChoice::Record(dir.into()));
+        self
+    }
+
+    /// Replays the recording `file` (one worker's, as
+    /// [`record`](Self::record) wrote it) instead of running against the
+    /// kernel: see [`crate::record`]. The runtime gets as many workers as
+    /// the recorded one had, and runs only the recorded worker. Without
+    /// this, the `GIONG_REPLAY` environment variable names the file.
+    ///
+    /// **Unstable** (feature `unstable-record`).
+    ///
+    /// The runtime fails to start with `GIONG-E0041`
+    /// ([`Code::RecordingInvalid`]) if the file is not a recording, and
+    /// with `GIONG-E0043` ([`Code::ReplayUnsupported`]) on Windows.
+    #[cfg(feature = "unstable-record")]
+    pub fn replay(mut self, file: impl Into<std::path::PathBuf>) -> Self {
+        self.record = Some(RecordChoice::Replay(file.into()));
+        self
+    }
+
+    /// What [`record`](Self::record), [`replay`](Self::replay) or the
+    /// environment asked for, with the recording read.
+    #[cfg(feature = "unstable-record")]
+    fn record_plan(&self) -> io::Result<Option<crate::record::Plan>> {
+        use crate::record::Plan;
+        let choice = match &self.record {
+            Some(choice) => Some(choice.clone()),
+            None => match (
+                std::env::var_os("GIONG_RECORD"),
+                std::env::var_os("GIONG_REPLAY"),
+            ) {
+                (_, Some(file)) if !file.is_empty() => Some(RecordChoice::Replay(file.into())),
+                (Some(dir), _) if !dir.is_empty() => Some(RecordChoice::Record(dir.into())),
+                _ => None,
+            },
+        };
+        let Some(choice) = choice else {
+            return Ok(None);
+        };
+        if cfg!(windows) {
+            return Err(crate::error::Error::new(
+                Code::ReplayUnsupported,
+                "record and replay are not available on Windows yet",
+                "record and replay on Linux or macOS.",
+            )
+            .into());
+        }
+        Ok(Some(match choice {
+            RecordChoice::Record(dir) => Plan::Record(dir),
+            RecordChoice::Replay(file) => {
+                Plan::Replay(std::sync::Arc::new(crate::record::Recording::open(file)?))
+            }
+        }))
+    }
+
     fn lane_config(&self) -> LaneConfig {
         let compute_threads = self
             .compute_threads
@@ -1777,12 +1984,29 @@ impl Builder {
     /// The settings each worker starts from. Reads `GIONG_DRIVER` when no
     /// driver was named.
     fn config(&self) -> io::Result<Config> {
+        #[cfg(feature = "unstable-record")]
+        let record = self.record_plan()?;
         let (driver, chosen_by) = match self.driver {
             Some(kind) => (Some(kind), ChosenBy::Builder),
             None => match crate::driver::kind_from_env()? {
                 Some(kind) => (Some(kind), ChosenBy::Environment),
                 None => (None, ChosenBy::Automatic),
             },
+        };
+        // A replay asks no kernel for completions: the readiness driver
+        // stands in, whatever recorded it (the program sees the recorded
+        // kind).
+        #[cfg(feature = "unstable-record")]
+        let (driver, chosen_by) = match &record {
+            Some(crate::record::Plan::Replay(_)) => (
+                Some(if cfg!(target_os = "macos") {
+                    DriverKind::Kqueue
+                } else {
+                    DriverKind::Epoll
+                }),
+                ChosenBy::Builder,
+            ),
+            _ => (driver, chosen_by),
         };
         if let Some(kind) = driver {
             crate::driver::check_exists(kind)?;
@@ -1801,6 +2025,8 @@ impl Builder {
                 Some(s) => Some(s),
                 None => crate::sandbox::from_env()?,
             },
+            #[cfg(feature = "unstable-record")]
+            record,
         })
     }
 
@@ -1813,6 +2039,11 @@ impl Builder {
         let workers = self
             .workers
             .unwrap_or_else(|| default_workers(allowed_cpus().len(), parallelism()));
+        #[cfg(feature = "unstable-record")]
+        let workers = match &cfg.record {
+            Some(crate::record::Plan::Replay(rec)) => rec.workers(),
+            _ => workers,
+        };
         let shared = RuntimeShared::new(workers, self.lane_config())?;
         Ok(Runtime {
             builder: self,
@@ -1829,6 +2060,23 @@ impl Builder {
         let cfg = self.config()?;
         if self.open_files {
             raise_open_files_limit();
+        }
+        #[cfg(feature = "unstable-record")]
+        if let Some(crate::record::Plan::Replay(rec)) = &cfg.record {
+            if rec.workers() != 1 {
+                return Err(crate::error::Error::new(
+                    Code::ReplayUnsupported,
+                    format!(
+                        "this is a recording of worker {} of a runtime with {} workers, and \
+                         block_on runs one",
+                        rec.worker(),
+                        rec.workers()
+                    ),
+                    "replay it with the program that recorded it, which starts the runtime \
+                     with Runtime::run.",
+                )
+                .into());
+            }
         }
         let rt = RuntimeShared::new(1, self.lane_config())?;
         // Work sent through a `Handle` after the runtime is gone is cancelled
@@ -1851,6 +2099,14 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
     Builder::new()
         .block_on(fut)
         .expect("giong: failed to start the runtime")
+}
+
+/// What [`Builder::record`] or [`Builder::replay`] asked for.
+#[cfg(feature = "unstable-record")]
+#[derive(Clone, Debug)]
+enum RecordChoice {
+    Record(std::path::PathBuf),
+    Replay(std::path::PathBuf),
 }
 
 /// A configured, not yet running, thread-per-core runtime.
@@ -1963,6 +2219,13 @@ impl Runtime {
         #[cfg(test)]
         let panic_on_start = self.builder.panic_on_start;
         for index in 0..n {
+            // A replay runs the recorded worker only.
+            #[cfg(feature = "unstable-record")]
+            if let Some(crate::record::Plan::Replay(rec)) = &cfg.record {
+                if rec.worker() != index {
+                    continue;
+                }
+            }
             let (f, gate, tx, cfg) = (f.clone(), gate.clone(), tx.clone(), cfg.clone());
             let rt = self.shared.clone();
             let cpu = (pin && !cpus.is_empty()).then(|| cpus[index % cpus.len()]);
@@ -2637,7 +2900,7 @@ impl Future for ShutdownSignal {
         // registration made here cannot miss it.
         let registered = self.key;
         let key = with_worker(|w| {
-            if w.rt.shutdown.load(Ordering::SeqCst) || w.draining.get() {
+            if w.shutting_down() {
                 return None;
             }
             let uid = w.shared.uid;
@@ -2692,7 +2955,7 @@ pub fn shutdown_signal() -> ShutdownSignal {
 ///
 /// Panics when called outside of a giong runtime.
 pub fn is_shutting_down() -> bool {
-    with_worker(|w| w.rt.shutdown.load(Ordering::Relaxed) || w.draining.get())
+    with_worker(|w| w.shutting_down())
 }
 
 /// Runs `fut` until it completes or a shutdown is requested, whichever comes
