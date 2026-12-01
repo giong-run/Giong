@@ -620,7 +620,11 @@ fn waiting_handlers_given_up_on_pass_their_turn_on() {
                 assert_eq!(reply.body, pattern(1 << 20));
             }
         };
-        giong::time::timeout(Duration::from_secs(20), all)
+        // A hang shows as a failure, not a stuck job. About 2 s here, but
+        // ThreadSanitizer, with the rest of the suite running beside it,
+        // ran past 20 s (#650): 20 MiB through QUIC's encryption is slow
+        // under it.
+        giong::time::timeout(Duration::from_secs(120), all)
             .await
             .expect("every handler left waiting answers");
     });
