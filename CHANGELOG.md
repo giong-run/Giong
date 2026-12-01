@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.5] - 2026-12-01
+
 Idle connections park. An idle HTTP/1.1 keep-alive connection of giong-http's
 `Server::serve` now gives up its task after `Server::park_idle_after` (default 1 s) and keeps
 only its socket, its place under `max_connections` and its idle deadline, so 10,000 idle
@@ -16,6 +18,39 @@ instead of 1,221 on epoll), less than Bun's 0.28 KiB in the same benchmark; the 
 runs the same number of instructions. After a burst of tasks ends, a worker gives the memory
 it left behind back to the system (with glibc through `malloc_trim`, which the process calls
 for at most a thousandth of its time). No API is removed or changed.
+
+### Added
+
+- **giong-http** (memory): idle HTTP/1.1 keep-alive connections of `Server::serve` park.
+  After `Server::park_idle_after` (default 1 s) without a request, a connection gives up its
+  task: only its socket, still watched for the next request, its place under
+  `max_connections` and its idle deadline are kept, and a new task serves it again when the
+  client sends its next request or closes. With `bench/giong-web` on one worker, 10,000 idle
+  connections take 184 bytes each on io_uring instead of 1,214 (5.5 MiB instead of
+  15.3 MiB in all) and 240 bytes on epoll instead of 1,221: less than Bun 1.4.5's 0.28 KiB
+  per idle connection measured in `bench/results/vs-stacks`. The idle timeout, the shutdown
+  and `max_connections` work as before. A connection that sends a request at least once per
+  `park_idle_after` never parks, and the request path costs no instructions more
+  (`bench/instr`'s `http1` row is unchanged). TLS, HTTP/2 and Unix socket connections do not
+  park; `park_idle_after` at least `idle_timeout`, or zero, turns parking off, as does an
+  `idle_timeout` of 24 days or more. Method and raw data: `bench/results/idle-park/`.
+
+### Changed
+
+- **giong** (memory): after a burst of tasks ends, a worker gives the memory those tasks
+  left behind back to the system: its spare task wakers and free task blocks, then, with
+  glibc, the allocator's free pages (`malloc_trim`). It does so when a trim shrinks the task
+  table, and the trims of the task and timer tables no longer wait for many sleeps of an
+  idle worker (at most one hurried trim per second, before a sleep of 100 ms or more or one
+  with no timer). `malloc_trim` holds the allocator's locks while it walks the free memory
+  (11 ms for 100 MiB of fragmented heap, 33 ms for 300 MiB, 74 ms for 600 MiB), so the
+  process calls it at most once a second, and after each call waits 1,000 times as long as
+  it took: the trims take at most a thousandth of the time. Before, glibc kept the freed
+  memory of thousands of task blocks resident for good, because longer-lived allocations sat
+  between them.
+- **giong** (memory): under epoll and kqueue, a stream's reading task waits without an
+  allocation of its own (64 bytes per connection before), and a new reader replaces the
+  waker of the one before rather than joining it.
 
 ## [1.6.4] - 2026-11-30
 
@@ -4694,7 +4729,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.4...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.5...HEAD
+[1.6.5]: https://github.com/giong-run/Giong/compare/v1.6.4...v1.6.5
 [1.6.4]: https://github.com/giong-run/Giong/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/giong-run/Giong/compare/v1.6.2...v1.6.3
 [1.6.2]: https://github.com/giong-run/Giong/compare/v1.6.1...v1.6.2
