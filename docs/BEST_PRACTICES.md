@@ -173,6 +173,13 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   `pool.get().await?`; the connection comes back with its session reset. For `LISTEN`,
   use `pool.listen(channel)` (giong-postgres's `listen` feature): a connection of its own
   that opens again by itself and says when notifications may have been missed.
+- **Give a taken connection back before building a large answer.** Over HTTP/2 and
+  HTTP/3, a client that does not read its answers makes the other handlers of its
+  connection wait at their next `.await` once the connection's budget for unsent bytes is
+  full, and a waiting handler keeps what it holds: a taken connection or a lock held there
+  stays out of the pool until the client reads or `write_timeout` ends its stream
+  ([#282](https://github.com/giong-run/Giong/issues/282)). Statements on the pool itself
+  hold no connection while they wait.
 - **Batched reads** (`Config::batch_reads(true)` in giong-postgres) pay off when the
   database is the busy side: 3.4 times the one-row lookups on one server core. Leave them
   off where row-level security or other settings are made per request inside a function.

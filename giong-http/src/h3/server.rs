@@ -16,6 +16,7 @@
 //! waits for them.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
@@ -120,8 +121,12 @@ struct Conn {
     /// until the write timeout.
     unsent: Cell<u64>,
     unsent_budget: u64,
-    /// The tasks of handlers waiting for `unsent` to fall below the budget.
-    parked: RefCell<Vec<Waker>>,
+    /// The tasks of handlers waiting for `unsent` to fall below the budget,
+    /// in the order they began to wait. One is woken at a time: when the
+    /// bytes fall below the budget, and then by each waiting handler that
+    /// gets through, so that a release near the budget wakes one task, not
+    /// every waiting one (#282).
+    parked: RefCell<VecDeque<Waker>>,
     /// The QPACK decoder, when the client is allowed a dynamic table
     /// (`Server::qpack_table_size`).
     qpack: Option<Rc<Decoder>>,
@@ -173,16 +178,52 @@ impl Conn {
     /// Handlers wait: the connection holds as many response bytes as it
     /// may, and the client has not taken them yet. A waiting handler is
     /// not polled (so not started either) until the bytes are taken.
-    fn handlers_wait(&self, cx: &Context<'_>) -> bool {
+    /// `waiting` is the handler's own note that its task is in `parked`.
+    fn handlers_wait(&self, cx: &Context<'_>, waiting: &mut bool) -> bool {
         if self.unsent.get() < self.unsent_budget {
+            if *waiting {
+                *waiting = false;
+                self.leave(cx.waker());
+            }
             return false;
         }
         let mut parked = self.parked.borrow_mut();
-        if !parked.iter().any(|w| w.will_wake(cx.waker())) {
-            parked.push(cx.waker().clone());
+        // Woken and over the budget again, or polled for another reason
+        // while it waits: its task stays in the queue once.
+        if !*waiting || !parked.iter().any(|w| w.will_wake(cx.waker())) {
+            #[cfg(test)]
+            if *waiting {
+                WOKEN_IN_VAIN.with(|n| n.set(n.get() + 1));
+            }
+            parked.push_back(cx.waker().clone());
         }
+        *waiting = true;
         true
     }
+
+    /// A waiting handler got through, or was dropped: its task leaves the
+    /// queue, and, while the bytes are below the budget, the next waiting
+    /// handler is woken to check for itself.
+    fn leave(&self, waker: &Waker) {
+        let next = {
+            let mut parked = self.parked.borrow_mut();
+            parked.retain(|w| !w.will_wake(waker));
+            if self.unsent.get() < self.unsent_budget {
+                parked.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some(next) = next {
+            next.wake();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Waiting handlers woken that found the budget full again.
+    pub(super) static WOKEN_IN_VAIN: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Response bytes a stream holds, counted against its connection's budget
@@ -208,8 +249,11 @@ impl<'a> Held<'a> {
         let conn = self.conn;
         conn.unsent.set(conn.unsent.get() - n);
         if conn.unsent.get() < conn.unsent_budget {
-            for waker in conn.parked.take() {
-                waker.wake();
+            // One at a time: the handler woken wakes the next once it gets
+            // through (`Conn::handlers_wait`).
+            let next = conn.parked.borrow_mut().pop_front();
+            if let Some(next) = next {
+                next.wake();
             }
         }
     }
@@ -413,7 +457,7 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
         idle: Cell::new(None),
         unsent: Cell::new(0),
         unsent_budget: crate::h2::budget(&cfg),
-        parked: RefCell::new(Vec::new()),
+        parked: RefCell::new(VecDeque::new()),
         qpack: (cfg.qpack_table_size > 0).then(|| Rc::new(Decoder::new(cfg.qpack_table_size))),
         priorities: RefCell::new(Vec::new()),
     });
@@ -951,31 +995,54 @@ impl Drop for EndQpack {
 /// A handler's future, on the heap. A panic of the handler becomes the
 /// `500` answer, and a panic of the future's destructor is swallowed, so
 /// that neither takes the connection's other requests with it.
-struct Call<F>(Option<Pin<Box<F>>>);
+struct Call<'c, F> {
+    future: Option<Pin<Box<F>>>,
+    conn: &'c Conn,
+    /// The task waits in the connection's queue (`Conn::handlers_wait`),
+    /// last polled with `waker`.
+    waiting: Option<Waker>,
+}
 
-impl<F: Future<Output = Response>> Call<F> {
-    fn new(future: F) -> Self {
-        Self(Some(Box::pin(future)))
+impl<'c, F: Future<Output = Response>> Call<'c, F> {
+    fn new(conn: &'c Conn, future: F) -> Self {
+        Self {
+            future: Some(Box::pin(future)),
+            conn,
+            waiting: None,
+        }
     }
 
-    /// Polls the handler, unless handlers of `conn` wait (see
+    /// Polls the handler, unless handlers of the connection wait (see
     /// [`Conn::handlers_wait`]): its answer is counted against the
     /// connection's budget (by `respond`) before another handler is polled.
-    fn poll(&mut self, conn: &Conn, cx: &mut Context<'_>) -> Poll<Response> {
-        if conn.handlers_wait(cx) {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Response> {
+        let mut waiting = self.waiting.is_some();
+        let wait = self.conn.handlers_wait(cx, &mut waiting);
+        if waiting {
+            if !self
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.will_wake(cx.waker()))
+            {
+                self.waiting = Some(cx.waker().clone());
+            }
+        } else {
+            self.waiting = None;
+        }
+        if wait {
             return Poll::Pending;
         }
-        let Some(future) = self.0.as_mut() else {
+        let Some(future) = self.future.as_mut() else {
             return Poll::Ready(panicked());
         };
         match catching(|| future.as_mut().poll(cx)) {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(response)) => {
-                self.0 = None;
+                self.future = None;
                 Poll::Ready(response)
             }
             Err(()) => {
-                if let Some(future) = self.0.take() {
+                if let Some(future) = self.future.take() {
                     drop_quietly(future);
                 }
                 Poll::Ready(panicked())
@@ -984,9 +1051,14 @@ impl<F: Future<Output = Response>> Call<F> {
     }
 }
 
-impl<F> Drop for Call<F> {
+impl<F> Drop for Call<'_, F> {
     fn drop(&mut self) {
-        if let Some(future) = self.0.take() {
+        // Dropped while it waits (its stream was reset, or the connection
+        // ended): it leaves the queue, and passes its turn on if it had one.
+        if let Some(waker) = self.waiting.take() {
+            self.conn.leave(&waker);
+        }
+        if let Some(future) = self.future.take() {
             drop_quietly(future);
         }
     }
@@ -1038,8 +1110,8 @@ async fn exchange<H: Handler>(
         if content_length.is_some_and(|cl| cl != 0) {
             return Err(Stop::Stream(Code::MessageError));
         }
-        let mut call = Call::new(handler.call(req));
-        let response = poll_fn(|cx| call.poll(conn, cx)).await;
+        let mut call = Call::new(conn, handler.call(req));
+        let response = poll_fn(|cx| call.poll(cx)).await;
         return respond(conn, send, response, head_only).await;
     }
 
@@ -1096,8 +1168,8 @@ async fn exchange<H: Handler>(
         let start = req.head.len;
         req.body = BodyBytes::InBuffer(start..req.buf.len());
         req.charge = charge;
-        let mut call = Call::new(handler.call(req));
-        let response = poll_fn(|cx| call.poll(conn, cx)).await;
+        let mut call = Call::new(conn, handler.call(req));
+        let response = poll_fn(|cx| call.poll(cx)).await;
         return respond(conn, send, response, head_only).await;
     };
 
@@ -1190,13 +1262,13 @@ async fn exchange<H: Handler>(
         Ok(())
     };
     let answer = async {
-        let mut call = Call::new(handler.call(req));
+        let mut call = Call::new(conn, handler.call(req));
         let mut continued = !expect_continue;
         let response = loop {
             // `100 Continue` goes out when the handler first asks for the
             // body, as over HTTP/1.1.
             let step = poll_fn(|cx| {
-                if let Poll::Ready(response) = call.poll(conn, cx) {
+                if let Poll::Ready(response) = call.poll(cx) {
                     return Poll::Ready(Some(response));
                 }
                 if !continued && pipe.poll_asked(cx.waker()) {
