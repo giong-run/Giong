@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.6] - 2026-12-01
+
 Fewer system calls on epoll. A TCP stream on the epoll driver no longer calls `recv` once
 more to learn that its socket is empty, so a request/response exchange makes a quarter fewer
 system calls (`tcp-echo` went from 8.0 to 6.0 per round trip) and 201,000 round trips on one
@@ -18,6 +20,54 @@ with this one its `500` comes back in 0.2-0.4 ms. Over HTTP/3, a full budget for
 answers wakes one waiting handler at a time (about 75 wake-ups in vain instead of 703), and on
 Windows a stream dropped right after a dropped write ends with a FIN instead of a reset. One
 function is added; no API is removed or changed.
+
+### Added
+
+- **giong**: `giong::observe::install_panic_hook`, off unless called: a panic on a worker
+  writes its first lines at once and leaves symbolizing its backtrace (with `RUST_BACKTRACE`
+  set) to a thread of its own, so the worker's other tasks are not held up. With the standard
+  hook, the first panicking giong-http handler held up every request on its worker for
+  72-90 ms (102-135 ms with debug info), and each later one for about 2 ms with debug info;
+  with this hook the `500` comes back in 0.2-0.4 ms and the other requests stay within the
+  no-panic noise. Panics off the workers still go to the hook installed before. Benchmark
+  and raw data: `bench/panic-hook.sh`, `bench/results/panic-hook/`
+  ([#262](https://github.com/giong-run/Giong/issues/262)).
+
+### Changed
+
+- **giong**: `docs/DEPLOYMENT.md` and `Builder::raise_open_files_limit` show how to give
+  only the children that use `select(2)` the soft open-files limit the process started with,
+  and why giong does not do it for every child: a `pre_exec` turns each spawn into a `fork`,
+  37.6 ms instead of 1.9 ms from a 1 GB parent
+  ([#372](https://github.com/giong-run/Giong/issues/372)).
+- **giong**: on the epoll driver, a TCP stream whose last receive came back short, or found
+  nothing, waits for the next "readable" event instead of calling `recv` once more to learn
+  that the socket is empty. A request/response exchange makes a quarter fewer system calls:
+  `tcp-echo` went from 8.0 to 6.0 per round trip (`recv` from 4 to 2), and 201,000 round
+  trips on one core took 1,110 ms instead of 1,282 ms (medians of 6 runs). A stream that has
+  had urgent data, or whose end or an error was reported, is never taken for empty, and
+  neither is a socket with kernel TLS (giong-tls), whose receives stop at each record. Unix
+  streams (a receive stops short of a message that carries descriptors), datagram sockets,
+  kqueue, the completion port and io_uring are unchanged
+  ([#291](https://github.com/giong-run/Giong/issues/291)).
+
+### Fixed
+
+- **giong-cli**: `giong test` counts a test binary's results even when a process a test left
+  running writes a line in the middle of libtest's summary line ("test result: ", then the
+  other line, then "ok. 2 passed; ..."). It reported 0 passed for that binary
+  ([#662](https://github.com/giong-run/Giong/issues/662)).
+- **giong-http**: over HTTP/3, bytes leaving a connection whose budget for unsent answers is
+  full wake one waiting handler at a time, and each one that gets through wakes the next,
+  instead of waking every waiting handler each time; 40 waiting handlers were woken in vain
+  703 times before and about 75 now. The docs of `Server::max_concurrent_streams` and
+  `docs/BEST_PRACTICES.md` say that a handler waiting on the budget keeps a taken pool
+  connection or a lock it holds
+  ([#282](https://github.com/giong-run/Giong/issues/282)).
+- **giong**: on Windows, a stream dropped right after a write was dropped mid-send now ends
+  with a FIN, as on Unix, instead of resetting the connection: its close waits up to 10 s for
+  the send left running in the kernel, then resets a peer that is still not reading
+  ([#587](https://github.com/giong-run/Giong/issues/587)).
 
 ## [1.6.5] - 2026-12-01
 
@@ -4740,7 +4790,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.5...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.6...HEAD
+[1.6.6]: https://github.com/giong-run/Giong/compare/v1.6.5...v1.6.6
 [1.6.5]: https://github.com/giong-run/Giong/compare/v1.6.4...v1.6.5
 [1.6.4]: https://github.com/giong-run/Giong/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/giong-run/Giong/compare/v1.6.2...v1.6.3
