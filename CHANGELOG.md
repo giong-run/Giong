@@ -8,6 +8,17 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Fewer system calls on epoll. A TCP stream on the epoll driver no longer calls `recv` once
+more to learn that its socket is empty, so a request/response exchange makes a quarter fewer
+system calls (`tcp-echo` went from 8.0 to 6.0 per round trip) and 201,000 round trips on one
+core take 1,110 ms instead of 1,282 ms. `giong::observe::install_panic_hook`, off unless
+called, leaves symbolizing a panic's backtrace to a thread of its own: with the standard hook
+the first panicking giong-http handler held up every request on its worker for 72-90 ms, and
+with this one its `500` comes back in 0.2-0.4 ms. Over HTTP/3, a full budget for unsent
+answers wakes one waiting handler at a time (about 75 wake-ups in vain instead of 703), and on
+Windows a stream dropped right after a dropped write ends with a FIN instead of a reset. One
+function is added; no API is removed or changed.
+
 ## [1.6.5] - 2026-12-01
 
 Idle connections park. An idle HTTP/1.1 keep-alive connection of giong-http's
