@@ -1319,6 +1319,102 @@ fn a_write_after_a_dropped_write_is_not_reordered() {
     });
 }
 
+/// A stream dropped right after a write dropped mid-send ends with a FIN:
+/// the peer reads a prefix of the data, in place, then the end of the
+/// stream. On Windows the dropped send runs to its end in the kernel, and
+/// closing the socket under it reset the connection (#587); the close now
+/// waits for the send.
+#[test]
+fn a_stream_dropped_after_a_dropped_write_ends_with_a_fin() {
+    const BIG: usize = 32 << 20;
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let reader = std::thread::spawn(move || {
+        let (mut s, _) = peer.accept().unwrap();
+        // Not a byte read until the client has given up the write and the
+        // stream: its send waits for room meanwhile.
+        wait.recv().unwrap();
+        let mut all = Vec::new();
+        let res = s.read_to_end(&mut all);
+        (res.map(|_| ()), all)
+    });
+    giong::block_on(async move {
+        // On Windows with no send buffer, so that the send is surely still
+        // in flight when the write is dropped.
+        #[cfg(windows)]
+        let c = {
+            let std = std::net::TcpStream::connect(addr).unwrap();
+            socket2::SockRef::from(&std)
+                .set_send_buffer_size(0)
+                .unwrap();
+            TcpStream::from_std(std)
+        };
+        #[cfg(unix)]
+        let c = TcpStream::connect(addr).await.unwrap();
+        let data: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
+        assert!(
+            timeout(Duration::from_millis(20), c.write_all(data))
+                .await
+                .is_err(),
+            "32 MiB went out in 20 ms to a peer that reads nothing"
+        );
+        drop(c);
+        go.send(()).unwrap();
+        // The runtime goes on running while the peer reads.
+        sleep(Duration::from_millis(500)).await;
+    });
+    let (res, all) = reader.join().unwrap();
+    res.expect("the stream ends with a FIN, not a reset");
+    assert!(!all.is_empty() && all.len() < BIG, "{} bytes", all.len());
+    assert!(
+        all.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8),
+        "the bytes that arrived are in place"
+    );
+}
+
+/// The close that waits for a dropped send (see the test above) waits for
+/// a peer that never reads for 10 s at most, then resets the connection:
+/// the socket is not held for as long as the peer likes. The client has no
+/// send buffer and the peer a small receive buffer, so that the send stays
+/// in flight: Windows otherwise grows the buffers and takes it in.
+#[cfg(windows)]
+#[test]
+fn a_dropped_send_to_a_peer_that_never_reads_holds_its_socket_for_10_s_at_most() {
+    use socket2::{Domain, SockRef, Socket, Type};
+    let peer = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    peer.set_recv_buffer_size(8 * 1024).unwrap();
+    peer.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    peer.listen(1).unwrap();
+    let peer = std::net::TcpListener::from(peer);
+    let addr = peer.local_addr().unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let reader = std::thread::spawn(move || {
+        let (mut s, _) = peer.accept().unwrap();
+        wait.recv().unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).map(|_| all.len())
+    });
+    giong::block_on(async move {
+        let std = std::net::TcpStream::connect(addr).unwrap();
+        SockRef::from(&std).set_send_buffer_size(0).unwrap();
+        let c = TcpStream::from_std(std);
+        let data = vec![b'a'; 32 << 20];
+        assert!(timeout(Duration::from_millis(20), c.write_all(data))
+            .await
+            .is_err());
+        drop(c);
+        sleep(Duration::from_secs(11)).await;
+        go.send(()).unwrap();
+    });
+    let err = reader
+        .join()
+        .unwrap()
+        .expect_err("the close resets the connection");
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+}
+
 /// A write to a peer that has stopped reading waits for it, however large:
 /// the kernel holds about a socket buffer's worth, not the whole write. On
 /// Windows an overlapped send of 32 MiB, or 512 MiB, was taken whole while
