@@ -1372,6 +1372,20 @@ impl Driver {
     }
 
     /// See `Uring::shrink_multi`; the other drivers keep no queue.
+    /// Stream receive `key` can come back short with more data queued (see
+    /// `Readiness::recv_stops_short`). Only the epoll driver skips receives
+    /// after a short one.
+    pub(crate) fn recv_stops_short(&mut self, key: usize) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.recv_stops_short(key),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = key;
+            }
+        }
+    }
+
     pub(crate) fn shrink_multi(&mut self, key: usize) {
         split!(self, d => d.shrink_multi(key), {
             let _ = key;

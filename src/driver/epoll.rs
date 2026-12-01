@@ -15,6 +15,15 @@ pub(crate) struct Epoll {
     pwait2: bool,
 }
 
+/// What a descriptor is registered for: edge-triggered reads, writes, the
+/// peer's end and (where the stream receive skips, see
+/// `Poller::TELLS_STOPS_SHORT`) urgent data.
+const INTEREST: u32 = (libc::EPOLLIN
+    | libc::EPOLLOUT
+    | libc::EPOLLRDHUP
+    | libc::EPOLLET
+    | if cfg!(miri) { 0 } else { libc::EPOLLPRI }) as u32;
+
 impl Poller for Epoll {
     const SKIP_EMPTY_POLL: bool = false;
 
@@ -57,11 +66,7 @@ impl Poller for Epoll {
 
     fn register(&self, fd: RawFd, token: u64) -> Result<(), i32> {
         let mut ev = libc::epoll_event {
-            events: (libc::EPOLLIN
-                | libc::EPOLLPRI
-                | libc::EPOLLOUT
-                | libc::EPOLLRDHUP
-                | libc::EPOLLET) as u32,
+            events: INTEREST,
             u64: token,
         };
         let epfd = self.epfd.as_raw_fd();
@@ -82,11 +87,7 @@ impl Poller for Epoll {
 
     fn rearm(&self, fd: RawFd, token: u64) -> i32 {
         let mut ev = libc::epoll_event {
-            events: (libc::EPOLLIN
-                | libc::EPOLLPRI
-                | libc::EPOLLOUT
-                | libc::EPOLLRDHUP
-                | libc::EPOLLET) as u32,
+            events: INTEREST,
             u64: token,
         };
         // SAFETY: valid descriptors and a valid event.
@@ -166,7 +167,9 @@ impl Poller for Epoll {
         (data, events & READABLE != 0, events & WRITABLE != 0)
     }
 
-    const TELLS_STOPS_SHORT: bool = true;
+    // Miri's epoll has no EPOLLPRI, which a stream receive needs to skip
+    // safely (urgent data): every receive is made there.
+    const TELLS_STOPS_SHORT: bool = !cfg!(miri);
 
     fn stops_short(&self, i: usize) -> bool {
         const STOPS_SHORT: u32 =

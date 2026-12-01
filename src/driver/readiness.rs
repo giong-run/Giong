@@ -1086,6 +1086,19 @@ impl<P: Poller> Readiness<P> {
         }
     }
 
+    /// Stream receive `key` can come back short with more data queued
+    /// (kernel TLS stops at the end of each record): it is never taken for
+    /// empty after a short receive (see [`recv_tcp`](Self::recv_tcp)).
+    pub(crate) fn recv_stops_short(&mut self, key: usize) {
+        if let Some(EOp::Multi {
+            io: Some(MultiIo::Recv { tcp, .. }),
+            ..
+        }) = self.ops.get_mut(key)
+        {
+            *tcp = false;
+        }
+    }
+
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         let io = match self.ops.get(key) {
             Some(EOp::Multi { io: Some(io), .. }) => *io,
