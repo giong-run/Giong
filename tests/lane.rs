@@ -285,10 +285,23 @@ fn a_panic_after_the_closure_does_not_cost_the_lane_a_thread() {
         .max_blocking_threads(2)
         .compute_threads(2)
         .block_on(async {
+            // The closures make their values only once every handle is
+            // gone, so that no value is dropped by its handle instead.
+            let go = Arc::new(AtomicBool::new(false));
+            let after_go = |go: &Arc<AtomicBool>| {
+                let go = go.clone();
+                move || {
+                    while !go.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    PanicsWhenDropped
+                }
+            };
             for _ in 0..4 {
-                drop(giong::spawn_blocking(|| PanicsWhenDropped));
-                drop(giong::spawn_compute(|| PanicsWhenDropped));
+                drop(giong::spawn_blocking(after_go(&go)));
+                drop(giong::spawn_compute(after_go(&go)));
             }
+            go.store(true, Ordering::Release);
             let blocking =
                 giong::time::timeout(Duration::from_secs(10), giong::spawn_blocking(|| 7));
             assert_eq!(blocking.await.expect("the blocking lane hung").unwrap(), 7);
