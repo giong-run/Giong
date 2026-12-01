@@ -264,3 +264,39 @@ fn closures_that_have_not_started_are_cancelled_when_the_runtime_stops() {
 fn spawn_blocking_outside_a_runtime_panics_with_a_code() {
     drop(giong::spawn_blocking(|| ()));
 }
+
+/// A value whose destructor panics.
+struct PanicsWhenDropped;
+
+impl Drop for PanicsWhenDropped {
+    fn drop(&mut self) {
+        panic!("dropped (expected by the test)");
+    }
+}
+
+#[test]
+fn a_panic_after_the_closure_does_not_cost_the_lane_a_thread() {
+    // With its handle dropped, a closure's value is dropped on the lane
+    // thread, outside the closure's own catch. A thread that unwound there
+    // stayed counted as busy: with a limit of two threads, two such values
+    // left a lane that never ran a closure again.
+    giong::Builder::new()
+        .workers(1)
+        .max_blocking_threads(2)
+        .compute_threads(2)
+        .block_on(async {
+            for _ in 0..4 {
+                drop(giong::spawn_blocking(|| PanicsWhenDropped));
+                drop(giong::spawn_compute(|| PanicsWhenDropped));
+            }
+            let blocking =
+                giong::time::timeout(Duration::from_secs(10), giong::spawn_blocking(|| 7));
+            assert_eq!(blocking.await.expect("the blocking lane hung").unwrap(), 7);
+            let compute = giong::time::timeout(Duration::from_secs(10), giong::spawn_compute(|| 8));
+            assert_eq!(compute.await.expect("the compute lane hung").unwrap(), 8);
+            let stats = giong::handle().lane_stats();
+            assert!(stats.blocking.threads <= 2, "{stats:?}");
+            assert!(stats.compute.threads <= 2, "{stats:?}");
+        })
+        .unwrap();
+}

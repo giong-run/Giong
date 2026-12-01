@@ -15,6 +15,7 @@
 //! more than about one of its jobs per thread. Other pools are plain FIFOs.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -319,7 +320,12 @@ impl Pool {
             if let Some((class, job)) = state.jobs.pop(self.cfg.fair) {
                 drop(state);
                 let start = self.cfg.fair.then(Instant::now);
-                job();
+                // A job catches its closure's panics, but not those of what
+                // it drops afterwards (the closure's value when its handle
+                // is gone, a panic payload) or of a waker it wakes. A thread
+                // unwound by one would stay counted as busy here, and once
+                // `max_threads` had, no job would ever run again.
+                let _ = panic::catch_unwind(AssertUnwindSafe(job));
                 state = lock(&self.state);
                 if let Some(start) = start {
                     state.jobs.charge(class, start.elapsed());
