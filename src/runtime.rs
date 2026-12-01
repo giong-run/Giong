@@ -1698,7 +1698,9 @@ impl Builder {
     /// giong's own threads (the [`spawn_blocking`](crate::spawn_blocking)
     /// pool and the blocking pool behind file operations, the accept, signal
     /// and recording threads) run on every CPU of the mask, even when a
-    /// worker starts them. A thread a task starts itself with
+    /// worker starts them. That mask is read once, by the first runtime in
+    /// the process that pins: a later runtime built under a different mask
+    /// sends its helper threads to the first one's CPUs. A thread a task starts itself with
     /// [`std::thread::spawn`] inherits its worker's one CPU, as any Linux or
     /// Windows thread inherits the CPUs of the thread that starts it: start
     /// it from `main`, or use `spawn_blocking`.
