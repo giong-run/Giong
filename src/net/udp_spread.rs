@@ -132,9 +132,10 @@ pub(crate) fn bind<T>(
             // the members rely on.
             let events = Arc::new(AcceptEvents::new(group.master.as_raw_socket() as RawSock)?);
             let (for_thread, shared) = (events.clone(), group.clone());
-            let thread = std::thread::Builder::new()
-                .name("giong-udp".into())
-                .spawn(move || shared.dispatch(&for_thread))?;
+            let thread = crate::runtime::spawn_helper(
+                std::thread::Builder::new().name("giong-udp".into()),
+                move || shared.dispatch(&for_thread),
+            )?;
             state.dispatcher = Some((events, thread));
             group.dispatching.store(true, Ordering::Release);
             // The first socket may be waiting in its own receive: it has

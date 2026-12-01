@@ -97,6 +97,20 @@ pub(crate) fn pin_to_cpu(cpu: usize) {
     unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << cpu) };
 }
 
+/// Lets the calling thread run on `cpus` only, CPUs of its processor group.
+/// Failure is not fatal: the thread keeps the CPUs it had.
+pub(crate) fn set_cpus(cpus: &[usize]) {
+    let mask = cpus
+        .iter()
+        .filter(|&&cpu| cpu < usize::BITS as usize)
+        .fold(0usize, |mask, &cpu| mask | 1 << cpu);
+    if mask == 0 {
+        return;
+    }
+    // SAFETY: the pseudo-handle of the current thread is always valid.
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+}
+
 /// Fills `buf` from the system's random source; `false` if it failed.
 pub(crate) fn random_bytes(buf: &mut [u8]) -> bool {
     // The process-wide generator Windows seeds from the kernel; it is the
