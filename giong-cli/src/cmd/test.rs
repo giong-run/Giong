@@ -72,6 +72,11 @@ pub fn parse_output(out: &str) -> RunResult {
     let mut r = RunResult::default();
     let mut current: Option<(String, String)> = None;
     let mut sections: Vec<(String, String)> = Vec::new();
+    // A summary whose "test result: " came without its counts: libtest
+    // writes the line in pieces, flushing each, so a process a test left
+    // running can write a line of its own between them ("test result: beat"
+    // then "ok. 2 passed; ..."). The counts come on a later line.
+    let mut counts_pending = false;
     for line in out.lines() {
         let t = line.trim();
         // libtest: "test users::create has been running for over 60 seconds"
@@ -82,7 +87,18 @@ pub fn parse_output(out: &str) -> RunResult {
             r.slow.push(name.to_string());
         }
         // libtest: "test result: FAILED. 3 passed; 1 failed; 0 ignored; ..."
-        if let Some(rest) = t.strip_prefix("test result: ") {
+        let summary = match t.strip_prefix("test result: ") {
+            Some(rest) => {
+                counts_pending = !rest.contains(" passed;");
+                Some(rest)
+            }
+            None if counts_pending && t.contains(" passed;") && t.contains(" failed;") => {
+                counts_pending = false;
+                Some(t)
+            }
+            None => None,
+        };
+        if let Some(rest) = summary {
             for part in rest.split(';') {
                 let words: Vec<&str> = part.split_whitespace().collect();
                 let n = |i: usize| words.get(i).and_then(|w| w.parse::<u64>().ok());
@@ -638,6 +654,18 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(r.build_error.is_none());
     }
 
+    /// A process a test left running writes between the pieces of libtest's
+    /// summary line: the counts still count.
+    #[test]
+    fn a_summary_split_by_another_writer_still_counts() {
+        let out = "running 2 tests\nbeat\ntest result: beat\nok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s\n\nrunning 3 tests\ntest result: FAILED\nbeat\n. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s\n";
+        let r = parse_output(out);
+        assert_eq!((r.passed, r.failed, r.ignored), (4, 1, 0));
+        // Without a summary waiting for its counts, such a line is not one.
+        let r = parse_output("note: 1 passed; 1 failed; elsewhere\n");
+        assert_eq!((r.passed, r.failed), (0, 0));
+    }
+
     #[test]
     fn nextest_output() {
         let out = "        PASS [   0.003s] api tests::a\n        FAIL [   0.010s] api tests::b\n     Summary [   0.2s] 3 tests run: 1 passed, 1 failed, 1 skipped\n";
@@ -740,7 +768,9 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         .unwrap();
         let took = started.elapsed();
         assert_eq!(r.timed_out, None, "{r:?}");
-        assert_eq!((r.passed, r.failed), (2, 0), "{r:?}");
+        // The output's lines with "test", to show how a count went missing.
+        let lines: Vec<&str> = all.lines().filter(|l| l.contains("test")).collect();
+        assert_eq!((r.passed, r.failed), (2, 0), "{r:?}\n{}", lines.join("\n"));
         assert!(r.build_error.is_none(), "{r:?}");
         assert!(
             all.matches("not utf-8").count() >= 20_000,
