@@ -220,7 +220,11 @@ fn other_tasks_run_while_a_write_waits() {
         let res = timeout(Duration::from_millis(200), client.write(b"x".to_vec())).await;
         assert!(res.is_err());
         counter.abort();
-        assert!(ticks.get() >= 20, "{} ticks", ticks.get());
+        // A worker held by the waiting write would tick once or not at all.
+        // A free one ticks every millisecond or so on Linux, but a 1 ms
+        // sleep can take 10 ms or more on a busy macOS runner (15 ticks in
+        // 200 ms there), so only a handful are required.
+        assert!(ticks.get() >= 5, "{} ticks", ticks.get());
         // 1 + 2 + 4 + 8 + 16 + 32 + ... ms: about a dozen tries in 200 ms.
         let tries = hook::handed_out();
         assert!((5..=25).contains(&tries), "{tries} tries");
