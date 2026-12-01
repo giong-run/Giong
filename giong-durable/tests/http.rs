@@ -18,7 +18,11 @@ fn payments(seen: Rc<RefCell<Vec<String>>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     giong::spawn(async move {
+        // No memory floor: the macOS runner's free and inactive memory once
+        // fell under the default 256 MiB, and the server refused the test's
+        // connection (GIONG-E1121). The sim tests' servers do the same.
         Server::new()
+            .min_free_memory(0)
             .serve(listener, move |req: Request| {
                 let seen = seen.clone();
                 async move {

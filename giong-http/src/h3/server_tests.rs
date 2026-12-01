@@ -568,6 +568,78 @@ fn responses_the_client_does_not_take_are_held_within_the_budget() {
             assert_eq!(reply.body.len(), 1 << 20);
         }
         assert_eq!(COUNTED.load(Ordering::Relaxed), 40);
+        // Each time the bytes fell below the budget, one waiting handler
+        // was woken, not every one (#282): about 75 woken to wait again
+        // here, where waking all of them each time made 703.
+        let in_vain = super::server::WOKEN_IN_VAIN.with(|n| n.get());
+        assert!(in_vain < 200, "{in_vain} handlers woken to wait again");
+    });
+}
+
+#[test]
+fn waiting_handlers_given_up_on_pass_their_turn_on() {
+    run(|| async {
+        // As above, with 40 answers of 1 MiB waiting on a 1 MiB budget, then
+        // the client stops every other stream before it reads: with one
+        // waiting handler woken at a time (#282), the handlers of the
+        // streams it reads must each still get their turn.
+        let client = connect_with(
+            Server::new(),
+            TransportConfig::default().windows(64 * 1024, 64 * 1024),
+        )
+        .await;
+        let mut streams = Vec::new();
+        for _ in 0..40 {
+            let (mut send, recv) = client.conn.open_bi().await.unwrap();
+            send.write_all(&get("/big")).await.unwrap();
+            send.finish().unwrap();
+            streams.push((send, recv));
+        }
+        giong::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut kept = Vec::new();
+        for (i, (send, mut recv)) in streams.into_iter().enumerate() {
+            if i % 2 == 1 {
+                recv.stop(0x10c);
+            } else {
+                kept.push((send, recv));
+            }
+        }
+        let reads: Vec<_> = kept
+            .into_iter()
+            .map(|(send, mut recv)| {
+                giong::spawn(async move {
+                    let _send = send;
+                    parse(&recv.read_to_end(2 << 20).await.unwrap())
+                })
+            })
+            .collect();
+        let total = reads.len();
+        let answered = std::rc::Rc::new(std::cell::Cell::new(0));
+        let all = {
+            let answered = answered.clone();
+            async move {
+                for read in reads {
+                    let reply = read.await.unwrap();
+                    assert_eq!(reply.status(), 200);
+                    assert_eq!(reply.body, pattern(1 << 20));
+                    answered.set(answered.get() + 1);
+                }
+            }
+        };
+        // A hang shows as a failure, not a stuck job. About 2 s here, but
+        // ThreadSanitizer, with the rest of the suite running beside it,
+        // ran past 20 s (#650): 20 MiB through QUIC's encryption is slow
+        // under it.
+        // How many came tells a stall (stuck at some count) from slowness.
+        if giong::time::timeout(Duration::from_secs(120), all)
+            .await
+            .is_err()
+        {
+            panic!(
+                "{} of {total} handlers left waiting answered in 120 s",
+                answered.get()
+            );
+        }
     });
 }
 

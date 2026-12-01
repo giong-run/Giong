@@ -1041,6 +1041,15 @@ impl Server {
     /// its next request waiting, so a connection holds at most the budget
     /// and the answer that went past it. A `&'static` body does not count,
     /// and a file only for the 64 KiB piece of it being sent.
+    ///
+    /// Handlers that were already running wait too, at their next `.await`,
+    /// and keep what they hold across it until the client takes its answers
+    /// or `write_timeout` resets the stream it does not take. Letting them
+    /// run on would let one connection hold every answer it asked for, so
+    /// keep a pool connection taken for a transaction, or a lock, only as
+    /// long as the work needs it, and build a large answer after letting go
+    /// of it: statements run on the pool itself hold no connection while
+    /// they wait.
     pub fn max_concurrent_streams(mut self, max: u32) -> Self {
         self.cfg.max_concurrent_streams = max.max(1);
         self

@@ -295,7 +295,15 @@ fn deadlines_leave_nothing_behind() {
         let mut cut = 0;
         for i in 0..20 {
             let stream = TcpStream::connect(addr).await.unwrap();
-            let out = within(Duration::from_millis(100), async {
+            // The silent peers' reads are cut at 100 ms. The echoing ones'
+            // get 10 s, which no machine needs for a loopback echo: macOS
+            // under ThreadSanitizer once took more than 100 ms (#643).
+            let deadline = if i % 2 == 0 {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(10)
+            };
+            let out = within(deadline, async {
                 stream.write_all(&b"x"[..]).await.0.unwrap();
                 stream.read(vec![0u8; 8]).await.0
             })
