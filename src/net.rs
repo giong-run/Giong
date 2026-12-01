@@ -775,7 +775,8 @@ impl StreamSocket {
                             return Poll::Pending;
                         }
                         let fd = self.sock.as_raw_fd();
-                        driver.arm_multi(key, MultiIo::Recv { fd, once });
+                        let tcp = !self.unix.get();
+                        driver.arm_multi(key, MultiIo::Recv { fd, once, tcp });
                     }
                     MultiPoll::Pending => {
                         if driver.kind() == crate::DriverKind::IoUring && self.end_was_missed() {

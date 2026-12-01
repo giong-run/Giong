@@ -57,7 +57,11 @@ impl Poller for Epoll {
 
     fn register(&self, fd: RawFd, token: u64) -> Result<(), i32> {
         let mut ev = libc::epoll_event {
-            events: (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32,
+            events: (libc::EPOLLIN
+                | libc::EPOLLPRI
+                | libc::EPOLLOUT
+                | libc::EPOLLRDHUP
+                | libc::EPOLLET) as u32,
             u64: token,
         };
         let epfd = self.epfd.as_raw_fd();
@@ -78,7 +82,11 @@ impl Poller for Epoll {
 
     fn rearm(&self, fd: RawFd, token: u64) -> i32 {
         let mut ev = libc::epoll_event {
-            events: (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32,
+            events: (libc::EPOLLIN
+                | libc::EPOLLPRI
+                | libc::EPOLLOUT
+                | libc::EPOLLRDHUP
+                | libc::EPOLLET) as u32,
             u64: token,
         };
         // SAFETY: valid descriptors and a valid event.
@@ -156,5 +164,15 @@ impl Poller for Epoll {
         // Copied out: the struct is packed on x86-64.
         let (events, data) = (self.events[i].events, self.events[i].u64);
         (data, events & READABLE != 0, events & WRITABLE != 0)
+    }
+
+    const TELLS_STOPS_SHORT: bool = true;
+
+    fn stops_short(&self, i: usize) -> bool {
+        const STOPS_SHORT: u32 =
+            (libc::EPOLLPRI | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;
+        // Copied out, as above.
+        let events = self.events[i].events;
+        events & STOPS_SHORT != 0
     }
 }

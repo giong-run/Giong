@@ -1534,9 +1534,15 @@ impl Uring {
         let io = match io {
             // Readers are not keeping up and their data is piling up on the
             // heap: take no more than the reader asks for.
-            MultiIo::Recv { fd, once: false } if self.heap_pressure => {
-                MultiIo::Recv { fd, once: true }
-            }
+            MultiIo::Recv {
+                fd,
+                once: false,
+                tcp,
+            } if self.heap_pressure => MultiIo::Recv {
+                fd,
+                once: true,
+                tcp,
+            },
             io => io,
         };
         let multishot = matches!(io, MultiIo::Recv { once: false, .. });
@@ -1565,18 +1571,22 @@ impl Uring {
             // kernel TLS): the pool takes the buffer back, lends it again,
             // and two receives write the same memory, one stream's data into
             // another's.
-            MultiIo::Recv { fd, once: true } => (
+            MultiIo::Recv { fd, once: true, .. } => (
                 opcode::Recv::new(types::Fd(fd), std::ptr::null_mut(), 0)
                     .buf_group(RingId::Whole.group())
                     .build()
                     .flags(squeue::Flags::BUFFER_SELECT),
                 RingId::Whole,
             ),
-            MultiIo::Recv { fd, once: false } if bundle => (
+            MultiIo::Recv {
+                fd, once: false, ..
+            } if bundle => (
                 opcode::RecvMultiBundle::new(types::Fd(fd), stream_ring.group()).build(),
                 stream_ring,
             ),
-            MultiIo::Recv { fd, once: false } => (
+            MultiIo::Recv {
+                fd, once: false, ..
+            } => (
                 opcode::RecvMulti::new(types::Fd(fd), stream_ring.group()).build(),
                 stream_ring,
             ),

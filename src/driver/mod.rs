@@ -702,6 +702,12 @@ pub(crate) enum MultiIo {
         // readiness anyway.
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         once: bool,
+        /// A TCP stream, where a receive that comes back short means the
+        /// socket was empty (read by the epoll driver only: a Unix stream
+        /// stops short of a message that carries descriptors, with more
+        /// data queued behind it).
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        tcp: bool,
     },
     /// Datagrams into pool buffers, each laid out as io_uring's
     /// `io_uring_recvmsg_out` header, then the sender's address in a field
