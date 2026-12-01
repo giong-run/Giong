@@ -2085,6 +2085,28 @@ impl Uring {
         self.push(sqe);
     }
 
+    /// `park(Park::Poll)` when it would do nothing but count the turn: the
+    /// wake-up read is armed, nothing waits to be dropped, no SQE is queued,
+    /// the kernel has no task work or overflowed completions waiting, and
+    /// no completion waits to be reaped. A busy worker whose tasks wake
+    /// each other without I/O polls before every batch; this test, inlined
+    /// into the event loop, spares it the call.
+    #[inline(always)]
+    pub(crate) fn poll_is_idle(&mut self) -> bool {
+        if !(self.wake_armed || self.closing) || !self.graveyard.is_empty() {
+            return false;
+        }
+        let busy = {
+            let sq = self.ring.submission();
+            sq.len() > 0 || sq.taskrun() || sq.cq_overflow()
+        };
+        if busy || !self.ring.completion().is_empty() {
+            return false;
+        }
+        self.turn = self.turn.wrapping_add(1);
+        true
+    }
+
     /// Enters the kernel: submits queued SQEs, optionally waits, then dispatches
     /// completions. Returns resources that must be dropped outside the driver.
     pub(crate) fn park(&mut self, mode: Park) -> Vec<Box<dyn Any>> {

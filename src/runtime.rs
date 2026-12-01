@@ -945,7 +945,7 @@ impl Worker {
                     self.polled_since_io.set(0);
                 }
                 // Just exchange work with the kernel.
-                let graveyard = self.driver.borrow_mut().park(Park::Poll);
+                let graveyard = self.driver.borrow_mut().poll();
                 bury(graveyard);
                 self.fire_timers();
                 continue;
@@ -954,7 +954,7 @@ impl Worker {
             if let Some(spin) = self.spin {
                 // Hand queued submissions (responses!) to the kernel first, then
                 // watch for new work without giving up the CPU.
-                let graveyard = self.driver.borrow_mut().park(Park::Poll);
+                let graveyard = self.driver.borrow_mut().poll();
                 bury(graveyard);
                 self.fire_timers();
                 if !self.queue.borrow().is_empty() || self.spin_for_work(spin) {

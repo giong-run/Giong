@@ -1605,6 +1605,20 @@ impl Driver {
         each!(self, d => d.park(mode))
     }
 
+    /// `park(Park::Poll)`, without the call when io_uring has nothing to
+    /// submit or reap (see `Uring::poll_is_idle`): what a busy worker's
+    /// event loop does between batches of tasks.
+    #[inline(always)]
+    pub(crate) fn poll(&mut self) -> Vec<Box<dyn Any>> {
+        #[cfg(target_os = "linux")]
+        if let Driver::Uring(d) = self {
+            if d.poll_is_idle() {
+                return Vec::new();
+            }
+        }
+        self.park(Park::Poll)
+    }
+
     /// Cancels what is left and waits for it. `false` means something may
     /// still use the driver's memory: the caller must leak it.
     pub(crate) fn shutdown(&mut self) -> bool {
