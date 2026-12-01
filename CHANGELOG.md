@@ -8,6 +8,15 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Idle connections park. An idle HTTP/1.1 keep-alive connection of giong-http's
+`Server::serve` now gives up its task after `Server::park_idle_after` (default 1 s) and keeps
+only its socket, its place under `max_connections` and its idle deadline, so 10,000 idle
+connections of `bench/giong-web` take 184 bytes each on io_uring instead of 1,214 (240
+instead of 1,221 on epoll), less than Bun's 0.28 KiB in the same benchmark; the request path
+runs the same number of instructions. After a burst of tasks ends, a worker gives the memory
+it left behind back to the system (with glibc through `malloc_trim`, which the process calls
+for at most a thousandth of its time). No API is removed or changed.
+
 ## [1.6.4] - 2026-11-30
 
 Adaptive receive, record and replay, and PostgreSQL notifications. On io_uring, a saturated
