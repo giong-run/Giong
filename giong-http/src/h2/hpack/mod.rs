@@ -103,9 +103,15 @@ pub(crate) struct Known {
 }
 
 impl Known {
+    // The request's pseudo-headers: only the client (the `client` feature)
+    // writes them, and the tests check every name either way.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) const AUTHORITY: Self = Self::new(b":authority");
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) const METHOD: Self = Self::new(b":method");
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) const PATH: Self = Self::new(b":path");
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) const SCHEME: Self = Self::new(b":scheme");
     pub(crate) const STATUS: Self = Self::new(b":status");
     pub(crate) const CONTENT_LENGTH: Self = Self::new(b"content-length");
