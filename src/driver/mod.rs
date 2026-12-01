@@ -702,6 +702,12 @@ pub(crate) enum MultiIo {
         // readiness anyway.
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         once: bool,
+        /// A TCP stream, where a receive that comes back short means the
+        /// socket was empty (read by the epoll driver only: a Unix stream
+        /// stops short of a message that carries descriptors, with more
+        /// data queued behind it).
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        tcp: bool,
     },
     /// Datagrams into pool buffers, each laid out as io_uring's
     /// `io_uring_recvmsg_out` header, then the sender's address in a field
@@ -1366,6 +1372,20 @@ impl Driver {
     }
 
     /// See `Uring::shrink_multi`; the other drivers keep no queue.
+    /// Stream receive `key` can come back short with more data queued (see
+    /// `Readiness::recv_stops_short`). Only the epoll driver skips receives
+    /// after a short one.
+    pub(crate) fn recv_stops_short(&mut self, key: usize) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.recv_stops_short(key),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = key;
+            }
+        }
+    }
+
     pub(crate) fn shrink_multi(&mut self, key: usize) {
         split!(self, d => d.shrink_multi(key), {
             let _ = key;

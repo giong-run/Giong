@@ -98,6 +98,20 @@ pub(crate) trait Poller: Sized {
     /// "readable" and "writable" (end of stream and errors count as both
     /// where they apply).
     fn event(&self, i: usize) -> (u64, bool, bool);
+    /// The poller says when a short receive may leave something behind
+    /// ([`stops_short`](Self::stops_short)), so a TCP stream whose last
+    /// receive came back short may skip the next one until data is reported
+    /// (see [`Registration::dry`]).
+    const TELLS_STOPS_SHORT: bool = false;
+    /// Whether event `i` of the last wait reports what a receive that came
+    /// back short may leave behind without a later event: urgent data
+    /// (`EPOLLPRI`; a TCP receive stops at its mark, with data queued behind
+    /// it), or the peer's end of stream or an error (`EPOLLRDHUP`,
+    /// `EPOLLHUP`, `EPOLLERR`; the receive that takes the last data does not
+    /// report the end, and no event comes for it again).
+    fn stops_short(&self, _i: usize) -> bool {
+        true
+    }
 }
 
 /// Token of the worker's wake-up bell (cross-thread wake-ups).
@@ -242,6 +256,19 @@ struct Registration {
     armed: bool,
     /// Datagrams received since the descriptor was last added to the set.
     datagrams: u32,
+    /// A TCP stream's last receive came back short (or found nothing), and
+    /// no "readable" event has come since: the socket is empty, and the
+    /// next receive would only find that out with a system call (#291).
+    /// Edge-triggered, the poller reports any data that arrives after that
+    /// receive, which clears it. Short does not mean empty after urgent
+    /// data (a TCP receive stops at its mark) or once the peer's end of
+    /// stream or an error has been reported (the receive that takes the
+    /// last data does not report the end, and no event comes for it
+    /// again), so such a stream is never taken for empty (`stops_short`).
+    dry: bool,
+    /// An event said a short receive may leave something behind (see
+    /// [`Poller::stops_short`] and `dry`). Never cleared.
+    stops_short: bool,
 }
 
 enum Lifecycle {
@@ -505,6 +532,8 @@ impl<P: Poller> Readiness<P> {
                 writers: Vec::new(),
                 armed: true,
                 datagrams: 0,
+                dry: false,
+                stops_short: false,
             }),
         );
         Ok(())
@@ -1057,6 +1086,21 @@ impl<P: Poller> Readiness<P> {
         }
     }
 
+    /// Stream receive `key` can come back short with more data queued
+    /// (kernel TLS stops at the end of each record): it is never taken for
+    /// empty after a short receive (see [`recv_tcp`](Self::recv_tcp)).
+    /// Only epoll skips receives, so only Linux calls it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recv_stops_short(&mut self, key: usize) {
+        if let Some(EOp::Multi {
+            io: Some(MultiIo::Recv { tcp, .. }),
+            ..
+        }) = self.ops.get_mut(key)
+        {
+            *tcp = false;
+        }
+    }
+
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         let io = match self.ops.get(key) {
             Some(EOp::Multi { io: Some(io), .. }) => *io,
@@ -1083,11 +1127,50 @@ impl<P: Poller> Readiness<P> {
                 let outcome = self.accept(fd);
                 self.received(key, fd, outcome, waker, false)
             }
+            MultiIo::Recv { tcp: true, .. } if P::TELLS_STOPS_SHORT => {
+                self.recv_tcp(key, fd, waker)
+            }
             _ => {
                 let outcome = self.recv_into_pool(fd);
                 self.received(key, fd, outcome, waker, true)
             }
         }
+    }
+
+    /// A TCP stream's receive: none when its last one showed the socket
+    /// empty and no data has been reported since (see
+    /// [`Registration::dry`]), which saves the `recv` that would find
+    /// nothing after every message. The epoll driver only (see
+    /// [`Poller::TELLS_STOPS_SHORT`]).
+    #[inline(always)]
+    fn recv_tcp(&mut self, key: usize, fd: RawFd, waker: &Waker) -> MultiPoll {
+        if let Some(Some(Slot::Pollable(reg))) = self.fds.get(fd as usize) {
+            if reg.dry {
+                self.wait_alone(fd, waker);
+                return MultiPoll::Pending;
+            }
+        }
+        let (outcome, short) = match self.pool.next_free() {
+            None => (None, false),
+            Some((bid, ptr, len)) => {
+                // SAFETY: `ptr` is a free pool buffer of `len` bytes.
+                let res = retry(|| unsafe { libc::recv(fd, ptr.cast(), len, libc::MSG_DONTWAIT) });
+                match res {
+                    n if n > 0 => {
+                        self.pool.take_next();
+                        (Some(Ok((n, pooled_flags(bid)))), (n as usize) < len)
+                    }
+                    0 => (Some(Ok((0, 0))), false),
+                    e => (Some(Err(e)), is_would_block(e)),
+                }
+            }
+        };
+        if short {
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
+                reg.dry = !reg.stops_short;
+            }
+        }
+        self.received(key, fd, outcome, waker, true)
     }
 
     /// [`poll_multi`](Self::poll_multi) for a datagram socket's receive:
@@ -1583,6 +1666,10 @@ impl<P: Poller> Readiness<P> {
                         continue;
                     }
                     if readable {
+                        reg.dry = false;
+                        if P::TELLS_STOPS_SHORT && !reg.stops_short && self.poller.stops_short(i) {
+                            reg.stops_short = true;
+                        }
                         reg.readers.wake();
                     }
                     if writable {

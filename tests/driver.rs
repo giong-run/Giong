@@ -565,3 +565,112 @@ fn io_uring_features_are_the_ones_the_kernel_has() {
         }
     }
 }
+
+/// The epoll driver skips a TCP stream's receive while its last one showed
+/// the socket empty (#291). A receive stops short at urgent data's mark
+/// with data behind it, and no new event comes for that data: the stream
+/// must still get it.
+#[cfg(target_os = "linux")]
+#[test]
+fn data_behind_urgent_data_arrives_on_every_driver() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let mut kinds = vec![READINESS];
+    if io_uring_available() {
+        kinds.push(DriverKind::IoUring);
+    }
+    for kind in kinds {
+        giong::Builder::new()
+            .driver(kind)
+            .block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let peer = std::thread::spawn(move || {
+                    let mut s = std::net::TcpStream::connect(addr).unwrap();
+                    s.set_nodelay(true).unwrap();
+                    s.write_all(b"0").unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    s.write_all(b"12345").unwrap();
+                    // SAFETY: a valid socket and a 1-byte buffer.
+                    let sent = unsafe {
+                        libc::send(s.as_raw_fd(), b"X".as_ptr().cast(), 1, libc::MSG_OOB)
+                    };
+                    assert_eq!(sent, 1);
+                    s.write_all(b"67890").unwrap();
+                    // Nothing more until the reader has it all.
+                    std::thread::sleep(Duration::from_secs(10));
+                });
+                let stream = listener.accept().await.unwrap();
+                // The first receive registers the socket and leaves it empty.
+                assert_eq!(&stream.recv().await.unwrap()[..], b"0");
+                // Then everything arrives before the next receive, so that
+                // it stops at the mark.
+                giong::time::sleep(Duration::from_millis(400)).await;
+                let mut got = Vec::new();
+                let read_all = async {
+                    while got.len() < 10 {
+                        let buf = stream.recv().await.unwrap();
+                        assert!(!buf.is_empty(), "end of stream after {got:?}");
+                        got.extend_from_slice(&buf);
+                    }
+                };
+                giong::time::timeout(Duration::from_secs(5), read_all)
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind}: stuck after {got:?}"));
+                assert_eq!(got, b"1234567890", "{kind}");
+                drop(peer);
+            })
+            .unwrap();
+    }
+}
+
+/// As above, for the end of the stream: the receive that takes the last
+/// data comes back short without reporting the end, and the end was
+/// already reported with that data, so no event comes for it again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_end_of_a_stream_behind_its_last_data_arrives_on_every_driver() {
+    use std::io::Write;
+
+    let mut kinds = vec![READINESS];
+    if io_uring_available() {
+        kinds.push(DriverKind::IoUring);
+    }
+    for kind in kinds {
+        giong::Builder::new()
+            .driver(kind)
+            .block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let peer = std::thread::spawn(move || {
+                    let mut s = std::net::TcpStream::connect(addr).unwrap();
+                    s.write_all(b"0").unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    s.write_all(b"last").unwrap();
+                    s.shutdown(std::net::Shutdown::Write).unwrap();
+                    std::thread::sleep(Duration::from_secs(10));
+                });
+                let stream = listener.accept().await.unwrap();
+                assert_eq!(&stream.recv().await.unwrap()[..], b"0");
+                // The last data and the end arrive before the next receive.
+                giong::time::sleep(Duration::from_millis(400)).await;
+                let mut got = Vec::new();
+                let read_all = async {
+                    loop {
+                        let buf = stream.recv().await.unwrap();
+                        if buf.is_empty() {
+                            return;
+                        }
+                        got.extend_from_slice(&buf);
+                    }
+                };
+                giong::time::timeout(Duration::from_secs(5), read_all)
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind}: no end after {got:?}"));
+                assert_eq!(got, b"last", "{kind}");
+                drop(peer);
+            })
+            .unwrap();
+    }
+}
