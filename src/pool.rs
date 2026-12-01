@@ -213,6 +213,10 @@ pub(crate) struct Pool {
     state: Mutex<State>,
     work: Condvar,
     cfg: PoolConfig,
+    /// The nice value of the thread that made the pool (the one that built
+    /// the runtime, whose nice value the workers have too): what threads of
+    /// a pool whose `cfg.nice` is 0 run at, wherever they were started.
+    base_nice: i32,
 }
 
 impl Pool {
@@ -230,6 +234,7 @@ impl Pool {
                 max_threads: cfg.max_threads.max(1),
                 ..cfg
             },
+            base_nice: crate::sys::thread_nice(),
         })
     }
 
@@ -312,9 +317,19 @@ impl Pool {
         // A thread started by a thread the sandbox does not cover (a
         // `Handle` used from elsewhere) gets the sandbox here.
         crate::sandbox::cover_thread();
-        if self.cfg.nice != 0 {
+        // A thread inherits the nice value of the thread that started it,
+        // which for a lane thread is whichever thread queued a job when
+        // every lane thread was busy: a compute-lane closure that calls
+        // `Handle::spawn_blocking` starts a blocking thread at nice +10.
+        // Back to the pool's priority, then; raising it may need a privilege
+        // the process lacks, and a thread left below it serves the jobs
+        // queued now and ends instead of waiting for more.
+        let lowered = if self.cfg.nice != 0 {
             crate::sys::lower_thread_priority(self.cfg.nice);
-        }
+            false
+        } else {
+            !crate::sys::set_thread_nice(self.base_nice)
+        };
         let mut state = lock(&self.state);
         loop {
             if let Some((class, job)) = state.jobs.pop(self.cfg.fair) {
@@ -333,7 +348,7 @@ impl Pool {
                 state.completed += 1;
                 continue;
             }
-            if state.stopped {
+            if state.stopped || lowered {
                 state.threads -= 1;
                 return;
             }

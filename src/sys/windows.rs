@@ -1203,6 +1203,18 @@ pub(crate) fn lower_thread_priority(_nice: i32) {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
+/// The calling thread's nice value: 0, since threads here take no nice
+/// value of their own (see [`lower_thread_priority`]).
+pub(crate) fn thread_nice() -> i32 {
+    0
+}
+
+/// Nothing to do: a new Windows thread starts at normal priority, whatever
+/// the priority of the thread that started it.
+pub(crate) fn set_thread_nice(_nice: i32) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -81,6 +81,46 @@ fn a_compute_closure_runs_below_the_workers_priority() {
     });
 }
 
+/// A blocking-lane thread started by a compute-lane closure (through a
+/// `Handle`, when every blocking thread is busy) inherits the compute lane's
+/// nice +10. It must not keep it for the blocking closures that come later:
+/// it goes back to the workers' nice value where the process may raise its
+/// priority, and otherwise ends once it has served the jobs queued.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_blocking_thread_started_from_the_compute_lane_gives_later_closures_normal_priority() {
+    // One blocking thread at most: the one the compute closure starts.
+    giong::Builder::new()
+        .workers(1)
+        .max_blocking_threads(1)
+        .block_on(async {
+            let base = nice();
+            let h = giong::handle();
+            let first = giong::spawn_compute(move || h.spawn_blocking(nice))
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            // Raised back (CAP_SYS_NICE) or still the compute lane's.
+            assert!(first == base || first == base + 10, "{first}");
+            // A thread still serving the queue may take the next closure:
+            // what matters is that it does not stay.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let later = giong::spawn_blocking(nice).await.unwrap();
+                if later == base {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "blocking closures still run at nice {later}, the workers at {base}"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .unwrap();
+}
+
 #[test]
 fn a_blocked_closure_does_not_stall_the_worker() {
     giong::block_on(async {
