@@ -1,0 +1,33 @@
+
+running 1 test
+descriptors at the start: 0=/dev/null 10=/proc/meminfo 1=/tmp/claude-0/s/soak/r2/park-uring.log 2=/tmp/claude-0/s/soak/r2/park-uring.log 3=anon_inode:[io_uring] 4=anon_inode:[eventfd] 5=socket:[208] 6=/proc/258/fd 8=/sys/fs/cgroup/memory/process_api/01a22f52-19a1-7516-95ee-034e879134e5/claude-code-bash/memory.usage_in_bytes 9=/sys/fs/cgroup/memory/process_api/01a22f52-19a1-7516-95ee-034e879134e5/claude-code-bash/memory.stat
+park soak: 7000 s, driver io_uring, 64 clients, max_connections 48
+test parked_connections_soak has been running for over 60 seconds
+round 1 at 300.693015219s: answers 113156 closed at idle timeout 8263 closed earlier 21239 connects 35165 tasks 2 fds 10 rss 4864 KiB
+round 2 at 601.302848932s: answers 226279 closed at idle timeout 16658 closed earlier 42267 connects 70293 tasks 2 fds 10 rss 4916 KiB
+round 3 at 901.866350469s: answers 340070 closed at idle timeout 24917 closed earlier 63550 connects 105566 tasks 2 fds 10 rss 4936 KiB
+round 4 at 1202.438689409s: answers 453275 closed at idle timeout 33127 closed earlier 84894 connects 140868 tasks 2 fds 10 rss 4952 KiB
+round 5 at 1503.016934392s: answers 566561 closed at idle timeout 41365 closed earlier 106185 connects 176034 tasks 2 fds 10 rss 4968 KiB
+round 6 at 1803.657923837s: answers 679723 closed at idle timeout 49755 closed earlier 127216 connects 211151 tasks 2 fds 10 rss 4972 KiB
+round 7 at 2104.196734785s: answers 792729 closed at idle timeout 58258 closed earlier 148043 connects 246139 tasks 2 fds 10 rss 4984 KiB
+round 8 at 2404.801542208s: answers 906108 closed at idle timeout 66531 closed earlier 169219 connects 281300 tasks 2 fds 10 rss 4980 KiB
+round 9 at 2705.464864394s: answers 1020111 closed at idle timeout 74769 closed earlier 190589 connects 316740 tasks 2 fds 10 rss 4988 KiB
+round 10 at 3006.04539432s: answers 1133875 closed at idle timeout 83053 closed earlier 211687 connects 351856 tasks 2 fds 10 rss 4984 KiB
+round 11 at 3306.499758247s: answers 1247506 closed at idle timeout 91308 closed earlier 232910 connects 387236 tasks 2 fds 10 rss 4996 KiB
+round 12 at 3607.073475086s: answers 1361788 closed at idle timeout 99588 closed earlier 253990 connects 422306 tasks 2 fds 10 rss 5000 KiB
+round 13 at 3907.710681387s: answers 1474851 closed at idle timeout 108096 closed earlier 274656 connects 457280 tasks 2 fds 10 rss 5004 KiB
+round 14 at 4208.309528977s: answers 1588252 closed at idle timeout 116404 closed earlier 295713 connects 492384 tasks 2 fds 10 rss 5088 KiB
+round 15 at 4508.794248689s: answers 1701812 closed at idle timeout 124633 closed earlier 317033 connects 527674 tasks 2 fds 10 rss 5092 KiB
+round 16 at 4809.356175709s: answers 1815464 closed at idle timeout 132953 closed earlier 338168 connects 562876 tasks 2 fds 10 rss 5096 KiB
+round 17 at 5109.979302556s: answers 1928630 closed at idle timeout 141278 closed earlier 359269 connects 597997 tasks 2 fds 10 rss 5108 KiB
+round 18 at 5410.625278783s: answers 2042472 closed at idle timeout 149643 closed earlier 380312 connects 633047 tasks 2 fds 10 rss 5104 KiB
+round 19 at 5711.304435139s: answers 2155937 closed at idle timeout 157943 closed earlier 401462 connects 668373 tasks 2 fds 10 rss 5104 KiB
+round 20 at 6011.94041633s: answers 2269489 closed at idle timeout 166185 closed earlier 422869 connects 703686 tasks 2 fds 10 rss 5112 KiB
+round 21 at 6312.496212209s: answers 2382313 closed at idle timeout 174502 closed earlier 443918 connects 738748 tasks 2 fds 10 rss 5116 KiB
+round 22 at 6613.137198774s: answers 2496191 closed at idle timeout 182768 closed earlier 465160 connects 774068 tasks 2 fds 10 rss 5120 KiB
+round 23 at 6913.709357776s: answers 2609872 closed at idle timeout 191033 closed earlier 486344 connects 809204 tasks 2 fds 10 rss 5124 KiB
+round 24 at 7000.506517185s: answers 2642616 closed at idle timeout 193402 closed earlier 492496 connects 819387 tasks 2 fds 10 rss 5128 KiB
+test parked_connections_soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7001.61s
+

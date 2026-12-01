@@ -114,6 +114,31 @@ tables (slab and page granularity) weigh more per connection.
   requests are traced, and 32-bit targets. `park_idle_after` of zero or at least
   `idle_timeout` turns parking off.
 
+## Soak
+
+On this head, the two drivers at once, 7,000 s each, on the machine of `conditions.txt`
+(`soak/`):
+
+- **Parked connections** (`giong-http/tests/park_soak.rs`): 64 keep-alive clients against
+  `max_connections` 48, parking after 50 ms and closing after 500 ms idle, with random
+  pauses across both times, requests sent in two pieces around the park time, and new
+  connections that evict idle and parked ones. io_uring: 2,642,616 answers, all checked,
+  819,387 connections, 193,402 closed at the idle timeout and 492,496 evicted or closed
+  earlier; epoll: 2,642,326 answers, 819,685 connections. No client waited 10 s for an
+  answer or a close. After every 300 s round the worker was back to its tasks and
+  descriptors of the start. Resident memory went from 4,864 KiB after the first round to
+  5,128 KiB after the last on io_uring, and from 4,440 to 4,656 KiB on epoll (the soak
+  fails above 8 MiB of growth).
+- **Runtime** (`tests/soak.rs`, 4 workers): io_uring 148.0 million connections and 266.3
+  million echoes, epoll 130.6 million and 235.1 million, no unexpected error.
+
+Earlier runs of the parking soak hit three 10 s stalls, all while 5 to 7 soaks shared the 4
+vCPUs (load 25 to 30). The runtime soak running at the same time recorded a plain thread,
+outside the runtime, that did not run for 9.6 s, and a file write that took 26.8 s, so the
+machine starved threads then. An instrumented run caught one stall: the worker did not run
+a task sent to it for 3 s. Since then, 2 h runs on each driver (and two more on epoll), a
+2 h run with parking off, and 20 minutes of six soaks at once have had none.
+
 ## Reproduce
 
 ```sh
