@@ -306,7 +306,45 @@ programs do: a process may do that without privileges, and with it all 1,100 cli
 answered in the same container. A hard limit of `unlimited` is read as `fs.nr_open`. To
 keep the soft limit, for a program that starts children which still use `select(2)` and
 need descriptors below 1,024 (children inherit the limit), build with
-`Builder::raise_open_files_limit(false)`. A hard limit below what the service needs is
+`Builder::raise_open_files_limit(false)`.
+
+giong does not set the limit back in every child itself, as Go does: that has to happen
+between `fork` and `exec` (`pre_exec`), and a `pre_exec` makes the standard library start
+the child with `fork` instead of `posix_spawn`, whose cost grows with the parent's memory.
+Starting `/bin/true` took 1.9 ms from a parent of 1 GB without one and 37.6 ms with one
+(154 ms from 4 GB; [#405](https://github.com/giong-run/Giong/pull/405)). To keep the raised
+limit for the service and give only the children that use `select(2)` the old one, note it
+before the first runtime is built and set it back for those commands:
+
+```rust,ignore
+use std::os::unix::process::CommandExt;
+
+fn soft_open_files_limit() -> libc::rlim_t {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `getrlimit` fills the struct it is given.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+    lim.rlim_cur
+}
+
+// In `main`, before the runtime is built.
+let soft = soft_open_files_limit();
+
+// When starting the child that uses select(2).
+let mut cmd = giong::process::Command::new("legacy-tool");
+// SAFETY: getrlimit and setrlimit are async-signal-safe.
+unsafe {
+    cmd.as_std_mut().pre_exec(move || {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim);
+        lim.rlim_cur = soft;
+        libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        Ok(())
+    });
+}
+let status = cmd.status().await?;
+```
+
+A hard limit below what the service needs is
 raised from outside: `docker run --ulimit nofile=65536:65536`, `ulimits` in Compose,
 `LimitNOFILE` in systemd. When a server does run out, each worker says so on stderr at most
 once a minute, with the limits it found ([GIONG-E1123](errors/E1123.md)), and giong-mcp's
