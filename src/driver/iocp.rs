@@ -48,6 +48,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
@@ -94,6 +95,11 @@ const ACCEPT_ADDR_LEN: usize = mem::size_of::<SOCKADDR_STORAGE>() + 16;
 
 /// How many completions one call to the kernel collects.
 const BATCH: usize = 256;
+
+/// How long a stream dropped with a send still running stays open for the
+/// send to finish (see [`Iocp::close_sock`]). A peer that has stopped
+/// reading then gets a reset, as before, instead of holding the socket.
+const CLOSE_GRACE: Duration = Duration::from_secs(10);
 
 /// The completion port. Closed when the driver and every wake handle are
 /// gone.
@@ -223,6 +229,9 @@ struct Record {
     /// A send on a socket: on a stream, it is not cancelled (see
     /// [`Iocp::cancel_op`]).
     sending: bool,
+    /// An orphaned stream send left to run: its socket's close waits for it
+    /// (see [`Iocp::close_sock`]).
+    holds_close: bool,
     /// A read of a file or pipe: a pipe whose writer is gone ends it like
     /// the end of a file.
     reading: bool,
@@ -378,6 +387,11 @@ pub(crate) struct Iocp {
     /// Records of calls that ended at once with a warning, kept until the
     /// packet that may still name them comes (see `State::Lingering`).
     lingering: HashSet<usize>,
+    /// Orphaned sends still running, by stream socket (see `close_sock`).
+    running_sends: HashMap<usize, u32>,
+    /// Stream sockets given up while their sends run, each with when it is
+    /// closed at the latest (see `close_sock`).
+    closing: HashMap<usize, Instant>,
     accept_ex: LPFN_ACCEPTEX,
     connect_ex: LPFN_CONNECTEX,
     recv_msg: LPFN_WSARECVMSG,
@@ -432,6 +446,8 @@ impl Iocp {
             graveyard: Vec::new(),
             orphans: HashSet::new(),
             lingering: HashSet::new(),
+            running_sends: HashMap::new(),
+            closing: HashMap::new(),
             accept_ex: None,
             connect_ex: None,
             recv_msg: None,
@@ -528,10 +544,80 @@ impl Iocp {
     }
 
     /// Closes a socket the caller gives up.
+    ///
+    /// A stream with a send still running, whose write future was dropped
+    /// (see [`cancel_op`](Self::cancel_op)), stays open until that send
+    /// completes, for at most [`CLOSE_GRACE`]: `closesocket` aborts a
+    /// pending send, and Windows then resets the connection, where Unix
+    /// sends what the kernel holds and ends the stream with a FIN. It
+    /// leaves the registered set at once; its value is not reused while it
+    /// is open.
     pub(crate) fn close_sock(&mut self, socket: SOCKET) {
         self.registered.remove(&socket);
+        if self.running_sends.contains_key(&socket) {
+            self.closing.insert(socket, Instant::now() + CLOSE_GRACE);
+            return;
+        }
         // SAFETY: the caller owns the socket and gives it up here.
         unsafe { closesocket(socket) };
+    }
+
+    /// An orphaned send on `socket` that held its close has completed: the
+    /// socket closes once none is left, if its owner gave it up.
+    fn send_finished(&mut self, socket: usize) {
+        let Some(left) = self.running_sends.get_mut(&socket) else {
+            return;
+        };
+        *left -= 1;
+        if *left > 0 {
+            return;
+        }
+        self.running_sends.remove(&socket);
+        if self.closing.remove(&socket).is_some() {
+            // SAFETY: given up by its owner in `close_sock`, closed once.
+            unsafe { closesocket(socket) };
+        }
+    }
+
+    /// Closes the sockets whose sends did not finish within [`CLOSE_GRACE`]
+    /// (`all`: every socket still waiting). Their sends are aborted; their
+    /// completions still come, and no longer count for the socket, whose
+    /// value a new socket may get.
+    fn close_overdue(&mut self, all: bool) {
+        let now = Instant::now();
+        let overdue: Vec<usize> = self
+            .closing
+            .iter()
+            .filter(|&(_, &at)| all || at <= now)
+            .map(|(&socket, _)| socket)
+            .collect();
+        for socket in overdue {
+            self.closing.remove(&socket);
+            self.running_sends.remove(&socket);
+            for &record in &self.orphans {
+                // SAFETY: an orphan is alive until its completion.
+                let rec = unsafe { &mut *(record as *mut Record) };
+                if rec.holds_close && rec.handle as usize == socket {
+                    rec.holds_close = false;
+                }
+            }
+            // SAFETY: given up by its owner in `close_sock`, closed once.
+            unsafe { closesocket(socket) };
+        }
+    }
+
+    /// `mode`, with a wait that ends by the time the first socket waiting
+    /// to close is due.
+    fn until_overdue(&self, mode: Park) -> Park {
+        let Some(&due) = self.closing.values().min() else {
+            return mode;
+        };
+        let left = due.saturating_duration_since(Instant::now());
+        match mode {
+            Park::Poll => Park::Poll,
+            Park::Wait(None) => Park::Wait(Some(left)),
+            Park::Wait(Some(d)) => Park::Wait(Some(d.min(left))),
+        }
     }
 
     /// A function a socket's provider hands out (`AcceptEx`, `ConnectEx`,
@@ -576,6 +662,7 @@ impl Iocp {
             after: After::Nothing,
             state,
             sending: false,
+            holds_close: false,
             reading: false,
             read_shut: false,
             cancel: None,
@@ -1021,8 +1108,12 @@ impl Iocp {
         self.orphans.insert(record as usize);
         // Windows aborts a connection whose send is cancelled part way, so
         // the stream would be unusable after a dropped write, where Unix
-        // keeps it: a send on a stream runs to its end instead.
-        if !finish && !(rec.sending && is_stream(rec.handle as SOCKET)) {
+        // keeps it: a send on a stream runs to its end instead, and the
+        // stream's close waits for it (see `close_sock`).
+        if rec.sending && is_stream(rec.handle as SOCKET) {
+            rec.holds_close = true;
+            *self.running_sends.entry(rec.handle as usize).or_default() += 1;
+        } else if !finish {
             Self::cancel(rec);
         }
     }
@@ -1578,6 +1669,7 @@ impl Iocp {
     }
 
     pub(crate) fn park(&mut self, mode: Park) -> Vec<Box<dyn Any>> {
+        let mode = self.until_overdue(mode);
         let mut n = if self.ready > 0 {
             mem::take(&mut self.ready)
         } else {
@@ -1618,6 +1710,9 @@ impl Iocp {
             }
             // A full batch: more may be queued. Take it without waiting.
             n = self.collect(0);
+        }
+        if !self.closing.is_empty() {
+            self.close_overdue(false);
         }
         mem::take(&mut self.graveyard)
     }
@@ -1691,6 +1786,9 @@ impl Iocp {
                 // done with them, outside the driver (`park` returns them).
                 self.graveyard.extend(data);
                 self.orphans.remove(&(record as usize));
+                if rec.holds_close {
+                    self.send_finished(rec.handle as usize);
+                }
                 // SAFETY: reported, so the kernel no longer holds it. A
                 // socket accepted for nobody closes with it.
                 drop(unsafe { Box::from_raw(record) });
@@ -1766,6 +1864,8 @@ impl Iocp {
                 }
             }
         }
+        // Sockets whose sends did not complete even cancelled.
+        self.close_overdue(true);
         self.inflight == 0
     }
 
@@ -1785,6 +1885,10 @@ impl Iocp {
 
 impl Drop for Iocp {
     fn drop(&mut self) {
+        for &socket in self.closing.keys() {
+            // SAFETY: given up by its owner in `close_sock`, closed once.
+            unsafe { closesocket(socket) };
+        }
         // Completed and never collected: nothing holds these but us.
         // Records still in flight are leaked: the kernel may write to them.
         for slot in self.ops.iter() {
