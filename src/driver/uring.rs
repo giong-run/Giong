@@ -2098,7 +2098,7 @@ impl Uring {
         }
         let busy = {
             let sq = self.ring.submission();
-            sq.len() > 0 || sq.taskrun() || sq.cq_overflow()
+            !sq.is_empty() || sq.taskrun() || sq.cq_overflow()
         };
         if busy || !self.ring.completion().is_empty() {
             return false;
