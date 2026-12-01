@@ -84,6 +84,10 @@ impl Load {
     }
 }
 
+/// The most items a drained injector buffer may hold room for and still be
+/// kept for reuse (24 bytes each).
+const INJECTED_KEPT: usize = 256;
+
 /// The part of a worker that other threads may touch.
 pub(crate) struct WorkerShared {
     /// Process-wide unique id of this worker instance (never 0).
@@ -481,6 +485,9 @@ pub(crate) struct Worker {
     deferred_waiting: Cell<bool>,
     pub(crate) tasks: RefCell<Slab<TaskSlot>>,
     pub(crate) queue: RefCell<VecDeque<usize>>,
+    /// The injector's last buffer, drained and kept for the next swap: other
+    /// threads push into it without allocating, and the worker frees nothing.
+    injected: Cell<Vec<Inject>>,
     /// Waker states of finished tasks, reused by the next spawns.
     pub(crate) spare_wakers: RefCell<Vec<Arc<crate::executor::TaskWaker>>>,
     /// Datagrams sent in this turn of the loop, for one `sendmmsg` at its end.
@@ -722,6 +729,7 @@ impl Worker {
             deferred_waiting: Cell::new(false),
             tasks: RefCell::new(Slab::new()),
             queue: RefCell::new(VecDeque::with_capacity(256)),
+            injected: Cell::new(Vec::new()),
             spare_wakers: RefCell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
             sends_waiting: Cell::new(false),
@@ -1385,8 +1393,11 @@ impl Worker {
         if !self.shared.bell.take() {
             return;
         }
-        let items = mem::take(&mut *lock(&self.shared.injector));
-        for item in items {
+        // Swap buffers rather than take one: the injector keeps the drained
+        // buffer's capacity for the next pushes.
+        let mut items = self.injected.take();
+        mem::swap(&mut items, &mut *lock(&self.shared.injector));
+        for item in items.drain(..) {
             match item {
                 Inject::Wake(id) => self.queue.borrow_mut().push_back(id),
                 // A panic while building the future is treated like a panic in
@@ -1400,6 +1411,10 @@ impl Worker {
                 Inject::Shutdown => self.wake_shutdown_waiters(),
                 Inject::Poke => {}
             }
+        }
+        // A burst's buffer is not kept: it would hold its memory for good.
+        if items.capacity() <= INJECTED_KEPT {
+            self.injected.set(items);
         }
     }
 
