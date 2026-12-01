@@ -73,6 +73,7 @@ use std::time::{Duration, Instant};
 use crate::runtime;
 use crate::DriverKind;
 
+mod panic_hook;
 mod requests;
 
 pub(crate) use requests::{clear_entered, set_on as set_request_tracing_here, Requests};
@@ -82,6 +83,7 @@ pub use requests::{
 };
 
 pub use crate::runtime::{worker_stats, WorkerStats};
+pub use panic_hook::install_panic_hook;
 
 /// Where a task was spawned: a file, a line and a column.
 pub type Location = &'static panic::Location<'static>;
