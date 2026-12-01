@@ -777,16 +777,11 @@ async fn splice_round(
     match within(counters, "splice reader", reader).await {
         Some(Ok((got, err))) => {
             // A cut ends the stream wherever it fell: what arrived is a
-            // prefix, never stale or misplaced bytes. On Windows it may end
-            // with a reset (#584): the cut can leave a send of the copy loop
-            // in flight on `dst`, the drop above closes `dst`, and
-            // `closesocket` aborts a connection with a send still pending.
-            let reset_by_cut = cut
-                && cfg!(windows)
-                && err
-                    .as_ref()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset);
-            if let Some(err) = err.filter(|_| !reset_by_cut) {
+            // prefix, never stale or misplaced bytes, and the end is clean.
+            // On Windows the cut can leave a send of the copy loop in flight
+            // on `dst`; the drop above closes `dst` once that send is done
+            // (#587), where it once reset the connection (#584).
+            if let Some(err) = err {
                 counters.unexpected("splice reader", err);
             } else if !(cut || got.len() == forwarded) || got[..] != data[..got.len()] {
                 counters.unexpected(
