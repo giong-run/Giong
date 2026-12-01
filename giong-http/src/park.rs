@@ -66,9 +66,9 @@ pub(crate) struct Parking {
     ready: RefCell<Vec<(u32, Option<u32>)>>,
     /// The sweeper task's waker, while it waits.
     sweeper: Cell<Option<Waker>>,
-    /// When the sweeper's alarm rings, in milliseconds from `epoch` (`u32::MAX`
+    /// When the sweeper's alarm rings, in milliseconds as in [`Queued`] (none
     /// for no alarm): a park with an earlier deadline must wake it.
-    armed: Cell<u32>,
+    armed: Cell<Option<u32>>,
     /// Connections parked since the allocator was last asked to give free
     /// memory back (see `giong::release_free_memory`), when the first of them
     /// parked, and when the last did.
@@ -97,7 +97,8 @@ struct Inner {
 struct Queued {
     idx: u32,
     generation: u32,
-    /// Milliseconds from `Parking::epoch`, rounded up.
+    /// Milliseconds from `Parking::epoch`, rounded up and wrapping (see
+    /// `Parking::millis`).
     deadline: u32,
 }
 
@@ -145,7 +146,7 @@ impl Parking {
             inner: RefCell::new(Inner::default()),
             ready: RefCell::new(Vec::new()),
             sweeper: Cell::new(None),
-            armed: Cell::new(u32::MAX),
+            armed: Cell::new(None),
             unreleased: Cell::new(0),
             first_unreleased: Cell::new(None),
             last_park: Cell::new(None),
@@ -217,17 +218,26 @@ impl Parking {
         self.unreleased.set(unreleased);
         // The sweeper's alarm rings after this deadline (or is not armed), or
         // it is to arm its alarm for the release (see `release_at`).
-        if deadline < self.armed.get() || unreleased == RELEASE_MIN {
+        if self
+            .armed
+            .get()
+            .map_or(true, |armed| after(armed, deadline))
+            || unreleased == RELEASE_MIN
+        {
             self.wake_sweeper();
         }
     }
 
     /// `at` in milliseconds from `epoch`, rounded up, so that a deadline in
     /// the queue is never earlier than the connection's.
+    ///
+    /// The count wraps (every 49.7 days): deadlines are compared with
+    /// [`after`], and are never more than `i32::MAX` milliseconds from now
+    /// (`Server::serve` parks only with an idle timeout below [`LONGEST_IDLE`]).
     fn millis(&self, at: Instant) -> u32 {
         let since = at.saturating_duration_since(self.epoch);
         let ms = since.as_millis() + u128::from(since.subsec_nanos() % 1_000_000 != 0);
-        u32::try_from(ms).unwrap_or(u32::MAX)
+        ms as u32
     }
 
     /// When the memory the parked connections' tasks held should go back to
@@ -300,14 +310,21 @@ impl Parking {
                     break None;
                 };
                 let (idx, generation) = (front.idx, front.generation);
-                let deadline = shut_ms.map_or(front.deadline, |shut| front.deadline.min(shut));
+                let deadline = match shut_ms {
+                    Some(shut) if after(front.deadline, shut) => shut,
+                    _ => front.deadline,
+                };
                 let entry = &inner.entries[idx as usize];
                 if entry.generation != generation || entry.conn.is_none() {
                     inner.queue.pop_front();
                     continue;
                 }
-                if deadline > now_ms {
-                    break Some(self.epoch + Duration::from_millis(u64::from(deadline)));
+                if after(deadline, now_ms) {
+                    // From `now` rather than `epoch`, which the count wraps
+                    // around: when the alarm rings, `millis` is at least
+                    // `deadline` (`now_ms` is rounded up).
+                    let wait = deadline.wrapping_sub(now_ms);
+                    break Some(now + Duration::from_millis(u64::from(wait)));
                 }
                 inner.queue.pop_front();
                 if let Some(conn) = inner.entries[idx as usize].conn.take() {
@@ -425,7 +442,7 @@ fn sweep(parking: Rc<Parking>) -> impl Future<Output = ()> {
             };
             let rang = match (next, shut_at) {
                 (None, Some(_)) => {
-                    parking.armed.set(u32::MAX);
+                    parking.armed.set(None);
                     return Poll::Pending;
                 }
                 // Not armed for a deadline, but for the shutdown.
@@ -433,9 +450,7 @@ fn sweep(parking: Rc<Parking>) -> impl Future<Output = ()> {
                 (Some(next), Some(_)) => alarm.poll_deadline(next, cx),
                 (Some(next), None) => alarm.poll_until(next, cx),
             };
-            parking
-                .armed
-                .set(next.map_or(u32::MAX, |at| parking.millis(at)));
+            parking.armed.set(next.map(|at| parking.millis(at)));
             match rang {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Rang::Deadline) => {}
@@ -448,6 +463,16 @@ fn sweep(parking: Rc<Parking>) -> impl Future<Output = ()> {
         // Ended with nothing parked.
         parking.sweeper.set(None);
     }
+}
+
+/// The idle timeout below which connections park: their deadlines are
+/// then less than `i32::MAX` milliseconds (24.8 days) away.
+pub(crate) const LONGEST_IDLE: Duration = Duration::from_secs(24 * 86_400);
+
+/// Whether the time `a` comes after `b`, both in the wrapping milliseconds
+/// of [`Parking::millis`], less than `i32::MAX` milliseconds apart.
+fn after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
 }
 
 /// A deadline that does not come, for an alarm that only waits for the
@@ -507,5 +532,25 @@ fn wake_raw(data: *const ()) {
             // whatever is in the entry, a spurious revival only costs a task.
             None => parking.woken(idx, None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::after;
+
+    #[test]
+    fn deadlines_compare_across_the_wrap_of_the_millisecond_count() {
+        assert!(after(10, 5));
+        assert!(!after(5, 10));
+        assert!(!after(7, 7));
+        // 49.7 days in: a deadline just past the wrap comes after a time
+        // just before it, and is not taken as long past.
+        assert!(after(3, u32::MAX - 2));
+        assert!(!after(u32::MAX - 2, 3));
+        // Up to 24.8 days apart either way.
+        let day = 86_400_000u32;
+        assert!(after(u32::MAX.wrapping_add(24 * day), u32::MAX));
+        assert!(!after(u32::MAX, u32::MAX.wrapping_add(24 * day)));
     }
 }

@@ -11,8 +11,8 @@
   and `max_connections` work as before. A connection that sends a request at least once per
   `park_idle_after` never parks, and the request path costs no instructions more
   (`bench/instr`'s `http1` row is unchanged). TLS, HTTP/2 and Unix socket connections do not
-  park; `park_idle_after` at least `idle_timeout`, or zero, turns parking off. Method and raw
-  data: `bench/results/idle-park/`.
+  park; `park_idle_after` at least `idle_timeout`, or zero, turns parking off, as does an
+  `idle_timeout` of 24 days or more. Method and raw data: `bench/results/idle-park/`.
 
 ### Changed
 

@@ -693,8 +693,8 @@ impl Server {
     /// at least once per `park_idle_after` never parks, so busy connections
     /// pay nothing for it; a parked one pays for a task spawn when it wakes
     /// up. Zero, or a value of at least [`idle_timeout`](Self::idle_timeout),
-    /// turns parking off. TLS, HTTP/2 and Unix socket connections are not
-    /// parked.
+    /// turns parking off, as does an idle timeout of 24 days or more. TLS,
+    /// HTTP/2 and Unix socket connections are not parked.
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
         self
@@ -1070,10 +1070,12 @@ impl Server {
     /// connections already accepted go on as their own tasks.
     pub async fn serve<H: Handler>(&self, listener: TcpListener, handler: H) {
         let handler = Rc::new(handler);
-        // The waker of a parked connection names it in 64 bits.
+        // The waker of a parked connection names it in 64 bits, and its
+        // deadline is kept in wrapping milliseconds (see `Parking`).
         let parks = cfg!(target_pointer_width = "64")
             && !self.park_idle_after.is_zero()
-            && self.park_idle_after < self.cfg.idle_timeout;
+            && self.park_idle_after < self.cfg.idle_timeout
+            && self.cfg.idle_timeout < crate::park::LONGEST_IDLE;
         let cfg = if parks {
             shared_config(&Config {
                 park_after: self.park_idle_after,

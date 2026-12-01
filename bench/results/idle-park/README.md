@@ -112,7 +112,9 @@ tables (slab and page granularity) weigh more per connection.
   (`trim/trim.txt`).
 - **Not parked:** TLS, HTTP/2, Unix sockets, `Server::serve_connection`, connections whose
   requests are traced, and 32-bit targets. `park_idle_after` of zero or at least
-  `idle_timeout` turns parking off.
+  `idle_timeout` turns parking off, as does an `idle_timeout` of 24 days or more (parked
+  deadlines are kept in milliseconds that wrap every 49.7 days, compared up to 24.8 days
+  apart).
 
 ## Soak
 
