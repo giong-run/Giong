@@ -101,6 +101,15 @@ tables (slab and page granularity) weigh more per connection.
 
   No difference beyond the noise of a Python client; the 1.5 s rows are slower on both
   because the worker and the CPU have gone to sleep.
+- **`malloc_trim`** holds each glibc arena's lock while it walks that arena's free memory,
+  so its time grows with the heap (`trim/trim.c`, 4 threads, a fragmented heap, median of 3:
+  100 MiB 10.8 ms, 300 MiB 33.4 ms, 600 MiB 74.0 ms; another thread's `malloc` waited up to
+  4.2 ms meanwhile). The process therefore calls it at most once a second, and after each
+  call waits 1,000 times as long as that call took (a 74 ms trim: the next one 74 s later),
+  so trims never take more than a thousandth of the time, however large the heap and
+  however many bursts end. In `bench/giong-web` with 10,000 idle connections, the trim after
+  they parked took 1.2 to 1.7 ms and the one after they closed 0.1 to 0.3 ms
+  (`trim/trim.txt`).
 - **Not parked:** TLS, HTTP/2, Unix sockets, `Server::serve_connection`, connections whose
   requests are traced, and 32-bit targets. `park_idle_after` of zero or at least
   `idle_timeout` turns parking off.
