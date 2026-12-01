@@ -38,6 +38,34 @@ use giong::time::{sleep, timeout};
 
 mod common;
 
+// ---- #589 diagnostics: what the server end did with each connection, by
+// the client's port.
+static DIAG_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static SERVER_SEEN: [AtomicU64; 65536] = [const { AtomicU64::new(0) }; 65536];
+fn diag_ms() -> u64 {
+    DIAG_START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+/// reason: 1 serving, 2 eof, 3 recv err, 4 timeout, 5 hang-up, 6 bad, 7 write err
+fn diag_server(port: u16, reason: u64, errno: i32, reqs: u64, pending: usize) {
+    let v = (diag_ms() << 24)
+        | (reason << 20)
+        | ((errno as u64 & 0xff) << 12)
+        | ((reqs.min(15)) << 8)
+        | (pending.min(255) as u64);
+    SERVER_SEEN[port as usize].store(v, Ordering::Relaxed);
+}
+fn diag_decode(port: u16) -> String {
+    let v = SERVER_SEEN[port as usize].load(Ordering::Relaxed);
+    format!(
+        "server[{port}]: at {} ms reason {} errno {} reqs {} pending {}",
+        v >> 24,
+        (v >> 20) & 0xf,
+        (v >> 12) & 0xff,
+        (v >> 8) & 0xf,
+        v & 0xff
+    )
+}
+
 /// Client tasks per worker.
 const CLIENTS: usize = 32;
 /// The least time between two connects of one client on Windows (see
@@ -198,6 +226,9 @@ fn intact(msg: &[u8]) -> bool {
 }
 
 async fn serve(stream: TcpStream, deadline: Instant, counters: Arc<Counters>) {
+    let port = stream.peer_addr().map(|a| a.port()).unwrap_or(0);
+    let mut reqs = 0u64;
+    diag_server(port, 1, 0, 0, 0);
     let mut pending = Vec::new();
     loop {
         // Read until a whole message is in; a hang-up needs its first byte
@@ -209,17 +240,31 @@ async fn serve(stream: TcpStream, deadline: Instant, counters: Arc<Counters>) {
             let left = deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(1);
             receives += 1;
             match timeout(left, stream.recv()).await {
-                Ok(Ok(data)) if data.is_empty() => return,
+                Ok(Ok(data)) if data.is_empty() => {
+                    diag_server(port, 2, 0, reqs, pending.len());
+                    return;
+                }
                 Ok(Ok(data)) => pending.extend_from_slice(&data),
                 // Clients abort connections on purpose.
-                Ok(Err(_)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    diag_server(port, 3, e.raw_os_error().unwrap_or(255), reqs, pending.len());
+                    return;
+                }
+                Err(_) => {
+                    diag_server(port, 4, 0, reqs, pending.len());
+                    return;
+                }
             }
         }
         match pending[0] {
-            HANG_UP => return,
+            HANG_UP => {
+                diag_server(port, 5, 0, reqs, pending.len());
+                return;
+            }
             STALL => sleep(Duration::from_millis(20)).await,
             ECHO => {}
             other => {
+                diag_server(port, 6, 0, reqs, pending.len());
                 counters.unexpected("server", format!("unknown request {other}"));
                 return;
             }
@@ -229,12 +274,16 @@ async fn serve(stream: TcpStream, deadline: Instant, counters: Arc<Counters>) {
         }
         let msg: Vec<u8> = pending.drain(..message_len(&pending)).collect();
         if !intact(&msg) {
+            diag_server(port, 6, 0, reqs, pending.len());
             counters.unexpected("server", "a message arrived with bytes out of place");
             return;
         }
-        if stream.write_all(msg).await.0.is_err() {
+        if let Err(e) = stream.write_all(msg).await.0 {
+            diag_server(port, 7, e.raw_os_error().unwrap_or(255), reqs, pending.len());
             return;
         }
+        reqs += 1;
+        diag_server(port, 1, 0, reqs, pending.len());
     }
 }
 
@@ -317,6 +366,7 @@ async fn client(addr: SocketAddr, deadline: Instant, rng: Rng, counters: Arc<Cou
             }
         };
         Counters::bump(&counters.connections);
+        let connected_ms = diag_ms();
         let len = HEADER + rng.below(3000) as usize;
         let mut msg = message(ECHO, len, rng.below(256) as u8);
         match rng.below(5) {
@@ -334,6 +384,15 @@ async fn client(addr: SocketAddr, deadline: Instant, rng: Rng, counters: Arc<Cou
                         Some(Ok(reply)) if reply == msg => Counters::bump(&counters.round_trips),
                         Some(Ok(_)) => counters.unexpected("echo", "reply differs"),
                         Some(Err(err)) => {
+                            let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+                            let now = diag_ms();
+                            let first = diag_decode(port);
+                            sleep(Duration::from_millis(200)).await;
+                            eprintln!(
+                                "DIAG589 echo: {err:?} port {port} len {len} connected at \
+                                 {connected_ms} ms, failed at {now} ms; then {first}; 200 ms later {}",
+                                diag_decode(port)
+                            );
                             counters.unexpected("echo", err);
                             break;
                         }
@@ -360,13 +419,16 @@ async fn client(addr: SocketAddr, deadline: Instant, rng: Rng, counters: Arc<Cou
             4 => {
                 if rng.below(2) == 0 {
                     let rounds = 1 + rng.below(4);
+                    let step = Cell::new((0u64, 0u8));
                     let res = Scope::with_timeout(Duration::from_secs(10))
                         .run(async {
-                            for _ in 0..rounds {
+                            for r in 0..rounds {
                                 msg[0] = ECHO;
+                                step.set((r, 1));
                                 let (res, back) = stream.write_all(msg.clone()).await;
                                 drop(back);
                                 res?;
+                                step.set((r, 2));
                                 let reply = read_exact(&stream, len).await?;
                                 if reply != msg {
                                     return Err(std::io::Error::other("reply differs"));
@@ -377,7 +439,20 @@ async fn client(addr: SocketAddr, deadline: Instant, rng: Rng, counters: Arc<Cou
                         .await;
                     match res {
                         Ok(()) => Counters::bump(&counters.deadline_trips),
-                        Err(err) => counters.unexpected("deadline echo", err),
+                        Err(err) => {
+                            let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+                            let (r, op) = step.get();
+                            let now = diag_ms();
+                            let first = diag_decode(port);
+                            sleep(Duration::from_millis(200)).await;
+                            eprintln!(
+                                "DIAG589 deadline echo: {err:?} port {port} round {r}/{rounds} op {op} \
+                                 len {len} connected at {connected_ms} ms, failed at {now} ms; \
+                                 then {first}; 200 ms later {}",
+                                diag_decode(port)
+                            );
+                            counters.unexpected("deadline echo", err)
+                        }
                     }
                 } else {
                     msg[0] = STALL;
