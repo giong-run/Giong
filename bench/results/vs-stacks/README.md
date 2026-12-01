@@ -112,6 +112,8 @@ Latency in ms, median over rounds (p99 range in parentheses):
 - **Bun holds an idle connection for less than giong**: 0.28 KiB against 1.19 KiB. Its
   fixed cost is 35 MiB higher, so giong uses less memory up to about 39,000 idle
   connections, and Bun less beyond that. At 10,000 the gap is only 2.7x.
+  On `main` after #629 (not released yet) giong parks idle connections and holds one for
+  190 B against Bun's 349 B: [`../vs-stacks-idle/`](../vs-stacks-idle/README.md).
 - **Go starts close**: 3.8x at rest and under load, and its binary is only 5x bigger. The
   gap grows with idle connections (19 KiB each: a goroutine and its buffers).
 - giong's saturated peak (7.3 MiB) is higher than in the 1.6.3 run (4.5 MiB). An A/B of

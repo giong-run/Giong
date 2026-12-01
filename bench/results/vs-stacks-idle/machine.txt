@@ -1,0 +1,15 @@
+date: 2026-12-01T07:03:35Z
+cpu: Intel(R) Xeon(R) Processor @ 2.80GHz x 4
+memory: 16473216 kB
+kernel: 6.18.44-fc-v1045
+glibc: ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
+giong: 1.6.4 at ecf00c8
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+node: v26.13.1, fastify 5.12.8
+bun: 1.4.5, hono 4.13.23
+deno: deno 2.9.6 (stable, release, x86_64-unknown-linux-gnu)
+python: Python 3.14.6, fastapi 0.165.0 uvicorn 0.55.0
+go: go version go1.27.4 linux/amd64, gin v1.12.0
+java: openjdk version "21.0.13.1" 2026-11-17, spring boot 4.2.0
+wrk: wrk debian/4.1.0-4build2 [epoll] Copyright (C) 2012 Will Glozer
+oha: oha 1.17.0

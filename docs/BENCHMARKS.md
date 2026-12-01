@@ -220,6 +220,9 @@ worker, every server on the same two CPUs. RSS in MiB, median of three rounds; g
 
 - **Bun holds an idle connection for less**: 0.28 KiB against giong's 1.19 KiB, so past
   about 39,000 idle connections Bun would use less memory in total.
+  On `main` after #629 (not released yet), giong parks idle HTTP/1.1 connections and
+  holds one for 190 B against Bun's 349 B, 5.6 MiB for 10,000:
+  [`bench/results/vs-stacks-idle/`](../bench/results/vs-stacks-idle/README.md).
 - **Go is closest at rest** (3.8x) and ships the smallest binary after giong (5x); its
   idle connections cost 19 KiB each.
 - **Java's floor is the native image**: capping the JVM heap at 256 MiB moves its steady
