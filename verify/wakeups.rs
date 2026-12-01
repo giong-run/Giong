@@ -155,7 +155,8 @@ pub open spec fn worker_next(s: State, choice: bool) -> State {
         } else {
             State { pc: Pc::BatchStart, ..s }
         },
-        // `mem::take(&mut *lock(&self.shared.injector))`, each pushed back.
+        // `mem::swap` of the injector's buffer (under its lock) with the
+        // worker's empty spare one: the contents leave at once; each pushed back.
         Pc::Draining => State { q: s.q + s.inj, inj: Seq::empty(), pc: Pc::BatchStart, ..s },
         // `let budget = self.queue.borrow().len();`
         Pc::BatchStart => State { pc: Pc::Batch { left: s.q.len() }, ..s },
