@@ -613,16 +613,33 @@ fn waiting_handlers_given_up_on_pass_their_turn_on() {
                 })
             })
             .collect();
-        let all = async {
-            for read in reads {
-                let reply = read.await.unwrap();
-                assert_eq!(reply.status(), 200);
-                assert_eq!(reply.body, pattern(1 << 20));
+        let total = reads.len();
+        let answered = std::rc::Rc::new(std::cell::Cell::new(0));
+        let all = {
+            let answered = answered.clone();
+            async move {
+                for read in reads {
+                    let reply = read.await.unwrap();
+                    assert_eq!(reply.status(), 200);
+                    assert_eq!(reply.body, pattern(1 << 20));
+                    answered.set(answered.get() + 1);
+                }
             }
         };
-        giong::time::timeout(Duration::from_secs(20), all)
+        // A hang shows as a failure, not a stuck job. About 2 s here, but
+        // ThreadSanitizer, with the rest of the suite running beside it,
+        // ran past 20 s (#650): 20 MiB through QUIC's encryption is slow
+        // under it.
+        // How many came tells a stall (stuck at some count) from slowness.
+        if giong::time::timeout(Duration::from_secs(120), all)
             .await
-            .expect("every handler left waiting answers");
+            .is_err()
+        {
+            panic!(
+                "{} of {total} handlers left waiting answered in 120 s",
+                answered.get()
+            );
+        }
     });
 }
 
