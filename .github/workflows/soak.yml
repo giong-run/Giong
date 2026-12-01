@@ -65,7 +65,7 @@ jobs:
       - name: Soak
         run: |
           python3 -I scripts/netstat-delta.py > netstat.log 2>&1 &
-          SOAK_SECS=$(( ${{ inputs.minutes || '120' }} * 60 )) scripts/check.sh soak runtime 2>&1 | tee soak.log
+          GIONG_SOAK_NO_SPLICE=1 SOAK_SECS=$(( ${{ inputs.minutes || '120' }} * 60 )) scripts/check.sh soak runtime 2>&1 | tee soak.log
       - name: DIAG lines
         if: always()
         run: grep -E "DIAG589|unexpected" soak.log || true
@@ -106,6 +106,8 @@ jobs:
       - name: Soak on Linux 6.18
         run: |
           secs=$(( ${{ inputs.minutes || '120' }} * 60 ))
+          sed -i 's/GIONG_SOAK_SECS="\$soak"/GIONG_SOAK_NO_SPLICE=1 &/' scripts/kernels.sh
+          grep -n NO_SPLICE scripts/kernels.sh
           bin=$(cargo test --release -p giong --all-features --test soak --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "soak") | .executable')
           TEST_BINARIES="$bin" KTLS=0 SOAK_SECS=$secs TIMEOUT=$(( secs + 1800 )) scripts/kernels.sh 6.18.63

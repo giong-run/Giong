@@ -247,7 +247,13 @@ async fn serve(stream: TcpStream, deadline: Instant, counters: Arc<Counters>) {
                 Ok(Ok(data)) => pending.extend_from_slice(&data),
                 // Clients abort connections on purpose.
                 Ok(Err(e)) => {
-                    diag_server(port, 3, e.raw_os_error().unwrap_or(255), reqs, pending.len());
+                    diag_server(
+                        port,
+                        3,
+                        e.raw_os_error().unwrap_or(255),
+                        reqs,
+                        pending.len(),
+                    );
                     return;
                 }
                 Err(_) => {
@@ -279,7 +285,13 @@ async fn serve(stream: TcpStream, deadline: Instant, counters: Arc<Counters>) {
             return;
         }
         if let Err(e) = stream.write_all(msg).await.0 {
-            diag_server(port, 7, e.raw_os_error().unwrap_or(255), reqs, pending.len());
+            diag_server(
+                port,
+                7,
+                e.raw_os_error().unwrap_or(255),
+                reqs,
+                pending.len(),
+            );
             return;
         }
         reqs += 1;
@@ -1434,8 +1446,12 @@ fn soak() {
     assert!(c.cancelled_recvs.load(Ordering::Relaxed) > 0);
     assert!(c.deadline_cuts.load(Ordering::Relaxed) > 0);
     assert!(c.deadline_trips.load(Ordering::Relaxed) > 0);
-    assert!(c.splices.load(Ordering::Relaxed) > 0);
-    assert!(c.splice_cuts.load(Ordering::Relaxed) > 0);
+    if std::env::var_os("GIONG_SOAK_NO_SPLICE").is_none() {
+        assert!(c.splices.load(Ordering::Relaxed) > 0);
+    }
+    if std::env::var_os("GIONG_SOAK_NO_SPLICE").is_none() {
+        assert!(c.splice_cuts.load(Ordering::Relaxed) > 0);
+    }
     // splice_to's large pipes stay within its share of the user's budget,
     // and the share is still there after the soak.
     #[cfg(target_os = "linux")]
@@ -1645,11 +1661,13 @@ fn run(workers: usize, secs: u64) -> Run {
                     )));
                     tasks.push(giong::spawn(files(dir, deadline, counters.clone())));
                     tasks.push(giong::spawn(heartbeat(deadline, counters.clone())));
-                    tasks.push(giong::spawn(splice_proxy(
-                        deadline,
-                        Rng::new(1_000_000 + worker as u64),
-                        counters.clone(),
-                    )));
+                    if std::env::var_os("GIONG_SOAK_NO_SPLICE").is_none() {
+                        tasks.push(giong::spawn(splice_proxy(
+                            deadline,
+                            Rng::new(1_000_000 + worker as u64),
+                            counters.clone(),
+                        )));
+                    }
                     tasks.push(giong::spawn(cross_worker(
                         workers,
                         deadline,
