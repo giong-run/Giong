@@ -1340,6 +1340,17 @@ fn a_stream_dropped_after_a_dropped_write_ends_with_a_fin() {
         (res.map(|_| ()), all)
     });
     giong::block_on(async move {
+        // On Windows with no send buffer, so that the send is surely still
+        // in flight when the write is dropped.
+        #[cfg(windows)]
+        let c = {
+            let std = std::net::TcpStream::connect(addr).unwrap();
+            socket2::SockRef::from(&std)
+                .set_send_buffer_size(0)
+                .unwrap();
+            TcpStream::from_std(std)
+        };
+        #[cfg(unix)]
         let c = TcpStream::connect(addr).await.unwrap();
         let data: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
         assert!(
@@ -1364,21 +1375,31 @@ fn a_stream_dropped_after_a_dropped_write_ends_with_a_fin() {
 
 /// The close that waits for a dropped send (see the test above) waits for
 /// a peer that never reads for 10 s at most, then resets the connection:
-/// the socket is not held for as long as the peer likes.
+/// the socket is not held for as long as the peer likes. The client has no
+/// send buffer and the peer a small receive buffer, so that the send stays
+/// in flight: Windows otherwise grows the buffers and takes it in.
 #[cfg(windows)]
 #[test]
 fn a_dropped_send_to_a_peer_that_never_reads_holds_its_socket_for_10_s_at_most() {
-    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    use socket2::{Domain, SockRef, Socket, Type};
+    let peer = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    peer.set_recv_buffer_size(8 * 1024).unwrap();
+    peer.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    peer.listen(1).unwrap();
+    let peer = std::net::TcpListener::from(peer);
     let addr = peer.local_addr().unwrap();
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let reader = std::thread::spawn(move || {
         let (mut s, _) = peer.accept().unwrap();
         wait.recv().unwrap();
         let mut all = Vec::new();
-        s.read_to_end(&mut all)
+        s.read_to_end(&mut all).map(|_| all.len())
     });
     giong::block_on(async move {
-        let c = TcpStream::connect(addr).await.unwrap();
+        let std = std::net::TcpStream::connect(addr).unwrap();
+        SockRef::from(&std).set_send_buffer_size(0).unwrap();
+        let c = TcpStream::from_std(std);
         let data = vec![b'a'; 32 << 20];
         assert!(timeout(Duration::from_millis(20), c.write_all(data))
             .await
@@ -1387,7 +1408,10 @@ fn a_dropped_send_to_a_peer_that_never_reads_holds_its_socket_for_10_s_at_most()
         sleep(Duration::from_secs(11)).await;
         go.send(()).unwrap();
     });
-    let err = reader.join().unwrap().expect_err("the close resets it");
+    let err = reader
+        .join()
+        .unwrap()
+        .expect_err("the close resets the connection");
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
 }
 
