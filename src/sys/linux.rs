@@ -615,17 +615,29 @@ pub(crate) fn lower_thread_priority(nice: i32) {
 
 /// The calling thread's nice value.
 pub(crate) fn thread_nice() -> i32 {
+    // Miri has no `getpriority`; under it every thread keeps nice 0.
+    #[cfg(miri)]
+    return 0;
     // SAFETY: plain syscall with integer arguments. For the calling thread
     // it cannot fail, so -1 is a nice value, not an error.
-    unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+    #[cfg(not(miri))]
+    unsafe {
+        libc::getpriority(libc::PRIO_PROCESS, 0)
+    }
 }
 
 /// Sets the calling thread's nice value to `nice`. `false` when that would
 /// raise its priority and the process may not (no `CAP_SYS_NICE`, and
 /// `RLIMIT_NICE` does not allow it): the thread keeps its old one.
 pub(crate) fn set_thread_nice(nice: i32) -> bool {
+    // Miri has no `setpriority`; under it every thread keeps nice 0.
+    #[cfg(miri)]
+    return nice == 0;
     // SAFETY: plain syscall with integer arguments.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0 }
+    #[cfg(not(miri))]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0
+    }
 }
 
 /// A close-on-exec pipe: `[read, write]`.
