@@ -27,6 +27,52 @@ fn run_child(name: &str, backtrace: &str) -> String {
     stderr
 }
 
+/// Runs test `name` in a child with `RUST_BACKTRACE=1` until its standard
+/// error, read as it comes, satisfies `done` (then the child is stopped)
+/// or the child ends; its standard error. How long symbolizing takes on the
+/// reporting thread is not known in advance (seconds under
+/// ThreadSanitizer), so the child waits and the parent decides.
+fn run_child_until(name: &str, done: fn(&str) -> bool) -> String {
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env("RUST_BACKTRACE", "1")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let text = Arc::new(Mutex::new(String::new()));
+    let reader = {
+        let (mut err, text) = (child.stderr.take().unwrap(), text.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = err.read(&mut buf) {
+                text.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if done(&text.lock().unwrap()) || Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.wait();
+    reader.join().unwrap();
+    let text = text.lock().unwrap().clone();
+    text
+}
+
 #[inline(never)]
 fn handler_that_panics() {
     panic!("the handler gave up");
@@ -52,11 +98,16 @@ fn a_worker_s_panic_is_reported_and_its_backtrace_symbolized_elsewhere() {
     if std::env::var_os(CHILD).is_some() {
         let took = panic_on_a_worker();
         eprintln!("worker held for {took:?}");
-        // Let the reporting thread write the backtrace before exiting.
-        std::thread::sleep(Duration::from_secs(2));
+        // The reporting thread writes the backtrace meanwhile; the parent
+        // stops this process once it has read it.
+        std::thread::sleep(Duration::from_secs(120));
         return;
     }
-    let err = run_child(name, "1");
+    let err = run_child_until(name, |err| {
+        err.find("stack backtrace of the panic in thread '")
+            .is_some_and(|at| err[at..].contains("handler_that_panics"))
+            && err.contains("worker held for")
+    });
     let first = err.find("panicked at").expect(&err);
     assert!(err[first..].contains("tests/panic_hook.rs"), "{err}");
     assert!(err.contains("the handler gave up"), "{err}");
