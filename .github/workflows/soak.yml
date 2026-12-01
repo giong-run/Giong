@@ -47,43 +47,97 @@ env:
   RUST_STABLE: "1.100.0"
 
 jobs:
-  # TEMPORARY (#589 diagnostics, reverted before the pull request is ready):
-  # only the runtime soak, several copies at once, to catch the rare reset.
-  soak-589:
+  soak:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4]
+        workload: [runtime, tls]
+    env:
+      # The TLS soak must reach the kernel: the module is loaded below.
+      GIONG_KTLS_REQUIRED: 1
+      # A run by hand can soak the runtime under giong's sandbox.
+      GIONG_SANDBOX: ${{ matrix.workload == 'runtime' && inputs.sandbox || '' }}
+      # A run by hand can soak an opt-in io_uring feature, which the
+      # defaults never take (Builder::recv_bundles: recv-bundles).
+      GIONG_IO_URING_ON: ${{ inputs.io_uring_on || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_STABLE }}
-      - run: uname -r && nproc && sysctl net.ipv4.tcp_tw_reuse net.ipv4.tcp_syncookies net.core.somaxconn
-      - name: Soak
-        run: |
-          python3 -I scripts/netstat-delta.py > netstat.log 2>&1 &
-          GIONG_SOAK_NO_SPLICE=1 SOAK_SECS=$(( ${{ inputs.minutes || '120' }} * 60 )) scripts/check.sh soak runtime 2>&1 | tee soak.log
-      - name: DIAG lines
-        if: always()
-        run: grep -E "DIAG589|unexpected" soak.log || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+      - run: uname -r && nproc
+      - name: "net: load the kernel's tls module, so the TLS soak covers kernel TLS"
+        if: matrix.workload == 'tls'
+        uses: ./.github/actions/apt-install
         with:
-          name: soak-589-${{ matrix.copy }}
-          path: |
-            soak.log
-            netstat.log
+          modules: tls
+      - name: Soak
+        run: SOAK_SECS=$(( ${{ inputs.minutes || '120' }} * 60 )) scripts/check.sh soak ${{ matrix.workload }}
 
-  soak-589-packed:
+  # The same churn on Windows, through the completion port driver: the
+  # handle count and working set stand in for descriptors and resident
+  # memory.
+  soak-windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - name: Soak
+        shell: bash
+        # Line tables, so that the stack of a handle left over names
+        # giong's functions too.
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: |
+          GIONG_SOAK_SECS=$(( ${{ inputs.minutes || '120' }} * 60 )) \
+            cargo test -p giong --release --locked --test soak -- --ignored --nocapture
+
+  # The ported suites again and again on the other Windows image for as
+  # long: cancellation and wake-up races that one pass in a hundred hits.
+  repeat-windows:
+    runs-on: windows-2025
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      SUITES: >-
+        --lib --test executor --test channels --test time --test shutdown
+        --test observe --test spin --test net --test udp --test cancel
+        --test multi --test balance --test dns --test fs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - run: cargo test -p giong --release --locked --no-run $SUITES
+      - name: Repeat the suites
+        run: |
+          end=$(( SECONDS + ${{ inputs.minutes || '120' }} * 60 ))
+          runs=0
+          while [ "$SECONDS" -lt "$end" ]; do
+            runs=$(( runs + 1 ))
+            # A run takes about a minute: one past 15 is a hang, and its
+            # log names the test (libtest reports one running over 60 s).
+            timeout 900 cargo test -p giong --release --locked -q $SUITES > run.log 2>&1 ||
+              { echo "run $runs failed (exit $?, 124 is a hang)"; cat run.log; exit 1; }
+          done
+          echo "$runs runs passed" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  soak-packed-buffers:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2]
+        include:
+          - { workload: runtime, package: giong, ktls: "0" }
+          - { workload: tls, package: giong-tls, ktls: "1" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -102,20 +156,70 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/kernels/linux-6.18.63
-          key: kernel-6.18.63
+          key: kernel-6.18.63${{ matrix.ktls == '1' && '-ktls' || '' }}
       - name: Soak on Linux 6.18
         run: |
           secs=$(( ${{ inputs.minutes || '120' }} * 60 ))
-          sed -i 's/GIONG_SOAK_SECS="\$soak"/GIONG_SOAK_NO_SPLICE=1 &/' scripts/kernels.sh
-          grep -n NO_SPLICE scripts/kernels.sh
-          bin=$(cargo test --release -p giong --all-features --test soak --no-run --message-format=json |
+          bin=$(cargo test --release -p ${{ matrix.package }} --all-features --test soak --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "soak") | .executable')
-          TEST_BINARIES="$bin" KTLS=0 SOAK_SECS=$secs TIMEOUT=$(( secs + 1800 )) scripts/kernels.sh 6.18.63
-      - name: DIAG lines
+          TEST_BINARIES="$bin" KTLS=${{ matrix.ktls }} SOAK_SECS=$secs TIMEOUT=$(( secs + 1800 )) scripts/kernels.sh 6.18.63
+      - name: Check that receives were cut, so packed buffer rings were in use
+        if: matrix.workload == 'runtime'
+        run: grep -E ', [1-9][0-9]* messages received in pieces' target/kernels/linux-6.18.63.log
+      - name: Check that the kernel encrypted connections
+        if: matrix.workload == 'tls'
+        run: grep -E '\([0-9]+ resumed sessions, [1-9][0-9]* stream ends encrypted by the kernel\)' target/kernels/linux-6.18.63.log
+      - name: Keep the guest's log
         if: always()
-        run: grep -E "DIAG589|unexpected" target/kernels/linux-6.18.63.log || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: soak-589-packed-${{ matrix.copy }}
+          name: soak-${{ matrix.workload }}-linux-6.18.63-log
           path: target/kernels/linux-6.18.63.log
+
+  sim-long-runs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      # 1200 seeds of 521 simulated days each (about 1,700 simulated years),
+      # starting where the previous night stopped. A failure prints its seed;
+      # replay it with GIONG_SIM_SEED=<seed> GIONG_SIM_SOAK_DAYS=3650.
+      - name: Hostile soak in simulated time
+        env:
+          SIM_FROM: ${{ inputs.sim_from }}
+          RUN: ${{ github.run_number }}
+        run: SIM_LONG_FROM="${SIM_FROM:-$(( RUN * 1200 ))}" scripts/check.sh sim-long
+
+  # Every test under AddressSanitizer, on io_uring, with the same services as
+  # the ThreadSanitizer jobs in ci.yml. About 20 minutes, too long to add to
+  # every merge, so nightly: a report names the access and both stacks.
+  asan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GIONG_TEST_EXPECT_DRIVER: io_uring
+      GIONG_KTLS_REQUIRED: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+          components: rust-src
+      # The sanitizers' shadow memory and the runner's address-space
+      # randomisation, as for ThreadSanitizer.
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      # llvm: llvm-symbolizer, without which LeakSanitizer prints addresses
+      # instead of function names and no line of scripts/lsan.supp matches.
+      - name: "net: install redis-server and llvm, load tls"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: redis-server llvm
+          stop-services: redis-server
+          modules: tls
+      - name: AddressSanitizer
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          scripts/check.sh asan
