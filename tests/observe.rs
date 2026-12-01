@@ -477,10 +477,13 @@ fn requests_are_split_into_phases_and_grouped_by_route() {
     let tail = checkout.breakdown(0.99, 1.0);
     assert_eq!(tail.requests, 1);
     assert!(tail.pool >= Duration::from_millis(SLOW), "{tail:?}");
+    // The fast half's 1 ms pool waits: far below the slow one's, with room
+    // for sleeps that end late on a busy machine (a Windows runner's ten
+    // came to 34.9 ms after two hours of repeated suites).
     let fast = checkout.breakdown(0.0, 0.5);
     assert!(fast.requests >= 10, "{fast:?}");
     assert!(
-        fast.pool < Duration::from_millis(3) * fast.requests as u32,
+        fast.pool < Duration::from_millis(SLOW / 10) * fast.requests as u32,
         "{fast:?}"
     );
 
