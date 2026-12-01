@@ -68,6 +68,32 @@ impl TestServer {
         }
     }
 
+    /// The tasks alive on the server's worker.
+    fn tasks(&self) -> usize {
+        let (tx, rx) = mpsc::channel();
+        drop(self.handle.spawn_on(0, move || async move {
+            let _ = tx.send(giong::observe::snapshot().tasks);
+        }));
+        rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// Waits until the worker runs `tasks` tasks (counting the one that
+    /// counts them), as when every idle connection has parked.
+    fn wait_for_tasks(&self, tasks: usize) {
+        let start = Instant::now();
+        loop {
+            let now = self.tasks();
+            if now == tasks {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{now} tasks, not {tasks}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Requests a shutdown and waits for the runtime to stop.
     fn stop(&mut self) -> Duration {
         let start = Instant::now();
@@ -1856,4 +1882,202 @@ fn the_new_limits_show_in_debug_and_default_to_off() {
     );
     assert!(text.contains("max_connections_per_ip: 64"), "{text}");
     assert!(text.contains("first_request_timeout: 10s"), "{text}");
+}
+
+// ------------------------------------------------------------------ parking
+
+/// Idle connections park (their tasks end) and are served again when their
+/// next request comes, however it arrives.
+#[test]
+fn parked_connections_serve_their_next_request() {
+    let server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut clients: Vec<Client> = (0..3)
+        .map(|i| {
+            let mut c = server.client();
+            c.send(format!("GET /{i} HTTP/1.1\r\nHost: t\r\n\r\n"));
+            assert!(c.reply().text().starts_with(&format!("GET /{i} ")));
+            c
+        })
+        .collect();
+    // No task is left for them.
+    server.wait_for_tasks(base);
+
+    // A request in one piece.
+    clients[0].send("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(clients[0].reply().text().starts_with("GET /a "));
+    // In two, the second after a pause.
+    clients[1].send("POST /b HTTP/1.1\r\nHost: t\r\n");
+    std::thread::sleep(Duration::from_millis(30));
+    clients[1].send("Content-Length: 3\r\n\r\nxyz");
+    let r = clients[1].reply();
+    assert!(r.text().starts_with("POST /b "), "{}", r.text());
+    assert!(r.text().ends_with("body=xyz"), "{}", r.text());
+    // Two pipelined.
+    clients[2].send("GET /c1 HTTP/1.1\r\nHost: t\r\n\r\nGET /c2 HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(clients[2].reply().text().starts_with("GET /c1 "));
+    assert!(clients[2].reply().text().starts_with("GET /c2 "));
+    server.wait_for_tasks(base);
+
+    // Requests sent around the moment the connection parks.
+    let c = &mut clients[0];
+    for i in 0..20 {
+        std::thread::sleep(Duration::from_millis(40 + 2 * i));
+        c.send(format!("GET /r{i} HTTP/1.1\r\nHost: t\r\n\r\n"));
+        let r = c.reply();
+        assert!(r.text().starts_with(&format!("GET /r{i} ")), "{}", r.text());
+    }
+
+    // A client that closes a parked connection: the server closes it too.
+    let closed = clients.pop().unwrap();
+    drop(closed);
+    let mut half = clients.pop().unwrap();
+    half.send("GET /last HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    assert!(half.reply().text().starts_with("GET /last "));
+    half.expect_closed();
+    server.wait_for_tasks(base);
+    clients[0].send("GET /still HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(clients[0].reply().text().starts_with("GET /still "));
+}
+
+/// A parked connection keeps its idle timeout.
+#[test]
+fn parked_connections_close_at_their_idle_timeout() {
+    let server = TestServer::start(
+        Server::new()
+            .park_idle_after(Duration::from_millis(50))
+            .idle_timeout(Duration::from_millis(400)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut c = server.client();
+    c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert_eq!(c.reply().status, 200);
+    let start = Instant::now();
+    server.wait_for_tasks(base);
+    c.expect_closed();
+    assert!(
+        start.elapsed() >= Duration::from_millis(350),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    server.wait_for_tasks(base);
+}
+
+/// A connection that parks while the sweeper waits only for the release of
+/// a burst's memory (nothing else parked) still closes at its idle timeout,
+/// not at the release.
+#[test]
+fn a_parked_connection_closes_on_time_while_a_release_waits() {
+    let server = TestServer::start(
+        Server::new()
+            .park_idle_after(Duration::from_millis(50))
+            .idle_timeout(Duration::from_millis(200)),
+        echo,
+    );
+    let base = server.tasks();
+    let request = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+    // A burst of 64 parks, then 64 more within the release's wait (new
+    // connections: those of the first burst may reach their idle timeout
+    // first on a slow machine).
+    for _ in 0..2 {
+        let burst: Vec<Client> = (0..64)
+            .map(|_| {
+                let mut c = server.client();
+                c.send(request);
+                assert_eq!(c.reply().status, 200);
+                c
+            })
+            .collect();
+        server.wait_for_tasks(base);
+        drop(burst);
+        server.wait_for_tasks(base);
+    }
+    // Nothing parked any more, and the next release is up to 1 s away.
+    let mut c = server.client();
+    c.send(request);
+    assert_eq!(c.reply().status, 200);
+    let start = Instant::now();
+    c.expect_closed();
+    assert!(
+        start.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// The shutdown closes parked connections (after `shutdown_linger`).
+#[test]
+fn shutdown_closes_parked_connections() {
+    let mut server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut idle: Vec<Client> = (0..3)
+        .map(|_| {
+            let mut c = server.client();
+            c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            assert_eq!(c.reply().status, 200);
+            c
+        })
+        .collect();
+    server.wait_for_tasks(base);
+    let stopped_after = server.stop();
+    for c in &mut idle {
+        c.expect_closed();
+    }
+    // Not the 20 s grace period.
+    assert!(stopped_after < Duration::from_secs(10), "{stopped_after:?}");
+}
+
+/// At the connection limit, a parked connection makes room as an idle one
+/// does.
+#[cfg(unix)]
+#[test]
+fn at_the_connection_limit_a_parked_connection_makes_room() {
+    let server = TestServer::start(
+        Server::new()
+            .max_connections(2)
+            .park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut idle: Vec<Client> = (0..2)
+        .map(|i| {
+            let mut c = server.client();
+            c.send(format!("GET /{i} HTTP/1.1\r\nHost: t\r\n\r\n"));
+            assert_eq!(c.reply().status, 200);
+            c
+        })
+        .collect();
+    server.wait_for_tasks(base);
+    let mut fresh = server.client();
+    fresh.send("GET /new HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(fresh.reply().text().starts_with("GET /new "));
+    idle[0].expect_closed();
+    idle[1].send("GET /still HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(idle[1].reply().text().starts_with("GET /still "));
+}
+
+/// Parking is off when it would not come before the idle timeout.
+#[test]
+fn parking_is_off_from_the_idle_timeout() {
+    let server = TestServer::start(
+        Server::new()
+            .park_idle_after(Duration::from_secs(60))
+            .idle_timeout(Duration::from_secs(60)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut c = server.client();
+    c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert_eq!(c.reply().status, 200);
+    std::thread::sleep(Duration::from_millis(100));
+    // The connection keeps its task.
+    assert_eq!(server.tasks(), base + 1);
 }

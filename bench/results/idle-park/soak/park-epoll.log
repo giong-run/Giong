@@ -1,0 +1,33 @@
+
+running 1 test
+descriptors at the start: 0=/dev/null 10=/sys/fs/cgroup/memory/process_api/01a22f52-19a1-7516-95ee-034e879134e5/claude-code-bash/memory.stat 11=/proc/meminfo 1=/tmp/claude-0/s/soak/r2/park-epoll.log 2=/tmp/claude-0/s/soak/r2/park-epoll.log 3=anon_inode:[eventpoll] 4=anon_inode:[eventfd] 5=anon_inode:[eventfd] 6=socket:[206] 7=/proc/257/fd 9=/sys/fs/cgroup/memory/process_api/01a22f52-19a1-7516-95ee-034e879134e5/claude-code-bash/memory.usage_in_bytes
+park soak: 7000 s, driver epoll, 64 clients, max_connections 48
+test parked_connections_soak has been running for over 60 seconds
+round 1 at 300.596898803s: answers 113177 closed at idle timeout 8324 closed earlier 21200 connects 35231 tasks 2 fds 11 rss 4440 KiB
+round 2 at 601.081383022s: answers 226106 closed at idle timeout 16742 closed earlier 42251 connects 70368 tasks 2 fds 11 rss 4536 KiB
+round 3 at 901.648461162s: answers 339462 closed at idle timeout 24996 closed earlier 63564 connects 105642 tasks 2 fds 11 rss 4548 KiB
+round 4 at 1202.367736823s: answers 452606 closed at idle timeout 33283 closed earlier 84737 connects 140801 tasks 2 fds 11 rss 4568 KiB
+round 5 at 1503.046878064s: answers 566410 closed at idle timeout 41504 closed earlier 106134 connects 176100 tasks 2 fds 11 rss 4568 KiB
+round 6 at 1803.724477805s: answers 679736 closed at idle timeout 49863 closed earlier 127178 connects 211202 tasks 2 fds 11 rss 4576 KiB
+round 7 at 2104.264709162s: answers 793053 closed at idle timeout 58287 closed earlier 148155 connects 246306 tasks 2 fds 11 rss 4588 KiB
+round 8 at 2404.892135425s: answers 906453 closed at idle timeout 66576 closed earlier 169265 connects 281406 tasks 2 fds 11 rss 4600 KiB
+round 9 at 2705.526139708s: answers 1020379 closed at idle timeout 74799 closed earlier 190640 connects 316830 tasks 2 fds 11 rss 4600 KiB
+round 10 at 3006.184075338s: answers 1134053 closed at idle timeout 83124 closed earlier 211590 connects 351821 tasks 2 fds 11 rss 4604 KiB
+round 11 at 3306.874476299s: answers 1247526 closed at idle timeout 91426 closed earlier 232681 connects 387044 tasks 2 fds 11 rss 4604 KiB
+round 12 at 3607.413287538s: answers 1361451 closed at idle timeout 99780 closed earlier 253724 connects 422131 tasks 2 fds 11 rss 4600 KiB
+round 13 at 3908.166020243s: answers 1474614 closed at idle timeout 108222 closed earlier 274727 connects 457373 tasks 2 fds 11 rss 4604 KiB
+round 14 at 4208.807890145s: answers 1588312 closed at idle timeout 116465 closed earlier 296000 connects 492673 tasks 2 fds 11 rss 4616 KiB
+round 15 at 4509.364911473s: answers 1701971 closed at idle timeout 124730 closed earlier 317316 connects 528056 tasks 2 fds 11 rss 4620 KiB
+round 16 at 4810.015298118s: answers 1815706 closed at idle timeout 133046 closed earlier 338449 connects 563255 tasks 2 fds 11 rss 4628 KiB
+round 17 at 5110.678828047s: answers 1928869 closed at idle timeout 141334 closed earlier 359765 connects 598468 tasks 2 fds 11 rss 4628 KiB
+round 18 at 5411.18676488s: answers 2042828 closed at idle timeout 149654 closed earlier 380902 connects 633608 tasks 2 fds 11 rss 4636 KiB
+round 19 at 5711.819017823s: answers 2156278 closed at idle timeout 158007 closed earlier 401936 connects 668918 tasks 2 fds 11 rss 4644 KiB
+round 20 at 6012.251021902s: answers 2269680 closed at idle timeout 166251 closed earlier 423281 connects 704234 tasks 2 fds 11 rss 4644 KiB
+round 21 at 6312.97901158s: answers 2382547 closed at idle timeout 174550 closed earlier 444369 connects 739316 tasks 2 fds 11 rss 4652 KiB
+round 22 at 6613.58533892s: answers 2496348 closed at idle timeout 182927 closed earlier 465362 connects 774523 tasks 2 fds 11 rss 4656 KiB
+round 23 at 6914.187422305s: answers 2609751 closed at idle timeout 191239 closed earlier 486533 connects 809640 tasks 2 fds 11 rss 4664 KiB
+round 24 at 7000.597226287s: answers 2642326 closed at idle timeout 193599 closed earlier 492587 connects 819685 tasks 2 fds 11 rss 4656 KiB
+test parked_connections_soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7001.71s
+

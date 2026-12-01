@@ -383,6 +383,11 @@ impl Timers {
         self.entries.trim_armed()
     }
 
+    /// See [`Slab::hurry_trim`].
+    pub(crate) fn hurry_trim(&mut self) {
+        self.entries.hurry_trim();
+    }
+
     /// See [`Slab::watch_growth`].
     ///
     /// # Safety

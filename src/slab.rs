@@ -178,6 +178,13 @@ impl<T> Slab<T> {
         self.trim_below != 0
     }
 
+    /// Lets the next [`trim`](Self::trim) that is due run at once instead
+    /// of waiting out its backoff: for an event loop about to sleep idle,
+    /// whose sleeps are too rare for the backoff to count down.
+    pub(crate) fn hurry_trim(&mut self) {
+        self.trim_wait = 0;
+    }
+
     /// Gives back what a spike left behind: cuts the vacant slots at the
     /// end of the table and frees their memory, then rebuilds the free
     /// list so that the lowest vacant keys are handed out first (what is
@@ -237,7 +244,6 @@ impl<T> Slab<T> {
     }
 
     /// The table's length in slots, occupied or not.
-    #[cfg(test)]
     pub(crate) fn slots(&self) -> usize {
         self.entries.capacity()
     }
@@ -414,6 +420,33 @@ mod tests {
         s.trim();
         assert_eq!(s.slots(), 0);
         assert_eq!(s.insert(7), 0);
+    }
+
+    #[test]
+    fn a_hurried_trim_skips_its_backoff() {
+        let n = super::TRIM_MIN * 2;
+        let mut s = Slab::new();
+        for i in 0..n {
+            s.insert(i);
+        }
+        // A survivor at the end: the try cuts nothing, and backs off.
+        for k in 0..n - 1 {
+            s.remove(k);
+        }
+        assert!(s.trim());
+        assert_eq!(s.slots(), n);
+        assert_eq!(s.trim_wait, 1);
+        assert!(!s.trim());
+        assert!(s.trim());
+        assert_eq!(s.trim_wait, 2);
+        s.remove(n - 1);
+        // Waiting, the next call does nothing...
+        assert!(!s.trim());
+        assert_eq!(s.slots(), n);
+        // ...unless hurried.
+        s.hurry_trim();
+        assert!(s.trim());
+        assert_eq!(s.slots(), 0);
     }
 
     #[test]

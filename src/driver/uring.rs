@@ -1600,6 +1600,17 @@ impl Uring {
         self.push(sqe.user_data(key as u64));
     }
 
+    /// Gives back the memory of multishot operation `key`'s queue of
+    /// results if it is empty: its socket is about to wait a long time
+    /// (see `TcpStream::recv_idle`).
+    pub(crate) fn shrink_multi(&mut self, key: usize) {
+        if let Some(OpState::Multi(m)) = self.ops.get_mut(key) {
+            if m.queue.is_empty() && m.queue.capacity() != 0 {
+                m.queue = VecDeque::new();
+            }
+        }
+    }
+
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
             panic!("giong: polling an invalid multishot operation");

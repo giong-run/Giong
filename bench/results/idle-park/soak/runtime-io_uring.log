@@ -1,0 +1,32 @@
+
+running 1 test
+soak:   300s  fds  377  rss  43500 KiB  conns   6386328  echoes  11487857  cancelled  1278686  split  5881102  datagrams   2846323  files  776134  hops   981457  splices   47346
+soak:   600s  fds  359  rss  45464 KiB  conns  13058488  echoes  23488659  cancelled  2613726  split 12029325  datagrams   5805406  files 1554118  hops  2004472  splices   95444
+soak:   900s  fds  386  rss  44172 KiB  conns  19738387  echoes  35517813  cancelled  3949390  split 18185471  datagrams   8743216  files 2329968  hops  3033150  splices  143279
+soak:  1200s  fds  376  rss  44404 KiB  conns  26418794  echoes  47548781  cancelled  5284294  split 24344866  datagrams  11705613  files 3086559  hops  4055316  splices  190747
+soak:  1500s  fds  390  rss  42288 KiB  conns  32929767  echoes  59261953  cancelled  6586917  split 30356807  datagrams  14607037  files 3839508  hops  5049267  splices  238291
+soak:  1800s  fds  362  rss  43536 KiB  conns  39160052  echoes  70469676  cancelled  7832452  split 36105963  datagrams  17398147  files 4569663  hops  5998946  splices  284744
+soak:  2100s  fds  385  rss  43092 KiB  conns  45395826  echoes  81691120  cancelled  9080551  split 41863315  datagrams  20171795  files 5296639  hops  6946136  splices  330659
+soak:  2400s  fds  393  rss  44648 KiB  conns  51528506  echoes  92728820  cancelled 10307805  split 47506534  datagrams  22931252  files 6025055  hops  7882401  splices  376821
+soak:  2700s  fds  374  rss  44456 KiB  conns  57793735  echoes 104022315  cancelled 11560123  split 53279150  datagrams  25756242  files 6753903  hops  8840779  splices  423014
+soak:  3000s  fds  388  rss  43560 KiB  conns  64248092  echoes 115644162  cancelled 12849697  split 59229597  datagrams  28588116  files 7450681  hops  9821031  splices  469835
+soak:  3300s  fds  357  rss  45144 KiB  conns  70494729  echoes 126882125  cancelled 14097817  split 64985718  datagrams  31384063  files 8141110  hops 10765342  splices  515804
+soak:  3600s  fds  367  rss  45972 KiB  conns  76840927  echoes 138299176  cancelled 15368335  split 70835890  datagrams  34203157  files 8820935  hops 11726211  splices  562904
+soak:  3900s  fds  397  rss  46524 KiB  conns  83149806  echoes 149664887  cancelled 16629682  split 76650684  datagrams  36978323  files 9481562  hops 12676912  splices  609024
+soak:  4200s  fds  392  rss  47868 KiB  conns  89218738  echoes 160584062  cancelled 17844046  split 82231649  datagrams  39676683  files 10133255  hops 13589287  splices  654822
+soak:  4500s  fds  354  rss  44064 KiB  conns  95279394  echoes 171482292  cancelled 19057003  split 87810037  datagrams  42400346  files 10780883  hops 14496108  splices  700837
+soak:  4800s  fds  403  rss  43992 KiB  conns 101580642  echoes 182824120  cancelled 20315614  split 93611714  datagrams  45215006  files 11434481  hops 15444877  splices  748144
+soak:  5100s  fds  383  rss  44028 KiB  conns 107805368  echoes 194029236  cancelled 21561124  split 99347349  datagrams  47986385  files 12063672  hops 16373891  splices  794719
+soak:  5400s  fds  363  rss  43076 KiB  conns 114109218  echoes 205376696  cancelled 22823811  split 105159529  datagrams  50773124  files 12690581  hops 17315530  splices  841784
+soak:  5700s  fds  375  rss  44780 KiB  conns 120466276  echoes 216822818  cancelled 24093535  split 111027708  datagrams  53600999  files 13319513  hops 18266682  splices  888882
+soak:  6000s  fds  377  rss  42188 KiB  conns 126801421  echoes 228224470  cancelled 25360847  split 116877290  datagrams  56429485  files 13981673  hops 19217846  splices  935859
+soak:  6300s  fds  391  rss  44808 KiB  conns 133211572  echoes 239767987  cancelled 26642478  split 122794960  datagrams  59250977  files 14638671  hops 20175253  splices  983351
+soak:  6600s  fds  359  rss  44868 KiB  conns 139609905  echoes 251276525  cancelled 27924340  split 128701780  datagrams  62054876  files 15287984  hops 21131314  splices 1030814
+soak:  6900s  fds  366  rss  45472 KiB  conns 145896397  echoes 262596959  cancelled 29181154  split 134505573  datagrams  64823726  files 15912837  hops 22063762  splices 1077431
+soak: done after 7000s on 4 workers: 147983236 connections, 266348788 echoes, 29598498 cancelled receives, 14796192 reads cut by a deadline (1950 more not checked after a stall), 14801233 round trips under a deadline, 136429739 messages received in pieces, 65739235 datagrams, 16117728 files, 22372589 cross-worker hops, 1093178 splices (332541 MiB, 364414 cut while waiting, at most 8 1 MiB pipe ends open), 0 connects refused by the kernel, 0 connects that found no free local port
+soak: longest: worker stall 151.0 ms, plain thread stall 77.6 ms, file write 66.2 ms, file close 74.6 ms
+soak: 4 descriptors open, 4 before the soak; new since: []
+test soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 7010.86s
+

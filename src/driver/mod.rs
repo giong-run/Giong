@@ -1365,6 +1365,13 @@ impl Driver {
         each!(self, d => d.poll_multi(key, waker))
     }
 
+    /// See `Uring::shrink_multi`; the other drivers keep no queue.
+    pub(crate) fn shrink_multi(&mut self, key: usize) {
+        split!(self, d => d.shrink_multi(key), {
+            let _ = key;
+        })
+    }
+
     /// Lets a multishot operation run out (see `Iocp::finish_multi`).
     #[cfg(windows)]
     pub(crate) fn finish_multi(&mut self, key: usize) {

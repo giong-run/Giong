@@ -1,0 +1,24 @@
+# ./trim N for N = 100, 300, 600, three runs each, on the machine of ../conditions.txt, quiet.
+# A heap of N MiB over 4 threads (4 glibc arenas), every other block freed (fragmented);
+# trim_ms: malloc_trim(0) on it; worst_other_thread_malloc_us: the longest malloc/free of
+# another thread meanwhile; second_trim_ms: a trim right after, with nothing to give back.
+heap_mib=100 rss_before_mib=116 rss_after_mib=116 trim_ms=23.78 worst_other_thread_malloc_us=4083.8 second_trim_ms=11.14
+heap_mib=100 rss_before_mib=116 rss_after_mib=116 trim_ms=10.80 worst_other_thread_malloc_us=3871.9 second_trim_ms=9.87
+heap_mib=100 rss_before_mib=116 rss_after_mib=116 trim_ms=9.67 worst_other_thread_malloc_us=2435.5 second_trim_ms=9.62
+heap_mib=300 rss_before_mib=345 rss_after_mib=345 trim_ms=33.39 worst_other_thread_malloc_us=4190.4 second_trim_ms=32.24
+heap_mib=300 rss_before_mib=345 rss_after_mib=345 trim_ms=33.40 worst_other_thread_malloc_us=238.3 second_trim_ms=32.15
+heap_mib=300 rss_before_mib=345 rss_after_mib=345 trim_ms=34.33 worst_other_thread_malloc_us=4039.8 second_trim_ms=58.10
+heap_mib=600 rss_before_mib=689 rss_after_mib=689 trim_ms=74.04 worst_other_thread_malloc_us=114.5 second_trim_ms=65.48
+heap_mib=600 rss_before_mib=689 rss_after_mib=689 trim_ms=74.30 worst_other_thread_malloc_us=1349.6 second_trim_ms=65.91
+heap_mib=600 rss_before_mib=689 rss_after_mib=689 trim_ms=72.02 worst_other_thread_malloc_us=142.4 second_trim_ms=65.04
+
+# The trims of bench/giong-web itself (one worker), timed around malloc_trim with a temporary
+# log line (not committed): wrk warm-up (8 connections, 3 s), then 10,000 idle connections
+# from bench/hold, held 4 s, closed. Per round: the trim after the connections parked, then
+# the one after they closed (the task table shrank).
+uring round 1: rss_idle=5692KiB trims: 1587 us, 131 us
+uring round 2: rss_idle=5644KiB trims: 1577 us, 135 us
+uring round 3: rss_idle=5632KiB trims: 1658 us, 162 us
+epoll round 1: rss_idle=5716KiB trims: 1243 us, 217 us
+epoll round 2: rss_idle=5704KiB trims: 1651 us, 291 us
+epoll round 3: rss_idle=5728KiB trims: 1306 us, 201 us

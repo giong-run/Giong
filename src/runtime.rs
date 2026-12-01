@@ -515,6 +515,9 @@ pub(crate) struct Worker {
     /// without borrowing it), tables to trim ([`PARK_TRIM`]). One flag, so
     /// that a worker with neither reads one byte.
     park_work: Cell<u8>,
+    /// When an idle sleep last cut the trims' wait short (see
+    /// [`trim_tables`](Self::trim_tables)), on `observe::clock_ns`.
+    idle_trim_ns: Cell<u64>,
     /// Writes held back until the end of the turn (see [`Publish`]).
     publishers: RefCell<Vec<Rc<dyn Publish>>>,
     /// `publishers` is not empty.
@@ -628,6 +631,11 @@ fn not_in_runtime() -> ! {
     )
 }
 
+/// A sleep at least this long is an idle worker's (see `Worker::trim_tables`).
+const IDLE_SLEEP: Duration = Duration::from_millis(100);
+/// How often idle sleeps may cut the trims' wait short.
+const IDLE_TRIM_EVERY: Duration = Duration::from_secs(1);
+
 /// A bit of `Worker::park_work`: probes to arm before sleeping.
 const PARK_PROBES: u8 = 1;
 /// A bit of `Worker::park_work`: the task or timer table grew past a few
@@ -728,6 +736,7 @@ impl Worker {
             probes: RefCell::new(Vec::new()),
             next_probe: Cell::new(0),
             park_work: Cell::new(0),
+            idle_trim_ns: Cell::new(0),
             publishers: RefCell::new(Vec::new()),
             publish_waiting: Cell::new(false),
             shutdown_waiters: RefCell::new(Slab::new()),
@@ -968,7 +977,7 @@ impl Worker {
             // Announce that we are going to sleep, then re-check for injected
             // work (see `WorkerShared::inject`) and balanced jobs (see
             // `RuntimeShared::push_job`): `prepare_park` ends with the fence.
-            let mode = if (self.park_work.get() != 0 && self.before_park())
+            let mode = if (self.park_work.get() != 0 && self.before_park(&wait))
                 || self.shared.bell.prepare_park()
                 || self.rt.jobs_len.any()
             {
@@ -1033,7 +1042,8 @@ impl Worker {
                 }
                 Step::Turn => self.now.set((0, self.epoch.0)),
                 Step::Clock(now) => self.now.set((REPLAYED, now)),
-                Step::Trim => self.trim_tables(),
+                // Never hurried while recording (see `before_park`).
+                Step::Trim => self.trim_tables(false),
                 Step::DriveEnd => break,
             }
         }
@@ -1050,10 +1060,20 @@ impl Worker {
     /// The work of `park_work` before the event loop sleeps: tables to
     /// trim, then probes to arm. `true` if a probe woke a task.
     #[inline(never)]
-    fn before_park(&self) -> bool {
+    fn before_park(&self, wait: &Park) -> bool {
         let work = self.park_work.get();
         if work & PARK_TRIM != 0 {
-            self.trim_tables();
+            // About to sleep for a while, or until woken: idle. Not while
+            // recording: a replay trims where the recording did, with no
+            // clock to hurry by, and must hand out the same task keys.
+            let idle = match wait {
+                Park::Wait(None) => true,
+                Park::Wait(Some(d)) => *d >= IDLE_SLEEP,
+                _ => false,
+            };
+            #[cfg(feature = "unstable-record")]
+            let idle = idle && !crate::record::on();
+            self.trim_tables(idle);
         }
         work & PARK_PROBES != 0 && self.fire_probes(true)
     }
@@ -1062,18 +1082,41 @@ impl Worker {
     /// tasks or timers grew, once most of it is vacant (see [`Slab::trim`]).
     /// The queue is empty here: the event loop only sleeps with nothing to
     /// run. Clears [`PARK_TRIM`] once neither table is big any more.
-    fn trim_tables(&self) {
+    ///
+    /// The trims back off by counting the sleeps that ask, which suits a
+    /// busy worker; a worker that goes idle right after a burst sleeps
+    /// rarely and would keep the burst's tables for minutes. So an `idle`
+    /// sleep (long, or until woken) lets a due trim run at once, at most
+    /// once per [`IDLE_TRIM_EVERY`].
+    fn trim_tables(&self, idle: bool) {
         #[cfg(feature = "unstable-record")]
         crate::record::trim();
+        if idle {
+            let now = crate::observe::clock_ns();
+            if now.saturating_sub(self.idle_trim_ns.get()) >= IDLE_TRIM_EVERY.as_nanos() as u64 {
+                self.idle_trim_ns.set(now);
+                self.tasks.borrow_mut().hurry_trim();
+                self.timers.borrow_mut().hurry_trim();
+            }
+        }
         let mut tasks = self.tasks.borrow_mut();
-        if tasks.trim_due() && tasks.trim() {
+        let slots = tasks.slots();
+        let trimmed = tasks.trim_due() && tasks.trim();
+        if trimmed {
             self.queue.borrow_mut().shrink_to(tasks.len());
         }
+        // The table shrank: a burst of tasks has ended.
+        let shrank = trimmed && tasks.slots() < slots;
         let armed = tasks.trim_armed();
         drop(tasks);
         let armed = self.timers.borrow_mut().trim() || armed;
         if !armed {
             self.park_work.set(self.park_work.get() & !PARK_TRIM);
+        }
+        if shrank {
+            // What the burst left behind can go too (if no other release
+            // ran within `TRIM_GAP`; this one is not tried again).
+            release_free_memory();
         }
     }
 
@@ -2376,6 +2419,80 @@ fn raise_open_files_limit() {
 /// Linux's, and each port decides for itself. Miri has no `getrlimit`.
 #[cfg(any(not(target_os = "linux"), miri))]
 fn raise_open_files_limit() {}
+
+/// Gives back the memory a burst of tasks left behind: this worker's spare
+/// task wakers and this thread's free task blocks (caches that a burst
+/// fills, see `taskbox`), then the pages the C allocator holds free. glibc
+/// keeps freed memory for reuse and returns only the top of its heap: the
+/// blocks of thousands of tasks, freed while longer-lived allocations sit
+/// between them, would otherwise stay resident for good.
+///
+/// The runtime calls it when a burst of tasks has ended (its task table is
+/// trimmed, before the worker sleeps), and giong-http when a burst of idle
+/// connections has parked. Not for the request path: `malloc_trim` walks
+/// the free chunks of every arena, holding each arena's lock meanwhile
+/// (about 35 ms on a fragmented 300 MiB heap, `bench/results/idle-park`).
+/// So it runs at most once a second in the whole process, and waits
+/// 1,000 times as long as the last one took before the next: on a
+/// large heap the trims stay under 0.1% of one worker's time. Returns
+/// `false` if the allocator was not asked this time (the caches were still
+/// emptied), so that a caller with memory to give back can try again
+/// later. A program with another global allocator keeps that allocator's
+/// heap as it decides (glibc's own is then small). For the crates of this
+/// workspace, not part of the API.
+#[doc(hidden)]
+pub fn release_free_memory() -> bool {
+    let spare = try_with_worker(|w| {
+        w.spare_wakers
+            .try_borrow_mut()
+            .map(|mut s| std::mem::take(&mut *s))
+            .unwrap_or_default()
+    });
+    drop(spare);
+    crate::taskbox::release();
+    trim_heap()
+}
+
+/// The shortest time between two `malloc_trim` calls of the process.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+const TRIM_GAP: Duration = Duration::from_secs(1);
+/// How many times as long as a `malloc_trim` took the next one waits.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+const TRIM_SHARE: u64 = 1000;
+
+/// When the next `malloc_trim` may run, on [`crate::observe::clock_ns`];
+/// `u64::MAX` while one runs.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+static NEXT_TRIM_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+fn trim_heap() -> bool {
+    let start = crate::observe::clock_ns();
+    let next = NEXT_TRIM_NS.load(Ordering::Relaxed);
+    if start < next
+        || NEXT_TRIM_NS
+            .compare_exchange(next, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return false;
+    }
+    // SAFETY: `malloc_trim` takes no pointers; it only gives back pages of
+    // free memory, which no allocation uses.
+    unsafe { libc::malloc_trim(0) };
+    let end = crate::observe::clock_ns();
+    let wait = end
+        .saturating_sub(start)
+        .saturating_mul(TRIM_SHARE)
+        .max(TRIM_GAP.as_nanos() as u64);
+    NEXT_TRIM_NS.store(end.saturating_add(wait), Ordering::Relaxed);
+    true
+}
+
+/// Other allocators and systems return memory on their own terms.
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
+fn trim_heap() -> bool {
+    true
+}
 
 /// Whether a worker thread could not be started because the process may not
 /// have more threads: the kernel says only `EAGAIN` ("Resource temporarily
