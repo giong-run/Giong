@@ -491,6 +491,9 @@ pub(crate) struct StreamSocket {
     send_abandoned: Cell<bool>,
     /// A Unix socket (see [`end_was_missed`](Self::end_was_missed)).
     unix: Cell<bool>,
+    /// A receive can come back short with more data queued (see
+    /// [`recv_stops_short`](Self::recv_stops_short)).
+    stops_short: Cell<bool>,
     /// Data was taken from the multishot receive since the socket was last
     /// checked for an end of stream the kernel did not report.
     check_end: Cell<bool>,
@@ -558,6 +561,7 @@ impl StreamSocket {
             send_abandoned: Cell::new(false),
             unix: Cell::new(false),
             check_end: Cell::new(false),
+            stops_short: Cell::new(false),
             bulk: Cell::new(0),
             _not_send: PhantomData,
         }
@@ -730,6 +734,23 @@ impl StreamSocket {
     }
 
     /// See [`TcpStream::recv_idle`].
+    /// Says that a receive can come back short with more data queued, as on
+    /// a socket with kernel TLS (each receive stops at the end of a record),
+    /// so that the epoll driver never takes a short receive to mean the
+    /// socket is empty and waits for an event that will not come.
+    pub(crate) fn recv_stops_short(&self) {
+        self.stops_short.set(true);
+        runtime::try_with_worker(|w| {
+            if self.recv.is_active(w) {
+                if let Some((key, _)) = self.recv.key.get() {
+                    if let Ok(mut driver) = w.driver.try_borrow_mut() {
+                        driver.recv_stops_short(key);
+                    }
+                }
+            }
+        });
+    }
+
     pub(crate) fn recv_idle(&self) {
         runtime::try_with_worker(|w| {
             if self.recv.is_active(w) {
@@ -775,7 +796,8 @@ impl StreamSocket {
                             return Poll::Pending;
                         }
                         let fd = self.sock.as_raw_fd();
-                        driver.arm_multi(key, MultiIo::Recv { fd, once });
+                        let tcp = !self.unix.get() && !self.stops_short.get();
+                        driver.arm_multi(key, MultiIo::Recv { fd, once, tcp });
                     }
                     MultiPoll::Pending => {
                         if driver.kind() == crate::DriverKind::IoUring && self.end_was_missed() {
@@ -1930,6 +1952,20 @@ impl TcpStream {
     #[doc(hidden)]
     pub fn recv_idle(&self) {
         self.inner.recv_idle();
+    }
+
+    /// Says that a receive can come back short while more data is queued,
+    /// as on a socket with kernel TLS, where each receive stops at the end
+    /// of a record. The epoll driver otherwise takes a short receive to
+    /// mean the socket is empty and waits for the next event before
+    /// receiving again, which saves a system call per message; with data
+    /// still queued, that event would never come.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-tls`.
+    #[doc(hidden)]
+    pub fn recv_stops_short(&self) {
+        self.inner.recv_stops_short();
     }
 
     /// The poll form of [`recv`](Self::recv), for futures written by hand

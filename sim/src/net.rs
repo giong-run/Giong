@@ -1003,8 +1003,10 @@ impl World {
         }
         let mut n = buf.len().min(flow.buf.len());
         let p = self.faults.short_io;
+        let mut short = false;
         if n > 1 && self.fault(p, "short-recv") {
             n = self.between(1, n as u64 - 1) as usize;
+            short = true;
         }
         let flow = &mut self.net.conns[conn].flows[1 - side];
         for (i, b) in flow.buf.iter().take(n).enumerate() {
@@ -1016,6 +1018,15 @@ impl World {
             if let Some(other) = self.net.conns[conn].socks[1 - side] {
                 self.net.bump(other);
             }
+        }
+        if short {
+            // Linux's TCP receive takes everything queued that fits; it
+            // comes back short with data left only when that data arrived
+            // during the call, which comes with a readiness edge of its own
+            // (giong's epoll driver relies on it: a short receive means
+            // empty until the next edge). The injected short receive models
+            // that arrival.
+            self.net.bump(id);
         }
         Ok(n)
     }
