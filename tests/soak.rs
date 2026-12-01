@@ -991,10 +991,7 @@ fn runtime_life() {
                     }
                 });
                 for _ in 0..CONNECTIONS {
-                    let stream = match TcpStream::connect(shared).await {
-                        Ok(stream) => stream,
-                        Err(e) => panic!("connect to {shared}: {e}{}", ports_in_use(shared)),
-                    };
+                    let stream = connect_life(shared).await;
                     stream.write_all(vec![ECHO; 8]).await.0.unwrap();
                     let mut back = 0;
                     while back < 8 {
@@ -1021,6 +1018,35 @@ fn runtime_life() {
         })
         .unwrap();
     drop(holder);
+}
+
+/// A connect of [`runtime_life`] to the workers' shared port. On Windows a
+/// loopback connect fails now and then with `WSAENOBUFS` (10055), the
+/// standard library's too: once in this test (#504), once in giong-cli's
+/// loadgen tests, whose connects are the standard library's, both on
+/// windows-2025. It is not running out of ports: 650,000 loopback connects
+/// in 100 s on both runner images ran out of ports thousands of times, and
+/// Windows said so with `WSAEADDRINUSE` (10048) every time, never 10055. So
+/// a connect that gets 10055 is tried again for up to 200 ms, which the
+/// accept loop's 500 ms wait covers; one that still fails says what the
+/// machine had.
+async fn connect_life(addr: SocketAddr) -> TcpStream {
+    const WSAENOBUFS: i32 = 10055;
+    let mut tries = 0;
+    loop {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return stream,
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(WSAENOBUFS) && tries < 10 => {
+                tries += 1;
+                eprintln!("connect to {addr}: {e}; trying again ({tries})");
+                sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!(
+                "connect to {addr}, after {tries} tries again: {e}{}",
+                ports_in_use(addr)
+            ),
+        }
+    }
 }
 
 /// What the machine says about its TCP ports, for the message of a failed
