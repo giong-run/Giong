@@ -1,0 +1,18 @@
+stack,item,bytes
+giong-web,binary (stripped),1334480
+fastify,node binary,150348872
+fastify,node_modules (fastify only),8577399
+bun,bun binary,107394952
+bun-hono,bun binary,107394952
+bun-hono,node_modules (hono),1320739
+deno,deno binary,95600728
+fastapi,python install (/root/.local/share/uv/python/cpython-3.14.6-linux-x86_64-gnu),105371118
+fastapi,site-packages (fastapi + uvicorn[standard]),38764950
+go-nethttp,binary (-ldflags=-s -w),6701319
+go-gin,binary (-ldflags=-s -w),14680327
+spring-boot,JDK (/usr/lib/jvm/java-21-openjdk-amd64),299413367
+spring-boot,fat jar,20367520
+spring-native,native image (as built),92866824
+spring-native,JDK libraries shipped beside it,1538672
+spring-native-pgo,native image with PGO (as built),66586888
+spring-native-pgo,JDK libraries shipped beside it,1538672
