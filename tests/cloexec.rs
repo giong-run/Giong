@@ -119,6 +119,23 @@ async fn open_everything(dir: &std::path::Path) -> Vec<Box<dyn std::any::Any>> {
     keep
 }
 
+/// Whether an io_uring runtime starts here: the check is made when a worker
+/// starts, not by `build`. Where CI says it must
+/// (`GIONG_TEST_EXPECT_DRIVER=io_uring`), not starting is a failure.
+fn io_uring_available() -> bool {
+    let res = giong::Builder::new()
+        .driver(DriverKind::IoUring)
+        .block_on(async {});
+    if let Err(e) = &res {
+        assert_ne!(
+            std::env::var("GIONG_TEST_EXPECT_DRIVER").as_deref(),
+            Ok("io_uring"),
+            "io_uring must work here, but: {e}"
+        );
+    }
+    res.is_ok()
+}
+
 /// Sets its flag when dropped.
 struct Done(Arc<AtomicBool>);
 
@@ -153,11 +170,16 @@ fn giong_opens_nothing_a_started_program_would_inherit() {
     std::fs::create_dir_all(&dir).unwrap();
     let signals = giong::signal::listen(giong::signal::SignalKind::USER2).unwrap();
     for kind in [DriverKind::Epoll, DriverKind::IoUring] {
-        let Ok(runtime) = giong::Builder::new().workers(2).driver(kind).build() else {
-            // io_uring blocked here (a container): the epoll half still ran.
-            assert_eq!(kind, DriverKind::IoUring);
+        if kind == DriverKind::IoUring && !io_uring_available() {
+            // io_uring blocked here (a container, seccomp, an old kernel):
+            // the epoll half still ran.
             continue;
-        };
+        }
+        let runtime = giong::Builder::new()
+            .workers(2)
+            .driver(kind)
+            .build()
+            .unwrap();
         let dir = dir.join(kind.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         let inherited = inherited.clone();
