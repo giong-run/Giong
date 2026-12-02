@@ -1,6 +1,6 @@
 [package]
 name = "giong-cli"
-version = "1.6.6"
+version = "1.6.7"
 edition = "2021"
 rust-version = "1.80"
 description = "The giong command: start, run, check and ship services on the Gióng async runtime"
@@ -42,9 +42,9 @@ unsafe_code = "deny"
 # drive the `giong` binary against it. Unix only: giong-web does not build on
 # Windows. `dev` keeps giong-web's Record in the release test builds CI runs.
 [target.'cfg(unix)'.dev-dependencies]
-giong = { path = "..", version = "1.6.6" }
-giong-web = { path = "../giong-web", version = "1.6.6", features = ["dev"] }
-giong-mcp = { path = "../giong-mcp", version = "1.6.6", features = ["web"] }
+giong = { path = "..", version = "1.6.7" }
+giong-web = { path = "../giong-web", version = "1.6.7", features = ["dev"] }
+giong-mcp = { path = "../giong-mcp", version = "1.6.7", features = ["web"] }
 
 # The e2e tests hold a port bound without listening (tests/e2e/bench.rs),
 # which the standard library cannot do; on Unix socket2 is a dependency.
