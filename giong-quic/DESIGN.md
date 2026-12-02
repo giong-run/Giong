@@ -272,7 +272,19 @@ Done on the branch:
     server; the `conn` fuzz target's warm-up connection makes the next
     one resume with early data.
 
-Next, in order: migration and datagrams (milestone 5); the native endpoint
+- Native, milestone 5 (in progress):
+  - Unreliable datagrams (RFC 9221): `Config::datagram_frame_size` offers
+    them; `send_datagram` (refused when the peer takes none or it does not
+    fit one packet), `recv_datagram`, `Event::Datagrams`,
+    `max_datagram_size`; DATAGRAM frames are ack-eliciting and congestion
+    controlled but never sent again; past `Config::datagram_buffer` bytes
+    the oldest go. Checked in memory (both ways, under loss, a full
+    queue) and both ways with quinn-proto.
+  - ACKs ride only on packets sent after something ack-eliciting arrived
+    (or when one is due), not on every packet: 31 MiB in memory went from
+    436.4M to 412.9M instructions (callgrind, -5.4%; quinn-proto 557.2M).
+
+Next, in order: migration (the rest of milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.

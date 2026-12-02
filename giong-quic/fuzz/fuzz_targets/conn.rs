@@ -73,6 +73,8 @@ fn config() -> Config {
         max_streams_uni: 4,
         // Key updates within a run, on top of those asked for.
         key_update_after: Some(40),
+        datagram_frame_size: Some(1200),
+        datagram_buffer: 8 * 1024,
         ..Config::default()
     }
 }
@@ -169,7 +171,7 @@ impl Net {
         let op = ops.byte();
         let pick = usize::from(ops.byte());
         let id = (!e.streams.is_empty()).then(|| e.streams[pick % e.streams.len()]);
-        match op % 9 {
+        match op % 10 {
             0 => {
                 let dir = if pick & 1 == 0 { Dir::Bi } else { Dir::Uni };
                 if let Some(id) = e.c.open(dir) {
@@ -209,8 +211,13 @@ impl Net {
                 }
             }
             7 => e.c.close(self.now, u64::from(ops.byte()), "fuzz"),
-            _ => {
+            8 => {
                 let _ = e.c.initiate_key_update(self.now);
+            }
+            _ => {
+                let n = usize::from(ops.u16() % 1500);
+                let _ = e.c.send_datagram(Bytes::from(vec![op; n]));
+                while e.c.recv_datagram().is_some() {}
             }
         }
         while e.c.poll_event().is_some() {}

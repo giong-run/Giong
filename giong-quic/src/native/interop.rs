@@ -635,6 +635,44 @@ fn a_quinn_client_sends_early_data_to_us() {
 }
 
 #[test]
+fn datagrams_go_both_ways_with_quinn() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 31);
+    let config = Config {
+        datagram_frame_size: Some(65_535),
+        ..Config::default()
+    };
+    let mut ours = Connection::connect(
+        cc,
+        config,
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    for i in 0..5u8 {
+        ours.send_datagram(Bytes::from(vec![i; 900])).unwrap();
+    }
+    quinn
+        .c()
+        .datagrams()
+        .send(Bytes::from_static(b"from quinn"), false)
+        .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    let at_quinn: Vec<Bytes> = std::iter::from_fn(|| quinn.c().datagrams().recv()).collect();
+    assert_eq!(at_quinn.len(), 5);
+    assert!(at_quinn
+        .iter()
+        .enumerate()
+        .all(|(i, d)| d[..] == [i as u8; 900][..]));
+    assert_eq!(ours.recv_datagram().as_deref(), Some(&b"from quinn"[..]));
+}
+
+#[test]
 fn echoes_with_quinn_survive_loss() {
     for every in [10, 7] {
         let (lost_c, back_c) = client_against_quinn_lossy(every);

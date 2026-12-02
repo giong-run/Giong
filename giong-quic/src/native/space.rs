@@ -268,6 +268,13 @@ impl Space {
         !self.received.is_empty()
     }
 
+    /// Whether a packet sent now should carry an ACK: one is due, or an
+    /// ack-eliciting packet came since the last ACK. Packets after that
+    /// carry none until something new arrives (RFC 9000, 13.2.1).
+    pub fn ack_wanted(&self, now: Instant) -> bool {
+        self.has_ack_to_send() && (self.ack_due(now) || self.unacked_eliciting > 0)
+    }
+
     /// The ranges to put in an ACK frame, largest first, and the ack delay
     /// to report (time since the largest was received, unscaled).
     pub fn ack_frame(

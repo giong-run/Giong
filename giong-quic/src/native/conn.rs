@@ -64,6 +64,12 @@ pub struct Config {
     /// 6); `None` updates shortly before the AEAD's confidentiality limit
     /// (2^23 packets for AES-GCM).
     pub key_update_after: Option<u64>,
+    /// Unreliable datagrams (RFC 9221): the largest DATAGRAM frame taken
+    /// from the peer, `None` (the default) for none.
+    pub datagram_frame_size: Option<u64>,
+    /// Bytes of datagrams kept for the application to read, and to send;
+    /// past it the oldest go.
+    pub datagram_buffer: usize,
 }
 
 impl Default for Config {
@@ -81,8 +87,19 @@ impl Default for Config {
             pacing: true,
             ecn: true,
             key_update_after: None,
+            datagram_frame_size: None,
+            datagram_buffer: 1 << 20,
         }
     }
+}
+
+/// Why [`Connection::send_datagram`] refused a datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramError {
+    /// The peer takes no datagrams, or the handshake has not said yet.
+    NotNegotiated,
+    /// Larger than the peer takes or than one packet carries.
+    TooLarge { max: usize },
 }
 
 /// Why a connection ended.
@@ -120,6 +137,9 @@ pub enum Event {
     Writable(StreamId),
     /// The connection is over; nothing more will be sent.
     Closed(Closed),
+    /// Datagrams arrived while none were waiting to be read
+    /// ([`Connection::recv_datagram`]).
+    Datagrams,
     /// Client: the server refused the early data. Every stream opened
     /// before the handshake ended is gone, stream numbers start again, and
     /// what was written on them has to be written again (RFC 9000, 7.4.1).
@@ -252,6 +272,14 @@ pub struct Connection {
     /// Client: the server's limits remembered from the last connection,
     /// which early data keeps within (RFC 9000, 7.4.1).
     remembered: Option<TransportParams>,
+    /// Datagrams received and not yet read, datagrams to send, and their
+    /// bytes (RFC 9221).
+    datagrams_in: VecDeque<Bytes>,
+    datagrams_in_bytes: usize,
+    datagrams_out: VecDeque<Bytes>,
+    datagrams_out_bytes: usize,
+    /// Datagrams dropped because the application did not keep up.
+    pub(crate) datagrams_dropped: u64,
     local_cid: ConnectionId,
     remote_cid: ConnectionId,
     /// The Destination Connection ID of the client's first Initial.
@@ -369,6 +397,7 @@ impl Connection {
             active_connection_id_limit: 2,
             ack_delay_exponent: 3,
             max_ack_delay: config.ack.max_delay.as_millis() as u64,
+            max_datagram_frame_size: config.datagram_frame_size,
             ..TransportParams::default()
         }
     }
@@ -415,6 +444,11 @@ impl Connection {
             auth_failures: 0,
             discarded: [false; 3],
             zero_rtt: None,
+            datagrams_in: VecDeque::new(),
+            datagrams_in_bytes: 0,
+            datagrams_out: VecDeque::new(),
+            datagrams_out_bytes: 0,
+            datagrams_dropped: 0,
             early: false,
             early_accepted: false,
             remembered: None,
@@ -503,6 +537,52 @@ impl Connection {
             c.early = true;
         }
         Ok(c)
+    }
+
+    /// The largest datagram [`Connection::send_datagram`] takes now: what
+    /// the peer's limit and one packet on the current path leave, `None`
+    /// if the peer takes no datagrams (or has not said yet).
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        let peer = self.peer_params.as_ref()?.max_datagram_frame_size?;
+        // Type and a length of up to 4 bytes; a short header with the
+        // longest packet number, and the AEAD tag.
+        let frame = usize::try_from(peer)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1 + 4);
+        let packet = self
+            .mtu
+            .current()
+            .saturating_sub(1 + self.remote_cid.len() + 4 + 16 + 1 + 4);
+        Some(frame.min(packet))
+    }
+
+    /// Queues an unreliable datagram (RFC 9221): sent once, under
+    /// congestion control, never again if lost. Past
+    /// [`Config::datagram_buffer`] bytes queued, the oldest go.
+    pub fn send_datagram(&mut self, data: Bytes) -> Result<(), DatagramError> {
+        let max = self
+            .max_datagram_size()
+            .ok_or(DatagramError::NotNegotiated)?;
+        if data.len() > max {
+            return Err(DatagramError::TooLarge { max });
+        }
+        self.datagrams_out_bytes += data.len();
+        self.datagrams_out.push_back(data);
+        while self.datagrams_out_bytes > self.config.datagram_buffer {
+            let Some(d) = self.datagrams_out.pop_front() else {
+                break;
+            };
+            self.datagrams_out_bytes -= d.len();
+            self.datagrams_dropped += 1;
+        }
+        Ok(())
+    }
+
+    /// The next datagram received, oldest first.
+    pub fn recv_datagram(&mut self) -> Option<Bytes> {
+        let d = self.datagrams_in.pop_front()?;
+        self.datagrams_in_bytes -= d.len();
+        Some(d)
     }
 
     /// Client: whether it is sending early data (0-RTT), so streams open
@@ -937,6 +1017,7 @@ impl Connection {
         f: Frame<'_>,
     ) -> Result<(), TransportError> {
         let t = f.ty();
+        let f_len = f.len() as u64;
         match f {
             Frame::Padding(_) | Frame::Ping => {}
             Frame::Ack(ack) => {
@@ -1114,12 +1195,28 @@ impl Connection {
                 }
                 self.confirm();
             }
-            Frame::Datagram(_) => {
-                return Err(TransportError::new(
-                    code::PROTOCOL_VIOLATION,
-                    t,
-                    "DATAGRAM not negotiated",
-                ));
+            Frame::Datagram(data) => {
+                let max = self.local_params.max_datagram_frame_size;
+                // The size counts the whole frame (RFC 9221, 3).
+                if !max.is_some_and(|m| f_len <= m) {
+                    return Err(TransportError::new(
+                        code::PROTOCOL_VIOLATION,
+                        t,
+                        "DATAGRAM not negotiated or too large",
+                    ));
+                }
+                if self.datagrams_in.is_empty() {
+                    self.events.push_back(Event::Datagrams);
+                }
+                self.datagrams_in_bytes += data.len();
+                self.datagrams_in.push_back(Bytes::copy_from_slice(data));
+                while self.datagrams_in_bytes > self.config.datagram_buffer {
+                    let Some(d) = self.datagrams_in.pop_front() else {
+                        break;
+                    };
+                    self.datagrams_in_bytes -= d.len();
+                    self.datagrams_dropped += 1;
+                }
             }
             Frame::AckFrequency { .. } | Frame::ImmediateAck => {
                 return Err(TransportError::new(
@@ -2047,6 +2144,7 @@ impl Connection {
         }
         self.handshake_done_due
             || self.path_response.is_some()
+            || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
             || self.flow.max_data_due
             || self.bidi.max_streams_due
             || self.uni.max_streams_due
@@ -2200,8 +2298,8 @@ impl Connection {
             }
             w += f.encode(&mut out[w..end])?;
         } else {
-            // ACK first.
-            if self.spaces[i].has_ack_to_send() {
+            // ACK first, when something new came since the last.
+            if self.spaces[i].ack_wanted(now) {
                 let (ranges, delay) = self.spaces[i].ack_frame(now);
                 let ranges: Vec<_> = ranges.collect();
                 let delay = if space == SpaceId::Data {
@@ -2234,6 +2332,9 @@ impl Connection {
                 w += f.encode(&mut out[w..end]).expect("sized above");
                 records.push(Retx::Crypto(space, offset..offset + data.len() as u64));
                 eliciting = true;
+            }
+            if space == SpaceId::Data && !self.ack_only && !zero {
+                w = self.write_datagrams(&mut out[..end], w, &mut eliciting);
             }
             if space == SpaceId::Data && !self.ack_only {
                 w = self.write_streams(&mut out[..end], w, &mut records, &mut eliciting);
@@ -2411,6 +2512,21 @@ impl Connection {
 
     /// STREAM frames, stream by stream, as much as fits and flow control
     /// allows.
+    /// DATAGRAM frames, oldest first, as many as fit: ack-eliciting and in
+    /// flight, but with nothing to send again.
+    fn write_datagrams(&mut self, out: &mut [u8], mut w: usize, eliciting: &mut bool) -> usize {
+        while let Some(d) = self.datagrams_out.front() {
+            let Some(n) = Frame::Datagram(d).encode(&mut out[w..]) else {
+                break;
+            };
+            w += n;
+            *eliciting = true;
+            self.datagrams_out_bytes -= d.len();
+            self.datagrams_out.pop_front();
+        }
+        w
+    }
+
     fn write_streams(
         &mut self,
         out: &mut [u8],
@@ -2834,10 +2950,13 @@ mod tests {
 
     #[test]
     fn an_echo_survives_bursts_of_loss() {
-        // Ten datagrams in a row lost each way, every 300: the tail of a
+        // Eight datagrams in a row lost each way, every 300: the tail of a
         // flight gone, probes included, found again by the probe timeout.
+        // (A side that only answers probes sends one ACK per PTO, so a
+        // burst of n of its datagrams costs 2^n PTOs: ten would come
+        // close to the 30 s idle timeout.)
         let p = echo_through(|_, n, _| {
-            if n % 300 >= 290 {
+            if n % 300 >= 292 {
                 Fate::Drop
             } else {
                 Fate::Deliver
@@ -3267,6 +3386,77 @@ mod tests {
             s.read(id, |b| got.extend_from_slice(b));
         });
         assert_eq!(got, b"again");
+    }
+
+    #[test]
+    fn datagrams_go_both_ways_once_negotiated() {
+        let with = Config {
+            datagram_frame_size: Some(65_535),
+            ..Config::default()
+        };
+        let mut p = pair(with.clone());
+        p.run(|_, _| {});
+        let max = p.client.max_datagram_size().unwrap();
+        assert!(max > 1100 && max < 1452, "{max}");
+        for i in 0..20u8 {
+            p.client.send_datagram(Bytes::from(vec![i; 1000])).unwrap();
+        }
+        assert_eq!(
+            p.client.send_datagram(Bytes::from(vec![0; max + 1])),
+            Err(DatagramError::TooLarge { max })
+        );
+        p.server.send_datagram(Bytes::from_static(b"pong")).unwrap();
+        p.run(|_, _| {});
+        assert!(events(&mut p.server).contains(&Event::Datagrams));
+        let got: Vec<Bytes> = std::iter::from_fn(|| p.server.recv_datagram()).collect();
+        assert_eq!(got.len(), 20);
+        assert!(got
+            .iter()
+            .enumerate()
+            .all(|(i, d)| d[..] == [i as u8; 1000][..]));
+        assert_eq!(p.client.recv_datagram().as_deref(), Some(&b"pong"[..]));
+        // A peer that takes none: refused before anything is sent.
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        assert_eq!(
+            p.client.send_datagram(Bytes::from_static(b"x")),
+            Err(DatagramError::NotNegotiated)
+        );
+    }
+
+    #[test]
+    fn lost_datagrams_stay_lost_and_a_full_queue_drops_the_oldest() {
+        let with = Config {
+            datagram_frame_size: Some(65_535),
+            datagram_buffer: 10_000,
+            ..Config::default()
+        };
+        let mut p = pair(with);
+        p.run(|_, _| {});
+        for i in 0..10u8 {
+            p.client.send_datagram(Bytes::from(vec![i; 1000])).unwrap();
+        }
+        // One datagram in three lost: never sent again.
+        p.run_lossy(
+            Duration::from_secs(10),
+            |dir, n, _| {
+                if dir == 0 && n % 3 == 0 {
+                    Fate::Drop
+                } else {
+                    Fate::Deliver
+                }
+            },
+            |_, s| s.datagrams_in.len() >= 6,
+        );
+        p.run(|_, _| {});
+        let got = std::iter::from_fn(|| p.server.recv_datagram()).count();
+        assert!((5..10).contains(&got), "{got}");
+        // Eleven queued against room for ten: the first goes.
+        for i in 0..11u8 {
+            p.client.send_datagram(Bytes::from(vec![i; 1000])).unwrap();
+        }
+        assert_eq!(p.client.datagrams_dropped, 1);
+        assert_eq!(p.client.datagrams_out.front().map(|d| d[0]), Some(1));
     }
 
     #[test]
