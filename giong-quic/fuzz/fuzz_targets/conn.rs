@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use giong_quic::native::cid::ConnectionId;
-use giong_quic::native::conn::{Config, Connection, MIN_INITIAL};
+use giong_quic::native::conn::{Closed, Config, Connection, Event, MIN_INITIAL};
 use giong_quic::native::space::SpaceId;
 use giong_quic::native::stream::{Dir, StreamId};
 use giong_quic::rustls;
@@ -337,7 +337,24 @@ fuzz_target!(|data: &[u8]| {
     let mut net = Net::new(&sc, &cc, now);
     if mode & 1 == 1 {
         net.settle(32);
-        assert!(net.ends[0].c.is_established() && net.ends[1].c.is_established());
+        if !(net.ends[0].c.is_established() && net.ends[1].c.is_established()) {
+            // Only a ticket the warm-up's hostile peer forged may stop it:
+            // CRYPTO data handed in ahead of the server's NewSessionTicket
+            // wins the overlap, the client derives the wrong PSK, and the
+            // server refuses its binder with a TLS alert (a CRYPTO_ERROR).
+            for e in &mut net.ends {
+                let closed = std::iter::from_fn(|| e.c.poll_event()).find_map(|ev| match ev {
+                    Event::Closed(Closed::Local { code, .. } | Closed::Peer { code, .. }) => {
+                        Some(code)
+                    }
+                    _ => None,
+                });
+                assert!(
+                    mode & 2 == 2 && closed.is_some_and(|c| (0x100..0x200).contains(&c)),
+                    "handshake failed: {closed:?}"
+                );
+            }
+        }
     }
     net.run(&mut ops);
     net.finish();
