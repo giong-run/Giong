@@ -226,6 +226,28 @@ pub fn open(
     key: &dyn PacketKey,
     largest: Option<u64>,
 ) -> Result<(u64, std::ops::Range<usize>), Error> {
+    let u = unprotect(datagram, h, hp, largest)?;
+    Ok((u.pn, decrypt(datagram, h, &u, key)?))
+}
+
+/// A packet whose header protection is removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unprotected {
+    pub pn: u64,
+    pub pn_len: usize,
+    /// The first byte, unmasked: for a short header, bit 0x04 is the key
+    /// phase (RFC 9001, 6).
+    pub first: u8,
+}
+
+/// Removes header protection in place: the first step of [`open`], apart
+/// so that the key phase can pick the packet key.
+pub fn unprotect(
+    datagram: &mut [u8],
+    h: &Header<'_>,
+    hp: &dyn HeaderProtectionKey,
+    largest: Option<u64>,
+) -> Result<Unprotected, Error> {
     let packet = datagram.get_mut(..h.len).ok_or(Error::Length)?;
     let pn_at = h.pn_offset;
     let sample_at = pn_at + 4;
@@ -242,13 +264,29 @@ pub fn open(
     let truncated = packet[pn_at..pn_at + len]
         .iter()
         .fold(0u64, |a, &b| (a << 8) | u64::from(b));
-    let pn = decode_pn(largest, truncated, 8 * len as u32);
-    let (header, payload) = packet.split_at_mut(pn_at + len);
+    Ok(Unprotected {
+        pn: decode_pn(largest, truncated, 8 * len as u32),
+        pn_len: len,
+        first: packet[0],
+    })
+}
+
+/// Decrypts a packet [`unprotect`] prepared, in place: the range of the
+/// plaintext payload within `datagram`.
+pub fn decrypt(
+    datagram: &mut [u8],
+    h: &Header<'_>,
+    u: &Unprotected,
+    key: &dyn PacketKey,
+) -> Result<std::ops::Range<usize>, Error> {
+    let packet = datagram.get_mut(..h.len).ok_or(Error::Length)?;
+    let start = h.pn_offset + u.pn_len;
+    let (header, payload) = packet.split_at_mut(start);
     let plain = key
-        .decrypt_in_place(pn, header, payload)
+        .decrypt_in_place(u.pn, header, payload)
         .map_err(|_| Error::Crypto)?
         .len();
-    Ok((pn, pn_at + len..pn_at + len + plain))
+    Ok(start..start + plain)
 }
 
 /// Writes a long header for `kind` into `out` with room for a payload of

@@ -172,9 +172,15 @@ pub struct Connection {
     hs: Handshake,
     spaces: [Space; 3],
     keys: [Option<Keys>; 3],
-    /// 1-RTT secrets for the next key update (milestone 4).
-    #[allow(dead_code)]
+    /// 1-RTT secrets the next key updates derive from.
     next_secrets: Option<Secrets>,
+    /// The keys of the next key phase, ready for the peer's update.
+    next_keys: Option<rustls::quic::PacketKeySet>,
+    /// The peer's previous key, for packets reordered across an update.
+    prev_remote: Option<Box<dyn rustls::quic::PacketKey>>,
+    key_phase: bool,
+    /// Key updates so far (the peer's).
+    pub(crate) key_updates: u32,
     discarded: [bool; 3],
     local_cid: ConnectionId,
     remote_cid: ConnectionId,
@@ -289,6 +295,10 @@ impl Connection {
             ],
             keys: [Some(initial), None, None],
             next_secrets: None,
+            next_keys: None,
+            prev_remote: None,
+            key_phase: false,
+            key_updates: 0,
             discarded: [false; 3],
             local_cid,
             remote_cid,
@@ -467,16 +477,39 @@ impl Connection {
             len: p.len,
         };
         let largest = self.spaces[i].largest_received();
-        let Ok((pn, payload)) = packet::open(
-            buf,
-            &header,
-            keys.remote.header.as_ref(),
-            keys.remote.packet.as_ref(),
-            largest,
-        ) else {
+        let Ok(u) = packet::unprotect(buf, &header, keys.remote.header.as_ref(), largest) else {
+            return Ok(());
+        };
+        // 1-RTT packets pick their key by the key phase bit (RFC 9001, 6):
+        // the current key, the next one for a newer packet in the other
+        // phase (the peer updated), the previous one for an older packet.
+        let phase = u.first & 0x04 != 0;
+        let mut update = false;
+        let key: &dyn rustls::quic::PacketKey = if space != SpaceId::Data || phase == self.key_phase
+        {
+            keys.remote.packet.as_ref()
+        } else if largest < Some(u.pn) {
+            match &self.next_keys {
+                Some(next) => {
+                    update = true;
+                    next.remote.as_ref()
+                }
+                None => return Ok(()),
+            }
+        } else {
+            match &self.prev_remote {
+                Some(prev) => prev.as_ref(),
+                None => return Ok(()),
+            }
+        };
+        let Ok(payload) = packet::decrypt(buf, &header, &u, key) else {
             // Not authenticated: dropped without a word (RFC 9000, 12.2).
             return Ok(());
         };
+        let pn = u.pn;
+        if update {
+            self.update_keys();
+        }
         if self.spaces[i].is_duplicate(pn) {
             return Ok(());
         }
@@ -689,8 +722,9 @@ impl Connection {
         while let Some(e) = self.hs.poll_event() {
             match e {
                 TlsEvent::HandshakeKeys(keys) => self.keys[1] = Some(keys),
-                TlsEvent::OneRttKeys { keys, next } => {
+                TlsEvent::OneRttKeys { keys, mut next } => {
                     self.keys[2] = Some(keys);
+                    self.next_keys = Some(next.next_packet_keys());
                     self.next_secrets = Some(next);
                 }
                 TlsEvent::Complete => {
@@ -730,6 +764,24 @@ impl Connection {
         self.uni.on_max_streams(p.initial_max_streams_uni);
         self.peer_params = Some(p);
         Ok(())
+    }
+
+    /// Moves to the next key phase (RFC 9001, 6): the peer updated, so our
+    /// sending key moves too. Our own updates come with milestone 4.
+    fn update_keys(&mut self) {
+        let (Some(next), Some(keys), Some(secrets)) = (
+            self.next_keys.take(),
+            self.keys[2].as_mut(),
+            self.next_secrets.as_mut(),
+        ) else {
+            return;
+        };
+        let old = std::mem::replace(&mut keys.remote.packet, next.remote);
+        keys.local.packet = next.local;
+        self.prev_remote = Some(old);
+        self.key_phase = !self.key_phase;
+        self.key_updates += 1;
+        self.next_keys = Some(secrets.next_packet_keys());
     }
 
     fn confirm(&mut self) {
@@ -1281,7 +1333,7 @@ impl Connection {
         }
         let payload_len = w - header_len;
         let (h, pn_offset) = if kind == Kind::Short {
-            packet::write_short(out, &self.remote_cid, false, pn, pn_len)?
+            packet::write_short(out, &self.remote_cid, self.key_phase, pn, pn_len)?
         } else {
             packet::write_long(
                 out,

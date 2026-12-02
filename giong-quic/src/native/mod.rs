@@ -15,3 +15,6 @@ pub mod space;
 pub mod stream;
 pub mod tls;
 pub mod varint;
+
+#[cfg(test)]
+mod interop;
