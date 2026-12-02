@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use io_uring::{cqueue, opcode, squeue, types, IoUring};
+use crate::sys::uring::{self, sqe_flags, Ring, Sqe};
 
 use super::{
     Io, IoUringFeature, KernelWorkaround, MultiIo, MultiKind, MultiPoll, Park, ZeroCopyHold,
@@ -324,7 +324,7 @@ enum OpState {
 }
 
 pub(crate) struct Uring {
-    ring: IoUring,
+    ring: Ring,
     /// Kernel bugs worked around while setting the ring up.
     workarounds: Vec<KernelWorkaround>,
     ops: Slab<OpState>,
@@ -400,7 +400,7 @@ pub(crate) struct Uring {
     /// while it takes the SQE, inside an `io_uring_enter`; a slot is reused
     /// only once that has happened for certain (see `submit_op_linked`).
     /// `ring`, declared first, is dropped before them.
-    link_ts: Box<[types::Timespec]>,
+    link_ts: Box<[uring::Timespec]>,
     /// The slot of `link_ts` the next linked timeout takes.
     link_next: usize,
     /// [`IoUringFeature::LinkedDeadlines`] is in use.
@@ -424,8 +424,8 @@ pub(crate) struct Uring {
 /// included, which it does from Linux 6.18 ("io_uring/net: commit partial
 /// buffers on retry"; earlier kernels could leave the ring and giong's count
 /// of it apart). A probe cannot see the second, hence the version.
-fn has_recv_bundles(ring: &IoUring) -> bool {
-    ring.params().is_feature_recvsend_bundle()
+fn has_recv_bundles(ring: &Ring) -> bool {
+    ring.params().features() & uring::feat::RECVSEND_BUNDLE != 0
         && kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 18))
 }
 
@@ -480,11 +480,11 @@ fn defer_keeps_link_order(version: (u32, u32)) -> bool {
 /// more than `sq_capacity - 2` with `k = sq_capacity / 2 + 1` slots. So
 /// the kernel has read it. (A `Vec` refilled when the queue was seen empty
 /// grew for ever in a busy worker, where it rarely is.)
-fn link_slots(sq_capacity: usize) -> Box<[types::Timespec]> {
-    vec![types::Timespec::new(); sq_capacity / 2 + 1].into_boxed_slice()
+fn link_slots(sq_capacity: usize) -> Box<[uring::Timespec]> {
+    vec![uring::Timespec::default(); sq_capacity / 2 + 1].into_boxed_slice()
 }
 
-fn build_ring(entries: u32, disabled: bool) -> io::Result<IoUring> {
+fn build_ring(entries: u32, disabled: bool) -> io::Result<Ring> {
     build_ring_from(entries, first_tier(), disabled)
         .map_err(explain_setup_error)
         .map_err(|e| explain_out_of_memory(e, "rings"))
@@ -496,7 +496,7 @@ fn build_ring(entries: u32, disabled: bool) -> io::Result<IoUring> {
 fn build_sandboxed_ring(
     entries: u32,
     sandbox: Option<&Sandbox>,
-) -> io::Result<(IoUring, Vec<LayerReport>)> {
+) -> io::Result<(Ring, Vec<LayerReport>)> {
     let restrict = sandbox.filter(|s| s.mode() != sandbox::Mode::Audit);
     let ring = build_ring(entries, restrict.is_some())?;
     let lines = match (sandbox, restrict) {
@@ -645,49 +645,33 @@ fn bytes(n: u64) -> String {
 
 /// `disabled`: create the ring with `IORING_SETUP_R_DISABLED`, for the
 /// sandbox to restrict before it enables it.
-fn build_ring_from(entries: u32, first: RingTier, disabled: bool) -> io::Result<IoUring> {
+fn build_ring_from(entries: u32, first: RingTier, disabled: bool) -> io::Result<Ring> {
+    use uring::setup;
     let cq = entries.saturating_mul(4);
+    let common = setup::CQSIZE | setup::CLAMP | if disabled { setup::R_DISABLED } else { 0 };
 
     // Preferred (kernel >= 6.1): completions are only processed when *we* enter
     // the kernel, on this thread — no IPIs, no surprise task work, best batching.
     if first <= RingTier::Defer {
-        let mut b = IoUring::builder();
-        b.setup_single_issuer()
-            .setup_defer_taskrun()
-            .setup_taskrun_flag()
-            .setup_submit_all()
-            .setup_cqsize(cq)
-            .setup_clamp();
-        if disabled {
-            b.setup_r_disabled();
-        }
-        if let Ok(ring) = b.build(entries) {
+        let flags = setup::SINGLE_ISSUER
+            | setup::DEFER_TASKRUN
+            | setup::TASKRUN_FLAG
+            | setup::SUBMIT_ALL
+            | common;
+        if let Ok(ring) = Ring::new(entries, flags, cq) {
             return Ok(ring);
         }
     }
 
     // Kernel 5.19 / 6.0.
     if first <= RingTier::Coop {
-        let mut b = IoUring::builder();
-        b.setup_coop_taskrun()
-            .setup_taskrun_flag()
-            .setup_submit_all()
-            .setup_cqsize(cq)
-            .setup_clamp();
-        if disabled {
-            b.setup_r_disabled();
-        }
-        if let Ok(ring) = b.build(entries) {
+        let flags = setup::COOP_TASKRUN | setup::TASKRUN_FLAG | setup::SUBMIT_ALL | common;
+        if let Ok(ring) = Ring::new(entries, flags, cq) {
             return Ok(ring);
         }
     }
 
-    let mut b = IoUring::builder();
-    b.setup_cqsize(cq).setup_clamp();
-    if disabled {
-        b.setup_r_disabled();
-    }
-    b.build(entries)
+    Ring::new(entries, common, cq)
 }
 
 /// `IORING_CQE_F_MORE`: more completions of this operation follow.
@@ -827,117 +811,77 @@ fn cancel_single<S: SingleSlot>(
 
 /// The SQE for a single-shot operation. `zero_copy` says whether the ring
 /// uses [`IoUringFeature::ZeroCopySend`].
-fn sqe_for(io: &Io, zero_copy: bool) -> squeue::Entry {
-    let cwd = types::Fd(libc::AT_FDCWD);
+fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
+    let cwd = libc::AT_FDCWD;
     match *io {
-        Io::Connect { fd, addr, len } => opcode::Connect::new(types::Fd(fd), addr, len).build(),
-        Io::Recv { fd, buf, len } => opcode::Recv::new(types::Fd(fd), buf, len).build(),
+        Io::Connect { fd, addr, len } => Sqe::connect(fd, addr, len),
+        Io::Recv { fd, buf, len } => Sqe::recv(fd, buf, len),
         Io::Send {
             fd,
             buf,
             len,
             flags,
             zero_copy: true,
-        } if zero_copy => opcode::SendZc::new(types::Fd(fd), buf, len)
-            .flags(flags)
-            .zc_flags(SEND_ZC_REPORT_USAGE)
-            .build(),
+        } if zero_copy => Sqe::send_zc(fd, buf, len, flags, SEND_ZC_REPORT_USAGE),
         Io::Send {
             fd,
             buf,
             len,
             flags,
             ..
-        } => opcode::Send::new(types::Fd(fd), buf, len)
-            .flags(flags)
-            .build(),
-        Io::Writable { fd } => opcode::PollAdd::new(types::Fd(fd), libc::POLLOUT as u32).build(),
+        } => Sqe::send(fd, buf, len, flags),
+        Io::Writable { fd } => Sqe::poll_add(fd, libc::POLLOUT as u32),
         Io::SendMsg {
             fd,
             msg,
             flags,
             zero_copy: true,
-        } if zero_copy => opcode::SendMsgZc::new(types::Fd(fd), msg)
-            .flags(flags)
-            .ioprio(SEND_ZC_REPORT_USAGE)
-            .build(),
-        Io::SendMsg { fd, msg, flags, .. } => opcode::SendMsg::new(types::Fd(fd), msg)
-            .flags(flags)
-            .build(),
+        } if zero_copy => Sqe::sendmsg_zc(fd, msg, flags, SEND_ZC_REPORT_USAGE),
+        Io::SendMsg { fd, msg, flags, .. } => Sqe::sendmsg(fd, msg, flags),
         Io::SendTo {
             fd,
             buf,
             len,
             addr,
             addr_len,
-        } => opcode::Send::new(types::Fd(fd), buf, len)
-            .dest_addr(addr)
-            .dest_addr_len(addr_len)
-            .flags(libc::MSG_NOSIGNAL)
-            .build(),
-        Io::RecvMsg { fd, msg, flags } => opcode::RecvMsg::new(types::Fd(fd), msg)
-            .flags(flags as u32)
-            .build(),
-        Io::Readable { fd } => opcode::PollAdd::new(types::Fd(fd), libc::POLLIN as u32).build(),
-        Io::ReadReady { fd, buf, len } => opcode::Read::new(types::Fd(fd), buf, len).build(),
+        } => Sqe::send(fd, buf, len, libc::MSG_NOSIGNAL).dest(addr, addr_len),
+        Io::RecvMsg { fd, msg, flags } => Sqe::recvmsg(fd, msg, flags as u32),
+        Io::Readable { fd } => Sqe::poll_add(fd, libc::POLLIN as u32),
+        Io::ReadReady { fd, buf, len } => Sqe::read(fd, buf, len, 0),
         Io::Read {
             fd,
             buf,
             len,
             offset,
-        } => opcode::Read::new(types::Fd(fd), buf, len)
-            .offset(offset)
-            .build(),
+        } => Sqe::read(fd, buf, len, offset),
         Io::Write {
             fd,
             buf,
             len,
             offset,
-        } => opcode::Write::new(types::Fd(fd), buf, len)
-            .offset(offset)
-            .build(),
-        Io::OpenAt { path, flags, mode } => opcode::OpenAt::new(cwd, path)
-            .flags(flags)
-            .mode(mode)
-            .build(),
-        // `sys::OpenHow` is the kernel's `open_how`, as `types::OpenHow`
-        // is (a transparent wrapper of it): the same three `u64`s.
-        Io::OpenBeneath { dir, path, how } => {
-            opcode::OpenAt2::new(types::Fd(dir), path, how.cast::<types::OpenHow>()).build()
-        }
+        } => Sqe::write(fd, buf, len, offset),
+        Io::OpenAt { path, flags, mode } => Sqe::openat(cwd, path, flags, mode),
+        // `sys::OpenHow` is the kernel's `open_how`: three `u64`s.
+        Io::OpenBeneath { dir, path, how } => Sqe::openat2(dir, path, how.cast()),
         #[cfg(test)]
         Io::Close { fd } if tests::CLOSE_ASYNC.load(std::sync::atomic::Ordering::Relaxed) => {
             // Handed to a kernel worker thread, as some filesystems do,
             // where a cancellation can still catch it.
-            opcode::Close::new(types::Fd(fd))
-                .build()
-                .flags(squeue::Flags::ASYNC)
+            Sqe::close(fd).flags(sqe_flags::ASYNC)
         }
-        Io::Close { fd } => opcode::Close::new(types::Fd(fd)).build(),
+        Io::Close { fd } => Sqe::close(fd),
         Io::Statx {
             dir,
             path,
             flags,
             mask,
             out,
-        } => opcode::Statx::new(types::Fd(dir), path, out.cast())
-            .flags(flags)
-            .mask(mask)
-            .build(),
-        Io::Fsync { fd, datasync } => {
-            let flags = if datasync {
-                types::FsyncFlags::DATASYNC
-            } else {
-                types::FsyncFlags::empty()
-            };
-            opcode::Fsync::new(types::Fd(fd)).flags(flags).build()
-        }
-        Io::Fallocate { fd, offset, len } => opcode::Fallocate::new(types::Fd(fd), len)
-            .offset(offset)
-            .build(),
-        Io::UnlinkAt { path, flags } => opcode::UnlinkAt::new(cwd, path).flags(flags).build(),
-        Io::MkDirAt { path, mode } => opcode::MkDirAt::new(cwd, path).mode(mode).build(),
-        Io::RenameAt { from, to } => opcode::RenameAt::new(cwd, from, cwd, to).build(),
+        } => Sqe::statx(dir, path, flags, mask, out.cast()),
+        Io::Fsync { fd, datasync } => Sqe::fsync(fd, datasync),
+        Io::Fallocate { fd, offset, len } => Sqe::fallocate(fd, offset, len),
+        Io::UnlinkAt { path, flags } => Sqe::unlinkat(cwd, path, flags),
+        Io::MkDirAt { path, mode } => Sqe::mkdirat(cwd, path, mode),
+        Io::RenameAt { from, to } => Sqe::renameat(cwd, from, cwd, to),
     }
 }
 
@@ -1012,7 +956,7 @@ fn registers_with_reserved_bits(ring_fd: RawFd) -> bool {
 ///
 /// The pool's ring memory must stay alive, at the same address, for as long
 /// as `ring`: the kernel keeps it pinned and reads it.
-unsafe fn register_buf_ring(ring: &IoUring, pool: &BufPool) -> io::Result<Vec<KernelWorkaround>> {
+unsafe fn register_buf_ring(ring: &Ring, pool: &BufPool) -> io::Result<Vec<KernelWorkaround>> {
     let fd = ring.as_raw_fd();
     let mut reg = BufReg {
         ring_addr: pool.ring_addr(RingId::Whole),
@@ -1051,7 +995,7 @@ const PBUF_RING_INC: u16 = 2;
 ///
 /// As for [`register_buf_ring`].
 unsafe fn register_packed_ring(
-    ring: &IoUring,
+    ring: &Ring,
     pool: &BufPool,
     workarounds: &[KernelWorkaround],
 ) -> bool {
@@ -1073,15 +1017,9 @@ unsafe fn register_packed_ring(
 /// `IORING_OP_SEND_ZC` and `IORING_OP_SENDMSG_ZC`, whose notifications say
 /// whether the data was copied after all (`IORING_SEND_ZC_REPORT_USAGE`,
 /// Linux 6.2; a probe cannot see flags, hence the version).
-fn has_zero_copy_send(ring: &IoUring) -> bool {
-    if !kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 2)) {
-        return false;
-    }
-    let mut probe = io_uring::Probe::new();
-    if ring.submitter().register_probe(&mut probe).is_err() {
-        return false;
-    }
-    probe.is_supported(opcode::SendZc::CODE) && probe.is_supported(opcode::SendMsgZc::CODE)
+fn has_zero_copy_send(ring: &Ring) -> bool {
+    kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 2))
+        && ring.supports(&[uring::op::SEND_ZC, uring::op::SENDMSG_ZC])
 }
 
 /// `IORING_REGISTER_RING_FDS` and `IORING_UNREGISTER_RING_FDS`.
@@ -1124,7 +1062,7 @@ struct KernelTimespec {
 /// The table belongs to the thread, so the ring must be entered from this
 /// thread only (which `SINGLE_ISSUER` asks anyway) and taken out of it on
 /// this thread ([`unregister_ring_fd`]).
-fn register_ring_fd(ring: &IoUring) -> Option<u32> {
+fn register_ring_fd(ring: &Ring) -> Option<u32> {
     let mut up = RsrcUpdate {
         // Any free index.
         offset: u32::MAX,
@@ -1145,7 +1083,7 @@ fn register_ring_fd(ring: &IoUring) -> Option<u32> {
 }
 
 /// Takes the ring at `index` out of this thread's registered ring table.
-fn unregister_ring_fd(ring: &IoUring, index: u32) {
+fn unregister_ring_fd(ring: &Ring, index: u32) {
     let mut up = RsrcUpdate {
         offset: index,
         resv: 0,
@@ -1256,7 +1194,7 @@ impl Uring {
         // every kernel giong runs io_uring on (6.0 and newer), but some run
         // them out of order with deferred task work (see the probe).
         let link_deadlines = super::feature_enabled(IoUringFeature::LinkedDeadlines)
-            && (!ring.params().is_setup_single_issuer()
+            && (ring.params().flags() & uring::setup::SINGLE_ISSUER == 0
                 || kernel_version(&kernel_release()).is_some_and(defer_keeps_link_order));
         if link_deadlines {
             features.push(IoUringFeature::LinkedDeadlines);
@@ -1319,12 +1257,12 @@ impl Uring {
     // ---------------------------------------------------------------- submit
 
     /// Queues an SQE. The kernel sees it at the next `park`.
-    fn push(&mut self, sqe: squeue::Entry) {
+    fn push(&mut self, sqe: Sqe) {
         let mut attempts = 0u32;
         loop {
             // SAFETY: callers guarantee that everything the SQE points at stays
             // valid until its completion (see the module docs).
-            if unsafe { self.ring.submission().push(&sqe) }.is_ok() {
+            if unsafe { self.ring.push(&sqe) } {
                 break;
             }
             // Submission queue full: hand what we have to the kernel.
@@ -1372,30 +1310,30 @@ impl Uring {
         // submission in between would leave the timeout without its target.
         self.make_room(2);
         if self.link_ts.is_empty() {
-            self.link_ts = link_slots(self.ring.submission().capacity());
+            self.link_ts = link_slots(self.ring.sq_capacity());
         }
         let key = self
             .ops
             .insert(OpState::Single(Lifecycle::Waiting(waker.clone())));
         let slot = self.link_next;
         self.link_next = (slot + 1) % self.link_ts.len();
-        self.link_ts[slot] = types::Timespec::new().sec(deadline.0).nsec(deadline.1);
-        let ts_ptr: *const types::Timespec = &self.link_ts[slot];
+        self.link_ts[slot] = uring::Timespec {
+            tv_sec: deadline.0 as i64,
+            tv_nsec: i64::from(deadline.1),
+        };
+        let ts_ptr: *const uring::Timespec = &self.link_ts[slot];
         let sqe = sqe_for(io, self.zero_copy_min.is_some())
-            .flags(squeue::Flags::IO_LINK)
+            .flags(sqe_flags::IO_LINK)
             .user_data(key as u64);
-        let link = opcode::LinkTimeout::new(ts_ptr)
-            .flags(types::TimeoutFlags::ABS)
-            .build()
-            .flags(squeue::Flags::SKIP_SUCCESS)
+        let link = Sqe::link_timeout(ts_ptr, uring::TIMEOUT_ABS)
+            .flags(sqe_flags::CQE_SKIP_SUCCESS)
             .user_data(UD_LINK);
         // SAFETY: as in `push` for the operation; the timespec is not
         // written again before the kernel has taken this SQE and read it
         // (`link_slots`), and `link_ts` is never reallocated once made.
         unsafe {
-            let mut sq = self.ring.submission();
-            sq.push(&sqe).expect("room made above");
-            sq.push(&link).expect("room made above");
+            assert!(self.ring.push(&sqe), "room made above");
+            assert!(self.ring.push(&link), "room made above");
         }
         // The timeout is not counted (see `UD_LINK`).
         self.inflight += 1;
@@ -1413,11 +1351,8 @@ impl Uring {
     fn make_room(&mut self, n: usize) {
         let mut attempts = 0u32;
         loop {
-            {
-                let sq = self.ring.submission();
-                if sq.capacity() - sq.len() >= n {
-                    return;
-                }
+            if self.ring.sq_capacity() - self.ring.sq_len() >= n {
+                return;
             }
             match self.enter(0, None) {
                 Ok(()) => {}
@@ -1460,11 +1395,7 @@ impl Uring {
             // Left to run to the end (a close): its completion finds the
             // operation ignored and frees it.
             AfterCancel::Cancel if finish => {}
-            AfterCancel::Cancel => self.push(
-                opcode::AsyncCancel::new(key as u64)
-                    .build()
-                    .user_data(UD_IGNORE),
-            ),
+            AfterCancel::Cancel => self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE)),
             AfterCancel::Close(fd) => self.close_fd(fd),
             AfterCancel::Nothing => {}
         }
@@ -1554,12 +1485,7 @@ impl Uring {
         // a bundle the kernel retried cannot be told apart from one buffer.
         let bundle = multishot && self.recv_bundles && stream_ring == RingId::Packed;
         let (sqe, ring) = match io {
-            MultiIo::Accept { fd } => (
-                opcode::AcceptMulti::new(types::Fd(fd))
-                    .flags(libc::SOCK_CLOEXEC)
-                    .build(),
-                RingId::Whole,
-            ),
+            MultiIo::Accept { fd } => (Sqe::accept_multi(fd, libc::SOCK_CLOEXEC), RingId::Whole),
             // One buffer, taken only once the data is there: the rest stays
             // in the socket for the reader's own buffer. The completion has
             // no `IORING_CQE_F_MORE`, so the next poll arms again.
@@ -1571,27 +1497,17 @@ impl Uring {
             // kernel TLS): the pool takes the buffer back, lends it again,
             // and two receives write the same memory, one stream's data into
             // another's.
-            MultiIo::Recv { fd, once: true, .. } => (
-                opcode::Recv::new(types::Fd(fd), std::ptr::null_mut(), 0)
-                    .buf_group(RingId::Whole.group())
-                    .build()
-                    .flags(squeue::Flags::BUFFER_SELECT),
-                RingId::Whole,
-            ),
+            MultiIo::Recv { fd, once: true, .. } => {
+                (Sqe::recv_select(fd, RingId::Whole.group()), RingId::Whole)
+            }
             MultiIo::Recv {
                 fd, once: false, ..
-            } if bundle => (
-                opcode::RecvMultiBundle::new(types::Fd(fd), stream_ring.group()).build(),
-                stream_ring,
-            ),
+            } if bundle => (Sqe::recv_multi_bundle(fd, stream_ring.group()), stream_ring),
             MultiIo::Recv {
                 fd, once: false, ..
-            } => (
-                opcode::RecvMulti::new(types::Fd(fd), stream_ring.group()).build(),
-                stream_ring,
-            ),
+            } => (Sqe::recv_multi(fd, stream_ring.group()), stream_ring),
             MultiIo::RecvMsg { fd, hdr } => (
-                opcode::RecvMsgMulti::new(types::Fd(fd), hdr, RingId::Whole.group()).build(),
+                Sqe::recvmsg_multi(fd, hdr, RingId::Whole.group()),
                 RingId::Whole,
             ),
         };
@@ -1665,11 +1581,7 @@ impl Uring {
             return;
         }
         m.pausing = true;
-        self.push(
-            opcode::AsyncCancel::new(key as u64)
-                .build()
-                .user_data(UD_IGNORE),
-        );
+        self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE));
     }
 
     /// [`restart_multi`](Self::restart_multi) for a receive bundle, at once,
@@ -1776,11 +1688,7 @@ impl Uring {
             // Always ask, even if a pause is already under way — a redundant
             // cancellation is harmless, a missing one would keep the socket
             // open for ever (the operation holds a reference to it).
-            self.push(
-                opcode::AsyncCancel::new(key as u64)
-                    .build()
-                    .user_data(UD_IGNORE),
-            );
+            self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE));
         }
     }
 
@@ -1879,22 +1787,14 @@ impl Uring {
             }
         }
         for key in stop {
-            self.push(
-                opcode::AsyncCancel::new(key as u64)
-                    .build()
-                    .user_data(UD_IGNORE),
-            );
+            self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE));
         }
     }
 
     /// Closes a descriptor through the ring (batched with everything else).
     #[cfg(not(giong_tsan))]
     pub(crate) fn close_fd(&mut self, fd: RawFd) {
-        self.push(
-            opcode::Close::new(types::Fd(fd))
-                .build()
-                .user_data(UD_CLOSE),
-        );
+        self.push(Sqe::close(fd).user_data(UD_CLOSE));
         self.pending_closes += 1;
     }
 
@@ -1918,7 +1818,7 @@ impl Uring {
     /// kernel before them (see [`Driver::try_send_to`](super::Driver::try_send_to)).
     #[inline(always)]
     pub(crate) fn has_queued_submissions(&mut self) -> bool {
-        !self.ring.submission().is_empty()
+        !self.ring.sq_is_empty()
     }
 
     /// Hands every queued SQE to the kernel now. TSan builds call it before
@@ -1933,7 +1833,7 @@ impl Uring {
     /// comes after those SQEs in the same queue, so it needs no such step.)
     pub(crate) fn submit_queued(&mut self) {
         let mut attempts = 0u32;
-        while !self.ring.submission().is_empty() {
+        while !self.ring.sq_is_empty() {
             match self.enter(0, None) {
                 Ok(()) => {}
                 Err(e) => match e.raw_os_error() {
@@ -1974,15 +1874,15 @@ impl Uring {
     /// blocking, and never reaching anything checked after it. So the work
     /// is run here and the completion queue decides.
     pub(crate) fn has_completions(&mut self) -> bool {
-        if !self.ring.completion().is_empty() {
+        if !self.ring.cq_is_empty() {
             return true;
         }
-        if !self.ring.submission().taskrun() {
+        if !self.ring.taskrun() {
             return false;
         }
         // Failures are those of `park`; the next `park` reports them.
         let _ = self.enter(0, None);
-        !self.ring.completion().is_empty()
+        !self.ring.cq_is_empty()
     }
 
     /// Updates the saturation score after a park that brought completions.
@@ -2088,9 +1988,7 @@ impl Uring {
 
     fn arm_wake(&mut self) {
         let buf = &mut *self.wake_buf as *mut u64 as *mut u8;
-        let sqe = opcode::Read::new(types::Fd(self.wake_fd), buf, 8)
-            .build()
-            .user_data(UD_WAKE);
+        let sqe = Sqe::read(self.wake_fd, buf, 8, 0).user_data(UD_WAKE);
         self.wake_armed = true;
         self.push(sqe);
     }
@@ -2106,11 +2004,8 @@ impl Uring {
         if !(self.wake_armed || self.closing) || !self.graveyard.is_empty() {
             return false;
         }
-        let busy = {
-            let sq = self.ring.submission();
-            !sq.is_empty() || sq.taskrun() || sq.cq_overflow()
-        };
-        if busy || !self.ring.completion().is_empty() {
+        let busy = !self.ring.sq_is_empty() || self.ring.taskrun() || self.ring.cq_overflow();
+        if busy || !self.ring.cq_is_empty() {
             return false;
         }
         self.turn = self.turn.wrapping_add(1);
@@ -2129,10 +2024,8 @@ impl Uring {
         let mut waiting = true;
         let res = match mode {
             Park::Poll => {
-                let (queued, pending) = {
-                    let sq = self.ring.submission();
-                    (sq.len(), sq.taskrun() || sq.cq_overflow())
-                };
+                let queued = self.ring.sq_len();
+                let pending = self.ring.taskrun() || self.ring.cq_overflow();
                 if queued > 0 || pending {
                     self.enter(0, None)
                 } else {
@@ -2142,8 +2035,7 @@ impl Uring {
             Park::Wait(timeout) => {
                 // Only looked at while the worker may be getting busy.
                 if self.watch {
-                    waiting =
-                        self.ring.submission().taskrun() || !self.ring.completion().is_empty();
+                    waiting = self.ring.taskrun() || !self.ring.cq_is_empty();
                 }
                 self.enter(1, timeout)
             }
@@ -2157,7 +2049,7 @@ impl Uring {
         }
         // `reap`, and the saturation score of a park that brought
         // completions (one that brought none changes nothing).
-        if !self.ring.completion().is_empty() {
+        if !self.ring.cq_is_empty() {
             self.reap_now();
             self.note_busy(waiting);
         }
@@ -2172,11 +2064,8 @@ impl Uring {
     /// where there is one: the crate remembers a registration only in the
     /// short-lived `Submitter` that made it.
     fn enter(&mut self, want: u32, timeout: Option<Duration>) -> io::Result<()> {
-        let (to_submit, pending) = {
-            let mut sq = self.ring.submission();
-            sq.sync();
-            (sq.len() as u32, sq.taskrun() || sq.cq_overflow())
-        };
+        let to_submit = self.ring.sq_len() as u32;
+        let pending = self.ring.taskrun() || self.ring.cq_overflow();
         let (fd, mut flags) = match self.registered_ring {
             Some(index) => (index as i32, ENTER_REGISTERED_RING),
             None => (self.ring.as_raw_fd(), 0),
@@ -2232,7 +2121,7 @@ impl Uring {
     /// line.
     #[inline]
     fn reap(&mut self) {
-        if !self.ring.completion().is_empty() {
+        if !self.ring.cq_is_empty() {
             self.reap_now();
         }
     }
@@ -2242,13 +2131,7 @@ impl Uring {
         let mut batch = mem::take(&mut self.cqes);
         loop {
             batch.clear();
-            {
-                let mut cq = self.ring.completion();
-                cq.sync();
-                for cqe in &mut cq {
-                    batch.push((cqe.user_data(), cqe.result(), cqe.flags()));
-                }
-            }
+            self.ring.drain_cq(&mut batch);
             if batch.is_empty() {
                 break;
             }
@@ -2287,11 +2170,7 @@ impl Uring {
     fn pause_now(&mut self) {
         let mut to_pause = mem::take(&mut self.to_pause);
         for &key in &to_pause {
-            self.push(
-                opcode::AsyncCancel::new(key as u64)
-                    .build()
-                    .user_data(UD_IGNORE),
-            );
+            self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE));
         }
         to_pause.clear();
         self.to_pause = to_pause;
@@ -2315,7 +2194,7 @@ impl Uring {
         if res <= 0 || user_data >= UD_LINK {
             return (res, flags);
         }
-        let Some(bid) = cqueue::buffer_select(flags) else {
+        let Some(bid) = uring::buffer_select(flags) else {
             return (res, flags);
         };
         let Some(OpState::Multi(m)) = self.ops.get_mut(user_data as usize) else {
@@ -2370,7 +2249,7 @@ impl Uring {
             // anyway: not counted in flight (see `UD_LINK`).
             return;
         }
-        let more = cqueue::more(flags);
+        let more = uring::more(flags);
         if !more {
             self.inflight = self.inflight.saturating_sub(1);
         }
@@ -2404,7 +2283,7 @@ impl Uring {
                         }
                         // What a receive brought: account for its buffer
                         // first, in the order the kernel posted completions.
-                        let item = match cqueue::buffer_select(flags) {
+                        let item = match uring::buffer_select(flags) {
                             Some(bid) if m.kind == MultiKind::Recv => {
                                 self.recv_reaped = self.recv_reaped.wrapping_add(1);
                                 let more_in_buf = flags & F_BUF_MORE != 0;
@@ -2610,10 +2489,7 @@ impl Uring {
             // failed close could also close a reused descriptor, so let the
             // batched closes finish before cancelling the remaining requests.
             if self.pending_closes == 0 {
-                let _ = self.ring.submitter().register_sync_cancel(
-                    Some(types::Timespec::from(Duration::from_millis(10))),
-                    types::CancelBuilder::any().all(),
-                );
+                let _ = self.ring.cancel_all_sync(Duration::from_millis(10));
             }
             let _ = self.enter(1, Some(Duration::from_millis(10)));
         }
@@ -2892,7 +2768,7 @@ mod tests {
                     let flags = unsafe { &*(base.cast::<u8>().add(off) as *const AtomicU32) };
                     const TASKRUN: u32 = 1 << 2; // IORING_SQ_TASKRUN
                     flags.fetch_or(TASKRUN, Ordering::SeqCst);
-                    assert!(d.ring.submission().taskrun());
+                    assert!(d.ring.taskrun());
                     let reported = d.has_completions();
                     flags.fetch_and(!TASKRUN, Ordering::SeqCst);
                     // SAFETY: mapped above.
@@ -2987,7 +2863,7 @@ mod tests {
                     let Driver::Uring(d) = &mut *driver else {
                         unreachable!()
                     };
-                    let capacity = d.ring.submission().capacity();
+                    let capacity = d.ring.sq_capacity();
                     assert_eq!(d.link_ts.len(), capacity / 2 + 1);
                 });
             });
@@ -3221,10 +3097,10 @@ mod tests {
         }
         // `SINGLE_ISSUER` is only requested by the preferred tier.
         let coop = build_ring_from(64, RingTier::Coop, false).expect("coop tier");
-        assert!(!coop.params().is_setup_single_issuer());
+        assert_eq!(coop.params().flags() & uring::setup::SINGLE_ISSUER, 0);
 
         let basic = build_ring_from(64, RingTier::Basic, false).expect("basic tier");
-        assert!(!basic.params().is_setup_single_issuer());
+        assert_eq!(basic.params().flags() & uring::setup::SINGLE_ISSUER, 0);
 
         // The preferred tier may legitimately fall back on an old kernel, but
         // it must always yield a ring.
@@ -3351,11 +3227,7 @@ mod tests {
         ];
         let none = allowed_ops(FileAccess::None);
         let all = allowed_ops(FileAccess::ReadWrite);
-        // The opcode is the SQE's first byte (`Entry::get_opcode` is newer
-        // than the io-uring version giong allows).
-        // SAFETY: `Entry` is `repr(C)` around `io_uring_sqe`, whose first
-        // field is the one-byte opcode.
-        let op = |e: squeue::Entry| unsafe { *(&e as *const squeue::Entry).cast::<u8>() };
+        let op = |e: Sqe| e.opcode;
         for io in &by_descriptor {
             for zc in [false, true] {
                 assert!(
@@ -3371,12 +3243,13 @@ mod tests {
         }
         // What the driver builds outside `sqe_for`.
         for code in [
-            opcode::AcceptMulti::CODE,
-            opcode::RecvMulti::CODE,
-            opcode::RecvMsgMulti::CODE,
-            opcode::AsyncCancel::CODE,
-            opcode::Read::CODE,
-            opcode::LinkTimeout::CODE,
+            Sqe::accept_multi(0, 0).opcode,
+            Sqe::recv_multi(0, 0).opcode,
+            Sqe::recv_select(0, 0).opcode,
+            Sqe::recvmsg_multi(0, std::ptr::null(), 0).opcode,
+            Sqe::async_cancel(0).opcode,
+            Sqe::read(0, std::ptr::null_mut(), 0, 0).opcode,
+            Sqe::link_timeout(std::ptr::null(), 0).opcode,
         ] {
             assert!(none.contains(&code));
         }
@@ -3414,22 +3287,20 @@ mod tests {
         };
         // SAFETY: one byte from a valid buffer to our pipe.
         assert_eq!(unsafe { libc::write(w, b"x".as_ptr().cast(), 1) }, 1);
-        let open = opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
-            .build()
-            .user_data(1);
-        let read = opcode::Read::new(types::Fd(r), buf.as_mut_ptr(), 1)
-            .build()
-            .user_data(2);
-        let nop = opcode::Nop::new().build().user_data(3);
+        let open = Sqe::openat(libc::AT_FDCWD, path.as_ptr(), 0, 0).user_data(1);
+        let read = Sqe::read(r, buf.as_mut_ptr(), 1, 0).user_data(2);
+        let nop = Sqe::nop().user_data(3);
         // One at a time: without `SUBMIT_ALL` the kernel stops a batch at
         // the first entry it refuses.
         let mut results = Vec::new();
         for sqe in [open, read, nop] {
             // SAFETY: the path, the buffer and the pipe outlive the
             // submission, which is waited for here.
-            unsafe { ring.submission().push(&sqe).unwrap() };
+            assert!(unsafe { ring.push(&sqe) });
             ring.submit_and_wait(1).unwrap();
-            results.extend(ring.completion().map(|c| (c.user_data(), c.result())));
+            let mut done = Vec::new();
+            ring.drain_cq(&mut done);
+            results.extend(done.iter().map(|&(d, res, _)| (d, res)));
         }
         assert_eq!(results, [(1, -libc::EACCES), (2, 1), (3, -libc::EACCES)]);
         // A read with a linked deadline, the way a task scope submits it:
@@ -3437,27 +3308,26 @@ mod tests {
         // completion is skipped when the read finishes first.
         // SAFETY: one byte from a valid buffer to our pipe.
         assert_eq!(unsafe { libc::write(w, b"y".as_ptr().cast(), 1) }, 1);
-        let ts = types::Timespec::new().sec(5);
-        let read = opcode::Read::new(types::Fd(r), buf.as_mut_ptr(), 1)
-            .build()
-            .flags(squeue::Flags::IO_LINK)
+        let ts = uring::Timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        };
+        let read = Sqe::read(r, buf.as_mut_ptr(), 1, 0)
+            .flags(sqe_flags::IO_LINK)
             .user_data(4);
-        let deadline = opcode::LinkTimeout::new(&ts)
-            .build()
-            .flags(squeue::Flags::SKIP_SUCCESS)
+        let deadline = Sqe::link_timeout(&ts, 0)
+            .flags(sqe_flags::CQE_SKIP_SUCCESS)
             .user_data(5);
         // SAFETY: the buffer, the pipe and `ts` outlive the submission,
         // which is waited for here.
         unsafe {
-            let mut sq = ring.submission();
-            sq.push(&read).unwrap();
-            sq.push(&deadline).unwrap();
+            assert!(ring.push(&read));
+            assert!(ring.push(&deadline));
         }
         ring.submit_and_wait(1).unwrap();
-        let linked: Vec<_> = ring
-            .completion()
-            .map(|c| (c.user_data(), c.result()))
-            .collect();
+        let mut done = Vec::new();
+        ring.drain_cq(&mut done);
+        let linked: Vec<_> = done.iter().map(|&(d, res, _)| (d, res)).collect();
         // The deadline's -ECANCELED is skipped where the kernel has
         // `SKIP_SUCCESS` for it; an older one may still post it.
         assert_eq!(linked.first(), Some(&(4, 1)), "{linked:?}");

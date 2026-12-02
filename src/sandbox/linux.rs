@@ -21,7 +21,7 @@
 use std::io;
 use std::os::fd::RawFd;
 
-use io_uring::{opcode, squeue};
+use crate::sys::uring::{op, sqe_flags};
 
 use super::{FileAccess, Layer, LayerReport, LayerState};
 
@@ -105,38 +105,34 @@ const _: () = assert!(std::mem::size_of::<TaskRestriction>() == 16 + 16 * MAX_RE
 /// the operation it is linked to.
 fn descriptor_ops() -> [u8; 17] {
     [
-        opcode::Accept::CODE,
-        opcode::AsyncCancel::CODE,
-        opcode::Close::CODE,
-        opcode::Connect::CODE,
-        opcode::Fallocate::CODE,
-        opcode::Fsync::CODE,
-        opcode::LinkTimeout::CODE,
-        opcode::PollAdd::CODE,
-        opcode::Read::CODE,
-        opcode::Recv::CODE,
-        opcode::RecvMsg::CODE,
-        opcode::Send::CODE,
-        opcode::SendMsg::CODE,
-        opcode::SendMsgZc::CODE,
-        opcode::SendZc::CODE,
-        opcode::Statx::CODE,
-        opcode::Write::CODE,
+        op::ACCEPT,
+        op::ASYNC_CANCEL,
+        op::CLOSE,
+        op::CONNECT,
+        op::FALLOCATE,
+        op::FSYNC,
+        op::LINK_TIMEOUT,
+        op::POLL_ADD,
+        op::READ,
+        op::RECV,
+        op::RECVMSG,
+        op::SEND,
+        op::SENDMSG,
+        op::SENDMSG_ZC,
+        op::SEND_ZC,
+        op::STATX,
+        op::WRITE,
     ]
 }
 
 /// The operations by path that reading needs.
 fn read_path_ops() -> [u8; 2] {
-    [opcode::OpenAt::CODE, opcode::OpenAt2::CODE]
+    [op::OPENAT, op::OPENAT2]
 }
 
 /// The operations by path that only changing needs.
 fn write_path_ops() -> [u8; 3] {
-    [
-        opcode::MkDirAt::CODE,
-        opcode::RenameAt::CODE,
-        opcode::UnlinkAt::CODE,
-    ]
+    [op::MKDIRAT, op::RENAMEAT, op::UNLINKAT]
 }
 
 /// The SQE opcodes a ring may run under `files`.
@@ -157,11 +153,7 @@ pub(crate) fn allowed_ops(files: FileAccess) -> Vec<u8> {
 /// `LINK_TIMEOUT`. None of them reaches anything the opcodes do not: a
 /// link only orders two allowed entries.
 pub(crate) fn allowed_sqe_flags() -> u8 {
-    (squeue::Flags::BUFFER_SELECT
-        | squeue::Flags::ASYNC
-        | squeue::Flags::IO_LINK
-        | squeue::Flags::SKIP_SUCCESS)
-        .bits()
+    sqe_flags::BUFFER_SELECT | sqe_flags::ASYNC | sqe_flags::IO_LINK | sqe_flags::CQE_SKIP_SUCCESS
 }
 
 /// The opcodes a kernel has, from `IORING_REGISTER_PROBE` on a ring: the
@@ -562,7 +554,7 @@ fn read_only_open_program() -> [libc::sock_filter; 4] {
 /// the report.
 fn open_filters(fd: RawFd, place: &str) -> LayerReport {
     let program = read_only_open_program();
-    for op in [opcode::OpenAt::CODE, opcode::OpenAt2::CODE] {
+    for op in [op::OPENAT, op::OPENAT2] {
         let mut arg = IoUringBpf {
             cmd_type: BPF_CMD_FILTER,
             filter: BpfFilter {
@@ -623,11 +615,11 @@ mod tests {
         let none = allowed_ops(FileAccess::None);
         let read = allowed_ops(FileAccess::ReadOnly);
         let write = allowed_ops(FileAccess::ReadWrite);
-        assert!(!none.contains(&opcode::OpenAt::CODE));
-        assert!(read.contains(&opcode::OpenAt::CODE));
-        assert!(!read.contains(&opcode::UnlinkAt::CODE));
-        assert!(write.contains(&opcode::RenameAt::CODE));
-        assert!(none.contains(&opcode::Send::CODE));
+        assert!(!none.contains(&op::OPENAT));
+        assert!(read.contains(&op::OPENAT));
+        assert!(!read.contains(&op::UNLINKAT));
+        assert!(write.contains(&op::RENAMEAT));
+        assert!(none.contains(&op::SEND));
     }
 
     #[test]
