@@ -11,7 +11,8 @@
 //! flight); bit 1, a warm-up connection with the same configurations runs
 //! first, so that the TLS session is resumed (with whatever tickets the
 //! operations left in the client's cache), and bit 2 lets its handshake
-//! complete cleanly before them. Every later byte is an
+//! complete cleanly before them; bits 3 and 4 pick the path MTU (1,500,
+//! 1,200, 1,300 or 1,400 bytes). Every later byte is an
 //! operation, some followed by their arguments; 0xff ends the warm-up's.
 #![no_main]
 
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use giong_quic::native::cid::ConnectionId;
-use giong_quic::native::conn::{Closed, Config, Connection, Event, MIN_INITIAL};
+use giong_quic::native::conn::{Closed, Config, Connection, Event};
 use giong_quic::native::space::SpaceId;
 use giong_quic::native::stream::{Dir, StreamId};
 use giong_quic::rustls;
@@ -102,6 +103,9 @@ struct End {
 struct Net {
     ends: [End; 2],
     now: Instant,
+    /// The largest datagram the path carries: larger ones vanish, as path
+    /// MTU discovery's probes do on a narrow path.
+    path_mtu: usize,
 }
 
 impl Net {
@@ -113,9 +117,9 @@ impl Net {
                 let Some(n) = self.ends[i].c.poll_transmit(self.now, &mut buf) else {
                     break;
                 };
-                assert!(n <= MIN_INITIAL, "a datagram of {n} bytes");
+                assert!(n <= config().max_mtu, "a datagram of {n} bytes");
                 let inbox = &mut self.ends[1 - i].inbox;
-                if inbox.len() < QUEUE {
+                if n <= self.path_mtu && inbox.len() < QUEUE {
                     inbox.push_back(buf[..n].to_vec());
                 }
             }
@@ -205,7 +209,12 @@ impl Net {
 }
 
 impl Net {
-    fn new(sc: &Arc<rustls::ServerConfig>, cc: &Arc<rustls::ClientConfig>, now: Instant) -> Net {
+    fn new(
+        sc: &Arc<rustls::ServerConfig>,
+        cc: &Arc<rustls::ClientConfig>,
+        now: Instant,
+        path_mtu: usize,
+    ) -> Net {
         // The client's first Initial goes to [7; 8] from [1; 8]: the
         // server takes those as a listener would from the datagram.
         let client = Connection::connect(
@@ -234,6 +243,7 @@ impl Net {
         Net {
             ends: [end(client), end(server)],
             now,
+            path_mtu,
         }
     }
 
@@ -322,19 +332,21 @@ fuzz_target!(|data: &[u8]| {
     let mut ops = Ops(data);
     let mode = ops.byte();
     let now = Instant::now();
+    // Bits 3 and 4: the path MTU.
+    let path_mtu = [1500, 1200, 1300, 1400][usize::from(mode >> 3) & 3];
     if mode & 2 == 2 {
         // A warm-up connection first, run by the operations up to the
         // first 0xff, so that the next one resumes its TLS session (or
         // tries to, with whatever tickets the operations left).
         // Bit 2: its handshake completes cleanly first.
-        let mut warm = Net::new(&sc, &cc, now);
+        let mut warm = Net::new(&sc, &cc, now, path_mtu);
         if mode & 4 == 4 {
             warm.settle(32);
         }
         warm.run(&mut ops);
         warm.finish();
     }
-    let mut net = Net::new(&sc, &cc, now);
+    let mut net = Net::new(&sc, &cc, now, path_mtu);
     if mode & 1 == 1 {
         net.settle(32);
         if !(net.ends[0].c.is_established() && net.ends[1].c.is_established()) {
