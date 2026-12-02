@@ -1,0 +1,4 @@
+8000 idle HTTPS connections (http/1.1), one worker; median of the rounds
+binary            anon KiB/conn  RSS KiB/conn  RSS after MiB
+main                       5.13          5.15           44.7
+records                    2.96          2.99           27.7

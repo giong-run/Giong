@@ -659,7 +659,15 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
     while !done.load(Ordering::Acquire) {
         giong::time::sleep(Duration::from_millis(5)).await;
     }
-    giong::time::sleep(Duration::from_millis(200)).await;
+    // An idle HTTPS connection gives its record keys back after
+    // Server::park_idle_after (1 s): wait until every connection has, or the
+    // count would depend on how long the handshakes took. The other cases
+    // measure after 200 ms. BENCH_IDLE_SETTLE_MS overrides both.
+    let settle = std::env::var("BENCH_IDLE_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if proto == Proto::Https { 1500 } else { 200 });
+    giong::time::sleep(Duration::from_millis(settle)).await;
     let (heap1, rss1, allocs1) = (crate::live_bytes(), crate::rss(), crate::allocations());
     let tasks1 = giong::observe::worker_stats().tasks;
     println!(

@@ -1934,7 +1934,7 @@ impl TlsStream {
     /// The kernel state. Never held across an `.await`.
     fn kernel_mut(&self) -> RefMut<'_, Kernel> {
         RefMut::map(self.engine.borrow_mut(), |e| match e {
-            Engine::Kernel(k) => k,
+            Engine::Kernel(k) => &mut **k,
             Engine::User(_) => unreachable!("not a kernel TLS stream"),
         })
     }

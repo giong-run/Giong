@@ -599,6 +599,7 @@ dependencies = [
  "giong-tls",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

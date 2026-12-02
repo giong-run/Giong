@@ -20,7 +20,9 @@ use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::CertificateDer;
 use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
-use rustls::{HandshakeKind, ProtocolVersion};
+use rustls::{AlertDescription, HandshakeKind, ProtocolVersion};
+
+use crate::records::{self, Records};
 
 /// The most a connection holds of records rustls has not used up yet: a
 /// handshake message of up to 64 KiB spread over records (what rustls'
@@ -59,8 +61,15 @@ pub(crate) enum Refused {
 }
 
 enum Side {
-    Server(UnbufferedServerConnection),
-    Client(UnbufferedClientConnection),
+    /// rustls, until the handshake is over (and after it, for a connection
+    /// [`Records`] does not take). Boxed, so that the stream is not the
+    /// size of rustls' connection once records take over.
+    Server(Box<UnbufferedServerConnection>),
+    Client(Box<UnbufferedClientConnection>),
+    /// After the handshake: see [`records`].
+    Records(Box<Records>),
+    /// Only while rustls' connection moves into [`Records`].
+    Moving,
 }
 
 /// What [`User::process`] stopped at.
@@ -74,6 +83,12 @@ enum Stop {
 
 pub(crate) struct User {
     side: Side,
+    /// The connection moves to [`Records`] once its handshake is over, if
+    /// [`records::takes`] it: rustls' configuration allows secret
+    /// extraction and `GIONG_TLS_RECORDS` does not say `rustls`.
+    records: bool,
+    /// [`Records`]: `close_notify` has been queued.
+    closed: bool,
     /// Records rustls has emitted that wait to be sent: handshake messages,
     /// session tickets, key updates, alerts. No capacity when empty.
     queued: Vec<u8>,
@@ -88,17 +103,27 @@ pub(crate) struct User {
 }
 
 impl User {
-    pub(crate) fn server(conn: UnbufferedServerConnection) -> Result<Self, rustls::Error> {
-        Self::new(Side::Server(conn))
+    /// `records`: the connection may move to [`Records`] after its
+    /// handshake (see [`records::allowed`]).
+    pub(crate) fn server(
+        conn: UnbufferedServerConnection,
+        records: bool,
+    ) -> Result<Self, rustls::Error> {
+        Self::new(Side::Server(Box::new(conn)), records)
     }
 
-    pub(crate) fn client(conn: UnbufferedClientConnection) -> Result<Self, rustls::Error> {
-        Self::new(Side::Client(conn))
+    pub(crate) fn client(
+        conn: UnbufferedClientConnection,
+        records: bool,
+    ) -> Result<Self, rustls::Error> {
+        Self::new(Side::Client(Box::new(conn)), records)
     }
 
-    fn new(side: Side) -> Result<Self, rustls::Error> {
+    fn new(side: Side, records: bool) -> Result<Self, rustls::Error> {
         let mut user = Self {
             side,
+            records,
+            closed: false,
             queued: Vec::new(),
             partial: Vec::new(),
             peer_closed: false,
@@ -109,35 +134,97 @@ impl User {
         Ok(user)
     }
 
-    fn common_state(&self) -> &rustls::CommonState {
+    /// rustls' state, while rustls has the connection.
+    fn common_state(&self) -> Option<&rustls::CommonState> {
         match &self.side {
-            Side::Server(c) => c,
-            Side::Client(c) => c,
+            Side::Server(c) => Some(c),
+            Side::Client(c) => Some(c),
+            Side::Records(_) | Side::Moving => None,
         }
     }
 
     pub(crate) fn is_server(&self) -> bool {
-        matches!(self.side, Side::Server(_))
+        match &self.side {
+            Side::Server(_) => true,
+            Side::Records(r) => r.is_server(),
+            Side::Client(_) | Side::Moving => false,
+        }
     }
 
     pub(crate) fn is_handshaking(&self) -> bool {
-        self.common_state().is_handshaking()
+        self.common_state().is_some_and(|c| c.is_handshaking())
     }
 
     pub(crate) fn protocol_version(&self) -> Option<ProtocolVersion> {
-        self.common_state().protocol_version()
+        match self.common_state() {
+            Some(c) => c.protocol_version(),
+            None => Some(ProtocolVersion::TLSv1_3),
+        }
     }
 
     pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
-        self.common_state().alpn_protocol()
+        match &self.side {
+            Side::Records(r) => r.alpn_protocol(),
+            _ => self.common_state()?.alpn_protocol(),
+        }
     }
 
     pub(crate) fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
-        self.common_state().peer_certificates()
+        match &self.side {
+            Side::Records(r) => r.peer_certificates(),
+            _ => self.common_state()?.peer_certificates(),
+        }
     }
 
     pub(crate) fn handshake_kind(&self) -> Option<HandshakeKind> {
-        self.common_state().handshake_kind()
+        match &self.side {
+            Side::Records(r) => Some(r.handshake_kind()),
+            _ => self.common_state()?.handshake_kind(),
+        }
+    }
+
+    /// Moves a connection whose handshake is over from rustls to
+    /// [`Records`], when it may and nothing is in the way: rustls holds no
+    /// received bytes (`partial` is empty) and nothing has failed.
+    fn take_records(&mut self) {
+        if !self.records || !self.partial.is_empty() || self.failed.is_some() || self.peer_closed {
+            return;
+        }
+        let Some(common) = self.common_state() else {
+            return;
+        };
+        if common.is_handshaking() {
+            return;
+        }
+        let takes = records::takes(common.protocol_version(), common.negotiated_cipher_suite());
+        // Once: a connection records do not take (TLS 1.2, another
+        // provider's suite) stays with rustls.
+        self.records = false;
+        if !takes {
+            return;
+        }
+        let taken = match mem::replace(&mut self.side, Side::Moving) {
+            Side::Server(c) => Records::server(*c),
+            Side::Client(c) => Records::client(*c),
+            other => {
+                self.side = other;
+                return;
+            }
+        };
+        match taken {
+            Ok(records) => self.side = Side::Records(Box::new(records)),
+            // rustls refused after the checks above said it would not. Its
+            // connection is gone: the stream fails.
+            Err(e) => self.failed = Some(e),
+        }
+    }
+
+    /// The connection is idle: memory it can build again goes back (the
+    /// record keys, once [`Records`] has the connection).
+    pub(crate) fn idle(&mut self) {
+        if let Side::Records(records) = &mut self.side {
+            records.idle();
+        }
     }
 
     /// `true` if records wait to be sent.
@@ -167,6 +254,58 @@ impl User {
         if self.peer_closed {
             return Ok(());
         }
+        if let Side::Records(_) = self.side {
+            return self.read_records(input, plain);
+        }
+        let res = self.read_rustls(input, plain);
+        if res.is_ok() && self.records {
+            self.take_records();
+        }
+        res
+    }
+
+    /// [`read_tls`](Self::read_tls) once [`Records`] has the connection.
+    fn read_records(&mut self, input: &[u8], plain: &mut Vec<u8>) -> Result<(), ReadError> {
+        let Side::Records(records) = &mut self.side else {
+            unreachable!("records read without records");
+        };
+        let held = !self.partial.is_empty();
+        let opened = if held {
+            // The start of a record arrived before: the rest of it joins it.
+            self.partial.extend_from_slice(input);
+            records.open(&self.partial, plain, &mut self.queued)
+        } else {
+            records.open(input, plain, &mut self.queued)
+        };
+        match opened {
+            Ok(opened) if opened.closed => {
+                self.peer_closed = true;
+                self.partial = Vec::new();
+                Ok(())
+            }
+            Ok(opened) if held => {
+                if opened.used == self.partial.len() {
+                    // An idle connection keeps no buffer.
+                    self.partial = Vec::new();
+                } else {
+                    self.partial.drain(..opened.used);
+                }
+                Ok(())
+            }
+            Ok(opened) => self.keep_partial(&input[opened.used..]),
+            Err(failure) => {
+                if let Some(alert) = failure.alert {
+                    records.seal_alert(alert, &mut self.queued);
+                }
+                self.partial = Vec::new();
+                self.failed = Some(failure.error.clone());
+                Err(ReadError::Tls(failure.error))
+            }
+        }
+    }
+
+    /// [`read_tls`](Self::read_tls) while rustls has the connection.
+    fn read_rustls(&mut self, input: &[u8], plain: &mut Vec<u8>) -> Result<(), ReadError> {
         if !self.partial.is_empty() {
             let mut buf = mem::take(&mut self.partial);
             buf.extend_from_slice(input);
@@ -243,6 +382,8 @@ impl User {
             let (discard, step) = match &mut self.side {
                 Side::Server(c) => alert_step(c.process_tls_records(incoming), &mut self.queued),
                 Side::Client(c) => alert_step(c.process_tls_records(incoming), &mut self.queued),
+                // rustls' connection only.
+                Side::Records(_) | Side::Moving => return,
             };
             *used += discard;
             if step != AlertStep::FailedAgain {
@@ -271,6 +412,7 @@ impl User {
                     let status = c.process_tls_records(incoming);
                     handle(status, &mut self.queued, plain)
                 }
+                Side::Records(_) | Side::Moving => return Ok(Stop::Idle),
             };
             *used += discard;
             match step? {
@@ -301,6 +443,28 @@ impl User {
     pub(crate) fn encrypt(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<usize, Refused> {
         if let Some(e) = &self.failed {
             return Err(Refused::Tls(e.clone()));
+        }
+        if self.records {
+            self.take_records();
+        }
+        if let Side::Records(records) = &mut self.side {
+            if self.closed {
+                return Err(Refused::Closed);
+            }
+            // Records waiting go first (a KeyUpdate the peer asked for).
+            if !self.queued.is_empty() {
+                out.extend_from_slice(&self.queued);
+                self.queued = Vec::new();
+            }
+            let start = out.len();
+            return match records.seal(data, out) {
+                Ok(()) => Ok(out.len() - start),
+                Err(e) => {
+                    out.truncate(start);
+                    self.failed = Some(e.clone());
+                    Err(Refused::Tls(e))
+                }
+            };
         }
         let start = out.len();
         let mut partial = mem::take(&mut self.partial);
@@ -338,6 +502,7 @@ impl User {
                     used = status.discard;
                     write_step(status, &mut extra, &mut self.queued, &mut plain, data, out)
                 }
+                Side::Records(_) | Side::Moving => return Err(Refused::Closed),
             };
             partial.drain(..used + extra);
             debug_assert!(plain.is_empty(), "plaintext is drained as it arrives");
@@ -361,6 +526,13 @@ impl User {
         if self.failed.is_some() {
             return;
         }
+        if let Side::Records(records) = &mut self.side {
+            if !self.closed {
+                self.closed = true;
+                records.seal_alert(AlertDescription::CloseNotify, &mut self.queued);
+            }
+            return;
+        }
         let mut partial = mem::take(&mut self.partial);
         let mut queued = mem::take(&mut self.queued);
         let mut plain = Vec::new();
@@ -378,6 +550,7 @@ impl User {
                     used = status.discard;
                     close_step(status, &mut extra, &mut queued, &mut plain)
                 }
+                Side::Records(_) | Side::Moving => break,
             };
             partial.drain(..used + extra);
             match step {
@@ -392,6 +565,15 @@ impl User {
     /// `true` once rustls has handed over the peer's `close_notify`.
     pub(crate) fn peer_closed(&self) -> bool {
         self.peer_closed
+    }
+
+    /// The records of a connection they have taken (for tests and fuzzing).
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn records_mut(&mut self) -> Option<&mut Records> {
+        match &mut self.side {
+            Side::Records(r) => Some(r),
+            _ => None,
+        }
     }
 
     /// Bytes held for records not complete yet (for tests).

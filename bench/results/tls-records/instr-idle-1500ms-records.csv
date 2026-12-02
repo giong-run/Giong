@@ -1,0 +1,20 @@
+# scripts/instr.py, 1 rounds, 2000 operations after 500 of warm-up, 2000 idle connections
+# rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
+# valgrind: valgrind-3.22.0
+# kernel: 6.18.44-fc-v1098
+# driver io_uring: io_uring (named by GIONG_DRIVER), using packed-buffers, registered-ring, zero-copy-send, linked-deadlines
+# driver epoll: epoll (named by GIONG_DRIVER)
+# cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+round,driver,case,metric,value
+1,io_uring,idle-https,heap_bytes,2763.400
+1,io_uring,idle-https,rss_bytes,4151.300
+1,io_uring,idle-https,allocations,125.600
+1,io_uring,idle-h2-tls,heap_bytes,5058.400
+1,io_uring,idle-h2-tls,rss_bytes,5580.800
+1,io_uring,idle-h2-tls,allocations,143.080
+1,epoll,idle-https,heap_bytes,2724.100
+1,epoll,idle-https,rss_bytes,3852.300
+1,epoll,idle-https,allocations,124.620
+1,epoll,idle-h2-tls,heap_bytes,5019.200
+1,epoll,idle-h2-tls,rss_bytes,5388.300
+1,epoll,idle-h2-tls,allocations,142.030
