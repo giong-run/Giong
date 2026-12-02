@@ -226,7 +226,7 @@ Done on the branch:
     ECN validates in both directions; over UDP on giong with the default windows (4 MiB echo,
     where loopback's own drops are recovered); the `conn` fuzz target.
 
-- Native, milestone 4 (in progress):
+- Native, milestone 4 (done):
   - Our own key updates (RFC 9001, 6): `Connection::initiate_key_update`,
     and on their own after `Config::key_update_after` packets (by default
     7/8 of the AEAD's confidentiality limit, 2^23 packets for AES-GCM);
@@ -329,7 +329,7 @@ Done on the branch:
     reset token, the tail read in place and the cold path frames took
     back what they could). quinn-proto: 556.8M, so ours is 23% under.
 
-- Native endpoint (in progress):
+- Native endpoint (done):
   - `native::endpoint`, without I/O like the connection: datagrams are
     routed by Destination Connection ID (ours name the worker, as
     quinn-proto's do through `route::WorkerCids`), and a client's
@@ -340,20 +340,46 @@ Done on the branch:
     closed (the quinn-proto engine's bounds, 64 and 1,024). An unknown
     version draws a version negotiation; a short packet for an ID laid
     out as ours that is no longer known draws a stateless reset one byte
-    smaller than it, at most one per 20 ms; the connections at the
-    sender's address look first whether it is their peer's reset. Spare
-    IDs are issued as each connection takes them and stop being routed
-    when the peer retires them. Checked in memory (a connection, Retry,
-    refusal, version negotiation, a forgotten connection reset, a
-    client moving to a new ID and address) and by the `endpoint` fuzz
-    target (real handshakes, damaged and made-up datagrams, no answer
-    larger than three times its datagram).
+    smaller than it, at most one per 20 ms; one that ends in the reset
+    token of a connection's peer goes to that connection first (a map
+    by token, not a look at every connection). Spare IDs are issued as
+    each connection takes them and stop being routed when the peer
+    retires them. Checked in memory (a connection, Retry, refusal,
+    version negotiation, a forgotten connection reset, a client moving
+    to a new ID and address) and by the `endpoint` fuzz target (real
+    handshakes, damaged and made-up datagrams, no answer larger than
+    three times its datagram): clean over about 1.6 million runs in 15
+    minutes.
+- Native engine behind the public API (opt-in):
+  - `src/engine.rs` puts either engine under `Endpoint`, `Connection`
+    and the streams; with `unstable-native-quic`, `GIONG_QUIC_ENGINE=native`
+    in the environment picks the native one when an endpoint is bound.
+    `src/drive.rs` is `src/proto.rs` for the native endpoint: one per
+    worker, GSO batches of up to ten datagrams of one size to one place,
+    the cross-worker routing of `src/route.rs`, answers from the local
+    address the peer sent to, and the same errors in the same words.
+  - What the driver needed from the connection: stream reset and stop
+    codes in events (a stream may be gone before they are read), a
+    connection-wide send buffer with `Event::WriteRoom`, writes held to
+    the peer's MAX_STREAM_DATA as quinn-proto holds them (HTTP/3's QPACK
+    decoder stream cap relies on a writer seeing that), RESET_STREAM
+    acknowledgements (sent again when lost, even once the stream is gone;
+    `send_done` and `flushed` wait for them), keep-alive PINGs,
+    `Event::StreamsAvailable`, stats, and stream priorities: streams with
+    something to send wait in a queue by priority and take turns a packet
+    each, where building a packet used to look at every stream.
+  - The native server also refuses a version 1 ClientHello whose
+    transport parameters are only under the drafts' codepoint
+    (`missing_extension`, RFC 9001 8.2), as `src/crypto.rs` does for
+    quinn-proto.
+  - Checked: giong-quic's integration tests (`echo`, `route`, `config`)
+    and giong-http's 87 HTTP/3 tests pass on it, in about the time they
+    take on quinn-proto.
 
-Next, in order: the driver for the native endpoint (on giong's
-`UdpSocket`, with GSO and the cross-worker routing of `src/route.rs`) and
-the swap behind the public API;
-the interop runner against quiche, ngtcp2 and msquic and the benchmarks
-against quinn (milestone 6); then the eBPF steering measurement.
+Next, in order: HTTP/3 against Chrome and aioquic and h3spec on the
+native engine; the interop runner against quiche, ngtcp2 and msquic and
+the benchmarks against quinn-proto over real sockets (milestone 6); then
+the native engine as the default, and the eBPF steering measurement.
 
 Not decided: giong-quic's MSRV. quinn-proto 0.11.19 needs Rust 1.85
 (giong's libraries: 1.80); either pin an older quinn-proto for the fallback
