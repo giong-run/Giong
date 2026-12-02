@@ -15,6 +15,8 @@ pub mod conn;
 #[cfg(feature = "unstable-native-quic")]
 pub mod frame;
 pub mod hello;
+#[cfg(feature = "unstable-native-quic")]
+pub mod mtu;
 pub mod packet;
 #[cfg(feature = "unstable-native-quic")]
 pub mod params;

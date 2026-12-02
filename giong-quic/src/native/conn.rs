@@ -20,6 +20,7 @@ use rustls::quic::{self as rq, Keys, Secrets};
 
 use super::cid::ConnectionId;
 use super::frame::{self, code, ty, Close, Frame};
+use super::mtu::MtuSearch;
 use super::packet::{self, Kind};
 use super::params::TransportParams;
 use super::recovery::{self, Congestion, Controller, Pacer, Rtt};
@@ -42,8 +43,13 @@ pub struct Config {
     pub max_streams_bidi: u64,
     pub max_streams_uni: u64,
     pub idle_timeout: Duration,
-    /// Largest datagram sent (before path MTU discovery, milestone 3).
+    /// The datagram size every path carries, sent until path MTU discovery
+    /// finds a larger one.
     pub max_datagram: usize,
+    /// The largest datagram path MTU discovery tries (1,452: a 1,500-byte
+    /// Ethernet MTU under IPv6 and UDP headers); `max_datagram` turns it
+    /// off.
+    pub max_mtu: usize,
     pub ack: AckPolicy,
     /// The congestion controller (CUBIC unless set).
     pub congestion: Congestion,
@@ -61,6 +67,7 @@ impl Default for Config {
             max_streams_uni: 100,
             idle_timeout: Duration::from_secs(30),
             max_datagram: MIN_INITIAL,
+            max_mtu: 1452,
             ack: AckPolicy::default(),
             congestion: Congestion::default(),
             pacing: true,
@@ -131,6 +138,8 @@ enum Retx {
     /// RESET_STREAM: stream, error code, final size.
     ResetStream(StreamId, u64, u64),
     StopSending(StreamId, u64),
+    /// A path MTU probe of this size.
+    MtuProbe(usize),
 }
 
 #[derive(Debug)]
@@ -247,6 +256,9 @@ pub struct Connection {
     pub(crate) lost_packets: u64,
     /// Set while the congestion window is full: packets carry ACKs only.
     ack_only: bool,
+    mtu: MtuSearch,
+    /// Set while a path MTU probe is built: PING and padding only.
+    probe_only: bool,
 }
 
 fn sidx(s: SpaceId) -> usize {
@@ -368,6 +380,8 @@ impl Connection {
             last_sent: now,
             lost_packets: 0,
             ack_only: false,
+            mtu: MtuSearch::new(config.max_datagram, config.max_mtu),
+            probe_only: false,
             local_params,
             config,
         }
@@ -841,6 +855,7 @@ impl Connection {
             | Retx::MaxStreamData(_)
             | Retx::ResetStream(..)
             | Retx::StopSending(..) => {}
+            Retx::MtuProbe(size) => self.mtu.on_probe_acked(size),
         }
     }
 
@@ -881,6 +896,7 @@ impl Connection {
                     self.resets_due.push((id, error, size));
                 }
             }
+            Retx::MtuProbe(size) => self.mtu.on_probe_lost(size),
             Retx::StopSending(id, error) => {
                 let open = self
                     .streams
@@ -912,9 +928,21 @@ impl Connection {
         let mut persistent = false;
         let max_ack_delay = self.peer_max_ack_delay();
         for p in &lost {
-            self.lost_packets += 1;
+            let records = self.retx.remove(&p.token).unwrap_or_default();
+            // A lost MTU probe says the path is narrower, not congested
+            // (RFC 9000, 14.4).
+            let probe = records.iter().any(|r| matches!(r, Retx::MtuProbe(_)));
+            for r in records {
+                self.on_lost(r);
+            }
             if p.in_flight {
                 self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
+            }
+            if probe {
+                continue;
+            }
+            self.lost_packets += 1;
+            if p.in_flight {
                 newest = Some(newest.map_or(p.time, |t: Instant| t.max(p.time)));
             }
             if p.ack_eliciting {
@@ -925,11 +953,6 @@ impl Connection {
                 if let Some((first, last, _)) = run {
                     persistent |=
                         recovery::persistent_congestion(&self.rtt, max_ack_delay, first, last);
-                }
-            }
-            if let Some(records) = self.retx.remove(&p.token) {
-                for r in records {
-                    self.on_lost(r);
                 }
             }
         }
@@ -1019,7 +1042,9 @@ impl Connection {
         for token in tokens {
             if let Some(records) = self.retx.get(&token).cloned() {
                 for r in records {
-                    self.on_lost(r);
+                    if !matches!(r, Retx::MtuProbe(_)) {
+                        self.on_lost(r);
+                    }
                 }
             }
         }
@@ -1072,6 +1097,7 @@ impl Connection {
                 return Err(bad("retry_source_connection_id without a Retry"));
             }
         }
+        self.mtu.set_peer_max(p.max_udp_payload_size);
         self.flow.on_max_data(p.initial_max_data);
         self.bidi.on_max_streams(p.initial_max_streams_bidi);
         self.uni.on_max_streams(p.initial_max_streams_uni);
@@ -1435,7 +1461,12 @@ impl Connection {
             State::Closing => return self.send_close(now, out),
             _ => {}
         }
-        let mut room = out.len().min(self.config.max_datagram);
+        if let Some(n) = self.poll_mtu_probe(now, out) {
+            self.bytes_out += n as u64;
+            self.last_sent = now;
+            return Some(n);
+        }
+        let mut room = out.len().min(self.mtu.current());
         if !self.validated {
             let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
             room = room.min(allowed as usize);
@@ -1451,10 +1482,10 @@ impl Connection {
         if !self.ack_only && !probing && self.config.pacing {
             if let Some(t) = self.pacer.delay(
                 now,
-                self.config.max_datagram as u64,
+                self.mtu.current() as u64,
                 self.cc.window(),
                 self.rtt.smoothed,
-                self.config.max_datagram as u64,
+                self.mtu.current() as u64,
             ) {
                 // Held by the pacer: ACKs may go, the rest waits for `t`
                 // (on the timer only if there is something to send).
@@ -1512,6 +1543,44 @@ impl Connection {
         self.bytes_out += len as u64;
         self.last_sent = now;
         Some(len)
+    }
+
+    /// A path MTU probe, when one is due and the window and the pacer
+    /// leave room for it: a PING padded to the size tried, alone in its
+    /// datagram.
+    fn poll_mtu_probe(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        if self.state != State::Established || !self.confirmed {
+            return None;
+        }
+        let size = self.mtu.next_probe()?;
+        if size > out.len()
+            || self.probes.iter().any(|p| *p > 0)
+            || self.in_flight + size as u64 > self.cc.window()
+        {
+            return None;
+        }
+        if self.config.pacing
+            && self
+                .pacer
+                .delay(
+                    now,
+                    size as u64,
+                    self.cc.window(),
+                    self.rtt.smoothed,
+                    self.mtu.current() as u64,
+                )
+                .is_some()
+        {
+            return None;
+        }
+        self.ack_only = true;
+        self.probe_only = true;
+        let built = self.build_packet(now, SpaceId::Data, &mut out[..size], size);
+        self.ack_only = false;
+        self.probe_only = false;
+        let (n, _) = built?;
+        self.mtu.on_probe_sent(size);
+        Some(n)
     }
 
     fn has_to_send(&self, now: Instant, space: SpaceId) -> bool {
@@ -1704,9 +1773,12 @@ impl Connection {
                 w = self.write_streams(&mut out[..end], w, &mut records, &mut eliciting);
             }
             // A probe must elicit an ACK: PING when nothing else does.
-            if self.probes[i] > 0 && !eliciting && end > w {
+            if (self.probes[i] > 0 || self.probe_only) && !eliciting && end > w {
                 w += Frame::Ping.encode(&mut out[w..end]).expect("room checked");
                 eliciting = true;
+            }
+            if self.probe_only {
+                records.push(Retx::MtuProbe(out.len()));
             }
         }
         if w == header_len {
@@ -2050,7 +2122,7 @@ mod tests {
         fn run_lossy(
             &mut self,
             limit: Duration,
-            mut fate: impl FnMut(usize, usize) -> Fate,
+            mut fate: impl FnMut(usize, usize, usize) -> Fate,
             mut app: impl FnMut(&mut Connection, &mut Connection) -> bool,
         ) {
             let start = self.now;
@@ -2072,7 +2144,7 @@ mod tests {
                         self.largest = self.largest.max(n);
                         let k = self.sent[dir];
                         self.sent[dir] += 1;
-                        match fate(dir, k) {
+                        match fate(dir, k, n) {
                             Fate::Drop => {}
                             Fate::Hold if slot.is_none() => {
                                 *slot = Some(buf[..n].to_vec());
@@ -2132,7 +2204,7 @@ mod tests {
         for c in [&p.client, &p.server] {
             assert!(c.keys[0].is_none() && c.keys[1].is_none() && c.keys[2].is_some());
         }
-        assert!(p.largest <= MIN_INITIAL);
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
     }
 
     /// 3 MiB up and back on one stream: three times the stream window, so
@@ -2165,17 +2237,19 @@ mod tests {
         assert!(at_server == msg);
         assert!(back == msg, "{} of {} bytes back", back.len(), msg.len());
         assert!(p.client.is_finished(id));
-        // About 1,100 stream bytes per 1,200-byte datagram each way.
-        assert!(p.sent[0] > 2_700 && p.sent[1] > 2_700, "{:?}", p.sent);
+        // About 1,350 stream bytes per 1,452-byte datagram each way, once
+        // path MTU discovery found the in-memory path carries them.
+        assert!(p.sent[0] > 2_200 && p.sent[1] > 2_200, "{:?}", p.sent);
+        assert_eq!(p.client.mtu.current(), 1452);
         // Both halves done: the stream is gone on both sides.
         assert!(p.client.streams.is_empty() && p.server.streams.is_empty());
-        assert!(p.largest <= MIN_INITIAL);
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
     }
 
     /// The 1 MiB echo through paths that lose datagrams: every lost
     /// packet's data goes again, by the packet threshold, the time
     /// threshold or the probe timeout.
-    fn echo_through(fate: impl FnMut(usize, usize) -> Fate) -> Pair {
+    fn echo_through(fate: impl FnMut(usize, usize, usize) -> Fate) -> Pair {
         let mut p = pair(Config::default());
         let msg: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
         let mut id = None;
@@ -2204,13 +2278,13 @@ mod tests {
         });
         assert!(at_server == msg);
         assert!(back == msg);
-        assert!(p.largest <= MIN_INITIAL);
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
         p
     }
 
     #[test]
     fn an_echo_survives_one_datagram_in_ten_lost() {
-        let p = echo_through(|_, n| {
+        let p = echo_through(|_, n, _| {
             if n % 10 == 7 {
                 Fate::Drop
             } else {
@@ -2224,7 +2298,7 @@ mod tests {
     fn an_echo_survives_bursts_of_loss() {
         // Ten datagrams in a row lost each way, every 300: the tail of a
         // flight gone, probes included, found again by the probe timeout.
-        let p = echo_through(|_, n| {
+        let p = echo_through(|_, n, _| {
             if n % 300 >= 290 {
                 Fate::Drop
             } else {
@@ -2237,7 +2311,7 @@ mod tests {
     #[test]
     fn an_echo_survives_reordering() {
         // Every fifth datagram arrives after the next one.
-        let p = echo_through(|_, n| {
+        let p = echo_through(|_, n, _| {
             if n % 5 == 2 {
                 Fate::Hold
             } else {
@@ -2257,7 +2331,7 @@ mod tests {
         // server's whole first flight instead, then the client's next one.
         p.run_lossy(
             Duration::from_secs(60),
-            |dir, n| {
+            |dir, n, _| {
                 if (dir == 1 && n < 2) || (dir == 0 && n == 1) {
                     Fate::Drop
                 } else {
@@ -2266,6 +2340,33 @@ mod tests {
             },
             |c, s| c.is_established() && s.is_established(),
         );
+    }
+
+    #[test]
+    fn path_mtu_discovery_finds_a_narrower_path() {
+        // A path that drops datagrams over 1,400 bytes, both ways: the
+        // probes find it, the echo goes on meanwhile, and a lost probe is
+        // not taken for congestion.
+        let p = echo_through(|_, _, len| {
+            if len > 1400 {
+                Fate::Drop
+            } else {
+                Fate::Deliver
+            }
+        });
+        for c in [&p.client, &p.server] {
+            let mtu = c.mtu.current();
+            assert!((1381..=1400).contains(&mtu), "{mtu}");
+            assert_eq!(c.lost_packets, 0, "probes counted as lost packets");
+        }
+        // Turned off: datagrams stay at 1,200 bytes.
+        let mut p = pair(Config {
+            max_mtu: MIN_INITIAL,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        assert_eq!(p.largest, MIN_INITIAL);
+        assert_eq!(p.client.mtu.current(), MIN_INITIAL);
     }
 
     #[test]
