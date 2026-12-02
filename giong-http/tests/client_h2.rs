@@ -45,6 +45,15 @@ where
     H: Fn(Request) -> Fut + 'static,
     Fut: Future<Output = Response> + 'static,
 {
+    serve_tls_on(Server::new(), ktls, handler)
+}
+
+/// [`serve_tls_with`], with `server`'s settings.
+fn serve_tls_on<H, Fut>(server: Server, ktls: Ktls, handler: H) -> (String, TlsConnector)
+where
+    H: Fn(Request) -> Fut + 'static,
+    Fut: Future<Output = Response> + 'static,
+{
     let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let (cert, key) = (key.cert.pem(), key.key_pair.serialize_pem());
     let acceptor = TlsAcceptor::with_certificates(
@@ -54,7 +63,7 @@ where
     let acceptor = acceptor.ktls(ktls).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    giong::spawn(async move { Server::new().serve_tls(listener, acceptor, handler).await });
+    giong::spawn(async move { server.serve_tls(listener, acceptor, handler).await });
     (
         format!("https://localhost:{port}"),
         TlsConnector::with_root_pem(cert.as_bytes()).unwrap(),
@@ -311,6 +320,34 @@ fn https_chooses_http2_through_alpn_and_requests_share_one_connection() {
         let response = client.get(&base).send().await.unwrap();
         assert_eq!(response.version(), Version::Http11);
         assert_eq!(response.text().unwrap(), "HTTP/1.1");
+    });
+}
+
+/// An idle TLS connection gives its record keys back after
+/// `park_idle_after` and builds them again for the next request, over HTTP/2
+/// and HTTP/1.1 alike, on the same connection.
+#[test]
+fn idle_tls_connections_rest_and_answer_the_next_request() {
+    giong::block_on(async {
+        let server = Server::new().park_idle_after(Duration::from_millis(30));
+        let (base, tls) = serve_tls_on(server, Ktls::Off, |req: Request| async move {
+            Response::text(req.version().as_str())
+        });
+        for http2 in [true, false] {
+            let client = Client::builder().tls(tls.clone()).http2(http2).build();
+            let expected = if http2 { "HTTP/2" } else { "HTTP/1.1" };
+            for _ in 0..3 {
+                let response = client.get(&base).send().await.unwrap();
+                assert_eq!(response.text().unwrap(), expected);
+                // Past the rest, twice over.
+                giong::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(
+                client.connections(&base).0,
+                1,
+                "one connection for {expected}"
+            );
+        }
     });
 }
 

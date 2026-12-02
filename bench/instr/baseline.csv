@@ -240,6 +240,15 @@
 # now counted 1.5 s after the last connection opened (bench/instr/README.md):
 # 2,764 and 2,724 heap bytes (-44.8%, -45.1%), 4.4 allocations more; main
 # counts the same at 1.5 s as at 200 ms. Every other row within 0.1%.
+# Every idle-h2-tls row: an HTTP/2 connection over TLS gives its record keys
+# back after park_idle_after too, and the case counts 1.5 s after the last
+# connection opened (changelog.d/perf-h2-tls-rest.md,
+# bench/results/h2-tls-rest/), 3 rounds on the same VM, each row moved by the
+# measured difference: -1,088 heap bytes (-21.5%), 0.5 allocations more
+# (the heap and allocation rows equal this change's CI run, which matches
+# the VM). The resident-set rows are the middle of the rounds seen locally
+# and on CI (5,050 to 5,607 and 4,776 to 5,417 bytes), which move with the
+# allocator.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1011.4,1
 io_uring,spawn,allocations,0.000,1
@@ -286,9 +295,9 @@ io_uring,idle-h2,allocations,23.040,1
 io_uring,idle-https,heap_bytes,2764.4,1
 io_uring,idle-https,rss_bytes,4214.8,10
 io_uring,idle-https,allocations,125.580,1
-io_uring,idle-h2-tls,heap_bytes,5034.2,1
-io_uring,idle-h2-tls,rss_bytes,5550.1,10
-io_uring,idle-h2-tls,allocations,144.200,1
+io_uring,idle-h2-tls,heap_bytes,3970.4,1
+io_uring,idle-h2-tls,rss_bytes,5330.0,10
+io_uring,idle-h2-tls,allocations,143.500,1
 epoll,spawn,instructions,979.5,1
 epoll,spawn,allocations,0.000,1
 epoll,yield,instructions,306.2,1
@@ -334,6 +343,6 @@ epoll,idle-h2,allocations,22.030,1
 epoll,idle-https,heap_bytes,2724.1,1
 epoll,idle-https,rss_bytes,3993.6,10
 epoll,idle-https,allocations,124.530,1
-epoll,idle-h2-tls,heap_bytes,5019.2,1
-epoll,idle-h2-tls,rss_bytes,5388.3,10
-epoll,idle-h2-tls,allocations,142.030,1
+epoll,idle-h2-tls,heap_bytes,3931.2,1
+epoll,idle-h2-tls,rss_bytes,5100.0,10
+epoll,idle-h2-tls,allocations,142.600,1

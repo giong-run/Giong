@@ -2654,6 +2654,9 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         // entry, where a `Sleep` reset left the wheel and joined it again.
         let mut alarm = Alarm::new();
         let mut shutting_down = false;
+        // A TLS connection idle for `park_after` gives its record keys back
+        // (`Transport::idle`), once per idle spell (see `rest_at`).
+        let mut rested = false;
         if false {
             // Names the type of the write future for `write`.
             write.set(Some(io.write_all(Vec::new())));
@@ -2745,6 +2748,9 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                     traces.clear();
                 }
             }
+            if !idle {
+                rested = false;
+            }
             if let Some(slot) = slot {
                 slot.set_idle(idle);
             }
@@ -2760,11 +2766,15 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 continue;
             }
 
-            let deadline = [s.next_deadline(), write_deadline]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or_else(|| turn_clock() + Duration::from_secs(3600));
+            let deadline = [
+                s.next_deadline(),
+                write_deadline,
+                rest_at::<T>(cfg, &s, idle, rested),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or_else(|| turn_clock() + Duration::from_secs(3600));
             let reading = !s.failed() && !s.paused() && !s.finished();
             let woke = poll_fn(|cx| {
                 if let Some(w) = write.as_mut().as_pin_mut() {
@@ -2845,6 +2855,11 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                         // The client does not read.
                         return;
                     }
+                    let idle = write.is_none() && s.open_streams() == 0;
+                    if rest_at::<T>(cfg, &s, idle, rested).is_some_and(|at| at <= now) {
+                        io.idle();
+                        rested = true;
+                    }
                     s.on_timer(now);
                 }
             }
@@ -2859,6 +2874,17 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         // inline its states would be kept beside every state of the loop.
         HeapFuture::with(move || close_and_linger(io, cfg.write_timeout)).await;
     }
+}
+
+/// When an idle TLS connection gives its record keys back: `park_after`
+/// into its idle spell, once (`rested`). Worked out where it is needed
+/// rather than kept across the loop's await, so that the connection's
+/// future, which lives as long as the connection, does not grow for it;
+/// never for other transports.
+#[inline(always)]
+fn rest_at<T: 'static>(cfg: &Config, s: &Session, idle: bool, rested: bool) -> Option<Instant> {
+    (crate::server::is_tls::<T>() && idle && !rested && !cfg.park_after.is_zero())
+        .then(|| s.idle_since + cfg.park_after)
 }
 
 /// Closes our side of the connection, and reads what is still on its way
