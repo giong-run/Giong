@@ -324,8 +324,29 @@ Done on the branch:
     and in the `conn` fuzz target (the client's address changing with
     or without `migrate`, copies forwarded from other addresses).
 
-Next, in order: the native endpoint
-(routing by connection ID per worker) and the swap behind the public API;
+- Native endpoint (in progress):
+  - `native::endpoint`, without I/O like the connection: datagrams are
+    routed by Destination Connection ID (ours name the worker, as
+    quinn-proto's do through `route::WorkerCids`), and a client's
+    Initial is routed by the ID it chose until the handshake ends. A
+    first Initial of 1,200 bytes or more makes a connection, draws a
+    Retry once `retry_above` connections wait to be accepted, or a
+    CONNECTION_REFUSED past `max_unaccepted` or once the endpoint is
+    closed (the quinn-proto engine's bounds, 64 and 1,024). An unknown
+    version draws a version negotiation; a short packet for an ID laid
+    out as ours that is no longer known draws a stateless reset one byte
+    smaller than it, at most one per 20 ms; the connections at the
+    sender's address look first whether it is their peer's reset. Spare
+    IDs are issued as each connection takes them and stop being routed
+    when the peer retires them. Checked in memory (a connection, Retry,
+    refusal, version negotiation, a forgotten connection reset, a
+    client moving to a new ID and address) and by the `endpoint` fuzz
+    target (real handshakes, damaged and made-up datagrams, no answer
+    larger than three times its datagram).
+
+Next, in order: the driver for the native endpoint (on giong's
+`UdpSocket`, with GSO and the cross-worker routing of `src/route.rs`) and
+the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.
 

@@ -892,6 +892,12 @@ impl Connection {
         self.state == State::Closed
     }
 
+    /// Closing, draining or closed: the connection is over, whatever is
+    /// left to send or wait out.
+    pub fn has_ended(&self) -> bool {
+        !matches!(self.state, State::Handshaking | State::Established)
+    }
+
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
     }
@@ -941,6 +947,20 @@ impl Connection {
         self.rx_from = Some(from);
         self.handle_ecn(now, datagram, ecn);
         self.rx_from = None;
+    }
+
+    /// Client: the server's address, before anything came from it.
+    pub(super) fn set_remote_addr(&mut self, addr: SocketAddr) {
+        self.remote = Some(addr);
+    }
+
+    /// Server: refuses the connection before reading anything of the
+    /// handshake, with a CONNECTION_CLOSE of CONNECTION_REFUSED in an
+    /// Initial packet (RFC 9000, 10.2.3).
+    pub(super) fn refuse(&mut self, now: Instant) {
+        self.close = Some((false, TransportError::new(code::CONNECTION_REFUSED, 0, "")));
+        self.state = State::Closing;
+        self.drain_deadline = Some(now + self.drain_time());
     }
 
     /// The peer's address on the path in use, once
