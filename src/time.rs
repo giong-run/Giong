@@ -356,14 +356,21 @@ impl Timers {
             }
             let slot_range = 1u64 << (6 * level);
             let level_range = slot_range << 6;
-            let now_slot = ((self.elapsed >> (6 * level)) & SLOT_MASK) as u32;
-            let distance = occupied.rotate_right(now_slot).trailing_zeros();
-            let slot = ((now_slot + distance) & SLOT_MASK as u32) as usize;
+            // The search starts after the slot of the current time: no timer
+            // of a level is in that slot of its current rotation (it differs
+            // from the current time in that slot's bits), so a timer found
+            // there is a top-level one for the next rotation (beyond the
+            // wheel's range, or across its end), which comes after every
+            // other slot. Starting at it hid the timers of the top level's
+            // later slots behind it for a whole rotation (795 days).
+            let after = ((self.elapsed >> (6 * level)) as u32 + 1) & SLOT_MASK as u32;
+            let distance = occupied.rotate_right(after).trailing_zeros();
+            let slot = ((after + distance) & SLOT_MASK as u32) as usize;
             let level_start = self.elapsed & !(level_range - 1);
             let mut deadline = level_start + slot as u64 * slot_range;
             if deadline <= self.elapsed {
-                // Only possible on the top level, for timers clamped to the
-                // wheel's range: the slot belongs to the next rotation.
+                // Only possible on the top level: the slot belongs to the
+                // next rotation.
                 deadline += level_range;
             }
             return Some((level, slot, deadline));
@@ -1164,6 +1171,40 @@ mod tests {
         assert_eq!(wheel.expired_ns(ms(70)).len(), 1);
         assert_eq!(wheel.next_deadline_ns(), None);
         assert_eq!(wheel.len(), 0);
+    }
+
+    #[test]
+    fn a_timer_beyond_the_wheel_hides_no_other_timer_of_the_top_level() {
+        // A timer further away than the wheel's range (2^36 ms, 795 days)
+        // waits on the top level, in the slot of the current time, for the
+        // next rotation; timers that reach the top level by crossing the
+        // start of one of its slots (every 2^30 ms, 12.4 days, of a
+        // runtime's life, and every 795 days into the next rotation) come
+        // before it.
+        const SLOT: u64 = 1 << 30;
+        for boundary in [6 * SLOT, MAX_TICKS, MAX_TICKS + 6 * SLOT] {
+            let start = Instant::now();
+            let mut wheel = Timers::starting_at(start, 1_000);
+            let fired = Arc::new(Mutex::new(Vec::new()));
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let waker = |id| Waker::from(Arc::new(Recorder(id, fired.clone())));
+            // An hour before the boundary.
+            let now = boundary - 3_600_000;
+            assert!(wheel.expired(at(now)).is_empty());
+            wheel.insert(at(now) + Duration::from_secs(1_000 * 86_400), waker(1));
+            // A minute's timeout across the boundary.
+            let due = now + 3_600_000 + 60_000;
+            wheel.insert(at(due), waker(2));
+            assert!(
+                wheel.next_deadline().unwrap() <= at(due),
+                "boundary {boundary}: the wheel sleeps past the timeout"
+            );
+            assert!(wheel.expired(at(due - 1)).is_empty());
+            wheel.expired(at(due)).into_iter().for_each(Waker::wake);
+            assert_eq!(*fired.lock().unwrap(), [2], "boundary {boundary}");
+            // The far one stays armed.
+            assert_eq!(wheel.len(), 1);
+        }
     }
 
     #[test]

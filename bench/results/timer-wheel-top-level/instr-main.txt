@@ -1,0 +1,20 @@
+== building bench/instr
+== round 1 of 3 done
+== round 2 of 3 done
+== round 3 of 3 done
+io_uring  yield            instructions         331.2
+io_uring  yield            allocations            0.0
+io_uring  timeout          instructions          98.1
+io_uring  timeout          allocations            0.0
+io_uring  tcp-echo         instructions        3235.0
+io_uring  tcp-echo         allocations            1.0
+io_uring  http1            instructions        6435.6
+io_uring  http1            allocations            0.0
+epoll     yield            instructions         308.3
+epoll     yield            allocations            0.0
+epoll     timeout          instructions          98.1
+epoll     timeout          allocations            0.0
+epoll     tcp-echo         instructions        4089.4
+epoll     tcp-echo         allocations            1.0
+epoll     http1            instructions        7269.8
+epoll     http1            allocations            0.0

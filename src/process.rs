@@ -208,7 +208,8 @@ impl Command {
         runtime::with_worker(|_| ());
         #[cfg(feature = "unstable-grants")]
         crate::grant::check(&crate::grant::Effect::Run(self.std.get_program()))?;
-        let mut child = self.std.spawn()?;
+        // Not on the worker's one CPU, which the child would inherit (#652).
+        let mut child = runtime::unpinned(|| self.std.spawn())?;
         let pid = child.id();
         let pidfd = match sys::pidfd_open(pid) {
             Ok(fd) => fd,

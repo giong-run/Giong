@@ -3293,6 +3293,37 @@ where
     })
 }
 
+/// Runs `f`, which starts a child process, with the calling thread on every
+/// CPU the process could use before workers were pinned, then puts the
+/// thread back on the CPUs it had. A Linux child process inherits the CPUs
+/// of the thread that starts it, and [`process::Command`] starts children
+/// from a worker: left as it is, every program a service runs would run on
+/// that worker's one CPU, and see one CPU (`nproc`) when it sizes its own
+/// threads (#652). Costs three system calls next to the spawn's own, and
+/// none when no worker was ever pinned.
+///
+/// [`process::Command`]: crate::process::Command
+#[cfg(target_os = "linux")]
+pub(crate) fn unpinned<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the thread back on its own CPUs, even if `f` panics.
+    struct Back(Vec<usize>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            sys::set_cpus(&self.0);
+        }
+    }
+    let Some(cpus) = UNPINNED.get() else {
+        return f();
+    };
+    let own = sys::allowed_cpus();
+    if own == *cpus {
+        return f();
+    }
+    sys::set_cpus(cpus);
+    let _back = Back(own);
+    f()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_workers, pin_by_default, thread_limit_error, Deferred};

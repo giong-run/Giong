@@ -286,3 +286,80 @@ fn own_stdin_from_a_regular_file_is_read_from_its_position() {
         assert!(text.contains("<<FROM A FILE>>"), "{text}");
     });
 }
+
+/// Whether an io_uring runtime starts here: the check is made when a worker
+/// starts, not by `build`. Where CI says it must
+/// (`GIONG_TEST_EXPECT_DRIVER=io_uring`), not starting is a failure.
+fn io_uring_available() -> bool {
+    let res = giong::Builder::new()
+        .driver(giong::DriverKind::IoUring)
+        .block_on(async {});
+    if let Err(e) = &res {
+        assert_ne!(
+            std::env::var("GIONG_TEST_EXPECT_DRIVER").as_deref(),
+            Ok("io_uring"),
+            "io_uring must work here, but: {e}"
+        );
+    }
+    res.is_ok()
+}
+
+/// `Cpus_allowed_list` from a `status` file.
+fn cpu_list(status: &str) -> String {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// A child started from a pinned worker runs on every CPU of the process,
+/// not on the worker's one CPU, which it would inherit (#652); the worker
+/// stays pinned.
+#[test]
+fn child_processes_started_from_pinned_workers_run_on_every_cpu() {
+    let process = cpu_list(
+        &std::fs::read_to_string(format!("/proc/{0}/task/{0}/status", std::process::id())).unwrap(),
+    );
+    if !process.contains(['-', ',']) {
+        return;
+    }
+    for driver in [giong::DriverKind::Epoll, giong::DriverKind::IoUring] {
+        if driver == giong::DriverKind::IoUring && !io_uring_available() {
+            // io_uring blocked here (a container, seccomp, an old kernel):
+            // the epoll half still ran.
+            continue;
+        }
+        let started = giong::Builder::new()
+            .driver(driver)
+            .workers(2)
+            .pin_cores(true)
+            .build();
+        let Ok(rt) = started else { continue };
+        let process = process.clone();
+        rt.run(move |worker| {
+            let process = process.clone();
+            async move {
+                let own = cpu_list(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+                let out = giong::process::Command::new("sh")
+                    .args(["-c", "grep Cpus_allowed_list: /proc/self/status"])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                let child = cpu_list(&String::from_utf8(out.stdout).unwrap());
+                assert_eq!(child, process, "child of worker {worker}");
+                // A program that cannot be started leaves the worker as it
+                // was too.
+                assert!(giong::process::Command::new("/nonexistent/giong-652")
+                    .spawn()
+                    .is_err());
+                // The worker itself is back on its own CPU.
+                let after = cpu_list(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+                assert_eq!(after, own, "worker {worker} after starting a child");
+            }
+        })
+        .unwrap();
+    }
+}
