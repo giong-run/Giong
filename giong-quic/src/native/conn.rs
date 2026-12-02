@@ -450,6 +450,10 @@ pub struct Connection {
     path_only: Option<PathFrames>,
     /// The packet being handled is a 0-RTT one.
     rx_zero_rtt: bool,
+    /// Tests: the next this many packets go out with a reserved header bit
+    /// set, as a broken peer's would.
+    #[cfg(test)]
+    reserved_out: u32,
     /// Stream bytes written and not yet acknowledged or reset.
     buffered: u64,
     /// The application waits for room under `Config::send_buffer`.
@@ -686,6 +690,8 @@ impl Connection {
             prev_path: None,
             path_only: None,
             rx_zero_rtt: false,
+            #[cfg(test)]
+            reserved_out: 0,
             buffered: 0,
             room_wanted: false,
             stats: Stats::default(),
@@ -1196,17 +1202,20 @@ impl Connection {
         if matches!(self.state, State::Draining | State::Closed) {
             return;
         }
-        if self.state == State::Closing {
-            // The peer did not hear our CONNECTION_CLOSE: one more for each
-            // datagram it sends (RFC 9000, 10.2.1).
-            self.close_sent = false;
-        }
         if self.rx_from.is_none() || self.rx_from == self.remote {
             self.bytes_in += datagram.len() as u64;
         }
         self.rx_len = datagram.len();
         self.stats.received_datagrams += 1;
         self.stats.received_bytes += datagram.len() as u64;
+        if self.state == State::Closing {
+            // The peer did not hear our CONNECTION_CLOSE: one more for each
+            // datagram it sends, and nothing in it is read (RFC 9000,
+            // 10.2.1). Read, a handshake failed on one packet could still
+            // complete on the next.
+            self.close_sent = false;
+            return;
+        }
         let mut at = 0;
         while at < datagram.len() {
             let rest = &mut datagram[at..];
@@ -1552,6 +1561,16 @@ impl Connection {
             }
             return Ok(());
         };
+        // The reserved bits, read only now that both protections are off
+        // (RFC 9000, 17.2 and 17.3.1).
+        let reserved = if p.kind == Kind::Short { 0x18 } else { 0x0c };
+        if u.first & reserved != 0 {
+            return Err(TransportError::new(
+                code::PROTOCOL_VIOLATION,
+                0,
+                "reserved header bits set",
+            ));
+        }
         let pn = u.pn;
         self.opened += 1;
         self.rx_dcid = p.dcid;
@@ -3117,19 +3136,40 @@ impl Connection {
         if self.drain_deadline.is_none() {
             self.drain_deadline = Some(now + self.drain_time());
         }
-        let space = *SPACES
-            .iter()
-            .rev()
-            .find(|s| self.keys[sidx(**s)].is_some())?;
-        let room = out.len().min(self.config.max_datagram);
-        let pad = if self.side == Initiator::Client && space == SpaceId::Initial {
-            MIN_INITIAL.min(room)
+        // Before the handshake is confirmed the peer may not have the
+        // keys of our newest space yet: the close goes in every space we
+        // have keys for, coalesced, so that it can read one of them (RFC
+        // 9000, 10.2.3). After it, 1-RTT alone.
+        let spaces: Vec<SpaceId> = if self.confirmed {
+            vec![SpaceId::Data]
         } else {
-            0
+            SPACES
+                .into_iter()
+                .filter(|s| self.keys[sidx(*s)].is_some())
+                .collect()
         };
-        let (n, _) = self.build_packet(now, space, &mut out[..room], pad)?;
+        let room = out.len().min(self.config.max_datagram);
+        let mut w = 0;
+        for (k, &space) in spaces.iter().enumerate() {
+            // A client's datagram with an Initial in it is padded to the
+            // minimum (RFC 9000, 14.1), by its last packet.
+            let pad = if self.side == Initiator::Client
+                && spaces[0] == SpaceId::Initial
+                && k == spaces.len() - 1
+            {
+                MIN_INITIAL.min(room).saturating_sub(w)
+            } else {
+                0
+            };
+            if let Some((n, _)) = self.build_packet(now, space, &mut out[w..room], pad) {
+                w += n;
+            }
+        }
+        if w == 0 {
+            return None;
+        }
         self.close_sent = true;
-        Some(n)
+        Some(w)
     }
 
     /// Builds one packet of `space` at the front of `out`, at least
@@ -3312,6 +3352,12 @@ impl Connection {
             )?
         };
         debug_assert_eq!(h, header_len);
+        #[cfg(test)]
+        if self.reserved_out > 0 {
+            self.reserved_out -= 1;
+            // Reserved in long headers (0x0c) and short ones (0x18) alike.
+            out[0] |= 0x08;
+        }
         let total = w + tag;
         let keys = if zero {
             self.zero_rtt.as_ref()?
@@ -5284,5 +5330,93 @@ mod tests {
         p.client.on_timeout(t);
         assert!(p.client.is_closed());
         assert!(events(&mut p.client).contains(&Event::Closed(Closed::Idle)));
+    }
+
+    fn closed_with(c: &mut Connection, want: u64) -> bool {
+        events(c)
+            .into_iter()
+            .any(|e| matches!(e, Event::Closed(Closed::Local { code, .. }) if code == want))
+    }
+
+    #[test]
+    fn reserved_header_bits_are_a_protocol_violation() {
+        // In a short header, once the connection is up.
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"x")));
+        p.client.reserved_out = 1;
+        let mut buf = vec![0; 65536];
+        let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+        p.server.handle(p.now, &mut buf[..n]);
+        assert!(closed_with(&mut p.server, code::PROTOCOL_VIOLATION));
+        // In long headers, during the handshake: the client's answer to
+        // the server's first flight.
+        let mut p = pair(Config::default());
+        p.client.reserved_out = u32::MAX;
+        p.run(|_, _| {});
+        assert!(!p.server.is_established());
+        assert!(closed_with(&mut p.server, code::PROTOCOL_VIOLATION));
+    }
+
+    #[test]
+    fn a_failed_handshake_does_not_complete_on_a_later_packet() {
+        // The server fails after its first flight; the client's Finished
+        // that comes next is not read (h3spec: CRYPTO in 0-RTT got a TLS
+        // alert from a handshake that went on after the violation).
+        let mut p = pair(Config::default());
+        let mut buf = vec![0; 65536];
+        while !p.client.is_established() {
+            let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+            p.client.handle(p.now, &mut buf[..n]);
+        }
+        p.server
+            .fail(TransportError::new(code::PROTOCOL_VIOLATION, 0, "test"));
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            p.server.handle(p.now, &mut buf[..n]);
+        }
+        assert!(!p.server.is_established());
+        assert!(!events(&mut p.server).contains(&Event::Connected));
+    }
+
+    #[test]
+    fn a_close_during_the_handshake_goes_in_every_space() {
+        // The server fails on the client's first datagram: it has 1-RTT
+        // keys the client does not, so the close must also go in Initial
+        // and Handshake packets the client can read.
+        let mut p = pair(Config::default());
+        p.server
+            .fail(TransportError::new(code::PROTOCOL_VIOLATION, 0, "test"));
+        let mut buf = vec![0; 65536];
+        let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+        assert!(p.server.poll_transmit(p.now, &mut buf[n..]).is_none());
+        let kinds: Vec<Kind> = {
+            let mut at = 0;
+            let mut v = Vec::new();
+            while at < n {
+                let h = packet::parse(&buf[at..n], 8).unwrap();
+                v.push(h.kind);
+                if h.kind == Kind::Short {
+                    break;
+                }
+                at += h.len;
+            }
+            v
+        };
+        assert_eq!(kinds, [Kind::Initial, Kind::Handshake, Kind::Short]);
+        p.client.handle(p.now, &mut buf[..n]);
+        assert!(events(&mut p.client).iter().any(|e| matches!(
+            e,
+            Event::Closed(Closed::Peer {
+                code: code::PROTOCOL_VIOLATION,
+                ..
+            })
+        )));
+        // Once the handshake is confirmed, 1-RTT alone.
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        p.server.close(p.now, 7, "bye");
+        let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+        assert_eq!(packet::parse(&buf[..n], 8).unwrap().kind, Kind::Short);
     }
 }
