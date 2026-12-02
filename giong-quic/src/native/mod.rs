@@ -2,19 +2,31 @@
 //! progress: see DESIGN.md. Crypto and the TLS 1.3 handshake stay with
 //! rustls (and ring); this module owns packets, frames, loss recovery,
 //! congestion control and the connection state machine.
+//!
+//! The connection engine (frames to `conn`) compiles only with the
+//! `unstable-native-quic` feature, off by default; `cid`, `hello`,
+//! `packet` and `varint` also serve the quinn-proto engine today.
 
+#[cfg(feature = "unstable-native-quic")]
 pub mod assemble;
 pub mod cid;
+#[cfg(feature = "unstable-native-quic")]
 pub mod conn;
+#[cfg(feature = "unstable-native-quic")]
 pub mod frame;
 pub mod hello;
 pub mod packet;
+#[cfg(feature = "unstable-native-quic")]
 pub mod params;
+#[cfg(feature = "unstable-native-quic")]
 pub mod ranges;
+#[cfg(feature = "unstable-native-quic")]
 pub mod space;
+#[cfg(feature = "unstable-native-quic")]
 pub mod stream;
+#[cfg(feature = "unstable-native-quic")]
 pub mod tls;
 pub mod varint;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "unstable-native-quic"))]
 mod interop;

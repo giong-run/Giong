@@ -26,6 +26,11 @@ default = []
 # of its own). Outside the semver promise: these follow the rustls version
 # giong-quic uses, which a minor release may raise (see docs/STABILITY.md).
 unstable-rustls = []
+# The native engine's connection state machine (`native::conn` and what it
+# builds on), work in progress and not behind the public API yet, which
+# still runs on quinn-proto. Off by default, outside the semver promise; it
+# exists so that its tests, fuzz targets and interop runs build it.
+unstable-native-quic = []
 
 [dependencies]
 giong = { path = "..", version = "1.6.7", features = ["unstable-udp-offload"] }

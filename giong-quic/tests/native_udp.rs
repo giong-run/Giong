@@ -6,6 +6,8 @@
 //! kept small enough that a burst never overflows a socket's receive
 //! buffer on loopback.
 
+#![cfg(feature = "unstable-native-quic")]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
