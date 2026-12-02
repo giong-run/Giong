@@ -44,7 +44,9 @@ impl Assembler {
 
     /// The highest offset received plus one (0 if nothing came).
     pub fn received_end(&self) -> u64 {
-        self.received.max().map_or(self.read, |m| (m + 1).max(self.read))
+        self.received
+            .max()
+            .map_or(self.read, |m| (m + 1).max(self.read))
     }
 
     /// Bytes buffered and not yet read.
