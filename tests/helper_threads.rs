@@ -39,6 +39,9 @@ fn helper_threads_started_from_pinned_workers_run_on_every_cpu() {
     let file = dir.join("f");
     std::fs::write(&file, b"x").unwrap();
     for driver in [giong::DriverKind::Epoll, giong::DriverKind::IoUring] {
+        if driver == giong::DriverKind::IoUring && !io_uring_available() {
+            continue;
+        }
         let file = file.clone();
         let started = giong::Builder::new()
             .driver(driver)
@@ -66,7 +69,12 @@ fn helper_threads_started_from_pinned_workers_run_on_every_cpu() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     for (name, cpus) in threads() {
-        if name.starts_with("giong-") {
+        // Workers (`giong-0`, `giong-1`) are pinned on purpose, and a joined
+        // one can linger in /proc/self/task for a moment after its exit.
+        let worker = name
+            .strip_prefix("giong-")
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        if name.starts_with("giong-") && !worker {
             assert_eq!(cpus, process, "thread {name}");
         }
     }
@@ -76,4 +84,20 @@ fn helper_threads_started_from_pinned_workers_run_on_every_cpu() {
 fn process_cpus() -> String {
     let pid = std::process::id();
     cpus(&std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/status")).unwrap())
+}
+
+/// Whether io_uring works here (seccomp in docker, old kernels), unless the
+/// job says it must.
+fn io_uring_available() -> bool {
+    let res = giong::Builder::new()
+        .driver(giong::DriverKind::IoUring)
+        .block_on(async {});
+    if let Err(e) = &res {
+        assert_ne!(
+            std::env::var("GIONG_TEST_EXPECT_DRIVER").as_deref(),
+            Ok("io_uring"),
+            "io_uring must work here, but: {e}"
+        );
+    }
+    res.is_ok()
 }
