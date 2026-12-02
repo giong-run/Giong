@@ -1,0 +1,310 @@
+//! The native connection between two of our endpoints, with a hostile
+//! network and a hostile peer in between: datagrams dropped, reordered,
+//! duplicated, corrupted or made up, frames of the fuzzer's choosing handed
+//! in as if they came in authenticated packets (`Connection::fuzz_frames`,
+//! past the AEAD a fuzzer cannot forge), the clock moved, and the
+//! application opening, writing, reading, resetting, stopping and closing.
+//! Never panic, never loop, and never send a datagram larger than allowed.
+//!
+//! The first byte picks whether the handshake completes cleanly before the
+//! fuzzer's operations (bit 0) or the operations start from the client's
+//! first flight; every later byte is an operation, some followed by their
+//! arguments.
+#![no_main]
+
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use giong_quic::native::cid::ConnectionId;
+use giong_quic::native::conn::{Config, Connection, MIN_INITIAL};
+use giong_quic::native::space::SpaceId;
+use giong_quic::native::stream::{Dir, StreamId};
+use giong_quic::rustls;
+use libfuzzer_sys::fuzz_target;
+
+/// A self-signed certificate for `localhost`, valid until 2126, made for
+/// this target only (the key protects nothing).
+const CERT: &[u8] = include_bytes!("../certs/localhost.der");
+const KEY: &[u8] = include_bytes!("../certs/localhost.key.der");
+
+/// At most this many datagrams wait in each direction.
+const QUEUE: usize = 256;
+
+fn configs() -> &'static (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    static CONFIGS: OnceLock<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)> =
+        OnceLock::new();
+    CONFIGS.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = rustls::pki_types::CertificateDer::from(CERT.to_vec());
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(KEY.to_vec());
+        let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.into())
+            .unwrap();
+        server.alpn_protocols = vec![b"giong".to_vec()];
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"giong".to_vec()];
+        (Arc::new(server), Arc::new(client))
+    })
+}
+
+fn config() -> Config {
+    Config {
+        stream_window: 16 * 1024,
+        conn_window: 64 * 1024,
+        max_streams_bidi: 4,
+        max_streams_uni: 4,
+        ..Config::default()
+    }
+}
+
+struct Ops<'a>(&'a [u8]);
+
+impl Ops<'_> {
+    fn byte(&mut self) -> u8 {
+        let (&b, rest) = self.0.split_first().unwrap_or((&0, &[]));
+        self.0 = rest;
+        b
+    }
+
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes([self.byte(), self.byte()])
+    }
+
+    fn bytes(&mut self, n: usize) -> &[u8] {
+        let n = n.min(self.0.len());
+        let (b, rest) = self.0.split_at(n);
+        self.0 = rest;
+        b
+    }
+}
+
+struct End {
+    c: Connection,
+    /// Datagrams on their way to this end.
+    inbox: VecDeque<Vec<u8>>,
+    /// Streams this end opened or accepted.
+    streams: Vec<StreamId>,
+}
+
+struct Net {
+    ends: [End; 2],
+    now: Instant,
+}
+
+impl Net {
+    /// Everything each end has to send now, into the other's inbox.
+    fn pump(&mut self) {
+        let mut buf = [0; 1500];
+        for i in 0..2 {
+            for _ in 0..QUEUE {
+                let Some(n) = self.ends[i].c.poll_transmit(self.now, &mut buf) else {
+                    break;
+                };
+                assert!(n <= MIN_INITIAL, "a datagram of {n} bytes");
+                let inbox = &mut self.ends[1 - i].inbox;
+                if inbox.len() < QUEUE {
+                    inbox.push_back(buf[..n].to_vec());
+                }
+            }
+        }
+    }
+
+    fn deliver(&mut self, i: usize) {
+        if let Some(mut d) = self.ends[i].inbox.pop_front() {
+            self.ends[i].c.handle(self.now, &mut d);
+        }
+    }
+
+    fn advance(&mut self, by: Duration) {
+        self.now += by;
+        for e in &mut self.ends {
+            if e.c.next_timeout().is_some_and(|t| t <= self.now) {
+                e.c.on_timeout(self.now);
+            }
+        }
+    }
+
+    /// Delivers until both inboxes stay empty, for at most `rounds`.
+    fn settle(&mut self, rounds: usize) {
+        for _ in 0..rounds {
+            self.pump();
+            if self.ends.iter().all(|e| e.inbox.is_empty()) {
+                return;
+            }
+            while !self.ends[0].inbox.is_empty() || !self.ends[1].inbox.is_empty() {
+                self.deliver(0);
+                self.deliver(1);
+            }
+        }
+    }
+
+    fn app(&mut self, i: usize, ops: &mut Ops) {
+        let e = &mut self.ends[i];
+        while let Some(id) = e.c.accept_stream() {
+            e.streams.push(id);
+        }
+        let op = ops.byte();
+        let pick = usize::from(ops.byte());
+        let id = (!e.streams.is_empty()).then(|| e.streams[pick % e.streams.len()]);
+        match op % 8 {
+            0 => {
+                let dir = if pick & 1 == 0 { Dir::Bi } else { Dir::Uni };
+                if let Some(id) = e.c.open(dir) {
+                    e.streams.push(id);
+                }
+            }
+            1 => {
+                if let Some(id) = id {
+                    let n = usize::from(ops.u16());
+                    e.c.write(id, Bytes::from(vec![op; n]));
+                }
+            }
+            2 => {
+                if let Some(id) = id {
+                    e.c.finish(id);
+                }
+            }
+            3 => {
+                if let Some(id) = id {
+                    e.c.read(id, |_| {});
+                    let _ = e.c.is_finished(id);
+                }
+            }
+            4 => {
+                if let Some(id) = id {
+                    e.c.reset(id, u64::from(ops.byte()));
+                }
+            }
+            5 => {
+                if let Some(id) = id {
+                    e.c.stop(id, u64::from(ops.byte()));
+                }
+            }
+            6 => {
+                if let Some(id) = id {
+                    let _ = e.c.send_credit(id);
+                }
+            }
+            _ => e.c.close(self.now, u64::from(ops.byte()), "fuzz"),
+        }
+        while e.c.poll_event().is_some() {}
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let (sc, cc) = configs();
+    let mut ops = Ops(data);
+    let mode = ops.byte();
+    let now = Instant::now();
+    // The client's first Initial goes to [7; 8] from [1; 8]: the server
+    // takes those as a listener would from the datagram.
+    let client = Connection::connect(
+        cc.clone(),
+        config(),
+        "localhost".try_into().unwrap(),
+        ConnectionId::new(&[1; 8]).unwrap(),
+        ConnectionId::new(&[7; 8]).unwrap(),
+        now,
+    )
+    .unwrap();
+    let server = Connection::accept(
+        sc.clone(),
+        config(),
+        ConnectionId::new(&[2; 8]).unwrap(),
+        ConnectionId::new(&[7; 8]).unwrap(),
+        ConnectionId::new(&[1; 8]).unwrap(),
+        now,
+    )
+    .unwrap();
+    let end = |c| End {
+        c,
+        inbox: VecDeque::new(),
+        streams: Vec::new(),
+    };
+    let mut net = Net {
+        ends: [end(client), end(server)],
+        now,
+    };
+    if mode & 1 == 1 {
+        net.settle(32);
+        assert!(net.ends[0].c.is_established() && net.ends[1].c.is_established());
+    }
+    let mut steps = 0;
+    while !ops.0.is_empty() && steps < 4096 {
+        steps += 1;
+        let op = ops.byte();
+        // Bit 7 picks the end: 0 the client, 1 the server.
+        let i = usize::from(op >> 7);
+        match op & 0x7f {
+            0..=31 => net.deliver(i),
+            32..=39 => {
+                net.ends[i].inbox.pop_front();
+            }
+            40..=47 => {
+                // Duplicated.
+                if let Some(d) = net.ends[i].inbox.front().cloned() {
+                    net.ends[i].inbox.push_back(d);
+                }
+            }
+            48..=55 => {
+                // Reordered: the next datagram goes to the back.
+                if let Some(d) = net.ends[i].inbox.pop_front() {
+                    net.ends[i].inbox.push_back(d);
+                }
+            }
+            56..=63 => {
+                // Corrupted on the way.
+                let at = usize::from(ops.u16());
+                let x = ops.byte() | 1;
+                if let Some(mut d) = net.ends[i].inbox.pop_front() {
+                    let n = d.len();
+                    d[at % n] ^= x;
+                    net.ends[i].c.handle(net.now, &mut d);
+                }
+            }
+            64..=71 => {
+                // Made up whole.
+                let n = usize::from(ops.u16() % 1500);
+                let mut d = ops.bytes(n).to_vec();
+                net.ends[i].c.handle(net.now, &mut d);
+            }
+            72..=95 => {
+                // Frames of a hostile peer, in an authenticated packet.
+                let space = match ops.byte() % 8 {
+                    0 => SpaceId::Initial,
+                    1 => SpaceId::Handshake,
+                    _ => SpaceId::Data,
+                };
+                let pn = u64::from(ops.u16());
+                let n = usize::from(ops.byte()) * 4;
+                let payload = ops.bytes(n).to_vec();
+                net.ends[i].c.fuzz_frames(net.now, space, pn, &payload);
+            }
+            96..=103 => {
+                let ms = u64::from(ops.byte()) * u64::from(ops.byte() % 64 + 1);
+                net.advance(Duration::from_millis(ms));
+            }
+            _ => net.app(i, &mut ops),
+        }
+        net.pump();
+    }
+    // Whatever state the operations left: the network turns honest and the
+    // clock runs on, until both ends close or idle out.
+    for _ in 0..64 {
+        net.settle(16);
+        net.advance(Duration::from_millis(500));
+    }
+    net.advance(Duration::from_secs(120));
+    net.settle(16);
+});

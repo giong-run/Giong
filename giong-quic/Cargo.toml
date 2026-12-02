@@ -57,3 +57,6 @@ required-features = ["unstable-rustls"]
 [[test]]
 name = "route"
 required-features = ["unstable-rustls"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

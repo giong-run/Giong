@@ -147,6 +147,7 @@ dependencies = [
 name = "giong-quic-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "giong-quic",
  "libfuzzer-sys",
  "quinn-proto",

@@ -431,6 +431,30 @@ impl Connection {
         }
     }
 
+    /// Fuzzing only: `payload` as the frames of an authenticated packet of
+    /// `space` (packet number `pn`), so that a fuzz target reaches the frame
+    /// handling past the AEAD it cannot forge. A space without keys (not
+    /// there yet, or discarded) takes nothing, as `handle` would.
+    #[cfg(fuzzing)]
+    #[doc(hidden)]
+    pub fn fuzz_frames(&mut self, now: Instant, space: SpaceId, pn: u64, payload: &[u8]) {
+        let i = sidx(space);
+        if self.keys[i].is_none() || matches!(self.state, State::Draining | State::Closed) {
+            return;
+        }
+        if self.spaces[i].is_duplicate(pn) {
+            return;
+        }
+        let kind = match space {
+            SpaceId::Initial => Kind::Initial,
+            SpaceId::Handshake => Kind::Handshake,
+            SpaceId::Data => Kind::Short,
+        };
+        if let Err(e) = self.handle_payload(now, space, kind, pn, payload) {
+            self.fail(e);
+        }
+    }
+
     fn parse(buf: &[u8], cid_len: usize) -> Option<Parsed> {
         let h = packet::parse(buf, cid_len).ok()?;
         Some(Parsed {
@@ -525,7 +549,19 @@ impl Connection {
             self.discard(SpaceId::Initial);
         }
         self.idle_deadline = now + self.idle_timeout();
-        let payload = &buf[payload];
+        self.handle_payload(now, space, p.kind, pn, &buf[payload])
+    }
+
+    /// The frames of an authenticated packet, `pn` in `space`.
+    fn handle_payload(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        kind: Kind,
+        pn: u64,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let i = sidx(space);
         if payload.is_empty() {
             return Err(TransportError::new(
                 code::PROTOCOL_VIOLATION,
@@ -537,7 +573,7 @@ impl Connection {
         for f in frame::frames(payload) {
             let f =
                 f.map_err(|e| TransportError::new(e.code(), e.frame_type, e.reason.as_str()))?;
-            if !f.allowed_in(p.kind) {
+            if !f.allowed_in(kind) {
                 return Err(TransportError::new(
                     code::PROTOCOL_VIOLATION,
                     f.ty(),
@@ -583,8 +619,12 @@ impl Connection {
             }
             Frame::Stream(s) => {
                 let id = StreamId(s.id);
-                self.recv_stream(id, t)?;
-                let st = self.streams.get_mut(&id).expect("opened above");
+                if !self.recv_stream(id, t)? {
+                    return Ok(());
+                }
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
                 let Some(recv) = st.recv.as_mut() else {
                     return Err(TransportError::new(
                         code::STREAM_STATE_ERROR,
@@ -602,8 +642,12 @@ impl Connection {
                 final_size,
             } => {
                 let id = StreamId(id);
-                self.recv_stream(id, t)?;
-                let st = self.streams.get_mut(&id).expect("opened above");
+                if !self.recv_stream(id, t)? {
+                    return Ok(());
+                }
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
                 let Some(recv) = st.recv.as_mut() else {
                     return Err(TransportError::new(
                         code::STREAM_STATE_ERROR,
@@ -617,7 +661,9 @@ impl Connection {
             }
             Frame::StopSending { id, error } => {
                 let id = StreamId(id);
-                self.send_stream_frame(id, t)?;
+                if !self.send_stream_frame(id, t)? {
+                    return Ok(());
+                }
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
                     send.stop_requested = Some(error);
                     if send.reset.is_none() {
@@ -632,7 +678,9 @@ impl Connection {
             }
             Frame::MaxStreamData { id, max } => {
                 let id = StreamId(id);
-                self.send_stream_frame(id, t)?;
+                if !self.send_stream_frame(id, t)? {
+                    return Ok(());
+                }
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
                     send.on_max_data(max);
                     self.events.push_back(Event::Writable(id));
@@ -820,11 +868,12 @@ impl Connection {
         Duration::from_millis(3 * 999)
     }
 
-    /// Makes sure a stream the peer sent on exists: opens peer streams (and
-    /// every lower one), refuses frames for streams of ours never opened.
-    fn recv_stream(&mut self, id: StreamId, t: u64) -> Result<(), TransportError> {
+    /// Checks that a frame may name stream `id`, opening the peer's streams
+    /// up to it. `Ok(false)`: the stream was closed and dropped, so the frame
+    /// is late (a retransmission) and changes nothing.
+    fn known_stream(&mut self, id: StreamId, t: u64) -> Result<bool, TransportError> {
         if self.streams.contains_key(&id) {
-            return Ok(());
+            return Ok(true);
         }
         if id.initiator() == self.side {
             // One of ours: not opened yet, or already closed and dropped.
@@ -840,14 +889,28 @@ impl Connection {
                     "stream not opened",
                 ));
             }
-            return Ok(());
+            return Ok(false);
         }
-        self.open_remote(id, t)
+        self.open_remote(id, t)?;
+        Ok(self.streams.contains_key(&id))
+    }
+
+    /// Same for frames about the peer's sending half (STREAM,
+    /// RESET_STREAM), which our unidirectional streams do not have.
+    fn recv_stream(&mut self, id: StreamId, t: u64) -> Result<bool, TransportError> {
+        if id.initiator() == self.side && id.dir() == Dir::Uni {
+            return Err(TransportError::new(
+                code::STREAM_STATE_ERROR,
+                t,
+                "send-only stream",
+            ));
+        }
+        self.known_stream(id, t)
     }
 
     /// Same for frames about our sending half (MAX_STREAM_DATA,
     /// STOP_SENDING).
-    fn send_stream_frame(&mut self, id: StreamId, t: u64) -> Result<(), TransportError> {
+    fn send_stream_frame(&mut self, id: StreamId, t: u64) -> Result<bool, TransportError> {
         if id.initiator() != self.side && id.dir() == Dir::Uni {
             return Err(TransportError::new(
                 code::STREAM_STATE_ERROR,
@@ -855,7 +918,7 @@ impl Connection {
                 "receive-only stream",
             ));
         }
-        self.recv_stream(id, t)
+        self.known_stream(id, t)
     }
 
     fn open_remote(&mut self, id: StreamId, t: u64) -> Result<(), TransportError> {
@@ -1722,6 +1785,61 @@ mod tests {
         assert_eq!(opened, 40, "MAX_STREAMS should have let all 40 open");
         assert!(p.client.streams.is_empty(), "{:?}", p.client.streams.keys());
         let _ = done;
+    }
+
+    /// Found by the `conn` fuzz target: a peer's late STREAM or
+    /// RESET_STREAM (a retransmission) for a stream already closed and
+    /// dropped is ignored, where it used to panic.
+    #[test]
+    fn late_frames_for_a_dropped_stream_change_nothing() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from_static(b"ping"));
+        p.client.finish(id);
+        let mut echoed = false;
+        let mut back = Vec::new();
+        p.run(|c, s| {
+            while s.accept_stream().is_some() {}
+            let mut got = Vec::new();
+            s.read(id, |b| got.extend_from_slice(b));
+            if !echoed && s.is_finished(id) {
+                s.write(id, Bytes::from_static(b"pong"));
+                s.finish(id);
+                echoed = true;
+            }
+            c.read(id, |b| back.extend_from_slice(b));
+        });
+        assert_eq!(back, b"pong");
+        assert!(!p.server.streams.contains_key(&id), "server kept stream 0");
+        let frames = [
+            Frame::Stream(frame::Stream {
+                id: id.0,
+                offset: 0,
+                data: b"ping",
+                fin: true,
+            }),
+            Frame::ResetStream {
+                id: id.0,
+                error: 1,
+                final_size: 4,
+            },
+            Frame::StopSending { id: id.0, error: 1 },
+            Frame::MaxStreamData {
+                id: id.0,
+                max: 1 << 20,
+            },
+        ];
+        for (pn, f) in frames.iter().enumerate() {
+            let mut buf = [0; 64];
+            let n = f.encode(&mut buf).unwrap();
+            let pn = 1_000 + pn as u64;
+            p.server
+                .handle_payload(p.now, SpaceId::Data, Kind::Short, pn, &buf[..n])
+                .unwrap();
+        }
+        assert!(!p.server.is_closed());
+        assert!(!p.server.streams.contains_key(&id));
     }
 
     #[test]
