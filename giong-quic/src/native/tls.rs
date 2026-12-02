@@ -302,6 +302,14 @@ impl Handshake {
         }
     }
 
+    /// Client: whether the server accepted the early data.
+    pub fn early_data_accepted(&self) -> bool {
+        match &self.conn {
+            quic::Connection::Client(c) => c.is_early_data_accepted(),
+            quic::Connection::Server(_) => false,
+        }
+    }
+
     /// 0-RTT keys, when rustls has them (a client resuming with early data,
     /// a server that accepted it).
     pub fn zero_rtt_keys(&self) -> Option<DirectionalKeys> {

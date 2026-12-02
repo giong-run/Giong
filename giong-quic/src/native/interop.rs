@@ -527,6 +527,113 @@ fn echo_with_quinn(ours: &mut Connection, quinn: &mut Quinn, now: &mut Instant) 
     assert!(back == msg);
 }
 
+/// Configurations for early data.
+fn early_configs() -> (rustls::ServerConfig, Arc<rustls::ClientConfig>) {
+    let (sc, cc) = configs();
+    let mut sc = (*sc).clone();
+    sc.max_early_data_size = u32::MAX;
+    let mut cc = (*cc).clone();
+    cc.enable_early_data = true;
+    (sc, Arc::new(cc))
+}
+
+#[test]
+fn our_client_sends_early_data_to_quinn() {
+    let (sc, cc) = early_configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 21);
+    let connect = |now| {
+        Connection::connect(
+            cc.clone(),
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap()
+    };
+    // The first connection leaves a ticket.
+    let mut ours = connect(now);
+    assert!(!ours.has_0rtt());
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    // The second sends its request in 0-RTT.
+    let mut quinn = Quinn::server(&sc, 22);
+    let mut ours = connect(now);
+    assert!(ours.has_0rtt());
+    let id = ours.open(Dir::Bi).unwrap();
+    ours.write(id, Bytes::from_static(b"early request"));
+    ours.finish(id);
+    let mut back = Vec::new();
+    // Whether quinn was still in its handshake when the stream came.
+    let mut early_at_quinn = None;
+    run(&mut ours, &mut quinn, &mut now, |o, q| {
+        q.echo();
+        if early_at_quinn.is_none() && !q.read.is_empty() {
+            early_at_quinn = Some(q.c().is_handshaking());
+        }
+        q.pending();
+        o.read(id, |b| back.extend_from_slice(b));
+    });
+    assert!(ours.accepted_0rtt());
+    assert_eq!(early_at_quinn, Some(true), "quinn took the stream in 0-RTT");
+    assert_eq!(back, b"early request");
+}
+
+#[test]
+fn a_quinn_client_sends_early_data_to_us() {
+    let (sc, cc) = early_configs();
+    let sc = Arc::new(sc);
+    let accept = |quinn: &mut Quinn, now| {
+        let first = quinn.transmit(now);
+        let h = packet::parse(&first[0], 8).unwrap();
+        let mut ours = Connection::accept(
+            sc.clone(),
+            Config::default(),
+            cid(2),
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+            now,
+        )
+        .unwrap();
+        for mut d in first {
+            ours.handle(now, &mut d);
+        }
+        ours
+    };
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 23);
+    let mut ours = accept(&mut quinn, now);
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    // Again: quinn opens a stream before its first flight.
+    let mut quinn = Quinn::client(&cc, now, 24);
+    let c = quinn.c();
+    assert!(c.has_0rtt(), "quinn resumes with early data");
+    let qid = c.streams().open(qp::Dir::Bi).unwrap();
+    c.send_stream(qid).write(b"early hello").unwrap();
+    c.send_stream(qid).finish().unwrap();
+    let mut ours = accept(&mut quinn, now);
+    assert!(ours.has_0rtt());
+    // The first flight brought the stream; answered at once.
+    let id = StreamId(0);
+    let mut got = Vec::new();
+    let mut answered = false;
+    run(&mut ours, &mut quinn, &mut now, |o, _| {
+        while o.accept_stream().is_some() {}
+        o.read(id, |b| got.extend_from_slice(b));
+        if !answered && o.is_finished(id) {
+            o.write(id, Bytes::from_static(b"hi"));
+            o.finish(id);
+            answered = true;
+        }
+    });
+    assert_eq!(got, b"early hello");
+    assert!(answered);
+    assert!(quinn.c().accepted_0rtt());
+}
+
 #[test]
 fn echoes_with_quinn_survive_loss() {
     for every in [10, 7] {

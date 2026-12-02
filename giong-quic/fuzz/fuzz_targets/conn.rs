@@ -51,6 +51,8 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
         .with_single_cert(vec![cert.clone()], key.into())
         .unwrap();
     server.alpn_protocols = vec![b"giong".to_vec()];
+    // A warm-up connection's ticket lets the next one send 0-RTT data.
+    server.max_early_data_size = u32::MAX;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut client = rustls::ClientConfig::builder_with_provider(provider)
@@ -59,6 +61,7 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     client.alpn_protocols = vec![b"giong".to_vec()];
+    client.enable_early_data = true;
     (Arc::new(server), Arc::new(client))
 }
 

@@ -3,12 +3,12 @@
 //! time is passed in. The endpoint (one per worker) owns the socket and
 //! routes datagrams to connections by connection ID.
 //!
-//! Milestones 2 and 3 of the own-engine plan: the handshake, the three
-//! packet number spaces, ACKs, streams and flow control, closing, then loss
+//! Milestones 2 to 4 of the own-engine plan: the handshake, the three
+//! packet number spaces, ACKs, streams and flow control, closing; loss
 //! recovery and congestion control (RFC 9002, `super::recovery`): lost
 //! frames go again with current values, probe timeouts, CUBIC or NewReno,
-//! pacing, path MTU discovery, ECN; our own key updates and Retry.
-//! Resumption's 0-RTT (milestone 4) and migration (milestone 5) come next.
+//! pacing, path MTU discovery, ECN; then our own key updates, Retry,
+//! version negotiation and 0-RTT. Migration (milestone 5) comes next.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rustls::quic::{self as rq, Keys, Secrets};
+use rustls::quic::{self as rq, DirectionalKeys, Keys, Secrets};
 
 use super::cid::ConnectionId;
 use super::frame::{self, code, ty, Close, Frame};
@@ -120,6 +120,10 @@ pub enum Event {
     Writable(StreamId),
     /// The connection is over; nothing more will be sent.
     Closed(Closed),
+    /// Client: the server refused the early data. Every stream opened
+    /// before the handshake ended is gone, stream numbers start again, and
+    /// what was written on them has to be written again (RFC 9000, 7.4.1).
+    ZeroRttRejected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +241,17 @@ pub struct Connection {
     aead_limits: (u64, u64),
     auth_failures: u64,
     discarded: [bool; 3],
+    /// 0-RTT (RFC 9001, 4.6): a client resuming with early data seals with
+    /// these keys until 1-RTT keys come; a server that took the early data
+    /// opens with them until the first 1-RTT packet.
+    zero_rtt: Option<DirectionalKeys>,
+    /// Client: it offered early data; server: it took it.
+    early: bool,
+    /// Client: the server accepted the early data.
+    early_accepted: bool,
+    /// Client: the server's limits remembered from the last connection,
+    /// which early data keeps within (RFC 9000, 7.4.1).
+    remembered: Option<TransportParams>,
     local_cid: ConnectionId,
     remote_cid: ConnectionId,
     /// The Destination Connection ID of the client's first Initial.
@@ -399,6 +414,10 @@ impl Connection {
             aead_limits: (1 << 23, 1 << 52),
             auth_failures: 0,
             discarded: [false; 3],
+            zero_rtt: None,
+            early: false,
+            early_accepted: false,
+            remembered: None,
             local_cid,
             remote_cid,
             original_dcid,
@@ -462,7 +481,7 @@ impl Connection {
     ) -> Result<Connection, TransportError> {
         let params = Self::local_params(&config, &local_cid);
         let hs = Handshake::client(tls, rq::Version::V1, server_name, &params)?;
-        Ok(Self::new(
+        let mut c = Self::new(
             Initiator::Client,
             config,
             hs,
@@ -471,7 +490,31 @@ impl Connection {
             initial_dcid,
             initial_dcid,
             now,
-        ))
+        );
+        // Resuming with early data: rustls has 0-RTT keys and the server's
+        // limits from the last connection, which the early data keeps to
+        // (RFC 9000, 7.4.1).
+        if let (Some(keys), Some(Ok(remembered))) = (c.hs.zero_rtt_keys(), c.hs.peer_params()) {
+            c.flow.on_max_data(remembered.initial_max_data);
+            c.bidi.on_max_streams(remembered.initial_max_streams_bidi);
+            c.uni.on_max_streams(remembered.initial_max_streams_uni);
+            c.remembered = Some(remembered);
+            c.zero_rtt = Some(keys);
+            c.early = true;
+        }
+        Ok(c)
+    }
+
+    /// Client: whether it is sending early data (0-RTT), so streams open
+    /// before the handshake ends. Server: whether it took the client's.
+    pub fn has_0rtt(&self) -> bool {
+        self.early
+    }
+
+    /// Client: whether the server accepted the early data (known once the
+    /// handshake completes).
+    pub fn accepted_0rtt(&self) -> bool {
+        self.early_accepted
     }
 
     /// A server connection for a client's first Initial packet, whose
@@ -721,6 +764,7 @@ impl Connection {
             Kind::Initial => SpaceId::Initial,
             Kind::Handshake => SpaceId::Handshake,
             Kind::Short => SpaceId::Data,
+            Kind::ZeroRtt if self.side == Initiator::Server => SpaceId::Data,
             Kind::Retry => {
                 self.on_retry(buf, p);
                 return Ok(());
@@ -729,20 +773,33 @@ impl Connection {
                 self.on_version_negotiation(buf, p);
                 return Ok(());
             }
-            // 0-RTT: milestone 4.
             _ => return Ok(()),
         };
+        let zero = p.kind == Kind::ZeroRtt;
         if p.dcid != self.local_cid
             && !(self.side == Initiator::Server
-                && space == SpaceId::Initial
+                && (space == SpaceId::Initial || zero)
                 && p.dcid == self.original_dcid)
         {
             return Ok(());
         }
         let i = sidx(space);
-        let Some(keys) = &self.keys[i] else {
-            // Keys not there yet (a reordered Handshake packet) or gone.
-            return Ok(());
+        let (hp, current): (
+            &dyn rustls::quic::HeaderProtectionKey,
+            &dyn rustls::quic::PacketKey,
+        ) = if zero {
+            // Early data the server took; none once it is over.
+            let Some(z) = &self.zero_rtt else {
+                return Ok(());
+            };
+            (z.header.as_ref(), z.packet.as_ref())
+        } else {
+            let Some(keys) = &self.keys[i] else {
+                // Keys not there yet (a reordered Handshake packet) or
+                // gone.
+                return Ok(());
+            };
+            (keys.remote.header.as_ref(), keys.remote.packet.as_ref())
         };
         let header = packet::Header {
             kind: p.kind,
@@ -754,7 +811,7 @@ impl Connection {
             len: p.len,
         };
         let largest = self.spaces[i].largest_received();
-        let Ok(u) = packet::unprotect(buf, &header, keys.remote.header.as_ref(), largest) else {
+        let Ok(u) = packet::unprotect(buf, &header, hp, largest) else {
             return Ok(());
         };
         // 1-RTT packets pick their key by the key phase bit (RFC 9001, 6):
@@ -770,9 +827,9 @@ impl Connection {
             Some(first) => u.pn > first,
             None => self.prev_remote.is_none(),
         };
-        let key: &dyn rustls::quic::PacketKey = if space != SpaceId::Data || phase == self.key_phase
+        let key: &dyn rustls::quic::PacketKey = if p.kind != Kind::Short || phase == self.key_phase
         {
-            keys.remote.packet.as_ref()
+            current
         } else if newer {
             match &self.next_keys {
                 Some(next) => {
@@ -804,11 +861,13 @@ impl Connection {
         if update {
             self.update_keys(now);
         }
-        if space == SpaceId::Data
-            && phase == self.key_phase
-            && self.phase_first_received.unwrap_or(u64::MAX) > pn
-        {
-            self.phase_first_received = Some(pn);
+        if p.kind == Kind::Short {
+            if phase == self.key_phase && self.phase_first_received.unwrap_or(u64::MAX) > pn {
+                self.phase_first_received = Some(pn);
+            }
+            // The client has its 1-RTT keys: no more 0-RTT (RFC 9001,
+            // 4.9.3).
+            self.zero_rtt = None;
         }
         if self.spaces[i].is_duplicate(pn) {
             return Ok(());
@@ -1290,10 +1349,18 @@ impl Connection {
     }
 
     fn handshake_progress(&mut self, _now: Instant) -> Result<(), TransportError> {
-        if self.peer_params.is_none() {
+        // A client's rustls holds the remembered parameters until the
+        // server's arrive with its Finished, before the 1-RTT keys.
+        let server = self.side == Initiator::Server;
+        if self.peer_params.is_none() && server {
             if let Some(params) = self.hs.peer_params() {
-                let params = params?;
-                self.apply_peer_params(params)?;
+                self.apply_peer_params(params?)?;
+            }
+        }
+        if server && !self.early && self.keys[2].is_none() {
+            if let Some(keys) = self.hs.zero_rtt_keys() {
+                self.zero_rtt = Some(keys);
+                self.early = true;
             }
         }
         while let Some(e) = self.hs.poll_event() {
@@ -1307,6 +1374,12 @@ impl Connection {
                     self.keys[2] = Some(keys);
                     self.next_keys = Some(next.next_packet_keys());
                     self.next_secrets = Some(next);
+                    if !server {
+                        if let Some(params) = self.hs.peer_params() {
+                            self.apply_peer_params(params?)?;
+                        }
+                        self.end_0rtt()?;
+                    }
                 }
                 TlsEvent::Complete => {
                     self.state = State::Established;
@@ -1320,6 +1393,60 @@ impl Connection {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Client, with the 1-RTT keys: 0-RTT is over (RFC 9001, 4.9.3). The
+    /// early data the server accepted stays, and its limits may not have
+    /// shrunk (RFC 9000, 7.4.1); refused, it is gone with its streams.
+    fn end_0rtt(&mut self) -> Result<(), TransportError> {
+        self.zero_rtt = None;
+        let Some(old) = self.remembered.take() else {
+            return Ok(());
+        };
+        self.early_accepted = self.hs.early_data_accepted();
+        if self.early_accepted {
+            let new = self
+                .peer_params
+                .as_ref()
+                .expect("applied with the 1-RTT keys");
+            if new.initial_max_data < old.initial_max_data
+                || new.initial_max_stream_data_bidi_remote < old.initial_max_stream_data_bidi_remote
+                || new.initial_max_stream_data_uni < old.initial_max_stream_data_uni
+                || new.initial_max_streams_bidi < old.initial_max_streams_bidi
+                || new.initial_max_streams_uni < old.initial_max_streams_uni
+            {
+                return Err(TransportError::new(
+                    code::PROTOCOL_VIOLATION,
+                    0,
+                    "limits shrank under accepted 0-RTT data",
+                ));
+            }
+            return Ok(());
+        }
+        // Refused: the 0-RTT packets will never be acknowledged, and
+        // nothing in them is sent again.
+        for sent in self.spaces[2].discard() {
+            if sent.in_flight {
+                self.in_flight = self.in_flight.saturating_sub(u64::from(sent.size));
+            }
+            self.retx.remove(&sent.token);
+        }
+        self.streams.clear();
+        self.accept_queue.clear();
+        self.resets_due.clear();
+        self.stops_due.clear();
+        let new = self
+            .peer_params
+            .as_ref()
+            .expect("applied with the 1-RTT keys");
+        self.bidi = Limits::new(0, self.config.max_streams_bidi);
+        self.bidi.on_max_streams(new.initial_max_streams_bidi);
+        self.uni = Limits::new(0, self.config.max_streams_uni);
+        self.uni.on_max_streams(new.initial_max_streams_uni);
+        self.flow = ConnFlow::new(0, self.config.conn_window);
+        self.flow.on_max_data(new.initial_max_data);
+        self.events.push_back(Event::ZeroRttRejected);
         Ok(())
     }
 
@@ -1358,6 +1485,11 @@ impl Connection {
         self.update_keys(now);
         self.own_key_updates += 1;
         true
+    }
+
+    /// A client sending early data: Data space packets go out as 0-RTT.
+    fn sends_0rtt(&self) -> bool {
+        self.side == Initiator::Client && self.zero_rtt.is_some() && self.keys[2].is_none()
     }
 
     fn may_update_keys(&self) -> bool {
@@ -1564,10 +1696,11 @@ impl Connection {
 
     /// Opens a stream of ours, if the peer's limit allows.
     pub fn open(&mut self, dir: Dir) -> Option<StreamId> {
-        if self.state != State::Established {
+        let early = self.side == Initiator::Client && self.zero_rtt.is_some();
+        if self.state != State::Established && !early {
             return None;
         }
-        let peer = self.peer_params.as_ref()?;
+        let peer = self.peer_params.as_ref().or(self.remembered.as_ref())?;
         let (index, send_max) = match dir {
             Dir::Bi => (
                 self.bidi.open_local()?,
@@ -1893,7 +2026,7 @@ impl Connection {
 
     fn has_to_send(&self, now: Instant, space: SpaceId) -> bool {
         let i = sidx(space);
-        if self.keys[i].is_none() {
+        if self.keys[i].is_none() && !(space == SpaceId::Data && self.sends_0rtt()) {
             return false;
         }
         let sp = &self.spaces[i];
@@ -1991,8 +2124,11 @@ impl Connection {
         min_len: usize,
     ) -> Option<(usize, bool)> {
         let i = sidx(space);
-        self.keys[i].as_ref()?;
-        if space == SpaceId::Data && self.state != State::Closing {
+        let zero = space == SpaceId::Data && self.sends_0rtt();
+        if self.keys[i].is_none() && !zero {
+            return None;
+        }
+        if space == SpaceId::Data && self.state != State::Closing && !zero {
             if self.phase_sent >= self.key_update_threshold() {
                 self.initiate_key_update(now);
             }
@@ -2012,6 +2148,7 @@ impl Connection {
         let kind = match space {
             SpaceId::Initial => Kind::Initial,
             SpaceId::Handshake => Kind::Handshake,
+            SpaceId::Data if zero => Kind::ZeroRtt,
             SpaceId::Data => Kind::Short,
         };
         let header_len = if kind == Kind::Short {
@@ -2143,15 +2280,19 @@ impl Connection {
         };
         debug_assert_eq!(h, header_len);
         let total = w + tag;
-        let keys = self.keys[i].as_ref()?;
-        packet::seal(&mut out[..total], pn_offset, pn, &keys.local).ok()?;
+        let keys = if zero {
+            self.zero_rtt.as_ref()?
+        } else {
+            &self.keys[i].as_ref()?.local
+        };
+        packet::seal(&mut out[..total], pn_offset, pn, keys).ok()?;
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1);
         if !records.is_empty() {
             self.retx.insert(token, records);
         }
         let in_flight = eliciting || padded;
-        if space == SpaceId::Data {
+        if kind == Kind::Short {
             self.phase_first_sent.get_or_insert(pn);
             self.phase_sent += 1;
         }
@@ -3022,6 +3163,110 @@ mod tests {
                 2
             ])))
         );
+    }
+
+    /// Configurations for early data, and a first connection that leaves
+    /// the client a ticket.
+    fn early_configs(server_early: bool) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let (sc, cc) = configs();
+        let mut sc = (*sc).clone();
+        sc.max_early_data_size = u32::MAX;
+        let mut cc = (*cc).clone();
+        cc.enable_early_data = true;
+        let (sc, cc) = (Arc::new(sc), Arc::new(cc));
+        let mut p = pair_with(Config::default(), sc.clone(), cc.clone());
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && !p.client.has_0rtt());
+        let mut later = (*sc).clone();
+        if !server_early {
+            later.max_early_data_size = 0;
+        }
+        (Arc::new(later), cc)
+    }
+
+    /// A client that sends `data` on a stream in 0-RTT, and the server its
+    /// first datagram reached.
+    fn early_pair(
+        sc: Arc<rustls::ServerConfig>,
+        cc: Arc<rustls::ClientConfig>,
+        data: &'static [u8],
+    ) -> (Pair, StreamId) {
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        assert!(client.has_0rtt(), "resuming with early data");
+        let id = client.open(Dir::Bi).unwrap();
+        client.write(id, Bytes::from_static(data));
+        client.finish(id);
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let mut server =
+            Connection::accept(sc, Config::default(), cid(2), dcid, scid, now).unwrap();
+        server.handle(now, &mut buf[..n]);
+        let p = Pair {
+            client,
+            server,
+            now,
+            sent: [1, 0],
+            largest: n,
+        };
+        (p, id)
+    }
+
+    #[test]
+    fn early_data_arrives_with_the_first_flight() {
+        let (sc, cc) = early_configs(true);
+        let (mut p, id) = early_pair(sc, cc, b"early");
+        // Before any answer, the server has the stream and its data.
+        assert!(p.server.has_0rtt() && !p.server.is_established());
+        assert_eq!(p.server.accept_stream(), Some(id));
+        let mut got = Vec::new();
+        p.server.read(id, |b| got.extend_from_slice(b));
+        assert_eq!(got, b"early");
+        assert!(p.server.is_finished(id));
+        p.server.write(id, Bytes::from_static(b"answer"));
+        p.server.finish(id);
+        let mut back = Vec::new();
+        p.run(|c, _| {
+            c.read(id, |b| back.extend_from_slice(b));
+        });
+        assert!(p.client.is_established() && p.client.accepted_0rtt());
+        assert_eq!(back, b"answer");
+        assert!(!events(&mut p.client).contains(&Event::ZeroRttRejected));
+    }
+
+    #[test]
+    fn refused_early_data_starts_the_streams_again() {
+        let (sc, cc) = early_configs(false);
+        let (mut p, id) = early_pair(sc, cc, b"early");
+        assert!(!p.server.has_0rtt());
+        assert_eq!(p.server.accept_stream(), None);
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && !p.client.accepted_0rtt());
+        assert!(events(&mut p.client).contains(&Event::ZeroRttRejected));
+        // The stream is gone, and its number comes round again.
+        assert!(!p.client.write(id, Bytes::from_static(b"x")));
+        assert_eq!(p.client.open(Dir::Bi), Some(id));
+        p.client.write(id, Bytes::from_static(b"again"));
+        p.client.finish(id);
+        let mut got = Vec::new();
+        p.run(|_, s| {
+            while s.accept_stream().is_some() {}
+            s.read(id, |b| got.extend_from_slice(b));
+        });
+        assert_eq!(got, b"again");
     }
 
     #[test]

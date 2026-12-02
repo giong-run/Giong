@@ -256,8 +256,23 @@ Done on the branch:
     for the endpoint; a client that has heard nothing else from the server
     takes one for its own IDs, drops it if it lists QUIC v1, and otherwise
     ends the attempt with `Closed::VersionMismatch`.
+  - 0-RTT (RFC 9001 4.6, RFC 9000 7.4.1): a client resuming with early
+    data opens streams before the handshake ends within the server's
+    remembered limits and sends them in 0-RTT packets (coalesced after
+    its Initial); a server whose rustls took the early data opens them
+    with the 0-RTT keys until the first 1-RTT packet. With the 1-RTT keys
+    the client learns the answer: accepted, the server's limits may not
+    have shrunk; refused, the 0-RTT packets are dropped unsent, its
+    streams are gone and their numbers start again
+    (`Event::ZeroRttRejected`), as quinn-proto does. rustls's session
+    cache lets each ticket carry early data once per server.
+  - Checked: early data read by the server from the first datagram and
+    answered; a refusal and the stream reopened; our client's early data
+    taken by quinn-proto during its handshake, and quinn-proto's by our
+    server; the `conn` fuzz target's warm-up connection makes the next
+    one resume with early data.
 
-Next, in order: resumption and 0-RTT (the rest of milestone 4); migration and datagrams (milestone 5); the native endpoint
+Next, in order: migration and datagrams (milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.
