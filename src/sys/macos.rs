@@ -8,7 +8,7 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use super::Bell;
 
 /// macOS has no `MSG_NOSIGNAL`: the socket carries `SO_NOSIGPIPE` instead,
-/// so a send to a closed peer fails with `EPIPE`. socket2 sets it on every
+/// so a send to a closed peer fails with `EPIPE`. `sys::socket` sets it on every
 /// socket it creates, accepted sockets inherit it from their listener, and
 /// the `from_std` constructors and every listener set it themselves.
 pub(crate) const MSG_NOSIGNAL: i32 = 0;

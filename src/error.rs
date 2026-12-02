@@ -341,6 +341,11 @@ codes! {
     /// A socket option that changes how datagrams are received (`set_gro`,
     /// `set_recv_ecn`) was set after `recv_from` had started.
     RecvAlreadyStarted = 111, InvalidInput, "receive option set after recv started";
+    /// [`TcpStream::set_keepalive`](crate::net::TcpStream::set_keepalive)
+    /// or `TcpStream::set_user_timeout` was given a value the kernels do not
+    /// all take: keepalive times from 1 to 32,767 seconds and 1 to 127
+    /// probes, a user timeout up to `u32::MAX` milliseconds.
+    TcpOptionOutOfRange = 112, InvalidInput, "TCP option out of range";
 
     // -------------------------------------------------------------- files
     /// A path contains a NUL byte, which Linux paths cannot.

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 
-use socket2::Socket;
+use crate::sys::socket::Socket;
 
 use super::ListenSocket;
 use crate::runtime::lock;

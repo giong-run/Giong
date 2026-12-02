@@ -24,7 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr;
 use std::ptr;
 
-use socket2::SockAddr;
+use crate::sys::socket::SockAddr;
 
 use super::os_err;
 use crate::buf::{IoBuf, IoBufMut};
@@ -377,7 +377,7 @@ pub(crate) fn sock_addr(addr: &SocketAddr) -> io::Result<SockAddr> {
         let mut bytes = Vec::with_capacity(name.len() + 1);
         bytes.push(0);
         bytes.extend_from_slice(name);
-        // socket2 reads a leading NUL as an abstract name.
+        // `SockAddr::unix` reads a leading NUL as an abstract name.
         return SockAddr::unix(OsStr::from_bytes(&bytes));
     }
     Err(io::Error::new(

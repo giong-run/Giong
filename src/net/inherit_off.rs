@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
-use socket2::Socket;
+use crate::sys::socket::Socket;
 
 use crate::driver::Driver;
 use crate::error::{raise, Code};

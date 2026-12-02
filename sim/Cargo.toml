@@ -11,7 +11,6 @@ giong = { path = ".." }
 libc = "0.2.172"
 
 [dev-dependencies]
-socket2 = "0.6"
 giong-redis = { path = "../giong-redis" }
 giong-http = { path = "../giong-http", features = ["tls", "client"] }
 giong-tls = { path = "../giong-tls" }

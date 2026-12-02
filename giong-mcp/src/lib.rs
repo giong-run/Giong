@@ -767,18 +767,65 @@ fn is_stale(path: &Path) -> bool {
     )
 }
 
-/// Nobody listens on the socket at `path` (Windows' standard library has no
-/// Unix sockets: a blocking connect of socket2's).
+/// Nobody listens on the socket at `path`: a blocking connect refused
+/// (Windows' standard library has no Unix sockets, so Winsock's own).
 #[cfg(windows)]
 fn is_stale(path: &Path) -> bool {
-    use socket2::{Domain, SockAddr, Socket, Type};
-    let Ok(addr) = SockAddr::unix(path) else {
+    use std::sync::Once;
+    use windows_sys::Win32::Networking::WinSock::{
+        closesocket, connect, WSAGetLastError, WSASocketW, WSAStartup, AF_UNIX, INVALID_SOCKET,
+        SOCKADDR, SOCKADDR_UN, SOCKET_ERROR, SOCK_STREAM, WSADATA, WSAECONNREFUSED,
+        WSA_FLAG_NO_HANDLE_INHERIT,
+    };
+    // Winsock paths are UTF-8, with room for a terminating NUL.
+    let Some(text) = path.to_str() else {
         return false;
     };
-    let Ok(sock) = Socket::new(Domain::UNIX, Type::STREAM, None) else {
+    // SAFETY: an all-zero `SOCKADDR_UN` is a valid value.
+    let mut addr: SOCKADDR_UN = unsafe { std::mem::zeroed() };
+    if text.len() >= addr.sun_path.len() || text.as_bytes().contains(&0) {
         return false;
+    }
+    addr.sun_family = AF_UNIX;
+    for (to, &from) in addr.sun_path.iter_mut().zip(text.as_bytes()) {
+        *to = from as _;
+    }
+    // Winsock counts its users; this one stays for the life of the process,
+    // as the standard library's does.
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        // SAFETY: `data` is written by the call.
+        let mut data: WSADATA = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        unsafe { WSAStartup(0x202, &mut data) };
+    });
+    // SAFETY: no protocol info pointer.
+    let sock = unsafe {
+        WSASocketW(
+            i32::from(AF_UNIX),
+            SOCK_STREAM,
+            0,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_NO_HANDLE_INHERIT,
+        )
     };
-    matches!(sock.connect(&addr), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+    if sock == INVALID_SOCKET {
+        return false;
+    }
+    // SAFETY: the address and its length.
+    let res = unsafe {
+        connect(
+            sock,
+            (&addr as *const SOCKADDR_UN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_UN>() as i32,
+        )
+    };
+    // SAFETY: no precondition; read before the close can change it.
+    let refused = res == SOCKET_ERROR && unsafe { WSAGetLastError() } == WSAECONNREFUSED;
+    // SAFETY: the socket made above, closed once.
+    unsafe { closesocket(sock) };
+    refused
 }
 
 /// Removes the file at `path` if it is still `id`.

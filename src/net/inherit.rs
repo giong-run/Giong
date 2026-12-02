@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
-use socket2::{SockRef, Socket, Type};
+use crate::sys::socket::{SockRef, Socket, Type};
 
 use crate::driver::{Driver, DriverKind, MultiIo, MultiPoll};
 use crate::error::{raise, Code};

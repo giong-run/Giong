@@ -71,8 +71,9 @@ use std::net::{Shutdown, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use crate::sys::socket::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::buf::{is_shared, sharing, IoBuf, IoBufMut, RecvBuf, Sharing};
 use crate::driver::{Driver, Io, MultiIo, MultiKind, MultiPoll, ZeroCopyHold};
@@ -133,7 +134,7 @@ pub(crate) mod nobufs {
     use std::io;
     use std::time::{Duration, Instant};
 
-    use socket2::Socket;
+    use crate::sys::socket::Socket;
 
     use crate::error::{Code, Error};
 
@@ -362,7 +363,7 @@ pub(crate) struct ListenSocket {
 impl ListenSocket {
     pub(crate) fn new(sock: Socket) -> Self {
         // macOS has no per-send flag against `SIGPIPE`: the socket carries
-        // the option, and the connections it accepts inherit it. socket2
+        // the option, and the connections it accepts inherit it. `sys::socket`
         // sets it on the sockets it creates; this covers a listener that
         // came from somewhere else (`from_std`).
         #[cfg(target_os = "macos")]
@@ -1828,6 +1829,78 @@ pub(crate) fn inet_addr(addr: SockAddr) -> io::Result<SocketAddr> {
 
 // ---------------------------------------------------------------------- stream
 
+/// How a TCP connection checks that a quiet peer is still there, for
+/// [`TcpStream::set_keepalive`]: after `idle` with nothing received, the
+/// kernel sends a probe, then one every `interval`, and drops the
+/// connection after `retries` probes in a row go unanswered. A read or
+/// write on it then fails with `TimedOut`.
+///
+/// The kernels count in whole seconds: `idle` and `interval` are rounded
+/// up to one, and must come to 1 to 32,767 seconds; `retries` must be 1 to
+/// 127. A peer that vanished is noticed after about
+/// `idle + interval * retries`.
+///
+/// ```
+/// use std::time::Duration;
+/// use giong::net::Keepalive;
+///
+/// // A vanished peer is noticed after about a minute.
+/// let keepalive = Keepalive {
+///     idle: Duration::from_secs(30),
+///     interval: Duration::from_secs(10),
+///     retries: 3,
+/// };
+/// # let _ = keepalive;
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Keepalive {
+    /// How long the connection stays quiet before the first probe
+    /// (`TCP_KEEPIDLE`; `TCP_KEEPALIVE` on macOS).
+    pub idle: Duration,
+    /// The time between probes (`TCP_KEEPINTVL`).
+    pub interval: Duration,
+    /// How many unanswered probes drop the connection (`TCP_KEEPCNT`).
+    pub retries: u32,
+}
+
+/// The longest keepalive time Linux takes, in seconds (`MAX_TCP_KEEPIDLE`,
+/// `MAX_TCP_KEEPINTVL`), and the most probes (`MAX_TCP_KEEPCNT`).
+const KEEPALIVE_MAX_SECS: u64 = 32_767;
+const KEEPALIVE_MAX_RETRIES: u32 = 127;
+
+impl Keepalive {
+    /// The timings in whole seconds, rounded up, and the retries, checked.
+    fn checked(&self) -> io::Result<(u32, u32, u32)> {
+        let secs = |d: Duration, name: &str| {
+            let s = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+            if (1..=KEEPALIVE_MAX_SECS).contains(&s) {
+                Ok(s as u32)
+            } else {
+                Err(raise(
+                    Code::TcpOptionOutOfRange,
+                    format!("keepalive {name} of {d:?} is out of range"),
+                    format!(
+                        "give a {name} from 1 to {KEEPALIVE_MAX_SECS} seconds; 15 to 60 seconds \
+                         suits most services."
+                    ),
+                ))
+            }
+        };
+        let idle = secs(self.idle, "idle")?;
+        let interval = secs(self.interval, "interval")?;
+        if !(1..=KEEPALIVE_MAX_RETRIES).contains(&self.retries) {
+            return Err(raise(
+                Code::TcpOptionOutOfRange,
+                format!("keepalive retries of {} is out of range", self.retries),
+                format!(
+                    "give from 1 to {KEEPALIVE_MAX_RETRIES} retries; 3 to 5 suits most services."
+                ),
+            ));
+        }
+        Ok((idle, interval, self.retries))
+    }
+}
+
 /// A TCP connection.
 ///
 /// All methods take `&self`, so a stream can be shared (e.g. in an `Rc`)
@@ -1918,7 +1991,7 @@ impl TcpStream {
         // SAFETY: we take over the descriptor that `stream` owned.
         let sock = unsafe { Socket::from_raw_fd(stream.into_raw_fd()) };
         // macOS has no per-send flag against `SIGPIPE`: the socket carries
-        // the option. socket2 sets it on the sockets it creates; this covers
+        // the option. `sys::socket` sets it on the sockets it creates; this covers
         // one that came from somewhere else (`from_std`).
         #[cfg(target_os = "macos")]
         drop(sock.set_nosigpipe(true));
@@ -2238,6 +2311,78 @@ impl TcpStream {
     /// Enables or disables Nagle's algorithm (`TCP_NODELAY`).
     pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
         self.inner.socket().set_tcp_nodelay(nodelay)
+    }
+
+    /// Turns TCP keepalive on with the given timings, or off with `None`.
+    /// Without it a connection to a peer that vanished (a host that lost
+    /// power, a NAT that forgot the connection) stays open for ever while
+    /// nothing is sent; a client that holds idle connections, such as a
+    /// database pool, should turn it on. Off by default, as the kernel
+    /// makes sockets.
+    ///
+    /// # Errors
+    ///
+    /// [`Code::TcpOptionOutOfRange`]
+    /// for timings outside what [`Keepalive`] allows; nothing is changed.
+    /// Otherwise the kernel's error.
+    ///
+    /// ```no_run
+    /// # giong::block_on(async {
+    /// use std::time::Duration;
+    /// use giong::net::{Keepalive, TcpStream};
+    ///
+    /// let stream = TcpStream::connect("127.0.0.1:5432").await?;
+    /// stream.set_keepalive(Some(Keepalive {
+    ///     idle: Duration::from_secs(30),
+    ///     interval: Duration::from_secs(10),
+    ///     retries: 3,
+    /// }))?;
+    /// # Ok::<(), std::io::Error>(())
+    /// # }).unwrap();
+    /// ```
+    pub fn set_keepalive(&self, keepalive: Option<Keepalive>) -> io::Result<()> {
+        match keepalive {
+            Some(k) => {
+                let (idle, interval, retries) = k.checked()?;
+                self.inner
+                    .socket()
+                    .set_tcp_keepalive(idle, interval, retries)
+            }
+            None => self.inner.socket().set_keepalive_off(),
+        }
+    }
+
+    /// How long sent data may go unacknowledged before Linux drops the
+    /// connection (`TCP_USER_TIMEOUT`), or `None` for the kernel's default
+    /// (retransmissions for about 15 minutes). With keepalive on, it also
+    /// bounds how long unanswered probes keep the connection. Rounded up
+    /// to whole milliseconds. Linux only.
+    ///
+    /// # Errors
+    ///
+    /// [`Code::TcpOptionOutOfRange`]
+    /// for a timeout of zero or longer than `u32::MAX` milliseconds (about
+    /// 49 days); nothing is changed. Otherwise the kernel's error.
+    #[cfg(target_os = "linux")]
+    pub fn set_user_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let ms = match timeout {
+            None => 0,
+            Some(d) => {
+                let ms = d.as_millis() + u128::from(d.subsec_nanos() % 1_000_000 > 0);
+                match u32::try_from(ms) {
+                    Ok(ms) if ms > 0 => ms,
+                    _ => {
+                        return Err(raise(
+                            Code::TcpOptionOutOfRange,
+                            format!("TCP user timeout of {d:?} is out of range"),
+                            "give a timeout from 1 ms to u32::MAX ms (about 49 days), or None \
+                             for the kernel's default; 30 to 120 seconds suits most services.",
+                        ))
+                    }
+                }
+            }
+        };
+        self.inner.socket().set_tcp_user_timeout(ms)
     }
 
     /// The remote address of this connection.

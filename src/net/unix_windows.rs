@@ -11,7 +11,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use socket2::{Domain, SockAddr, Socket, Type};
+use crate::sys::socket::{Domain, SockAddr, Socket, Type};
 use windows_sys::Win32::Networking::WinSock::{
     SOCKADDR_UN, WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT, WSAESOCKTNOSUPPORT,
 };

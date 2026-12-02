@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 
-use socket2::Socket;
+use crate::sys::socket::Socket;
 
 use super::{INBOX_CONTROL, NAME_LEN, OUT_HEADER, OVERHEAD};
 use crate::runtime::lock;

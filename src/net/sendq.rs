@@ -22,7 +22,7 @@ use std::io;
 use std::ptr;
 use std::task::{Poll, Waker};
 
-use socket2::SockAddr;
+use crate::sys::socket::SockAddr;
 
 use crate::runtime;
 use crate::slab::Slab;

@@ -16,13 +16,9 @@ exclude = ["bench/", "giong-durable/", "giong-http/", "giong-tls/", "giong-postg
 members = [".", "giong-proto", "giong-grpc-build", "giong-grpc", "giong-http", "giong-tls", "giong-postgres", "giong-mysql", "giong-redis", "giong-web", "giong-mcp", "giong-compat", "giong-quic", "giong-cli", "giong-durable", "examples/rest-api", "examples/proto-hello", "examples/grpc-hello"]
 exclude = ["bench", "sim"]
 
-[dependencies]
-socket2 = "0.6"
-
-# What only Unix has: `libc`, and socket2's Unix-only calls.
+# What only Unix has: `libc`. Sockets are giong's own (`src/sys/socket.rs`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.172"
-socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -86,6 +82,10 @@ loom = "0.7"
 
 [dev-dependencies]
 libc = "0.2.172"
+# The socket crate giong used before its own (`src/sys/socket.rs`): tests
+# make their own sockets with it, so they check giong against another
+# implementation.
+socket2 = { version = "0.6", features = ["all"] }
 
 # The io_uring binding giong used before its own (`src/sys/uring.rs`): a
 # test checks that every submission entry giong builds is byte for byte the

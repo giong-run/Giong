@@ -16,6 +16,9 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 
+/// giong's own sockets: creation, options and addresses on every system.
+pub(crate) mod socket;
+
 /// giong's own io_uring binding (the ring, its entries, its registers).
 #[cfg(target_os = "linux")]
 pub(crate) mod uring;

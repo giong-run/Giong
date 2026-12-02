@@ -19,14 +19,13 @@ unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
 [dependencies]
 giong = { path = "..", version = "1.6.8" }
 giong-tls = { path = "../giong-tls", version = "1.6.8" }
-# TCP keepalive and TCP_USER_TIMEOUT on the connection, to notice a server
-# that vanished without closing. Already a dependency of giong.
-socket2 = { version = "0.6", features = ["all"] }
 # Wipes the password when it is dropped, and the command that carried it.
 # Already compiled in through rustls.
 zeroize = "1"
 
 [dev-dependencies]
+# Test sockets made by another implementation than giong's.
+socket2 = "0.6"
 libc = "0.2"
 rcgen = "0.13"
 

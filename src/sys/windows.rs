@@ -739,7 +739,7 @@ impl Drop for SignalGuard {
 /// Binds of `sock` are exclusive (`SO_EXCLUSIVEADDRUSE`): no other socket
 /// can bind its port, `SO_REUSEADDR` or not, while it is open. Set before
 /// the bind.
-pub(crate) fn set_exclusive_address(sock: &socket2::Socket) -> io::Result<()> {
+pub(crate) fn set_exclusive_address(sock: &crate::sys::socket::Socket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
     let on: BOOL = 1;
@@ -771,7 +771,7 @@ pub(crate) fn set_exclusive_address(sock: &socket2::Socket) -> io::Result<()> {
 ///   [`udp_reports_refusals`] turns them back on when it connects.
 ///
 /// A failure leaves the socket as it was.
-pub(crate) fn ready_udp(sock: &socket2::Socket) {
+pub(crate) fn ready_udp(sock: &crate::sys::socket::Socket) {
     use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SIO_UDP_NETRESET};
     drop(sock.set_nonblocking(true));
     set_udp_resets(sock, &[SIO_UDP_CONNRESET, SIO_UDP_NETRESET], false);
@@ -780,12 +780,12 @@ pub(crate) fn ready_udp(sock: &socket2::Socket) {
 /// Whether a UDP socket's receives fail when its peer's port is closed:
 /// on for a connected socket, as on Unix, where the refusal comes from the
 /// one peer the socket talks to. A failure leaves the socket as it was.
-pub(crate) fn udp_reports_refusals(sock: &socket2::Socket, on: bool) {
+pub(crate) fn udp_reports_refusals(sock: &crate::sys::socket::Socket, on: bool) {
     use windows_sys::Win32::Networking::WinSock::SIO_UDP_CONNRESET;
     set_udp_resets(sock, &[SIO_UDP_CONNRESET], on);
 }
 
-fn set_udp_resets(sock: &socket2::Socket, codes: &[u32], on: bool) {
+fn set_udp_resets(sock: &crate::sys::socket::Socket, codes: &[u32], on: bool) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::WSAIoctl;
     for &code in codes {
@@ -1070,7 +1070,7 @@ pub(crate) fn accept_nowait(listener: RawSock) -> std::io::Result<Option<RawSock
 /// Keeps a child process from inheriting `sock`, as the standard library
 /// does for every socket it makes: a child holding a copy keeps the
 /// connection open after this process closes it.
-fn no_inherit(sock: RawSock) {
+pub(crate) fn no_inherit(sock: RawSock) {
     use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
     // SAFETY: changes a flag of a socket the caller owns. On failure the
     // socket is only inheritable, which is how `socket` made it.
