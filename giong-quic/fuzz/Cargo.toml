@@ -9,7 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-giong-quic = { path = ".." }
+bytes = "1"
+giong-quic = { path = "..", features = ["unstable-native-quic", "unstable-rustls"] }
 # The referee for transport parameters (the `params` target).
 quinn-proto = { version = "0.11.15", default-features = false, features = ["rustls-ring"] }
 
@@ -32,6 +33,13 @@ bench = false
 [[bin]]
 name = "params"
 path = "fuzz_targets/params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "conn"
+path = "fuzz_targets/conn.rs"
 test = false
 doc = false
 bench = false

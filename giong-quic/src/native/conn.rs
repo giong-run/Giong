@@ -1,0 +1,1935 @@
+//! One QUIC connection, without I/O: datagrams go in through
+//! [`Connection::handle`], come out of [`Connection::poll_transmit`], and
+//! time is passed in. The endpoint (one per worker) owns the socket and
+//! routes datagrams to connections by connection ID.
+//!
+//! Milestone 2 of the own-engine plan: the handshake, the three packet
+//! number spaces, ACKs, streams and flow control, closing. Loss recovery,
+//! congestion control and pacing (milestone 3), Retry, resumption, 0-RTT,
+//! key updates (milestone 4) and migration (milestone 5) come next; until
+//! loss recovery lands, a lost packet is not sent again, so this runs only
+//! on lossless paths (the tests' memory hand-over, loopback).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rustls::quic::{self as rq, Keys, Secrets};
+
+use super::cid::ConnectionId;
+use super::frame::{self, code, ty, Close, Frame};
+use super::packet::{self, Kind};
+use super::params::TransportParams;
+use super::space::{AckPolicy, Space, SpaceId};
+use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, StreamId};
+use super::tls::{self, Event as TlsEvent, Handshake};
+
+/// The smallest datagram a client may send an Initial packet in, and the
+/// size every endpoint must support (RFC 9000, 14.1).
+pub const MIN_INITIAL: usize = 1200;
+
+/// What a connection is configured with, on top of rustls'.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Receive window of each stream.
+    pub stream_window: u64,
+    /// Receive window of the connection.
+    pub conn_window: u64,
+    /// Streams of each direction the peer may have open at once.
+    pub max_streams_bidi: u64,
+    pub max_streams_uni: u64,
+    pub idle_timeout: Duration,
+    /// Largest datagram sent (before path MTU discovery, milestone 3).
+    pub max_datagram: usize,
+    pub ack: AckPolicy,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            stream_window: 1 << 20,
+            conn_window: 8 << 20,
+            max_streams_bidi: 100,
+            max_streams_uni: 100,
+            idle_timeout: Duration::from_secs(30),
+            max_datagram: MIN_INITIAL,
+            ack: AckPolicy::default(),
+        }
+    }
+}
+
+/// Why a connection ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Closed {
+    /// We closed it, with this error (code, application or transport).
+    Local {
+        code: u64,
+        app: bool,
+        reason: String,
+    },
+    /// The peer did (CONNECTION_CLOSE).
+    Peer {
+        code: u64,
+        app: bool,
+        reason: Vec<u8>,
+    },
+    /// Nothing was heard for the idle timeout.
+    Idle,
+}
+
+/// What happened, for the endpoint and the application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The handshake completed: streams can be opened.
+    Connected,
+    /// The peer opened a stream ([`Connection::accept_stream`] takes it).
+    StreamOpened(StreamId),
+    /// Data or a FIN or a reset arrived on a stream.
+    Readable(StreamId),
+    /// Flow control or the stream limit gave room to write again.
+    Writable(StreamId),
+    /// The connection is over; nothing more will be sent.
+    Closed(Closed),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Handshaking,
+    Established,
+    /// A CONNECTION_CLOSE is to be sent, then the connection drains.
+    Closing,
+    /// Waiting out three PTOs so late packets find a connection (RFC 9000,
+    /// 10.2) before it is dropped.
+    Draining,
+    Closed,
+}
+
+/// What a packet carried that may need sending again or acting on when it
+/// is acknowledged.
+#[derive(Clone, Debug)]
+enum Retx {
+    Crypto(SpaceId, Range<u64>),
+    Stream {
+        id: StreamId,
+        range: Range<u64>,
+        fin: bool,
+    },
+    HandshakeDone,
+}
+
+#[derive(Debug)]
+struct StreamState {
+    send: Option<Send>,
+    recv: Option<Recv>,
+}
+
+/// An error that closes the connection with a transport error code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportError {
+    pub code: u64,
+    pub frame_type: u64,
+    pub reason: String,
+}
+
+impl TransportError {
+    fn new(code: u64, frame_type: u64, reason: impl Into<String>) -> TransportError {
+        TransportError {
+            code,
+            frame_type,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<stream::Error> for TransportError {
+    fn from(e: stream::Error) -> TransportError {
+        TransportError::new(e.code, 0, e.reason)
+    }
+}
+
+impl From<tls::Error> for TransportError {
+    fn from(e: tls::Error) -> TransportError {
+        TransportError::new(e.code, ty::CRYPTO, e.reason)
+    }
+}
+
+/// Header fields copied out of a received packet before it is opened in
+/// place.
+struct Parsed {
+    kind: Kind,
+    scid: ConnectionId,
+    dcid: ConnectionId,
+    pn_offset: usize,
+    len: usize,
+}
+
+pub struct Connection {
+    side: Initiator,
+    config: Config,
+    version: u32,
+    hs: Handshake,
+    spaces: [Space; 3],
+    keys: [Option<Keys>; 3],
+    /// 1-RTT secrets the next key updates derive from.
+    next_secrets: Option<Secrets>,
+    /// The keys of the next key phase, ready for the peer's update.
+    next_keys: Option<rustls::quic::PacketKeySet>,
+    /// The peer's previous key, for packets reordered across an update.
+    prev_remote: Option<Box<dyn rustls::quic::PacketKey>>,
+    key_phase: bool,
+    /// Key updates so far (the peer's).
+    pub(crate) key_updates: u32,
+    discarded: [bool; 3],
+    local_cid: ConnectionId,
+    remote_cid: ConnectionId,
+    /// The Destination Connection ID of the client's first Initial.
+    original_dcid: ConnectionId,
+    /// A client takes the server's Source Connection ID once.
+    remote_cid_set: bool,
+    local_params: TransportParams,
+    peer_params: Option<TransportParams>,
+    state: State,
+    close: Option<(bool, TransportError)>,
+    streams: BTreeMap<StreamId, StreamState>,
+    accept_queue: VecDeque<StreamId>,
+    bidi: Limits,
+    uni: Limits,
+    flow: ConnFlow,
+    retx: HashMap<u32, Vec<Retx>>,
+    next_token: u32,
+    handshake_done_due: bool,
+    confirmed: bool,
+    path_response: Option<[u8; 8]>,
+    /// RESET_STREAM (stream, error, final size) and STOP_SENDING (stream,
+    /// error) frames to send.
+    resets_due: Vec<(StreamId, u64, u64)>,
+    stops_due: Vec<(StreamId, u64)>,
+    close_sent: bool,
+    /// Anti-amplification (RFC 9000, 8.1): a server sends at most three
+    /// times what it received until the client's address is validated.
+    validated: bool,
+    bytes_in: u64,
+    bytes_out: u64,
+    idle_deadline: Instant,
+    drain_deadline: Option<Instant>,
+    events: VecDeque<Event>,
+}
+
+fn sidx(s: SpaceId) -> usize {
+    match s {
+        SpaceId::Initial => 0,
+        SpaceId::Handshake => 1,
+        SpaceId::Data => 2,
+    }
+}
+
+const SPACES: [SpaceId; 3] = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
+
+fn initial_keys(dcid: &[u8], side: rustls::Side) -> Keys {
+    let suite = rustls::crypto::ring::default_provider()
+        .cipher_suites
+        .iter()
+        .find_map(|s| match s {
+            rustls::SupportedCipherSuite::Tls13(t)
+                if t.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 =>
+            {
+                Some(*t)
+            }
+            _ => None,
+        })
+        .expect("ring provides TLS13_AES_128_GCM_SHA256");
+    Keys::initial(
+        rq::Version::V1,
+        suite,
+        suite.quic.expect("AES-128-GCM has QUIC keys"),
+        dcid,
+        side,
+    )
+}
+
+impl Connection {
+    fn local_params(config: &Config, scid: &ConnectionId) -> TransportParams {
+        TransportParams {
+            initial_scid: Some(*scid),
+            max_idle_timeout: config.idle_timeout.as_millis() as u64,
+            initial_max_data: config.conn_window,
+            initial_max_stream_data_bidi_local: config.stream_window,
+            initial_max_stream_data_bidi_remote: config.stream_window,
+            initial_max_stream_data_uni: config.stream_window,
+            initial_max_streams_bidi: config.max_streams_bidi,
+            initial_max_streams_uni: config.max_streams_uni,
+            max_udp_payload_size: 65_527,
+            active_connection_id_limit: 2,
+            ack_delay_exponent: 3,
+            max_ack_delay: config.ack.max_delay.as_millis() as u64,
+            ..TransportParams::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        side: Initiator,
+        config: Config,
+        hs: Handshake,
+        local_params: TransportParams,
+        local_cid: ConnectionId,
+        remote_cid: ConnectionId,
+        original_dcid: ConnectionId,
+        now: Instant,
+    ) -> Connection {
+        let rustls_side = match side {
+            Initiator::Client => rustls::Side::Client,
+            Initiator::Server => rustls::Side::Server,
+        };
+        let initial = initial_keys(&original_dcid, rustls_side);
+        Connection {
+            side,
+            version: packet::V1,
+            hs,
+            spaces: [
+                Space::new(SpaceId::Initial),
+                Space::new(SpaceId::Handshake),
+                Space::new(SpaceId::Data),
+            ],
+            keys: [Some(initial), None, None],
+            next_secrets: None,
+            next_keys: None,
+            prev_remote: None,
+            key_phase: false,
+            key_updates: 0,
+            discarded: [false; 3],
+            local_cid,
+            remote_cid,
+            original_dcid,
+            remote_cid_set: false,
+            peer_params: None,
+            state: State::Handshaking,
+            close: None,
+            streams: BTreeMap::new(),
+            accept_queue: VecDeque::new(),
+            bidi: Limits::new(0, config.max_streams_bidi),
+            uni: Limits::new(0, config.max_streams_uni),
+            flow: ConnFlow::new(0, config.conn_window),
+            retx: HashMap::new(),
+            next_token: 0,
+            handshake_done_due: false,
+            confirmed: false,
+            path_response: None,
+            resets_due: Vec::new(),
+            stops_due: Vec::new(),
+            close_sent: false,
+            validated: side == Initiator::Client,
+            bytes_in: 0,
+            bytes_out: 0,
+            idle_deadline: now + config.idle_timeout,
+            drain_deadline: None,
+            events: VecDeque::new(),
+            local_params,
+            config,
+        }
+    }
+
+    /// A client connection to `server_name`. `local_cid` is the ID the
+    /// server will address us by; `initial_dcid` the random ID (8 bytes or
+    /// more) the first Initial is sent to.
+    pub fn connect(
+        tls: Arc<rustls::ClientConfig>,
+        config: Config,
+        server_name: rustls::pki_types::ServerName<'static>,
+        local_cid: ConnectionId,
+        initial_dcid: ConnectionId,
+        now: Instant,
+    ) -> Result<Connection, TransportError> {
+        let params = Self::local_params(&config, &local_cid);
+        let hs = Handshake::client(tls, rq::Version::V1, server_name, &params)?;
+        Ok(Self::new(
+            Initiator::Client,
+            config,
+            hs,
+            params,
+            local_cid,
+            initial_dcid,
+            initial_dcid,
+            now,
+        ))
+    }
+
+    /// A server connection for a client's first Initial packet, whose
+    /// Destination and Source Connection IDs are `client_dcid` and
+    /// `client_scid`. `local_cid` is the ID we pick. The Initial itself is
+    /// then passed to [`Connection::handle`].
+    pub fn accept(
+        tls: Arc<rustls::ServerConfig>,
+        config: Config,
+        local_cid: ConnectionId,
+        client_dcid: ConnectionId,
+        client_scid: ConnectionId,
+        now: Instant,
+    ) -> Result<Connection, TransportError> {
+        let mut params = Self::local_params(&config, &local_cid);
+        params.original_dcid = Some(client_dcid);
+        let hs = Handshake::server(tls, rq::Version::V1, &params)?;
+        let mut c = Self::new(
+            Initiator::Server,
+            config,
+            hs,
+            params,
+            local_cid,
+            client_scid,
+            client_dcid,
+            now,
+        );
+        c.remote_cid_set = true;
+        Ok(c)
+    }
+
+    pub fn local_cid(&self) -> &ConnectionId {
+        &self.local_cid
+    }
+
+    pub fn is_established(&self) -> bool {
+        self.state == State::Established
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state == State::Closed
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub fn alpn(&self) -> Option<&[u8]> {
+        self.hs.alpn()
+    }
+
+    // ------------------------------------------------------------ receive
+
+    /// A datagram from the peer. It is decrypted in place.
+    pub fn handle(&mut self, now: Instant, datagram: &mut [u8]) {
+        if matches!(self.state, State::Draining | State::Closed) {
+            return;
+        }
+        self.bytes_in += datagram.len() as u64;
+        let mut at = 0;
+        while at < datagram.len() {
+            let rest = &mut datagram[at..];
+            let Some(p) = Self::parse(rest, self.local_cid.len()) else {
+                return;
+            };
+            let len = p.len;
+            if let Err(e) = self.handle_packet(now, rest, &p) {
+                self.fail(e);
+                return;
+            }
+            if len == 0 {
+                break;
+            }
+            at += len;
+        }
+    }
+
+    /// Fuzzing only: `payload` as the frames of an authenticated packet of
+    /// `space` (packet number `pn`), so that a fuzz target reaches the frame
+    /// handling past the AEAD it cannot forge. A space without keys (not
+    /// there yet, or discarded) takes nothing, as `handle` would.
+    #[cfg(fuzzing)]
+    #[doc(hidden)]
+    pub fn fuzz_frames(&mut self, now: Instant, space: SpaceId, pn: u64, payload: &[u8]) {
+        let i = sidx(space);
+        if self.keys[i].is_none() || matches!(self.state, State::Draining | State::Closed) {
+            return;
+        }
+        if self.spaces[i].is_duplicate(pn) {
+            return;
+        }
+        let kind = match space {
+            SpaceId::Initial => Kind::Initial,
+            SpaceId::Handshake => Kind::Handshake,
+            SpaceId::Data => Kind::Short,
+        };
+        if let Err(e) = self.handle_payload(now, space, kind, pn, payload) {
+            self.fail(e);
+        }
+    }
+
+    fn parse(buf: &[u8], cid_len: usize) -> Option<Parsed> {
+        let h = packet::parse(buf, cid_len).ok()?;
+        Some(Parsed {
+            kind: h.kind,
+            scid: ConnectionId::new(h.scid)?,
+            dcid: ConnectionId::new(h.dcid)?,
+            pn_offset: h.pn_offset,
+            len: h.len,
+        })
+    }
+
+    fn handle_packet(
+        &mut self,
+        now: Instant,
+        buf: &mut [u8],
+        p: &Parsed,
+    ) -> Result<(), TransportError> {
+        let space = match p.kind {
+            Kind::Initial => SpaceId::Initial,
+            Kind::Handshake => SpaceId::Handshake,
+            Kind::Short => SpaceId::Data,
+            // 0-RTT, Retry and version negotiation: milestone 4.
+            _ => return Ok(()),
+        };
+        if p.dcid != self.local_cid
+            && !(self.side == Initiator::Server
+                && space == SpaceId::Initial
+                && p.dcid == self.original_dcid)
+        {
+            return Ok(());
+        }
+        let i = sidx(space);
+        let Some(keys) = &self.keys[i] else {
+            // Keys not there yet (a reordered Handshake packet) or gone.
+            return Ok(());
+        };
+        let header = packet::Header {
+            kind: p.kind,
+            version: self.version,
+            dcid: &[],
+            scid: &[],
+            token: &[],
+            pn_offset: p.pn_offset,
+            len: p.len,
+        };
+        let largest = self.spaces[i].largest_received();
+        let Ok(u) = packet::unprotect(buf, &header, keys.remote.header.as_ref(), largest) else {
+            return Ok(());
+        };
+        // 1-RTT packets pick their key by the key phase bit (RFC 9001, 6):
+        // the current key, the next one for a newer packet in the other
+        // phase (the peer updated), the previous one for an older packet.
+        let phase = u.first & 0x04 != 0;
+        let mut update = false;
+        let key: &dyn rustls::quic::PacketKey = if space != SpaceId::Data || phase == self.key_phase
+        {
+            keys.remote.packet.as_ref()
+        } else if largest < Some(u.pn) {
+            match &self.next_keys {
+                Some(next) => {
+                    update = true;
+                    next.remote.as_ref()
+                }
+                None => return Ok(()),
+            }
+        } else {
+            match &self.prev_remote {
+                Some(prev) => prev.as_ref(),
+                None => return Ok(()),
+            }
+        };
+        let Ok(payload) = packet::decrypt(buf, &header, &u, key) else {
+            // Not authenticated: dropped without a word (RFC 9000, 12.2).
+            return Ok(());
+        };
+        let pn = u.pn;
+        if update {
+            self.update_keys();
+        }
+        if self.spaces[i].is_duplicate(pn) {
+            return Ok(());
+        }
+        if self.side == Initiator::Client && space == SpaceId::Initial && !self.remote_cid_set {
+            self.remote_cid = p.scid;
+            self.remote_cid_set = true;
+        }
+        if self.side == Initiator::Server && space == SpaceId::Handshake {
+            // A Handshake packet proves the client's address (RFC 9000,
+            // 8.1), and the server is done with Initial keys (RFC 9001,
+            // 4.9.1).
+            self.validated = true;
+            self.discard(SpaceId::Initial);
+        }
+        self.idle_deadline = now + self.idle_timeout();
+        self.handle_payload(now, space, p.kind, pn, &buf[payload])
+    }
+
+    /// The frames of an authenticated packet, `pn` in `space`.
+    fn handle_payload(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        kind: Kind,
+        pn: u64,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let i = sidx(space);
+        if payload.is_empty() {
+            return Err(TransportError::new(
+                code::PROTOCOL_VIOLATION,
+                0,
+                "packet without frames",
+            ));
+        }
+        let mut eliciting = false;
+        for f in frame::frames(payload) {
+            let f =
+                f.map_err(|e| TransportError::new(e.code(), e.frame_type, e.reason.as_str()))?;
+            if !f.allowed_in(kind) {
+                return Err(TransportError::new(
+                    code::PROTOCOL_VIOLATION,
+                    f.ty(),
+                    "frame not allowed in this packet type",
+                ));
+            }
+            eliciting |= f.ack_eliciting();
+            self.handle_frame(now, space, f)?;
+            if matches!(self.state, State::Draining | State::Closed) {
+                return Ok(());
+            }
+        }
+        if !self.discarded[i] {
+            self.spaces[i].on_received(now, pn, eliciting, &self.config.ack);
+        }
+        Ok(())
+    }
+
+    fn handle_frame(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        f: Frame<'_>,
+    ) -> Result<(), TransportError> {
+        let t = f.ty();
+        match f {
+            Frame::Padding(_) | Frame::Ping => {}
+            Frame::Ack(ack) => {
+                let acked = self.spaces[sidx(space)].on_ack(now, &ack).map_err(|_| {
+                    TransportError::new(code::PROTOCOL_VIOLATION, t, "ACK of an unsent packet")
+                })?;
+                for p in acked.packets {
+                    if let Some(records) = self.retx.remove(&p.token) {
+                        for r in records {
+                            self.on_acked(r);
+                        }
+                    }
+                }
+            }
+            Frame::Crypto { offset, data } => {
+                self.hs.on_crypto(space, offset, data)?;
+                self.handshake_progress(now)?;
+            }
+            Frame::Stream(s) => {
+                let id = StreamId(s.id);
+                if !self.recv_stream(id, t)? {
+                    return Ok(());
+                }
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
+                let Some(recv) = st.recv.as_mut() else {
+                    return Err(TransportError::new(
+                        code::STREAM_STATE_ERROR,
+                        t,
+                        "STREAM on a send-only stream",
+                    ));
+                };
+                let grew = recv.on_data(s.offset, s.data, s.fin)?;
+                self.flow.on_received(grew)?;
+                self.events.push_back(Event::Readable(id));
+            }
+            Frame::ResetStream {
+                id,
+                error,
+                final_size,
+            } => {
+                let id = StreamId(id);
+                if !self.recv_stream(id, t)? {
+                    return Ok(());
+                }
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return Ok(());
+                };
+                let Some(recv) = st.recv.as_mut() else {
+                    return Err(TransportError::new(
+                        code::STREAM_STATE_ERROR,
+                        t,
+                        "RESET_STREAM on a send-only stream",
+                    ));
+                };
+                let grew = recv.on_reset(error, final_size)?;
+                self.flow.on_received(grew)?;
+                self.events.push_back(Event::Readable(id));
+            }
+            Frame::StopSending { id, error } => {
+                let id = StreamId(id);
+                if !self.send_stream_frame(id, t)? {
+                    return Ok(());
+                }
+                if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                    send.stop_requested = Some(error);
+                    if send.reset.is_none() {
+                        send.reset = Some(error);
+                        self.resets_due.push((id, error, send.buf.next_offset()));
+                    }
+                }
+            }
+            Frame::MaxData(max) => {
+                self.flow.on_max_data(max);
+                self.wake_writers();
+            }
+            Frame::MaxStreamData { id, max } => {
+                let id = StreamId(id);
+                if !self.send_stream_frame(id, t)? {
+                    return Ok(());
+                }
+                if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                    send.on_max_data(max);
+                    self.events.push_back(Event::Writable(id));
+                }
+            }
+            Frame::MaxStreams { dir, max } => match dir {
+                frame::Dir::Bi => self.bidi.on_max_streams(max),
+                frame::Dir::Uni => self.uni.on_max_streams(max),
+            },
+            Frame::DataBlocked(_)
+            | Frame::StreamDataBlocked { .. }
+            | Frame::StreamsBlocked { .. } => {}
+            Frame::NewConnectionId { .. } | Frame::RetireConnectionId(_) => {
+                // Spare connection IDs: milestone 5 (migration).
+            }
+            Frame::NewToken(_) => {
+                if self.side == Initiator::Server {
+                    return Err(TransportError::new(
+                        code::PROTOCOL_VIOLATION,
+                        t,
+                        "NEW_TOKEN from a client",
+                    ));
+                }
+            }
+            Frame::PathChallenge(data) => self.path_response = Some(data),
+            Frame::PathResponse(_) => {}
+            Frame::ConnectionClose(c) => {
+                self.events.push_back(Event::Closed(Closed::Peer {
+                    code: c.error,
+                    app: c.frame_type.is_none(),
+                    reason: c.reason.to_vec(),
+                }));
+                self.state = State::Draining;
+                self.drain_deadline = Some(now + self.drain_time());
+            }
+            Frame::HandshakeDone => {
+                if self.side == Initiator::Server {
+                    return Err(TransportError::new(
+                        code::PROTOCOL_VIOLATION,
+                        t,
+                        "HANDSHAKE_DONE from a client",
+                    ));
+                }
+                self.confirm();
+            }
+            Frame::Datagram(_) => {
+                return Err(TransportError::new(
+                    code::PROTOCOL_VIOLATION,
+                    t,
+                    "DATAGRAM not negotiated",
+                ));
+            }
+            Frame::AckFrequency { .. } | Frame::ImmediateAck => {
+                return Err(TransportError::new(
+                    code::PROTOCOL_VIOLATION,
+                    t,
+                    "ACK frequency not negotiated",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn on_acked(&mut self, r: Retx) {
+        match r {
+            Retx::Crypto(space, range) => self.hs.crypto_send(space).on_acked(range),
+            Retx::Stream { id, range, fin } => {
+                if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                    send.buf.on_acked(range);
+                    if fin {
+                        send.fin_acked = true;
+                    }
+                }
+                self.maybe_drop_stream(id);
+            }
+            Retx::HandshakeDone => {}
+        }
+    }
+
+    fn handshake_progress(&mut self, _now: Instant) -> Result<(), TransportError> {
+        if self.peer_params.is_none() {
+            if let Some(params) = self.hs.peer_params() {
+                let params = params?;
+                self.apply_peer_params(params)?;
+            }
+        }
+        while let Some(e) = self.hs.poll_event() {
+            match e {
+                TlsEvent::HandshakeKeys(keys) => self.keys[1] = Some(keys),
+                TlsEvent::OneRttKeys { keys, mut next } => {
+                    self.keys[2] = Some(keys);
+                    self.next_keys = Some(next.next_packet_keys());
+                    self.next_secrets = Some(next);
+                }
+                TlsEvent::Complete => {
+                    self.state = State::Established;
+                    self.events.push_back(Event::Connected);
+                    if self.side == Initiator::Server {
+                        // The server confirms the handshake when it completes
+                        // (RFC 9001, 4.1.2) and tells the client.
+                        self.handshake_done_due = true;
+                        self.confirm();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_peer_params(&mut self, p: TransportParams) -> Result<(), TransportError> {
+        let bad = |reason: &str| {
+            TransportError::new(code::TRANSPORT_PARAMETER_ERROR, 0, reason.to_string())
+        };
+        // RFC 9000, 7.3: the IDs the peer used must match what it says.
+        if p.initial_scid != Some(self.remote_cid) {
+            return Err(bad("initial_source_connection_id does not match"));
+        }
+        if self.side == Initiator::Client {
+            if p.original_dcid != Some(self.original_dcid) {
+                return Err(bad("original_destination_connection_id does not match"));
+            }
+            // No Retry in milestone 2.
+            if p.retry_scid.is_some() {
+                return Err(bad("retry_source_connection_id without a Retry"));
+            }
+        }
+        self.flow.on_max_data(p.initial_max_data);
+        self.bidi.on_max_streams(p.initial_max_streams_bidi);
+        self.uni.on_max_streams(p.initial_max_streams_uni);
+        self.peer_params = Some(p);
+        Ok(())
+    }
+
+    /// Moves to the next key phase (RFC 9001, 6): the peer updated, so our
+    /// sending key moves too. Our own updates come with milestone 4.
+    fn update_keys(&mut self) {
+        let (Some(next), Some(keys), Some(secrets)) = (
+            self.next_keys.take(),
+            self.keys[2].as_mut(),
+            self.next_secrets.as_mut(),
+        ) else {
+            return;
+        };
+        let old = std::mem::replace(&mut keys.remote.packet, next.remote);
+        keys.local.packet = next.local;
+        self.prev_remote = Some(old);
+        self.key_phase = !self.key_phase;
+        self.key_updates += 1;
+        self.next_keys = Some(secrets.next_packet_keys());
+    }
+
+    fn confirm(&mut self) {
+        if !self.confirmed {
+            self.confirmed = true;
+            // RFC 9001, 4.9.2: Handshake keys go once confirmed.
+            self.discard(SpaceId::Initial);
+            self.discard(SpaceId::Handshake);
+        }
+    }
+
+    fn discard(&mut self, space: SpaceId) {
+        let i = sidx(space);
+        if !self.discarded[i] {
+            self.discarded[i] = true;
+            self.keys[i] = None;
+            for p in self.spaces[i].discard() {
+                self.retx.remove(&p.token);
+            }
+        }
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        let peer = self.peer_params.as_ref().map_or(0, |p| p.max_idle_timeout);
+        let ours = self.config.idle_timeout;
+        if peer == 0 {
+            ours
+        } else {
+            ours.min(Duration::from_millis(peer))
+        }
+    }
+
+    /// Three PTOs; without RTT estimates (milestone 3), three times the
+    /// initial PTO of RFC 9002 (333 ms RTT, 6.2.2).
+    fn drain_time(&self) -> Duration {
+        Duration::from_millis(3 * 999)
+    }
+
+    /// Checks that a frame may name stream `id`, opening the peer's streams
+    /// up to it. `Ok(false)`: the stream was closed and dropped, so the frame
+    /// is late (a retransmission) and changes nothing.
+    fn known_stream(&mut self, id: StreamId, t: u64) -> Result<bool, TransportError> {
+        if self.streams.contains_key(&id) {
+            return Ok(true);
+        }
+        if id.initiator() == self.side {
+            // One of ours: not opened yet, or already closed and dropped.
+            let limits = if id.dir() == Dir::Bi {
+                &self.bidi
+            } else {
+                &self.uni
+            };
+            if id.index() >= limits.local_opened {
+                return Err(TransportError::new(
+                    code::STREAM_STATE_ERROR,
+                    t,
+                    "stream not opened",
+                ));
+            }
+            return Ok(false);
+        }
+        self.open_remote(id, t)?;
+        Ok(self.streams.contains_key(&id))
+    }
+
+    /// Same for frames about the peer's sending half (STREAM,
+    /// RESET_STREAM), which our unidirectional streams do not have.
+    fn recv_stream(&mut self, id: StreamId, t: u64) -> Result<bool, TransportError> {
+        if id.initiator() == self.side && id.dir() == Dir::Uni {
+            return Err(TransportError::new(
+                code::STREAM_STATE_ERROR,
+                t,
+                "send-only stream",
+            ));
+        }
+        self.known_stream(id, t)
+    }
+
+    /// Same for frames about our sending half (MAX_STREAM_DATA,
+    /// STOP_SENDING).
+    fn send_stream_frame(&mut self, id: StreamId, t: u64) -> Result<bool, TransportError> {
+        if id.initiator() != self.side && id.dir() == Dir::Uni {
+            return Err(TransportError::new(
+                code::STREAM_STATE_ERROR,
+                t,
+                "receive-only stream",
+            ));
+        }
+        self.known_stream(id, t)
+    }
+
+    fn open_remote(&mut self, id: StreamId, t: u64) -> Result<(), TransportError> {
+        let peer = self.peer_params.as_ref().ok_or_else(|| {
+            TransportError::new(
+                code::PROTOCOL_VIOLATION,
+                t,
+                "stream before transport parameters",
+            )
+        })?;
+        let (limits, send_max) = match id.dir() {
+            Dir::Bi => (
+                &mut self.bidi,
+                Some(peer.initial_max_stream_data_bidi_local),
+            ),
+            Dir::Uni => (&mut self.uni, None),
+        };
+        let opened = limits
+            .open_remote(id.index())
+            .map_err(|e| TransportError::new(e.code, t, e.reason))?;
+        let window = match id.dir() {
+            Dir::Bi => self.local_params.initial_max_stream_data_bidi_remote,
+            Dir::Uni => self.local_params.initial_max_stream_data_uni,
+        };
+        for index in opened {
+            let sid = StreamId::new(id.initiator(), id.dir(), index);
+            self.streams.insert(
+                sid,
+                StreamState {
+                    send: send_max.map(Send::new),
+                    recv: Some(Recv::new(window)),
+                },
+            );
+            self.accept_queue.push_back(sid);
+            self.events.push_back(Event::StreamOpened(sid));
+        }
+        Ok(())
+    }
+
+    fn wake_writers(&mut self) {
+        let ids: Vec<_> = self
+            .streams
+            .iter()
+            .filter(|(_, s)| s.send.as_ref().is_some_and(|s| !s.fin && s.reset.is_none()))
+            .map(|(id, _)| *id)
+            .collect();
+        self.events.extend(ids.into_iter().map(Event::Writable));
+    }
+
+    fn maybe_drop_stream(&mut self, id: StreamId) {
+        let done = self.streams.get(&id).is_some_and(|s| {
+            !s.send.as_ref().is_some_and(|x| !x.is_done())
+                && !s
+                    .recv
+                    .as_ref()
+                    .is_some_and(|r| !r.is_finished() && r.reset.is_none())
+        });
+        if done {
+            self.streams.remove(&id);
+            if id.initiator() != self.side {
+                match id.dir() {
+                    Dir::Bi => self.bidi.on_remote_closed(),
+                    Dir::Uni => self.uni.on_remote_closed(),
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ streams
+
+    /// Opens a stream of ours, if the peer's limit allows.
+    pub fn open(&mut self, dir: Dir) -> Option<StreamId> {
+        if self.state != State::Established {
+            return None;
+        }
+        let peer = self.peer_params.as_ref()?;
+        let (index, send_max) = match dir {
+            Dir::Bi => (
+                self.bidi.open_local()?,
+                peer.initial_max_stream_data_bidi_remote,
+            ),
+            Dir::Uni => (self.uni.open_local()?, peer.initial_max_stream_data_uni),
+        };
+        let id = StreamId::new(self.side, dir, index);
+        let recv = (dir == Dir::Bi)
+            .then(|| Recv::new(self.local_params.initial_max_stream_data_bidi_local));
+        self.streams.insert(
+            id,
+            StreamState {
+                send: Some(Send::new(send_max)),
+                recv,
+            },
+        );
+        Some(id)
+    }
+
+    /// The next stream the peer opened.
+    pub fn accept_stream(&mut self) -> Option<StreamId> {
+        self.accept_queue.pop_front()
+    }
+
+    fn send_half(&mut self, id: StreamId) -> Option<&mut Send> {
+        self.streams.get_mut(&id)?.send.as_mut()
+    }
+
+    /// Queues `data` on a stream. Flow control is the caller's to respect
+    /// ([`Connection::send_credit`]); what is queued past it waits.
+    pub fn write(&mut self, id: StreamId, data: Bytes) -> bool {
+        match self.send_half(id) {
+            Some(s) if !s.fin && s.reset.is_none() => {
+                s.buf.push(data);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Room flow control leaves on a stream (and the connection) now.
+    pub fn send_credit(&mut self, id: StreamId) -> u64 {
+        let conn = self.flow.credit();
+        self.send_half(id).map_or(0, |s| s.credit().min(conn))
+    }
+
+    pub fn finish(&mut self, id: StreamId) -> bool {
+        match self.send_half(id) {
+            Some(s) if s.reset.is_none() => {
+                s.fin = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Hands the next bytes of a stream to `f`. Returns how many, or `None`
+    /// for a stream without a receiving half.
+    pub fn read(&mut self, id: StreamId, f: impl FnMut(&[u8])) -> Option<usize> {
+        let recv = self.streams.get_mut(&id)?.recv.as_mut()?;
+        let n = recv.read(f);
+        self.flow.on_consumed(n as u64);
+        self.maybe_drop_stream(id);
+        Some(n)
+    }
+
+    /// Whether every byte of the stream up to its FIN was read (or the
+    /// stream is gone).
+    pub fn is_finished(&self, id: StreamId) -> bool {
+        !self
+            .streams
+            .get(&id)
+            .and_then(|s| s.recv.as_ref())
+            .is_some_and(|r| !r.is_finished())
+    }
+
+    /// Closes the connection with an application error.
+    pub fn close(&mut self, now: Instant, code: u64, reason: &str) {
+        if matches!(self.state, State::Closing | State::Draining | State::Closed) {
+            return;
+        }
+        self.close = Some((true, TransportError::new(code, 0, reason)));
+        self.state = State::Closing;
+        self.drain_deadline = Some(now + self.drain_time());
+        self.events.push_back(Event::Closed(Closed::Local {
+            code,
+            app: true,
+            reason: reason.into(),
+        }));
+    }
+
+    fn fail(&mut self, e: TransportError) {
+        if matches!(self.state, State::Closing | State::Draining | State::Closed) {
+            return;
+        }
+        self.events.push_back(Event::Closed(Closed::Local {
+            code: e.code,
+            app: false,
+            reason: e.reason.clone(),
+        }));
+        self.close = Some((false, e));
+        self.state = State::Closing;
+    }
+
+    // ------------------------------------------------------------ timers
+
+    /// When [`Connection::on_timeout`] must be called next.
+    pub fn next_timeout(&self) -> Option<Instant> {
+        match self.state {
+            State::Closed => None,
+            State::Draining | State::Closing => self.drain_deadline,
+            _ => {
+                let ack = self.spaces[2].ack_deadline();
+                Some(ack.map_or(self.idle_deadline, |a| a.min(self.idle_deadline)))
+            }
+        }
+    }
+
+    pub fn on_timeout(&mut self, now: Instant) {
+        match self.state {
+            State::Closed => {}
+            State::Draining | State::Closing => {
+                if self.drain_deadline.is_some_and(|d| now >= d) {
+                    self.state = State::Closed;
+                }
+            }
+            _ => {
+                if now >= self.idle_deadline {
+                    self.state = State::Closed;
+                    self.events.push_back(Event::Closed(Closed::Idle));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ send
+
+    /// Writes the next datagram into `out` and returns its length, or
+    /// `None` when there is nothing to send now. Packets of several spaces
+    /// are coalesced into one datagram.
+    pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        match self.state {
+            State::Draining | State::Closed => return None,
+            State::Closing => return self.send_close(now, out),
+            _ => {}
+        }
+        let mut room = out.len().min(self.config.max_datagram);
+        if !self.validated {
+            let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
+            room = room.min(allowed as usize);
+        }
+        if room < 64 {
+            return None;
+        }
+        let wants: Vec<SpaceId> = SPACES
+            .into_iter()
+            .filter(|s| self.has_to_send(now, *s))
+            .collect();
+        let last = *wants.last()?;
+        let mut len = 0;
+        let mut initial_eliciting = false;
+        let mut has_initial = false;
+        for space in wants {
+            let pad_to = if space == last {
+                let pad = has_initial || space == SpaceId::Initial;
+                let pad = pad
+                    && (self.side == Initiator::Client
+                        || initial_eliciting
+                        || space == SpaceId::Initial);
+                if pad {
+                    MIN_INITIAL.min(room)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let Some((n, eliciting)) =
+                self.build_packet(now, space, &mut out[len..room], pad_to.saturating_sub(len))
+            else {
+                continue;
+            };
+            if space == SpaceId::Initial {
+                has_initial = true;
+                initial_eliciting = eliciting;
+            }
+            len += n;
+            // A client's first Handshake packet ends its use of Initial keys
+            // (RFC 9001, 4.9.1).
+            if space == SpaceId::Handshake && self.side == Initiator::Client {
+                self.discard(SpaceId::Initial);
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        self.bytes_out += len as u64;
+        Some(len)
+    }
+
+    fn has_to_send(&self, now: Instant, space: SpaceId) -> bool {
+        let i = sidx(space);
+        if self.keys[i].is_none() {
+            return false;
+        }
+        let sp = &self.spaces[i];
+        if sp.ack_due(now) {
+            return true;
+        }
+        if self.hs_send_pending(space) {
+            return true;
+        }
+        if space != SpaceId::Data {
+            return false;
+        }
+        self.handshake_done_due
+            || self.path_response.is_some()
+            || self.flow.max_data_due
+            || self.bidi.max_streams_due
+            || self.uni.max_streams_due
+            || self.streams.iter().any(|(_, s)| {
+                s.recv.as_ref().is_some_and(|r| r.max_data_due)
+                    || s.send.as_ref().is_some_and(|x| self.stream_has_data(x))
+            })
+    }
+
+    fn hs_send_pending(&self, space: SpaceId) -> bool {
+        self.hs.has_crypto(space)
+    }
+
+    fn stream_has_data(&self, s: &Send) -> bool {
+        if s.reset.is_some() {
+            return false;
+        }
+        let new_ok = s.buf.has_new() && s.buf.next_offset() < s.max_data && self.flow.credit() > 0;
+        s.buf.has_lost() || new_ok || (s.fin && !s.fin_sent && !s.buf.has_new())
+    }
+
+    /// Resets our sending half of a stream (RESET_STREAM).
+    pub fn reset(&mut self, id: StreamId, error: u64) -> bool {
+        match self.send_half(id) {
+            Some(s) if s.reset.is_none() => {
+                s.reset = Some(error);
+                let size = s.buf.next_offset();
+                self.resets_due.push((id, error, size));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Asks the peer to stop sending on a stream (STOP_SENDING).
+    pub fn stop(&mut self, id: StreamId, error: u64) -> bool {
+        if self.streams.get(&id).is_some_and(|s| s.recv.is_some()) {
+            self.stops_due.push((id, error));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_close(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        if self.close_sent {
+            return None;
+        }
+        if self.drain_deadline.is_none() {
+            self.drain_deadline = Some(now + self.drain_time());
+        }
+        let space = *SPACES
+            .iter()
+            .rev()
+            .find(|s| self.keys[sidx(**s)].is_some())?;
+        let room = out.len().min(self.config.max_datagram);
+        let pad = if self.side == Initiator::Client && space == SpaceId::Initial {
+            MIN_INITIAL.min(room)
+        } else {
+            0
+        };
+        let (n, _) = self.build_packet(now, space, &mut out[..room], pad)?;
+        self.close_sent = true;
+        Some(n)
+    }
+
+    /// Builds one packet of `space` at the front of `out`, at least
+    /// `min_len` bytes long. Returns its length and whether it is
+    /// ack-eliciting.
+    fn build_packet(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        out: &mut [u8],
+        min_len: usize,
+    ) -> Option<(usize, bool)> {
+        let i = sidx(space);
+        self.keys[i].as_ref()?;
+        let tag = 16;
+        let pn = self.spaces[i].next_pn();
+        let pn_len = packet::pn_len(pn, self.spaces[i].largest_acked());
+        let kind = match space {
+            SpaceId::Initial => Kind::Initial,
+            SpaceId::Handshake => Kind::Handshake,
+            SpaceId::Data => Kind::Short,
+        };
+        let header_len = if kind == Kind::Short {
+            1 + self.remote_cid.len() + pn_len
+        } else {
+            packet::long_header_len(kind, self.remote_cid.len(), self.local_cid.len(), 0, pn_len)
+        };
+        if out.len() < header_len + tag + 8 {
+            return None;
+        }
+        let end = out.len() - tag;
+        let mut w = header_len;
+        let mut records = Vec::new();
+        let mut eliciting = false;
+        let mut ack_sent = false;
+
+        if self.state == State::Closing {
+            let (app, e) = self.close.clone()?;
+            // An application close before 1-RTT keys goes out as the
+            // transport error APPLICATION_ERROR (RFC 9000, 10.2.3).
+            let c = if app && space == SpaceId::Data {
+                Close {
+                    error: e.code,
+                    frame_type: None,
+                    reason: e.reason.as_bytes(),
+                }
+            } else if app {
+                Close {
+                    error: code::APPLICATION_ERROR,
+                    frame_type: Some(0),
+                    reason: b"",
+                }
+            } else {
+                Close {
+                    error: e.code,
+                    frame_type: Some(e.frame_type),
+                    reason: e.reason.as_bytes(),
+                }
+            };
+            let mut f = Frame::ConnectionClose(c);
+            if f.len() > end - w {
+                f = Frame::ConnectionClose(Close { reason: b"", ..c });
+            }
+            w += f.encode(&mut out[w..end])?;
+        } else {
+            // ACK first.
+            if self.spaces[i].has_ack_to_send() {
+                let (ranges, delay) = self.spaces[i].ack_frame(now);
+                let ranges: Vec<_> = ranges.collect();
+                let delay = if space == SpaceId::Data {
+                    (delay.as_micros() as u64) >> self.local_params.ack_delay_exponent
+                } else {
+                    0
+                };
+                if let Some((n, _)) = frame::write_ack(&mut out[w..end], &ranges, delay, None) {
+                    w += n;
+                    ack_sent = true;
+                }
+            }
+            if space == SpaceId::Data {
+                w = self.write_control(&mut out[..end], w, &mut records, &mut eliciting);
+            }
+            // CRYPTO.
+            loop {
+                let avail = end - w;
+                if avail < 16 || !self.hs.has_crypto(space) {
+                    break;
+                }
+                let Some((offset, data)) = self.hs.crypto_send(space).next_piece(avail - 11) else {
+                    break;
+                };
+                let f = Frame::Crypto {
+                    offset,
+                    data: &data,
+                };
+                w += f.encode(&mut out[w..end]).expect("sized above");
+                records.push(Retx::Crypto(space, offset..offset + data.len() as u64));
+                eliciting = true;
+            }
+            if space == SpaceId::Data {
+                w = self.write_streams(&mut out[..end], w, &mut records, &mut eliciting);
+            }
+        }
+        if w == header_len {
+            return None;
+        }
+        // Header protection samples 16 bytes from 4 bytes after the start
+        // of the packet number; pad short payloads, and up to `min_len`.
+        let min_payload = 4usize.saturating_sub(pn_len);
+        let want = (header_len + min_payload)
+            .max(min_len.saturating_sub(tag))
+            .min(end);
+        let padded = want > w;
+        if padded {
+            out[w..want].fill(0);
+            w = want;
+        }
+        let payload_len = w - header_len;
+        let (h, pn_offset) = if kind == Kind::Short {
+            packet::write_short(out, &self.remote_cid, self.key_phase, pn, pn_len)?
+        } else {
+            packet::write_long(
+                out,
+                kind,
+                self.version,
+                &self.remote_cid,
+                &self.local_cid,
+                &[],
+                pn,
+                pn_len,
+                payload_len,
+                tag,
+            )?
+        };
+        debug_assert_eq!(h, header_len);
+        let total = w + tag;
+        let keys = self.keys[i].as_ref()?;
+        packet::seal(&mut out[..total], pn_offset, pn, &keys.local).ok()?;
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+        if !records.is_empty() {
+            self.retx.insert(token, records);
+        }
+        let in_flight = eliciting || padded;
+        self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token);
+        if ack_sent {
+            self.spaces[i].on_ack_sent();
+        }
+        Some((total, eliciting))
+    }
+
+    /// HANDSHAKE_DONE, PATH_RESPONSE, flow control and stream control
+    /// frames, as many as fit.
+    fn write_control(
+        &mut self,
+        out: &mut [u8],
+        mut w: usize,
+        records: &mut Vec<Retx>,
+        eliciting: &mut bool,
+    ) -> usize {
+        let mut put = |w: &mut usize, f: Frame<'_>| -> bool {
+            match f.encode(&mut out[*w..]) {
+                Some(n) => {
+                    *w += n;
+                    *eliciting = true;
+                    true
+                }
+                None => false,
+            }
+        };
+        if self.handshake_done_due && put(&mut w, Frame::HandshakeDone) {
+            self.handshake_done_due = false;
+            records.push(Retx::HandshakeDone);
+        }
+        if let Some(d) = self.path_response {
+            if put(&mut w, Frame::PathResponse(d)) {
+                self.path_response = None;
+            }
+        }
+        if self.flow.max_data_due && put(&mut w, Frame::MaxData(self.flow.recv_max)) {
+            self.flow.max_data_due = false;
+        }
+        if self.bidi.max_streams_due
+            && put(
+                &mut w,
+                Frame::MaxStreams {
+                    dir: frame::Dir::Bi,
+                    max: self.bidi.remote_max,
+                },
+            )
+        {
+            self.bidi.max_streams_due = false;
+        }
+        if self.uni.max_streams_due
+            && put(
+                &mut w,
+                Frame::MaxStreams {
+                    dir: frame::Dir::Uni,
+                    max: self.uni.remote_max,
+                },
+            )
+        {
+            self.uni.max_streams_due = false;
+        }
+        for (id, s) in self.streams.iter_mut() {
+            if let Some(r) = s.recv.as_mut() {
+                if r.max_data_due
+                    && put(
+                        &mut w,
+                        Frame::MaxStreamData {
+                            id: id.0,
+                            max: r.max_data,
+                        },
+                    )
+                {
+                    r.max_data_due = false;
+                }
+            }
+        }
+        while let Some(&(id, error, final_size)) = self.resets_due.last() {
+            if !put(
+                &mut w,
+                Frame::ResetStream {
+                    id: id.0,
+                    error,
+                    final_size,
+                },
+            ) {
+                break;
+            }
+            self.resets_due.pop();
+        }
+        while let Some(&(id, error)) = self.stops_due.last() {
+            if !put(&mut w, Frame::StopSending { id: id.0, error }) {
+                break;
+            }
+            self.stops_due.pop();
+        }
+        w
+    }
+
+    /// STREAM frames, stream by stream, as much as fits and flow control
+    /// allows.
+    fn write_streams(
+        &mut self,
+        out: &mut [u8],
+        mut w: usize,
+        records: &mut Vec<Retx>,
+        eliciting: &mut bool,
+    ) -> usize {
+        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
+        for id in ids {
+            loop {
+                let avail = out.len() - w;
+                // Type, ID, offset and length at their largest, plus a byte.
+                let worst = 1 + 8 + 8 + 2;
+                if avail <= worst {
+                    return w;
+                }
+                let credit = self.flow.credit();
+                let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) else {
+                    break;
+                };
+                if send.reset.is_some() {
+                    break;
+                }
+                let was_next = send.buf.next_offset();
+                let limit = send.max_data.min(was_next + credit);
+                let max = (avail - worst) as u64;
+                match send.buf.next_range(max, limit) {
+                    Some(range) => {
+                        let len = (range.end - range.start) as usize;
+                        if range.start >= was_next {
+                            self.flow.sent += len as u64;
+                        }
+                        let fin = send.fin && range.end == send.buf.end();
+                        let h = frame::write_stream_header(
+                            &mut out[w..],
+                            id.0,
+                            range.start,
+                            len,
+                            true,
+                            fin,
+                        )
+                        .expect("room checked");
+                        w += h;
+                        for piece in send.buf.slices(range.clone()) {
+                            out[w..w + piece.len()].copy_from_slice(piece);
+                            w += piece.len();
+                        }
+                        if fin {
+                            send.fin_sent = true;
+                        }
+                        records.push(Retx::Stream { id, range, fin });
+                        *eliciting = true;
+                    }
+                    None => {
+                        if send.fin && !send.fin_sent && !send.buf.has_new() {
+                            let at = send.buf.end();
+                            let h =
+                                frame::write_stream_header(&mut out[w..], id.0, at, 0, true, true)
+                                    .expect("room checked");
+                            w += h;
+                            send.fin_sent = true;
+                            records.push(Retx::Stream {
+                                id,
+                                range: at..at,
+                                fin: true,
+                            });
+                            *eliciting = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        w
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::tls::tests::configs;
+
+    struct Pair {
+        client: Connection,
+        server: Connection,
+        now: Instant,
+        /// Datagrams each way, and the largest.
+        sent: [usize; 2],
+        largest: usize,
+    }
+
+    fn cid(b: u8) -> ConnectionId {
+        ConnectionId::new(&[b; 8]).unwrap()
+    }
+
+    fn pair(config: Config) -> Pair {
+        let (sc, cc) = configs();
+        pair_with(config, sc, cc)
+    }
+
+    fn pair_with(
+        config: Config,
+        sc: Arc<rustls::ServerConfig>,
+        cc: Arc<rustls::ClientConfig>,
+    ) -> Pair {
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            config.clone(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        assert!(n >= MIN_INITIAL, "client Initial datagram of {n} bytes");
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let mut server = Connection::accept(sc, config, cid(2), dcid, scid, now).unwrap();
+        server.handle(now, &mut buf[..n]);
+        Pair {
+            client,
+            server,
+            now,
+            sent: [1, 0],
+            largest: n,
+        }
+    }
+
+    impl Pair {
+        /// Moves datagrams both ways until neither side has anything to
+        /// send; delayed ACKs are let fall due. `app` runs between rounds.
+        fn run(&mut self, mut app: impl FnMut(&mut Connection, &mut Connection)) {
+            let mut buf = vec![0; 65536];
+            let mut quiet = 0;
+            for _ in 0..100_000 {
+                let mut moved = false;
+                while let Some(n) = self.client.poll_transmit(self.now, &mut buf) {
+                    self.largest = self.largest.max(n);
+                    self.sent[0] += 1;
+                    self.server.handle(self.now, &mut buf[..n]);
+                    moved = true;
+                }
+                while let Some(n) = self.server.poll_transmit(self.now, &mut buf) {
+                    self.largest = self.largest.max(n);
+                    self.sent[1] += 1;
+                    self.client.handle(self.now, &mut buf[..n]);
+                    moved = true;
+                }
+                app(&mut self.client, &mut self.server);
+                if moved {
+                    quiet = 0;
+                } else {
+                    quiet += 1;
+                    if quiet > 3 {
+                        return;
+                    }
+                    // Let delayed ACKs fall due.
+                    self.now += Duration::from_millis(30);
+                    self.client.on_timeout(self.now);
+                    self.server.on_timeout(self.now);
+                }
+            }
+            panic!("no quiet after 100000 rounds");
+        }
+    }
+
+    fn events(c: &mut Connection) -> Vec<Event> {
+        std::iter::from_fn(|| c.poll_event()).collect()
+    }
+
+    #[test]
+    fn our_client_and_server_complete_a_handshake() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && p.server.is_established());
+        assert!(events(&mut p.client).contains(&Event::Connected));
+        assert!(events(&mut p.server).contains(&Event::Connected));
+        assert!(p.client.confirmed && p.server.confirmed);
+        assert_eq!(p.client.alpn(), Some(&b"giong"[..]));
+        // Initial and Handshake keys are gone on both sides.
+        for c in [&p.client, &p.server] {
+            assert!(c.keys[0].is_none() && c.keys[1].is_none() && c.keys[2].is_some());
+        }
+        assert!(p.largest <= MIN_INITIAL);
+    }
+
+    /// 3 MiB up and back on one stream: three times the stream window, so
+    /// MAX_STREAM_DATA has to keep the data moving.
+    #[test]
+    fn a_stream_echoes_three_mebibytes() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let msg: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert_eq!(id, StreamId(0));
+        p.client.write(id, Bytes::from(msg.clone()));
+        p.client.finish(id);
+        let mut at_server = Vec::new();
+        let mut back = Vec::new();
+        let mut echoed = false;
+        p.run(|c, s| {
+            while let Some(sid) = s.accept_stream() {
+                assert_eq!(sid, id);
+            }
+            s.read(id, |b| at_server.extend_from_slice(b));
+            if !echoed && s.is_finished(id) && at_server.len() == msg.len() {
+                s.write(id, Bytes::from(at_server.clone()));
+                s.finish(id);
+                echoed = true;
+            }
+            c.read(id, |b| back.extend_from_slice(b));
+        });
+        assert_eq!(at_server.len(), msg.len());
+        assert!(at_server == msg);
+        assert!(back == msg, "{} of {} bytes back", back.len(), msg.len());
+        assert!(p.client.is_finished(id));
+        // About 1,100 stream bytes per 1,200-byte datagram each way.
+        assert!(p.sent[0] > 2_700 && p.sent[1] > 2_700, "{:?}", p.sent);
+        // Both halves done: the stream is gone on both sides.
+        assert!(p.client.streams.is_empty() && p.server.streams.is_empty());
+        assert!(p.largest <= MIN_INITIAL);
+    }
+
+    #[test]
+    fn many_streams_open_past_the_limit_as_others_close() {
+        let config = Config {
+            max_streams_bidi: 4,
+            ..Config::default()
+        };
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        let mut done = 0;
+        let mut opened = 0;
+        for _ in 0..20 {
+            while opened < 40 {
+                let Some(id) = p.client.open(Dir::Bi) else {
+                    break;
+                };
+                opened += 1;
+                p.client.write(id, Bytes::from_static(b"ping"));
+                p.client.finish(id);
+            }
+            p.run(|c, s| {
+                while let Some(id) = s.accept_stream() {
+                    s.write(id, Bytes::from_static(b"pong"));
+                    s.finish(id);
+                }
+                let ids: Vec<_> = s.streams.keys().copied().collect();
+                for id in ids {
+                    s.read(id, |_| {});
+                }
+                let ids: Vec<_> = c.streams.keys().copied().collect();
+                for id in ids {
+                    let mut got = Vec::new();
+                    c.read(id, |b| got.extend_from_slice(b));
+                    if c.is_finished(id) && !c.streams.contains_key(&id) {
+                        done += 1;
+                    }
+                }
+            });
+            if opened == 40 {
+                break;
+            }
+        }
+        assert_eq!(opened, 40, "MAX_STREAMS should have let all 40 open");
+        assert!(p.client.streams.is_empty(), "{:?}", p.client.streams.keys());
+        let _ = done;
+    }
+
+    /// A second connection with the same configurations resumes the TLS
+    /// session (a PSK, no certificate) and completes all the same.
+    #[test]
+    fn a_resumed_session_completes() {
+        let (sc, cc) = configs();
+        for round in 0..3 {
+            let mut p = pair_with(Config::default(), sc.clone(), cc.clone());
+            p.run(|_, _| {});
+            assert!(
+                p.client.is_established() && p.server.is_established(),
+                "round {round}"
+            );
+            let id = p.client.open(Dir::Bi).unwrap();
+            p.client.write(id, Bytes::from_static(b"hi"));
+            p.client.finish(id);
+            let mut got = Vec::new();
+            p.run(|_, s| {
+                while s.accept_stream().is_some() {}
+                s.read(id, |b| got.extend_from_slice(b));
+            });
+            assert_eq!(got, b"hi", "round {round}");
+        }
+    }
+
+    /// Found by the `conn` fuzz target: a peer's late STREAM or
+    /// RESET_STREAM (a retransmission) for a stream already closed and
+    /// dropped is ignored, where it used to panic.
+    #[test]
+    fn late_frames_for_a_dropped_stream_change_nothing() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from_static(b"ping"));
+        p.client.finish(id);
+        let mut echoed = false;
+        let mut back = Vec::new();
+        p.run(|c, s| {
+            while s.accept_stream().is_some() {}
+            let mut got = Vec::new();
+            s.read(id, |b| got.extend_from_slice(b));
+            if !echoed && s.is_finished(id) {
+                s.write(id, Bytes::from_static(b"pong"));
+                s.finish(id);
+                echoed = true;
+            }
+            c.read(id, |b| back.extend_from_slice(b));
+        });
+        assert_eq!(back, b"pong");
+        assert!(!p.server.streams.contains_key(&id), "server kept stream 0");
+        let frames = [
+            Frame::Stream(frame::Stream {
+                id: id.0,
+                offset: 0,
+                data: b"ping",
+                fin: true,
+            }),
+            Frame::ResetStream {
+                id: id.0,
+                error: 1,
+                final_size: 4,
+            },
+            Frame::StopSending { id: id.0, error: 1 },
+            Frame::MaxStreamData {
+                id: id.0,
+                max: 1 << 20,
+            },
+        ];
+        for (pn, f) in frames.iter().enumerate() {
+            let mut buf = [0; 64];
+            let n = f.encode(&mut buf).unwrap();
+            let pn = 1_000 + pn as u64;
+            p.server
+                .handle_payload(p.now, SpaceId::Data, Kind::Short, pn, &buf[..n])
+                .unwrap();
+        }
+        assert!(!p.server.is_closed());
+        assert!(!p.server.streams.contains_key(&id));
+    }
+
+    #[test]
+    fn closing_tells_the_peer() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        events(&mut p.server);
+        p.client.close(p.now, 42, "bye");
+        p.run(|_, _| {});
+        assert!(events(&mut p.server).contains(&Event::Closed(Closed::Peer {
+            code: 42,
+            app: true,
+            reason: b"bye".to_vec(),
+        })));
+        // Both drain, then are closed.
+        p.now += Duration::from_secs(4);
+        p.client.on_timeout(p.now);
+        p.server.on_timeout(p.now);
+        assert!(p.client.is_closed() && p.server.is_closed());
+    }
+
+    #[test]
+    fn a_server_sends_at_most_three_times_what_it_received() {
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let mut server =
+            Connection::accept(sc, Config::default(), cid(2), cid(7), cid(1), now).unwrap();
+        server.handle(now, &mut buf[..n]);
+        let mut out = 0;
+        while let Some(m) = server.poll_transmit(now, &mut buf) {
+            out += m;
+        }
+        assert!(out > 0 && out <= 3 * n, "{out} bytes for {n} received");
+    }
+
+    #[test]
+    fn idle_connections_time_out() {
+        let config = Config {
+            idle_timeout: Duration::from_secs(5),
+            ..Config::default()
+        };
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        let t = p.client.next_timeout().unwrap();
+        assert!(t <= p.now + Duration::from_secs(5));
+        p.client.on_timeout(t);
+        assert!(p.client.is_closed());
+        assert!(events(&mut p.client).contains(&Event::Closed(Closed::Idle)));
+    }
+}

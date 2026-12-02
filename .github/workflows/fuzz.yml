@@ -131,6 +131,7 @@ jobs:
           { "crate": "giong-quic", "target": "packet" }
           { "crate": "giong-quic", "target": "frame" }
           { "crate": "giong-quic", "target": "params" }
+          { "crate": "giong-quic", "target": "conn" }
           { "crate": "giong-proto", "target": "differential" }
           { "crate": "giong-grpc", "target": "framing" }
           { "crate": "giong-grpc", "target": "gzip" }
