@@ -24,9 +24,6 @@ socket2 = "0.6"
 libc = "0.2.172"
 socket2 = { version = "0.6", features = ["all"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-io-uring = "0.7.3"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -89,6 +86,12 @@ loom = "0.7"
 
 [dev-dependencies]
 libc = "0.2.172"
+
+# The io_uring binding giong used before its own (`src/sys/uring.rs`): a
+# test checks that every submission entry giong builds is byte for byte the
+# one this crate builds.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+io-uring = "0.7.3"
 
 # The soak test reads the process's handle count and memory; driver and
 # UDP tests ask whether they run under Wine and how a socket behaves; the
