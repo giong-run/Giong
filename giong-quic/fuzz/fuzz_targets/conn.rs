@@ -4,8 +4,10 @@
 //! in as if they came in authenticated packets (`Connection::fuzz_frames`,
 //! past the AEAD a fuzzer cannot forge), the clock moved, and the
 //! application opening, writing, reading, resetting, stopping and closing,
-//! updating keys, sending datagrams and issuing connection IDs, and
-//! stateless resets forged with the ends' own reset key. Never panic, never loop, and never send a datagram larger than allowed.
+//! updating keys, sending datagrams and issuing connection IDs; stateless
+//! resets forged with the ends' own reset key; the client's address
+//! changing (with or without its knowing) and datagrams forwarded from
+//! elsewhere. Never panic, never loop, and never send a datagram larger than allowed.
 //!
 //! The first byte is the mode: bit 0, the handshake completes cleanly
 //! before the fuzzer's operations (else they start from the client's first
@@ -18,6 +20,7 @@
 #![no_main]
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -110,8 +113,9 @@ impl Ops<'_> {
 
 struct End {
     c: Connection,
-    /// Datagrams on their way to this end, with their ECN codepoints.
-    inbox: VecDeque<(Vec<u8>, Option<EcnCodepoint>)>,
+    /// Datagrams on their way to this end, with their ECN codepoints and
+    /// where they come from.
+    inbox: VecDeque<(Vec<u8>, Option<EcnCodepoint>, SocketAddr)>,
     /// Streams this end opened or accepted.
     streams: Vec<StreamId>,
 }
@@ -122,6 +126,8 @@ struct Net {
     /// The largest datagram the path carries: larger ones vanish, as path
     /// MTU discovery's probes do on a narrow path.
     path_mtu: usize,
+    /// The ends' addresses: the client's moves.
+    at: [SocketAddr; 2],
 }
 
 impl Net {
@@ -130,21 +136,24 @@ impl Net {
         let mut buf = [0; 1500];
         for i in 0..2 {
             for _ in 0..QUEUE {
-                let Some((n, ecn)) = self.ends[i].c.poll_transmit_ecn(self.now, &mut buf) else {
+                let Some(t) = self.ends[i].c.poll_transmit_to(self.now, &mut buf) else {
                     break;
                 };
+                let n = t.len;
                 assert!(n <= config().max_mtu, "a datagram of {n} bytes");
+                // To an address the other end left: gone.
+                let there = !t.to.is_some_and(|to| to != self.at[1 - i]);
                 let inbox = &mut self.ends[1 - i].inbox;
-                if n <= self.path_mtu && inbox.len() < QUEUE {
-                    inbox.push_back((buf[..n].to_vec(), ecn));
+                if there && n <= self.path_mtu && inbox.len() < QUEUE {
+                    inbox.push_back((buf[..n].to_vec(), t.ecn, self.at[i]));
                 }
             }
         }
     }
 
     fn deliver(&mut self, i: usize) {
-        if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
-            self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+        if let Some((mut d, ecn, from)) = self.ends[i].inbox.pop_front() {
+            self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
         }
     }
 
@@ -280,6 +289,10 @@ impl Net {
             ends: [end(client), end(server)],
             now,
             path_mtu,
+            at: [
+                SocketAddr::from(([10, 0, 0, 1], 40_000)),
+                SocketAddr::from(([10, 0, 0, 2], 443)),
+            ],
         }
     }
 
@@ -310,8 +323,8 @@ impl Net {
                 52..=55 => {
                     // Remarked: CE, ECT(1), or bleached.
                     let ecn = EcnCodepoint::from_bits(ops.byte());
-                    if let Some((mut d, _)) = self.ends[i].inbox.pop_front() {
-                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+                    if let Some((mut d, _, from)) = self.ends[i].inbox.pop_front() {
+                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
                     }
                 }
                 48..=51 => {
@@ -324,17 +337,18 @@ impl Net {
                     // Corrupted on the way.
                     let at = usize::from(ops.u16());
                     let x = ops.byte() | 1;
-                    if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
+                    if let Some((mut d, ecn, from)) = self.ends[i].inbox.pop_front() {
                         let n = d.len();
                         d[at % n] ^= x;
-                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
                     }
                 }
                 64..=71 => {
                     // Made up whole.
                     let n = usize::from(ops.u16() % 1500);
                     let mut d = ops.bytes(n).to_vec();
-                    self.ends[i].c.handle(self.now, &mut d);
+                    let from = self.at[1 - i];
+                    self.ends[i].c.handle_from(self.now, from, &mut d, None);
                 }
                 72..=95 => {
                     // Frames of a hostile peer, in an authenticated packet.
@@ -347,6 +361,33 @@ impl Net {
                     let n = usize::from(ops.byte()) * 4;
                     let payload = ops.bytes(n).to_vec();
                     self.ends[i].c.fuzz_frames(self.now, space, pn, &payload);
+                }
+                108..=111 => {
+                    // The client's address changes: a NAT rebinding (a new
+                    // port) or a move to another network, which the client
+                    // itself may know of and migrate for.
+                    let b = ops.byte();
+                    let ip = if b & 1 == 0 {
+                        [10, 0, 0, 1]
+                    } else {
+                        [10, 0, b, 2]
+                    };
+                    self.at[0] = SocketAddr::from((ip, 40_000 + u16::from(b)));
+                    if b & 2 != 0 {
+                        let now = self.now;
+                        let _ = self.ends[0].c.migrate(now);
+                    }
+                }
+                112..=115 => {
+                    // An on-path attacker forwards a copy of the next
+                    // datagram from its own address, ahead of the original.
+                    let b = ops.byte();
+                    if let Some((d, ecn, _)) = self.ends[i].inbox.front() {
+                        let mut d = d.clone();
+                        let ecn = *ecn;
+                        let from = SocketAddr::from(([198, 18, 0, b], 4433));
+                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
+                    }
                 }
                 104..=107 => {
                     // A stateless reset from the other end's side, for one
@@ -364,7 +405,10 @@ impl Net {
                     random.resize(len - 16, 0x40);
                     let mut d = vec![0; len];
                     if let Some(n) = packet::write_stateless_reset(&mut d, len, &token, &random) {
-                        self.ends[i].c.handle(self.now, &mut d[..n]);
+                        let from = self.at[1 - i];
+                        self.ends[i]
+                            .c
+                            .handle_from(self.now, from, &mut d[..n], None);
                     }
                 }
                 96..=103 => {

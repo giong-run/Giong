@@ -27,6 +27,8 @@ struct Quinn {
     read: Vec<(qp::StreamId, Vec<u8>, bool)>,
     /// A server that answers a first Initial with a Retry.
     retry: bool,
+    /// Where our datagrams come from, as quinn sees them.
+    peer: SocketAddr,
 }
 
 impl Quinn {
@@ -47,6 +49,7 @@ impl Quinn {
             conn: None,
             read: Vec::new(),
             retry: false,
+            peer: OURS.parse().unwrap(),
         }
     }
 
@@ -71,6 +74,7 @@ impl Quinn {
             conn: Some(conn),
             read: Vec::new(),
             retry: false,
+            peer: OURS.parse().unwrap(),
         }
     }
 
@@ -88,7 +92,7 @@ impl Quinn {
         replies: &mut Vec<Vec<u8>>,
     ) {
         let mut buf = Vec::new();
-        let from: SocketAddr = OURS.parse().unwrap();
+        let from = self.peer;
         let ecn = ecn.and_then(|e| qp::EcnCodepoint::from_bits(e.bits()));
         match self
             .ep
@@ -124,6 +128,15 @@ impl Quinn {
 
     /// Datagrams quinn wants to send now, with their ECN codepoints.
     fn transmit_ecn(&mut self, now: Instant) -> Vec<(Vec<u8>, Option<EcnCodepoint>)> {
+        self.transmit_to(now)
+            .into_iter()
+            .map(|(d, e, _)| (d, e))
+            .collect()
+    }
+
+    /// Datagrams quinn wants to send now, with their ECN codepoints and
+    /// destinations.
+    fn transmit_to(&mut self, now: Instant) -> Vec<(Vec<u8>, Option<EcnCodepoint>, SocketAddr)> {
         let mut out = Vec::new();
         let Some((h, c)) = self.conn.as_mut() else {
             return out;
@@ -143,6 +156,7 @@ impl Quinn {
                 Some(t) => out.push((
                     buf[..t.size].to_vec(),
                     t.ecn.and_then(|e| EcnCodepoint::from_bits(e as u8)),
+                    t.destination,
                 )),
                 None => break,
             }
@@ -772,6 +786,196 @@ fn a_quinn_client_takes_our_ids_and_our_stateless_reset() {
         }
     }
     assert_eq!(lost, Some(qp::ConnectionError::Reset));
+}
+
+/// Moves datagrams with addresses until `app` says it is done: ours come
+/// to quinn from `quinn.peer`, and reach it only if sent to `quinn_at`
+/// (when ours is the server); quinn's reach ours only if sent to
+/// `quinn.peer`, from `quinn_at`. Timers fire on virtual time.
+fn run_at(
+    ours: &mut Connection,
+    quinn: &mut Quinn,
+    now: &mut Instant,
+    mut quinn_at: impl FnMut() -> SocketAddr,
+    mut app: impl FnMut(&mut Connection, &mut Quinn, Instant) -> bool,
+) {
+    let start = *now;
+    let mut buf = vec![0; 65536];
+    let server = !ours.is_client();
+    loop {
+        let mut moved = false;
+        let mut to_ours = Vec::new();
+        while let Some(t) = ours.poll_transmit_to(*now, &mut buf) {
+            moved = true;
+            if !server || t.to == Some(quinn_at()) {
+                let mut replies = Vec::new();
+                quinn.handle_ecn(*now, &buf[..t.len], t.ecn, &mut replies);
+                to_ours.extend(replies.into_iter().map(|d| (d, None)));
+            }
+        }
+        for (d, ecn, to) in quinn.transmit_to(*now) {
+            moved = true;
+            if server || to == quinn.peer {
+                to_ours.push((d, ecn));
+            }
+        }
+        for (mut d, ecn) in to_ours {
+            ours.handle_from(*now, quinn_at(), &mut d, ecn);
+        }
+        if app(ours, quinn, *now) {
+            return;
+        }
+        if !moved {
+            let theirs = quinn.conn.as_mut().and_then(|(_, c)| c.poll_timeout());
+            let t = [ours.next_timeout(), theirs]
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("a timer");
+            *now = (*now).max(t);
+            ours.on_timeout(*now);
+        }
+        assert!(*now - start < Duration::from_secs(60), "stuck");
+    }
+}
+
+/// Our client moves to a new address halfway through an upload; quinn's
+/// server follows it and validates the path, and ours validates its own.
+#[test]
+fn our_client_moves_and_a_quinn_server_follows() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 51);
+    let server_at: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let mut ours = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || server_at,
+        |o, _, _| {
+            if o.is_established() {
+                for b in 0..o.cids_wanted() as u8 {
+                    o.add_cid(cid(30 + b));
+                }
+            }
+            o.is_established() && o.remote_cid_count() > 1
+        },
+    );
+    let id = ours.open(Dir::Uni).unwrap();
+    let total = 1 << 20;
+    ours.write(id, Bytes::from(vec![5; total]));
+    ours.finish(id);
+    let mut read = 0;
+    let mut moved = false;
+    let new_at: SocketAddr = "203.0.113.9:50001".parse().unwrap();
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || server_at,
+        |o, q, t| {
+            let c = q.c();
+            if let Some(qid) = c.streams().accept(qp::Dir::Uni) {
+                assert_eq!(qid.index(), 0);
+            }
+            let qid = qp::StreamId::new(qp::Side::Client, qp::Dir::Uni, 0);
+            let mut rs = c.recv_stream(qid);
+            if let Ok(mut chunks) = rs.read(true) {
+                while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                    read += chunk.bytes.len();
+                }
+                let _ = chunks.finalize();
+            }
+            if !moved && read > total / 3 {
+                assert!(o.migrate(t));
+                q.peer = new_at;
+                moved = true;
+            }
+            read == total && o.path_validated()
+        },
+    );
+    assert!(moved);
+    assert_eq!(quinn.c().remote_address(), new_at);
+    assert!(ours.is_established());
+}
+
+/// A quinn client's NAT rebinding: our server follows it to the new port
+/// and validates the path with quinn's PATH_RESPONSE.
+#[test]
+fn our_server_follows_a_rebound_quinn_client() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 53);
+    let first = quinn.transmit(now);
+    let h = packet::parse(&first[0], 8).unwrap();
+    let mut ours = Connection::accept(
+        sc,
+        Config::default(),
+        cid(2),
+        ConnectionId::new(h.dcid).unwrap(),
+        ConnectionId::new(h.scid).unwrap(),
+        now,
+    )
+    .unwrap();
+    let old_at: SocketAddr = "198.51.100.7:50000".parse().unwrap();
+    let new_at: SocketAddr = "198.51.100.7:61000".parse().unwrap();
+    for mut d in first {
+        ours.handle_from(now, old_at, &mut d, None);
+    }
+    let at = std::cell::Cell::new(old_at);
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || at.get(),
+        |o, q, _| {
+            if o.is_established() {
+                for b in 0..o.cids_wanted() as u8 {
+                    o.add_cid(cid(20 + b));
+                }
+            }
+            o.is_established() && !q.c().is_handshaking() && o.remote_cid_count() > 1
+        },
+    );
+    let qid = quinn.c().streams().open(qp::Dir::Uni).unwrap();
+    let total = 1 << 20;
+    let msg = vec![9u8; total];
+    let mut sent = 0;
+    let mut got = 0;
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || at.get(),
+        |o, q, _| {
+            let c = q.c();
+            while sent < total {
+                match c.send_stream(qid).write(&msg[sent..]) {
+                    Ok(n) if n > 0 => sent += n,
+                    _ => break,
+                }
+            }
+            if sent == total {
+                let _ = c.send_stream(qid).finish();
+            }
+            while o.accept_stream().is_some() {}
+            o.read(StreamId(2), |b| got += b.len());
+            if got > total / 3 {
+                at.set(new_at);
+            }
+            got == total && o.path_validated()
+        },
+    );
+    assert_eq!(ours.remote_addr(), Some(new_at));
 }
 
 #[test]

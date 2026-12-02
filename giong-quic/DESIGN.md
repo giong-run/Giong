@@ -272,7 +272,7 @@ Done on the branch:
     server; the `conn` fuzz target's warm-up connection makes the next
     one resume with early data.
 
-- Native, milestone 5 (in progress):
+- Native, milestone 5 (done):
   - Unreliable datagrams (RFC 9221): `Config::datagram_frame_size` offers
     them; `send_datagram` (refused when the peer takes none or it does not
     fit one packet), `recv_datagram`, `Event::Datagrams`,
@@ -302,9 +302,29 @@ Done on the branch:
     endpoint forgot our client, by quinn-proto's client taking our
     server's reset, and by the `conn` fuzz target forging resets with
     the ends' key.
+  - Path validation and migration (RFC 9000, 8.2 and 9): datagrams come
+    in with `handle_from` (the sender's address) and go out with
+    `poll_transmit_to` (`Transmit::to`). A server follows its client to a
+    new address when a packet from there is the newest yet and carries
+    more than probing frames: it moves to a fresh ID of the client's,
+    keeps congestion control and RTT when only the port changed (a NAT
+    rebinding) and starts both afresh otherwise, holds to three times
+    what it received there until a padded PATH_CHALLENGE is answered,
+    and goes back to the last validated path if none is (three PTOs, at
+    least 2 s). Probes from elsewhere are answered there and move
+    nothing; clients drop datagrams from anywhere but the server, and no
+    one moves before the handshake is confirmed. A client whose socket
+    moved calls `migrate` (a new server ID, fresh congestion control, a
+    PATH_CHALLENGE), unless the server sent disable_active_migration.
+    Checked in memory (rebinding mid-transfer, a client moving, probes
+    from elsewhere, an attacker's forwarded copy that fails validation),
+    against quinn-proto both ways (our client moving under a quinn
+    server, a quinn client rebinding under ours), over real loopback
+    sockets (`tests/native_udp.rs` now sends where `Transmit::to` says),
+    and in the `conn` fuzz target (the client's address changing with
+    or without `migrate`, copies forwarded from other addresses).
 
-Next, in order: path validation and migration (the rest of milestone
-5); the native endpoint
+Next, in order: the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.

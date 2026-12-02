@@ -1,17 +1,19 @@
 //! One QUIC connection, without I/O: datagrams go in through
-//! [`Connection::handle`], come out of [`Connection::poll_transmit`], and
-//! time is passed in. The endpoint (one per worker) owns the socket and
-//! routes datagrams to connections by connection ID.
+//! [`Connection::handle_from`] (or [`Connection::handle`] where addresses
+//! do not matter), come out of [`Connection::poll_transmit_to`], and time
+//! is passed in. The endpoint (one per worker) owns the socket and routes
+//! datagrams to connections by connection ID.
 //!
-//! Milestones 2 to 4 of the own-engine plan: the handshake, the three
+//! Milestones 2 to 5 of the own-engine plan: the handshake, the three
 //! packet number spaces, ACKs, streams and flow control, closing; loss
 //! recovery and congestion control (RFC 9002, `super::recovery`): lost
 //! frames go again with current values, probe timeouts, CUBIC or NewReno,
 //! pacing, path MTU discovery, ECN; then our own key updates, Retry,
-//! version negotiation and 0-RTT; DATAGRAM frames, spare connection IDs and
-//! stateless resets. Migration (the rest of milestone 5) comes next.
+//! version negotiation and 0-RTT; DATAGRAM frames, spare connection IDs,
+//! stateless resets, path validation and migration.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -135,7 +137,53 @@ pub enum Closed {
     /// The peer no longer knows the connection: a stateless reset (RFC
     /// 9000, 10.3).
     Reset,
+    /// The path in use failed validation and there was no validated one
+    /// to go back to (RFC 9000, 9.3.2).
+    PathFailed,
 }
+
+/// A datagram to send: its length, ECN codepoint and destination (the
+/// peer's address on the path, once [`Connection::handle_from`] said it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transmit {
+    pub len: usize,
+    pub ecn: Option<EcnCodepoint>,
+    pub to: Option<SocketAddr>,
+}
+
+/// A PATH_CHALLENGE in progress (RFC 9000, 8.2).
+#[derive(Clone, Copy, Debug)]
+struct Challenge {
+    data: [u8; 8],
+    /// When it goes (again).
+    next_send: Instant,
+    /// When the path counts as failed.
+    deadline: Instant,
+}
+
+/// What a path learned, kept to go back to if the next one fails
+/// validation.
+#[derive(Clone, Debug)]
+struct PrevPath {
+    remote: Option<SocketAddr>,
+    rtt: Rtt,
+    cc: Controller,
+    mtu: MtuSearch,
+    ecn: EcnValidation,
+}
+
+/// The frames of a packet sent only to probe or answer on a path.
+#[derive(Clone, Copy, Debug, Default)]
+struct PathFrames {
+    challenge: Option<[u8; 8]>,
+    response: Option<[u8; 8]>,
+    /// Sent to another address than the path's: outside its congestion
+    /// control.
+    off_path: bool,
+}
+
+/// PATH_RESPONSEs owed to other addresses than the path's, at most.
+const MAX_OFF_PATH_RESPONSES: usize = 4;
 
 /// What happened, for the endpoint and the application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,6 +387,21 @@ pub struct Connection {
     handshake_done_due: bool,
     confirmed: bool,
     path_response: Option<[u8; 8]>,
+    /// The peer's address on the path in use, once known.
+    remote: Option<SocketAddr>,
+    /// Where the datagram being handled came from, and its length.
+    rx_from: Option<SocketAddr>,
+    rx_len: usize,
+    /// Whether the packet being handled carried a frame other than the
+    /// probing ones (RFC 9000, 9.1).
+    rx_non_probing: bool,
+    /// PATH_RESPONSEs owed to other addresses, with the length of the
+    /// datagram that challenged (three times it may go back).
+    off_path_responses: Vec<(SocketAddr, [u8; 8], usize)>,
+    challenge: Option<Challenge>,
+    prev_path: Option<PrevPath>,
+    /// Set while a path packet is built.
+    path_only: Option<PathFrames>,
     /// RESET_STREAM (stream, error, final size) and STOP_SENDING (stream,
     /// error) frames to send.
     resets_due: Vec<(StreamId, u64, u64)>,
@@ -549,6 +612,14 @@ impl Connection {
             handshake_done_due: false,
             confirmed: false,
             path_response: None,
+            remote: None,
+            rx_from: None,
+            rx_len: 0,
+            rx_non_probing: false,
+            off_path_responses: Vec::new(),
+            challenge: None,
+            prev_path: None,
+            path_only: None,
             resets_due: Vec::new(),
             stops_due: Vec::new(),
             close_sent: false,
@@ -809,6 +880,10 @@ impl Connection {
         &self.local_cid
     }
 
+    pub fn is_client(&self) -> bool {
+        self.side == Initiator::Client
+    }
+
     pub fn is_established(&self) -> bool {
         self.state == State::Established
     }
@@ -841,6 +916,165 @@ impl Connection {
         self.rx_ecn = None;
     }
 
+    /// [`Connection::handle_ecn`] for a datagram from `from`. A server
+    /// follows a client that moved to a new address (RFC 9000, 9): a
+    /// packet from it that is not only probing and the newest yet moves
+    /// the path, which is then validated; a client takes datagrams only
+    /// from the server's address.
+    pub fn handle_from(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        datagram: &mut [u8],
+        ecn: Option<EcnCodepoint>,
+    ) {
+        match self.remote {
+            None => self.remote = Some(from),
+            Some(r) if r != from => {
+                // Not before the handshake is confirmed (RFC 9000, 9).
+                if self.side == Initiator::Client || !self.confirmed {
+                    return;
+                }
+            }
+            Some(_) => {}
+        }
+        self.rx_from = Some(from);
+        self.handle_ecn(now, datagram, ecn);
+        self.rx_from = None;
+    }
+
+    /// The peer's address on the path in use, once
+    /// [`Connection::handle_from`] said it.
+    pub fn remote_addr(&self) -> Option<SocketAddr> {
+        self.remote
+    }
+
+    /// Whether the path in use is validated: the handshake did it for the
+    /// first one, a PATH_RESPONSE for later ones.
+    pub fn path_validated(&self) -> bool {
+        self.validated && self.challenge.is_none()
+    }
+
+    /// A client whose socket moved (a new local address or port: the
+    /// endpoint rebound it) moves the connection to the new path: a fresh
+    /// connection ID of the server's (so that the two paths cannot be
+    /// linked, RFC 9000, 9.5), congestion control and RTT from scratch,
+    /// and a PATH_CHALLENGE. Returns false where it may not: not a client,
+    /// before the handshake is confirmed, a server that refuses
+    /// migration, or no spare ID to move to.
+    pub fn migrate(&mut self, now: Instant) -> bool {
+        if self.side != Initiator::Client
+            || !self.confirmed
+            || self.state != State::Established
+            || !self
+                .peer_params
+                .as_ref()
+                .is_some_and(|p| !p.disable_active_migration)
+            || !self.switch_remote_cid()
+        {
+            return false;
+        }
+        self.save_path();
+        self.reset_path_state();
+        self.start_challenge(now);
+        true
+    }
+
+    /// The peer moved to `from`: the path follows (RFC 9000, 9.3).
+    fn on_peer_migrated(&mut self, now: Instant, from: SocketAddr) {
+        self.save_path();
+        let old = self.remote.replace(from);
+        if old.map(|o| o.ip()) != Some(from.ip()) {
+            // A new path; only a port change (a NAT rebinding) keeps what
+            // the old one learned (RFC 9000, 9.4).
+            self.reset_path_state();
+        }
+        self.validated = false;
+        self.bytes_in = self.rx_len as u64;
+        self.bytes_out = 0;
+        self.switch_remote_cid();
+        self.start_challenge(now);
+    }
+
+    /// Keeps the path in use to go back to, if it is validated.
+    fn save_path(&mut self) {
+        if !self.path_validated() {
+            return;
+        }
+        self.prev_path = Some(PrevPath {
+            remote: self.remote,
+            rtt: self.rtt,
+            cc: self.cc.clone(),
+            mtu: self.mtu.clone(),
+            ecn: self.ecn.clone(),
+        });
+    }
+
+    fn reset_path_state(&mut self) {
+        self.rtt = Rtt::default();
+        self.cc = Controller::new(self.config.congestion, self.config.max_datagram);
+        self.mtu = MtuSearch::new(self.config.max_datagram, self.config.max_mtu);
+        if let Some(p) = &self.peer_params {
+            self.mtu.set_peer_max(p.max_udp_payload_size);
+        }
+        self.ecn = EcnValidation::new(self.config.ecn);
+        self.pacer = Pacer::new();
+    }
+
+    fn start_challenge(&mut self, now: Instant) {
+        use ring::rand::SecureRandom;
+        let mut data = [0; 8];
+        ring::rand::SystemRandom::new()
+            .fill(&mut data)
+            .expect("the system's random source");
+        // RFC 9000, 8.2.4: three PTOs, and no less than six initial RTTs.
+        let wait = (self.pto() * 3).max(Duration::from_millis(6 * 333));
+        self.challenge = Some(Challenge {
+            data,
+            next_send: now,
+            deadline: now + wait,
+        });
+    }
+
+    fn pto(&self) -> Duration {
+        self.rtt.pto_base() + self.peer_max_ack_delay()
+    }
+
+    /// The path failed validation: back to the last validated one, or the
+    /// end of the connection (RFC 9000, 9.3.2).
+    fn on_path_failed(&mut self) {
+        self.challenge = None;
+        match self.prev_path.take() {
+            Some(p) => {
+                self.remote = p.remote;
+                self.rtt = p.rtt;
+                self.cc = p.cc;
+                self.mtu = p.mtu;
+                self.ecn = p.ecn;
+                self.validated = true;
+            }
+            None => {
+                self.state = State::Closed;
+                self.events.push_back(Event::Closed(Closed::PathFailed));
+            }
+        }
+    }
+
+    /// Moves to the peer's next unused connection ID and retires the one
+    /// in use. Returns whether there was one.
+    fn switch_remote_cid(&mut self) -> bool {
+        let Some((&seq, &(cid, _))) = self.remote_cids.range(self.remote_seq + 1..).next() else {
+            return false;
+        };
+        let old = self.remote_seq;
+        if self.remote_cids.remove(&old).is_some() {
+            self.retires_due.push(old);
+        }
+        self.remote_seq = seq;
+        self.remote_cid = cid;
+        true
+    }
+
     /// Whether ECN validation succeeded: datagrams go out marked ECT(0).
     pub fn ecn_capable(&self) -> bool {
         self.ecn.is_capable()
@@ -861,7 +1095,10 @@ impl Connection {
             // datagram it sends (RFC 9000, 10.2.1).
             self.close_sent = false;
         }
-        self.bytes_in += datagram.len() as u64;
+        if self.rx_from.is_none() || self.rx_from == self.remote {
+            self.bytes_in += datagram.len() as u64;
+        }
+        self.rx_len = datagram.len();
         // A stateless reset looks like a short packet that ends in the
         // token (RFC 9000, 10.3.1); decryption overwrites the tail, so it
         // is kept first.
@@ -1234,7 +1471,19 @@ impl Connection {
             self.discard(SpaceId::Initial);
         }
         self.idle_deadline = now + self.idle_timeout();
-        self.handle_payload(now, space, p.kind, pn, &buf[payload])
+        let newest = pn >= self.spaces[i].largest_received().unwrap_or(0);
+        self.handle_payload(now, space, p.kind, pn, &buf[payload])?;
+        if let (Some(from), Some(_)) = (self.rx_from, self.remote) {
+            if Some(from) != self.remote
+                && p.kind == Kind::Short
+                && self.rx_non_probing
+                && newest
+                && self.state == State::Established
+            {
+                self.on_peer_migrated(now, from);
+            }
+        }
+        Ok(())
     }
 
     /// The frames of an authenticated packet, `pn` in `space`.
@@ -1255,6 +1504,7 @@ impl Connection {
             ));
         }
         let mut eliciting = false;
+        self.rx_non_probing = false;
         for f in frame::frames(payload) {
             let f =
                 f.map_err(|e| TransportError::new(e.code(), e.frame_type, e.reason.as_str()))?;
@@ -1266,6 +1516,7 @@ impl Connection {
                 ));
             }
             eliciting |= f.ack_eliciting();
+            self.rx_non_probing |= !f.probing();
             self.handle_frame(now, space, f)?;
             if matches!(self.state, State::Draining | State::Closed) {
                 return Ok(());
@@ -1448,8 +1699,21 @@ impl Connection {
                     ));
                 }
             }
-            Frame::PathChallenge(data) => self.path_response = Some(data),
-            Frame::PathResponse(_) => {}
+            Frame::PathChallenge(data) => match self.rx_from {
+                Some(from) if Some(from) != self.remote => {
+                    if self.off_path_responses.len() < MAX_OFF_PATH_RESPONSES {
+                        self.off_path_responses.push((from, data, self.rx_len));
+                    }
+                }
+                _ => self.path_response = Some(data),
+            },
+            Frame::PathResponse(data) => {
+                if self.challenge.is_some_and(|c| c.data == data) {
+                    self.challenge = None;
+                    self.validated = true;
+                    self.prev_path = None;
+                }
+            }
             Frame::ConnectionClose(c) => {
                 self.events.push_back(Event::Closed(Closed::Peer {
                     code: c.error,
@@ -2209,6 +2473,9 @@ impl Connection {
                 if let Some(p) = self.paced_until {
                     t = t.min(p);
                 }
+                if let Some(c) = &self.challenge {
+                    t = t.min(c.next_send).min(c.deadline);
+                }
                 Some(t)
             }
         }
@@ -2227,6 +2494,12 @@ impl Connection {
                     self.state = State::Closed;
                     self.events.push_back(Event::Closed(Closed::Idle));
                     return;
+                }
+                if self.challenge.is_some_and(|c| now >= c.deadline) {
+                    self.on_path_failed();
+                    if self.state == State::Closed {
+                        return;
+                    }
                 }
                 if let Some((t, space, loss)) = self.loss_timer() {
                     if now >= t {
@@ -2258,6 +2531,17 @@ impl Connection {
         now: Instant,
         out: &mut [u8],
     ) -> Option<(usize, Option<EcnCodepoint>)> {
+        self.poll_transmit_to(now, out).map(|t| (t.len, t.ecn))
+    }
+
+    /// [`Connection::poll_transmit_ecn`], with where the datagram goes:
+    /// the endpoint of a connection fed by [`Connection::handle_from`]
+    /// sends with this, as PATH_RESPONSEs may go to other addresses than
+    /// the path's.
+    pub fn poll_transmit_to(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
+        if let Some(t) = self.poll_path(now, out) {
+            return Some(t);
+        }
         self.tx_ecn = false;
         let n = self.transmit(now, out)?;
         let ecn = if self.tx_ecn {
@@ -2267,7 +2551,71 @@ impl Connection {
             None
         };
         self.tx_ecn = false;
-        Some((n, ecn))
+        Some(Transmit {
+            len: n,
+            ecn,
+            to: self.remote,
+        })
+    }
+
+    /// A packet of path frames alone in its datagram, when one is owed: a
+    /// PATH_RESPONSE to another address, or the path's PATH_CHALLENGE.
+    /// Both are padded to 1,200 bytes so that they also check the path
+    /// carries that much (RFC 9000, 8.2), as far as the anti-amplification
+    /// limit allows.
+    fn poll_path(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
+        if self.state != State::Established || self.keys[2].is_none() {
+            return None;
+        }
+        if let Some((to, data, len)) = self.off_path_responses.pop() {
+            let size = MIN_INITIAL.min(3 * len).min(out.len());
+            let frames = PathFrames {
+                response: Some(data),
+                off_path: true,
+                ..PathFrames::default()
+            };
+            return self.build_path(now, &mut out[..size], frames, Some(to));
+        }
+        let c = self.challenge?;
+        if now < c.next_send {
+            return None;
+        }
+        let mut size = MIN_INITIAL.min(out.len());
+        if !self.validated {
+            let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
+            size = size.min(allowed as usize);
+        }
+        let frames = PathFrames {
+            challenge: Some(c.data),
+            response: self.path_response.take(),
+            off_path: false,
+        };
+        let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
+        let again = now + self.pto();
+        if let Some(c) = &mut self.challenge {
+            c.next_send = again;
+        }
+        self.bytes_out += t.len as u64;
+        self.last_sent = now;
+        Some(t)
+    }
+
+    fn build_path(
+        &mut self,
+        now: Instant,
+        out: &mut [u8],
+        frames: PathFrames,
+        to: Option<SocketAddr>,
+    ) -> Option<Transmit> {
+        if out.len() < 64 {
+            return None;
+        }
+        self.path_only = Some(frames);
+        let min = out.len();
+        let built = self.build_packet(now, SpaceId::Data, out, min);
+        self.path_only = None;
+        let (len, _) = built?;
+        Some(Transmit { len, ecn: None, to })
     }
 
     fn transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
@@ -2587,6 +2935,17 @@ impl Connection {
                 f = Frame::ConnectionClose(Close { reason: b"", ..c });
             }
             w += f.encode(&mut out[w..end])?;
+        } else if let Some(pf) = self.path_only {
+            for f in [
+                pf.challenge.map(Frame::PathChallenge),
+                pf.response.map(Frame::PathResponse),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                w += f.encode(&mut out[w..end])?;
+                eliciting = true;
+            }
         } else {
             // ACK first, when something new came since the last.
             if self.spaces[i].ack_wanted(now) {
@@ -2682,7 +3041,9 @@ impl Connection {
         if !records.is_empty() {
             self.retx.insert(token, records);
         }
-        let in_flight = eliciting || padded;
+        // Packets to another address are outside the path's congestion
+        // control: their loss says nothing about it.
+        let in_flight = (eliciting || padded) && !self.path_only.is_some_and(|p| p.off_path);
         if kind == Kind::Short {
             self.phase_first_sent.get_or_insert(pn);
             self.phase_sent += 1;
@@ -3928,6 +4289,215 @@ mod tests {
         assert_eq!(events(&mut p.client), [Event::Closed(Closed::Reset)]);
         assert_eq!(p.client.state, State::Draining);
         assert!(p.client.poll_transmit(p.now, &mut out).is_none());
+    }
+
+    const SERVER_AT: &str = "192.0.2.1:443";
+    const CLIENT_AT: &str = "198.51.100.7:50000";
+
+    fn at(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    impl Pair {
+        /// Moves datagrams with addresses: the client's come from
+        /// `client_at()` as it is when they go, the server's reach the
+        /// client only if sent to it then (an old address is gone). Timers
+        /// fire on virtual time when nothing moves; `app` runs between
+        /// rounds and says when it is done.
+        fn run_at(
+            &mut self,
+            limit: Duration,
+            mut client_at: impl FnMut(&Connection) -> SocketAddr,
+            mut app: impl FnMut(&mut Connection, &mut Connection) -> bool,
+        ) {
+            let start = self.now;
+            let mut buf = vec![0; 65536];
+            loop {
+                let mut moved = false;
+                while let Some(t) = self.client.poll_transmit_to(self.now, &mut buf) {
+                    moved = true;
+                    let from = client_at(&self.client);
+                    self.server
+                        .handle_from(self.now, from, &mut buf[..t.len], t.ecn);
+                }
+                while let Some(t) = self.server.poll_transmit_to(self.now, &mut buf) {
+                    moved = true;
+                    if t.to == Some(client_at(&self.client)) {
+                        self.client
+                            .handle_from(self.now, at(SERVER_AT), &mut buf[..t.len], t.ecn);
+                    }
+                }
+                if app(&mut self.client, &mut self.server) {
+                    return;
+                }
+                if !moved {
+                    let t = [self.client.next_timeout(), self.server.next_timeout()]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .expect("a timer");
+                    self.now = self.now.max(t);
+                    self.client.on_timeout(self.now);
+                    self.server.on_timeout(self.now);
+                }
+                assert!(self.now - start < limit, "stuck");
+            }
+        }
+    }
+
+    /// A pair with addresses, established, each side holding three spare
+    /// IDs of the other's.
+    fn addressed_pair() -> Pair {
+        let mut p = pair(Config::default());
+        let client = p.client.local_cid;
+        let mut first = true;
+        // The server learns the client's address from its next datagram.
+        p.server.remote = Some(at(CLIENT_AT));
+        p.client.remote = Some(at(SERVER_AT));
+        p.run_at(
+            Duration::from_secs(5),
+            |_| at(CLIENT_AT),
+            |c, s| {
+                if first && c.confirmed && s.confirmed {
+                    first = false;
+                    for b in 0..3 {
+                        assert!(s.add_cid(cid(20 + b)));
+                        assert!(c.add_cid(cid(30 + b)));
+                    }
+                }
+                !first && c.remote_cids.len() == 4 && s.remote_cids.len() == 4
+            },
+        );
+        assert_eq!(p.client.local_cid, client);
+        p
+    }
+
+    /// Writes `n` bytes on a new client stream and runs until the server
+    /// read them all, with the client at `client_at`.
+    fn send_at(
+        p: &mut Pair,
+        n: usize,
+        client_at: impl FnMut(&Connection) -> SocketAddr,
+        mut midway: impl FnMut(&mut Connection, &mut Connection, usize),
+    ) {
+        let id = p.client.open(Dir::Uni).unwrap();
+        assert!(p.client.write(id, Bytes::from(vec![7; n])));
+        assert!(p.client.finish(id));
+        let mut got = 0;
+        p.run_at(Duration::from_secs(30), client_at, |c, s| {
+            while s.accept_stream().is_some() {}
+            s.read(id, |b| got += b.len());
+            midway(c, s, got);
+            got == n && s.is_finished(id)
+        });
+    }
+
+    #[test]
+    fn a_server_follows_its_client_through_a_nat_rebinding() {
+        let mut p = addressed_pair();
+        let window = p.server.cc.window();
+        let old_cid = p.server.remote_cid;
+        let moved = std::cell::Cell::new(false);
+        send_at(
+            &mut p,
+            1 << 20,
+            |_| {
+                if moved.get() {
+                    at("198.51.100.7:61000")
+                } else {
+                    at(CLIENT_AT)
+                }
+            },
+            |_, _, got| {
+                if got > 300_000 {
+                    moved.set(true);
+                }
+            },
+        );
+        assert_eq!(p.server.remote_addr(), Some(at("198.51.100.7:61000")));
+        assert!(p.server.path_validated());
+        // Same host: the congestion window was kept, not reset to the
+        // initial one; a fresh ID of the client's is in use.
+        assert!(p.server.cc.window() >= window);
+        assert_ne!(p.server.remote_cid, old_cid);
+    }
+
+    #[test]
+    fn a_client_that_moves_takes_its_connection_along() {
+        let mut p = addressed_pair();
+        let old_cid = p.client.remote_cid;
+        send_at(&mut p, 100_000, |_| at(CLIENT_AT), |_, _, _| {});
+        // Not a client's thing: a server cannot.
+        assert!(!p.server.migrate(p.now));
+        assert!(p.client.migrate(p.now));
+        assert_ne!(p.client.remote_cid, old_cid);
+        assert!(!p.client.path_validated());
+        send_at(&mut p, 1 << 20, |_| at("203.0.113.9:4433"), |_, _, _| {});
+        assert_eq!(p.server.remote_addr(), Some(at("203.0.113.9:4433")));
+        assert!(p.server.path_validated());
+        assert!(p.client.path_validated());
+        assert_eq!(p.server.state, State::Established);
+        assert_eq!(p.client.state, State::Established);
+    }
+
+    #[test]
+    fn probes_from_elsewhere_are_answered_there_and_move_nothing() {
+        let mut p = addressed_pair();
+        assert!(p.client.migrate(p.now));
+        // The client's first datagram on the new path: PATH_CHALLENGE
+        // alone, padded.
+        let mut buf = vec![0; 65536];
+        let t = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+        assert!(t.len >= MIN_INITIAL);
+        let elsewhere = at("203.0.113.9:4433");
+        p.server
+            .handle_from(p.now, elsewhere, &mut buf[..t.len], t.ecn);
+        assert_eq!(p.server.remote_addr(), Some(at(CLIENT_AT)));
+        let r = p.server.poll_transmit_to(p.now, &mut buf).unwrap();
+        assert_eq!(r.to, Some(elsewhere));
+        assert!(r.len >= MIN_INITIAL);
+        p.client
+            .handle_from(p.now, at(SERVER_AT), &mut buf[..r.len], r.ecn);
+        assert!(p.client.path_validated());
+        // A client ignores datagrams from anywhere but the server.
+        let n = p.server.poll_transmit(p.now, &mut buf);
+        assert!(
+            n.is_none() || {
+                let before = p.client.bytes_in;
+                p.client
+                    .handle_from(p.now, at("192.0.2.99:443"), &mut buf[..n.unwrap()], None);
+                p.client.bytes_in == before
+            }
+        );
+    }
+
+    #[test]
+    fn a_path_that_fails_validation_is_left_for_the_last_good_one() {
+        let mut p = addressed_pair();
+        // An attacker forwards a copy of the client's next datagram from
+        // elsewhere, ahead of the original: the server moves there and
+        // challenges it, the original then counts as old.
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"hello")));
+        let mut buf = vec![0; 65536];
+        let t = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+        let mut copy = buf[..t.len].to_vec();
+        let attacker = at("203.0.113.66:9999");
+        p.server.handle_from(p.now, attacker, &mut copy, None);
+        assert_eq!(p.server.remote_addr(), Some(attacker));
+        assert!(!p.server.path_validated());
+        p.server
+            .handle_from(p.now, at(CLIENT_AT), &mut buf[..t.len], None);
+        assert_eq!(p.server.remote_addr(), Some(attacker));
+        // Nothing answers there: three PTOs (at least two seconds) later
+        // the server is back with the client.
+        let deadline = p.server.challenge.unwrap().deadline;
+        while p.server.poll_transmit_to(p.now, &mut buf).is_some() {}
+        p.now = deadline;
+        p.server.on_timeout(p.now);
+        assert_eq!(p.server.remote_addr(), Some(at(CLIENT_AT)));
+        assert!(p.server.path_validated());
+        assert_eq!(p.server.state, State::Established);
     }
 
     #[test]
