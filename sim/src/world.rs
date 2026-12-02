@@ -338,6 +338,20 @@ impl World {
         }
     }
 
+    /// When the calling system call began: before the clock jump it took
+    /// at its start, if it took one. A relative timeout counts from here, so
+    /// that a jump at a waiting call acts as a host that stalled while the
+    /// call waited, as the kernel's timers do: the deadline passes during
+    /// the stall and the call returns as it ends, not a whole timeout after
+    /// it (a worker woke 958 ms past a timer's deadline plus the jump, seed
+    /// 310005 of the hostile soak).
+    pub(crate) fn call_start(&self) -> u64 {
+        match self.jumps.last() {
+            Some(&(at, len)) if at + len == self.now => at,
+            _ => self.now,
+        }
+    }
+
     /// Advances virtual time by the cost of one system call, runs what is
     /// due and stops the run if it has gone on too long.
     pub(crate) fn tick(&mut self) {

@@ -315,6 +315,12 @@ where
         }),
     });
     let pending = Pending(slot.clone());
+    // The closure runs under the capability grant of the work that started
+    // it: giong's I/O panics on a lane thread, but a `Handle` it was given
+    // starts tasks (`spawn_on`, `spawn_balanced`), which would otherwise
+    // run with no grant at all.
+    #[cfg(feature = "unstable-grants")]
+    let grant = crate::grant::current_node();
     let job: Job = Box::new(move || {
         let slot = &pending.0;
         if slot
@@ -325,6 +331,8 @@ where
             // Aborted: the handle already resolved.
             return;
         }
+        #[cfg(feature = "unstable-grants")]
+        let _grant = grant.as_ref().map(crate::grant::enter);
         let result = panic::catch_unwind(AssertUnwindSafe(f)).map_err(JoinError::Panic);
         slot.complete(result);
         // `pending` drops here and finds the slot finished.

@@ -269,6 +269,51 @@ fn tasks_sent_to_another_worker_inherit_the_grant() {
 }
 
 #[test]
+fn lane_closures_run_under_the_grant_and_what_they_start_too() {
+    giong::Builder::new()
+        .workers(2)
+        .build()
+        .unwrap()
+        .run(|worker| async move {
+            if worker != 0 {
+                giong::shutdown_signal().await;
+                return;
+            }
+            let handle = giong::handle();
+            let none = Grant::builder("none").build().unwrap();
+            let h = handle.clone();
+            Scope::new()
+                .grant(none)
+                .run(async move {
+                    // A task a lane closure starts through a handle it was
+                    // given used to run with no grant at all.
+                    let (one, two) = (h.clone(), h.clone());
+                    let on = giong::spawn_blocking(move || {
+                        one.spawn_on(1, || async {
+                            let refused = TcpStream::connect("127.0.0.1:9").await;
+                            error::code(&refused.unwrap_err())
+                        })
+                    });
+                    let balanced = giong::spawn_compute(move || {
+                        two.spawn_balanced(|| async {
+                            let refused = TcpStream::connect("127.0.0.1:9").await;
+                            error::code(&refused.unwrap_err())
+                        })
+                    });
+                    let on = on.await.unwrap().await.unwrap();
+                    let balanced = balanced.await.unwrap().await.unwrap();
+                    assert_eq!(on, Some(Code::GrantDenied));
+                    assert_eq!(balanced, Some(Code::GrantDenied));
+                    Ok::<_, io::Error>(())
+                })
+                .await
+                .unwrap();
+            handle.shutdown();
+        })
+        .unwrap();
+}
+
+#[test]
 fn listening_needs_a_rule() {
     giong::block_on(async {
         let g = Grant::builder("listen")
