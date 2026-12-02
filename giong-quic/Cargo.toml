@@ -1,6 +1,6 @@
 [package]
 name = "giong-quic"
-version = "1.6.6"
+version = "1.6.7"
 edition = "2021"
 # Above giong's 1.80: quinn-proto (the engine) fixes a remote memory
 # exhaustion in 0.11.15 (GHSA-4w2j-m93h-cj5j), and from that version on it
@@ -28,7 +28,7 @@ default = []
 unstable-rustls = []
 
 [dependencies]
-giong = { path = "..", version = "1.6.6", features = ["unstable-udp-offload"] }
+giong = { path = "..", version = "1.6.7", features = ["unstable-udp-offload"] }
 # 0.11.19 fixes RUSTSEC-2026-0523 (a MAX_STREAM_DATA frame naming a high
 # stream opened every stream below it) and RUSTSEC-2026-0524 (an unbounded
 # Retry token); rustls 0.23.46 fixes four issues reported in its release.
