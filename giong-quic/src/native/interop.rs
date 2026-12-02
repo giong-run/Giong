@@ -539,9 +539,19 @@ fn bench_engines() {
     let mib: usize = std::env::var("BENCH_MIB").map_or(256, |v| v.parse().unwrap());
     let rounds: usize = std::env::var("BENCH_ROUNDS").map_or(3, |v| v.parse().unwrap());
     let total = mib << 20;
+    // BENCH_ONLY=ours or quinn runs one side, for callgrind.
+    let only = std::env::var("BENCH_ONLY").unwrap_or_default();
     for round in 0..rounds {
-        let ours = bench_ours(total);
-        let theirs = bench_quinn(total);
+        let ours = if only == "quinn" {
+            Duration::ZERO
+        } else {
+            bench_ours(total)
+        };
+        let theirs = if only == "ours" {
+            Duration::ZERO
+        } else {
+            bench_quinn(total)
+        };
         let mbs = |d: Duration| total as f64 / d.as_secs_f64() / 1e6;
         println!(
             "round {round}: ours {:.0} MB/s ({:?}), quinn-proto {:.0} MB/s ({:?})",
@@ -555,7 +565,9 @@ fn bench_engines() {
 
 fn bench_ours(total: usize) -> Duration {
     let (sc, cc) = configs();
-    let now = Instant::now();
+    // Virtual time: it moves only when neither side has anything to do,
+    // so each run does the same work whatever the machine's speed.
+    let mut now = Instant::now();
     let mut client = Connection::connect(
         cc,
         Config::default(),
@@ -575,12 +587,14 @@ fn bench_ours(total: usize) -> Duration {
     let mut got = 0;
     let mut start = None;
     loop {
-        let now = Instant::now();
+        let mut moved = false;
         while let Some(n) = client.poll_transmit(now, &mut buf) {
             server.handle(now, &mut buf[..n]);
+            moved = true;
         }
         while let Some(n) = server.poll_transmit(now, &mut buf) {
             client.handle(now, &mut buf[..n]);
+            moved = true;
         }
         if id.is_none() && client.is_established() {
             let s = client.open(Dir::Bi).unwrap();
@@ -596,17 +610,22 @@ fn bench_ours(total: usize) -> Duration {
                 return start.unwrap().elapsed();
             }
         }
-        for c in [&mut client, &mut server] {
-            if c.next_timeout().is_some_and(|t| t <= now) {
-                c.on_timeout(now);
-            }
+        if !moved {
+            let t = [client.next_timeout(), server.next_timeout()]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap();
+            now = now.max(t);
+            client.on_timeout(now);
+            server.on_timeout(now);
         }
     }
 }
 
 fn bench_quinn(total: usize) -> Duration {
     let (sc, cc) = configs();
-    let now = Instant::now();
+    let mut now = Instant::now();
     let mut client = Quinn::client(&cc, now, 9);
     let mut server = Quinn::server(&sc, 9);
     let data = vec![0x5a; 64 << 10];
@@ -615,14 +634,25 @@ fn bench_quinn(total: usize) -> Duration {
     let mut id = None;
     let mut start = None;
     loop {
-        let now = Instant::now();
+        let mut moved = false;
         let mut replies = Vec::new();
         for d in client.transmit(now) {
             server.handle(now, &d, &mut replies);
+            moved = true;
         }
         for d in server.transmit(now).into_iter().chain(replies) {
             let mut none = Vec::new();
             client.handle(now, &d, &mut none);
+            moved = true;
+        }
+        if !moved {
+            let t = [&mut client, &mut server]
+                .into_iter()
+                .filter_map(|q| q.conn.as_mut().and_then(|(_, c)| c.poll_timeout()))
+                .min();
+            if let Some(t) = t {
+                now = now.max(t);
+            }
         }
         let c = client.c();
         if id.is_none() && !c.is_handshaking() {

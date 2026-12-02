@@ -426,6 +426,11 @@ impl Pacer {
         rtt: Duration,
         max_datagram: u64,
     ) -> Option<Instant> {
+        // Enough left: no need for the refill's divisions (the bucket is
+        // capped, so refilling later gives the same tokens).
+        if self.tokens >= size && self.last.is_some() {
+            return None;
+        }
         self.refill(now, window, rtt, max_datagram);
         if self.tokens >= size {
             return None;
