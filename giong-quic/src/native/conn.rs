@@ -80,6 +80,9 @@ pub struct Config {
     /// server's, shared by the servers behind its address); without it
     /// the tokens are random and nobody else can reset the connection.
     pub reset_key: Option<Arc<super::token::ResetKey>>,
+    /// Stream bytes written and not yet acknowledged that the
+    /// connection holds; [`Connection::write_room`] says what is left.
+    pub send_buffer: u64,
 }
 
 impl Default for Config {
@@ -101,6 +104,7 @@ impl Default for Config {
             datagram_buffer: 1 << 20,
             active_cid_limit: 4,
             reset_key: None,
+            send_buffer: 8 << 20,
         }
     }
 }
@@ -140,6 +144,26 @@ pub enum Closed {
     /// The path in use failed validation and there was no validated one
     /// to go back to (RFC 9000, 9.3.2).
     PathFailed,
+}
+
+/// What a connection counted, for [`Connection::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// The smoothed round-trip time.
+    pub rtt: Duration,
+    /// The congestion window, in bytes.
+    pub congestion_window: u64,
+    /// Losses and CE marks the congestion controller reacted to.
+    pub congestion_events: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub lost_bytes: u64,
+    pub sent_datagrams: u64,
+    pub sent_bytes: u64,
+    pub received_datagrams: u64,
+    pub received_bytes: u64,
+    /// The largest datagram the path is known to carry.
+    pub mtu: usize,
 }
 
 /// A datagram to send: its length, ECN codepoint and destination (the
@@ -205,6 +229,16 @@ pub enum Event {
     /// come again (the endpoint stops routing it, and may hand the
     /// connection a new one, [`Connection::cids_wanted`]).
     CidRetired(ConnectionId),
+    /// The peer reset a stream (RESET_STREAM) with this error code: what
+    /// was not read of it is gone. The stream may be dropped before the
+    /// event is polled, so the code comes with it.
+    StreamReset(StreamId, u64),
+    /// The peer asked a stream of ours to stop (STOP_SENDING) with this
+    /// error code; the stream was reset with it.
+    StreamStopped(StreamId, u64),
+    /// Acknowledgements made room under [`Config::send_buffer`] after
+    /// [`Connection::want_room`].
+    WriteRoom,
     /// Client: the server refused the early data. Every stream opened
     /// before the handshake ended is gone, stream numbers start again, and
     /// what was written on them has to be written again (RFC 9000, 7.4.1).
@@ -252,6 +286,8 @@ enum Retx {
 struct StreamState {
     send: Option<Send>,
     recv: Option<Recv>,
+    /// The peer opened it in a 0-RTT packet.
+    early: bool,
 }
 
 /// An error that closes the connection with a transport error code.
@@ -405,6 +441,15 @@ pub struct Connection {
     prev_path: Option<PrevPath>,
     /// Set while a path packet is built.
     path_only: Option<PathFrames>,
+    /// The packet being handled is a 0-RTT one.
+    rx_zero_rtt: bool,
+    /// Stream bytes written and not yet acknowledged or reset.
+    buffered: u64,
+    /// The application waits for room under `Config::send_buffer`.
+    room_wanted: bool,
+    /// Counters for [`Connection::stats`] (its other fields are filled
+    /// in when asked).
+    stats: Stats,
     /// RESET_STREAM (stream, error, final size) and STOP_SENDING (stream,
     /// error) frames to send.
     resets_due: Vec<(StreamId, u64, u64)>,
@@ -624,6 +669,10 @@ impl Connection {
             challenge: None,
             prev_path: None,
             path_only: None,
+            rx_zero_rtt: false,
+            buffered: 0,
+            room_wanted: false,
+            stats: Stats::default(),
             resets_due: Vec::new(),
             stops_due: Vec::new(),
             close_sent: false,
@@ -1130,6 +1179,8 @@ impl Connection {
             self.bytes_in += datagram.len() as u64;
         }
         self.rx_len = datagram.len();
+        self.stats.received_datagrams += 1;
+        self.stats.received_bytes += datagram.len() as u64;
         let mut at = 0;
         while at < datagram.len() {
             let rest = &mut datagram[at..];
@@ -1539,6 +1590,7 @@ impl Connection {
         }
         let mut eliciting = false;
         self.rx_non_probing = false;
+        self.rx_zero_rtt = kind == Kind::ZeroRtt;
         for f in frame::frames(payload) {
             let f =
                 f.map_err(|e| TransportError::new(e.code(), e.frame_type, e.reason.as_str()))?;
@@ -1596,6 +1648,7 @@ impl Connection {
                         // packet acknowledged (RFC 9002, 7.1 and B.7).
                         if let Some(p) = acked.packets.last() {
                             self.ce_events += 1;
+                            self.stats.congestion_events += 1;
                             self.cc.on_congestion(now, p.time);
                         }
                     }
@@ -1679,9 +1732,13 @@ impl Connection {
                         "RESET_STREAM on a send-only stream",
                     ));
                 };
+                let first = recv.reset.is_none();
                 let grew = recv.on_reset(error, final_size)?;
                 self.flow.on_received(grew)?;
                 self.events.push_back(Event::Readable(id));
+                if first {
+                    self.events.push_back(Event::StreamReset(id, error));
+                }
             }
             Frame::StopSending { id, error } => {
                 let id = StreamId(id);
@@ -1689,10 +1746,15 @@ impl Connection {
                     return Ok(());
                 }
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                    let first = send.stop_requested.is_none();
                     send.stop_requested = Some(error);
                     if send.reset.is_none() {
                         send.reset = Some(error);
+                        self.buffered -= send.buf.unacked();
                         self.resets_due.push((id, error, send.buf.next_offset()));
+                    }
+                    if first {
+                        self.events.push_back(Event::StreamStopped(id, error));
                     }
                 }
             }
@@ -1806,10 +1868,22 @@ impl Connection {
             Retx::Crypto(space, range) => self.hs.crypto_send(space).on_acked(range),
             Retx::Stream { id, range, fin } => {
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                    let before = send.buf.unacked();
                     send.buf.on_acked(range);
+                    if send.reset.is_none() {
+                        self.buffered -= before - send.buf.unacked();
+                    }
                     if fin {
                         send.fin_acked = true;
                     }
+                    if send.reset.is_none() && send.is_done() {
+                        // Whoever waits for the acknowledgement of it all.
+                        self.events.push_back(Event::Writable(id));
+                    }
+                }
+                if self.room_wanted && self.buffered < self.config.send_buffer {
+                    self.room_wanted = false;
+                    self.events.push_back(Event::WriteRoom);
                 }
                 self.maybe_drop_stream(id);
             }
@@ -1916,6 +1990,7 @@ impl Connection {
                 continue;
             }
             self.lost_packets += 1;
+            self.stats.lost_bytes += u64::from(p.size);
             if p.in_flight {
                 newest = Some(newest.map_or(p.time, |t: Instant| t.max(p.time)));
             }
@@ -1931,6 +2006,7 @@ impl Connection {
             }
         }
         if let Some(sent) = newest {
+            self.stats.congestion_events += 1;
             self.cc.on_congestion(now, sent);
             if persistent {
                 self.cc.on_persistent_congestion();
@@ -2109,6 +2185,7 @@ impl Connection {
             self.retx.remove(&sent.token);
         }
         self.streams.clear();
+        self.buffered = 0;
         self.accept_queue.clear();
         self.resets_due.clear();
         self.stops_due.clear();
@@ -2339,6 +2416,7 @@ impl Connection {
                 StreamState {
                     send: send_max.map(Send::new),
                     recv: Some(Recv::new(window)),
+                    early: self.rx_zero_rtt,
                 },
             );
             self.accept_queue.push_back(sid);
@@ -2400,6 +2478,7 @@ impl Connection {
             StreamState {
                 send: Some(Send::new(send_max)),
                 recv,
+                early: false,
             },
         );
         Some(id)
@@ -2419,11 +2498,65 @@ impl Connection {
     pub fn write(&mut self, id: StreamId, data: Bytes) -> bool {
         match self.send_half(id) {
             Some(s) if !s.fin && s.reset.is_none() => {
+                let n = data.len() as u64;
                 s.buf.push(data);
+                self.buffered += n;
                 true
             }
             _ => false,
         }
+    }
+
+    /// Bytes [`Connection::write`] may still queue before the connection
+    /// holds [`Config::send_buffer`] of them unacknowledged.
+    pub fn write_room(&self) -> u64 {
+        self.config.send_buffer.saturating_sub(self.buffered)
+    }
+
+    /// Asks for [`Event::WriteRoom`] once acknowledgements make room.
+    pub fn want_room(&mut self) {
+        self.room_wanted = true;
+    }
+
+    /// Every contiguous byte that came on a stream, at once; `None` when
+    /// none is there (see [`Connection::is_finished`] and
+    /// [`Connection::recv_reset`]) or the stream has no receiving half.
+    pub fn read_chunk(&mut self, id: StreamId) -> Option<Bytes> {
+        let recv = self.streams.get_mut(&id)?.recv.as_mut()?;
+        let mut out = bytes::BytesMut::new();
+        let n = recv.read(|b| out.extend_from_slice(b));
+        if n == 0 {
+            return None;
+        }
+        self.flow.on_consumed(n as u64);
+        self.maybe_drop_stream(id);
+        Some(out.freeze())
+    }
+
+    /// The error code the peer reset a stream with (RESET_STREAM).
+    pub fn recv_reset(&self, id: StreamId) -> Option<u64> {
+        self.streams.get(&id)?.recv.as_ref()?.reset
+    }
+
+    /// The error code the peer asked a stream to stop with
+    /// (STOP_SENDING).
+    pub fn stop_requested(&self, id: StreamId) -> Option<u64> {
+        self.streams.get(&id)?.send.as_ref()?.stop_requested
+    }
+
+    /// Whether a stream's sending half is over: every byte and the FIN
+    /// acknowledged, or reset (or the stream is gone).
+    pub fn send_done(&self, id: StreamId) -> bool {
+        !self
+            .streams
+            .get(&id)
+            .and_then(|s| s.send.as_ref())
+            .is_some_and(|s| !s.is_done())
+    }
+
+    /// Server: the peer opened the stream in 0-RTT data.
+    pub fn opened_early(&self, id: StreamId) -> bool {
+        self.streams.get(&id).is_some_and(|s| s.early)
     }
 
     /// Room flow control leaves on a stream (and the connection) now.
@@ -2574,6 +2707,25 @@ impl Connection {
     /// sends with this, as PATH_RESPONSEs may go to other addresses than
     /// the path's.
     pub fn poll_transmit_to(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
+        let t = self.next_transmit(now, out)?;
+        self.stats.sent_datagrams += 1;
+        self.stats.sent_bytes += t.len as u64;
+        Some(t)
+    }
+
+    /// What a connection counted, with its path's round-trip time,
+    /// congestion window and MTU now.
+    pub fn stats(&self) -> Stats {
+        Stats {
+            rtt: self.rtt.smoothed,
+            congestion_window: self.cc.window(),
+            lost_packets: self.lost_packets,
+            mtu: self.mtu.current(),
+            ..self.stats
+        }
+    }
+
+    fn next_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         if self.challenge.is_some() || !self.off_path_responses.is_empty() {
             if let Some(t) = self.poll_path(now, out) {
                 return Some(t);
@@ -2822,6 +2974,8 @@ impl Connection {
             || self.flow.max_data_due
             || self.bidi.max_streams_due
             || self.uni.max_streams_due
+            || !self.resets_due.is_empty()
+            || !self.stops_due.is_empty()
             || self.streams.iter().any(|(_, s)| {
                 s.recv.as_ref().is_some_and(|r| r.max_data_due)
                     || s.send.as_ref().is_some_and(|x| self.stream_has_data(x))
@@ -2848,6 +3002,8 @@ impl Connection {
             Some(s) if s.reset.is_none() => {
                 s.reset = Some(error);
                 let size = s.buf.next_offset();
+                let unacked = s.buf.unacked();
+                self.buffered -= unacked;
                 self.resets_due.push((id, error, size));
                 true
             }
@@ -3090,6 +3246,7 @@ impl Connection {
             self.ecn.on_packet_marked(i);
         }
         self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token, self.tx_ecn);
+        self.stats.sent_packets += 1;
         if in_flight {
             self.in_flight += total as u64;
             self.pacer.on_sent(total as u64);
@@ -4537,6 +4694,59 @@ mod tests {
         assert_eq!(p.server.remote_addr(), Some(at(CLIENT_AT)));
         assert!(p.server.path_validated());
         assert_eq!(p.server.state, State::Established);
+    }
+
+    #[test]
+    fn what_a_driver_asks_of_streams() {
+        let config = Config {
+            send_buffer: 64 * 1024,
+            ..Config::default()
+        };
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        // The send buffer bounds what may be queued, and room comes back
+        // with acknowledgements.
+        assert_eq!(p.client.write_room(), 64 * 1024);
+        assert!(p.client.write(id, Bytes::from(vec![1; 64 * 1024])));
+        assert_eq!(p.client.write_room(), 0);
+        p.client.want_room();
+        assert!(!p.client.send_done(id));
+        p.run(|_, _| {});
+        let evs = events(&mut p.client);
+        assert!(evs.contains(&Event::WriteRoom));
+        assert_eq!(p.client.write_room(), 64 * 1024);
+        // The server reads it in one chunk, then nothing until more comes.
+        while p.server.accept_stream().is_some() {}
+        let chunk = p.server.read_chunk(id).unwrap();
+        assert_eq!(chunk.len(), 64 * 1024);
+        assert!(p.server.read_chunk(id).is_none());
+        assert!(!p.server.is_finished(id));
+        assert!(!p.server.opened_early(id));
+        // FIN acknowledged: the sending half is done, and the writer told.
+        assert!(p.client.finish(id));
+        p.run(|_, _| {});
+        assert!(p.client.send_done(id));
+        assert!(events(&mut p.client).contains(&Event::Writable(id)));
+        // STOP_SENDING and RESET_STREAM codes, as the peer sent them.
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"x")));
+        p.run(|_, _| {});
+        while p.server.accept_stream().is_some() {}
+        assert!(p.server.stop(id, 77));
+        assert!(p.server.reset(id, 78));
+        // The stream is gone as soon as both came (its sending half reset,
+        // its receiving half reset): the codes come with the events.
+        p.run(|_, _| {});
+        let evs = events(&mut p.client);
+        assert!(evs.contains(&Event::StreamStopped(id, 77)));
+        assert!(evs.contains(&Event::StreamReset(id, 78)));
+        assert!(p.client.send_done(id));
+        assert_eq!(p.client.write_room(), 64 * 1024);
+        let st = p.client.stats();
+        assert!(st.sent_packets > 0 && st.sent_datagrams > 0 && st.received_datagrams > 0);
+        assert!(st.sent_bytes > 64 * 1024 && st.mtu >= MIN_INITIAL);
+        assert!(st.rtt < Duration::from_secs(1) && st.congestion_window > 0);
     }
 
     #[test]
