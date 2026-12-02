@@ -149,6 +149,7 @@ version = "0.0.0"
 dependencies = [
  "giong-quic",
  "libfuzzer-sys",
+ "quinn-proto",
 ]
 
 [[package]]

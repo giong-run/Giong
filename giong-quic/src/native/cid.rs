@@ -61,6 +61,57 @@ pub fn owner(datagram: &[u8], me: u16) -> Option<u16> {
     (worker != me).then_some(worker)
 }
 
+/// A connection ID of any length QUIC allows (0 to 20 bytes), held inline:
+/// copying one does not allocate.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ConnectionId {
+    len: u8,
+    bytes: [u8; MAX],
+}
+
+/// The longest connection ID QUIC versions 1 and 2 allow.
+pub const MAX: usize = 20;
+
+impl ConnectionId {
+    /// `None` if `id` is longer than [`MAX`].
+    pub fn new(id: &[u8]) -> Option<ConnectionId> {
+        let mut bytes = [0; MAX];
+        bytes.get_mut(..id.len())?.copy_from_slice(id);
+        Some(ConnectionId {
+            len: id.len() as u8,
+            bytes,
+        })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl std::ops::Deref for ConnectionId {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for ConnectionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for b in self.as_slice() {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +139,17 @@ mod tests {
         }
         assert_eq!(worker_of(&[0; 7]), None);
         assert_eq!(worker_of(&[0xc0, 0, 1, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn connection_ids_up_to_20_bytes_are_held_inline() {
+        let id = ConnectionId::new(&[1, 2, 3]).unwrap();
+        assert_eq!(
+            (id.as_slice(), id.len(), format!("{id:?}")),
+            (&[1, 2, 3][..], 3, "010203".into())
+        );
+        assert!(ConnectionId::new(&[]).unwrap().is_empty());
+        assert!(ConnectionId::new(&[0; MAX]).is_some());
+        assert_eq!(ConnectionId::new(&[0; MAX + 1]), None);
     }
 }

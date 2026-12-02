@@ -140,11 +140,36 @@ Done on the branch:
   headers for v1 and v2, in-place seal/open checked byte for byte against
   the RFC 9369 server Initial, worker-routable connection IDs; fuzz target
   `fuzz/packet` and a random smoke test.
+- Native, milestone 1 of the own-engine plan (frames and transport
+  parameters):
+  - `native::frame`: every frame of RFC 9000 section 19, RFC 9221
+    datagrams and draft-ietf-quic-ack-frequency's ACK_FREQUENCY and
+    IMMEDIATE_ACK. Parsing borrows from the decrypted packet (no copy, no
+    allocation); ACK ranges are checked once when the frame is parsed and
+    read lazily after, so a frame claiming 2^62 ranges costs what its bytes
+    hold. Encoding writes whole frames or nothing into the caller's buffer;
+    `write_ack` fits the largest ranges into the room left (RFC 9000,
+    13.2.4) and `write_stream_header` lets stream data be copied straight
+    after its header. Packet-type rules (table 3), ack-eliciting and probing
+    frames, and the transport error codes are here too.
+  - `native::params`: transport parameters with every RFC 9000 section 18
+    check (ranges, lengths, duplicates, server-only parameters from a
+    client, a missing initial_source_connection_id or
+    original_destination_connection_id), plus version information (RFC
+    9368), max_datagram_frame_size, grease_quic_bit and min_ack_delay.
+    Decoded against RFC 9001 appendix A.2's ClientHello, and against
+    quinn-proto's decisions on 40,000 mutated inputs per run
+    (`decisions_match_quinn_proto`). One difference found: quinn-proto
+    refuses an integer parameter not written in its shortest form, which
+    RFC 9000 section 16 allows; we take it.
+  - Fuzz targets `fuzz/frame` (parse, re-encode, parse back; ACK ranges
+    rewritten by `write_ack`) and `fuzz/params` (round trip plus the same
+    differential check against quinn-proto).
 
-Next, in order: frames (ACK, CRYPTO, STREAM, flow control) with fuzz
-targets; the handshake through `rustls::quic::Connection`; loss recovery
-and NewReno then CUBIC (RFC 9002); the interop endpoint image; then
-the eBPF steering measurement.
+Next, in order: the handshake through `rustls::quic::Connection`, packet
+number spaces, ACK and stream state, flow control (milestone 2: our client
+and server, then against quinn); loss recovery and NewReno then CUBIC (RFC
+9002); the interop endpoint image; then the eBPF steering measurement.
 
 Not decided: giong-quic's MSRV. quinn-proto 0.11.19 needs Rust 1.85
 (giong's libraries: 1.80); either pin an older quinn-proto for the fallback
