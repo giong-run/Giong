@@ -1,0 +1,27 @@
+== corpus, release (each file compiled on its own by both)
+280 the same, 2 refused by both, 0 differ
+time: ours 383.933199ms, protox 610.570738ms
+280 the same, 2 refused by both, 0 differ
+time: ours 325.085013ms, protox 516.008667ms
+280 the same, 2 refused by both, 0 differ
+time: ours 373.329436ms, protox 569.563829ms
+280 the same, 2 refused by both, 0 differ
+time: ours 336.729477ms, protox 529.786537ms
+280 the same, 2 refused by both, 0 differ
+time: ours 338.385126ms, protox 567.501132ms
+== corpus, debug (as a build script runs)
+time: ours 1.836480406s, protox 2.314069014s
+time: ours 1.730323157s, protox 2.322000457s
+time: ours 2.271275224s, protox 3.164913561s
+== clean dev build of giong-grpc-build, -j4
+base-tree: 9.256852309 s
+base-tree: 9.101556134 s
+base-tree: 9.300593779 s
+giong-proto: 5.555815215 s
+giong-proto: 6.284116954 s
+giong-proto: 5.539425061 s
+== dependencies (normal)
+base-tree: 28
+anyhow v1.0.104 beef v0.5.2 bytes v1.12.1 cfg-if v1.0.5 either v1.19.0 fnv v1.0.7 itertools v0.14.0 lazy_static v1.5.1 logos v0.15.1 logos-codegen v0.15.1 logos-derive v0.15.1 miette v7.6.0 miette-derive v7.6.0 proc-macro2 v1.0.107 prost v0.13.5 prost-derive v0.13.5 prost-reflect v0.15.3 prost-types v0.13.5 protox v0.8.0 protox-parse v0.8.0 quote v1.0.47 regex-syntax v0.8.11 syn v2.0.119 syn v3.0.10 thiserror v2.0.21 thiserror-impl v2.0.21 unicode-ident v1.0.27 unicode-width v0.1.14 
+giong-proto: 11
+anyhow v1.0.104 bytes v1.12.1 either v1.19.0 itertools v0.14.0 proc-macro2 v1.0.107 prost v0.13.5 prost-derive v0.13.5 prost-types v0.13.5 quote v1.0.47 syn v2.0.119 unicode-ident v1.0.27 

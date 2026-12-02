@@ -1,0 +1,25 @@
+[package]
+name = "giong-grpc-build-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+giong-grpc-build = { path = ".." }
+
+# Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "proto_files"
+path = "fuzz_targets/proto_files.rs"
+test = false
+doc = false
+bench = false

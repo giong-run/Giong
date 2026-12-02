@@ -1,8 +1,9 @@
 # giong-grpc-build
 
 Generates [giong-proto](../giong-proto) messages and [giong-grpc](../giong-grpc) services from `.proto` files at build time. The
-`.proto` files are parsed in Rust by [protox](https://docs.rs/protox) (Google's
-well-known types included), so there is **no `protoc` to install**: `cargo build` is
+`.proto` files are parsed and checked in Rust by the crate's own compiler, which gives the
+descriptors `protoc` gives (Google's well-known types are built in), so there is **no
+`protoc` to install**: `cargo build` is
 enough, on any machine an agent or a CI runner starts with.
 
 > **New in giong 1.1.**
@@ -53,4 +54,4 @@ repeated fields, closed and open enums, `[default = ...]`, messages that contain
 themselves), and services with methods of all four kinds. Not yet: editions and
 extensions.
 
-The minimum Rust version is 1.80, as for giong (protox 0.8 is the newest that builds on it).
+The minimum Rust version is 1.80, as for giong.

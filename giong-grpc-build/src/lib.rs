@@ -2,7 +2,8 @@
 //!
 //! Generates Rust code for [`giong-proto`] messages and [`giong-grpc`]
 //! services from `.proto` files at build time. The `.proto` files are
-//! parsed in Rust by [protox], so there is no `protoc` binary to install.
+//! parsed and checked in Rust by the crate's own compiler, which gives the
+//! descriptors `protoc` gives, so there is no `protoc` binary to install.
 //!
 //! In `build.rs`:
 //!
@@ -37,7 +38,6 @@
 //!
 //! [`giong-proto`]: https://docs.rs/giong-proto
 //! [`giong-grpc`]: https://docs.rs/giong-grpc
-//! [protox]: https://docs.rs/protox
 
 #![warn(missing_docs)]
 
@@ -47,6 +47,14 @@ use std::path::{Path, PathBuf};
 
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorSet};
+
+mod compiler;
+/// Entry points for the fuzz targets in `giong-grpc-build/fuzz`, built only
+/// for them (`cargo fuzz` sets `--cfg fuzzing`) and the tests. Not part of
+/// the API.
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzzing;
 
 /// Compiles `files` (searched for in `includes`) and writes
 /// `$OUT_DIR/giong_proto.rs`, with everything [`Config`] generates by
@@ -118,7 +126,7 @@ impl Config {
         includes: &[impl AsRef<Path>],
         out: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let fds = protox::compile(files, includes)?;
+        let fds = compiler::compile(files, includes)?;
         for f in files {
             println!("cargo:rerun-if-changed={}", f.as_ref().display());
         }

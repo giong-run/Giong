@@ -140,6 +140,7 @@ jobs:
           { "crate": "giong-grpc", "target": "status_message" }
           { "crate": "giong-grpc", "target": "metadata" }
           { "crate": "giong-grpc", "target": "descriptors" }
+          { "crate": "giong-grpc-build", "target": "proto_files" }
           { "crate": "giong-cli", "target": "args" }
           { "crate": "giong-cli", "target": "dotenv" }
           { "crate": "giong-cli", "target": "host_parsers" }

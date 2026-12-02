@@ -1,0 +1,9 @@
+syntax = "proto2";
+
+package corp.base;
+
+import public "pkg/base.proto";
+
+message Wrapper {
+  optional Rule rule = 1;
+}

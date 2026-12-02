@@ -12,9 +12,14 @@ keywords = ["protobuf", "grpc", "codegen", "build"]
 categories = ["development-tools::build-utils", "encoding"]
 
 [dependencies]
-# Pure-Rust .proto parser: no protoc binary. 0.8 keeps the minimum Rust
-# version at 1.80 (0.10 needs 1.85).
-protox = "0.8"
 prost-types = "0.13"
 # Encodes the descriptors the generated code carries for reflection.
 prost = "0.13"
+
+[dev-dependencies]
+# The referee: the compiler's descriptors are checked against protox's.
+protox = "0.8"
+
+[lints.rust]
+# Set by `cargo fuzz` (see fuzz/).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

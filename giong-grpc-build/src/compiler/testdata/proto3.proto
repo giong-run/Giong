@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package corp.app.v3;
+
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/any.proto";
+
+extend google.protobuf.MessageOptions {
+  Meta meta = 51000;
+}
+
+message Meta {
+  string owner = 1;
+  repeated google.protobuf.Any extras = 2;
+  google.protobuf.Timestamp at = 3;
+}
+
+message Event {
+  option (meta) = {
+    owner: 'team'
+    extras { [type.googleapis.com/google.protobuf.Timestamp] { seconds: 5 nanos: 1 } }
+    at < seconds: -1 >
+  };
+  optional int32 a = 1;
+  int32 _b = 2;
+  optional string _c = 3;
+  oneof kind {
+    string text = 4;
+    bytes data = 5;
+  }
+  optional bool d = 6;
+  repeated Kind kinds = 7 [packed = false];
+  map<uint64, google.protobuf.Timestamp> times = 8;
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_A = 1;
+  }
+  string snake_case_name_2x = 9;
+  float f = 10;
+}
