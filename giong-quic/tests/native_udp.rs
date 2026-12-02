@@ -1,0 +1,178 @@
+//! The native engine (`giong_quic::native`, work in progress) over real UDP
+//! sockets on giong: our client and our server on loopback, each in its own
+//! task, a stream echoed through them.
+//!
+//! The engine has no loss recovery yet (milestone 3), so the windows are
+//! kept small enough that a burst never overflows a socket's receive
+//! buffer on loopback.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use giong::net::UdpSocket;
+use giong_quic::native::cid::ConnectionId;
+use giong_quic::native::conn::{Closed, Config, Connection, Event};
+use giong_quic::native::packet;
+use giong_quic::native::stream::{Dir, StreamId};
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = cert.cert.der().clone();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let mut server = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .unwrap();
+    server.alpn_protocols = vec![b"giong".to_vec()];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der).unwrap();
+    let mut client = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client.alpn_protocols = vec![b"giong".to_vec()];
+    (Arc::new(server), Arc::new(client))
+}
+
+fn config() -> Config {
+    Config {
+        stream_window: 48 * 1024,
+        conn_window: 96 * 1024,
+        ..Config::default()
+    }
+}
+
+/// Sends whatever the connection has to send.
+async fn flush(sock: &UdpSocket, peer: SocketAddr, c: &mut Connection) {
+    let mut buf = vec![0; 2048];
+    while let Some(n) = c.poll_transmit(Instant::now(), &mut buf) {
+        let (r, _) = sock.send_to(buf[..n].to_vec(), peer).await;
+        r.unwrap();
+    }
+}
+
+/// Waits for one datagram (decrypted in a copy: giong's `Datagram` is
+/// read-only) or the connection's next deadline.
+async fn step(sock: &UdpSocket, c: &mut Connection) {
+    let wait = c
+        .next_timeout()
+        .map_or(Duration::from_millis(50), |t| {
+            t.saturating_duration_since(Instant::now())
+        })
+        .min(Duration::from_millis(50));
+    match giong::time::timeout(wait, sock.recv_from()).await {
+        Ok(Ok((d, _))) => {
+            let mut copy = d.to_vec();
+            drop(d);
+            c.handle(Instant::now(), &mut copy);
+        }
+        _ => c.on_timeout(Instant::now()),
+    }
+}
+
+#[test]
+fn our_client_and_server_echo_over_udp() {
+    giong::Builder::new()
+        .workers(1)
+        .block_on(async {
+            let (sc, cc) = configs();
+            let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr = server_sock.local_addr().unwrap();
+            let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+            let server = giong::spawn(async move {
+                let (first, peer) = server_sock.recv_from().await.unwrap();
+                let mut first = first.to_vec();
+                let h = packet::parse(&first, 8).unwrap();
+                let mut c = Connection::accept(
+                    sc,
+                    config(),
+                    ConnectionId::new(&[2; 8]).unwrap(),
+                    ConnectionId::new(h.dcid).unwrap(),
+                    ConnectionId::new(h.scid).unwrap(),
+                    Instant::now(),
+                )
+                .unwrap();
+                c.handle(Instant::now(), &mut first);
+                let mut data = Vec::new();
+                let mut echoed = false;
+                let started = Instant::now();
+                loop {
+                    flush(&server_sock, peer, &mut c).await;
+                    step(&server_sock, &mut c).await;
+                    while c.accept_stream().is_some() {}
+                    let id = StreamId(0);
+                    c.read(id, |b| data.extend_from_slice(b));
+                    if !echoed && c.is_finished(id) && !data.is_empty() {
+                        c.write(id, Bytes::from(std::mem::take(&mut data)));
+                        c.finish(id);
+                        echoed = true;
+                    }
+                    while let Some(e) = c.poll_event() {
+                        if let Event::Closed(why) = e {
+                            return why;
+                        }
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(20), "server stuck");
+                }
+            });
+
+            let msg: Vec<u8> = (0..256u32 * 1024).map(|i| (i % 249) as u8).collect();
+            let mut c = Connection::connect(
+                cc,
+                config(),
+                "localhost".try_into().unwrap(),
+                ConnectionId::new(&[1; 8]).unwrap(),
+                ConnectionId::new(&[7; 8]).unwrap(),
+                Instant::now(),
+            )
+            .unwrap();
+            let started = Instant::now();
+            let mut back = Vec::new();
+            let mut id = None;
+            loop {
+                flush(&client_sock, server_addr, &mut c).await;
+                step(&client_sock, &mut c).await;
+                if id.is_none() && c.is_established() {
+                    let s = c.open(Dir::Bi).unwrap();
+                    c.write(s, Bytes::from(msg.clone()));
+                    c.finish(s);
+                    id = Some(s);
+                }
+                if let Some(s) = id {
+                    c.read(s, |b| back.extend_from_slice(b));
+                    if c.is_finished(s) && back.len() == msg.len() {
+                        break;
+                    }
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "client stuck at {} of {} bytes",
+                    back.len(),
+                    msg.len()
+                );
+            }
+            assert!(back == msg);
+            c.close(Instant::now(), 0, "done");
+            flush(&client_sock, server_addr, &mut c).await;
+            let why = server.await.unwrap();
+            assert_eq!(
+                why,
+                Closed::Peer {
+                    code: 0,
+                    app: true,
+                    reason: b"done".to_vec()
+                }
+            );
+        })
+        .unwrap();
+}

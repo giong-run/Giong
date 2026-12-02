@@ -350,7 +350,7 @@ mod tests {
         let a = s.on_ack(now, &parse_ack(&buf[..n])).unwrap();
         assert_eq!(a, Acked::default());
         // An ACK of a packet never sent is a protocol violation.
-        let n = ack_of(&[11..=11], &mut buf);
+        let n = ack_of(std::slice::from_ref(&(11..=11)), &mut buf);
         assert_eq!(s.on_ack(now, &parse_ack(&buf[..n])), Err(AckError::Unsent));
         // Lost packets leave; discarding the keys empties the space.
         let lost = s.remove_lost(|p| p.pn < 5);
