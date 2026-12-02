@@ -368,15 +368,21 @@ impl Controller {
 /// Pacing (RFC 9002, 7.7): a token bucket that spreads a window over a
 /// round trip instead of sending it in one burst, at 5/4 of
 /// window / smoothed_rtt so that pacing alone never holds the window back.
-/// Bursts of up to [`PACING_BURST`] datagrams go out at once.
+/// A burst is what the rate sends in a timer's granularity (1 ms), between
+/// [`PACING_BURST`] and [`PACING_MAX_BURST`] datagrams: on a short path a
+/// whole window may go at once, since a timer could not space it finer.
 #[derive(Clone, Debug)]
 pub struct Pacer {
     tokens: u64,
     last: Option<Instant>,
 }
 
-/// The largest burst the pacer lets out at once, in datagrams.
+/// The smallest burst the pacer lets out at once, in datagrams.
 pub const PACING_BURST: u64 = 10;
+/// The largest, in datagrams.
+pub const PACING_MAX_BURST: u64 = 256;
+/// The shortest RTT pacing assumes, so the rate stays finite.
+const PACING_MIN_RTT: Duration = Duration::from_micros(1);
 
 impl Pacer {
     pub fn new() -> Pacer {
@@ -386,19 +392,23 @@ impl Pacer {
         }
     }
 
-    fn capacity(window: u64, max_datagram: u64) -> u64 {
-        (PACING_BURST * max_datagram).min(window).max(max_datagram)
+    fn capacity(window: u64, rtt: Duration, max_datagram: u64) -> u64 {
+        let per_tick = (window as u128 * GRANULARITY.as_nanos() / rtt.as_nanos()) as u64;
+        per_tick
+            .clamp(PACING_BURST * max_datagram, PACING_MAX_BURST * max_datagram)
+            .min(window)
+            .max(max_datagram)
     }
 
     fn refill(&mut self, now: Instant, window: u64, rtt: Duration, max_datagram: u64) {
-        let cap = Pacer::capacity(window, max_datagram);
+        let rtt = rtt.max(PACING_MIN_RTT);
+        let cap = Pacer::capacity(window, rtt, max_datagram);
         let Some(last) = self.last else {
             self.tokens = cap;
             self.last = Some(now);
             return;
         };
         let elapsed = now.saturating_duration_since(last);
-        let rtt = rtt.max(GRANULARITY);
         // window * 5/4 per RTT.
         let add = (window as u128 * 5 * elapsed.as_nanos()) / (4 * rtt.as_nanos());
         if add > 0 {
@@ -421,7 +431,7 @@ impl Pacer {
             return None;
         }
         let missing = (size - self.tokens) as u128;
-        let rtt = rtt.max(GRANULARITY);
+        let rtt = rtt.max(PACING_MIN_RTT);
         let nanos = (missing * 4 * rtt.as_nanos()).div_ceil(window.max(1) as u128 * 5);
         Some(now + Duration::from_nanos(nanos.min(u64::MAX as u128) as u64))
     }

@@ -256,6 +256,9 @@ pub struct Connection {
     pub(crate) lost_packets: u64,
     /// Set while the congestion window is full: packets carry ACKs only.
     ack_only: bool,
+    /// The last time the connection could have sent more than it did, it
+    /// had nothing to send (RFC 9002, 7.8): the window does not grow.
+    app_limited: bool,
     mtu: MtuSearch,
     /// Set while a path MTU probe is built: PING and padding only.
     probe_only: bool,
@@ -380,6 +383,7 @@ impl Connection {
             last_sent: now,
             lost_packets: 0,
             ack_only: false,
+            app_limited: true,
             mtu: MtuSearch::new(config.max_datagram, config.max_mtu),
             probe_only: false,
             local_params,
@@ -685,8 +689,8 @@ impl Connection {
                     self.rtt.update(now, sample, delay, max, self.confirmed);
                 }
                 // The window grows only while the sender is using it (RFC
-                // 9002, 7.8): here, at least half of it in flight.
-                let limited = self.in_flight < self.cc.window() / 2;
+                // 9002, 7.8).
+                let limited = self.app_limited;
                 for p in acked.packets {
                     if p.in_flight {
                         self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
@@ -1533,7 +1537,15 @@ impl Connection {
             }
         }
         let paced = self.ack_only && self.paced_until.is_some();
+        let blocked = self.ack_only;
         self.ack_only = false;
+        // Held back by the window or the pacer: using all it may. Free to
+        // send and out of data: application limited.
+        if blocked {
+            self.app_limited = false;
+        } else if !SPACES.into_iter().any(|s| self.has_to_send(now, s)) {
+            self.app_limited = true;
+        }
         if paced && !SPACES.into_iter().any(|s| self.has_to_send(now, s)) {
             self.paced_until = None;
         }

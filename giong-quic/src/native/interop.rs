@@ -527,3 +527,141 @@ fn quinn_against_server_lossy(every: usize) -> (u64, usize) {
     assert!(back == msg);
     (ours.lost_packets, at_ours.len())
 }
+
+/// One stream of 256 MiB from client to server in memory, on real time:
+/// our engine against itself, then quinn-proto against itself. A rough
+/// look at where the engine stands, not a benchmark to publish (one
+/// thread, no I/O, no syscalls). `cargo test --release -p giong-quic
+/// --all-features --lib bench_engines -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_engines() {
+    let mib: usize = std::env::var("BENCH_MIB").map_or(256, |v| v.parse().unwrap());
+    let rounds: usize = std::env::var("BENCH_ROUNDS").map_or(3, |v| v.parse().unwrap());
+    let total = mib << 20;
+    for round in 0..rounds {
+        let ours = bench_ours(total);
+        let theirs = bench_quinn(total);
+        let mbs = |d: Duration| total as f64 / d.as_secs_f64() / 1e6;
+        println!(
+            "round {round}: ours {:.0} MB/s ({:?}), quinn-proto {:.0} MB/s ({:?})",
+            mbs(ours),
+            ours,
+            mbs(theirs),
+            theirs
+        );
+    }
+}
+
+fn bench_ours(total: usize) -> Duration {
+    let (sc, cc) = configs();
+    let now = Instant::now();
+    let mut client = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    let mut buf = vec![0; 2048];
+    let n = client.poll_transmit(now, &mut buf).unwrap();
+    let mut server =
+        Connection::accept(sc, Config::default(), cid(2), cid(7), cid(1), now).unwrap();
+    server.handle(now, &mut buf[..n]);
+    let data = Bytes::from(vec![0x5a; total]);
+    let mut id = None;
+    let mut got = 0;
+    let mut start = None;
+    loop {
+        let now = Instant::now();
+        while let Some(n) = client.poll_transmit(now, &mut buf) {
+            server.handle(now, &mut buf[..n]);
+        }
+        while let Some(n) = server.poll_transmit(now, &mut buf) {
+            client.handle(now, &mut buf[..n]);
+        }
+        if id.is_none() && client.is_established() {
+            let s = client.open(Dir::Bi).unwrap();
+            client.write(s, data.clone());
+            client.finish(s);
+            id = Some(s);
+            start = Some(Instant::now());
+        }
+        if let Some(s) = id {
+            while server.accept_stream().is_some() {}
+            server.read(s, |b| got += b.len());
+            if got == total && server.is_finished(s) {
+                return start.unwrap().elapsed();
+            }
+        }
+        for c in [&mut client, &mut server] {
+            if c.next_timeout().is_some_and(|t| t <= now) {
+                c.on_timeout(now);
+            }
+        }
+    }
+}
+
+fn bench_quinn(total: usize) -> Duration {
+    let (sc, cc) = configs();
+    let now = Instant::now();
+    let mut client = Quinn::client(&cc, now, 9);
+    let mut server = Quinn::server(&sc, 9);
+    let data = vec![0x5a; 64 << 10];
+    let mut sent = 0;
+    let mut got = 0;
+    let mut id = None;
+    let mut start = None;
+    loop {
+        let now = Instant::now();
+        let mut replies = Vec::new();
+        for d in client.transmit(now) {
+            server.handle(now, &d, &mut replies);
+        }
+        for d in server.transmit(now).into_iter().chain(replies) {
+            let mut none = Vec::new();
+            client.handle(now, &d, &mut none);
+        }
+        let c = client.c();
+        if id.is_none() && !c.is_handshaking() {
+            id = c.streams().open(qp::Dir::Uni);
+            start = Some(Instant::now());
+        }
+        if let Some(s) = id {
+            while sent < total {
+                let n = (total - sent).min(data.len());
+                match c.send_stream(s).write(&data[..n]) {
+                    Ok(w) if w > 0 => sent += w,
+                    _ => break,
+                }
+            }
+            if sent == total {
+                let _ = c.send_stream(s).finish();
+            }
+            let sc = server.c();
+            while let Some(r) = sc.streams().accept(qp::Dir::Uni) {
+                assert_eq!(r, s);
+            }
+            let mut rs = sc.recv_stream(s);
+            let mut finished = false;
+            if let Ok(mut chunks) = rs.read(true) {
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chunk)) => got += chunk.bytes.len(),
+                        Ok(None) => {
+                            finished = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = chunks.finalize();
+            }
+            if finished && got == total {
+                return start.unwrap().elapsed();
+            }
+        }
+    }
+}
