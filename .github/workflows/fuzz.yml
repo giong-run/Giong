@@ -130,6 +130,8 @@ jobs:
           { "crate": "giong-tls", "target": "records" }
           { "crate": "giong-mcp", "target": "request" }
           { "crate": "giong-quic", "target": "packet" }
+          { "crate": "giong-quic", "target": "frame" }
+          { "crate": "giong-quic", "target": "params" }
           { "crate": "giong-proto", "target": "differential" }
           { "crate": "giong-grpc", "target": "framing" }
           { "crate": "giong-grpc", "target": "gzip" }

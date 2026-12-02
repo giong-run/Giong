@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.7] - 2026-12-02
+
 Timers and pinned workers. A timer further away than the timer wheel's range (795 days),
 such as a `Duration::MAX` timeout, no longer holds back other timers: while one was armed, a
 timer crossing the next 12.4-day mark of a runtime's life fired up to 795 days late. With
@@ -20,6 +22,99 @@ by default, lets balanced listeners place connections by recent CPU time (short 
 next to a hot one: p99 508 to 198 µs). A lane thread no longer dies on a panic after its
 closure, and with `unstable-grants` lane closures run under the caller's grant. One method
 is added; no API is removed or changed.
+
+### Added
+
+- **giong**: `Builder::balance_by_cpu_time`, off by default: balanced listeners
+  (`TcpListener::bind_balanced`) then place new connections by how busy each worker has been,
+  not only by how many tasks it holds. They first compare the CPU time each worker used in
+  the last few milliseconds, less time spent spinning for work, plus the average cost of a
+  task for each connection it took on since; only workers within 5% of a core of the least
+  busy one are compared by counts of tasks. When every worker is at least 80% busy, a worker
+  with clearly less work waiting gets the connection; otherwise counts decide, but never in
+  favour of a worker whose task polls take over 25% longer. By counts alone, a worker kept
+  busy by one hot connection is preferred for new connections over a worker holding 300 idle
+  ones. In `bench/placement.sh` (2 workers, 4 vCPUs), short connections paced next to a hot
+  one went from 508 to 198 µs at p99 and the hot connection got 9% more done; with 6 hot and
+  18 light connections arriving in random order, every measure matched counts alone (80
+  rounds); short connections sent back to back next to a hot one saw a p50 2 µs higher (73
+  against 71 µs, 3%) and about 2% fewer requests per second, which is why it is off by
+  default. The accepting listener reads each worker thread's CPU time from the kernel at
+  most every 5 ms; nothing is added to the workers' loops, and with the option off nothing
+  changes. Linux only; elsewhere counts decide
+  ([#180](https://github.com/giong-run/Giong/pull/180)).
+
+### Changed
+
+- **giong**: a worker reuses the buffer that wake-ups and closures from other threads are
+  queued in, instead of taking it and leaving an empty one that the next push allocates
+  again. A ping-pong between tasks on two workers goes from two allocations per round trip
+  to none (`bench/results/injector-reuse/`).
+- **giong**: on io_uring, a busy worker's event loop no longer calls into the driver to poll
+  the ring between batches of tasks when the ring has nothing to submit or reap and the
+  kernel has no task work waiting; the test is inlined into the loop. Spawning and awaiting
+  a task takes 5.5% fewer instructions, `yield_now` 8.4% and a round trip between two tasks
+  over channels 4.1%; I/O cases and epoll are unchanged (`bench/results/park-poll/`).
+
+### Fixed
+
+- **giong**: on Linux, a blocking-lane thread started by a compute-lane closure (through
+  `Handle::spawn_blocking`, while every blocking thread was busy) inherited the compute
+  lane's nice +10 and kept it for every blocking closure it ran after, for as long as it
+  lived. A blocking-lane thread now takes the nice value of the thread that built the
+  runtime, as the workers have; where the process may not raise a thread's priority
+  (no `CAP_SYS_NICE`), it serves the closures queued and then ends instead of waiting for
+  more. The same holds for `Handle::spawn_blocking` from any thread that lowered its own
+  priority.
+- **giong**: a child process started with `process::Command` no longer runs on the one CPU
+  of the pinned worker that started it. A Linux child inherits the CPUs of the thread that
+  starts it, so every program a service ran took turns with that worker on its CPU, and
+  saw one CPU (`nproc` said 1) when it sized its own threads: a child shell running four
+  CPU-bound loops took 1.94-2.08 s with workers pinned (the default) against 0.53-0.56 s
+  without pinning. The child now starts on every CPU the process could use before the
+  workers were pinned, and the worker goes back to its own CPU right after: three system
+  calls next to the spawn's own, none when no worker was ever pinned
+  ([#652](https://github.com/giong-run/Giong/issues/652)).
+- **giong**: `spawn_blocking` jobs, file operations on epoll and giong's other own threads
+  (the accept, UDP, signal and recording threads) no longer run on the one CPU of the
+  pinned worker that started them. A thread inherits the CPUs of the thread that starts it,
+  and with workers pinned (the default) these took turns with that worker: 20 CPU-heavy
+  jobs of about 72 ms handed to `spawn_blocking` by a busy worker took 2.88-2.97 s instead of
+  about 1.45 s, and the worker got through 48-50% of its own work; now 1.43-1.51 s and
+  98-102%. They now start on every CPU the process could use before the workers were
+  pinned. Benchmark and raw data: `bench/helper-cpus.sh`, `bench/results/helper-cpus/`
+  ([#647](https://github.com/giong-run/Giong/issues/647)).
+- **giong**: a panic after a `spawn_blocking` or `spawn_compute` closure returned (its value
+  dropped on the lane thread because the handle was gone, a panic payload whose destructor
+  panics, a waker that panics) no longer kills the lane thread. The pool kept counting a dead
+  thread as busy, so once as many had died as the lane's thread limit, every later closure
+  waited forever. Lane threads now run each job under `catch_unwind`
+  ([#653](https://github.com/giong-run/Giong/issues/653)).
+- **giong**: a timer further away than the timer wheel's range (795 days) no longer delays
+  other timers by up to 795 days. A "no limit" timeout (`Duration::MAX`, kept as a century)
+  is such a timer. It waits in the wheel's top-level slot (12.4 days wide) of the time it was
+  armed, and the wheel's search for the next slot to run started at that slot. So it hid the
+  next top-level slot. While one was armed, a timer due more than 12.4 days ahead, or one
+  crossing the next 12.4-day mark of the runtime's life (a `sleep` loop, a request timeout, an
+  idle timeout), fired a whole wheel rotation late. A 3,650-day simulated soak with benign
+  faults failed at day 795 on this, and now passes.
+- **giong**: `release_free_memory` waits at most 60 s between two `malloc_trim` calls of the
+  process. The wait was a thousand times as long as the last trim took, so a thread stalled
+  during one (a CPU quota running out, a busy host) could hold off the next for minutes,
+  while every server with parked connections asked again each second. It also ignores a
+  wait set on a clock that started again: giong-sim starts every run of a process at the
+  same virtual time, and after the first hostile soak seed every later one in the same
+  process was refused all releases and ran 14 times slower (97.6 s instead of 6.6 s for 521
+  simulated days); three seeds in one process now take 6.8, 6.9 and 7.0 s.
+
+### Security
+
+- **giong** (`unstable-grants`): a `spawn_blocking` or `spawn_compute` closure started inside
+  a granted scope now runs under that grant, so a task it starts through a `Handle`
+  (`spawn_on`, `spawn_balanced`) inherits the grant. Before, such a task ran with no grant at
+  all: `spawn_blocking(move || handle.spawn_on(0, || connect(anywhere)))` escaped a grant
+  that refused the same connect made directly or through `giong::spawn`
+  ([#654](https://github.com/giong-run/Giong/issues/654)).
 
 ## [1.6.6] - 2026-12-01
 
@@ -4803,7 +4898,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.6...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.7...HEAD
+[1.6.7]: https://github.com/giong-run/Giong/compare/v1.6.6...v1.6.7
 [1.6.6]: https://github.com/giong-run/Giong/compare/v1.6.5...v1.6.6
 [1.6.5]: https://github.com/giong-run/Giong/compare/v1.6.4...v1.6.5
 [1.6.4]: https://github.com/giong-run/Giong/compare/v1.6.3...v1.6.4
