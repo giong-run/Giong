@@ -320,13 +320,24 @@ pub(crate) const CAN_PIN: bool = true;
 /// Pins the calling thread to `cpu`. Failure is not fatal: the worker just
 /// stays unpinned.
 pub(crate) fn pin_to_cpu(cpu: usize) {
+    set_cpus(&[cpu]);
+}
+
+/// Lets the calling thread run on `cpus` only. Failure is not fatal: the
+/// thread keeps the CPUs it had.
+pub(crate) fn set_cpus(cpus: &[usize]) {
     // At least a `cpu_set_t`, and more for a CPU beyond its 1024. The
     // kernel's mask is an array of `unsigned long`.
     const BYTES: usize = mem::size_of::<libc::c_ulong>();
     const BITS: usize = BYTES * 8;
-    let words = (cpu / BITS + 1).max(mem::size_of::<libc::cpu_set_t>() / BYTES);
+    let Some(&last) = cpus.iter().max() else {
+        return;
+    };
+    let words = (last / BITS + 1).max(mem::size_of::<libc::cpu_set_t>() / BYTES);
     let mut mask: Vec<libc::c_ulong> = vec![0; words];
-    mask[cpu / BITS] |= 1 << (cpu % BITS);
+    for &cpu in cpus {
+        mask[cpu / BITS] |= 1 << (cpu % BITS);
+    }
     // SAFETY: `mask` is `words * BYTES` bytes, aligned like `cpu_set_t`.
     unsafe {
         libc::sched_setaffinity(0, words * BYTES, mask.as_ptr().cast::<libc::cpu_set_t>());
@@ -611,6 +622,33 @@ pub(crate) unsafe fn sendmmsg(
 pub(crate) fn lower_thread_priority(nice: i32) {
     // SAFETY: plain syscall with integer arguments.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+}
+
+/// The calling thread's nice value.
+pub(crate) fn thread_nice() -> i32 {
+    // Miri has no `getpriority`; under it every thread keeps nice 0.
+    #[cfg(miri)]
+    return 0;
+    // SAFETY: plain syscall with integer arguments. For the calling thread
+    // it cannot fail, so -1 is a nice value, not an error.
+    #[cfg(not(miri))]
+    unsafe {
+        libc::getpriority(libc::PRIO_PROCESS, 0)
+    }
+}
+
+/// Sets the calling thread's nice value to `nice`. `false` when that would
+/// raise its priority and the process may not (no `CAP_SYS_NICE`, and
+/// `RLIMIT_NICE` does not allow it): the thread keeps its old one.
+pub(crate) fn set_thread_nice(nice: i32) -> bool {
+    // Miri has no `setpriority`; under it every thread keeps nice 0.
+    #[cfg(miri)]
+    return nice == 0;
+    // SAFETY: plain syscall with integer arguments.
+    #[cfg(not(miri))]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0
+    }
 }
 
 /// A close-on-exec pipe: `[read, write]`.

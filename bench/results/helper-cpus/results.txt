@@ -1,0 +1,17 @@
+before: RESULT 20 jobs of 72 ms each took 2948 ms (1433 ms alone); worker got through 48% of its slices
+after:  RESULT 20 jobs of 72 ms each took 1485 ms (1438 ms alone); worker got through 99% of its slices
+before: RESULT 20 jobs of 71 ms each took 2941 ms (1428 ms alone); worker got through 48% of its slices
+after:  RESULT 20 jobs of 73 ms each took 1480 ms (1454 ms alone); worker got through 100% of its slices
+before: RESULT 20 jobs of 71 ms each took 2875 ms (1418 ms alone); worker got through 49% of its slices
+after:  RESULT 20 jobs of 71 ms each took 1453 ms (1413 ms alone); worker got through 99% of its slices
+before: RESULT 20 jobs of 73 ms each took 2971 ms (1469 ms alone); worker got through 49% of its slices
+after:  RESULT 20 jobs of 74 ms each took 1502 ms (1476 ms alone); worker got through 99% of its slices
+before: RESULT 20 jobs of 73 ms each took 2913 ms (1456 ms alone); worker got through 50% of its slices
+after:  RESULT 20 jobs of 73 ms each took 1507 ms (1467 ms alone); worker got through 101% of its slices
+# Machine: 4 vCPUs, Intel(R) Xeon(R) Processor @ 2.10GHz, Linux 6.18.44-fc-v1045
+before: RESULT 20 jobs of 73 ms each took 2952 ms (1460 ms alone); worker got through 49% of its slices
+after: RESULT 20 jobs of 73 ms each took 1512 ms (1454 ms alone); worker got through 100% of its slices
+before: RESULT 20 jobs of 72 ms each took 2905 ms (1441 ms alone); worker got through 49% of its slices
+after: RESULT 20 jobs of 73 ms each took 1434 ms (1467 ms alone); worker got through 102% of its slices
+before: RESULT 20 jobs of 71 ms each took 2964 ms (1427 ms alone); worker got through 48% of its slices
+after: RESULT 20 jobs of 72 ms each took 1475 ms (1438 ms alone); worker got through 98% of its slices

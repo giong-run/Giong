@@ -100,7 +100,8 @@ escapes it in one line. So, like a [budget](../../src/budget.rs):
 | `TaskGroup::spawn` | yes (captured in its snapshot with the deadline and task-locals) |
 | `giong::spawn`, `Budget::spawn` | yes (the new task is wrapped with the chain at spawn) |
 | `Handle::spawn_on` | yes (the chain is `Send`; the remote worker runs the task under it) |
-| `spawn_blocking`, `spawn_compute` | the closure runs on a plain thread, where giong's I/O panics (`GIONG-E0011`); `std` I/O there is the kernel backstop's job |
+| `spawn_blocking`, `spawn_compute` | yes: giong's I/O panics on a lane thread (`GIONG-E0011`), but the closure runs under the chain, so the tasks it starts through a `Handle` (`spawn_on`, `spawn_balanced`) inherit it (#654); `std` I/O there is the kernel backstop's job |
+| a thread the program starts itself (`std::thread::spawn`) | no: giong does not know such a thread, so a `Handle` used there starts tasks with no grant, as `std::net` used there is unchecked; that is the kernel backstop's job too |
 | a task spawned **before** the grant | no: it was not started by granted work |
 
 ### Effects and where they are checked

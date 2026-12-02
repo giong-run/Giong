@@ -158,6 +158,9 @@ pub(crate) const CAN_PIN: bool = false;
 /// Does nothing: see [`CAN_PIN`].
 pub(crate) fn pin_to_cpu(_cpu: usize) {}
 
+/// Does nothing: see [`CAN_PIN`].
+pub(crate) fn set_cpus(_cpus: &[usize]) {}
+
 /// Fills `buf` from the system's random source; never fails.
 pub(crate) fn random_bytes(buf: &mut [u8]) -> bool {
     // SAFETY: writes exactly `buf.len()` bytes into `buf`.
@@ -621,6 +624,19 @@ pub(crate) unsafe fn sendmmsg(
 pub(crate) fn lower_thread_priority(_nice: i32) {
     // SAFETY: plain call about the calling thread.
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+}
+
+/// The calling thread's nice value: 0, since threads here take no nice
+/// value of their own (see [`lower_thread_priority`]).
+pub(crate) fn thread_nice() -> i32 {
+    0
+}
+
+/// Does nothing on macOS: lane threads only take the utility class (see
+/// [`lower_thread_priority`]), and a blocking lane thread started from a
+/// compute lane thread is not moved back to the default class.
+pub(crate) fn set_thread_nice(_nice: i32) -> bool {
+    true
 }
 
 /// A close-on-exec pipe: `[read, write]`. macOS has no `pipe2`: the flag is

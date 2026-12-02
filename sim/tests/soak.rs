@@ -24,7 +24,9 @@
 //!
 //! `GIONG_SIM_SOAK_DAYS` sets the length (default 90 days; the hostile runs
 //! take a seventh of that each, over `GIONG_SIM_SEEDS` seeds, default 10,
-//! starting at seed `GIONG_SIM_SEED_FROM`, default 0).
+//! starting at seed `GIONG_SIM_SEED_FROM`, default 0). Each hostile seed
+//! runs in a process of its own, so that `GIONG_SIM_SEED` replays it
+//! exactly.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -102,6 +104,35 @@ impl Drop for Hint {
             );
         }
     }
+}
+
+/// Runs the hostile soak for `seed` alone in a child process (this test
+/// binary again) and returns the simulated days it ran. Panics with the
+/// child's output if it failed.
+fn run_seed_alone(seed: u64) -> f64 {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "days_of_uptime_under_hostile_faults",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("GIONG_SIM_SEED", seed.to_string())
+        .env("GIONG_SIM_SOAK_DAYS", days().to_string())
+        .output()
+        .expect("soak: cannot start the test binary again");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        panic!(
+            "soak: seed {seed} failed ({})\n{}{stderr}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("soak: ")?.split(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("soak: seed {seed} printed no result:\n{stderr}"))
 }
 
 #[derive(Debug, Default)]
@@ -306,6 +337,23 @@ fn days_of_uptime_under_hostile_faults() {
         Some(s) => vec![s],
         None => (from..from + seeds).collect(),
     };
+    if seeds.len() > 1 {
+        // One process per seed, so that a seed runs as its replay line
+        // replays it. Gióng keeps a little process-wide state on the clock
+        // (when `malloc_trim` may next run, say), and the virtual clock of
+        // every run starts over: in one process, each seed took paths that
+        // depended on the seeds before it, and a failing seed replayed alone
+        // passed (seeds 98516, 98759, 99093 and 99335 of a nightly run).
+        let mut days_run = 0.0;
+        for seed in seeds {
+            days_run += run_seed_alone(seed);
+        }
+        eprintln!(
+            "soak: {days_run:.1} simulated days under hostile faults, {:?} real",
+            real.elapsed()
+        );
+        return;
+    }
     warm_up();
     for seed in seeds {
         // The length is part of the replay: giong-sim's own line names the

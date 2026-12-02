@@ -84,6 +84,10 @@ impl Load {
     }
 }
 
+/// The most items a drained injector buffer may hold room for and still be
+/// kept for reuse (24 bytes each).
+const INJECTED_KEPT: usize = 256;
+
 /// The part of a worker that other threads may touch.
 pub(crate) struct WorkerShared {
     /// Process-wide unique id of this worker instance (never 0).
@@ -543,6 +547,9 @@ pub(crate) struct Worker {
     deferred_waiting: Cell<bool>,
     pub(crate) tasks: RefCell<Slab<TaskSlot>>,
     pub(crate) queue: RefCell<VecDeque<usize>>,
+    /// The injector's last buffer, drained and kept for the next swap: other
+    /// threads push into it without allocating, and the worker frees nothing.
+    injected: Cell<Vec<Inject>>,
     /// Waker states of finished tasks, reused by the next spawns.
     pub(crate) spare_wakers: RefCell<Vec<Arc<crate::executor::TaskWaker>>>,
     /// Datagrams sent in this turn of the loop, for one `sendmmsg` at its end.
@@ -796,6 +803,7 @@ impl Worker {
             deferred_waiting: Cell::new(false),
             tasks: RefCell::new(Slab::new()),
             queue: RefCell::new(VecDeque::with_capacity(256)),
+            injected: Cell::new(Vec::new()),
             spare_wakers: RefCell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
             sends_waiting: Cell::new(false),
@@ -1019,7 +1027,7 @@ impl Worker {
                     self.polled_since_io.set(0);
                 }
                 // Just exchange work with the kernel.
-                let graveyard = self.driver.borrow_mut().park(Park::Poll);
+                let graveyard = self.driver.borrow_mut().poll();
                 bury(graveyard);
                 self.fire_timers();
                 continue;
@@ -1028,7 +1036,7 @@ impl Worker {
             if let Some(spin) = self.spin {
                 // Hand queued submissions (responses!) to the kernel first, then
                 // watch for new work without giving up the CPU.
-                let graveyard = self.driver.borrow_mut().park(Park::Poll);
+                let graveyard = self.driver.borrow_mut().poll();
                 bury(graveyard);
                 self.fire_timers();
                 if !self.queue.borrow().is_empty() || self.spin_for_work(spin) {
@@ -1473,8 +1481,11 @@ impl Worker {
         if !self.shared.bell.take() {
             return;
         }
-        let items = mem::take(&mut *lock(&self.shared.injector));
-        for item in items {
+        // Swap buffers rather than take one: the injector keeps the drained
+        // buffer's capacity for the next pushes.
+        let mut items = self.injected.take();
+        mem::swap(&mut items, &mut *lock(&self.shared.injector));
+        for item in items.drain(..) {
             match item {
                 Inject::Wake(id) => self.queue.borrow_mut().push_back(id),
                 // A panic while building the future is treated like a panic in
@@ -1488,6 +1499,10 @@ impl Worker {
                 Inject::Shutdown => self.wake_shutdown_waiters(),
                 Inject::Poke => {}
             }
+        }
+        // A burst's buffer is not kept: it would hold its memory for good.
+        if items.capacity() <= INJECTED_KEPT {
+            self.injected.set(items);
         }
     }
 
@@ -1784,6 +1799,16 @@ impl Builder {
     /// every worker on the lowest-numbered ones, so the workers are left to
     /// the kernel's scheduler. `pin_cores(true)` pins them anyway, and
     /// `pin_cores(false)` never pins.
+    ///
+    /// giong's own threads (the [`spawn_blocking`](crate::spawn_blocking)
+    /// pool and the blocking pool behind file operations, the accept, signal
+    /// and recording threads) run on every CPU of the mask, even when a
+    /// worker starts them. That mask is read once, by the first runtime in
+    /// the process that pins: a later runtime built under a different mask
+    /// sends its helper threads to the first one's CPUs. A thread a task starts itself with
+    /// [`std::thread::spawn`] inherits its worker's one CPU, as any Linux or
+    /// Windows thread inherits the CPUs of the thread that starts it: start
+    /// it from `main`, or use `spawn_blocking`.
     pub fn pin_cores(mut self, pin: bool) -> Self {
         self.pin_cores = Some(pin);
         self
@@ -2351,6 +2376,9 @@ impl Runtime {
             .builder
             .pin_cores
             .unwrap_or_else(|| sys::CAN_PIN && pin_by_default(cpus.len(), parallelism()));
+        if pin && sys::CAN_PIN {
+            UNPINNED.get_or_init(|| cpus.clone());
+        }
         let f = Arc::new(f);
         let gate = Arc::new(Gate {
             state: Mutex::new(None),
@@ -3382,6 +3410,32 @@ pub(crate) mod fake_cpu {
         let fake = *FAKE.lock().unwrap_or_else(|e| e.into_inner());
         fake.map(|cpu| cpu(i, started))
     }
+}
+
+/// The CPUs the process could use when a runtime first pinned its workers,
+/// for giong's own threads to go back to.
+static UNPINNED: OnceLock<Vec<usize>> = OnceLock::new();
+
+/// Starts one of giong's own threads (blocking pools, the accept and signal
+/// threads, a recording's writer) on every CPU the process could use before
+/// workers were pinned. A thread inherits the CPUs of the thread that starts
+/// it, and these start on demand, mostly from a worker: left as they are,
+/// they would all run on that worker's one CPU and take turns with it
+/// (#647).
+pub(crate) fn spawn_helper<F, T>(
+    builder: thread::Builder,
+    f: F,
+) -> io::Result<thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    builder.spawn(move || {
+        if let Some(cpus) = UNPINNED.get() {
+            sys::set_cpus(cpus);
+        }
+        f()
+    })
 }
 
 #[cfg(test)]

@@ -97,6 +97,20 @@ pub(crate) fn pin_to_cpu(cpu: usize) {
     unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << cpu) };
 }
 
+/// Lets the calling thread run on `cpus` only, CPUs of its processor group.
+/// Failure is not fatal: the thread keeps the CPUs it had.
+pub(crate) fn set_cpus(cpus: &[usize]) {
+    let mask = cpus
+        .iter()
+        .filter(|&&cpu| cpu < usize::BITS as usize)
+        .fold(0usize, |mask, &cpu| mask | 1 << cpu);
+    if mask == 0 {
+        return;
+    }
+    // SAFETY: the pseudo-handle of the current thread is always valid.
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+}
+
 /// Fills `buf` from the system's random source; `false` if it failed.
 pub(crate) fn random_bytes(buf: &mut [u8]) -> bool {
     // The process-wide generator Windows seeds from the kernel; it is the
@@ -1201,6 +1215,18 @@ pub(crate) fn lower_thread_priority(_nice: i32) {
     use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: plain call about the calling thread, through its pseudo-handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
+/// The calling thread's nice value: 0, since threads here take no nice
+/// value of their own (see [`lower_thread_priority`]).
+pub(crate) fn thread_nice() -> i32 {
+    0
+}
+
+/// Nothing to do: a new Windows thread starts at normal priority, whatever
+/// the priority of the thread that started it.
+pub(crate) fn set_thread_nice(_nice: i32) -> bool {
+    true
 }
 
 #[cfg(test)]

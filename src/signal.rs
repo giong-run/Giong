@@ -176,9 +176,10 @@ fn start_thread() -> io::Result<()> {
             let flags = libc::fcntl(write_fd, libc::F_GETFL);
             libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
-        let spawned = std::thread::Builder::new()
-            .name("giong-signal".into())
-            .spawn(move || dispatch(read_fd));
+        let spawned = crate::runtime::spawn_helper(
+            std::thread::Builder::new().name("giong-signal".into()),
+            move || dispatch(read_fd),
+        );
         match spawned {
             Ok(_) => {
                 WAKE_FD.store(write_fd, Ordering::SeqCst);

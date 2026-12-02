@@ -102,9 +102,10 @@ pub(super) fn spawn(job: Job) {
         if !state.watching {
             state.watching = true;
             drop(state);
-            let started = thread::Builder::new()
-                .name("giong-blocking-watch".into())
-                .spawn(|| watch(self::pool()));
+            let started = crate::runtime::spawn_helper(
+                thread::Builder::new().name("giong-blocking-watch".into()),
+                || watch(self::pool()),
+            );
             if started.is_err() {
                 lock(&pool.state).watching = false;
             }
@@ -130,10 +131,11 @@ pub(super) fn spawn(job: Job) {
 
 /// Starts a blocking thread, already counted in `threads`.
 fn start(pool: &'static Pool) -> bool {
-    thread::Builder::new()
-        .name("giong-blocking".into())
-        .spawn(move || work(pool))
-        .is_ok()
+    crate::runtime::spawn_helper(
+        thread::Builder::new().name("giong-blocking".into()),
+        move || work(pool),
+    )
+    .is_ok()
 }
 
 fn work(pool: &'static Pool) {

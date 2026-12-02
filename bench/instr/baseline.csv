@@ -216,14 +216,20 @@
 # bench/results/h2-alarm/): h2 -3.0% and -2.9%, h2-streams -0.4%, 88 heap
 # bytes fewer per idle HTTP/2 connection (-3.7%; -1.4% over TLS); every
 # other row within 0.1%, allocations unchanged.
+# The io_uring spawn, yield and channel instruction rows: the event loop's
+# poll of the ring skips the park when nothing is pending
+# (changelog.d/perf-park-poll.md, bench/results/park-poll/), measured locally
+# on main 7f211c5 and on the change: -60, -30 and -60 instructions (spawn
+# -5.5%, yield -8.4%, channel -4.1%), the committed rows moved by the same
+# amount; every other row within 0.35%, epoll unchanged.
 driver,case,metric,value,tolerance_pct
-io_uring,spawn,instructions,1083.4,1
+io_uring,spawn,instructions,1023.4,1
 io_uring,spawn,allocations,0.000,1
-io_uring,yield,instructions,358.2,1
+io_uring,yield,instructions,328.2,1
 io_uring,yield,allocations,0.000,1
 io_uring,oneshot,instructions,278.1,1
 io_uring,oneshot,allocations,1.000,1
-io_uring,channel,instructions,1444.4,1
+io_uring,channel,instructions,1384.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1

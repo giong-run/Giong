@@ -109,9 +109,10 @@ pub(crate) fn bind<T>(
         if state.dispatcher.is_none() {
             let events = Arc::new(AcceptEvents::new(spread.master.as_raw_socket() as RawSock)?);
             let (for_thread, shared) = (events.clone(), spread.clone());
-            let thread = std::thread::Builder::new()
-                .name("giong-accept".into())
-                .spawn(move || shared.dispatch(&for_thread))?;
+            let thread = crate::runtime::spawn_helper(
+                std::thread::Builder::new().name("giong-accept".into()),
+                move || shared.dispatch(&for_thread),
+            )?;
             state.dispatcher = Some((events, thread));
             spread.dispatching.store(true, Ordering::Release);
             // The first listener may be waiting in its own accept: it has

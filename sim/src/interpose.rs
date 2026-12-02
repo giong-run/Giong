@@ -1510,7 +1510,7 @@ unsafe fn epoll_wait_sim(
         return fail(libc::EINTR) as c_int;
     }
     if !wr.net.epoll_has_ready(ep) && timeout != Some(0) {
-        let deadline = timeout.map(|t| wr.now + t);
+        let deadline = timeout.map(|t| wr.call_start() + t);
         let (g2, _) = world::block(g, me, Why::Epoll { ep }, deadline);
         g = g2;
         check(&g);
@@ -1669,7 +1669,7 @@ pub unsafe extern "C" fn nanosleep(req: *const libc::timespec, rem: *mut libc::t
     let Some((mut g, me)) = sim() else {
         return real();
     };
-    let d = w(&mut g).now + ts_ns(req).unwrap_or(0);
+    let d = w(&mut g).call_start() + ts_ns(req).unwrap_or(0);
     sleep_until(g, me, d)
 }
 
@@ -1700,7 +1700,7 @@ pub unsafe extern "C" fn clock_nanosleep(
             _ => t,
         }
     } else {
-        wr.now + t
+        wr.call_start() + t
     };
     sleep_until(g, me, d)
 }
@@ -1807,7 +1807,7 @@ fn futex(
             let wr = w(&mut g);
             let deadline = match (cmd, t) {
                 (_, None) => None,
-                (libc::FUTEX_WAIT, Some(rel)) => Some(wr.now + rel),
+                (libc::FUTEX_WAIT, Some(rel)) => Some(wr.call_start() + rel),
                 (_, Some(abs)) => Some(if op as c_int & libc::FUTEX_CLOCK_REALTIME != 0 {
                     abs.saturating_sub(REALTIME_AT_T0) + T0
                 } else {
