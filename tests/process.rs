@@ -287,6 +287,23 @@ fn own_stdin_from_a_regular_file_is_read_from_its_position() {
     });
 }
 
+/// Whether an io_uring runtime starts here: the check is made when a worker
+/// starts, not by `build`. Where CI says it must
+/// (`GIONG_TEST_EXPECT_DRIVER=io_uring`), not starting is a failure.
+fn io_uring_available() -> bool {
+    let res = giong::Builder::new()
+        .driver(giong::DriverKind::IoUring)
+        .block_on(async {});
+    if let Err(e) = &res {
+        assert_ne!(
+            std::env::var("GIONG_TEST_EXPECT_DRIVER").as_deref(),
+            Ok("io_uring"),
+            "io_uring must work here, but: {e}"
+        );
+    }
+    res.is_ok()
+}
+
 /// `Cpus_allowed_list` from a `status` file.
 fn cpu_list(status: &str) -> String {
     status
@@ -309,6 +326,11 @@ fn child_processes_started_from_pinned_workers_run_on_every_cpu() {
         return;
     }
     for driver in [giong::DriverKind::Epoll, giong::DriverKind::IoUring] {
+        if driver == giong::DriverKind::IoUring && !io_uring_available() {
+            // io_uring blocked here (a container, seccomp, an old kernel):
+            // the epoll half still ran.
+            continue;
+        }
         let started = giong::Builder::new()
             .driver(driver)
             .workers(2)
