@@ -320,8 +320,8 @@ impl RuntimeShared {
     /// Nanoseconds of CPU time worker `i` has spent working so far: the
     /// CPU time of its thread, less the time it spent spinning for work;
     /// and when it started, on [`observe::clock_ns`]. `None` before its
-    /// thread has started, after it has ended, under Miri and off Linux.
-    /// One system call: the kernel keeps a thread's CPU time.
+    /// thread has started, after it has ended, under Miri, off Linux and
+    /// while its CPU clock reads 0 (gVisor). One system call: the kernel keeps a thread's CPU time.
     #[cfg(all(target_os = "linux", not(miri)))]
     pub(crate) fn busy_ns_of(&self, i: usize) -> Option<(u64, u64)> {
         let w = &self.workers[i];
@@ -341,6 +341,11 @@ impl RuntimeShared {
             .saturating_add(u64::try_from(ts.tv_nsec).ok()?);
         #[cfg(test)]
         let cpu = fake_cpu::read(i, started).unwrap_or(cpu);
+        // A thread that has started has used some CPU time on Linux. gVisor
+        // can answer 0: no figure, so counts of tasks decide.
+        if cpu == 0 {
+            return None;
+        }
         Some((cpu.saturating_sub(w.counters.spin_ns()), started))
     }
 
@@ -1934,7 +1939,9 @@ impl Builder {
     /// and requests per second fell about 2% (`bench/placement.sh`). Hence
     /// off by default.
     ///
-    /// Linux only: elsewhere counts of tasks decide, as without it.
+    /// Linux only: elsewhere counts of tasks decide, as without it, and so
+    /// they do for a worker whose CPU clock still reads 0 (gVisor counts a
+    /// thread's CPU time in coarse steps, or not at all).
     ///
     /// [`TcpListener::bind_balanced`]: crate::net::TcpListener::bind_balanced
     pub fn balance_by_cpu_time(mut self, enable: bool) -> Self {
@@ -3623,18 +3630,53 @@ mod tests {
         rt.run(move |_| {
             let (shared, seen) = (shared.clone(), s.clone());
             async move {
-                let (before, _) = shared.busy_ns_of(0).unwrap();
+                // gVisor counts a thread's CPU time in coarse steps, and
+                // can still read 0 (no figure) this early.
+                let Some((before, _)) = shared.busy_ns_of(0) else {
+                    eprintln!("skipped: no CPU time for this thread yet");
+                    assert!(std::env::var_os("GIONG_TEST_GVISOR").is_some());
+                    return;
+                };
+                // Linux moves the clock at once; up to a second for a
+                // kernel that counts in ticks.
                 let start = std::time::Instant::now();
-                while start.elapsed() < std::time::Duration::from_millis(5) {
+                let mut after = before;
+                while after <= before && start.elapsed() < std::time::Duration::from_secs(1) {
                     std::hint::spin_loop();
+                    after = shared.busy_ns_of(0).map_or(before, |(cpu, _)| cpu);
                 }
-                let (after, _) = shared.busy_ns_of(0).unwrap();
                 *seen.lock().unwrap() = Some((before, after));
             }
         })
         .unwrap();
-        let (before, after) = seen.lock().unwrap().unwrap();
+        let Some((before, after)) = *seen.lock().unwrap() else {
+            return;
+        };
         assert!(after > before, "{before} then {after}");
+    }
+
+    /// A thread CPU clock that reads 0, as gVisor's can, gives no figure,
+    /// so that counts of tasks decide.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_cpu_clock_that_reads_zero_gives_no_figure() {
+        let _fake = super::fake_cpu::set(Some(|_, _| 0));
+        let rt = crate::Builder::new()
+            .workers(1)
+            .balance_by_cpu_time(true)
+            .build()
+            .unwrap();
+        let shared = rt.shared.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Some((0, 0))));
+        let s = seen.clone();
+        rt.run(move |_| {
+            let (shared, seen) = (shared.clone(), s.clone());
+            async move {
+                *seen.lock().unwrap() = shared.busy_ns_of(0);
+            }
+        })
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), None);
     }
 
     /// Time spent spinning for work is taken off a worker's CPU time.

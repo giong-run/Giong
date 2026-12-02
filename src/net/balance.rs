@@ -593,7 +593,9 @@ mod tests {
             if worker == 1 {
                 clock_ns().saturating_sub(started)
             } else {
-                0
+                // A thread that has run has used some CPU time; a clock
+                // that reads 0 gives no figure at all (gVisor).
+                1_000
             }
         }));
         let rt = crate::Builder::new()
