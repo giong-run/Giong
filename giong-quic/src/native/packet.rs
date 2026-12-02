@@ -338,6 +338,72 @@ pub fn write_long(
     Some((end, end - pn_len))
 }
 
+/// The key and nonce of the Retry integrity tag, QUIC v1 (RFC 9001, 5.8).
+const RETRY_KEY_V1: [u8; 16] = [
+    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
+];
+const RETRY_NONCE_V1: [u8; 12] = [
+    0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
+];
+
+/// The integrity tag of a Retry packet (`packet`, without its tag) sent
+/// to a client whose first Initial went to `odcid` (RFC 9001, 5.8).
+pub fn retry_tag(odcid: &[u8], packet: &[u8]) -> [u8; 16] {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
+    let mut pseudo = Vec::with_capacity(1 + odcid.len() + packet.len());
+    pseudo.push(odcid.len() as u8);
+    pseudo.extend_from_slice(odcid);
+    pseudo.extend_from_slice(packet);
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &RETRY_KEY_V1).expect("16 bytes"));
+    let tag = key
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(RETRY_NONCE_V1),
+            Aad::from(&pseudo[..]),
+            &mut [],
+        )
+        .expect("an empty plaintext");
+    let mut out = [0; 16];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// Whether `datagram`, a Retry packet, carries the right integrity tag for
+/// a client whose first Initial went to `odcid`.
+pub fn retry_is_valid(odcid: &[u8], datagram: &[u8]) -> bool {
+    let Some(at) = datagram.len().checked_sub(16) else {
+        return false;
+    };
+    retry_tag(odcid, &datagram[..at])[..] == datagram[at..]
+}
+
+/// Writes a Retry packet (RFC 9000, 17.2.5) into `out` and returns its
+/// length: it sends the client to `scid` with `token`, for its first
+/// Initial that went to `odcid`.
+pub fn write_retry(
+    out: &mut [u8],
+    dcid: &[u8],
+    scid: &[u8],
+    odcid: &[u8],
+    token: &[u8],
+) -> Option<usize> {
+    let len = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + token.len() + 16;
+    let out = out.get_mut(..len)?;
+    // The four low bits are unused: zero.
+    out[0] = 0xc0 | (long_bits(V1, Kind::Retry) << 4);
+    out[1..5].copy_from_slice(&V1.to_be_bytes());
+    let mut at = 5;
+    for b in [dcid, scid] {
+        out[at] = b.len() as u8;
+        out[at + 1..at + 1 + b.len()].copy_from_slice(b);
+        at += 1 + b.len();
+    }
+    out[at..at + token.len()].copy_from_slice(token);
+    at += token.len();
+    let tag = retry_tag(odcid, &out[..at]);
+    out[at..].copy_from_slice(&tag);
+    Some(len)
+}
+
 /// Writes a short (1-RTT) header into `out`: `(header_len, pn_offset)`.
 /// The spin bit and the reserved bits are zero.
 pub fn write_short(
@@ -406,6 +472,31 @@ pub fn seal(
 
 #[cfg(test)]
 mod tests {
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn retry_matches_rfc_9001_a4() {
+        let odcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let want = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba");
+        assert!(retry_is_valid(&odcid, &want));
+        let h = parse(&want, 0).unwrap();
+        assert_eq!(h.kind, Kind::Retry);
+        assert_eq!(h.token, b"token");
+        let mut out = [0; 64];
+        let n = write_retry(&mut out, h.dcid, h.scid, &odcid, h.token).unwrap();
+        // The unused bits differ (the RFC's are 0xf); the tag covers them.
+        assert_eq!(out[1..n - 16], want[1..want.len() - 16]);
+        assert!(retry_is_valid(&odcid, &out[..n]));
+        assert!(!retry_is_valid(&[1; 8], &out[..n]));
+        out[7] ^= 1;
+        assert!(!retry_is_valid(&odcid, &out[..n]));
+    }
+
     use rustls::quic::{Keys, Version};
     use rustls::Side;
 

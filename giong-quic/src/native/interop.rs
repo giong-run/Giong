@@ -24,6 +24,8 @@ struct Quinn {
     conn: Option<(qp::ConnectionHandle, qp::Connection)>,
     /// Streams quinn accepted, with what it read from them.
     read: Vec<(qp::StreamId, Vec<u8>, bool)>,
+    /// A server that answers a first Initial with a Retry.
+    retry: bool,
 }
 
 impl Quinn {
@@ -39,6 +41,7 @@ impl Quinn {
             ),
             conn: None,
             read: Vec::new(),
+            retry: false,
         }
     }
 
@@ -62,6 +65,7 @@ impl Quinn {
             ep,
             conn: Some(conn),
             read: Vec::new(),
+            retry: false,
         }
     }
 
@@ -85,6 +89,13 @@ impl Quinn {
             .ep
             .handle(now, from, None, ecn, BytesMut::from(data), &mut buf)
         {
+            Some(qp::DatagramEvent::NewConnection(inc))
+                if self.retry && !inc.remote_address_validated() =>
+            {
+                let mut b = Vec::new();
+                let t = self.ep.retry(inc, &mut b).unwrap();
+                replies.push(b[..t.size].to_vec());
+            }
             Some(qp::DatagramEvent::NewConnection(inc)) => {
                 let mut b = Vec::new();
                 let c = self.ep.accept(inc, now, &mut b, None).unwrap();
@@ -434,6 +445,88 @@ fn quinn_against_server(seed: u8) -> u32 {
 
 /// The 1 MiB echo through a path that loses one datagram in ten each way:
 /// our loss recovery against quinn-proto's, both ways.
+#[test]
+fn our_client_follows_a_quinn_retry() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 9);
+    quinn.retry = true;
+    let mut ours = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(
+        ours.is_established(),
+        "handshake with quinn after its Retry"
+    );
+    assert!(ours.retry_scid.is_some());
+    echo_with_quinn(&mut ours, &mut quinn, &mut now);
+}
+
+#[test]
+fn a_quinn_client_follows_our_retry() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 11);
+    let key = super::token::TokenKey::random();
+    let peer = [127, 0, 0, 1, 0x15, 0xb8];
+    // The first Initial: answered with a Retry.
+    let first = quinn.transmit(now);
+    let h = packet::parse(&first[0], 8).unwrap();
+    let odcid = ConnectionId::new(h.dcid).unwrap();
+    let token = key.retry_token(&peer, &odcid, 50);
+    let mut retry = [0; 256];
+    let r = packet::write_retry(&mut retry, h.scid, &cid(9), &odcid, &token).unwrap();
+    let mut none = Vec::new();
+    quinn.handle(now, &retry[..r], &mut none);
+    // The second carries the token, to the Retry's Source Connection ID.
+    let second = quinn.transmit(now);
+    let h = packet::parse(&second[0], 8).unwrap();
+    assert_eq!(h.dcid, &cid(9)[..]);
+    let original = key.validate_retry(h.token, &peer, 51, 10).unwrap();
+    assert_eq!(original, odcid);
+    let mut ours = Connection::accept_retried(
+        sc,
+        Config::default(),
+        cid(2),
+        cid(9),
+        ConnectionId::new(h.scid).unwrap(),
+        original,
+        now,
+    )
+    .unwrap();
+    for mut d in second {
+        ours.handle(now, &mut d);
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    assert!(
+        !quinn.c().is_handshaking(),
+        "quinn took our Retry's parameters"
+    );
+}
+
+/// A 1 MiB echo through quinn's echo server.
+fn echo_with_quinn(ours: &mut Connection, quinn: &mut Quinn, now: &mut Instant) {
+    let msg = message();
+    let id = ours.open(Dir::Bi).unwrap();
+    ours.write(id, Bytes::from(msg.clone()));
+    ours.finish(id);
+    let mut back = Vec::new();
+    run(ours, quinn, now, |o, q| {
+        q.echo();
+        q.pending();
+        o.read(id, |b| back.extend_from_slice(b));
+    });
+    assert!(back == msg);
+}
+
 #[test]
 fn echoes_with_quinn_survive_loss() {
     for every in [10, 7] {

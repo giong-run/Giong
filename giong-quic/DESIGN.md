@@ -239,9 +239,22 @@ Done on the branch:
   - Checked: our updates every 50 packets through loss and reordering in
     memory; quinn-proto follows ours (every 64 packets) both ways under
     loss; the `conn` fuzz target updates every 40 packets and on demand.
+  - Retry (RFC 9000 8.1 and 17.2.5, RFC 9001 5.8): `packet::write_retry`
+    and the integrity tag (checked against RFC 9001 A.4);
+    `native::token::TokenKey` seals stateless tokens (the first
+    Destination Connection ID and the time issued, AES-256-GCM, the
+    client's address as associated data); the client takes one Retry
+    before any server Initial if its tag is right, sends its handshake
+    again to the new ID with the token and new Initial keys, and checks
+    retry_source_connection_id; `Connection::accept_retried` serves a
+    client whose token checked out, its address validated.
+  - Checked: in memory both ways, Retries with a wrong tag, an empty
+    token or the same ID dropped, a second Retry ignored, a server
+    claiming a Retry it never sent refused; quinn-proto's Retry followed
+    by our client and ours by quinn-proto's client.
 
-Next, in order: Retry, resumption and 0-RTT, version negotiation (the
-rest of milestone 4); migration and datagrams (milestone 5); the native endpoint
+Next, in order: resumption and 0-RTT, version negotiation (the rest of
+milestone 4); migration and datagrams (milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.

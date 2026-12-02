@@ -7,8 +7,8 @@
 //! packet number spaces, ACKs, streams and flow control, closing, then loss
 //! recovery and congestion control (RFC 9002, `super::recovery`): lost
 //! frames go again with current values, probe timeouts, CUBIC or NewReno,
-//! pacing, path MTU discovery, ECN; our own key updates. Retry,
-//! resumption's 0-RTT (milestone 4) and migration (milestone 5) come next.
+//! pacing, path MTU discovery, ECN; our own key updates and Retry.
+//! Resumption's 0-RTT (milestone 4) and migration (milestone 5) come next.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
@@ -240,6 +240,10 @@ pub struct Connection {
     original_dcid: ConnectionId,
     /// A client takes the server's Source Connection ID once.
     remote_cid_set: bool,
+    /// The token of the server's Retry, for every Initial after it, and the
+    /// Source Connection ID it came from (RFC 9000, 17.2.5).
+    retry_token: Vec<u8>,
+    pub(crate) retry_scid: Option<ConnectionId>,
     local_params: TransportParams,
     peer_params: Option<TransportParams>,
     state: State,
@@ -396,6 +400,8 @@ impl Connection {
             remote_cid,
             original_dcid,
             remote_cid_set: false,
+            retry_token: Vec::new(),
+            retry_scid: None,
             peer_params: None,
             state: State::Handshaking,
             close: None,
@@ -492,6 +498,77 @@ impl Connection {
         );
         c.remote_cid_set = true;
         Ok(c)
+    }
+
+    /// A server connection for a client's Initial that carried a valid
+    /// Retry token (see [`super::token::TokenKey`]): `original_dcid` is
+    /// what the token says the client's first Initial went to, and the
+    /// client's address counts as validated (RFC 9000, 8.1.2).
+    pub fn accept_retried(
+        tls: Arc<rustls::ServerConfig>,
+        config: Config,
+        local_cid: ConnectionId,
+        client_dcid: ConnectionId,
+        client_scid: ConnectionId,
+        original_dcid: ConnectionId,
+        now: Instant,
+    ) -> Result<Connection, TransportError> {
+        let mut params = Self::local_params(&config, &local_cid);
+        params.original_dcid = Some(original_dcid);
+        params.retry_scid = Some(client_dcid);
+        let hs = Handshake::server(tls, rq::Version::V1, &params)?;
+        let mut c = Self::new(
+            Initiator::Server,
+            config,
+            hs,
+            params,
+            local_cid,
+            client_scid,
+            client_dcid,
+            now,
+        );
+        c.remote_cid_set = true;
+        c.validated = true;
+        Ok(c)
+    }
+
+    /// A Retry from the server (RFC 9000, 17.2.5.2): taken once, before
+    /// any Initial from the server, if its integrity tag is right and it
+    /// carries a token. The client starts over towards the Retry's Source
+    /// Connection ID, with new Initial keys and the token, and sends its
+    /// handshake again; packet numbers go on.
+    fn on_retry(&mut self, buf: &[u8], p: &Parsed) {
+        if self.side != Initiator::Client
+            || self.remote_cid_set
+            || self.retry_scid.is_some()
+            || p.dcid != self.local_cid
+            || p.scid == self.remote_cid
+            || !packet::retry_is_valid(&self.original_dcid, buf)
+        {
+            return;
+        }
+        let Ok(h) = packet::parse(buf, self.local_cid.len()) else {
+            return;
+        };
+        if h.token.is_empty() {
+            return;
+        }
+        self.retry_token = h.token.to_vec();
+        self.retry_scid = Some(p.scid);
+        self.remote_cid = p.scid;
+        self.keys[0] = Some(initial_keys(&p.scid, rustls::Side::Client));
+        // What went out under the old keys goes again under the new ones;
+        // the timers start over (RFC 9002, 6.3).
+        for sent in self.spaces[0].discard() {
+            if sent.in_flight {
+                self.in_flight = self.in_flight.saturating_sub(u64::from(sent.size));
+            }
+            for r in self.retx.remove(&sent.token).unwrap_or_default() {
+                self.on_lost(r);
+            }
+        }
+        self.pto_count = 0;
+        self.probes = [0; 3];
     }
 
     pub fn local_cid(&self) -> &ConnectionId {
@@ -614,7 +691,11 @@ impl Connection {
             Kind::Initial => SpaceId::Initial,
             Kind::Handshake => SpaceId::Handshake,
             Kind::Short => SpaceId::Data,
-            // 0-RTT, Retry and version negotiation: milestone 4.
+            Kind::Retry => {
+                self.on_retry(buf, p);
+                return Ok(());
+            }
+            // 0-RTT and version negotiation: milestone 4.
             _ => return Ok(()),
         };
         if p.dcid != self.local_cid
@@ -1220,9 +1301,8 @@ impl Connection {
             if p.original_dcid != Some(self.original_dcid) {
                 return Err(bad("original_destination_connection_id does not match"));
             }
-            // No Retry in milestone 2.
-            if p.retry_scid.is_some() {
-                return Err(bad("retry_source_connection_id without a Retry"));
+            if p.retry_scid != self.retry_scid {
+                return Err(bad("retry_source_connection_id does not match the Retry"));
             }
         }
         self.mtu.set_peer_max(p.max_udp_payload_size);
@@ -1903,7 +1983,13 @@ impl Connection {
         let header_len = if kind == Kind::Short {
             1 + self.remote_cid.len() + pn_len
         } else {
-            packet::long_header_len(kind, self.remote_cid.len(), self.local_cid.len(), 0, pn_len)
+            packet::long_header_len(
+                kind,
+                self.remote_cid.len(),
+                self.local_cid.len(),
+                self.retry_token.len(),
+                pn_len,
+            )
         };
         if out.len() < header_len + tag + 8 {
             return None;
@@ -2014,7 +2100,7 @@ impl Connection {
                 self.version,
                 &self.remote_cid,
                 &self.local_cid,
-                &[],
+                &self.retry_token,
                 pn,
                 pn_len,
                 payload_len,
@@ -2280,6 +2366,56 @@ mod tests {
             server,
             now,
             sent: [1, 0],
+            largest: n,
+        }
+    }
+
+    /// Like [`pair_with`], through a server that answers the first Initial
+    /// with a Retry and accepts the one that comes back with its token.
+    fn pair_retried(config: Config) -> Pair {
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            config.clone(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let key = crate::native::token::TokenKey::random();
+        let peer = [127, 0, 0, 1, 0x1f, 0x90];
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        assert!(h.token.is_empty());
+        let odcid = ConnectionId::new(h.dcid).unwrap();
+        let token = key.retry_token(&peer, &odcid, 100);
+        let mut retry = [0; 256];
+        let r = packet::write_retry(&mut retry, h.scid, &cid(9), &odcid, &token).unwrap();
+        client.handle(now, &mut retry[..r]);
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        assert_eq!(h.dcid, &cid(9)[..]);
+        let original = key.validate_retry(h.token, &peer, 101, 10).unwrap();
+        assert_eq!(original, odcid);
+        let mut server = Connection::accept_retried(
+            sc,
+            config,
+            cid(2),
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+            original,
+            now,
+        )
+        .unwrap();
+        server.handle(now, &mut buf[..n]);
+        Pair {
+            client,
+            server,
+            now,
+            sent: [2, 0],
             largest: n,
         }
     }
@@ -2702,6 +2838,110 @@ mod tests {
             )
         });
         assert!(closed);
+    }
+
+    #[test]
+    fn a_retry_sends_the_client_back_with_its_token() {
+        let mut p = pair_retried(Config::default());
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && p.server.is_established());
+        assert_eq!(p.client.retry_scid, Some(cid(9)));
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from(vec![5; 100_000]));
+        p.client.finish(id);
+        p.run(|_, _| {});
+        let mut got = 0;
+        p.server.accept_stream();
+        p.server.read(id, |b| got += b.len());
+        assert_eq!(got, 100_000);
+    }
+
+    #[test]
+    fn a_retry_is_taken_once_and_only_if_it_is_right() {
+        let (_, cc) = configs();
+        let now = Instant::now();
+        let connect = || {
+            Connection::connect(
+                cc.clone(),
+                Config::default(),
+                "localhost".try_into().unwrap(),
+                cid(1),
+                cid(7),
+                now,
+            )
+            .unwrap()
+        };
+        let mut buf = vec![0; 2048];
+        let mut retry = [0; 256];
+        // A wrong tag (made for another first Destination Connection ID),
+        // an empty token, a Source Connection ID equal to the first
+        // Destination one: all dropped.
+        for (odcid, token, scid) in [
+            (cid(8), &b"tok"[..], cid(9)),
+            (cid(7), &b""[..], cid(9)),
+            (cid(7), &b"tok"[..], cid(7)),
+        ] {
+            let mut c = connect();
+            c.poll_transmit(now, &mut buf).unwrap();
+            let r = packet::write_retry(&mut retry, &cid(1), &scid, &odcid, token).unwrap();
+            c.handle(now, &mut retry[..r]);
+            assert_eq!(c.retry_scid, None);
+        }
+        // A second Retry changes nothing.
+        let mut c = connect();
+        c.poll_transmit(now, &mut buf).unwrap();
+        let r = packet::write_retry(&mut retry, &cid(1), &cid(9), &cid(7), b"one").unwrap();
+        c.handle(now, &mut retry[..r]);
+        let r = packet::write_retry(&mut retry, &cid(1), &cid(5), &cid(7), b"two").unwrap();
+        c.handle(now, &mut retry[..r]);
+        assert_eq!(
+            (c.retry_scid, &c.retry_token[..]),
+            (Some(cid(9)), &b"one"[..])
+        );
+        // The resent Initial carries the whole ClientHello again, padded.
+        let n = c.poll_transmit(now, &mut buf).unwrap();
+        assert!(n >= MIN_INITIAL);
+        assert_eq!(packet::parse(&buf[..n], 8).unwrap().token, b"one");
+    }
+
+    #[test]
+    fn a_server_that_did_not_retry_cannot_claim_it() {
+        // The client got no Retry, the server says it sent one: refused.
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let mut server =
+            Connection::accept_retried(sc, Config::default(), cid(2), cid(7), cid(1), cid(7), now)
+                .unwrap();
+        server.handle(now, &mut buf[..n]);
+        let mut p = Pair {
+            client,
+            server,
+            now,
+            sent: [1, 0],
+            largest: n,
+        };
+        p.run(|_, _| {});
+        let refused = events(&mut p.client).into_iter().any(|e| {
+            matches!(
+                e,
+                Event::Closed(Closed::Local {
+                    code: code::TRANSPORT_PARAMETER_ERROR,
+                    ..
+                })
+            )
+        });
+        assert!(refused);
     }
 
     #[test]

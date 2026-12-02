@@ -30,6 +30,8 @@ pub mod space;
 pub mod stream;
 #[cfg(feature = "unstable-native-quic")]
 pub mod tls;
+#[cfg(feature = "unstable-native-quic")]
+pub mod token;
 pub mod varint;
 
 #[cfg(all(test, feature = "unstable-native-quic"))]
