@@ -376,8 +376,23 @@ Done on the branch:
     and giong-http's 87 HTTP/3 tests pass on it, in about the time they
     take on quinn-proto.
 
-Next, in order: HTTP/3 against Chrome and aioquic and h3spec on the
-native engine; the interop runner against quiche, ngtcp2 and msquic and
+HTTP/3 interop on the native engine (`GIONG_QUIC_ENGINE=native`):
+`scripts/h3-interop.sh` passes (Chromium fetches 24 of 24 at QPACK tables
+0 and 4,096, aioquic's client 50 requests, giong's client 100 against
+aioquic's server), and h3spec 0.1.15 passes 86 of 86, as on quinn-proto.
+h3spec found three things, fixed:
+  - Reserved header bits (0x0c long, 0x18 short) were not checked once
+    both protections were off (RFC 9000, 17.2 and 17.3.1); they are now a
+    PROTOCOL_VIOLATION.
+  - A CONNECTION_CLOSE before the handshake is confirmed went only in the
+    newest space we had keys for: a server that failed on the client's
+    first datagram closed in a 1-RTT packet the client could not read. It
+    now goes in every space with keys, coalesced (RFC 9000, 10.2.3).
+  - A connection in the closing state still read what came in, so a
+    handshake that had failed could complete on the next packet. It now
+    only answers with its CONNECTION_CLOSE again (RFC 9000, 10.2.1).
+
+Next, in order: the interop runner against quiche, ngtcp2 and msquic and
 the benchmarks against quinn-proto over real sockets (milestone 6); then
 the native engine as the default, and the eBPF steering measurement.
 
