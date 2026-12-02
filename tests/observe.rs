@@ -458,8 +458,12 @@ fn requests_are_split_into_phases_and_grouped_by_route() {
     );
     assert!(slowest.write >= Duration::from_millis(2), "{slowest:?}");
     assert!(slowest.polls >= 3, "{slowest:?}");
-    // The phases add up to the whole, to within the microseconds a wait
-    // shares with the polls it starts and ends in.
+    // The phases add up to the whole, but for the time a wait shares with
+    // the polls it starts and ends in: a wait's clock runs from inside one
+    // poll to inside another, so those parts count twice, and they can
+    // never come to more than the polls themselves. Usually microseconds;
+    // under ThreadSanitizer on macOS a poll took 1.88 ms and the phases
+    // came to 1.9 ms over the whole.
     let sum = slowest.read
         + slowest.poll
         + slowest.pool.total
@@ -467,12 +471,8 @@ fn requests_are_split_into_phases_and_grouped_by_route() {
         + slowest.upstream.total
         + slowest.other
         + slowest.write;
-    let gap = if sum > slowest.total {
-        sum - slowest.total
-    } else {
-        slowest.total - sum
-    };
-    assert!(gap < Duration::from_millis(1), "{slowest:?}");
+    assert!(sum >= slowest.total, "{slowest:?}");
+    assert!(sum - slowest.total <= slowest.poll, "{slowest:?}");
     // The slowest one stands out in the tail.
     let tail = checkout.breakdown(0.99, 1.0);
     assert_eq!(tail.requests, 1);

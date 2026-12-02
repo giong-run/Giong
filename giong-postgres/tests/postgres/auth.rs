@@ -374,10 +374,19 @@ fn scram_keys_are_derived_once_and_off_the_worker() {
             longest.get()
         );
         // The key is kept: the next connections skip the derivation, also
-        // through a clone of the config.
-        let started = Instant::now();
-        Client::connect(&config.clone()).await.unwrap();
-        let second = started.elapsed();
+        // through a clone of the config. The fastest of three counts: on
+        // Windows a connect that skips the derivation once took 962 ms
+        // after a 996 ms first one (the server, not the cache: the key is
+        // in the cache before the first connect gets it), so one slow
+        // connect says nothing, while without the cache all three would
+        // derive the key again.
+        let mut seconds = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            Client::connect(&config.clone()).await.unwrap();
+            seconds.push(started.elapsed());
+        }
+        let second = seconds.iter().copied().min().unwrap();
         // Compared without what any connection costs, measured with a
         // password sent in clear (no derivation): on Windows the server
         // starts a process for each connection, and a CI runner took 721 ms
@@ -390,7 +399,7 @@ fn scram_keys_are_derived_once_and_off_the_worker() {
         }
         assert!(
             second.saturating_sub(base) < first.saturating_sub(base) / 3,
-            "{first:?}, then {second:?}, with {base:?} for a connection without SCRAM"
+            "{first:?}, then {seconds:?}, with {base:?} for a connection without SCRAM"
         );
         // A different password is not served from the cache.
         let e = Client::connect(&config.clone().password("wrong"))
