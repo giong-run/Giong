@@ -141,4 +141,21 @@ mod tests {
         assert_eq!(&w[..], [1, 2, 3, 4]);
         assert_eq!(format!("{w:?}"), "Wiped(..)");
     }
+
+    /// The three crates keep identical copies of this file.
+    #[test]
+    fn the_copies_in_the_three_database_crates_are_the_same() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let copies: Vec<String> = ["giong-postgres", "giong-mysql", "giong-redis"]
+            .iter()
+            .filter_map(|c| std::fs::read_to_string(root.join(c).join("src/secret.rs")).ok())
+            .collect();
+        if copies.len() < 3 {
+            return; // a published crate, or a test binary run without the source tree
+        }
+        assert!(
+            copies.iter().all(|c| *c == copies[0]),
+            "src/secret.rs differs between giong-postgres, giong-mysql and giong-redis"
+        );
+    }
 }
