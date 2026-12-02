@@ -102,6 +102,9 @@ pub enum Closed {
     },
     /// Nothing was heard for the idle timeout.
     Idle,
+    /// The server speaks none of our versions; it listed these (RFC 9000,
+    /// 6.2).
+    VersionMismatch(Vec<u32>),
 }
 
 /// What happened, for the endpoint and the application.
@@ -571,6 +574,33 @@ impl Connection {
         self.probes = [0; 3];
     }
 
+    /// A Version Negotiation packet (RFC 9000, 6.2): taken only by a
+    /// client that has heard nothing else from the server, for its own
+    /// connection IDs; one that lists our version is a forgery or a late
+    /// copy and is dropped. Otherwise the attempt ends, without a word.
+    fn on_version_negotiation(&mut self, buf: &[u8], p: &Parsed) {
+        if self.side != Initiator::Client
+            || self.remote_cid_set
+            || self.retry_scid.is_some()
+            || p.dcid != self.local_cid
+            || p.scid != self.remote_cid
+        {
+            return;
+        }
+        let Ok(h) = packet::parse(buf, self.local_cid.len()) else {
+            return;
+        };
+        let Some(versions) = packet::negotiated_versions(buf, &h) else {
+            return;
+        };
+        if versions.contains(&self.version) {
+            return;
+        }
+        self.state = State::Closed;
+        self.events
+            .push_back(Event::Closed(Closed::VersionMismatch(versions)));
+    }
+
     pub fn local_cid(&self) -> &ConnectionId {
         &self.local_cid
     }
@@ -695,7 +725,11 @@ impl Connection {
                 self.on_retry(buf, p);
                 return Ok(());
             }
-            // 0-RTT and version negotiation: milestone 4.
+            Kind::VersionNegotiation => {
+                self.on_version_negotiation(buf, p);
+                return Ok(());
+            }
+            // 0-RTT: milestone 4.
             _ => return Ok(()),
         };
         if p.dcid != self.local_cid
@@ -2942,6 +2976,52 @@ mod tests {
             )
         });
         assert!(refused);
+    }
+
+    #[test]
+    fn version_negotiation_ends_the_attempt_only_when_it_should() {
+        let (_, cc) = configs();
+        let now = Instant::now();
+        let connect = || {
+            Connection::connect(
+                cc.clone(),
+                Config::default(),
+                "localhost".try_into().unwrap(),
+                cid(1),
+                cid(7),
+                now,
+            )
+            .unwrap()
+        };
+        let mut buf = vec![0; 2048];
+        let mut vn = [0; 64];
+        // Our version listed, or the wrong IDs: dropped.
+        for (dcid, scid, versions) in [
+            (cid(7), cid(1), &[0x0a0a_0a0a, packet::V1][..]),
+            (cid(8), cid(1), &[0x0a0a_0a0a][..]),
+            (cid(7), cid(2), &[0x0a0a_0a0a][..]),
+        ] {
+            let mut c = connect();
+            c.poll_transmit(now, &mut buf).unwrap();
+            // Answering a packet from `scid` to `dcid`.
+            let n = packet::write_version_negotiation(&mut vn, &dcid, &scid, versions, 3).unwrap();
+            c.handle(now, &mut vn[..n]);
+            assert!(!c.is_closed());
+        }
+        // Not ours: the attempt ends.
+        let mut c = connect();
+        c.poll_transmit(now, &mut buf).unwrap();
+        let n = packet::write_version_negotiation(&mut vn, &cid(7), &cid(1), &[0x0a0a_0a0a, 2], 3)
+            .unwrap();
+        c.handle(now, &mut vn[..n]);
+        assert!(c.is_closed());
+        assert!(c.poll_transmit(now, &mut buf).is_none());
+        assert!(
+            events(&mut c).contains(&Event::Closed(Closed::VersionMismatch(vec![
+                0x0a0a_0a0a,
+                2
+            ])))
+        );
     }
 
     #[test]

@@ -252,9 +252,12 @@ Done on the branch:
     token or the same ID dropped, a second Retry ignored, a server
     claiming a Retry it never sent refused; quinn-proto's Retry followed
     by our client and ours by quinn-proto's client.
+  - Version negotiation (RFC 9000, 6): `packet::write_version_negotiation`
+    for the endpoint; a client that has heard nothing else from the server
+    takes one for its own IDs, drops it if it lists QUIC v1, and otherwise
+    ends the attempt with `Closed::VersionMismatch`.
 
-Next, in order: resumption and 0-RTT, version negotiation (the rest of
-milestone 4); migration and datagrams (milestone 5); the native endpoint
+Next, in order: resumption and 0-RTT (the rest of milestone 4); migration and datagrams (milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.
