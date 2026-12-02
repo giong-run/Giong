@@ -1786,3 +1786,254 @@ fn flushed_after_refused_early_data_waits_for_the_new_streams() {
         })
         .unwrap();
 }
+
+/// A quinn client whose 1-RTT packet protection, once armed, replaces the
+/// plaintext of the next short-header packet that has room with one
+/// MAX_STREAM_DATA frame naming `stream` (then PADDING). quinn-proto never
+/// sends such a frame itself; this is the only way to put one on the wire
+/// inside a real connection.
+mod forged_frame {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use quinn_proto::crypto::{
+        self, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, Session,
+    };
+    use quinn_proto::transport_parameters::TransportParameters;
+    use quinn_proto::{ConnectError, ConnectionId, Side, TransportError};
+
+    /// The stream id the next 1-RTT packet with room names, or `u64::MAX`
+    /// while disarmed. Taken (reset to disarmed) by the packet that carries it.
+    pub struct Arm(pub AtomicU64);
+
+    impl Arm {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new(u64::MAX)))
+        }
+    }
+
+    pub struct Config {
+        pub inner: Arc<dyn crypto::ClientConfig>,
+        pub arm: Arc<Arm>,
+    }
+
+    impl crypto::ClientConfig for Config {
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            server_name: &str,
+            params: &TransportParameters,
+        ) -> Result<Box<dyn Session>, ConnectError> {
+            let inner = self
+                .inner
+                .clone()
+                .start_session(version, server_name, params)?;
+            Ok(Box::new(Tls {
+                inner,
+                arm: self.arm.clone(),
+            }))
+        }
+    }
+
+    struct Tls {
+        inner: Box<dyn Session>,
+        arm: Arc<Arm>,
+    }
+
+    impl Session for Tls {
+        fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
+            self.inner.initial_keys(dst_cid, side)
+        }
+        fn handshake_data(&self) -> Option<Box<dyn Any>> {
+            self.inner.handshake_data()
+        }
+        fn peer_identity(&self) -> Option<Box<dyn Any>> {
+            self.inner.peer_identity()
+        }
+        fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+            self.inner.early_crypto()
+        }
+        fn early_data_accepted(&self) -> Option<bool> {
+            self.inner.early_data_accepted()
+        }
+        fn is_handshaking(&self) -> bool {
+            self.inner.is_handshaking()
+        }
+        fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+            self.inner.read_handshake(buf)
+        }
+        fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+            self.inner.transport_parameters()
+        }
+        // Handshake keys protect long-header packets only, which `Forge`
+        // leaves alone, so every key set can be wrapped the same way.
+        fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+            let keys = self.inner.write_handshake(buf)?;
+            Some(Keys {
+                header: keys.header,
+                packet: KeyPair {
+                    local: Box::new(Forge {
+                        inner: keys.packet.local,
+                        arm: self.arm.clone(),
+                    }),
+                    remote: keys.packet.remote,
+                },
+            })
+        }
+        fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+            self.inner.next_1rtt_keys()
+        }
+        fn is_valid_retry(&self, orig: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+            self.inner.is_valid_retry(orig, header, payload)
+        }
+        fn export_keying_material(
+            &self,
+            output: &mut [u8],
+            label: &[u8],
+            context: &[u8],
+        ) -> Result<(), ExportKeyingMaterialError> {
+            self.inner.export_keying_material(output, label, context)
+        }
+    }
+
+    struct Forge {
+        inner: Box<dyn PacketKey>,
+        arm: Arc<Arm>,
+    }
+
+    impl PacketKey for Forge {
+        fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+            // MAX_STREAM_DATA: type 0x11, the stream id as an 8-byte
+            // varint, a 1-byte offset. Header protection is applied after
+            // this call, so the first byte still tells a short header (bit
+            // 0x80 clear) from a long one.
+            let end = buf.len() - self.inner.tag_len();
+            if buf[0] & 0x80 == 0 && end - header_len >= 10 {
+                let id = self.arm.0.load(Ordering::Relaxed);
+                if id != u64::MAX
+                    && self
+                        .arm
+                        .0
+                        .compare_exchange(id, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let frame = &mut buf[header_len..end];
+                    frame.fill(0);
+                    frame[0] = 0x11;
+                    frame[1..9].copy_from_slice(&(id | 0xc0 << 56).to_be_bytes());
+                    frame[9] = 0x3f;
+                }
+            }
+            self.inner.encrypt(packet, buf, header_len)
+        }
+        fn decrypt(
+            &self,
+            packet: u64,
+            header: &[u8],
+            payload: &mut bytes::BytesMut,
+        ) -> Result<(), crypto::CryptoError> {
+            self.inner.decrypt(packet, header, payload)
+        }
+        fn tag_len(&self) -> usize {
+            self.inner.tag_len()
+        }
+        fn confidentiality_limit(&self) -> u64 {
+            self.inner.confidentiality_limit()
+        }
+        fn integrity_limit(&self) -> u64 {
+            self.inner.integrity_limit()
+        }
+    }
+}
+
+/// RUSTSEC-2026-0523: one MAX_STREAM_DATA frame naming a client-initiated
+/// bidirectional stream far past the server's stream limit once made the
+/// server open every stream below it, so `accept_bi` handed out up to 2^40
+/// streams. With quinn-proto 0.11.19 (giong-quic's floor) the frame closes
+/// the connection with STREAM_LIMIT_ERROR, and the server accepts no more
+/// streams than its limit.
+#[test]
+fn max_stream_data_past_the_stream_limit_opens_no_streams() {
+    const LIMIT: u32 = 8;
+    let (tls, ca) = server_tls();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<SocketAddr>();
+    let server = {
+        let (accepted, done) = (accepted.clone(), done.clone());
+        std::thread::spawn(move || {
+            giong::Builder::new()
+                .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+                .block_on(async move {
+                    let config = ServerConfig::new(tls)
+                        .unwrap()
+                        .transport(TransportConfig::default().max_streams(LIMIT, LIMIT));
+                    let ep = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+                    tx.send(ep.local_addr().unwrap()).unwrap();
+                    // Counts every stream handed out. The connection may be
+                    // closed before `accept` hands it out (the forged frame
+                    // can share a datagram with the client's Finished), which
+                    // counts as none. Stops well past the limit so that a
+                    // server handing out streams without bound fails the
+                    // assertion below instead of running out of memory.
+                    giong::spawn(async move {
+                        while let Some(conn) = ep.accept().await {
+                            let accepted = accepted.clone();
+                            giong::spawn(async move {
+                                while conn.accept_bi().await.is_ok() {
+                                    if accepted.fetch_add(1, Ordering::Relaxed) > 4 * LIMIT as usize
+                                    {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    while !done.load(Ordering::Relaxed) {
+                        giong::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .unwrap();
+        })
+    };
+    let addr = rx.recv().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (reason, sent) = rt.block_on(async move {
+        let arm = forged_frame::Arm::new();
+        let inner = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(ca)).unwrap();
+        let crypto = forged_frame::Config {
+            inner: Arc::new(inner),
+            arm: arm.clone(),
+        };
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let conn = ep.connect(addr, "localhost").unwrap().await.unwrap();
+        // Client-initiated bidirectional stream 2^40 (id = index * 4).
+        arm.0.store(1 << 42, Ordering::Relaxed);
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        // A stream frame with room for the forged frame.
+        let _ = send.write_all(&[7; 200]).await;
+        let reason = tokio::time::timeout(Duration::from_secs(20), conn.closed()).await;
+        (reason, arm.0.load(Ordering::Relaxed) == u64::MAX)
+    });
+    done.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert!(sent, "the forged frame was never sent");
+    let n = accepted.load(Ordering::Relaxed);
+    assert!(
+        n <= LIMIT as usize,
+        "{n} streams accepted past a limit of {LIMIT}"
+    );
+    match reason.expect("the server kept the connection") {
+        quinn::ConnectionError::ConnectionClosed(close) => assert_eq!(
+            close.error_code,
+            quinn_proto::TransportErrorCode::STREAM_LIMIT_ERROR,
+            "{close}"
+        ),
+        other => panic!("closed with {other:?}"),
+    }
+}
