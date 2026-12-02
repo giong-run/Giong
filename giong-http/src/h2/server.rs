@@ -2654,6 +2654,15 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         // entry, where a `Sleep` reset left the wheel and joined it again.
         let mut alarm = Alarm::new();
         let mut shutting_down = false;
+        // A TLS connection idle for `park_after` gives its record keys back
+        // (`Transport::idle`), once per idle spell; they are built again
+        // with the next record.
+        let rest_after = if crate::server::is_tls::<T>() {
+            cfg.park_after
+        } else {
+            Duration::ZERO
+        };
+        let mut rested = false;
         if false {
             // Names the type of the write future for `write`.
             write.set(Some(io.write_all(Vec::new())));
@@ -2745,6 +2754,11 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                     traces.clear();
                 }
             }
+            if !idle {
+                rested = false;
+            }
+            let rest_at =
+                (idle && !rested && !rest_after.is_zero()).then(|| s.idle_since + rest_after);
             if let Some(slot) = slot {
                 slot.set_idle(idle);
             }
@@ -2760,7 +2774,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 continue;
             }
 
-            let deadline = [s.next_deadline(), write_deadline]
+            let deadline = [s.next_deadline(), write_deadline, rest_at]
                 .into_iter()
                 .flatten()
                 .min()
@@ -2844,6 +2858,10 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                     if write_deadline.is_some_and(|d| d <= now) {
                         // The client does not read.
                         return;
+                    }
+                    if rest_at.is_some_and(|at| at <= now) {
+                        io.idle();
+                        rested = true;
                     }
                     s.on_timer(now);
                 }

@@ -707,9 +707,10 @@ impl Server {
     /// pay nothing for it; a parked one pays for a task spawn when it wakes
     /// up. Zero, or a value of at least [`idle_timeout`](Self::idle_timeout),
     /// turns parking off, as does an idle timeout of 24 days or more. TLS,
-    /// HTTP/2 and Unix socket connections are not parked; an HTTP/1.1
-    /// connection of [`serve_tls`](Self::serve_tls) gives back its TLS
-    /// record keys instead (about 1.1 KiB, built again for its next request).
+    /// HTTP/2 and Unix socket connections are not parked; a connection of
+    /// [`serve_tls`](Self::serve_tls), HTTP/1.1 or HTTP/2 with no stream
+    /// open, gives back its TLS record keys instead (about 1.1 KiB, built
+    /// again for its next request).
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
         self
@@ -1202,8 +1203,8 @@ impl Server {
         handler: H,
     ) {
         let handler = Rc::new(handler);
-        // Idle HTTP/1.1 connections give back their record keys after
-        // `park_idle_after` (see `Conn::idle_mode`).
+        // Idle connections give back their record keys after
+        // `park_idle_after` (see `Conn::idle_mode`, and the HTTP/2 loop).
         let rests = !self.park_idle_after.is_zero() && self.park_idle_after < self.cfg.idle_timeout;
         let cfg = if rests {
             shared_config(&Config {
@@ -2217,6 +2218,20 @@ enum Idle {
     Park,
     /// It tells its stream (`Transport::idle`), then waits on.
     Rest,
+}
+
+/// Whether `T` is a TLS stream of `serve_tls`, whose record keys can go back
+/// while its connection is idle (`Transport::idle`).
+#[cfg(feature = "tls")]
+#[inline(always)]
+pub(crate) fn is_tls<T: 'static>() -> bool {
+    std::any::TypeId::of::<T>() == std::any::TypeId::of::<giong_tls::TlsStream>()
+}
+
+#[cfg(not(feature = "tls"))]
+#[inline(always)]
+pub(crate) fn is_tls<T: 'static>() -> bool {
+    false
 }
 
 /// How [`Conn::recv_until`] ended.
@@ -3484,23 +3499,11 @@ impl<T: Transport> Conn<T> {
             } else {
                 Idle::Wait
             }
-        } else if Self::is_tls() {
+        } else if is_tls::<T>() {
             Idle::Rest
         } else {
             Idle::Wait
         }
-    }
-
-    #[cfg(feature = "tls")]
-    #[inline(always)]
-    fn is_tls() -> bool {
-        std::any::TypeId::of::<T>() == std::any::TypeId::of::<giong_tls::TlsStream>()
-    }
-
-    #[cfg(not(feature = "tls"))]
-    #[inline(always)]
-    fn is_tls() -> bool {
-        false
     }
 
     /// Receives the next chunk unless `deadline` passes first, with the
