@@ -74,6 +74,10 @@ mod tests {
     #[test]
     fn seeds_pass() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/seeds");
+        // Absent where only the test binaries are copied (the kernel VMs).
+        if !std::path::Path::new(dir).exists() {
+            return;
+        }
         for entry in std::fs::read_dir(format!("{dir}/decode")).unwrap() {
             let path = entry.unwrap().path();
             let raw = !path.ends_with("zlib") && !path.ends_with("gzip");
