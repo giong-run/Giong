@@ -323,6 +323,11 @@ Done on the branch:
     sockets (`tests/native_udp.rs` now sends where `Transmit::to` says),
     and in the `conn` fuzz target (the client's address changing with
     or without `migrate`, copies forwarded from other addresses).
+  - What milestone 5 costs: the same 31 MiB in memory takes 426.5M
+    instructions against 422.9M for the commit before it, built and
+    counted again on the same machine and compiler (+0.8%; the cached
+    reset token, the tail read in place and the cold path frames took
+    back what they could). quinn-proto: 556.8M, so ours is 23% under.
 
 - Native endpoint (in progress):
   - `native::endpoint`, without I/O like the connection: datagrams are

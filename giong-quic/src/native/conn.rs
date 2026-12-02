@@ -361,6 +361,9 @@ pub struct Connection {
     /// those to retire.
     remote_cids: BTreeMap<u64, (ConnectionId, Option<[u8; 16]>)>,
     remote_seq: u64,
+    /// The reset token of the ID we send to (`remote_cids[remote_seq]`),
+    /// looked at for every datagram.
+    remote_token: Option<[u8; 16]>,
     retire_prior_to: u64,
     retires_due: Vec<u64>,
     /// The Destination Connection ID of the packet being handled.
@@ -592,6 +595,7 @@ impl Connection {
             new_cids_due: Vec::new(),
             remote_cids: BTreeMap::new(),
             remote_seq: 0,
+            remote_token: None,
             retire_prior_to: 0,
             retires_due: Vec::new(),
             rx_dcid: local_cid,
@@ -1001,6 +1005,7 @@ impl Connection {
     }
 
     /// The peer moved to `from`: the path follows (RFC 9000, 9.3).
+    #[cold]
     fn on_peer_migrated(&mut self, now: Instant, from: SocketAddr) {
         self.save_path();
         let old = self.remote.replace(from);
@@ -1017,6 +1022,7 @@ impl Connection {
     }
 
     /// Keeps the path in use to go back to, if it is validated.
+    #[cold]
     fn save_path(&mut self) {
         if !self.path_validated() {
             return;
@@ -1030,6 +1036,7 @@ impl Connection {
         });
     }
 
+    #[cold]
     fn reset_path_state(&mut self) {
         self.rtt = Rtt::default();
         self.cc = Controller::new(self.config.congestion, self.config.max_datagram);
@@ -1041,6 +1048,7 @@ impl Connection {
         self.pacer = Pacer::new();
     }
 
+    #[cold]
     fn start_challenge(&mut self, now: Instant) {
         use ring::rand::SecureRandom;
         let mut data = [0; 8];
@@ -1062,6 +1070,7 @@ impl Connection {
 
     /// The path failed validation: back to the last validated one, or the
     /// end of the connection (RFC 9000, 9.3.2).
+    #[cold]
     fn on_path_failed(&mut self) {
         self.challenge = None;
         match self.prev_path.take() {
@@ -1082,6 +1091,7 @@ impl Connection {
 
     /// Moves to the peer's next unused connection ID and retires the one
     /// in use. Returns whether there was one.
+    #[cold]
     fn switch_remote_cid(&mut self) -> bool {
         let Some((&seq, &(cid, _))) = self.remote_cids.range(self.remote_seq + 1..).next() else {
             return false;
@@ -1092,6 +1102,7 @@ impl Connection {
         }
         self.remote_seq = seq;
         self.remote_cid = cid;
+        self.sync_remote_token();
         true
     }
 
@@ -1119,16 +1130,12 @@ impl Connection {
             self.bytes_in += datagram.len() as u64;
         }
         self.rx_len = datagram.len();
-        // A stateless reset looks like a short packet that ends in the
-        // token (RFC 9000, 10.3.1); decryption overwrites the tail, so it
-        // is kept first.
-        let tail = self.reset_tail(datagram);
         let mut at = 0;
         while at < datagram.len() {
             let rest = &mut datagram[at..];
             let Some(p) = Self::parse(rest, self.local_cid.len()) else {
                 if at == 0 {
-                    self.check_reset(now, tail);
+                    self.check_reset(now, datagram);
                 }
                 return;
             };
@@ -1141,7 +1148,7 @@ impl Connection {
             if p.kind == Kind::Short {
                 // The datagram's last packet.
                 if self.opened == opened {
-                    self.check_reset(now, tail);
+                    self.check_reset(now, datagram);
                 }
                 return;
             }
@@ -1179,23 +1186,26 @@ impl Connection {
     /// The last 16 bytes of `datagram` if it could be a stateless reset
     /// from the peer: long enough, a short header, and a token to compare
     /// with.
-    fn reset_tail(&self, datagram: &[u8]) -> Option<[u8; 16]> {
-        if datagram.len() < packet::MIN_STATELESS_RESET || datagram[0] & 0x80 != 0 {
-            return None;
-        }
-        self.remote_cids.get(&self.remote_seq)?.1?;
-        datagram[datagram.len() - 16..].try_into().ok()
+    fn sync_remote_token(&mut self) {
+        self.remote_token = self.remote_cids.get(&self.remote_seq).and_then(|x| x.1);
     }
 
-    /// Closes the connection if `tail`, from a datagram nothing could be
-    /// read from, is the reset token of the connection ID we send to
-    /// (RFC 9000, 10.3.1). Only that ID's: the others are not in use.
-    fn check_reset(&mut self, now: Instant, tail: Option<[u8; 16]>) {
-        let (Some(tail), Some((_, Some(token)))) = (tail, self.remote_cids.get(&self.remote_seq))
-        else {
+    /// Closes the connection if `datagram`, which nothing could be read
+    /// from, is a stateless reset: it looks like a short packet and ends in
+    /// the reset token of the connection ID we send to (RFC 9000, 10.3.1;
+    /// only that ID's, the others are not in use). A reset comes to an
+    /// unknown ID, so its tail is as it came: only a packet to one of ours
+    /// is decrypted in place, and a reset is not one but by a chance of
+    /// 2^-64.
+    #[cold]
+    fn check_reset(&mut self, now: Instant, datagram: &[u8]) {
+        let Some(token) = self.remote_token else {
             return;
         };
-        if !same_token(token, &tail) {
+        if datagram.len() < packet::MIN_STATELESS_RESET
+            || datagram[0] & 0x80 != 0
+            || !same_token(&token, &datagram[datagram.len() - 16..])
+        {
             return;
         }
         self.events.push_back(Event::Closed(Closed::Reset));
@@ -1204,6 +1214,7 @@ impl Connection {
     }
 
     /// A NEW_CONNECTION_ID frame (RFC 9000, 19.15 and 5.1.2).
+    #[cold]
     fn on_new_cid(
         &mut self,
         t: u64,
@@ -1259,6 +1270,7 @@ impl Connection {
                 if let Some((&s, &(c, _))) = self.remote_cids.first_key_value() {
                     self.remote_seq = s;
                     self.remote_cid = c;
+                    self.sync_remote_token();
                 }
             }
         }
@@ -1275,6 +1287,7 @@ impl Connection {
     }
 
     /// A RETIRE_CONNECTION_ID frame (RFC 9000, 19.16).
+    #[cold]
     fn on_retire_cid(&mut self, t: u64, seq: u64) -> Result<(), TransportError> {
         let violation =
             |reason: &'static str| TransportError::new(code::PROTOCOL_VIOLATION, t, reason);
@@ -1491,15 +1504,16 @@ impl Connection {
             self.discard(SpaceId::Initial);
         }
         self.idle_deadline = now + self.idle_timeout();
-        let newest = pn >= self.spaces[i].largest_received().unwrap_or(0);
+        // From another address than the path's: the peer may have moved.
+        let moved = match (self.rx_from, self.remote) {
+            (Some(from), Some(r)) if from != r && p.kind == Kind::Short => {
+                Some((from, pn >= self.spaces[i].largest_received().unwrap_or(0)))
+            }
+            _ => None,
+        };
         self.handle_payload(now, space, p.kind, pn, &buf[payload])?;
-        if let (Some(from), Some(_)) = (self.rx_from, self.remote) {
-            if Some(from) != self.remote
-                && p.kind == Kind::Short
-                && self.rx_non_probing
-                && newest
-                && self.state == State::Established
-            {
+        if let Some((from, true)) = moved {
+            if self.rx_non_probing && self.state == State::Established {
                 self.on_peer_migrated(now, from);
             }
         }
@@ -2134,6 +2148,7 @@ impl Connection {
                 Initiator::Server => None,
             };
             self.remote_cids.insert(0, (self.remote_cid, token));
+            self.sync_remote_token();
         }
         self.mtu.set_peer_max(p.max_udp_payload_size);
         self.flow.on_max_data(p.initial_max_data);
@@ -2559,8 +2574,10 @@ impl Connection {
     /// sends with this, as PATH_RESPONSEs may go to other addresses than
     /// the path's.
     pub fn poll_transmit_to(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
-        if let Some(t) = self.poll_path(now, out) {
-            return Some(t);
+        if self.challenge.is_some() || !self.off_path_responses.is_empty() {
+            if let Some(t) = self.poll_path(now, out) {
+                return Some(t);
+            }
         }
         self.tx_ecn = false;
         let n = self.transmit(now, out)?;
@@ -2583,6 +2600,7 @@ impl Connection {
     /// Both are padded to 1,200 bytes so that they also check the path
     /// carries that much (RFC 9000, 8.2), as far as the anti-amplification
     /// limit allows.
+    #[cold]
     fn poll_path(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         if self.state != State::Established || self.keys[2].is_none() {
             return None;
@@ -2800,8 +2818,6 @@ impl Connection {
         }
         self.handshake_done_due
             || self.path_response.is_some()
-            || (self.keys[2].is_some()
-                && !(self.new_cids_due.is_empty() && self.retires_due.is_empty()))
             || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
             || self.flow.max_data_due
             || self.bidi.max_streams_due
@@ -2810,6 +2826,8 @@ impl Connection {
                 s.recv.as_ref().is_some_and(|r| r.max_data_due)
                     || s.send.as_ref().is_some_and(|x| self.stream_has_data(x))
             })
+            || (!(self.new_cids_due.is_empty() && self.retires_due.is_empty())
+                && self.keys[2].is_some())
     }
 
     fn hs_send_pending(&self, space: SpaceId) -> bool {
@@ -3178,7 +3196,8 @@ impl Connection {
             self.stops_due.pop();
             records.push(Retx::StopSending(id, error));
         }
-        if self.keys[2].is_some() {
+        if !(self.new_cids_due.is_empty() && self.retires_due.is_empty()) && self.keys[2].is_some()
+        {
             while let Some(&seq) = self.new_cids_due.last() {
                 let Some((cid, token)) = self.local_cids.get(&seq) else {
                     self.new_cids_due.pop();
