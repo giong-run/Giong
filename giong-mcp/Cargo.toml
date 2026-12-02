@@ -33,18 +33,19 @@ unstable-grants = ["giong/unstable-grants"]
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.172"
 
-# The process figures (memory, handles, threads, start time) and the
-# reparse tag that tells a Unix socket file from other files.
+# The process figures (memory, handles, threads, start time), the reparse
+# tag that tells a Unix socket file from other files, and the connect that
+# tells a stale one.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
-socket2 = "0.6"
 
 [dev-dependencies]
 giong-http = { path = "../giong-http", version = "1.6.8", features = ["client"] }

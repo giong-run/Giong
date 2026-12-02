@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-use socket2::Socket;
+use crate::sys::socket::Socket;
 
 use crate::observe::clock_ns;
 use crate::runtime::{self, lock, RuntimeShared};
@@ -523,7 +523,7 @@ mod tests {
     use std::net::{SocketAddr, TcpListener as StdListener};
     use std::sync::{Arc, Barrier, Mutex};
 
-    use socket2::Socket;
+    use crate::sys::socket::Socket;
 
     use super::Member;
 

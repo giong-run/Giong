@@ -717,8 +717,12 @@ impl Replayer {
     fn placeholder(&mut self, recorded: i32, socket: bool) -> i32 {
         use std::os::fd::IntoRawFd;
         let fd = if socket {
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                .map(IntoRawFd::into_raw_fd)
+            crate::sys::socket::Socket::new(
+                crate::sys::socket::Domain::IPV4,
+                crate::sys::socket::Type::STREAM,
+                None,
+            )
+            .map(IntoRawFd::into_raw_fd)
         } else {
             File::open("/dev/null").map(IntoRawFd::into_raw_fd)
         };

@@ -62,9 +62,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use socket2::Socket;
+use crate::sys::socket::Socket;
 #[cfg(unix)]
-use socket2::{Domain, Type};
+use crate::sys::socket::{Domain, Type};
 
 /// The transport a port belongs to: TCP and UDP ports are separate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -508,7 +508,7 @@ pub(crate) fn check_bound(sock: &Socket, asked: SocketAddr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use socket2::{Domain, Protocol, Type};
+    use crate::sys::socket::{Domain, Protocol, Type};
 
     /// A port that was free a moment ago.
     fn free_port() -> SocketAddr {

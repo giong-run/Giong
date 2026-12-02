@@ -9,6 +9,8 @@ mod build;
 mod cmd;
 mod code;
 mod dashboard;
+#[cfg(unix)]
+mod devsock;
 mod dotenv;
 mod hist;
 mod host;

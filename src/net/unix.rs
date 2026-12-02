@@ -24,7 +24,7 @@ use std::path::Path;
 use std::task::{Context, Poll};
 
 #[cfg(unix)]
-use socket2::{Domain, SockAddr, Socket, Type};
+use crate::sys::socket::{Domain, SockAddr, Socket, Type};
 
 use super::{ListenSocket, StreamSocket};
 use crate::buf::{IoBuf, IoBufMut, RecvBuf};
@@ -314,7 +314,7 @@ impl UnixStream {
         // SAFETY: we take over the descriptor that `stream` owned.
         let sock = unsafe { Socket::from_raw_fd(stream.into_raw_fd()) };
         // macOS has no per-send flag against `SIGPIPE`: the socket carries
-        // the option. socket2 sets it on the sockets it creates; this covers
+        // the option. `sys::socket` sets it on the sockets it creates; this covers
         // one that came from somewhere else (`from_std`).
         #[cfg(target_os = "macos")]
         drop(sock.set_nosigpipe(true));

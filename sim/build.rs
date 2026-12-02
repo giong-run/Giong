@@ -42,6 +42,10 @@ const SKIP: &[(&str, &str)] = &[
         "control messages are not simulated",
     ),
     (
+        "net::keepalive_and_user_timeout_reach_the_socket_and_bad_values_are_refused",
+        "keepalive options are accepted but not kept by the simulated kernel",
+    ),
+    (
         "multi::sigterm_triggers_a_graceful_shutdown",
         "signals are not simulated",
     ),

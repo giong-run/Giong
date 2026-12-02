@@ -862,7 +862,7 @@ fn query_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
 /// Runs of many test processes at once caught local DNS servers doing it.
 #[cfg(windows)]
 fn query_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
+    use crate::sys::socket::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
     crate::sys::set_exclusive_address(&sock)?;
     sock.bind(&local.into())?;

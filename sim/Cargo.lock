@@ -58,7 +58,6 @@ name = "giong"
 version = "1.6.8"
 dependencies = [
  "libc",
- "socket2",
  "windows-sys 0.61.2",
 ]
 
@@ -80,7 +79,6 @@ dependencies = [
  "giong",
  "giong-tls",
  "ring",
- "socket2",
  "zeroize",
 ]
 
@@ -90,7 +88,6 @@ version = "1.6.8"
 dependencies = [
  "giong",
  "giong-tls",
- "socket2",
  "zeroize",
 ]
 

@@ -26,16 +26,15 @@ doc = false
 # the keys a person wrote.
 serde_json = { version = "1", features = ["preserve_order"] }
 
-# giong dev hands its listening sockets to the service: socket2 makes them
-# inheritable for the spawn only, without `unsafe` here.
+# O_NOFOLLOW for giong's own files in .giong (src/state.rs), and the listening
+# sockets giong dev hands to the service (src/devsock.rs).
 [target.'cfg(unix)'.dependencies]
-socket2 = { version = "0.6", features = ["all"] }
-# O_NOFOLLOW for giong's own files in .giong (src/state.rs); socket2 uses it too.
 libc = "0.2"
 
 [lints.rust]
-# Two Windows-only modules (src/noinherit.rs, src/winproc.rs) need system
-# calls std does not offer; everything else stays free of `unsafe`.
+# Two Windows-only modules (src/noinherit.rs, src/winproc.rs) and one Unix-only
+# one (src/devsock.rs) need system calls std does not offer; everything else
+# stays free of `unsafe`.
 unsafe_code = "deny"
 
 # The end-to-end tests run a real service (giong-web routes, giong-mcp) and
@@ -47,6 +46,6 @@ giong-web = { path = "../giong-web", version = "1.6.8", features = ["dev"] }
 giong-mcp = { path = "../giong-mcp", version = "1.6.8", features = ["web"] }
 
 # The e2e tests hold a port bound without listening (tests/e2e/bench.rs),
-# which the standard library cannot do; on Unix socket2 is a dependency.
-[target.'cfg(windows)'.dev-dependencies]
+# which the standard library cannot do.
+[dev-dependencies]
 socket2 = { version = "0.6", features = ["all"] }

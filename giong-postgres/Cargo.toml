@@ -33,14 +33,13 @@ giong-tls = { path = "../giong-tls", version = "1.6.8" }
 # SCRAM-SHA-256 (PBKDF2, HMAC, SHA-256) and its nonce. Already compiled in
 # through rustls, so it adds nothing to the build.
 ring = "0.17"
-# TCP keepalive and TCP_USER_TIMEOUT on the connection, to notice a server
-# that vanished without closing. Already a dependency of giong.
-socket2 = { version = "0.6", features = ["all"] }
 # Wipes the password and the keys derived from it when they are dropped.
 # Already compiled in through rustls.
 zeroize = "1"
 
 [dev-dependencies]
+# Test sockets made by another implementation than giong's.
+socket2 = "0.6"
 libc = "0.2"
 rcgen = "0.13"
 

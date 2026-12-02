@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::ptr;
 use std::task::{Context, Poll};
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use crate::sys::socket::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::addr::{resolved, ToSocketAddrs};
 use super::sendq::{self, Sent};
@@ -669,7 +669,7 @@ impl UdpSocket {
 
     fn from_socket(sock: Socket) -> Self {
         // macOS has no per-send flag against `SIGPIPE`: the socket carries
-        // the option. socket2 sets it on the sockets it creates; this covers
+        // the option. `sys::socket` sets it on the sockets it creates; this covers
         // one that came from somewhere else (`from_std`).
         #[cfg(target_os = "macos")]
         drop(sock.set_nosigpipe(true));
@@ -1960,7 +1960,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::{mem, ptr};
 
-    use socket2::SockAddr;
+    use crate::sys::socket::SockAddr;
 
     use crate::sys::SockAddrStorage;
 

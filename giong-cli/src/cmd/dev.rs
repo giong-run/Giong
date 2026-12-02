@@ -289,7 +289,7 @@ struct Dev {
     /// [`loopback_unless_lan`]; empty: the service's own choice.
     addresses: Vec<SocketAddr>,
     #[cfg(unix)]
-    listeners: Vec<socket2::Socket>,
+    listeners: Vec<std::os::fd::OwnedFd>,
     exe: Option<PathBuf>,
     log_path: PathBuf,
     log: Arc<Mutex<File>>,
@@ -1168,12 +1168,12 @@ impl Dev {
         cmd.env("GIONG_DEV_LISTEN", listen.join(","))
             .env("GIONG_DEV_PARENT", std::process::id().to_string())
             .env("GIONG_DEV_READY", theirs.as_raw_fd().to_string());
-        let theirs = socket2::SockRef::from(theirs);
         let inheritable = |on: bool| -> std::io::Result<()> {
+            use std::os::fd::AsFd;
             for s in &self.listeners {
-                s.set_cloexec(!on)?;
+                crate::devsock::set_inheritable(s.as_fd(), on)?;
             }
-            theirs.set_cloexec(!on)
+            crate::devsock::set_inheritable(theirs.as_fd(), on)
         };
         inheritable(true)
             .map_err(|e| start_failed(format!("the sockets cannot be handed down: {e}")))?;
@@ -2274,9 +2274,8 @@ fn loopback_unless_lan(listen: Vec<SocketAddr>, lan: bool) -> (Vec<SocketAddr>, 
 
 /// A listening socket for `addr`, as the runtime makes one.
 #[cfg(unix)]
-fn listen_on(addr: SocketAddr) -> Result<socket2::Socket, Failure> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let in_use = |e: std::io::Error| {
+fn listen_on(addr: SocketAddr) -> Result<std::os::fd::OwnedFd, Failure> {
+    crate::devsock::listen_on(addr).map_err(|e: std::io::Error| {
         Failure::new(
             Code::PORT_IN_USE,
             format!("{addr} cannot be bound: {e}"),
@@ -2290,16 +2289,7 @@ fn listen_on(addr: SocketAddr) -> Result<socket2::Socket, Failure> {
                 "check the address: it must be one of this machine's".to_string()
             },
         )
-    };
-    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
-        .map_err(in_use)?;
-    sock.set_reuse_address(true).map_err(in_use)?;
-    if addr.is_ipv6() {
-        sock.set_only_v6(true).map_err(in_use)?;
-    }
-    sock.bind(&addr.into()).map_err(in_use)?;
-    sock.listen(1024).map_err(in_use)?;
-    Ok(sock)
+    })
 }
 
 /// The `dev` features to turn on for `package`'s build: `giong/dev` when it

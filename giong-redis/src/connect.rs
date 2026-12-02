@@ -3,16 +3,11 @@
 use std::io;
 use std::net::Shutdown;
 use std::ops::Deref;
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, BorrowedFd};
-#[cfg(windows)]
-use std::os::windows::io::{AsRawSocket, BorrowedSocket};
 use std::time::Duration;
 
-use giong::net::{TcpStream, UnixStream};
+use giong::net::{Keepalive, TcpStream, UnixStream};
 use giong::RecvBuf;
 use giong_tls::TlsStream;
-use socket2::{SockRef, TcpKeepalive};
 use zeroize::Zeroize;
 
 use crate::cmd::{cmd, Cmd};
@@ -155,23 +150,15 @@ fn connect_error(config: &Config, message: impl std::fmt::Display, e: io::Error)
 /// keepalive, so that a server that vanished is noticed.
 fn tune(tcp: &TcpStream) -> io::Result<()> {
     tcp.set_nodelay(true)?;
-    // SAFETY: the socket belongs to `tcp`, which outlives this borrow.
-    #[cfg(unix)]
-    let fd = unsafe { BorrowedFd::borrow_raw(tcp.as_raw_fd()) };
-    // SAFETY: as above.
-    #[cfg(windows)]
-    let fd = unsafe { BorrowedSocket::borrow_raw(tcp.as_raw_socket()) };
-    let sock = SockRef::from(&fd);
-    sock.set_tcp_keepalive(
-        &TcpKeepalive::new()
-            .with_time(KEEPALIVE_IDLE)
-            .with_interval(KEEPALIVE_INTERVAL)
-            .with_retries(KEEPALIVE_RETRIES),
-    )?;
+    tcp.set_keepalive(Some(Keepalive {
+        idle: KEEPALIVE_IDLE,
+        interval: KEEPALIVE_INTERVAL,
+        retries: KEEPALIVE_RETRIES,
+    }))?;
     // Only Linux has TCP_USER_TIMEOUT; elsewhere the keepalive probes alone
     // notice a vanished server.
     #[cfg(target_os = "linux")]
-    sock.set_tcp_user_timeout(Some(USER_TIMEOUT))?;
+    tcp.set_user_timeout(Some(USER_TIMEOUT))?;
     Ok(())
 }
 

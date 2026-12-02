@@ -1271,7 +1271,7 @@ impl Driver {
         &mut self,
         fd: RawSock,
         buf: &[u8],
-        addr: &socket2::SockAddr,
+        addr: &crate::sys::socket::SockAddr,
     ) -> Option<i32> {
         #[cfg(feature = "unstable-record")]
         if crate::record::on() {
@@ -1287,7 +1287,7 @@ impl Driver {
         &mut self,
         fd: RawSock,
         buf: &[u8],
-        addr: &socket2::SockAddr,
+        addr: &crate::sys::socket::SockAddr,
     ) -> Option<i32> {
         crate::record::try_send(fd_num(fd), || self.try_send_to_now(fd, buf, addr))
     }
@@ -1297,7 +1297,7 @@ impl Driver {
         &mut self,
         fd: RawSock,
         buf: &[u8],
-        addr: &socket2::SockAddr,
+        addr: &crate::sys::socket::SockAddr,
     ) -> Option<i32> {
         if self.has_queued_submissions() {
             return None;

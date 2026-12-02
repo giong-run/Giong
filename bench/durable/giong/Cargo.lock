@@ -73,7 +73,6 @@ name = "giong"
 version = "1.6.8"
 dependencies = [
  "libc",
- "socket2",
  "windows-sys 0.61.2",
 ]
 
@@ -93,7 +92,6 @@ dependencies = [
  "giong",
  "giong-tls",
  "ring",
- "socket2",
  "zeroize",
 ]
 
@@ -257,16 +255,6 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
-
-[[package]]
-name = "socket2"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "sqlite-wasm-rs"

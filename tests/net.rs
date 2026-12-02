@@ -1083,6 +1083,102 @@ fn from_std_listener_and_stream() {
     });
 }
 
+#[test]
+fn keepalive_and_user_timeout_reach_the_socket_and_bad_values_are_refused() {
+    use giong::error::{code, Code};
+    use giong::net::Keepalive;
+    giong::block_on(async {
+        let (l, addr) = listener();
+        let c = TcpStream::connect(addr).await.unwrap();
+        let _s = l.accept().await.unwrap();
+        // socket2 reads the options back: another implementation's view.
+        #[cfg(unix)]
+        let sock = socket2::SockRef::from(&c);
+        // SAFETY: the socket belongs to `c`, which outlives the borrow.
+        #[cfg(windows)]
+        let raw = unsafe {
+            use std::os::windows::io::{AsRawSocket, BorrowedSocket};
+            BorrowedSocket::borrow_raw(c.as_raw_socket())
+        };
+        #[cfg(windows)]
+        let sock = socket2::SockRef::from(&raw);
+        assert!(!sock.keepalive().unwrap());
+        c.set_keepalive(Some(Keepalive {
+            idle: Duration::from_millis(29_500),
+            interval: Duration::from_secs(10),
+            retries: 3,
+        }))
+        .unwrap();
+        assert!(sock.keepalive().unwrap());
+        #[cfg(unix)]
+        {
+            // Rounded up to whole seconds.
+            assert_eq!(sock.tcp_keepalive_time().unwrap(), Duration::from_secs(30));
+            assert_eq!(
+                sock.tcp_keepalive_interval().unwrap(),
+                Duration::from_secs(10)
+            );
+            assert_eq!(sock.tcp_keepalive_retries().unwrap(), 3);
+        }
+        #[cfg(windows)]
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 3);
+
+        let bad = [
+            Keepalive {
+                idle: Duration::ZERO,
+                interval: Duration::from_secs(1),
+                retries: 1,
+            },
+            Keepalive {
+                idle: Duration::from_secs(1),
+                interval: Duration::from_secs(32_768),
+                retries: 1,
+            },
+            Keepalive {
+                idle: Duration::from_secs(1),
+                interval: Duration::from_secs(1),
+                retries: 0,
+            },
+            Keepalive {
+                idle: Duration::from_secs(1),
+                interval: Duration::from_secs(1),
+                retries: 128,
+            },
+        ];
+        for k in bad {
+            let err = c.set_keepalive(Some(k)).unwrap_err();
+            assert_eq!(code(&err), Some(Code::TcpOptionOutOfRange), "{k:?}");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        // A refused value changes nothing.
+        assert!(sock.keepalive().unwrap());
+        #[cfg(unix)]
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 3);
+
+        c.set_keepalive(None).unwrap();
+        assert!(!sock.keepalive().unwrap());
+
+        #[cfg(target_os = "linux")]
+        {
+            c.set_user_timeout(Some(Duration::from_micros(59_999_001)))
+                .unwrap();
+            assert_eq!(
+                sock.tcp_user_timeout().unwrap(),
+                Some(Duration::from_secs(60))
+            );
+            c.set_user_timeout(None).unwrap();
+            assert_eq!(sock.tcp_user_timeout().unwrap(), None);
+            for d in [
+                Duration::ZERO,
+                Duration::from_millis(u64::from(u32::MAX) + 1),
+            ] {
+                let err = c.set_user_timeout(Some(d)).unwrap_err();
+                assert_eq!(code(&err), Some(Code::TcpOptionOutOfRange), "{d:?}");
+            }
+        }
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn accept_backlog_is_bounded_and_no_connection_is_lost() {

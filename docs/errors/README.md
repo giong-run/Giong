@@ -105,6 +105,7 @@ when it is no longer raised.
 | [GIONG-E0109](E0109.md) | `EmptyBuffer` | buffer with no room |
 | [GIONG-E0110](E0110.md) | `RecvBufferTooSmall` | receive buffers too small for GRO |
 | [GIONG-E0111](E0111.md) | `RecvAlreadyStarted` | receive option set after recv started |
+| [GIONG-E0112](E0112.md) | `TcpOptionOutOfRange` | TCP option out of range |
 
 ## Files
 

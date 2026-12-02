@@ -365,7 +365,6 @@ name = "giong"
 version = "1.6.8"
 dependencies = [
  "libc",
- "socket2 0.6.5",
  "windows-sys 0.61.2",
 ]
 
