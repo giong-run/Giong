@@ -299,7 +299,7 @@ impl Pool {
             builder = builder.stack_size(size);
         }
         let pool = self.clone();
-        if builder.spawn(move || pool.work()).is_err() {
+        if crate::runtime::spawn_helper(builder, move || pool.work()).is_err() {
             let mut state = lock(&self.state);
             state.threads -= 1;
             if state.threads == 0 {

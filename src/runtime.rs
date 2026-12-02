@@ -1709,6 +1709,16 @@ impl Builder {
     /// every worker on the lowest-numbered ones, so the workers are left to
     /// the kernel's scheduler. `pin_cores(true)` pins them anyway, and
     /// `pin_cores(false)` never pins.
+    ///
+    /// giong's own threads (the [`spawn_blocking`](crate::spawn_blocking)
+    /// pool and the blocking pool behind file operations, the accept, signal
+    /// and recording threads) run on every CPU of the mask, even when a
+    /// worker starts them. That mask is read once, by the first runtime in
+    /// the process that pins: a later runtime built under a different mask
+    /// sends its helper threads to the first one's CPUs. A thread a task starts itself with
+    /// [`std::thread::spawn`] inherits its worker's one CPU, as any Linux or
+    /// Windows thread inherits the CPUs of the thread that starts it: start
+    /// it from `main`, or use `spawn_blocking`.
     pub fn pin_cores(mut self, pin: bool) -> Self {
         self.pin_cores = Some(pin);
         self
@@ -2250,6 +2260,9 @@ impl Runtime {
             .builder
             .pin_cores
             .unwrap_or_else(|| sys::CAN_PIN && pin_by_default(cpus.len(), parallelism()));
+        if pin && sys::CAN_PIN {
+            UNPINNED.get_or_init(|| cpus.clone());
+        }
         let f = Arc::new(f);
         let gate = Arc::new(Gate {
             state: Mutex::new(None),
@@ -3240,6 +3253,32 @@ fn allowed_cpus() -> Vec<usize> {
 
 fn pin_to_cpu(cpu: usize) {
     sys::pin_to_cpu(cpu);
+}
+
+/// The CPUs the process could use when a runtime first pinned its workers,
+/// for giong's own threads to go back to.
+static UNPINNED: OnceLock<Vec<usize>> = OnceLock::new();
+
+/// Starts one of giong's own threads (blocking pools, the accept and signal
+/// threads, a recording's writer) on every CPU the process could use before
+/// workers were pinned. A thread inherits the CPUs of the thread that starts
+/// it, and these start on demand, mostly from a worker: left as they are,
+/// they would all run on that worker's one CPU and take turns with it
+/// (#647).
+pub(crate) fn spawn_helper<F, T>(
+    builder: thread::Builder,
+    f: F,
+) -> io::Result<thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    builder.spawn(move || {
+        if let Some(cpus) = UNPINNED.get() {
+            sys::set_cpus(cpus);
+        }
+        f()
+    })
 }
 
 #[cfg(test)]

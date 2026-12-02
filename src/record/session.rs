@@ -150,9 +150,9 @@ pub(crate) fn begin_record(dir: &Path, header: Header) -> io::Result<()> {
     let mut buf = Vec::with_capacity(CHUNK * 2);
     header.encode(&mut buf);
     let (tx, rx) = sync_channel::<Vec<u8>>(BACKLOG);
-    let writer = thread::Builder::new()
-        .name(format!("giong-record-{}", header.worker))
-        .spawn(move || {
+    let writer = crate::runtime::spawn_helper(
+        thread::Builder::new().name(format!("giong-record-{}", header.worker)),
+        move || {
             let mut result = Ok(());
             for chunk in rx {
                 if result.is_ok() {
@@ -160,8 +160,9 @@ pub(crate) fn begin_record(dir: &Path, header: Header) -> io::Result<()> {
                 }
             }
             result
-        })
-        .map_err(|e| record_failed("cannot start the recording's writer thread", &e))?;
+        },
+    )
+    .map_err(|e| record_failed("cannot start the recording's writer thread", &e))?;
     SESSION.with(|s| {
         *s.borrow_mut() = Some(Session::Record(Recorder {
             buf,

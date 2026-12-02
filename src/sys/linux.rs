@@ -320,13 +320,24 @@ pub(crate) const CAN_PIN: bool = true;
 /// Pins the calling thread to `cpu`. Failure is not fatal: the worker just
 /// stays unpinned.
 pub(crate) fn pin_to_cpu(cpu: usize) {
+    set_cpus(&[cpu]);
+}
+
+/// Lets the calling thread run on `cpus` only. Failure is not fatal: the
+/// thread keeps the CPUs it had.
+pub(crate) fn set_cpus(cpus: &[usize]) {
     // At least a `cpu_set_t`, and more for a CPU beyond its 1024. The
     // kernel's mask is an array of `unsigned long`.
     const BYTES: usize = mem::size_of::<libc::c_ulong>();
     const BITS: usize = BYTES * 8;
-    let words = (cpu / BITS + 1).max(mem::size_of::<libc::cpu_set_t>() / BYTES);
+    let Some(&last) = cpus.iter().max() else {
+        return;
+    };
+    let words = (last / BITS + 1).max(mem::size_of::<libc::cpu_set_t>() / BYTES);
     let mut mask: Vec<libc::c_ulong> = vec![0; words];
-    mask[cpu / BITS] |= 1 << (cpu % BITS);
+    for &cpu in cpus {
+        mask[cpu / BITS] |= 1 << (cpu % BITS);
+    }
     // SAFETY: `mask` is `words * BYTES` bytes, aligned like `cpu_set_t`.
     unsafe {
         libc::sched_setaffinity(0, words * BYTES, mask.as_ptr().cast::<libc::cpu_set_t>());

@@ -158,6 +158,9 @@ pub(crate) const CAN_PIN: bool = false;
 /// Does nothing: see [`CAN_PIN`].
 pub(crate) fn pin_to_cpu(_cpu: usize) {}
 
+/// Does nothing: see [`CAN_PIN`].
+pub(crate) fn set_cpus(_cpus: &[usize]) {}
+
 /// Fills `buf` from the system's random source; never fails.
 pub(crate) fn random_bytes(buf: &mut [u8]) -> bool {
     // SAFETY: writes exactly `buf.len()` bytes into `buf`.
