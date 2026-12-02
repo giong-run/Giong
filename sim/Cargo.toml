@@ -11,6 +11,9 @@ giong = { path = ".." }
 libc = "0.2.172"
 
 [dev-dependencies]
+# giong's own tests, which the suite runs in the simulation, read socket
+# options back through another implementation.
+socket2 = { version = "0.6", features = ["all"] }
 giong-redis = { path = "../giong-redis" }
 giong-http = { path = "../giong-http", features = ["tls", "client"] }
 giong-tls = { path = "../giong-tls" }
