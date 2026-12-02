@@ -29,6 +29,9 @@ fn a_server_out_of_file_descriptors_says_so() {
             "--exact",
             "a_server_out_of_file_descriptors_says_so",
             "--nocapture",
+            // On one CPU libtest writes `test <name> ... ` before the test's
+            // own output, on the same line, which would hide the address.
+            "--quiet",
         ])
         .env(CHILD, "1")
         .stdout(Stdio::piped())
