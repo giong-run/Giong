@@ -228,7 +228,7 @@ moves bytes to the heap depending on timing, which made the heap per connection 
 | `idle-http1` (io_uring / epoll) | 1,080 / 1,193 bytes | 1,186 / 1,313 bytes |
 | `idle-h2` (io_uring / epoll) | 2,310 / 2,326 bytes | 2,632 / 2,585 bytes |
 | `idle-https` (io_uring / epoll) | 2,764 / 2,724 bytes | 4,215 / 3,994 bytes |
-| `idle-h2-tls` (io_uring / epoll) | 3,978 / 3,963 bytes | 5,300 / 4,950 bytes |
+| `idle-h2-tls` (io_uring / epoll) | 3,970 / 3,931 bytes | 5,330 / 5,100 bytes |
 
 The instruction counts above were measured on a 4-vCPU Xeon VM (Linux 6.18), last on 2026-11-27,
 and are the same on CI's runners; `http1`, `h2-streams`, `web` and the `idle-http1` and

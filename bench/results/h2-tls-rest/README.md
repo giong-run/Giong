@@ -19,11 +19,15 @@ after the last connection opened, like `idle-https`; before this change it count
 
 | `idle-h2-tls` (io_uring / epoll) | before (records) | change | |
 |---|---:|---:|---:|
-| heap bytes per connection | 5,058.4 / 5,019.2 | **4,002.4 / 3,963.2** | −20.9% / −21.0% |
+| heap bytes per connection | 5,058.4 / 5,019.2 | **3,970.4 / 3,931.2** | −21.5% / −21.7% |
 | resident bytes per connection | 5,576.7 / 5,392.4 | 5,070.8 / 4,859.9 | −9.1% / −9.9% |
 | allocations per connection | 143.1 / 142.0 | 143.8 / 142.8 | +0.7 |
 
-`h2` and `https` instructions are unchanged (25,649 and 24,537 on epoll).
+`h2` and `https` instructions are unchanged (25,649 and 24,537 on epoll). The heap row is from
+a later round (`instr-fix.csv`), after the loop stopped keeping the rest deadline across its
+await: the first version (`instr-change.csv`, 4,002.4 / 3,963.2) made every HTTP/2
+connection's future 32 bytes larger, plain ones included (`idle-h2` +1.4% on CI); now
+`idle-h2` is unchanged (2,334.3 / 2,294.5).
 
 ## A real server: 8,000 idle HTTP/2 connections over TLS
 

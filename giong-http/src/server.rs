@@ -2230,6 +2230,7 @@ pub(crate) fn is_tls<T: 'static>() -> bool {
 
 #[cfg(not(feature = "tls"))]
 #[inline(always)]
+#[allow(clippy::extra_unused_type_parameters)] // the same signature as with `tls`
 pub(crate) fn is_tls<T: 'static>() -> bool {
     false
 }
