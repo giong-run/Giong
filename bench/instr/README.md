@@ -203,7 +203,7 @@ numbers in scheduling order, so the table grew by different steps from run to ru
 2,211 heap bytes per `idle-http1` connection from the same build, 2026-11-22). For
 `idle-https` the child does each TLS handshake and one keep-alive request with rustls, then
 drops its TLS state and keeps the socket (the server cannot tell; nothing is sent);
-`idle-h2-tls` does the same with ALPN `h2` and the HTTP/2 exchange of `idle-h2` inside TLS. Every count
+`idle-h2-tls` does the same with ALPN `h2` and the HTTP/2 exchange of `idle-h2` inside TLS. The server counts `idle-https` 1.5 s after the last connection opened, when every connection has been idle past `Server::park_idle_after` (1 s) and has given its TLS record keys back; the other cases count after 200 ms. Counted after 200 ms, `idle-https` caught some connections before that and some after, since 2,000 handshakes take longer than a second, and its heap per connection moved by 15% between rounds (2026-12-02). `BENCH_IDLE_SETTLE_MS` sets the wait for every case. Every count
 is the server's alone, handshakes included. The child opens its connections 32 at a time, each
 batch once the server has accepted the last (the parent waits with `yield_now`, which allocates
 nothing). `idle-http1` sends no request, so before that nothing made the child wait for the
@@ -227,8 +227,8 @@ moves bytes to the heap depending on timing, which made the heap per connection 
 |---|---:|---:|
 | `idle-http1` (io_uring / epoll) | 1,080 / 1,193 bytes | 1,186 / 1,313 bytes |
 | `idle-h2` (io_uring / epoll) | 2,310 / 2,326 bytes | 2,632 / 2,585 bytes |
-| `idle-https` (io_uring / epoll) | 5,005 / 5,022 bytes | 5,423 / 5,329 bytes |
-| `idle-h2-tls` (io_uring / epoll) | 6,187 / 6,204 bytes | 6,752 / 6,603 bytes |
+| `idle-https` (io_uring / epoll) | 2,764 / 2,724 bytes | 4,215 / 3,994 bytes |
+| `idle-h2-tls` (io_uring / epoll) | 5,034 / 5,019 bytes | 5,550 / 5,388 bytes |
 
 The instruction counts above were measured on a 4-vCPU Xeon VM (Linux 6.18), last on 2026-11-27,
 and are the same on CI's runners; `http1`, `h2-streams`, `web` and the `idle-http1` and
@@ -249,7 +249,7 @@ worker share the server's settings (both measured on the same kind of VM, 2026-1
 `idle-h2` and `idle-h2-tls` rows are 88 bytes lower again since an HTTP/2 connection waits for
 its deadlines and the shutdown on one alarm, and their resident-set column is from that
 measurement (4-vCPU VM, 2026-11-29, [`bench/results/h2-alarm/`](../results/h2-alarm/README.md)).
-The other resident-set rows are from the merge queue's CI run of the change before it. What CI compares against is `baseline.csv`.
+The other resident-set rows are from the merge queue's CI run of the change before it. The `idle-https` and `idle-h2-tls` rows were 5,005 / 5,022 and 6,187 / 6,204 heap bytes before giong-tls encrypted TLS 1.3 records itself and an idle HTTPS connection gave its record keys back (4-vCPU VM, 2026-12-02, [`bench/results/tls-records/`](../results/tls-records/README.md)). What CI compares against is `baseline.csv`.
 
 ## When the check fails
 

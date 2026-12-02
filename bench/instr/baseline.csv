@@ -222,6 +222,17 @@
 # on main 7f211c5 and on the change: -60, -30 and -60 instructions (spawn
 # -5.5%, yield -8.4%, channel -4.1%), the committed rows moved by the same
 # amount; every other row within 0.35%, epoll unchanged.
+# The https rows and every idle-https and idle-h2-tls row: giong-tls encrypts
+# and decrypts TLS 1.3 records itself after rustls' handshake, and an idle
+# HTTPS/1.1 connection gives its record keys back after park_idle_after
+# (changelog.d/perf-tls-records.md, bench/results/tls-records/). Measured on
+# a 4-vCPU cloud VM, main 84bfa7d and the change, scripts/instr.py on both, 3
+# rounds; each committed row moved by the measured difference: https
+# -3,618 and -3,613 instructions (-13.3%, -12.8%) and 4 allocations fewer;
+# idle-h2-tls -1,153 heap bytes (-18.6%) and 3 allocations more. idle-https is
+# now counted 1.5 s after the last connection opened (bench/instr/README.md):
+# 2,764 and 2,724 heap bytes (-44.8%, -45.1%), 4.4 allocations more; main
+# counts the same at 1.5 s as at 200 ms. Every other row within 0.1%.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1023.4,1
 io_uring,spawn,allocations,0.000,1
@@ -249,8 +260,8 @@ io_uring,h2,instructions,24703.8,1
 io_uring,h2,allocations,13.001,1
 io_uring,h2-streams,instructions,199141.2,0.5
 io_uring,h2-streams,allocations,130.004,0.5
-io_uring,https,instructions,27171.6,1
-io_uring,https,allocations,12.035,1
+io_uring,https,instructions,23554.0,1
+io_uring,https,allocations,8.035,1
 io_uring,web,instructions,8917.2,1
 io_uring,web,allocations,2.000,1
 io_uring,redis-get,instructions,7176.7,1
@@ -265,12 +276,12 @@ io_uring,idle-http1,allocations,3.030,1
 io_uring,idle-h2,heap_bytes,2334.3,1
 io_uring,idle-h2,rss_bytes,2662.4,10
 io_uring,idle-h2,allocations,23.040,1
-io_uring,idle-https,heap_bytes,5004.9,1
-io_uring,idle-https,rss_bytes,5423.1,10
-io_uring,idle-https,allocations,121.180,1
-io_uring,idle-h2-tls,heap_bytes,6186.8,1
-io_uring,idle-h2-tls,rss_bytes,6752.3,10
-io_uring,idle-h2-tls,allocations,141.220,1
+io_uring,idle-https,heap_bytes,2764.4,1
+io_uring,idle-https,rss_bytes,4214.8,10
+io_uring,idle-https,allocations,125.580,1
+io_uring,idle-h2-tls,heap_bytes,5034.2,1
+io_uring,idle-h2-tls,rss_bytes,5550.1,10
+io_uring,idle-h2-tls,allocations,144.200,1
 epoll,spawn,instructions,979.5,1
 epoll,spawn,allocations,0.000,1
 epoll,yield,instructions,306.2,1
@@ -297,8 +308,8 @@ epoll,h2,instructions,25722.4,1
 epoll,h2,allocations,13.000,1
 epoll,h2-streams,instructions,200419.7,0.5
 epoll,h2-streams,allocations,130.004,0.5
-epoll,https,instructions,28163.9,1
-epoll,https,allocations,12.000,1
+epoll,https,instructions,24550.8,1
+epoll,https,allocations,8.000,1
 epoll,web,instructions,9740.0,1
 epoll,web,allocations,2.000,1
 epoll,redis-get,instructions,7825.0,1
@@ -313,9 +324,9 @@ epoll,idle-http1,allocations,3.030,1
 epoll,idle-h2,heap_bytes,2294.5,1
 epoll,idle-h2,rss_bytes,2605.1,10
 epoll,idle-h2,allocations,22.030,1
-epoll,idle-https,heap_bytes,4964.6,1
-epoll,idle-https,rss_bytes,5236.7,10
-epoll,idle-https,allocations,120.030,1
-epoll,idle-h2-tls,heap_bytes,6171.7,1
-epoll,idle-h2-tls,rss_bytes,6541.3,10
-epoll,idle-h2-tls,allocations,139.030,1
+epoll,idle-https,heap_bytes,2724.1,1
+epoll,idle-https,rss_bytes,3993.6,10
+epoll,idle-https,allocations,124.530,1
+epoll,idle-h2-tls,heap_bytes,5019.2,1
+epoll,idle-h2-tls,rss_bytes,5388.3,10
+epoll,idle-h2-tls,allocations,142.030,1

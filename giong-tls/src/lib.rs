@@ -83,6 +83,7 @@ mod certs;
 mod keychain;
 mod ktls;
 mod received;
+mod records;
 mod sys;
 mod user;
 #[cfg(windows)]
@@ -101,6 +102,7 @@ pub use rustls_pki_types::CertificateDer;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
+    pub use crate::records::check_records;
 }
 
 use std::cell::{Cell, RefCell, RefMut};
@@ -454,6 +456,9 @@ fn server_configs(
         .map_err(tls_error)?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(certificates.resolver());
+    // Connections hand their keys to giong-tls' own records after the
+    // handshake (see `records`), or to the kernel.
+    config.enable_secret_extraction = true;
     let chacha = config.clone();
     config.ignore_client_order = true;
     Ok((config, chacha))
@@ -659,10 +664,10 @@ impl TlsAcceptor {
     pub fn ktls(mut self, mode: Ktls) -> io::Result<Self> {
         let early_data = self.config.max_early_data_size > 0;
         self.ktls = ktls::Plan::new(mode, self.config.crypto_provider(), early_data)?;
-        // Extractable secrets only where they will be handed to the kernel.
-        let extract = self.ktls.tries();
-        if self.config.enable_secret_extraction != extract {
-            self.change_config(|config| config.enable_secret_extraction = extract);
+        // The kernel needs the secrets. (giong-tls' own configurations
+        // extract them anyway, for its records.)
+        if self.ktls.tries() && !self.config.enable_secret_extraction {
+            self.change_config(|config| config.enable_secret_extraction = true);
         }
         Ok(self)
     }
@@ -703,8 +708,9 @@ impl TlsAcceptor {
             }
         };
         let Some(_) = &self.chacha else {
+            let records = records::allowed(self.config.enable_secret_extraction);
             let conn = UnbufferedServerConnection::new(self.config.clone())
-                .and_then(User::server)
+                .and_then(|c| User::server(c, records))
                 .map_err(tls_error)?;
             return TlsStream::new(tcp, conn)
                 .handshake(self.handshake_timeout, Duration::ZERO, None)
@@ -720,8 +726,9 @@ impl TlsAcceptor {
         if first.is_empty() {
             return Err(handshake_eof());
         }
+        let records = records::allowed(self.config.enable_secret_extraction);
         let conn = UnbufferedServerConnection::new(self.config_for(&first))
-            .and_then(User::server)
+            .and_then(|c| User::server(c, records))
             .map_err(tls_error)?;
         TlsStream::new(tcp, conn)
             .handshake(self.handshake_timeout, started.elapsed(), Some(first))
@@ -794,11 +801,13 @@ impl TlsConnector {
                 "pass at least one certificate, or use TlsConnector::with_system_roots.",
             ));
         }
-        let config = ClientConfig::builder_with_provider(provider())
+        let mut config = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(tls_error)?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // See `server_configs`.
+        config.enable_secret_extraction = true;
         Ok(Self::with_config(Arc::new(config)))
     }
 
@@ -848,12 +857,14 @@ impl TlsConnector {
         )
         .build()
         .map_err(bad_certificate_data)?;
-        let config = ClientConfig::builder_with_provider(provider)
+        let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(tls_error)?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyName(webpki)))
             .with_no_client_auth();
+        // See `server_configs`.
+        config.enable_secret_extraction = true;
         Ok(Self::with_config(Arc::new(config)))
     }
 
@@ -950,9 +961,8 @@ impl TlsConnector {
     pub fn ktls(mut self, mode: Ktls) -> io::Result<Self> {
         let early_data = self.config.enable_early_data;
         self.ktls = ktls::Plan::new(mode, self.config.crypto_provider(), early_data)?;
-        let extract = self.ktls.tries();
-        if self.config.enable_secret_extraction != extract {
-            Arc::make_mut(&mut self.config).enable_secret_extraction = extract;
+        if self.ktls.tries() && !self.config.enable_secret_extraction {
+            Arc::make_mut(&mut self.config).enable_secret_extraction = true;
         }
         Ok(self)
     }
@@ -1000,8 +1010,9 @@ impl TlsConnector {
                 tcp
             }
         };
+        let records = records::allowed(self.config.enable_secret_extraction);
         let conn = UnbufferedClientConnection::new(self.config.clone(), name)
-            .and_then(User::client)
+            .and_then(|c| User::client(c, records))
             .map_err(tls_error)?;
         let stream = TlsStream::new(tcp, conn);
         #[cfg(feature = "unstable-grants")]
@@ -1345,8 +1356,10 @@ enum Engine {
     /// rustls, in the process (see [`user`]).
     User(User),
     /// The kernel; rustls keeps what it needs for key updates and session
-    /// tickets.
-    Kernel(ktls::Kernel),
+    /// tickets. Boxed: the stream (inside every connection's task) is then
+    /// the size of [`User`], which holds rustls' connection or its records
+    /// on the heap.
+    Kernel(Box<ktls::Kernel>),
 }
 
 /// Held while TLS records are being written to the socket. Dropped without
@@ -1383,7 +1396,7 @@ impl TlsStream {
     /// with the end of the handshake; `peer_closed` says `close_notify` did
     /// too.
     fn kernel(tcp: TcpStream, kernel: ktls::Kernel, plain: Vec<u8>, peer_closed: bool) -> Self {
-        Self::with_engine(tcp, Engine::Kernel(kernel), plain, peer_closed)
+        Self::with_engine(tcp, Engine::Kernel(Box::new(kernel)), plain, peer_closed)
     }
 
     fn with_engine(tcp: TcpStream, engine: Engine, plain: Vec<u8>, peer_closed: bool) -> Self {
@@ -1419,6 +1432,21 @@ impl TlsStream {
     /// process.
     pub fn is_ktls(&self) -> bool {
         matches!(*self.engine.borrow(), Engine::Kernel(_))
+    }
+
+    /// Gives back memory the connection can build again on its next record:
+    /// for a TLS 1.3 connection in the process, the expanded record keys
+    /// (about 1.1 KiB). For servers and pools that know a connection has
+    /// gone idle, as giong-http's server does after
+    /// `Server::park_idle_after`; the next record costs about a microsecond
+    /// more.
+    #[doc(hidden)]
+    pub fn idle(&self) {
+        if let Ok(mut engine) = self.engine.try_borrow_mut() {
+            if let Engine::User(user) = &mut *engine {
+                user.idle();
+            }
+        }
     }
 
     /// Waits until no other task is writing records.
@@ -2470,7 +2498,7 @@ mod tests {
     }
 
     #[test]
-    fn secrets_are_extractable_only_when_the_kernel_will_take_them() {
+    fn giong_configurations_extract_secrets_for_records_or_the_kernel() {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let (cert, key) = (key.cert.pem(), key.key_pair.serialize_pem());
         for mode in [Ktls::Off, Ktls::Auto] {
@@ -2480,14 +2508,12 @@ mod tests {
             .unwrap()
             .ktls(mode)
             .unwrap();
-            let tries = acceptor.ktls.tries();
-            assert_eq!(acceptor.config.enable_secret_extraction, tries, "{mode:?}");
+            assert!(acceptor.config.enable_secret_extraction, "{mode:?}");
             let connector = TlsConnector::with_root_pem(cert.as_bytes())
                 .unwrap()
                 .ktls(mode)
                 .unwrap();
-            let tries = connector.ktls.tries();
-            assert_eq!(connector.config.enable_secret_extraction, tries, "{mode:?}");
+            assert!(connector.config.enable_secret_extraction, "{mode:?}");
         }
     }
 

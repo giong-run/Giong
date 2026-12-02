@@ -224,6 +224,13 @@ pub trait Transport: 'static {
     /// Receives the next piece of data. Empty means end of stream.
     fn recv(&self) -> impl Future<Output = io::Result<Self::Chunk>>;
 
+    /// The connection has waited `Server::park_idle_after` for its next
+    /// request and stays open: memory the transport can build again may go
+    /// back. Nothing by default; `giong_tls::TlsStream` drops its record
+    /// keys.
+    #[doc(hidden)]
+    fn idle(&self) {}
+
     /// Sends all of `buf` and hands it back.
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)>;
 
@@ -389,6 +396,10 @@ impl Transport for giong_tls::TlsStream {
         giong_tls::TlsStream::recv(self)
     }
 
+    fn idle(&self) {
+        giong_tls::TlsStream::idle(self)
+    }
+
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
         giong_tls::TlsStream::write_all(self, buf)
     }
@@ -522,7 +533,9 @@ pub(crate) struct Config {
     pub(crate) max_buffered_request_bytes: BufferedLimit,
     pub(crate) min_body_rate: crate::body::MinRate,
     /// `Server::park_idle_after` for the connections of `Server::serve`
-    /// that may park, `Duration::ZERO` for the others (see `Parking`).
+    /// that may park (see `Parking`) and those of `Server::serve_tls`, which
+    /// give back their TLS record keys then (`Transport::idle`);
+    /// `Duration::ZERO` for the others.
     pub(crate) park_after: Duration,
 }
 
@@ -694,7 +707,9 @@ impl Server {
     /// pay nothing for it; a parked one pays for a task spawn when it wakes
     /// up. Zero, or a value of at least [`idle_timeout`](Self::idle_timeout),
     /// turns parking off, as does an idle timeout of 24 days or more. TLS,
-    /// HTTP/2 and Unix socket connections are not parked.
+    /// HTTP/2 and Unix socket connections are not parked; an HTTP/1.1
+    /// connection of [`serve_tls`](Self::serve_tls) gives back its TLS
+    /// record keys instead (about 1.1 KiB, built again for its next request).
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
         self
@@ -1187,7 +1202,17 @@ impl Server {
         handler: H,
     ) {
         let handler = Rc::new(handler);
-        let cfg = shared_config(&self.cfg);
+        // Idle HTTP/1.1 connections give back their record keys after
+        // `park_idle_after` (see `Conn::idle_mode`).
+        let rests = !self.park_idle_after.is_zero() && self.park_idle_after < self.cfg.idle_timeout;
+        let cfg = if rests {
+            shared_config(&Config {
+                park_after: self.park_idle_after,
+                ..self.cfg
+            })
+        } else {
+            shared_config(&self.cfg)
+        };
         // The server says which protocols it speaks, whatever the acceptor
         // was configured with.
         let acceptor = if cfg.http2 {
@@ -2180,6 +2205,18 @@ enum Wait {
     Chunked(Decoder),
     /// Until the read buffer holds this many bytes of body.
     Length(usize),
+}
+
+/// What a connection waiting for its next request does once idle for
+/// `cfg.park_after` (see [`Conn::idle_mode`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Idle {
+    /// Nothing: it waits until its deadline.
+    Wait,
+    /// It parks (see `Parking`).
+    Park,
+    /// It tells its stream (`Transport::idle`), then waits on.
+    Rest,
 }
 
 /// How [`Conn::recv_until`] ended.
@@ -3383,23 +3420,23 @@ impl<T: Transport> Conn<T> {
             // it is still idle after `cfg.park_after` (see `Parking`): the
             // wait then ends at the park time, and goes on parked until the
             // idle timeout.
-            let (deadline, parks) = match self.deadline {
-                Some(deadline) => (deadline, false),
+            let (deadline, mode) = match self.deadline {
+                Some(deadline) => (deadline, Idle::Wait),
                 None => {
-                    let parks = self.parks();
-                    let wait = if parks {
-                        self.cfg.park_after
-                    } else {
+                    let mode = self.idle_mode();
+                    let wait = if mode == Idle::Wait {
                         self.cfg.idle_timeout
+                    } else {
+                        self.cfg.park_after
                     };
-                    (giong::time::turn_clock() + wait, parks)
+                    (giong::time::turn_clock() + wait, mode)
                 }
             };
             // Shutting down: a request that was already on its way is still
             // answered (with `Connection: close`, as every response once the
             // shutdown has begun), then the connection closes.
             let waited = self
-                .recv_until(deadline, Some(self.cfg.shutdown_linger), parks)
+                .recv_until(deadline, Some(self.cfg.shutdown_linger), mode)
                 .await;
             if let Some(slot) = &self._slot {
                 slot.set_idle(false);
@@ -3417,7 +3454,7 @@ impl<T: Transport> Conn<T> {
                 .get_or_insert_with(|| Instant::now() + request_timeout);
             // Unlike the wait for a request, the rest of one is not cut
             // short by a shutdown: it is answered.
-            match self.recv_until(deadline, None, false).await {
+            match self.recv_until(deadline, None, Idle::Wait).await {
                 Waited::Received(received) => received,
                 Waited::TimedOut | Waited::Park(_) => return Err(End::Status(408)),
             }
@@ -3433,14 +3470,37 @@ impl<T: Transport> Conn<T> {
         }
     }
 
-    /// Whether the connection parks once idle for `cfg.park_after`: a
-    /// plain TCP connection of `serve` (see `Parking`) whose requests are
-    /// not being traced.
+    /// What the connection does once idle for `cfg.park_after`: a plain
+    /// TCP connection of `serve` whose requests are not being traced parks
+    /// (see `Parking`), a TLS one of `serve_tls` gives back its record keys
+    /// (`Transport::idle`) and goes on waiting.
     #[inline(always)]
-    fn parks(&self) -> bool {
-        std::any::TypeId::of::<T>() == std::any::TypeId::of::<TcpStream>()
-            && !self.cfg.park_after.is_zero()
-            && self.traces.0 == 0
+    fn idle_mode(&self) -> Idle {
+        if self.cfg.park_after.is_zero() {
+            Idle::Wait
+        } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<TcpStream>() {
+            if self.traces.0 == 0 {
+                Idle::Park
+            } else {
+                Idle::Wait
+            }
+        } else if Self::is_tls() {
+            Idle::Rest
+        } else {
+            Idle::Wait
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[inline(always)]
+    fn is_tls() -> bool {
+        std::any::TypeId::of::<T>() == std::any::TypeId::of::<giong_tls::TlsStream>()
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[inline(always)]
+    fn is_tls() -> bool {
+        false
     }
 
     /// Receives the next chunk unless `deadline` passes first, with the
@@ -3452,9 +3512,11 @@ impl<T: Transport> Conn<T> {
     /// the task may be woken once by an old deadline: every await of the
     /// connection is fine with a spurious wake-up.
     ///
-    /// With `parks`, `deadline` is the park time (`cfg.park_after`): a wait
-    /// still going on then parks the connection, unless a shutdown has
-    /// begun. Its receive is polled once more with the waker of an entry
+    /// With `Idle::Park`, `deadline` is the park time (`cfg.park_after`): a
+    /// wait still going on then parks the connection, unless a shutdown has
+    /// begun. With `Idle::Rest` it is the same time, at which the stream is
+    /// told it is idle (`Transport::idle`) and the wait goes on to the idle
+    /// timeout. Its receive is polled once more with the waker of an entry
     /// reserved in the slot's `Parking`, with the rest of the idle timeout
     /// as its deadline, and unless that receives something, the wait ends
     /// with `Waited::Park`.
@@ -3462,9 +3524,10 @@ impl<T: Transport> Conn<T> {
         &mut self,
         mut deadline: Instant,
         mut linger: Option<Duration>,
-        mut parks: bool,
+        mut mode: Idle,
     ) -> impl Future<Output = Waited<T::Chunk>> + '_ {
-        let recv = self.stream.recv();
+        let stream = &self.stream;
+        let recv = stream.recv();
         let alarm = &mut self.alarm;
         let slot = &self._slot;
         let cfg = &self.cfg;
@@ -3487,8 +3550,13 @@ impl<T: Transport> Conn<T> {
                     };
                     match rang {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Rang::Deadline) if parks => {
-                            parks = false;
+                        Poll::Ready(Rang::Deadline) if mode == Idle::Rest => {
+                            mode = Idle::Wait;
+                            deadline += cfg.idle_timeout - cfg.park_after;
+                            stream.idle();
+                        }
+                        Poll::Ready(Rang::Deadline) if mode == Idle::Park => {
+                            mode = Idle::Wait;
                             deadline += cfg.idle_timeout - cfg.park_after;
                             if let Some(parking) = slot.as_ref().and_then(Slot::parking) {
                                 let (reserved, waker) = parking.reserve(deadline);
@@ -3504,7 +3572,7 @@ impl<T: Transport> Conn<T> {
                         }
                         Poll::Ready(Rang::Deadline) => return Poll::Ready(Waited::TimedOut),
                         Poll::Ready(Rang::Shutdown) => {
-                            parks = false;
+                            mode = Idle::Wait;
                             shut = true;
                             if let Some(linger) = linger.take() {
                                 deadline = Instant::now() + linger;

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 giong-tls = { path = ".." }
+rcgen = "0.13"
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]
@@ -17,6 +18,13 @@ giong-tls = { path = ".." }
 [[bin]]
 name = "ktls_records"
 path = "fuzz_targets/ktls_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
 test = false
 doc = false
 bench = false

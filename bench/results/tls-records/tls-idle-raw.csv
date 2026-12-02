@@ -1,0 +1,7 @@
+binary,round,connections,rss_anon_kib_per_conn,vmrss_kib_per_conn,vmrss_after_mib
+main,1,8000,5.13,5.16,44.7
+records,1,8000,2.98,3.01,27.8
+main,2,8000,5.13,5.15,44.7
+records,2,8000,2.96,2.99,27.7
+main,3,8000,5.13,5.14,44.7
+records,3,8000,2.95,2.97,27.7
