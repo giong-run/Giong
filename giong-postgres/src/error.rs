@@ -74,8 +74,10 @@ pub enum ErrorKind {
     /// The statement cannot be sent this way, and was not: a statement that
     /// controls a transaction or changes the session (`SET`, `LISTEN`,
     /// `COPY ... FROM STDIN` and the like) on the connections a
-    /// [`Pool`](crate::Pool) shares between tasks. The message says what to
-    /// use instead.
+    /// [`Pool`](crate::Pool) shares between tasks; or SQL given to
+    /// `copy_in` or `copy_out` (the `copy` feature) that is not one
+    /// `COPY ... FROM STDIN` or `COPY ... TO STDOUT` statement. The message
+    /// says what to use instead.
     Statement,
     /// A `Listener` may have missed notifications: its
     /// connection closed and a new one now listens, or more notifications

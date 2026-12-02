@@ -16,6 +16,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 
+/// giong's own io_uring binding (the ring, its entries, its registers).
+#[cfg(target_os = "linux")]
+pub(crate) mod uring;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

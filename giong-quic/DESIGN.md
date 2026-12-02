@@ -166,10 +166,44 @@ Done on the branch:
     rewritten by `write_ack`) and `fuzz/params` (round trip plus the same
     differential check against quinn-proto).
 
-Next, in order: the handshake through `rustls::quic::Connection`, packet
-number spaces, ACK and stream state, flow control (milestone 2: our client
-and server, then against quinn); loss recovery and NewReno then CUBIC (RFC
-9002); the interop endpoint image; then the eBPF steering measurement.
+- Native, milestone 2 (a connection, behind the `unstable-native-quic`
+  feature, off by default):
+  - `native::ranges` (sorted range sets for received packet numbers and
+    stream data), `native::space` (the three packet number spaces: sent
+    records, ACK processing, ACK timing per RFC 9000 13.2),
+    `native::assemble` (reassembly of CRYPTO and STREAM data under a limit).
+  - `native::tls`: the TLS 1.3 handshake over CRYPTO frames through
+    `rustls::quic`, with the keys of each space and the next 1-RTT secrets.
+  - `native::stream`: stream IDs, send and receive halves, stream and
+    connection flow control, stream limits that open as streams close.
+  - `native::conn`: the sans-IO `Connection` (`handle`, `poll_transmit`,
+    `next_timeout`, `on_timeout`): coalesced packets, padding of the
+    client's Initial, anti-amplification, key discard (RFC 9001 4.9),
+    HANDSHAKE_DONE, the peer's key updates (RFC 9001 6, picked by the key
+    phase bit with one decryption attempt), CONNECTION_CLOSE in every
+    state, idle timeout and draining.
+  - Checked: our client against our server in memory (3 MiB echo, 40
+    streams past a limit of 4, closing, at most three times the bytes
+    received before validation, idle timeout); against quinn-proto both
+    ways in memory, 1 MiB echo with four seeds each, so quinn-proto's
+    random key updates (after 10 to 1000 packets) are followed; over real
+    UDP sockets on giong (`tests/native_udp.rs`, io_uring and epoll).
+  - Fuzz target `fuzz/conn`: our client and server through a hostile
+    network (drops, duplicates, reordering, corruption, made-up datagrams)
+    and a hostile peer (frames handed in as if authenticated, through
+    `Connection::fuzz_frames` under `cfg(fuzzing)`), with clock jumps and
+    the application's stream calls. Its first minute found a panic on a
+    late frame for a stream already dropped, now fixed.
+  - Not yet: loss recovery. A lost packet is not sent again, so the
+    engine runs only on lossless paths; the UDP test keeps its windows
+    small enough that a burst never overflows a socket buffer.
+
+Next, in order: loss recovery and NewReno then CUBIC (RFC 9002, milestone
+3); Retry, resumption and 0-RTT, our own key updates, version negotiation
+(milestone 4); migration and datagrams (milestone 5); the native endpoint
+(routing by connection ID per worker) and the swap behind the public API;
+the interop runner against quiche, ngtcp2 and msquic and the benchmarks
+against quinn (milestone 6); then the eBPF steering measurement.
 
 Not decided: giong-quic's MSRV. quinn-proto 0.11.19 needs Rust 1.85
 (giong's libraries: 1.80); either pin an older quinn-proto for the fallback

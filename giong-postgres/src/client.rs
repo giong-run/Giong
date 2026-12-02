@@ -21,6 +21,11 @@ use crate::row::{Column, ResultSet, Row, RowsBuilder};
 use crate::store::Store;
 use crate::types::{ToSql, Type};
 
+#[cfg(feature = "copy")]
+mod copy;
+#[cfg(feature = "copy")]
+pub use copy::{CopyIn, CopyOut};
+
 /// A connection to a PostgreSQL server.
 ///
 /// Every method takes `&self`, so tasks can share a client (through an `Rc`)
@@ -141,6 +146,16 @@ struct Conn {
     /// `None` on other connections, which throw them away.
     #[cfg(feature = "listen")]
     inbox: RefCell<Option<crate::listen::Inbox>>,
+    /// A `CopyIn` waiting for the writer to take `out`, full of its data.
+    #[cfg(feature = "copy")]
+    copy_room: Cell<Option<Waker>>,
+    /// A `CopyOut` holds as much received data as it may: the reader stops
+    /// taking messages apart until its owner takes some.
+    #[cfg(feature = "copy")]
+    copy_paused: Cell<bool>,
+    /// The reader, waiting while `copy_paused`.
+    #[cfg(feature = "copy")]
+    copy_reader: Cell<Option<Waker>>,
 }
 
 /// Where a [`Transaction`] stands, as the client sees it.
@@ -282,6 +297,10 @@ enum Kind {
         stmt: Rc<Statement>,
     },
     Simple,
+    /// A `COPY ... FROM STDIN` or `COPY ... TO STDOUT`, sent as a simple
+    /// query (the `copy` feature).
+    #[cfg(feature = "copy")]
+    Copy(Rc<copy::CopyState>),
 }
 
 /// The tasks waiting for a request's answer: almost always one, which is
@@ -502,6 +521,12 @@ impl Client {
             tx: Cell::new(Tx::None),
             #[cfg(feature = "listen")]
             inbox: RefCell::new(None),
+            #[cfg(feature = "copy")]
+            copy_room: Cell::new(None),
+            #[cfg(feature = "copy")]
+            copy_paused: Cell::new(false),
+            #[cfg(feature = "copy")]
+            copy_reader: Cell::new(None),
             state: RefCell::new(State {
                 out: Vec::new(),
                 writer: None,
@@ -1241,6 +1266,8 @@ impl Conn {
         self.wake_idle();
         #[cfg(feature = "listen")]
         self.wake_inbox();
+        #[cfg(feature = "copy")]
+        self.wake_copy();
         self.stream.shutdown(Shutdown::Both);
     }
 
@@ -1255,6 +1282,10 @@ impl Conn {
     fn process(&self, buf: &mut ReadBuf) -> Result<(), Error> {
         let limit = self.config.max_result_size.max(1 << 20);
         while let Some((tag, len)) = buf.peek()? {
+            #[cfg(feature = "copy")]
+            if self.copy_paused.get() {
+                return Ok(());
+            }
             if len > limit {
                 match tag {
                     // One row larger than the limit: skip it as it arrives,
@@ -1263,11 +1294,14 @@ impl Conn {
                     // A notice or a notification (nobody reads them), or
                     // COPY TO STDOUT output (thrown away, and the statement
                     // fails anyway).
-                    b'N' | b'A' | b'd' =>
-                    {
+                    b'N' | b'A' | b'd' => {
                         #[cfg(feature = "listen")]
                         if tag == b'A' {
                             self.lost_notification();
+                        }
+                        #[cfg(feature = "copy")]
+                        if tag == b'd' {
+                            self.copy_too_large(len)?;
                         }
                     }
                     // The statement's error: it fails with this one instead,
@@ -1406,7 +1440,8 @@ impl Conn {
                     inner.error = Some(self.db_error(fields, true)?);
                 }
             }
-            Backend::CopyOutResponse | Backend::CopyData | Backend::CopyDone => {
+            #[cfg(not(feature = "copy"))]
+            Backend::CopyOutResponse(_) | Backend::CopyData(_) | Backend::CopyDone => {
                 if inner.error.is_none() {
                     inner.error = Some(Error::conversion(
                         "COPY ... TO STDOUT is not supported by giong-postgres yet; the output \
@@ -1414,12 +1449,19 @@ impl Conn {
                     ));
                 }
             }
-            Backend::CopyInResponse | Backend::CopyBothResponse => {
+            #[cfg(not(feature = "copy"))]
+            Backend::CopyInResponse(_) | Backend::CopyBothResponse => {
                 return Err(Error::closed(
                     "the statement started COPY FROM STDIN or replication, which giong-postgres \
                      does not support yet; the connection was closed",
                 ));
             }
+            #[cfg(feature = "copy")]
+            msg @ (Backend::CopyInResponse(_)
+            | Backend::CopyOutResponse(_)
+            | Backend::CopyData(_)
+            | Backend::CopyDone
+            | Backend::CopyBothResponse) => return self.copy_message(&slot, &mut inner, msg),
             Backend::ReadyForQuery(status) => {
                 // A statement sent on a shared connection opened a
                 // transaction (or left a failed one): the statements other
@@ -1646,6 +1688,11 @@ impl Conn {
                 Some(e) => Err(e),
                 None => Ok(Response::Done(inner.tag.take())),
             },
+            #[cfg(feature = "copy")]
+            Kind::Copy(_) => match error {
+                Some(e) => Err(e),
+                None => Ok(Response::Done(inner.tag.take())),
+            },
         };
         inner.outcome = Some(outcome);
         inner.wakers.wake_all();
@@ -1796,6 +1843,11 @@ async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
         if let Err(e) = conn.process(&mut buf) {
             break e;
         }
+        #[cfg(feature = "copy")]
+        if conn.copy_paused.get() {
+            conn.copy_wait_for_room().await;
+            continue;
+        }
         match conn.stream.read_into(&mut buf).await {
             Ok(0) => {
                 let closing = conn.state.borrow().closing;
@@ -1823,6 +1875,12 @@ async fn write_loop(conn: Rc<Conn>) {
             if !st.out.is_empty() {
                 // What is written cannot grow: a batch ends here.
                 st.batch = None;
+                #[cfg(feature = "copy")]
+                if let Some(w) = conn.copy_room.take() {
+                    // `out` is empty again: a `CopyIn` fills it while this
+                    // is written.
+                    w.wake();
+                }
                 return Poll::Ready(Some(std::mem::replace(
                     &mut st.out,
                     std::mem::take(&mut spare),

@@ -299,6 +299,71 @@ fn the_session_seed_is_a_conversation_that_works() {
     assert_eq!(split_answers(&join_answers(&answers)), answers);
 }
 
+/// What a real server answers to [`session`] with the `COPY` flag: the
+/// three statements every session runs, then the two copies.
+#[cfg(feature = "copy")]
+fn copy_seed() -> (u8, Vec<Vec<u8>>) {
+    let (_, seed) = session_seed();
+    let mut answers = vec![
+        seed[0].clone(),
+        seed[1].clone(),
+        seed[2].clone(),
+        seed[4].clone(),
+        seed[5].clone(),
+    ];
+    // `COPY t FROM STDIN`: one text column; then its `CopyDone`.
+    answers.push(message(b'G', &[0, 0, 1, 0, 0]));
+    answers.push([done("COPY 80"), ready(b'I')].concat());
+    // `COPY t TO STDOUT`.
+    answers.push(
+        [
+            message(b'H', &[0, 0, 1, 0, 0]),
+            message(b'd', b"1\n"),
+            message(b'd', b"2\n"),
+            message(b'c', b""),
+            done("COPY 2"),
+            ready(b'I'),
+        ]
+        .concat(),
+    );
+    (flags::COPY, answers)
+}
+
+#[cfg(feature = "copy")]
+#[test]
+fn the_copy_seed_is_a_conversation_that_works() {
+    let (flags, answers) = copy_seed();
+    let patience = std::time::Duration::from_secs(4);
+    let outcomes = giong::block_on(session_with(flags, answers.clone(), patience));
+    assert_eq!(outcomes.len(), 4, "{outcomes:?}");
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    // Dropped: the server answers the `CopyFail` with an error.
+    let mut dropped = answers.clone();
+    dropped[6] = [
+        message(b'E', b"SERROR\0C57014\0MCOPY from stdin failed\0\0"),
+        ready(b'I'),
+    ]
+    .concat();
+    let outcomes = giong::block_on(session_with(flags | flags::COPY_DROPPED, dropped, patience));
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+}
+
+#[cfg(feature = "copy")]
+#[test]
+fn copies_settle_whatever_the_server_answers() {
+    let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+    let (seed_flags, answers) = copy_seed();
+    let seed = join_answers(&answers);
+    giong::block_on(async {
+        for _ in 0..300 {
+            let mut input = seed.clone();
+            mutate(&mut rng, &mut input);
+            let flags = seed_flags | (rng.next() as u8 & !flags::COPY);
+            session(flags, split_answers(&input)).await;
+        }
+    });
+}
+
 #[test]
 fn a_connection_settles_every_statement_whatever_the_server_answers() {
     let mut rng = Rng(0xA076_1D64_78BD_642F);

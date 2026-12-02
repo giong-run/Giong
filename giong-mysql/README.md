@@ -4,8 +4,8 @@ A MySQL and MariaDB client and connection pool for the [giong](../README.md) run
 
 ```toml
 [dependencies]
-giong = "1.6.7"
-giong-mysql = "1.6.7"
+giong = "1.6.8"
+giong-mysql = "1.6.8"
 ```
 
 ```rust,no_run

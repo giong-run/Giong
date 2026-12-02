@@ -364,8 +364,7 @@ impl Ring {
 /// The layout of the kernel's `struct io_uring_buf`, one entry of a buffer
 /// ring, for writing an entry field by field through raw pointers. `resv` of
 /// entry 0 is the ring's tail, which the kernel reads at any time, so a
-/// reference to an entry (which `io_uring::types::BufRingEntry`'s setters
-/// take) would claim memory the kernel shares.
+/// reference to an entry would claim memory the kernel shares.
 #[repr(C)]
 struct RawEntry {
     addr: u64,
@@ -374,10 +373,7 @@ struct RawEntry {
     resv: u16,
 }
 
-#[cfg(target_os = "linux")]
-const _: () = assert!(
-    std::mem::size_of::<RawEntry>() == std::mem::size_of::<io_uring::types::BufRingEntry>()
-);
+const _: () = assert!(std::mem::size_of::<RawEntry>() == 16);
 
 /// What the pool knows about one of its buffers.
 struct Slot {
