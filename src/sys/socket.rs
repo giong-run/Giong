@@ -1046,6 +1046,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot read SO_TYPE")]
     fn a_socket_binds_listens_and_reports_its_address() {
         let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
         sock.set_reuse_address(true).unwrap();
@@ -1091,6 +1092,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot set SO_BROADCAST or the buffer sizes")]
     fn buffer_sizes_and_broadcast() {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         sock.set_broadcast(true).unwrap();
