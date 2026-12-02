@@ -8,6 +8,16 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Security floors and Postgres COPY. giong-quic and giong-tls no longer accept dependency
+versions that have published security fixes: quinn-proto 0.11.19 (a single `MAX_STREAM_DATA`
+frame could make a server open up to 2^40 streams), rustls 0.23.46, rustls-webpki 0.103.16 and
+webpki-roots 1.0.10. A fresh `Cargo.lock` already picked these; the floors stop an older lock
+from keeping the vulnerable ones. giong-postgres adds `COPY ... FROM STDIN` and
+`COPY ... TO STDOUT` behind the new `copy` feature, which is off by default. Data streams through
+with at most 256 KiB held each way: loading a 1000 MiB file used 0.49 s of client CPU and
+4.5 MiB peak RSS (Bun 1.4.4: 1.05 s and 36.3 MiB), and ran 3.3x faster than batched `INSERT`.
+Methods are added behind a feature that is off by default; no API is removed or changed.
+
 ## [1.6.7] - 2026-12-02
 
 Timers and pinned workers. A timer further away than the timer wheel's range (795 days),
