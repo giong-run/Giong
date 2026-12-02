@@ -283,8 +283,28 @@ Done on the branch:
   - ACKs ride only on packets sent after something ack-eliciting arrived
     (or when one is due), not on every packet: 31 MiB in memory went from
     436.4M to 412.9M instructions (callgrind, -5.4%; quinn-proto 557.2M).
+  - Connection IDs (RFC 9000, 5.1): `cids_wanted` and `add_cid` issue
+    spare IDs (NEW_CONNECTION_ID, up to the peer's
+    `active_connection_id_limit` or 8); packets to any of them are ours;
+    the peer's are kept up to `Config::active_cid_limit` (4), and a raised
+    retire_prior_to moves us to its lowest remaining ID and retires the
+    rest (RETIRE_CONNECTION_ID); a peer retiring ours gives
+    `Event::CidRetired` for the endpoint to forget it. Sequence numbers
+    reused for another ID or token, IDs past the limit, a retirement of
+    an ID never issued or of the one the packet came to all close the
+    connection.
+  - Stateless reset (RFC 9000, 10.3): `token::ResetKey` derives each
+    ID's token (HMAC-SHA256), so an endpoint that forgot a connection
+    can still answer for it (`packet::write_stateless_reset`); a short
+    packet nothing could be read from that ends in the token of the
+    peer's ID we use closes the connection (`Closed::Reset`), compared in
+    constant time. Checked in memory, by quinn-proto's reset after its
+    endpoint forgot our client, by quinn-proto's client taking our
+    server's reset, and by the `conn` fuzz target forging resets with
+    the ends' key.
 
-Next, in order: migration (the rest of milestone 5); the native endpoint
+Next, in order: path validation and migration (the rest of milestone
+5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.

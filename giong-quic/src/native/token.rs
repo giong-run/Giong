@@ -93,6 +93,44 @@ impl TokenKey {
     }
 }
 
+/// Makes the stateless reset token of each connection ID (RFC 9000,
+/// 10.3): HMAC-SHA256 of the ID under a key only the servers behind one
+/// address share, so any of them can reset a connection it does not know.
+pub struct ResetKey {
+    key: ring::hmac::Key,
+}
+
+impl std::fmt::Debug for ResetKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResetKey")
+    }
+}
+
+impl ResetKey {
+    pub fn new(secret: &[u8; 32]) -> ResetKey {
+        ResetKey {
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret),
+        }
+    }
+
+    /// A random key, for one server process.
+    pub fn random() -> ResetKey {
+        let mut secret = [0; 32];
+        SystemRandom::new()
+            .fill(&mut secret)
+            .expect("the system's random source");
+        ResetKey::new(&secret)
+    }
+
+    /// The token of `cid`.
+    pub fn token(&self, cid: &[u8]) -> [u8; 16] {
+        let tag = ring::hmac::sign(&self.key, cid);
+        let mut out = [0; 16];
+        out.copy_from_slice(&tag.as_ref()[..16]);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +161,13 @@ mod tests {
         }
         // Two tokens for the same client differ (random nonces).
         assert_ne!(t, key.retry_token(&peer, &odcid, 1000));
+    }
+
+    #[test]
+    fn reset_tokens_depend_on_the_id_and_the_key() {
+        let key = ResetKey::new(&[3; 32]);
+        assert_eq!(key.token(&[1; 8]), ResetKey::new(&[3; 32]).token(&[1; 8]));
+        assert_ne!(key.token(&[1; 8]), key.token(&[2; 8]));
+        assert_ne!(key.token(&[1; 8]), ResetKey::random().token(&[1; 8]));
     }
 }

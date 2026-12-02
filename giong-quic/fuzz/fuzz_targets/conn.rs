@@ -3,8 +3,9 @@
 //! duplicated, corrupted or made up, frames of the fuzzer's choosing handed
 //! in as if they came in authenticated packets (`Connection::fuzz_frames`,
 //! past the AEAD a fuzzer cannot forge), the clock moved, and the
-//! application opening, writing, reading, resetting, stopping and closing.
-//! Never panic, never loop, and never send a datagram larger than allowed.
+//! application opening, writing, reading, resetting, stopping and closing,
+//! updating keys, sending datagrams and issuing connection IDs, and
+//! stateless resets forged with the ends' own reset key. Never panic, never loop, and never send a datagram larger than allowed.
 //!
 //! The first byte is the mode: bit 0, the handshake completes cleanly
 //! before the fuzzer's operations (else they start from the client's first
@@ -23,9 +24,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use giong_quic::native::cid::ConnectionId;
 use giong_quic::native::conn::{Closed, Config, Connection, Event};
+use giong_quic::native::packet;
 use giong_quic::native::recovery::EcnCodepoint;
 use giong_quic::native::space::SpaceId;
 use giong_quic::native::stream::{Dir, StreamId};
+use giong_quic::native::token::ResetKey;
 use giong_quic::rustls;
 use libfuzzer_sys::fuzz_target;
 
@@ -33,6 +36,9 @@ use libfuzzer_sys::fuzz_target;
 /// this target only (the key protects nothing).
 const CERT: &[u8] = include_bytes!("../certs/localhost.der");
 const KEY: &[u8] = include_bytes!("../certs/localhost.key.der");
+
+/// The secret both ends derive their stateless reset tokens from.
+const RESET_SECRET: [u8; 32] = [0x5e; 32];
 
 /// At most this many datagrams wait in each direction.
 const QUEUE: usize = 256;
@@ -75,6 +81,8 @@ fn config() -> Config {
         key_update_after: Some(40),
         datagram_frame_size: Some(1200),
         datagram_buffer: 8 * 1024,
+        // Fixed, so that the network can forge stateless resets.
+        reset_key: Some(Arc::new(ResetKey::new(&RESET_SECRET))),
         ..Config::default()
     }
 }
@@ -171,7 +179,7 @@ impl Net {
         let op = ops.byte();
         let pick = usize::from(ops.byte());
         let id = (!e.streams.is_empty()).then(|| e.streams[pick % e.streams.len()]);
-        match op % 10 {
+        match op % 12 {
             0 => {
                 let dir = if pick & 1 == 0 { Dir::Bi } else { Dir::Uni };
                 if let Some(id) = e.c.open(dir) {
@@ -214,10 +222,22 @@ impl Net {
             8 => {
                 let _ = e.c.initiate_key_update(self.now);
             }
-            _ => {
+            9 => {
                 let n = usize::from(ops.u16() % 1500);
                 let _ = e.c.send_datagram(Bytes::from(vec![op; n]));
                 while e.c.recv_datagram().is_some() {}
+            }
+            10 => {
+                // A spare ID, sometimes one it already has, or of the
+                // wrong length.
+                if e.c.cids_wanted() > 0 || pick & 0x80 != 0 {
+                    let len = if pick & 0x40 != 0 { 4 } else { 8 };
+                    let _ =
+                        e.c.add_cid(ConnectionId::new(&[pick as u8; 8][..len]).unwrap());
+                }
+            }
+            _ => {
+                let _ = e.c.local_cids().count();
             }
         }
         while e.c.poll_event().is_some() {}
@@ -327,6 +347,25 @@ impl Net {
                     let n = usize::from(ops.byte()) * 4;
                     let payload = ops.bytes(n).to_vec();
                     self.ends[i].c.fuzz_frames(self.now, space, pn, &payload);
+                }
+                104..=107 => {
+                    // A stateless reset from the other end's side, for one
+                    // of its IDs (only the one in use may count) or for
+                    // none.
+                    let other = &self.ends[1 - i].c;
+                    let ids: Vec<ConnectionId> = other.local_cids().copied().collect();
+                    let pick = usize::from(ops.byte());
+                    let token = match ids.get(pick % (ids.len() + 1)) {
+                        Some(id) => ResetKey::new(&RESET_SECRET).token(id),
+                        None => [pick as u8; 16],
+                    };
+                    let len = packet::MIN_STATELESS_RESET + usize::from(ops.byte() % 48);
+                    let mut random = ops.bytes(len - 16).to_vec();
+                    random.resize(len - 16, 0x40);
+                    let mut d = vec![0; len];
+                    if let Some(n) = packet::write_stateless_reset(&mut d, len, &token, &random) {
+                        self.ends[i].c.handle(self.now, &mut d[..n]);
+                    }
                 }
                 96..=103 => {
                     let ms = u64::from(ops.byte()) * u64::from(ops.byte() % 64 + 1);

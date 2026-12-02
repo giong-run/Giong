@@ -8,7 +8,8 @@
 //! recovery and congestion control (RFC 9002, `super::recovery`): lost
 //! frames go again with current values, probe timeouts, CUBIC or NewReno,
 //! pacing, path MTU discovery, ECN; then our own key updates, Retry,
-//! version negotiation and 0-RTT. Migration (milestone 5) comes next.
+//! version negotiation and 0-RTT; DATAGRAM frames, spare connection IDs and
+//! stateless resets. Migration (the rest of milestone 5) comes next.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
@@ -70,6 +71,13 @@ pub struct Config {
     /// Bytes of datagrams kept for the application to read, and to send;
     /// past it the oldest go.
     pub datagram_buffer: usize,
+    /// The peer's connection IDs we keep at once (active_connection_id_limit,
+    /// at least 2).
+    pub active_cid_limit: u64,
+    /// Makes the stateless reset token of each of our connection IDs (a
+    /// server's, shared by the servers behind its address); without it
+    /// the tokens are random and nobody else can reset the connection.
+    pub reset_key: Option<Arc<super::token::ResetKey>>,
 }
 
 impl Default for Config {
@@ -89,6 +97,8 @@ impl Default for Config {
             key_update_after: None,
             datagram_frame_size: None,
             datagram_buffer: 1 << 20,
+            active_cid_limit: 4,
+            reset_key: None,
         }
     }
 }
@@ -122,6 +132,9 @@ pub enum Closed {
     /// The server speaks none of our versions; it listed these (RFC 9000,
     /// 6.2).
     VersionMismatch(Vec<u32>),
+    /// The peer no longer knows the connection: a stateless reset (RFC
+    /// 9000, 10.3).
+    Reset,
 }
 
 /// What happened, for the endpoint and the application.
@@ -140,6 +153,10 @@ pub enum Event {
     /// Datagrams arrived while none were waiting to be read
     /// ([`Connection::recv_datagram`]).
     Datagrams,
+    /// The peer retired one of our connection IDs: packets to it will not
+    /// come again (the endpoint stops routing it, and may hand the
+    /// connection a new one, [`Connection::cids_wanted`]).
+    CidRetired(ConnectionId),
     /// Client: the server refused the early data. Every stream opened
     /// before the handshake ended is gone, stream numbers start again, and
     /// what was written on them has to be written again (RFC 9000, 7.4.1).
@@ -177,6 +194,10 @@ enum Retx {
     StopSending(StreamId, u64),
     /// A path MTU probe of this size.
     MtuProbe(usize),
+    /// NEW_CONNECTION_ID of our ID with this sequence number.
+    NewCid(u64),
+    /// RETIRE_CONNECTION_ID of the peer's ID with this sequence number.
+    RetireCid(u64),
 }
 
 #[derive(Debug)]
@@ -282,6 +303,20 @@ pub struct Connection {
     pub(crate) datagrams_dropped: u64,
     local_cid: ConnectionId,
     remote_cid: ConnectionId,
+    /// Our connection IDs by sequence number (0 is `local_cid`), the next
+    /// number, and those to announce (RFC 9000, 5.1).
+    local_cids: BTreeMap<u64, (ConnectionId, [u8; 16])>,
+    next_local_seq: u64,
+    new_cids_due: Vec<u64>,
+    /// The peer's connection IDs by sequence number, with their stateless
+    /// reset tokens; the one we send to, the peer's retire_prior_to, and
+    /// those to retire.
+    remote_cids: BTreeMap<u64, (ConnectionId, Option<[u8; 16]>)>,
+    remote_seq: u64,
+    retire_prior_to: u64,
+    retires_due: Vec<u64>,
+    /// The Destination Connection ID of the packet being handled.
+    rx_dcid: ConnectionId,
     /// The Destination Connection ID of the client's first Initial.
     original_dcid: ConnectionId,
     /// A client takes the server's Source Connection ID once.
@@ -313,6 +348,9 @@ pub struct Connection {
     /// times what it received until the client's address is validated.
     validated: bool,
     bytes_in: u64,
+    /// Packets authenticated so far: a short packet that did not add one
+    /// may be a stateless reset.
+    opened: u64,
     bytes_out: u64,
     idle_deadline: Instant,
     drain_deadline: Option<Instant>,
@@ -360,6 +398,34 @@ fn sidx(s: SpaceId) -> usize {
 
 const SPACES: [SpaceId; 3] = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
 
+/// Our connection IDs the peer holds at most, whatever its limit.
+const MAX_LOCAL_CIDS: u64 = 8;
+/// RETIRE_CONNECTION_ID frames waiting to go out before a peer that keeps
+/// retiring its IDs is refused (RFC 9000, 5.1.2).
+const MAX_RETIRES_DUE: usize = 64;
+
+/// The stateless reset token of our connection ID `cid`: from the reset
+/// key when there is one, random otherwise.
+fn reset_token(config: &Config, cid: &[u8]) -> [u8; 16] {
+    match &config.reset_key {
+        Some(k) => k.token(cid),
+        None => {
+            use ring::rand::SecureRandom;
+            let mut t = [0; 16];
+            ring::rand::SystemRandom::new()
+                .fill(&mut t)
+                .expect("the system's random source");
+            t
+        }
+    }
+}
+
+/// Equality that takes as long whatever the bytes (RFC 9000, 10.3: a
+/// token compared faster when more of it matches leaks it).
+fn same_token(a: &[u8; 16], b: &[u8]) -> bool {
+    b.len() == 16 && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn initial_keys(dcid: &[u8], side: rustls::Side) -> Keys {
     let suite = rustls::crypto::ring::default_provider()
         .cipher_suites
@@ -394,7 +460,7 @@ impl Connection {
             initial_max_streams_bidi: config.max_streams_bidi,
             initial_max_streams_uni: config.max_streams_uni,
             max_udp_payload_size: 65_527,
-            active_connection_id_limit: 2,
+            active_connection_id_limit: config.active_cid_limit.max(2),
             ack_delay_exponent: 3,
             max_ack_delay: config.ack.max_delay.as_millis() as u64,
             max_datagram_frame_size: config.datagram_frame_size,
@@ -418,6 +484,10 @@ impl Connection {
             Initiator::Server => rustls::Side::Server,
         };
         let initial = initial_keys(&original_dcid, rustls_side);
+        // A server's first token went out in its transport parameters.
+        let first_token = local_params
+            .stateless_reset_token
+            .unwrap_or_else(|| reset_token(&config, &local_cid));
         Connection {
             side,
             version: packet::V1,
@@ -454,6 +524,14 @@ impl Connection {
             remembered: None,
             local_cid,
             remote_cid,
+            local_cids: BTreeMap::from([(0, (local_cid, first_token))]),
+            next_local_seq: 1,
+            new_cids_due: Vec::new(),
+            remote_cids: BTreeMap::new(),
+            remote_seq: 0,
+            retire_prior_to: 0,
+            retires_due: Vec::new(),
+            rx_dcid: local_cid,
             original_dcid,
             remote_cid_set: false,
             retry_token: Vec::new(),
@@ -476,6 +554,7 @@ impl Connection {
             close_sent: false,
             validated: side == Initiator::Client,
             bytes_in: 0,
+            opened: 0,
             bytes_out: 0,
             idle_deadline: now + config.idle_timeout,
             drain_deadline: None,
@@ -611,6 +690,7 @@ impl Connection {
     ) -> Result<Connection, TransportError> {
         let mut params = Self::local_params(&config, &local_cid);
         params.original_dcid = Some(client_dcid);
+        params.stateless_reset_token = Some(reset_token(&config, &local_cid));
         let hs = Handshake::server(tls, rq::Version::V1, &params)?;
         let mut c = Self::new(
             Initiator::Server,
@@ -642,6 +722,7 @@ impl Connection {
         let mut params = Self::local_params(&config, &local_cid);
         params.original_dcid = Some(original_dcid);
         params.retry_scid = Some(client_dcid);
+        params.stateless_reset_token = Some(reset_token(&config, &local_cid));
         let hs = Handshake::server(tls, rq::Version::V1, &params)?;
         let mut c = Self::new(
             Initiator::Server,
@@ -781,15 +862,30 @@ impl Connection {
             self.close_sent = false;
         }
         self.bytes_in += datagram.len() as u64;
+        // A stateless reset looks like a short packet that ends in the
+        // token (RFC 9000, 10.3.1); decryption overwrites the tail, so it
+        // is kept first.
+        let tail = self.reset_tail(datagram);
         let mut at = 0;
         while at < datagram.len() {
             let rest = &mut datagram[at..];
             let Some(p) = Self::parse(rest, self.local_cid.len()) else {
+                if at == 0 {
+                    self.check_reset(now, tail);
+                }
                 return;
             };
             let len = p.len;
+            let opened = self.opened;
             if let Err(e) = self.handle_packet(now, rest, &p) {
                 self.fail(e);
+                return;
+            }
+            if p.kind == Kind::Short {
+                // The datagram's last packet.
+                if self.opened == opened {
+                    self.check_reset(now, tail);
+                }
                 return;
             }
             if len == 0 {
@@ -821,6 +917,177 @@ impl Connection {
         if let Err(e) = self.handle_payload(now, space, kind, pn, payload) {
             self.fail(e);
         }
+    }
+
+    /// The last 16 bytes of `datagram` if it could be a stateless reset
+    /// from the peer: long enough, a short header, and a token to compare
+    /// with.
+    fn reset_tail(&self, datagram: &[u8]) -> Option<[u8; 16]> {
+        if datagram.len() < packet::MIN_STATELESS_RESET || datagram[0] & 0x80 != 0 {
+            return None;
+        }
+        self.remote_cids.get(&self.remote_seq)?.1?;
+        datagram[datagram.len() - 16..].try_into().ok()
+    }
+
+    /// Closes the connection if `tail`, from a datagram nothing could be
+    /// read from, is the reset token of the connection ID we send to
+    /// (RFC 9000, 10.3.1). Only that ID's: the others are not in use.
+    fn check_reset(&mut self, now: Instant, tail: Option<[u8; 16]>) {
+        let (Some(tail), Some((_, Some(token)))) = (tail, self.remote_cids.get(&self.remote_seq))
+        else {
+            return;
+        };
+        if !same_token(token, &tail) {
+            return;
+        }
+        self.events.push_back(Event::Closed(Closed::Reset));
+        self.state = State::Draining;
+        self.drain_deadline = Some(now + self.drain_time());
+    }
+
+    /// A NEW_CONNECTION_ID frame (RFC 9000, 19.15 and 5.1.2).
+    fn on_new_cid(
+        &mut self,
+        t: u64,
+        seq: u64,
+        retire_prior_to: u64,
+        cid: &[u8],
+        token: &[u8; 16],
+    ) -> Result<(), TransportError> {
+        let violation =
+            |reason: &'static str| TransportError::new(code::PROTOCOL_VIOLATION, t, reason);
+        if self.remote_cid.is_empty() {
+            return Err(violation(
+                "NEW_CONNECTION_ID with a zero-length connection ID",
+            ));
+        }
+        let Some(cid) = ConnectionId::new(cid) else {
+            return Err(violation("bad connection ID"));
+        };
+        if self.remote_cids.is_empty() {
+            self.remote_cids.insert(0, (self.remote_cid, None));
+        }
+        match self.remote_cids.get(&seq) {
+            Some((c, tok)) => {
+                if *c != cid || tok.is_some_and(|x| x != *token) {
+                    return Err(violation("a connection ID sequence number reused"));
+                }
+            }
+            None if seq < self.retire_prior_to => {
+                // Retired before it arrived.
+                if !self.retires_due.contains(&seq) {
+                    self.retires_due.push(seq);
+                }
+            }
+            None => {
+                if self.remote_cids.values().any(|(c, _)| *c == cid) {
+                    return Err(violation("a connection ID issued twice"));
+                }
+                self.remote_cids.insert(seq, (cid, Some(*token)));
+            }
+        }
+        if retire_prior_to > self.retire_prior_to {
+            self.retire_prior_to = retire_prior_to;
+            while let Some((&s, _)) = self.remote_cids.first_key_value() {
+                if s >= retire_prior_to {
+                    break;
+                }
+                self.remote_cids.remove(&s);
+                self.retires_due.push(s);
+            }
+            if self.remote_seq < retire_prior_to {
+                // The frame's own ID is at least retire_prior_to, so one
+                // is left.
+                if let Some((&s, &(c, _))) = self.remote_cids.first_key_value() {
+                    self.remote_seq = s;
+                    self.remote_cid = c;
+                }
+            }
+        }
+        if self.remote_cids.len() as u64 > self.local_params.active_connection_id_limit
+            || self.retires_due.len() > MAX_RETIRES_DUE
+        {
+            return Err(TransportError::new(
+                code::CONNECTION_ID_LIMIT_ERROR,
+                t,
+                "more connection IDs than active_connection_id_limit",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A RETIRE_CONNECTION_ID frame (RFC 9000, 19.16).
+    fn on_retire_cid(&mut self, t: u64, seq: u64) -> Result<(), TransportError> {
+        let violation =
+            |reason: &'static str| TransportError::new(code::PROTOCOL_VIOLATION, t, reason);
+        if self.local_cid.is_empty() {
+            return Err(violation(
+                "RETIRE_CONNECTION_ID with a zero-length connection ID",
+            ));
+        }
+        if seq >= self.next_local_seq {
+            return Err(violation("RETIRE_CONNECTION_ID for an ID never issued"));
+        }
+        let Some(&(cid, _)) = self.local_cids.get(&seq) else {
+            // Retired already.
+            return Ok(());
+        };
+        if cid == self.rx_dcid {
+            return Err(violation("RETIRE_CONNECTION_ID for the ID it came to"));
+        }
+        self.local_cids.remove(&seq);
+        self.new_cids_due.retain(|&s| s != seq);
+        if cid == self.local_cid {
+            if let Some((_, &(c, _))) = self.local_cids.first_key_value() {
+                self.local_cid = c;
+            }
+        }
+        self.events.push_back(Event::CidRetired(cid));
+        Ok(())
+    }
+
+    /// How many more connection IDs the peer takes: [`Connection::add_cid`]
+    /// that many (RFC 9000, 5.1.1). None with zero-length IDs or before
+    /// the peer's transport parameters.
+    pub fn cids_wanted(&self) -> usize {
+        if self.local_cid.is_empty() || self.state != State::Established {
+            return 0;
+        }
+        let Some(p) = &self.peer_params else {
+            return 0;
+        };
+        let limit = p.active_connection_id_limit.min(MAX_LOCAL_CIDS) as usize;
+        limit.saturating_sub(self.local_cids.len())
+    }
+
+    /// Issues `cid` to the peer in a NEW_CONNECTION_ID frame, so that the
+    /// peer may address us by it too. It must be as long as the others and
+    /// new; returns whether it was taken.
+    pub fn add_cid(&mut self, cid: ConnectionId) -> bool {
+        if cid.len() != self.local_cid.len()
+            || cid.is_empty()
+            || self.local_cids.values().any(|(c, _)| *c == cid)
+        {
+            return false;
+        }
+        let seq = self.next_local_seq;
+        self.next_local_seq += 1;
+        let token = reset_token(&self.config, &cid);
+        self.local_cids.insert(seq, (cid, token));
+        self.new_cids_due.push(seq);
+        true
+    }
+
+    /// The peer's connection IDs we hold.
+    #[cfg(test)]
+    pub(crate) fn remote_cid_count(&self) -> usize {
+        self.remote_cids.len()
+    }
+
+    /// The connection IDs the peer may address us by.
+    pub fn local_cids(&self) -> impl Iterator<Item = &ConnectionId> {
+        self.local_cids.values().map(|(c, _)| c)
     }
 
     fn parse(buf: &[u8], cid_len: usize) -> Option<Parsed> {
@@ -860,6 +1127,7 @@ impl Connection {
             && !(self.side == Initiator::Server
                 && (space == SpaceId::Initial || zero)
                 && p.dcid == self.original_dcid)
+            && !(p.kind == Kind::Short && self.local_cids.values().any(|(c, _)| *c == p.dcid))
         {
             return Ok(());
         }
@@ -938,6 +1206,8 @@ impl Connection {
             return Ok(());
         };
         let pn = u.pn;
+        self.opened += 1;
+        self.rx_dcid = p.dcid;
         if update {
             self.update_keys(now);
         }
@@ -1162,9 +1432,13 @@ impl Connection {
             Frame::DataBlocked(_)
             | Frame::StreamDataBlocked { .. }
             | Frame::StreamsBlocked { .. } => {}
-            Frame::NewConnectionId { .. } | Frame::RetireConnectionId(_) => {
-                // Spare connection IDs: milestone 5 (migration).
-            }
+            Frame::NewConnectionId {
+                seq,
+                retire_prior_to,
+                cid,
+                reset_token,
+            } => self.on_new_cid(t, seq, retire_prior_to, cid, reset_token)?,
+            Frame::RetireConnectionId(seq) => self.on_retire_cid(t, seq)?,
             Frame::NewToken(_) => {
                 if self.side == Initiator::Server {
                     return Err(TransportError::new(
@@ -1248,6 +1522,7 @@ impl Connection {
             | Retx::ResetStream(..)
             | Retx::StopSending(..) => {}
             Retx::MtuProbe(size) => self.mtu.on_probe_acked(size),
+            Retx::NewCid(_) | Retx::RetireCid(_) => {}
         }
     }
 
@@ -1289,6 +1564,12 @@ impl Connection {
                 }
             }
             Retx::MtuProbe(size) => self.mtu.on_probe_lost(size),
+            Retx::NewCid(seq) => {
+                if self.local_cids.contains_key(&seq) {
+                    self.new_cids_due.push(seq);
+                }
+            }
+            Retx::RetireCid(seq) => self.retires_due.push(seq),
             Retx::StopSending(id, error) => {
                 let open = self
                     .streams
@@ -1562,6 +1843,13 @@ impl Connection {
             if p.retry_scid != self.retry_scid {
                 return Err(bad("retry_source_connection_id does not match the Retry"));
             }
+        }
+        if !self.remote_cid.is_empty() {
+            let token = match self.side {
+                Initiator::Client => p.stateless_reset_token,
+                Initiator::Server => None,
+            };
+            self.remote_cids.insert(0, (self.remote_cid, token));
         }
         self.mtu.set_peer_max(p.max_udp_payload_size);
         self.flow.on_max_data(p.initial_max_data);
@@ -2144,6 +2432,8 @@ impl Connection {
         }
         self.handshake_done_due
             || self.path_response.is_some()
+            || (self.keys[2].is_some()
+                && !(self.new_cids_due.is_empty() && self.retires_due.is_empty()))
             || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
             || self.flow.max_data_due
             || self.bidi.max_streams_due
@@ -2506,6 +2796,32 @@ impl Connection {
             }
             self.stops_due.pop();
             records.push(Retx::StopSending(id, error));
+        }
+        if self.keys[2].is_some() {
+            while let Some(&seq) = self.new_cids_due.last() {
+                let Some((cid, token)) = self.local_cids.get(&seq) else {
+                    self.new_cids_due.pop();
+                    continue;
+                };
+                let f = Frame::NewConnectionId {
+                    seq,
+                    retire_prior_to: 0,
+                    cid,
+                    reset_token: token,
+                };
+                if !put(&mut w, f) {
+                    break;
+                }
+                self.new_cids_due.pop();
+                records.push(Retx::NewCid(seq));
+            }
+            while let Some(&seq) = self.retires_due.last() {
+                if !put(&mut w, Frame::RetireConnectionId(seq)) {
+                    break;
+                }
+                self.retires_due.pop();
+                records.push(Retx::RetireCid(seq));
+            }
         }
         w
     }
@@ -3457,6 +3773,161 @@ mod tests {
         }
         assert_eq!(p.client.datagrams_dropped, 1);
         assert_eq!(p.client.datagrams_out.front().map(|d| d[0]), Some(1));
+    }
+
+    fn new_cid_frame<'a>(seq: u64, rpt: u64, cid: &'a [u8], token: &'a [u8; 16]) -> Frame<'a> {
+        Frame::NewConnectionId {
+            seq,
+            retire_prior_to: rpt,
+            cid,
+            reset_token: token,
+        }
+    }
+
+    #[test]
+    fn spare_connection_ids_go_out_and_retired_ones_come_back() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        // Our limit is 4 each way: the handshake's ID and three more.
+        assert_eq!(p.server.cids_wanted(), 3);
+        assert!(!p.server.add_cid(ConnectionId::new(&[3; 9]).unwrap()));
+        assert!(!p.server.add_cid(cid(2)));
+        for (s, c) in [(20, 30), (21, 31), (22, 32)] {
+            assert!(p.server.add_cid(cid(s)));
+            assert!(p.client.add_cid(cid(c)));
+        }
+        assert_eq!(p.server.cids_wanted(), 0);
+        p.run(|_, _| {});
+        assert_eq!(p.client.remote_cids.len(), 4);
+        assert_eq!(p.server.remote_cids.len(), 4);
+        // The server asks for everything below sequence number 2 back (as
+        // a NEW_CONNECTION_ID for 3 again, retire_prior_to raised): the
+        // client moves to the server's ID 2 and retires 0 and 1.
+        let (c3, t3) = p.client.remote_cids[&3];
+        p.client
+            .handle_frame(p.now, SpaceId::Data, new_cid_frame(3, 2, &c3, &t3.unwrap()))
+            .unwrap();
+        assert_eq!(p.client.remote_cid, cid(21));
+        p.run(|_, _| {});
+        let retired: Vec<_> = events(&mut p.server)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::CidRetired(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retired, [cid(20), cid(2)]);
+        assert_eq!(p.server.rx_dcid, cid(21));
+        assert_eq!(p.server.local_cids().count(), 2);
+        assert_eq!(p.server.state, State::Established);
+        assert_eq!(p.client.state, State::Established);
+        // Two more to fill the client's limit again.
+        assert_eq!(p.server.cids_wanted(), 2);
+        assert!(p.server.add_cid(cid(23)));
+        assert!(p.server.add_cid(cid(24)));
+        p.run(|_, _| {});
+        let seqs: Vec<u64> = p.client.remote_cids.keys().copied().collect();
+        assert_eq!(seqs, [2, 3, 4, 5]);
+        // A stream still echoes over the new IDs.
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"ping")));
+        assert!(p.client.finish(id));
+        p.run(|_, _| {});
+        let mut got = Vec::new();
+        p.server.read(id, |b| got.extend_from_slice(b)).unwrap();
+        assert_eq!(got, b"ping");
+    }
+
+    #[test]
+    fn connection_id_frames_that_break_the_rules_close_the_connection() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let now = p.now;
+        let c = &mut p.client;
+        let code_of = |r: Result<(), TransportError>| r.unwrap_err().code;
+        // Up to the limit of 4, then refused.
+        for seq in 1..4u8 {
+            c.handle_frame(
+                now,
+                SpaceId::Data,
+                new_cid_frame(seq.into(), 0, &[40 + seq; 8], &[seq; 16]),
+            )
+            .unwrap();
+        }
+        // The same frame again is fine; the same number for another ID is
+        // not.
+        c.handle_frame(now, SpaceId::Data, new_cid_frame(3, 0, &[43; 8], &[3; 16]))
+            .unwrap();
+        assert_eq!(
+            code_of(c.handle_frame(now, SpaceId::Data, new_cid_frame(3, 0, &[49; 8], &[3; 16]))),
+            code::PROTOCOL_VIOLATION
+        );
+        assert_eq!(
+            code_of(c.handle_frame(now, SpaceId::Data, new_cid_frame(3, 0, &[43; 8], &[9; 16]))),
+            code::PROTOCOL_VIOLATION
+        );
+        assert_eq!(
+            code_of(c.handle_frame(now, SpaceId::Data, new_cid_frame(4, 0, &[44; 8], &[4; 16]))),
+            code::CONNECTION_ID_LIMIT_ERROR
+        );
+        // Retiring through 4 makes room; an ID below retire_prior_to that
+        // arrives late goes straight back.
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let c = &mut p.client;
+        c.handle_frame(now, SpaceId::Data, new_cid_frame(5, 5, &[45; 8], &[5; 16]))
+            .unwrap();
+        assert_eq!(c.remote_cid, ConnectionId::new(&[45; 8]).unwrap());
+        assert_eq!(c.retires_due, [0]);
+        c.handle_frame(now, SpaceId::Data, new_cid_frame(2, 0, &[42; 8], &[2; 16]))
+            .unwrap();
+        assert_eq!(c.retires_due, [0, 2]);
+        assert_eq!(c.remote_cids.len(), 1);
+        // RETIRE_CONNECTION_ID for an ID never issued, or for the one the
+        // packet came to.
+        let s = &mut p.server;
+        assert_eq!(
+            code_of(s.handle_frame(now, SpaceId::Data, Frame::RetireConnectionId(1))),
+            code::PROTOCOL_VIOLATION
+        );
+        assert_eq!(s.rx_dcid, cid(2));
+        assert_eq!(
+            code_of(s.handle_frame(now, SpaceId::Data, Frame::RetireConnectionId(0))),
+            code::PROTOCOL_VIOLATION
+        );
+    }
+
+    #[test]
+    fn a_stateless_reset_closes_the_connection_and_nothing_else_does() {
+        let key = Arc::new(crate::native::token::ResetKey::random());
+        let config = Config {
+            reset_key: Some(key.clone()),
+            ..Config::default()
+        };
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        events(&mut p.client);
+        let token = key.token(&cid(2));
+        let random = [0x5a; 64];
+        let mut out = [0; 64];
+        // Too short, a long header, or the wrong token: ignored.
+        let mut bad = [0; 20];
+        bad[4..].copy_from_slice(&token);
+        bad[0] = 0x40;
+        p.client.handle(p.now, &mut bad);
+        let n = packet::write_stateless_reset(&mut out, 40, &token, &random).unwrap();
+        out[0] |= 0x80;
+        p.client.handle(p.now, &mut out[..n]);
+        let n = packet::write_stateless_reset(&mut out, 40, &[7; 16], &random).unwrap();
+        p.client.handle(p.now, &mut out[..n]);
+        assert!(events(&mut p.client).is_empty());
+        assert_eq!(p.client.state, State::Established);
+        // The server's: the client stops at once.
+        let n = packet::write_stateless_reset(&mut out, 40, &token, &random).unwrap();
+        p.client.handle(p.now, &mut out[..n]);
+        assert_eq!(events(&mut p.client), [Event::Closed(Closed::Reset)]);
+        assert_eq!(p.client.state, State::Draining);
+        assert!(p.client.poll_transmit(p.now, &mut out).is_none());
     }
 
     #[test]

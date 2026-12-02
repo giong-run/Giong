@@ -446,6 +446,31 @@ pub fn negotiated_versions(datagram: &[u8], h: &Header<'_>) -> Option<Vec<u32>> 
     )
 }
 
+/// The smallest stateless reset (RFC 9000, 10.3): it must look like a
+/// short-header packet with a 1-byte ID and a 4-byte packet number.
+pub const MIN_STATELESS_RESET: usize = 21;
+
+/// Writes a stateless reset (RFC 9000, 10.3) of `len` bytes (at least
+/// [`MIN_STATELESS_RESET`]) with `token` at its end and `random` bytes
+/// before it, and returns its length. Send it smaller than the packet
+/// that prompted it, so two endpoints cannot keep resetting each other.
+pub fn write_stateless_reset(
+    out: &mut [u8],
+    len: usize,
+    token: &[u8; 16],
+    random: &[u8],
+) -> Option<usize> {
+    if len < MIN_STATELESS_RESET || random.len() < len - 16 {
+        return None;
+    }
+    let out = out.get_mut(..len)?;
+    out[..len - 16].copy_from_slice(&random[..len - 16]);
+    // A short header: form bit 0, fixed bit 1.
+    out[0] = (out[0] & 0x3f) | 0x40;
+    out[len - 16..].copy_from_slice(token);
+    Some(len)
+}
+
 /// Writes a short (1-RTT) header into `out`: `(header_len, pn_offset)`.
 /// The spin bit and the reserved bits are zero.
 pub fn write_short(

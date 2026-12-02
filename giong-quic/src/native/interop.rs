@@ -11,11 +11,12 @@ use bytes::{Bytes, BytesMut};
 use quinn_proto as qp;
 
 use super::cid::ConnectionId;
-use super::conn::{Config, Connection, Event};
+use super::conn::{Closed, Config, Connection, Event};
 use super::packet;
 use super::recovery::EcnCodepoint;
 use super::stream::{Dir, StreamId};
 use super::tls::tests::configs;
+use super::token::ResetKey;
 
 const OURS: &str = "127.0.0.1:5544";
 
@@ -30,11 +31,15 @@ struct Quinn {
 
 impl Quinn {
     fn server(tls: &rustls::ServerConfig, seed: u8) -> Quinn {
+        Self::server_with(tls, seed, qp::EndpointConfig::default())
+    }
+
+    fn server_with(tls: &rustls::ServerConfig, seed: u8, config: qp::EndpointConfig) -> Quinn {
         let crypto = qp::crypto::rustls::QuicServerConfig::try_from(tls.clone()).unwrap();
         let server = qp::ServerConfig::with_crypto(Arc::new(crypto));
         Quinn {
             ep: qp::Endpoint::new(
-                Arc::new(qp::EndpointConfig::default()),
+                Arc::new(config),
                 Some(Arc::new(server)),
                 false,
                 Some([seed; 32]),
@@ -670,6 +675,103 @@ fn datagrams_go_both_ways_with_quinn() {
         .enumerate()
         .all(|(i, d)| d[..] == [i as u8; 900][..]));
     assert_eq!(ours.recv_datagram().as_deref(), Some(&b"from quinn"[..]));
+}
+
+/// Connection IDs both ways, and quinn's stateless reset closing our
+/// client once the quinn endpoint has forgotten the connection.
+#[test]
+fn our_client_takes_quinn_ids_and_its_stateless_reset() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    // IDs any endpoint with the same keys takes as its own (the default
+    // ones carry a per-endpoint hash).
+    let mut ec = qp::EndpointConfig::default();
+    ec.cid_generator(|| Box::new(qp::RandomConnectionIdGenerator::new(8)));
+    let mut quinn = Quinn::server_with(&sc, 41, ec);
+    let mut ours = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    // quinn fills our limit of 4.
+    assert_eq!(ours.remote_cid_count(), 4);
+    let wanted = ours.cids_wanted();
+    assert!(wanted > 0);
+    for b in 0..wanted as u8 {
+        assert!(ours.add_cid(cid(30 + b)));
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    // At least once each: probes may repeat them.
+    assert!(quinn.c().stats().frame_rx.new_connection_id >= wanted as u64);
+    assert!(ours.is_established());
+    while ours.poll_event().is_some() {}
+    // A new endpoint with the same keys, as after a restart: our next
+    // packet draws a reset.
+    let config = Arc::new(quinn.ep.config().clone());
+    quinn.ep = qp::Endpoint::new(config, None, false, None);
+    quinn.conn = None;
+    let id = ours.open(Dir::Bi).unwrap();
+    ours.write(id, Bytes::from_static(b"anyone there?"));
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert_eq!(ours.poll_event(), Some(Event::Closed(Closed::Reset)));
+}
+
+/// Our server's IDs and reset tokens, as a quinn client takes them.
+#[test]
+fn a_quinn_client_takes_our_ids_and_our_stateless_reset() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 43);
+    let first = quinn.transmit(now);
+    let h = packet::parse(&first[0], 8).unwrap();
+    let key = Arc::new(ResetKey::random());
+    let config = Config {
+        reset_key: Some(key.clone()),
+        ..Config::default()
+    };
+    let mut ours = Connection::accept(
+        sc,
+        config,
+        cid(2),
+        ConnectionId::new(h.dcid).unwrap(),
+        ConnectionId::new(h.scid).unwrap(),
+        now,
+    )
+    .unwrap();
+    for mut d in first {
+        ours.handle(now, &mut d);
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    let wanted = ours.cids_wanted();
+    assert!(wanted > 0);
+    for b in 0..wanted as u8 {
+        assert!(ours.add_cid(cid(20 + b)));
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    // At least once each: a probe on this run's 30 ms steps (past our
+    // PTO, before quinn's delayed ACK) may repeat them.
+    assert!(quinn.c().stats().frame_rx.new_connection_id >= wanted as u64);
+    // The reset our endpoint would send for a packet to cid(2) once it
+    // forgot the connection.
+    let mut reset = [0; 43];
+    let n =
+        packet::write_stateless_reset(&mut reset, 43, &key.token(&cid(2)), &[0x33; 64]).unwrap();
+    let mut replies = Vec::new();
+    quinn.handle(now, &reset[..n], &mut replies);
+    let mut lost = None;
+    while let Some(e) = quinn.c().poll() {
+        if let qp::Event::ConnectionLost { reason } = e {
+            lost = Some(reason);
+        }
+    }
+    assert_eq!(lost, Some(qp::ConnectionError::Reset));
 }
 
 #[test]
