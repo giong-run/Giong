@@ -37,13 +37,15 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::rc::Rc;
 
 use bytes::Bytes;
-use quinn_proto::Dir;
+use engine::{Dir, Engine, Sid};
 
 mod config;
 mod crypto;
+#[cfg(feature = "unstable-native-quic")]
+mod drive;
+mod engine;
 mod error;
 /// The native engine, work in progress. Public only for its tests and fuzz
 /// target: not part of the API, and outside the semver promise.
@@ -67,23 +69,22 @@ pub use rustls;
 /// connections on it. Dropping it refuses new connections; existing ones
 /// carry on until they close.
 pub struct Endpoint {
-    sh: Rc<proto::Shared>,
+    sh: Engine,
 }
 
 impl Endpoint {
     /// Binds a server endpoint to `addr` on this worker. Bind one on every
     /// worker (for instance in `Runtime::run`) to use every core.
     pub fn server(addr: SocketAddr, config: ServerConfig) -> io::Result<Self> {
-        let cfg = std::sync::Arc::new(config.to_proto()?);
         Ok(Self {
-            sh: proto::bind(addr, Some((cfg, config.reset_key)), config.early_data)?,
+            sh: Engine::server(addr, &config)?,
         })
     }
 
     /// A client endpoint bound to `addr` (`0.0.0.0:0` for any port).
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         Ok(Self {
-            sh: proto::bind(addr, None, false)?,
+            sh: Engine::client(addr)?,
         })
     }
 
@@ -113,10 +114,7 @@ impl Endpoint {
         server_name: &str,
         config: &ClientConfig,
     ) -> io::Result<Connection> {
-        let h = self
-            .sh
-            .connect(config.to_proto()?, to, server_name, false)
-            .await?;
+        let h = self.sh.connect(config, to, server_name, false).await?;
         Ok(Connection {
             sh: self.sh.clone(),
             h,
@@ -143,10 +141,7 @@ impl Endpoint {
         server_name: &str,
         config: &ClientConfig,
     ) -> io::Result<Connection> {
-        let h = self
-            .sh
-            .connect(config.to_proto()?, to, server_name, true)
-            .await?;
+        let h = self.sh.connect(config, to, server_name, true).await?;
         Ok(Connection {
             sh: self.sh.clone(),
             h,
@@ -172,7 +167,7 @@ impl Drop for Endpoint {
 /// An established QUIC connection. Dropping the connection and all its
 /// streams closes it.
 pub struct Connection {
-    sh: Rc<proto::Shared>,
+    sh: Engine,
     h: usize,
 }
 
@@ -222,7 +217,7 @@ impl Connection {
         })
     }
 
-    fn pair(&self, id: proto::Sid) -> (SendStream, RecvStream) {
+    fn pair(&self, id: Sid) -> (SendStream, RecvStream) {
         (
             SendStream {
                 sh: self.sh.clone(),
@@ -343,9 +338,9 @@ pub fn reset_code(error: &io::Error) -> Option<u64> {
 /// cancelled write say, for a whole one; a protocol with its own code for
 /// that calls [`reset`](SendStream::reset) first.
 pub struct SendStream {
-    sh: Rc<proto::Shared>,
+    sh: Engine,
     h: usize,
-    id: proto::Sid,
+    id: Sid,
     finished: bool,
     /// [`reset`](SendStream::reset) was called.
     was_reset: bool,
@@ -354,7 +349,7 @@ pub struct SendStream {
 impl SendStream {
     /// The stream's identifier (RFC 9000, section 2.1).
     pub fn id(&self) -> u64 {
-        quinn_proto::VarInt::from(self.id.id).into_inner()
+        self.id.id
     }
 
     /// On a client, whether the stream was opened before the handshake
@@ -457,16 +452,16 @@ impl Drop for SendStream {
 /// The receiving half of a stream. Dropping it before the end asks the
 /// peer to stop sending.
 pub struct RecvStream {
-    sh: Rc<proto::Shared>,
+    sh: Engine,
     h: usize,
-    id: proto::Sid,
+    id: Sid,
     done: bool,
 }
 
 impl RecvStream {
     /// The stream's identifier (RFC 9000, section 2.1).
     pub fn id(&self) -> u64 {
-        quinn_proto::VarInt::from(self.id.id).into_inner()
+        self.id.id
     }
 
     /// Whether the stream's first bytes may have come in 0-RTT data, which

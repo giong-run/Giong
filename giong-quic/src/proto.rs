@@ -28,6 +28,7 @@ use quinn_proto::{
     ReadError, StreamEvent, StreamId, WriteError,
 };
 
+use crate::engine::Sid;
 use crate::error;
 use crate::route::{self, Forwarded, Inbox, Member};
 
@@ -117,15 +118,9 @@ struct Conn {
     resets: Vec<Waker>,
 }
 
-/// A stream as a handle knows it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Sid {
-    pub(crate) id: StreamId,
-    /// The connection's `epoch` when the stream was opened.
-    epoch: u32,
-    /// Its first bytes may have come in 0-RTT data (server), or went out
-    /// in it (client).
-    pub(crate) early: bool,
+/// quinn-proto's name for the stream a handle knows.
+fn qid(s: Sid) -> StreamId {
+    StreamId::from(quinn_proto::VarInt::from_u64(s.id).expect("a stream ID quinn-proto gave"))
 }
 
 impl Conn {
@@ -1195,7 +1190,7 @@ impl Shared {
                         c.sending += 1;
                     }
                     let sid = Sid {
-                        id,
+                        id: quinn_proto::VarInt::from(id).into_inner(),
                         epoch: c.epoch,
                         early,
                     };
@@ -1212,7 +1207,7 @@ impl Shared {
     }
 
     pub(crate) async fn read(self: &Rc<Self>, h: usize, s: Sid) -> io::Result<Option<Bytes>> {
-        let id = s.id;
+        let id = qid(s);
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
@@ -1262,7 +1257,7 @@ impl Shared {
     }
 
     async fn write_from(self: &Rc<Self>, h: usize, s: Sid, mut src: impl Source) -> io::Result<()> {
-        let id = s.id;
+        let id = qid(s);
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
@@ -1309,13 +1304,13 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            match c.c.send_stream(s.id).stopped() {
+            match c.c.send_stream(qid(s)).stopped() {
                 Ok(Some(code)) => Poll::Ready(Ok(code.into_inner())),
                 Ok(None) => match &c.lost {
                     Some(e) => Poll::Ready(Err(error::lost(e))),
                     None => {
                         // `StreamEvent::Stopped` wakes the writer.
-                        c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+                        c.streams.entry(qid(s)).or_default().write = Some(cx.waker().clone());
                         Poll::Pending
                     }
                 },
@@ -1342,7 +1337,7 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            match c.c.send_stream(s.id).stopped() {
+            match c.c.send_stream(qid(s)).stopped() {
                 // A finished stream is let go once all of it is acknowledged.
                 Err(_) if c.lost.is_none() => Poll::Ready(Ok(())),
                 Ok(Some(code)) => Poll::Ready(Err(error::reset(code.into_inner()))),
@@ -1351,7 +1346,7 @@ impl Shared {
                         add_waker(&mut c.resets, cx.waker());
                     } else {
                         // `StreamEvent::Finished` wakes the writer.
-                        c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+                        c.streams.entry(qid(s)).or_default().write = Some(cx.waker().clone());
                     }
                     Poll::Pending
                 }
@@ -1370,7 +1365,7 @@ impl Shared {
         if c.stale(s) {
             return Err(error::early_rejected());
         }
-        let r = c.c.send_stream(s.id).finish();
+        let r = c.c.send_stream(qid(s)).finish();
         st.mark(h);
         r.map_err(|e| match e {
             // The peer asked to stop sending: its code, as `write` gives it.
@@ -1383,7 +1378,7 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
-            let _ = c.c.send_stream(s.id).set_priority(priority);
+            let _ = c.c.send_stream(qid(s)).set_priority(priority);
         }
     }
 
@@ -1433,7 +1428,7 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
-            let _ = c.c.send_stream(s.id).reset(code.into());
+            let _ = c.c.send_stream(qid(s)).reset(code.into());
         }
         st.mark(h);
     }
@@ -1442,7 +1437,7 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
-            let _ = c.c.recv_stream(s.id).stop(code.into());
+            let _ = c.c.recv_stream(qid(s)).stop(code.into());
         }
         st.mark(h);
     }
@@ -1476,7 +1471,7 @@ impl Shared {
     pub(crate) fn forget_stream(&self, h: usize, s: Sid, write: bool) {
         if let Some(Some(c)) = self.st.borrow_mut().conns.get_mut(h) {
             if !c.stale(s) {
-                if let Some(w) = c.streams.get_mut(&s.id) {
+                if let Some(w) = c.streams.get_mut(&qid(s)) {
                     if write {
                         w.write = None;
                     } else {
@@ -1484,7 +1479,7 @@ impl Shared {
                     }
                     w.halves = w.halves.saturating_sub(1);
                     if w.halves == 0 {
-                        c.streams.remove(&s.id);
+                        c.streams.remove(&qid(s));
                     }
                 }
             }
@@ -1623,7 +1618,7 @@ impl quinn_proto::congestion::Controller for ClosableController {
 /// Whether a send failed because the route refuses `UDP_SEGMENT`: Linux
 /// answers `EIO` where the device has no checksum offload, `EINVAL` where
 /// the segments do not fit it.
-fn gso_refused(sent: &io::Result<usize>) -> bool {
+pub(crate) fn gso_refused(sent: &io::Result<usize>) -> bool {
     #[cfg(unix)]
     const REFUSED: [i32; 2] = [5, 22]; // EIO, EINVAL
                                        // WSAEINVAL, and WSAEOPNOTSUPP from a route that cannot segment.

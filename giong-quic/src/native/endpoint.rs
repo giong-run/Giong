@@ -201,12 +201,26 @@ impl Endpoint {
         server_name: rustls::pki_types::ServerName<'static>,
         to: SocketAddr,
     ) -> Result<usize, TransportError> {
+        let config = self.config.conn.clone();
+        self.connect_with(now, tls, config, server_name, to)
+    }
+
+    /// [`connect`](Self::connect) with a configuration of its own (its
+    /// `reset_key` is the endpoint's).
+    pub fn connect_with(
+        &mut self,
+        now: Instant,
+        tls: Arc<rustls::ClientConfig>,
+        mut config: Config,
+        server_name: rustls::pki_types::ServerName<'static>,
+        to: SocketAddr,
+    ) -> Result<usize, TransportError> {
+        config.reset_key = Some(self.config.reset_key.clone());
         let local = self.new_cid();
         // The server's Initial keys come from this one; at least 8 bytes
         // of it are random (RFC 9000, 7.2).
         let dcid = ConnectionId::new(&random::<8>()).expect("eight bytes");
-        let mut conn =
-            Connection::connect(tls, self.config.conn.clone(), server_name, local, dcid, now)?;
+        let mut conn = Connection::connect(tls, config, server_name, local, dcid, now)?;
         conn.set_remote_addr(to);
         Ok(self.insert(conn, false, None))
     }

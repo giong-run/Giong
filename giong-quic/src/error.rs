@@ -23,16 +23,33 @@ pub(crate) fn connect(e: impl std::fmt::Display) -> io::Error {
     )
 }
 
+/// Why a connection was lost, for the fix its error names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    TimedOut,
+    LocallyClosed,
+    Other,
+}
+
 pub(crate) fn lost(e: &quinn_proto::ConnectionError) -> io::Error {
-    let fix = match e {
-        quinn_proto::ConnectionError::TimedOut => {
+    let why = match e {
+        quinn_proto::ConnectionError::TimedOut => Why::TimedOut,
+        quinn_proto::ConnectionError::LocallyClosed => Why::LocallyClosed,
+        _ => Why::Other,
+    };
+    lost_because(why, e)
+}
+
+pub(crate) fn lost_because(why: Why, e: impl std::fmt::Display) -> io::Error {
+    let fix = match why {
+        Why::TimedOut => {
             "the peer stopped answering: check the network path, or raise the idle timeout with \
              TransportConfig::idle_timeout."
         }
-        quinn_proto::ConnectionError::LocallyClosed => {
-            "this side closed the connection; open a new one."
+        Why::LocallyClosed => "this side closed the connection; open a new one.",
+        Why::Other => {
+            "the connection is gone; open a new one, and see the peer's logs for its reason."
         }
-        _ => "the connection is gone; open a new one, and see the peer's logs for its reason.",
     };
     raise(
         Code::QuicConnectionLost,
