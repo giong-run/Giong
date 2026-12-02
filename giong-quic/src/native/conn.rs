@@ -83,6 +83,9 @@ pub struct Config {
     /// Stream bytes written and not yet acknowledged that the
     /// connection holds; [`Connection::write_room`] says what is left.
     pub send_buffer: u64,
+    /// Sends a PING after this long without sending anything the peer
+    /// acknowledges, so that an idle connection stays open.
+    pub keep_alive: Option<Duration>,
 }
 
 impl Default for Config {
@@ -105,6 +108,7 @@ impl Default for Config {
             active_cid_limit: 4,
             reset_key: None,
             send_buffer: 8 << 20,
+            keep_alive: None,
         }
     }
 }
@@ -239,6 +243,9 @@ pub enum Event {
     /// Acknowledgements made room under [`Config::send_buffer`] after
     /// [`Connection::want_room`].
     WriteRoom,
+    /// The peer raised its stream limit: [`Connection::open`] may succeed
+    /// where it failed.
+    StreamsAvailable,
     /// Client: the server refused the early data. Every stream opened
     /// before the handshake ended is gone, stream numbers start again, and
     /// what was written on them has to be written again (RFC 9000, 7.4.1).
@@ -456,6 +463,11 @@ pub struct Connection {
     stops_due: Vec<(StreamId, u64)>,
     /// Streams with something to send, in the order they send it.
     send_queue: SendQueue,
+    /// Streams whose RESET_STREAM is not acknowledged yet: sent again
+    /// when lost, even once the stream itself is gone.
+    resets_unacked: Vec<StreamId>,
+    /// When a PING keeps the connection alive ([`Config::keep_alive`]).
+    keep_alive_at: Option<Instant>,
     /// Streams whose MAX_STREAM_DATA may be due (some may no longer be).
     windows_due: Vec<StreamId>,
     close_sent: bool,
@@ -680,6 +692,8 @@ impl Connection {
             resets_due: Vec::new(),
             stops_due: Vec::new(),
             send_queue: SendQueue::default(),
+            resets_unacked: Vec::new(),
+            keep_alive_at: None,
             windows_due: Vec::new(),
             close_sent: false,
             validated: side == Initiator::Client,
@@ -1020,6 +1034,12 @@ impl Connection {
         self.close = Some((false, TransportError::new(code::CONNECTION_REFUSED, 0, "")));
         self.state = State::Closing;
         self.drain_deadline = Some(now + self.drain_time());
+    }
+
+    /// The stateless reset token of the peer's connection ID in use: a
+    /// short packet ending in it ends the connection.
+    pub(super) fn peer_reset_token(&self) -> Option<[u8; 16]> {
+        self.remote_token
     }
 
     /// The peer's address on the path in use, once
@@ -1758,6 +1778,7 @@ impl Connection {
                         send.reset = Some(error);
                         self.buffered -= send.buf.unacked();
                         self.resets_due.push((id, error, send.buf.next_offset()));
+                        self.resets_unacked.push(id);
                     }
                     if first {
                         self.events.push_back(Event::StreamStopped(id, error));
@@ -1779,10 +1800,17 @@ impl Connection {
                     self.events.push_back(Event::Writable(id));
                 }
             }
-            Frame::MaxStreams { dir, max } => match dir {
-                frame::Dir::Bi => self.bidi.on_max_streams(max),
-                frame::Dir::Uni => self.uni.on_max_streams(max),
-            },
+            Frame::MaxStreams { dir, max } => {
+                let limits = match dir {
+                    frame::Dir::Bi => &mut self.bidi,
+                    frame::Dir::Uni => &mut self.uni,
+                };
+                let was = limits.local_max;
+                limits.on_max_streams(max);
+                if limits.local_max > was {
+                    self.events.push_back(Event::StreamsAvailable);
+                }
+            }
             Frame::DataBlocked(_)
             | Frame::StreamDataBlocked { .. }
             | Frame::StreamsBlocked { .. } => {}
@@ -1894,11 +1922,16 @@ impl Connection {
                 }
                 self.maybe_drop_stream(id);
             }
+            Retx::ResetStream(id, ..) => {
+                if let Some(at) = self.resets_unacked.iter().position(|&x| x == id) {
+                    self.resets_unacked.swap_remove(at);
+                    self.events.push_back(Event::Writable(id));
+                }
+            }
             Retx::HandshakeDone
             | Retx::MaxData
             | Retx::MaxStreams(_)
             | Retx::MaxStreamData(_)
-            | Retx::ResetStream(..)
             | Retx::StopSending(..) => {}
             Retx::MtuProbe(size) => self.mtu.on_probe_acked(size),
             Retx::NewCid(_) | Retx::RetireCid(_) => {}
@@ -1940,7 +1973,7 @@ impl Connection {
                 }
             }
             Retx::ResetStream(id, error, size) => {
-                if self.streams.contains_key(&id) {
+                if self.resets_unacked.contains(&id) {
                     self.resets_due.push((id, error, size));
                 }
             }
@@ -2196,6 +2229,7 @@ impl Connection {
         self.streams.clear();
         self.send_queue.clear();
         self.windows_due.clear();
+        self.resets_unacked.clear();
         self.buffered = 0;
         self.accept_queue.clear();
         self.resets_due.clear();
@@ -2568,6 +2602,19 @@ impl Connection {
             .get(&id)
             .and_then(|s| s.send.as_ref())
             .is_some_and(|s| !s.is_done())
+            && !self.resets_unacked.contains(&id)
+    }
+
+    /// Every stream this side finished or reset is over: its bytes and
+    /// FIN, or its RESET_STREAM, acknowledged. Streams still being
+    /// written do not count.
+    pub fn flushed(&self) -> bool {
+        self.resets_unacked.is_empty()
+            && self
+                .streams
+                .values()
+                .filter_map(|s| s.send.as_ref())
+                .all(|s| !s.fin || s.is_done())
     }
 
     /// Server: the peer opened the stream in 0-RTT data.
@@ -2665,6 +2712,9 @@ impl Connection {
                 if let Some(c) = &self.challenge {
                     t = t.min(c.next_send).min(c.deadline);
                 }
+                if let Some(k) = self.keep_alive_at {
+                    t = t.min(k);
+                }
                 Some(t)
             }
         }
@@ -2689,6 +2739,11 @@ impl Connection {
                     if self.state == State::Closed {
                         return;
                     }
+                }
+                if self.keep_alive_at.is_some_and(|k| now >= k) {
+                    // A probe of one: a PING if nothing else goes.
+                    self.keep_alive_at = None;
+                    self.probes[2] = self.probes[2].max(1);
                 }
                 if let Some((t, space, loss)) = self.loss_timer() {
                     if now >= t {
@@ -3029,6 +3084,7 @@ impl Connection {
                 let unacked = s.buf.unacked();
                 self.buffered -= unacked;
                 self.resets_due.push((id, error, size));
+                self.resets_unacked.push(id);
                 true
             }
             _ => false,
@@ -3277,6 +3333,9 @@ impl Connection {
         }
         if eliciting {
             self.probes[i] = self.probes[i].saturating_sub(1);
+            if kind == Kind::Short {
+                self.keep_alive_at = self.config.keep_alive.map(|k| now + k);
+            }
         }
         if ack_sent {
             self.spaces[i].on_ack_sent();
@@ -4850,6 +4909,98 @@ mod tests {
         p.run(|_, _| {});
         assert_eq!(p.client.accept_stream(), Some(uni));
         assert!(!p.client.set_priority(uni, 3));
+    }
+
+    #[test]
+    fn keep_alive_holds_an_idle_connection_open() {
+        for keep_alive in [None, Some(Duration::from_secs(4))] {
+            let mut p = pair(Config {
+                idle_timeout: Duration::from_secs(10),
+                keep_alive,
+                ..Config::default()
+            });
+            p.run(|_, _| {});
+            for _ in 0..60 {
+                p.now += Duration::from_secs(1);
+                p.client.on_timeout(p.now);
+                p.server.on_timeout(p.now);
+                p.run(|_, _| {});
+            }
+            assert_eq!(p.client.has_ended(), keep_alive.is_none());
+            assert_eq!(p.server.has_ended(), keep_alive.is_none());
+        }
+    }
+
+    #[test]
+    fn a_raised_stream_limit_is_told_and_resets_are_flushed() {
+        let mut p = pair(Config {
+            max_streams_bidi: 1,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        let a = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.open(Dir::Bi).is_none());
+        assert!(p.client.write(a, Bytes::from_static(b"hi")));
+        assert!(p.client.finish(a));
+        // Not flushed until the peer acknowledged the stream's end.
+        assert!(!p.client.flushed());
+        p.run(|_, server| {
+            while server.accept_stream().is_some() {}
+            server.read(a, |_| {});
+            if server.is_finished(a) {
+                server.finish(a);
+            }
+        });
+        assert!(p.client.flushed());
+        p.client.read(a, |_| {});
+        assert!(events(&mut p.client).contains(&Event::StreamsAvailable));
+        let b = p.client.open(Dir::Bi).unwrap();
+        // A reset counts until it is acknowledged, even after the stream
+        // is gone (the peer stops and resets its half too).
+        assert!(p.client.write(b, Bytes::from_static(b"x")));
+        assert!(p.client.reset(b, 9));
+        assert!(!p.client.send_done(b));
+        assert!(!p.client.flushed());
+        p.run(|_, _| {});
+        assert!(p.client.send_done(b));
+        assert!(p.client.flushed());
+        assert!(events(&mut p.client).contains(&Event::Writable(b)));
+    }
+
+    #[test]
+    fn a_lost_reset_goes_again_after_its_stream_is_gone() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"x")));
+        p.run(|_, _| {});
+        while p.server.accept_stream().is_some() {}
+        // The server resets its half and stops ours: the client's stream
+        // is over on both halves, so it goes, while its RESET_STREAM (sent
+        // for the STOP_SENDING) is lost once.
+        assert!(p.server.reset(id, 1));
+        assert!(p.server.stop(id, 2));
+        let mut buf = vec![0; 65536];
+        let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+        p.client.handle(p.now, &mut buf[..n]);
+        assert!(p.client.poll_transmit(p.now, &mut buf).is_some());
+        // Read to its reset: the stream goes.
+        assert_eq!(p.client.recv_reset(id), Some(1));
+        p.client.read(id, |_| {});
+        assert_eq!(p.client.recv_reset(id), None);
+        assert!(!p.client.send_done(id));
+        // Lost; the PTO sends it again.
+        for _ in 0..20 {
+            p.now += Duration::from_millis(100);
+            p.client.on_timeout(p.now);
+            p.server.on_timeout(p.now);
+            p.run(|_, _| {});
+            if p.client.send_done(id) {
+                break;
+            }
+        }
+        assert!(p.client.send_done(id));
+        assert!(p.server.send_done(id));
     }
 
     #[test]

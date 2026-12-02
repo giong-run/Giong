@@ -81,6 +81,8 @@ struct Slot {
     /// The client's first Destination Connection ID (server), routed here
     /// until the client uses ours.
     initial: Option<ConnectionId>,
+    /// The peer's stateless reset token, as in [`Endpoint::tokens`].
+    token: Option<[u8; 16]>,
 }
 
 pub struct Endpoint {
@@ -91,6 +93,10 @@ pub struct Endpoint {
     cids: HashMap<ConnectionId, usize>,
     /// Server: clients' first Destination Connection IDs, to their slots.
     initials: HashMap<ConnectionId, usize>,
+    /// The stateless reset token of the ID each connection sends to, to
+    /// its slot: a short packet for no connection here that ends in one
+    /// goes to that connection (RFC 9000, 10.3.1).
+    tokens: HashMap<[u8; 16], usize>,
     unaccepted: usize,
     /// No new connections (the application closed the endpoint).
     closed: bool,
@@ -138,6 +144,7 @@ impl Endpoint {
             free: Vec::new(),
             cids: HashMap::new(),
             initials: HashMap::new(),
+            tokens: HashMap::new(),
             unaccepted: 0,
             closed: false,
             last_reset: None,
@@ -166,6 +173,7 @@ impl Endpoint {
             conn,
             unaccepted,
             initial,
+            token: None,
         };
         let h = match self.free.pop() {
             Some(h) => {
@@ -366,23 +374,18 @@ impl Endpoint {
         out: &mut [u8],
     ) -> Received {
         if datagram.len() >= packet::MIN_STATELESS_RESET {
-            let at_from: Vec<usize> = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| {
-                    let s = s.as_ref()?;
-                    (s.conn.remote_addr() == Some(from)).then_some(i)
-                })
-                .collect();
-            for i in at_from {
-                let s = self.slots[i].as_mut().expect("listed above");
-                if s.conn.has_ended() {
-                    continue;
-                }
-                s.conn.handle_from(now, from, datagram, None);
-                if s.conn.has_ended() {
-                    return Received::Conn(i);
+            let tail: [u8; 16] = datagram[datagram.len() - 16..]
+                .try_into()
+                .expect("sixteen bytes");
+            if let Some(&i) = self.tokens.get(&tail) {
+                if let Some(s) = self.slots[i].as_mut() {
+                    if !s.conn.has_ended() {
+                        // The connection compares the token itself.
+                        s.conn.handle_from(now, from, datagram, None);
+                        if s.conn.has_ended() {
+                            return Received::Conn(i);
+                        }
+                    }
                 }
             }
         }
@@ -409,6 +412,19 @@ impl Endpoint {
     /// After a connection was handled or driven: spare connection IDs
     /// issued (and routed here) as it may take them.
     fn after(&mut self, slot: usize) {
+        if let Some(s) = self.slots[slot].as_mut() {
+            let token = s.conn.peer_reset_token();
+            if token != s.token {
+                if let Some(old) = std::mem::replace(&mut s.token, token) {
+                    if self.tokens.get(&old) == Some(&slot) {
+                        self.tokens.remove(&old);
+                    }
+                }
+                if let Some(new) = token {
+                    self.tokens.insert(new, slot);
+                }
+            }
+        }
         while self.slots[slot]
             .as_ref()
             .is_some_and(|s| s.conn.cids_wanted() > 0)
@@ -473,16 +489,30 @@ impl Endpoint {
     /// application let go of it): its IDs are no longer routed, and a
     /// packet that still comes for one draws a stateless reset.
     pub fn remove(&mut self, slot: usize) {
-        let Some(s) = self.slots[slot].take() else {
+        let Some(mut s) = self.slots[slot].take() else {
             return;
         };
+        let forget = |cids: &mut HashMap<ConnectionId, usize>, id: &ConnectionId| {
+            if cids.get(id) == Some(&slot) {
+                cids.remove(id);
+            }
+        };
         for id in s.conn.local_cids() {
-            self.cids.remove(id);
+            forget(&mut self.cids, id);
         }
         // Retired IDs whose event was not polled.
-        self.cids.retain(|_, v| *v != slot);
+        while let Some(e) = s.conn.poll_event() {
+            if let Event::CidRetired(id) = e {
+                forget(&mut self.cids, &id);
+            }
+        }
         if let Some(i) = s.initial {
             self.initials.remove(&i);
+        }
+        if let Some(t) = s.token {
+            if self.tokens.get(&t) == Some(&slot) {
+                self.tokens.remove(&t);
+            }
         }
         if s.unaccepted {
             self.unaccepted -= 1;
