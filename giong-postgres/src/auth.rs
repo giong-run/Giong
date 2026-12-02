@@ -4,9 +4,9 @@
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::secret::Wiped;
 use giong::sync::oneshot;
 use ring::{digest, hmac, pbkdf2, rand::SecureRandom};
-use zeroize::Zeroizing;
 
 use crate::error::{Error, ErrorKind};
 
@@ -23,7 +23,7 @@ fn auth_error(message: impl Into<String>) -> Error {
 pub(crate) struct Scram {
     /// Wiped when dropped, like every copy of the password and of the keys
     /// derived from it that this crate holds.
-    password: Zeroizing<Vec<u8>>,
+    password: Wiped<Vec<u8>>,
     client_first_bare: String,
     nonce: String,
     state: State,
@@ -61,7 +61,7 @@ impl Scram {
             // SASLprep would normalize non-ASCII passwords first; PostgreSQL
             // uses the raw bytes when a password is not valid SASLprep input,
             // and for passwords already in NFKC form the two agree.
-            password: Zeroizing::new(password.as_bytes().to_vec()),
+            password: Wiped::new(password.as_bytes().to_vec()),
             client_first_bare: format!("n={user},r={nonce}"),
             nonce: nonce.to_owned(),
             state: State::Started,
@@ -83,7 +83,7 @@ impl Scram {
     #[cfg(any(test, fuzzing))]
     pub(crate) fn client_final(&mut self, server_first: &[u8]) -> Result<Vec<u8>, Error> {
         let (salt, iterations) = self.server_first(server_first)?;
-        let salted = Zeroizing::new(salted_password(&self.password, &salt, iterations));
+        let salted = Wiped::new(salted_password(&self.password, &salt, iterations));
         self.client_final_salted(&salted)
     }
 
@@ -269,12 +269,12 @@ struct KeyId {
 
 impl Drop for KeyId {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.password);
+        crate::secret::Wipe::wipe(&mut self.password);
     }
 }
 
 enum KeyState {
-    Ready(Zeroizing<[u8; 32]>),
+    Ready(Wiped<[u8; 32]>),
     /// Being derived; these connections wait for it.
     Deriving(Vec<oneshot::Sender<[u8; 32]>>),
 }
@@ -321,7 +321,7 @@ impl KeyCache {
             let job = Derive {
                 cache: Arc::clone(self),
                 id,
-                password: Zeroizing::new(password.to_vec()),
+                password: Wiped::new(password.to_vec()),
                 salt: salt.to_vec(),
                 iterations,
             };
@@ -346,14 +346,14 @@ impl KeyCache {
 struct Derive {
     cache: Arc<KeyCache>,
     id: KeyId,
-    password: Zeroizing<Vec<u8>>,
+    password: Wiped<Vec<u8>>,
     salt: Vec<u8>,
     iterations: NonZeroU32,
 }
 
 impl Derive {
     fn run(self) {
-        let key = Zeroizing::new(salted_password(&self.password, &self.salt, self.iterations));
+        let key = Wiped::new(salted_password(&self.password, &self.salt, self.iterations));
         let waiting = {
             let mut entries = self
                 .cache
@@ -388,14 +388,14 @@ impl Drop for Derive {
 /// The answer to an MD5 password request: `"md5" + md5(md5(password + user)
 /// + salt)` in hex.
 pub(crate) fn md5_password(user: &str, password: &str, salt: [u8; 4]) -> String {
-    let mut inner = Zeroizing::new(Vec::with_capacity(password.len() + user.len()));
+    let mut inner = Wiped::new(Vec::with_capacity(password.len() + user.len()));
     inner.extend_from_slice(password.as_bytes());
     inner.extend_from_slice(user.as_bytes());
     // md5(password + user) is what the server stores, and logs in as well
     // as the password: wiped too. Sized so that adding the salt does not
     // move it.
-    let stored = Zeroizing::new(md5(&inner));
-    let mut outer = Zeroizing::new(Vec::with_capacity(2 * stored.len() + salt.len()));
+    let stored = Wiped::new(md5(&inner));
+    let mut outer = Wiped::new(Vec::with_capacity(2 * stored.len() + salt.len()));
     hex_into(&mut outer, &stored[..]);
     outer.extend_from_slice(&salt);
     format!("md5{}", hex(&md5(&outer)))
