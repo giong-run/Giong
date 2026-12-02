@@ -4,8 +4,8 @@ A PostgreSQL client and connection pool for the [giong](../README.md) runtime. I
 
 ```toml
 [dependencies]
-giong = "1.6.7"
-giong-postgres = "1.6.7"
+giong = "1.6.8"
+giong-postgres = "1.6.8"
 ```
 
 ```rust,no_run

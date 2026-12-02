@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.7"
+version = "1.6.8"
 dependencies = [
  "io-uring",
  "libc",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "giong-http"
-version = "1.6.7"
+version = "1.6.8"
 dependencies = [
  "giong",
  "libc",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "giong-web"
-version = "1.6.7"
+version = "1.6.8"
 dependencies = [
  "giong",
  "giong-http",

@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.8] - 2026-12-02
+
 Security floors and Postgres COPY. giong-quic and giong-tls no longer accept dependency
 versions that have published security fixes: quinn-proto 0.11.19 (a single `MAX_STREAM_DATA`
 frame could make a server open up to 2^40 streams), rustls 0.23.46, rustls-webpki 0.103.16 and
@@ -17,6 +19,36 @@ from keeping the vulnerable ones. giong-postgres adds `COPY ... FROM STDIN` and
 with at most 256 KiB held each way: loading a 1000 MiB file used 0.49 s of client CPU and
 4.5 MiB peak RSS (Bun 1.4.4: 1.05 s and 36.3 MiB), and ran 3.3x faster than batched `INSERT`.
 Methods are added behind a feature that is off by default; no API is removed or changed.
+
+### Added
+
+- **giong-postgres**: `COPY`, behind the new `copy` feature (off by default; without it
+  nothing of it is compiled). `Client::copy_in` (and `Transaction::copy_in`) starts
+  `COPY ... FROM STDIN`: `CopyIn::send` streams the data, buffering at most 256 KiB in front
+  of the socket, and `CopyIn::finish` returns the rows copied; a dropped `CopyIn` copies
+  nothing and leaves the connection usable. `Client::copy_out` starts `COPY ... TO STDOUT`:
+  `CopyOut::chunk` returns the data as it arrives, and the client stops reading from the
+  server while 256 KiB wait, so the output is never held whole. SQL that is not one such
+  `COPY` is refused before sending (`GIONG-E3011`).
+
+### Security
+
+- **giong-quic**, **giong-tls**: the lowest dependency versions the crates
+  accept now leave out releases with published security fixes, so an older `Cargo.lock` can
+  no longer keep a vulnerable version under them. quinn-proto 0.11.19 (was 0.11.15) fixes
+  [RUSTSEC-2026-0523](https://rustsec.org/advisories/RUSTSEC-2026-0523.html), one
+  `MAX_STREAM_DATA` frame naming a high bidirectional stream that made a server open every
+  stream below it (up to 2^40 for `accept_bi`), and
+  [RUSTSEC-2026-0524](https://rustsec.org/advisories/RUSTSEC-2026-0524.html), an unbounded
+  Retry token on the client. rustls 0.23.46 (was 0.23.33) carries four fixes, among them a
+  1 GB pre-authentication allocation in certificate decompression. rustls-webpki 0.103.16
+  (was 0.103) and webpki-roots 1.0.10 (was 1) stop trusting the distrusted emSign
+  certificates ([RUSTSEC-2026-0382](https://rustsec.org/advisories/RUSTSEC-2026-0382.html),
+  [RUSTSEC-2026-0381](https://rustsec.org/advisories/RUSTSEC-2026-0381.html)). A new
+  giong-quic test sends the RUSTSEC-2026-0523 frame inside a real connection: the server
+  closes it with `STREAM_LIMIT_ERROR` and hands out no streams past its limit (with
+  quinn-proto 0.11.18 it handed out 34 against a limit of 8). No API change; a fresh
+  `Cargo.lock` already resolved to the fixed versions.
 
 ## [1.6.7] - 2026-12-02
 
@@ -4908,7 +4940,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.7...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.8...HEAD
+[1.6.8]: https://github.com/giong-run/Giong/compare/v1.6.7...v1.6.8
 [1.6.7]: https://github.com/giong-run/Giong/compare/v1.6.6...v1.6.7
 [1.6.6]: https://github.com/giong-run/Giong/compare/v1.6.5...v1.6.6
 [1.6.5]: https://github.com/giong-run/Giong/compare/v1.6.4...v1.6.5
