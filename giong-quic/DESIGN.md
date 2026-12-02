@@ -194,12 +194,25 @@ Done on the branch:
     `Connection::fuzz_frames` under `cfg(fuzzing)`), with clock jumps and
     the application's stream calls. Its first minute found a panic on a
     late frame for a stream already dropped, now fixed.
-  - Not yet: loss recovery. A lost packet is not sent again, so the
-    engine runs only on lossless paths; the UDP test keeps its windows
-    small enough that a burst never overflows a socket buffer.
+- Native, milestone 3 (loss recovery and congestion control, RFC 9002):
+  - `native::recovery`: the RTT estimate, the packet and time thresholds,
+    the probe timeout with backoff (capped), persistent congestion,
+    CUBIC (RFC 9438, the default) and NewReno, and a token-bucket pacer
+    (5/4 of window / smoothed RTT, bursts of ten datagrams).
+  - In `native::conn`: lost CRYPTO, STREAM and control frames go again
+    with current values; up to two probes per PTO, resending the oldest
+    data in flight or a PING; the client's anti-deadlock probe; a full
+    window or the pacer lets only ACKs out; a closing endpoint answers
+    each datagram with another CONNECTION_CLOSE; draining lasts three PTOs
+    and the idle timeout is at least three.
+  - Checked: lossy in-memory paths (one datagram in ten lost, bursts of
+    ten, reordering, lost handshake flights, a window held without
+    ACKs); against quinn-proto both ways with one datagram in ten or
+    seven lost; over UDP on giong with the default windows (4 MiB echo,
+    where loopback's own drops are recovered); the `conn` fuzz target.
 
-Next, in order: loss recovery and NewReno then CUBIC (RFC 9002, milestone
-3); Retry, resumption and 0-RTT, our own key updates, version negotiation
+Next, in order: ECN and path MTU discovery (the rest of milestone 3);
+Retry, resumption and 0-RTT, our own key updates, version negotiation
 (milestone 4); migration and datagrams (milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
