@@ -112,6 +112,12 @@ pub(crate) struct WorkerShared {
     /// [`crate::sandbox`]); empty without one. Set once, when the worker
     /// starts.
     sandbox: OnceLock<crate::sandbox::WorkerSandbox>,
+    /// The clock of the worker thread's CPU time, and when the worker
+    /// started on [`observe::clock_ns`], for balanced listeners telling how
+    /// busy it has been (see `RuntimeShared::busy_ns_of`); set when the
+    /// worker starts.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    cpu_clock: OnceLock<(libc::clockid_t, u64)>,
 }
 
 impl WorkerShared {
@@ -127,6 +133,8 @@ impl WorkerShared {
             wake: OnceLock::new(),
             driver_choice: OnceLock::new(),
             sandbox: OnceLock::new(),
+            #[cfg(all(target_os = "linux", not(miri)))]
+            cpu_clock: OnceLock::new(),
         }))
     }
 
@@ -175,6 +183,9 @@ pub(crate) struct RuntimeShared {
     measuring: AtomicU8,
     /// The blocking and compute lanes ([`crate::lane`]).
     pub(crate) lanes: Lanes,
+    /// Balanced listeners judge workers by their recent CPU time (see
+    /// [`Builder::balance_by_cpu_time`]).
+    pub(crate) by_cpu_time: bool,
 }
 
 /// In [`RuntimeShared::measuring`]: workers time every task poll for
@@ -193,7 +204,7 @@ const REPLAYED: u64 = 1;
 pub(crate) const RECORDING: u8 = 4;
 
 impl RuntimeShared {
-    fn new(workers: usize, lanes: LaneConfig) -> io::Result<Arc<Self>> {
+    fn new(workers: usize, lanes: LaneConfig, by_cpu_time: bool) -> io::Result<Arc<Self>> {
         let workers = (0..workers)
             .map(|_| WorkerShared::new())
             .collect::<io::Result<Vec<_>>>()?;
@@ -208,6 +219,7 @@ impl RuntimeShared {
             jobs_len: JobCount::new(),
             measuring: AtomicU8::new(0),
             lanes: Lanes::new(lanes),
+            by_cpu_time,
         }))
     }
 
@@ -286,6 +298,61 @@ impl RuntimeShared {
         w.load.tasks.load(Ordering::Relaxed)
             + w.load.queued.load(Ordering::Relaxed)
             + w.load.incoming.load(Ordering::Relaxed)
+    }
+
+    /// What worker `i` published for choosing where to send work: its live
+    /// tasks, its runnable tasks, and the work sent to it that it has not
+    /// taken in yet.
+    pub(crate) fn counts_of(&self, i: usize) -> (usize, usize, usize) {
+        let load = &self.workers[i].load;
+        (
+            load.tasks.load(Ordering::Relaxed),
+            load.queued.load(Ordering::Relaxed),
+            load.incoming.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Task polls worker `i` has made so far.
+    pub(crate) fn polls_of(&self, i: usize) -> u64 {
+        self.workers[i].counters.polls()
+    }
+
+    /// Nanoseconds of CPU time worker `i` has spent working so far: the
+    /// CPU time of its thread, less the time it spent spinning for work;
+    /// and when it started, on [`observe::clock_ns`]. `None` before its
+    /// thread has started, after it has ended, under Miri, off Linux and
+    /// while its CPU clock reads 0 (gVisor). One system call: the kernel keeps a thread's CPU time.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    pub(crate) fn busy_ns_of(&self, i: usize) -> Option<(u64, u64)> {
+        let w = &self.workers[i];
+        let (clock, started) = *w.cpu_clock.get()?;
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid place for the result. A clock of a thread
+        // that has ended gives an error, which is checked.
+        if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+            return None;
+        }
+        let cpu = u64::try_from(ts.tv_sec)
+            .ok()?
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::try_from(ts.tv_nsec).ok()?);
+        #[cfg(test)]
+        let cpu = fake_cpu::read(i, started).unwrap_or(cpu);
+        // A thread that has started has used some CPU time on Linux. gVisor
+        // can answer 0: no figure, so counts of tasks decide.
+        if cpu == 0 {
+            return None;
+        }
+        Some((cpu.saturating_sub(w.counters.spin_ns()), started))
+    }
+
+    /// See the Linux version: a thread's CPU time is not read here.
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    pub(crate) fn busy_ns_of(&self, _i: usize) -> Option<(u64, u64)> {
+        None
     }
 
     /// Counts work about to be sent to `worker` from any thread, before it
@@ -717,6 +784,18 @@ impl Worker {
         shared.counters.set_driver(driver.kind());
         // A worker instance is built once, so the slot is always empty here.
         let _ = shared.driver_choice.set(choice);
+        // Miri has no CPU-time clocks, and macOS no `pthread_getcpuclockid`;
+        // balanced listeners then go by counts, as they do unless asked.
+        #[cfg(all(target_os = "linux", not(miri)))]
+        if rt.by_cpu_time {
+            let started = observe::clock_ns();
+            let mut clock: libc::clockid_t = 0;
+            // SAFETY: `pthread_self` names the calling thread, which is the
+            // worker's own; `clock` is a valid place for the result.
+            if unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) } == 0 {
+                let _ = shared.cpu_clock.set((clock, started));
+            }
+        }
         let timers = Timers::new();
         let epoch = timers.epoch();
         let worker = Rc::new(Self {
@@ -1354,6 +1433,12 @@ impl Worker {
             Some(timer) => timer.min(start + spin),
             None => start + spin,
         };
+        // Spinning uses the CPU but is not work: balanced listeners that go
+        // by CPU time take it off the thread's CPU time when they tell how
+        // busy a worker is. It
+        // is counted at every clock read, so that a long spin shows while
+        // it lasts.
+        let mut counted = start;
         loop {
             // Reading the clock costs about as much as the checks, so look at
             // the ring many times per clock read.
@@ -1363,11 +1448,19 @@ impl Worker {
                     || self.driver.borrow_mut().has_completions()
                     || (self.park_work.get() & PARK_PROBES != 0 && self.fire_probes(false))
                 {
+                    if self.rt.by_cpu_time {
+                        self.shared.counters.spun(counted.elapsed());
+                    }
                     return true;
                 }
                 std::hint::spin_loop();
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if self.rt.by_cpu_time {
+                self.shared.counters.spun(now - counted);
+                counted = now;
+            }
+            if now >= deadline {
                 // A due timer is work; an expired spin budget is not.
                 return self
                     .timers
@@ -1610,6 +1703,7 @@ pub struct Builder {
     open_files: bool,
     precise_timers: bool,
     recv_bundles: bool,
+    by_cpu_time: bool,
     sandbox: Option<crate::sandbox::Sandbox>,
     #[cfg(feature = "unstable-record")]
     record: Option<RecordChoice>,
@@ -1648,6 +1742,7 @@ impl Builder {
             open_files: true,
             precise_timers: false,
             recv_bundles: false,
+            by_cpu_time: false,
             sandbox: None,
             #[cfg(feature = "unstable-record")]
             record: None,
@@ -1823,6 +1918,34 @@ impl Builder {
     /// buffers the kernel may still write.
     pub fn recv_bundles(mut self, enable: bool) -> Self {
         self.recv_bundles = enable;
+        self
+    }
+
+    /// Let balanced listeners ([`TcpListener::bind_balanced`]) judge how busy
+    /// each worker is by the CPU time its thread used lately, not only by
+    /// counts of tasks (default: `false`).
+    ///
+    /// By counts alone, a worker kept busy by a few hot connections looks
+    /// less busy than one holding hundreds of idle keep-alive connections,
+    /// and gets the new ones. With this on, the listener that accepts a
+    /// connection reads each worker's CPU time from the kernel at most every
+    /// 5 ms (one system call per worker; nothing is added to the workers'
+    /// loops, and time spent in [`spin_before_park`](Self::spin_before_park)
+    /// does not count as busy), and the rule described at
+    /// [`TcpListener::bind_balanced`] decides. Measured on 2 workers with one
+    /// hot connection and many short ones: at a steady request rate, the
+    /// short connections' p99 fell from 508 to 198 µs and the hot connection
+    /// got 9% more done; with both workers saturated, p50 rose by 2 µs (3%)
+    /// and requests per second fell about 2% (`bench/placement.sh`). Hence
+    /// off by default.
+    ///
+    /// Linux only: elsewhere counts of tasks decide, as without it, and so
+    /// they do for a worker whose CPU clock still reads 0 (gVisor counts a
+    /// thread's CPU time in coarse steps, or not at all).
+    ///
+    /// [`TcpListener::bind_balanced`]: crate::net::TcpListener::bind_balanced
+    pub fn balance_by_cpu_time(mut self, enable: bool) -> Self {
+        self.by_cpu_time = enable;
         self
     }
 
@@ -2115,7 +2238,7 @@ impl Builder {
             Some(crate::record::Plan::Replay(rec)) => rec.workers(),
             _ => workers,
         };
-        let shared = RuntimeShared::new(workers, self.lane_config())?;
+        let shared = RuntimeShared::new(workers, self.lane_config(), self.by_cpu_time)?;
         Ok(Runtime {
             builder: self,
             cfg,
@@ -2149,7 +2272,7 @@ impl Builder {
                 .into());
             }
         }
-        let rt = RuntimeShared::new(1, self.lane_config())?;
+        let rt = RuntimeShared::new(1, self.lane_config(), self.by_cpu_time)?;
         // Work sent through a `Handle` after the runtime is gone is cancelled
         // rather than left waiting, on every exit path.
         let _stop = Stop(rt.clone());
@@ -3267,6 +3390,47 @@ fn pin_to_cpu(cpu: usize) {
     sys::pin_to_cpu(cpu);
 }
 
+/// Tests only: CPU time of the workers' threads made up by a test instead
+/// of read from the kernel, so that tests of balanced listeners do not
+/// depend on how the machine schedules threads (a worker kept busy can get
+/// no CPU for tens of milliseconds on a crowded runner, and then really is
+/// idle).
+#[cfg(all(test, target_os = "linux", not(miri)))]
+pub(crate) mod fake_cpu {
+    use std::sync::{Mutex, MutexGuard};
+
+    /// CPU time of worker `i` started at `started`, in nanoseconds.
+    type Cpu = fn(usize, u64) -> u64;
+
+    static FAKE: Mutex<Option<Cpu>> = Mutex::new(None);
+    /// Held by every test that reads workers' CPU time, faked or not.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// Until the guard is dropped, worker `i`'s thread has used
+    /// `cpu(i, started)` nanoseconds of CPU time, `started` being when it
+    /// started on `observe::clock_ns`; `None`: the real CPU time.
+    pub(crate) fn set(cpu: Option<Cpu>) -> Guard {
+        let one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        *FAKE.lock().unwrap_or_else(|e| e.into_inner()) = cpu;
+        Guard { _one: one }
+    }
+
+    pub(crate) struct Guard {
+        _one: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            *FAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(super) fn read(i: usize, started: u64) -> Option<u64> {
+        let fake = *FAKE.lock().unwrap_or_else(|e| e.into_inner());
+        fake.map(|cpu| cpu(i, started))
+    }
+}
+
 /// The CPUs the process could use when a runtime first pinned its workers,
 /// for giong's own threads to go back to.
 static UNPINNED: OnceLock<Vec<usize>> = OnceLock::new();
@@ -3490,5 +3654,102 @@ mod tests {
         // Under a quota the CPUs are shared: leave the workers to the
         // scheduler rather than stack every process on CPUs 0 and 1.
         assert!(!pin_by_default(64, Some(2)));
+    }
+
+    /// A worker's CPU time is read from its thread's clock and grows while
+    /// it works.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_working_worker_shows_cpu_time() {
+        let _real = super::fake_cpu::set(None);
+        let rt = crate::Builder::new()
+            .workers(1)
+            .balance_by_cpu_time(true)
+            .build()
+            .unwrap();
+        let shared = rt.shared.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        rt.run(move |_| {
+            let (shared, seen) = (shared.clone(), s.clone());
+            async move {
+                // gVisor counts a thread's CPU time in coarse steps, and
+                // can still read 0 (no figure) this early.
+                let Some((before, _)) = shared.busy_ns_of(0) else {
+                    eprintln!("skipped: no CPU time for this thread yet");
+                    assert!(std::env::var_os("GIONG_TEST_GVISOR").is_some());
+                    return;
+                };
+                // Linux moves the clock at once; up to a second for a
+                // kernel that counts in ticks.
+                let start = std::time::Instant::now();
+                let mut after = before;
+                while after <= before && start.elapsed() < std::time::Duration::from_secs(1) {
+                    std::hint::spin_loop();
+                    after = shared.busy_ns_of(0).map_or(before, |(cpu, _)| cpu);
+                }
+                *seen.lock().unwrap() = Some((before, after));
+            }
+        })
+        .unwrap();
+        let Some((before, after)) = *seen.lock().unwrap() else {
+            return;
+        };
+        assert!(after > before, "{before} then {after}");
+    }
+
+    /// A thread CPU clock that reads 0, as gVisor's can, gives no figure,
+    /// so that counts of tasks decide.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_cpu_clock_that_reads_zero_gives_no_figure() {
+        let _fake = super::fake_cpu::set(Some(|_, _| 0));
+        let rt = crate::Builder::new()
+            .workers(1)
+            .balance_by_cpu_time(true)
+            .build()
+            .unwrap();
+        let shared = rt.shared.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Some((0, 0))));
+        let s = seen.clone();
+        rt.run(move |_| {
+            let (shared, seen) = (shared.clone(), s.clone());
+            async move {
+                *seen.lock().unwrap() = shared.busy_ns_of(0);
+            }
+        })
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), None);
+    }
+
+    /// Time spent spinning for work is taken off a worker's CPU time.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn time_spent_spinning_for_work_is_not_busy() {
+        const CPU: u64 = 1_000_000_000_000;
+        let _fake = super::fake_cpu::set(Some(|_, _| CPU));
+        let rt = crate::Builder::new()
+            .workers(1)
+            .balance_by_cpu_time(true)
+            .spin_before_park(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let shared = rt.shared.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        rt.run(move |_| {
+            let (shared, seen) = (shared.clone(), s.clone());
+            async move {
+                // Nothing to do until the timer: the worker spins.
+                crate::time::sleep(std::time::Duration::from_millis(20)).await;
+                let spun = shared.workers[0].counters.spin_ns();
+                let (busy, _) = shared.busy_ns_of(0).unwrap();
+                *seen.lock().unwrap() = Some((spun, busy));
+            }
+        })
+        .unwrap();
+        let (spun, busy) = seen.lock().unwrap().unwrap();
+        assert!(spun > 0, "the worker did not spin");
+        assert_eq!(busy, CPU - spun);
     }
 }

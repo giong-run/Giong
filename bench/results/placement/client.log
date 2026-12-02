@@ -1,0 +1,209 @@
+== skew-closed plain round 1
+probe_rps=20745 p50_us=98 p99_us=604 p999_us=893 max_us=4337 probe_conns=4149 hot_rps=3088
+  worker 0: 41200 requests, p50_us=61 p99_us=168
+  worker 1: 41780 requests, p50_us=319 p99_us=646
+  first request of a connection: p50_us=222 p99_us=847
+== skew-paced plain round 1
+probe_rps=16000 p50_us=97 p99_us=577 p999_us=841 max_us=4773 probe_conns=3200 hot_rps=3375
+  worker 0: 32360 requests, p50_us=298 p99_us=625
+  worker 1: 31640 requests, p50_us=57 p99_us=171
+  first request of a connection: p50_us=173 p99_us=841
+== mixed plain round 1
+hot_rps=17120 light_p50_us=363 light_p99_us=655 light_p999_us=1497 light_max_us=3331
+  worker 0: 3 hot, 8 light
+  worker 1: 3 hot, 10 light
+== skew-closed balanced round 1
+probe_rps=33345 p50_us=65 p99_us=505 p999_us=607 max_us=1996 probe_conns=6669 hot_rps=3492
+  worker 0: 103180 requests, p50_us=64 p99_us=287
+  worker 1: 30200 requests, p50_us=278 p99_us=563
+  first request of a connection: p50_us=174 p99_us=636
+== skew-paced balanced round 1
+probe_rps=16000 p50_us=64 p99_us=491 p999_us=616 max_us=49707 probe_conns=3200 hot_rps=3721
+  worker 0: 21420 requests, p50_us=250 p99_us=527
+  worker 1: 42580 requests, p50_us=54 p99_us=215
+  first request of a connection: p50_us=113 p99_us=552
+== mixed balanced round 1
+hot_rps=17361 light_p50_us=258 light_p99_us=749 light_p999_us=871 light_max_us=1106
+  worker 0: 4 hot, 7 light
+  worker 1: 2 hot, 11 light
+== skew-closed cpu round 1
+probe_rps=32455 p50_us=70 p99_us=501 p999_us=632 max_us=2798 probe_conns=6491 hot_rps=3582
+  worker 0: 102780 requests, p50_us=65 p99_us=314
+  worker 1: 27040 requests, p50_us=275 p99_us=561
+  first request of a connection: p50_us=192 p99_us=614
+== skew-paced cpu round 1
+probe_rps=16000 p50_us=54 p99_us=192 p999_us=538 max_us=6010 probe_conns=3200 hot_rps=4116
+  worker 0: 20 requests, p50_us=245 p99_us=288
+  worker 1: 63980 requests, p50_us=54 p99_us=191
+  first request of a connection: p50_us=62 p99_us=293
+== mixed cpu round 1
+hot_rps=17310 light_p50_us=258 light_p99_us=696 light_p999_us=981 light_max_us=1999
+  worker 0: 4 hot, 6 light
+  worker 1: 2 hot, 12 light
+== skew-closed plain round 2
+probe_rps=20470 p50_us=106 p99_us=610 p999_us=841 max_us=2635 probe_conns=4094 hot_rps=3053
+  worker 0: 40060 requests, p50_us=60 p99_us=175
+  worker 1: 41820 requests, p50_us=321 p99_us=657
+  first request of a connection: p50_us=258 p99_us=884
+== skew-paced plain round 2
+probe_rps=15995 p50_us=92 p99_us=582 p999_us=911 max_us=4083 probe_conns=3199 hot_rps=3381
+  worker 0: 32080 requests, p50_us=57 p99_us=161
+  worker 1: 31900 requests, p50_us=295 p99_us=640
+  first request of a connection: p50_us=172 p99_us=844
+== mixed plain round 2
+hot_rps=17074 light_p50_us=279 light_p99_us=808 light_p999_us=1843 light_max_us=3080
+  worker 0: 2 hot, 11 light
+  worker 1: 4 hot, 7 light
+== skew-closed balanced round 2
+probe_rps=32700 p50_us=65 p99_us=517 p999_us=702 max_us=6010 probe_conns=6540 hot_rps=3461
+  worker 0: 100900 requests, p50_us=64 p99_us=301
+  worker 1: 29900 requests, p50_us=278 p99_us=586
+  first request of a connection: p50_us=188 p99_us=693
+== skew-paced balanced round 2
+probe_rps=16000 p50_us=57 p99_us=489 p999_us=586 max_us=11277 probe_conns=3200 hot_rps=3891
+  worker 0: 47900 requests, p50_us=52 p99_us=167
+  worker 1: 16100 requests, p50_us=245 p99_us=524
+  first request of a connection: p50_us=77 p99_us=509
+== mixed balanced round 2
+hot_rps=17301 light_p50_us=244 light_p99_us=756 light_p999_us=1309 light_max_us=2494
+  worker 0: 2 hot, 12 light
+  worker 1: 4 hot, 6 light
+== skew-closed cpu round 2
+probe_rps=32605 p50_us=67 p99_us=503 p999_us=712 max_us=4374 probe_conns=6521 hot_rps=3556
+  worker 0: 103540 requests, p50_us=64 p99_us=325
+  worker 1: 26880 requests, p50_us=277 p99_us=567
+  first request of a connection: p50_us=190 p99_us=632
+== skew-paced cpu round 2
+probe_rps=16000 p50_us=54 p99_us=144 p999_us=296 max_us=1137 probe_conns=3200 hot_rps=4096
+  worker 0: 64000 requests, p50_us=54 p99_us=144
+  first request of a connection: p50_us=58 p99_us=223
+== mixed cpu round 2
+hot_rps=17316 light_p50_us=242 light_p99_us=666 light_p999_us=887 light_max_us=1809
+  worker 0: 4 hot, 4 light
+  worker 1: 2 hot, 14 light
+== skew-closed plain round 3
+probe_rps=20870 p50_us=102 p99_us=586 p999_us=774 max_us=2381 probe_conns=4174 hot_rps=3123
+  worker 0: 41720 requests, p50_us=316 p99_us=632
+  worker 1: 41760 requests, p50_us=63 p99_us=188
+  first request of a connection: p50_us=229 p99_us=787
+== skew-paced plain round 3
+probe_rps=16000 p50_us=101 p99_us=582 p999_us=861 max_us=18134 probe_conns=3200 hot_rps=3346
+  worker 0: 31560 requests, p50_us=59 p99_us=185
+  worker 1: 32440 requests, p50_us=300 p99_us=643
+  first request of a connection: p50_us=186 p99_us=906
+== mixed plain round 3
+hot_rps=17429 light_p50_us=255 light_p99_us=674 light_p999_us=766 light_max_us=979
+  worker 0: 2 hot, 11 light
+  worker 1: 4 hot, 7 light
+== skew-closed balanced round 3
+probe_rps=32905 p50_us=65 p99_us=509 p999_us=650 max_us=2327 probe_conns=6581 hot_rps=3482
+  worker 0: 101460 requests, p50_us=64 p99_us=297
+  worker 1: 30160 requests, p50_us=279 p99_us=571
+  first request of a connection: p50_us=181 p99_us=662
+== skew-paced balanced round 3
+probe_rps=16000 p50_us=67 p99_us=493 p999_us=605 max_us=1853 probe_conns=3200 hot_rps=3778
+  worker 0: 42400 requests, p50_us=55 p99_us=190
+  worker 1: 21600 requests, p50_us=249 p99_us=525
+  first request of a connection: p50_us=106 p99_us=559
+== mixed balanced round 3
+hot_rps=17390 light_p50_us=260 light_p99_us=734 light_p999_us=1720 light_max_us=3464
+  worker 0: 4 hot, 7 light
+  worker 1: 2 hot, 11 light
+== skew-closed cpu round 3
+probe_rps=33265 p50_us=67 p99_us=495 p999_us=616 max_us=2821 probe_conns=6653 hot_rps=3551
+  worker 0: 27680 requests, p50_us=275 p99_us=563
+  worker 1: 105380 requests, p50_us=64 p99_us=299
+  first request of a connection: p50_us=180 p99_us=606
+== skew-paced cpu round 3
+probe_rps=16010 p50_us=55 p99_us=146 p999_us=318 max_us=2315 probe_conns=3202 hot_rps=4128
+  worker 0: 40 requests, p50_us=270 p99_us=628
+  worker 1: 64000 requests, p50_us=55 p99_us=145
+  first request of a connection: p50_us=68 p99_us=240
+== mixed cpu round 3
+hot_rps=17373 light_p50_us=260 light_p99_us=767 light_p999_us=3363 light_max_us=4473
+  worker 0: 4 hot, 7 light
+  worker 1: 2 hot, 11 light
+== skew-closed plain round 4
+probe_rps=21360 p50_us=95 p99_us=584 p999_us=735 max_us=2558 probe_conns=4272 hot_rps=3133
+  worker 0: 43220 requests, p50_us=61 p99_us=167
+  worker 1: 42220 requests, p50_us=315 p99_us=630
+  first request of a connection: p50_us=198 p99_us=794
+== skew-paced plain round 4
+probe_rps=16000 p50_us=88 p99_us=565 p999_us=819 max_us=5795 probe_conns=3200 hot_rps=3427
+  worker 0: 31060 requests, p50_us=289 p99_us=618
+  worker 1: 32940 requests, p50_us=56 p99_us=166
+  first request of a connection: p50_us=157 p99_us=815
+== mixed plain round 4
+hot_rps=15772 light_p50_us=245 light_p99_us=950 light_p999_us=2107 light_max_us=6193
+  worker 0: 1 hot, 9 light
+  worker 1: 5 hot, 9 light
+== skew-closed balanced round 4
+probe_rps=33245 p50_us=65 p99_us=514 p999_us=648 max_us=16116 probe_conns=6649 hot_rps=3460
+  worker 0: 102940 requests, p50_us=64 p99_us=293
+  worker 1: 30040 requests, p50_us=278 p99_us=579
+  first request of a connection: p50_us=177 p99_us=662
+== skew-paced balanced round 4
+probe_rps=16000 p50_us=69 p99_us=503 p999_us=683 max_us=2340 probe_conns=3200 hot_rps=3741
+  worker 0: 42020 requests, p50_us=56 p99_us=252
+  worker 1: 21980 requests, p50_us=254 p99_us=541
+  first request of a connection: p50_us=134 p99_us=612
+== mixed balanced round 4
+hot_rps=17424 light_p50_us=354 light_p99_us=581 light_p999_us=747 light_max_us=3350
+  worker 0: 3 hot, 8 light
+  worker 1: 3 hot, 10 light
+== skew-closed cpu round 4
+probe_rps=33240 p50_us=67 p99_us=492 p999_us=593 max_us=15330 probe_conns=6648 hot_rps=3581
+  worker 0: 27400 requests, p50_us=275 p99_us=553
+  worker 1: 105560 requests, p50_us=64 p99_us=296
+  first request of a connection: p50_us=182 p99_us=606
+== skew-paced cpu round 4
+probe_rps=16000 p50_us=74 p99_us=281 p999_us=544 max_us=81006 probe_conns=3200 hot_rps=4010
+  worker 0: 920 requests, p50_us=280 p99_us=563
+  worker 1: 63080 requests, p50_us=73 p99_us=191
+  first request of a connection: p50_us=85 p99_us=474
+== mixed cpu round 4
+hot_rps=17340 light_p50_us=252 light_p99_us=716 light_p999_us=1355 light_max_us=2925
+  worker 0: 4 hot, 6 light
+  worker 1: 2 hot, 12 light
+== skew-closed plain round 5
+probe_rps=20920 p50_us=96 p99_us=593 p999_us=808 max_us=6207 probe_conns=4184 hot_rps=3084
+  worker 0: 41300 requests, p50_us=59 p99_us=168
+  worker 1: 42380 requests, p50_us=317 p99_us=639
+  first request of a connection: p50_us=216 p99_us=821
+== skew-paced plain round 5
+probe_rps=15990 p50_us=92 p99_us=564 p999_us=820 max_us=9359 probe_conns=3198 hot_rps=3408
+  worker 0: 31640 requests, p50_us=56 p99_us=161
+  worker 1: 32320 requests, p50_us=292 p99_us=606
+  first request of a connection: p50_us=175 p99_us=825
+== mixed plain round 5
+hot_rps=17377 light_p50_us=385 light_p99_us=757 light_p999_us=906 light_max_us=1841
+  worker 0: 4 hot, 11 light
+  worker 1: 2 hot, 7 light
+== skew-closed balanced round 5
+probe_rps=32925 p50_us=66 p99_us=505 p999_us=603 max_us=2700 probe_conns=6585 hot_rps=3504
+  worker 0: 30260 requests, p50_us=278 p99_us=562
+  worker 1: 101440 requests, p50_us=64 p99_us=291
+  first request of a connection: p50_us=183 p99_us=620
+== skew-paced balanced round 5
+probe_rps=16005 p50_us=68 p99_us=510 p999_us=1409 max_us=12220 probe_conns=3201 hot_rps=3648
+  worker 0: 41020 requests, p50_us=54 p99_us=238
+  worker 1: 23000 requests, p50_us=258 p99_us=549
+  first request of a connection: p50_us=134 p99_us=815
+== mixed balanced round 5
+hot_rps=17311 light_p50_us=259 light_p99_us=796 light_p999_us=1803 light_max_us=4036
+  worker 0: 2 hot, 11 light
+  worker 1: 4 hot, 7 light
+== skew-closed cpu round 5
+probe_rps=33010 p50_us=68 p99_us=499 p999_us=612 max_us=3683 probe_conns=6602 hot_rps=3584
+  worker 0: 27120 requests, p50_us=275 p99_us=559
+  worker 1: 104920 requests, p50_us=64 p99_us=306
+  first request of a connection: p50_us=189 p99_us=605
+== skew-paced cpu round 5
+probe_rps=16000 p50_us=52 p99_us=141 p999_us=312 max_us=5559 probe_conns=3200 hot_rps=4166
+  worker 0: 0 requests, p50_us=NaN p99_us=NaN
+  worker 1: 64000 requests, p50_us=52 p99_us=141
+  first request of a connection: p50_us=59 p99_us=230
+== mixed cpu round 5
+hot_rps=17349 light_p50_us=354 light_p99_us=572 light_p999_us=723 light_max_us=1247
+  worker 0: 3 hot, 10 light
+  worker 1: 3 hot, 8 light

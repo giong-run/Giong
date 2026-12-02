@@ -2,7 +2,9 @@
 //!
 //! Every worker runs a TCP echo server and clients that connect to all of
 //! them, plus UDP, file and cross-worker traffic, and a proxy that forwards
-//! streams with `splice_to`. Clients mix clean closes,
+//! streams with `splice_to`. Even-numbered workers' listeners are balanced
+//! (`TcpListener::bind_balanced`, with `Builder::balance_by_cpu_time`), so
+//! connections are also handed from worker to worker, odd ones plain. Clients mix clean closes,
 //! aborts with unread data, half-closes and receives cancelled by a timeout.
 //! A thread outside the runtime samples the process's open descriptors and
 //! resident memory once a second.
@@ -1679,6 +1681,8 @@ fn run(workers: usize, secs: u64) -> Run {
         giong::Builder::new()
             .workers(workers)
             .recv_buffers(RECV_BUFFERS, 4096)
+            // The balanced listeners also read the workers' CPU time.
+            .balance_by_cpu_time(true)
             .build()
             .unwrap()
             .run(move |worker| {
@@ -1686,7 +1690,12 @@ fn run(workers: usize, secs: u64) -> Run {
                 let udp_socket = udp_sockets.lock().unwrap()[worker].take().unwrap();
                 let udp_peers = udp_peers.clone();
                 async move {
-                    let listener = TcpListener::bind(addr).expect("bind");
+                    let listener = if worker % 2 == 0 {
+                        TcpListener::bind_balanced(addr)
+                    } else {
+                        TcpListener::bind(addr)
+                    }
+                    .expect("bind");
                     let acceptor = giong::spawn({
                         let counters = counters.clone();
                         async move {
