@@ -95,7 +95,6 @@ dependencies = [
  "giong",
  "giong-tls",
  "ring",
- "zeroize",
 ]
 
 [[package]]
@@ -105,7 +104,6 @@ dependencies = [
  "giong",
  "giong-tls",
  "ring",
- "zeroize",
 ]
 
 [[package]]
@@ -114,7 +112,6 @@ version = "1.6.8"
 dependencies = [
  "giong",
  "giong-tls",
- "zeroize",
 ]
 
 [[package]]

@@ -74,6 +74,7 @@ pub mod fuzzing;
 mod pool;
 mod pubsub;
 mod resp;
+mod secret;
 mod value;
 
 pub use client::{Client, Watch};

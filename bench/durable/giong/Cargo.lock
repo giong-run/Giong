@@ -92,7 +92,6 @@ dependencies = [
  "giong",
  "giong-tls",
  "ring",
- "zeroize",
 ]
 
 [[package]]
@@ -101,6 +100,7 @@ version = "1.6.8"
 dependencies = [
  "giong",
  "libc",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

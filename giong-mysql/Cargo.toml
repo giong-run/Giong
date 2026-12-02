@@ -26,9 +26,6 @@ giong-tls = { path = "../giong-tls", version = "1.6.8" }
 # RSA-OAEP. Already compiled in through rustls, so it adds nothing to the
 # build.
 ring = "0.17"
-# Wipes the password and what is derived from it when they are dropped.
-# Already compiled in through rustls.
-zeroize = "1"
 
 [dev-dependencies]
 # Test sockets made by another implementation than giong's.

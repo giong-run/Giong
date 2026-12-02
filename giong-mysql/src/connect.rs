@@ -6,10 +6,10 @@ use std::net::{Shutdown, SocketAddr};
 use std::ops::{Deref, Range};
 use std::time::Duration;
 
+use crate::secret::{Wipe, Wiped};
 use giong::net::{Keepalive, TcpStream, UnixStream};
 use giong::RecvBuf;
 use giong_tls::TlsStream;
-use zeroize::{Zeroize, Zeroizing};
 
 use std::rc::Rc;
 
@@ -607,7 +607,7 @@ impl Setup {
         let mut out = Vec::with_capacity(4 + secret.len());
         self.seq = protocol::packet(&mut out, self.seq, |out| out.extend_from_slice(secret));
         let (r, mut out) = self.stream.write_all(out).await;
-        out.zeroize();
+        out.wipe();
         r.map_err(|e| Error::io(ErrorKind::Connect, "writing to the server failed", e))
     }
 }
@@ -738,8 +738,8 @@ async fn open(
 /// What to answer for an authentication plugin's first request.
 /// The password with a NUL after it, as the clear-text exchanges send it:
 /// sized so that nothing moves, and wiped when dropped.
-fn nul_terminated(password: &str) -> Zeroizing<Vec<u8>> {
-    let mut p = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+fn nul_terminated(password: &str) -> Wiped<Vec<u8>> {
+    let mut p = Wiped::new(Vec::with_capacity(password.len() + 1));
     p.extend_from_slice(password.as_bytes());
     p.push(0);
     p
@@ -760,10 +760,10 @@ fn first_response(plugin: &str, password: &str, nonce: &[u8]) -> Option<Vec<u8>>
 fn reveal_password(
     secret: &giong::grant::SecretRef,
     stream: &Stream,
-) -> Result<Zeroizing<String>, Error> {
+) -> Result<Wiped<String>, Error> {
     secret
         .reveal_to(stream, |bytes| {
-            std::str::from_utf8(bytes).map(|p| Zeroizing::new(p.to_owned()))
+            std::str::from_utf8(bytes).map(|p| Wiped::new(p.to_owned()))
         })
         .map_err(|e| Error::io(ErrorKind::Auth, "the password secret was not revealed", e))?
         .map_err(|_| {
@@ -874,7 +874,7 @@ async fn authenticate(
                         ))
                     }
                     other => first_response(other, password, &nonce)
-                        .map(Zeroizing::new)
+                        .map(Wiped::new)
                         .ok_or_else(|| {
                             Error::new(
                                 ErrorKind::Auth,

@@ -5,10 +5,10 @@ use std::net::Shutdown;
 use std::ops::Deref;
 use std::time::Duration;
 
+use crate::secret::Wipe;
 use giong::net::{Keepalive, TcpStream, UnixStream};
 use giong::RecvBuf;
 use giong_tls::TlsStream;
-use zeroize::Zeroize;
 
 use crate::cmd::{cmd, Cmd};
 use crate::config::{Config, Host};
@@ -268,10 +268,10 @@ fn hello(config: &Config, password: Option<&str>) -> Result<Vec<u8>, Error> {
 fn reveal_password(
     secret: &giong::grant::SecretRef,
     stream: &Stream,
-) -> Result<zeroize::Zeroizing<String>, Error> {
+) -> Result<crate::secret::Wiped<String>, Error> {
     secret
         .reveal_to(stream, |bytes| {
-            std::str::from_utf8(bytes).map(|p| zeroize::Zeroizing::new(p.to_owned()))
+            std::str::from_utf8(bytes).map(|p| crate::secret::Wiped::new(p.to_owned()))
         })
         .map_err(|e| Error::io(ErrorKind::Auth, "the password secret was not revealed", e))?
         .map_err(|_| {
@@ -313,7 +313,7 @@ async fn handshake(config: &Config, stream: Stream) -> Result<Startup, Error> {
     let out = hello(config, password)?;
     let (written, mut out) = stream.write_all(out).await;
     // It holds the password.
-    out.zeroize();
+    out.wipe();
     written.map_err(|e| connect_error(config, "writing to the server failed", e))?;
 
     let mut buf = ReadBuf::new();

@@ -2,9 +2,9 @@
 //! `mysql_native_password`, and the RSA encryption `caching_sha2_password`
 //! uses to send a password over a connection without TLS.
 
+use crate::secret::Wiped;
 use ring::digest::{digest, Context, SHA1_FOR_LEGACY_USE_ONLY as SHA1, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
-use zeroize::Zeroizing;
 
 use crate::error::{Error, ErrorKind};
 
@@ -53,7 +53,7 @@ pub(crate) fn rsa_encrypt_password(
     let key = RsaPublicKey::from_pem(pem)?;
     // Sized so that nothing moves (and leaves a copy behind) before it is
     // wiped.
-    let mut message = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+    let mut message = Wiped::new(Vec::with_capacity(password.len() + 1));
     message.extend_from_slice(password.as_bytes());
     message.push(0);
     if !nonce.is_empty() {
@@ -149,19 +149,19 @@ impl RsaPublicKey {
         // The padding hides nothing by itself (anyone can undo it), so every
         // buffer that holds the message, padded or not, is wiped, and so is
         // each number computed from it (see `BigUint`'s `Drop`).
-        let mut db = Zeroizing::new(Vec::with_capacity(k - H - 1));
+        let mut db = Wiped::new(Vec::with_capacity(k - H - 1));
         db.extend_from_slice(digest(&SHA1, b"").as_ref());
         db.resize(k - message.len() - H - 2, 0);
         db.push(1);
         db.extend_from_slice(message);
-        let mut seed = Zeroizing::new([0u8; H]);
+        let mut seed = Wiped::new([0u8; H]);
         rng.fill(&mut seed[..])
             .map_err(|_| key_error("no random bytes for the padding"))?;
         let db_mask = mgf1(&seed[..], db.len());
-        let masked_db = Zeroizing::new(xor(&db, &db_mask));
+        let masked_db = Wiped::new(xor(&db, &db_mask));
         let seed_mask = mgf1(&masked_db, H);
         let masked_seed = xor(&seed[..], &seed_mask);
-        let mut em = Zeroizing::new(Vec::with_capacity(k));
+        let mut em = Wiped::new(Vec::with_capacity(k));
         em.push(0);
         em.extend_from_slice(&masked_seed);
         em.extend_from_slice(&masked_db);
@@ -275,7 +275,7 @@ struct BigUint(Vec<u32>);
 /// copy is left behind by a reallocation.
 impl Drop for BigUint {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
+        crate::secret::Wipe::wipe(&mut self.0);
     }
 }
 
