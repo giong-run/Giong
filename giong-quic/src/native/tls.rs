@@ -166,6 +166,50 @@ pub struct Handshake {
     send: [CryptoSend; 3],
     events: VecDeque<Event>,
     complete: bool,
+    /// Server: the ClientHello is still to be looked at for its transport
+    /// parameters (see [`super::hello`]); what came of it so far, when it
+    /// came in pieces.
+    hello: Option<Vec<u8>>,
+}
+
+/// The `missing_extension` alert (RFC 8446, section 6.2).
+const MISSING_EXTENSION: u64 = 109;
+
+/// Looks at the ClientHello as it arrives: a version 1 one with its
+/// transport parameters only under the codepoint of the drafts is refused
+/// with `missing_extension` (RFC 9001, section 8.2), which rustls leaves
+/// to QUIC. Done (`held` taken) once the message is whole.
+fn check_hello(held: &mut Option<Vec<u8>>, piece: &[u8]) -> Result<(), Error> {
+    let Some(buf) = held.as_mut() else {
+        return Ok(());
+    };
+    let found = if buf.is_empty() {
+        super::hello::params(piece)
+    } else {
+        buf.extend_from_slice(piece);
+        super::hello::params(buf)
+    };
+    match found {
+        super::hello::Params::Incomplete => {
+            if buf.is_empty() {
+                buf.extend_from_slice(piece);
+            }
+            return Ok(());
+        }
+        super::hello::Params::DraftOnly => {
+            *held = None;
+            return Err(Error {
+                code: code::CRYPTO_ERROR + MISSING_EXTENSION,
+                reason: "the ClientHello has no quic_transport_parameters extension, only the \
+                         one of the QUIC drafts"
+                    .into(),
+            });
+        }
+        // rustls refuses these with the alert that fits each.
+        _ => {}
+    }
+    *held = None;
+    Ok(())
 }
 
 impl Handshake {
@@ -196,7 +240,11 @@ impl Handshake {
         params.encode(None, &mut p);
         let conn =
             quic::ServerConnection::new(config, version, p).map_err(|e| tls_error(None, e))?;
-        Ok(Handshake::new(quic::Connection::Server(conn), true))
+        let mut h = Handshake::new(quic::Connection::Server(conn), true);
+        if matches!(version, quic::Version::V1) {
+            h.hello = Some(Vec::new());
+        }
+        Ok(h)
     }
 
     fn new(conn: quic::Connection, is_server: bool) -> Handshake {
@@ -208,6 +256,7 @@ impl Handshake {
             send: Default::default(),
             events: VecDeque::new(),
             complete: false,
+            hello: None,
         }
     }
 
@@ -220,12 +269,24 @@ impl Handshake {
             reason: "CRYPTO data too far ahead".into(),
         })?;
         let mut result = Ok(());
+        let mut refused = None;
         let conn = &mut self.conn;
+        let hello = &mut self.hello;
+        let first = space == SpaceId::Initial;
         r.read(|piece| {
-            if result.is_ok() {
+            if result.is_ok() && refused.is_none() {
+                if first {
+                    if let Err(e) = check_hello(hello, piece) {
+                        refused = Some(e);
+                        return;
+                    }
+                }
                 result = conn.read_hs(piece);
             }
         });
+        if let Some(e) = refused {
+            return Err(e);
+        }
         if let Err(e) = result {
             return Err(tls_error(self.conn.alert().map(u8::from), e));
         }
@@ -461,6 +522,32 @@ pub(crate) mod tests {
         pump(&mut client, &mut server, 1200, false);
         let e = server.peer_params().unwrap().unwrap_err();
         assert_eq!(e.code, code::TRANSPORT_PARAMETER_ERROR);
+    }
+
+    #[test]
+    fn a_client_hello_with_only_draft_parameters_is_refused() {
+        for mtu in [1200, 100] {
+            let (sc, cc) = configs();
+            // rustls puts a draft client's parameters under 0xffa5.
+            let mut client = Handshake::client(
+                cc,
+                quic::Version::V1Draft,
+                "localhost".try_into().unwrap(),
+                &params(false),
+            )
+            .unwrap();
+            let mut server = Handshake::server(sc, quic::Version::V1, &params(true)).unwrap();
+            let mut pieces = Vec::new();
+            while let Some(p) = client.crypto_send(SpaceId::Initial).next_piece(mtu) {
+                pieces.push(p);
+            }
+            assert!(pieces.len() > 1 || mtu == 1200);
+            let e = pieces
+                .iter()
+                .find_map(|(off, data)| server.on_crypto(SpaceId::Initial, *off, data).err())
+                .expect("refused");
+            assert_eq!(e.code, code::CRYPTO_ERROR + MISSING_EXTENSION, "{e:?}");
+        }
     }
 
     #[test]

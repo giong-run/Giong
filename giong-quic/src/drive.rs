@@ -1170,12 +1170,28 @@ impl Shared {
                 if src.done() {
                     break Poll::Ready(Ok(()));
                 }
+                // As with quinn-proto, a stream takes no more than the
+                // peer lets it send: a writer the peer does not read from
+                // waits, and sees that it does.
+                let Some(credit) = conn.stream_credit(id) else {
+                    // Finished, reset or gone.
+                    break Poll::Ready(Err(error::lost_because(
+                        Why::LocallyClosed,
+                        "the stream is closed",
+                    )));
+                };
+                let credit = usize::try_from(credit).unwrap_or(usize::MAX);
+                if credit == 0 {
+                    c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+                    break Poll::Pending;
+                }
                 let room = usize::try_from(conn.write_room()).unwrap_or(usize::MAX);
                 if room == 0 {
                     conn.want_room();
                     add_waker(&mut c.room, cx.waker());
                     break Poll::Pending;
                 }
+                let room = room.min(credit);
                 if !conn.write(id, src.take(room)) {
                     // Finished, reset or gone.
                     break Poll::Ready(Err(error::lost_because(

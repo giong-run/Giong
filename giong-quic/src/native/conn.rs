@@ -2622,6 +2622,15 @@ impl Connection {
         self.streams.get(&id).is_some_and(|s| s.early)
     }
 
+    /// Bytes the peer's limit on a stream (MAX_STREAM_DATA) still takes
+    /// beyond what was written to it ([`Event::Writable`] says when it
+    /// grows); `None` when the stream takes no more writes (finished,
+    /// reset, gone, or not ours to send on).
+    pub fn stream_credit(&self, id: StreamId) -> Option<u64> {
+        let s = self.streams.get(&id)?.send.as_ref()?;
+        (!s.fin && s.reset.is_none()).then(|| s.credit())
+    }
+
     /// Room flow control leaves on a stream (and the connection) now.
     pub fn send_credit(&mut self, id: StreamId) -> u64 {
         let conn = self.flow.credit();
