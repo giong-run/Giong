@@ -1175,15 +1175,43 @@ fn refuse_on_shared(sql: &str, batch: bool) -> Result<(), Error> {
             ));
         }
         if words.lead == Lead::Copy && words.from_stdin {
-            return Err(Error::new(
-                ErrorKind::Statement,
-                "COPY ... FROM STDIN is not supported by giong-postgres yet, and on a connection \
-                 that other tasks share it would fail their statements too; nothing was sent. \
-                 Insert the rows with INSERT, several per statement",
-            ));
+            #[cfg(not(feature = "copy"))]
+            let message = "COPY ... FROM STDIN is not supported by giong-postgres without its \
+                 `copy` feature, and on a connection that other tasks share it would fail their \
+                 statements too; nothing was sent. Turn on the `copy` feature and use \
+                 pool.get().await?.copy_in(sql), or insert the rows with INSERT, several per \
+                 statement";
+            #[cfg(feature = "copy")]
+            let message = "COPY ... FROM STDIN needs the connection to itself while the data \
+                 streams, and the pool's own methods run statements on connections that other \
+                 tasks share; nothing was sent. Use a connection of this task's own: \
+                 let mut conn = pool.get().await?; let mut copy = conn.copy_in(sql).await?; \
+                 copy.send(data).await?; copy.finish().await?";
+            return Err(Error::new(ErrorKind::Statement, message));
         }
     }
     Ok(())
+}
+
+/// Whether `sql` is one `COPY ... FROM STDIN` (`Some(true)`) or one
+/// `COPY ... TO STDOUT` (`Some(false)`), and nothing else; `None` for
+/// anything else, several statements included.
+#[cfg(feature = "copy")]
+pub(crate) fn copy_kind(sql: &str) -> Option<bool> {
+    let mut statements = Statements {
+        sql,
+        i: 0,
+        first_only: false,
+    };
+    let words = statements.next()?;
+    if words.lead != Lead::Copy || statements.next().is_some() {
+        return None;
+    }
+    match (words.from_stdin, words.to_stdout) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
 }
 
 /// What the first word of a statement says about it, for
@@ -1255,6 +1283,11 @@ struct Words<'a> {
     len: usize,
     from_stdin: bool,
     after_from: bool,
+    /// `TO STDOUT` appears in a `COPY`.
+    #[cfg(feature = "copy")]
+    to_stdout: bool,
+    #[cfg(feature = "copy")]
+    after_to: bool,
 }
 
 impl<'a> Words<'a> {
@@ -1278,6 +1311,11 @@ impl<'a> Words<'a> {
         if self.lead == Lead::Copy {
             self.from_stdin |= self.after_from && word.eq_ignore_ascii_case("STDIN");
             self.after_from = word.eq_ignore_ascii_case("FROM");
+            #[cfg(feature = "copy")]
+            {
+                self.to_stdout |= self.after_to && word.eq_ignore_ascii_case("STDOUT");
+                self.after_to = word.eq_ignore_ascii_case("TO");
+            }
         }
     }
 
@@ -1631,6 +1669,40 @@ mod tests {
             assert!(!refused_in_batch(sql), "{sql}");
         }
         assert!(refused_in_batch("BEGIN; SET LOCAL a = 1; COMMIT; LISTEN x"));
+    }
+
+    #[cfg(feature = "copy")]
+    #[test]
+    fn copy_statements_are_told_apart() {
+        for sql in [
+            "COPY t FROM STDIN",
+            " copy t (a, \"b\") from stdin with (format csv, header)",
+            "COPY t FROM STDIN;",
+            "/* load */ COPY t FROM STDIN WHERE a > 'to stdout'",
+        ] {
+            assert_eq!(copy_kind(sql), Some(true), "{sql}");
+        }
+        for sql in [
+            "COPY t TO STDOUT",
+            "copy (select 'from stdin' from t) to stdout with (format binary)",
+            "COPY (DELETE FROM jobs RETURNING *) TO STDOUT -- done",
+        ] {
+            assert_eq!(copy_kind(sql), Some(false), "{sql}");
+        }
+        for sql in [
+            "",
+            "SELECT 1",
+            "COPY t FROM '/tmp/x'",
+            "COPY t TO '/tmp/x'",
+            "COPY t FROM PROGRAM 'cat'",
+            "COPY t FROM STDIN; SELECT 1",
+            "SELECT 1; COPY t TO STDOUT",
+            "COPY t FROM STDIN; COPY t FROM STDIN",
+            "INSERT INTO t SELECT 'COPY t FROM STDIN'",
+            "COPY t TO STDIN",
+        ] {
+            assert_eq!(copy_kind(sql), None, "{sql}");
+        }
     }
 
     #[test]

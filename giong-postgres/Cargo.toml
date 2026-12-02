@@ -22,6 +22,10 @@ unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
 # connection of its own. Off by default; without it, notifications are thrown
 # away as before and nothing of it is compiled.
 listen = []
+# `Client::copy_in` and `Client::copy_out`: `COPY ... FROM STDIN` and
+# `COPY ... TO STDOUT`, streamed with bounded memory. Off by default; without
+# it, nothing of it is compiled and COPY is refused as before.
+copy = []
 
 [dependencies]
 giong = { path = "..", version = "1.6.7" }

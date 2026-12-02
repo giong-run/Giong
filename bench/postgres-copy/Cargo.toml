@@ -1,0 +1,17 @@
+[package]
+name = "bench-postgres-copy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+giong = { path = "../.." }
+giong-postgres = { path = "../../giong-postgres", features = ["copy"] }
+# getrusage, for CPU time in microseconds.
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[workspace]
