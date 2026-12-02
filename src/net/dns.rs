@@ -1607,12 +1607,12 @@ mod tests {
         let r = chain_response(3, 2_300);
         let answer = parse_response(&r, 3, "c0.example", TYPE_A).unwrap();
         assert_eq!(answer.addrs, [IpAddr::from([192, 0, 2, 7])]);
+        // 0.01 s in a debug build, but 0.9 s under ThreadSanitizer alone and
+        // 2.3 s with other tests beside it; the old quadratic walk took 18 s
+        // without ThreadSanitizer, so the looser bound still catches it.
+        let bound = Duration::from_secs(if cfg!(giong_tsan) { 15 } else { 1 });
         if !cfg!(miri) {
-            assert!(
-                start.elapsed() < Duration::from_secs(1),
-                "{:?}",
-                start.elapsed()
-            );
+            assert!(start.elapsed() < bound, "{:?}", start.elapsed());
         }
         // Up to 16 links are followed.
         let r = chain_response(16, 0);

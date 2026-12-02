@@ -1247,6 +1247,9 @@ pub(crate) async fn handshake(
             ktls_unavailable(format!("the socket refused the tls protocol ({e})")),
         ));
     }
+    // Each receive stops at the end of a record, with the next ones still
+    // queued: a short receive does not mean the socket is empty.
+    tcp.recv_stops_short();
     let run = async {
         match start {
             Start::Server(config, chacha) => {

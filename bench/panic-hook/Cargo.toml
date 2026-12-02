@@ -1,0 +1,20 @@
+[package]
+name = "bench-panic-hook"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+giong = { path = "../.." }
+giong-http = { path = "../../giong-http" }
+
+[profile.release]
+debug = false
+
+# The same build with debug info: the standard hook then reads it on every
+# backtrace.
+[profile.relwithdebug]
+inherits = "release"
+debug = true
+
+[workspace]

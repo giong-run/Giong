@@ -1836,7 +1836,10 @@ impl Builder {
     /// on, and never lowered; a limit the program set itself before that is
     /// raised too. Pass `false` to keep the soft limit as it is, for example
     /// for a program that starts children which use `select(2)`, whose
-    /// descriptors must stay below 1,024 (children inherit the limit). A hard
+    /// descriptors must stay below 1,024 (children inherit the limit), or
+    /// set it back for those children only, as `docs/DEPLOYMENT.md` shows
+    /// (giong does not do that for every child: it would make each spawn a
+    /// `fork`, which costs more the more memory the process has). A hard
     /// limit of `unlimited` is read as `fs.nr_open`, the most Linux allows.
     pub fn raise_open_files_limit(mut self, enable: bool) -> Self {
         self.open_files = enable;
