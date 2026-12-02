@@ -222,14 +222,21 @@
 # on main 7f211c5 and on the change: -60, -30 and -60 instructions (spawn
 # -5.5%, yield -8.4%, channel -4.1%), the committed rows moved by the same
 # amount; every other row within 0.35%, epoll unchanged.
+# The io_uring spawn, yield and channel instruction rows: the driver on
+# giong's own io_uring binding (changelog.d/own-io-uring-binding.md), measured
+# locally on main 84bfa7d and on the change, one round each
+# (bench/results/own-uring/): spawn -16, yield -8, channel -16 instructions
+# (-1.6%, -2.4%, -1.2%); the rows take the change's CI values, which equal the
+# local ones. Every other io_uring row moved between -0.52% and -0.01%; epoll
+# within 0.31% (its code is unchanged).
 driver,case,metric,value,tolerance_pct
-io_uring,spawn,instructions,1023.4,1
+io_uring,spawn,instructions,1011.4,1
 io_uring,spawn,allocations,0.000,1
-io_uring,yield,instructions,328.2,1
+io_uring,yield,instructions,321.2,1
 io_uring,yield,allocations,0.000,1
 io_uring,oneshot,instructions,278.1,1
 io_uring,oneshot,allocations,1.000,1
-io_uring,channel,instructions,1384.4,1
+io_uring,channel,instructions,1375.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
