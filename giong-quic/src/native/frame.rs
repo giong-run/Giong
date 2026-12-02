@@ -1080,7 +1080,7 @@ mod tests {
         let Frame::Ack(a) = got[2] else {
             panic!("{:?}", got[2])
         };
-        assert_eq!(a.ranges().collect::<Vec<_>>(), [4..=5]);
+        assert!(a.ranges().eq(std::iter::once(4..=5)));
         assert_eq!(
             got[3],
             Frame::Stream(Stream {
@@ -1143,7 +1143,10 @@ mod tests {
         assert_eq!(write_ack(&mut out, &[5..=9, 4..=4], 0, None), None);
         assert_eq!(write_ack(&mut out, &[5..=9, 10..=12], 0, None), None);
         assert_eq!(write_ack(&mut out, &[], 0, None), None);
-        assert_eq!(write_ack(&mut out[..3], &[5..=9], 0, None), None);
+        assert_eq!(
+            write_ack(&mut out[..3], std::slice::from_ref(&(5..=9)), 0, None),
+            None
+        );
         // Adjacent ranges need a gap of at least one packet: 5..=9 then
         // 0..=3 (gap 0 means one missing packet, 4).
         let (n, _) = write_ack(&mut out, &[5..=9, 0..=3], 0, None).unwrap();
