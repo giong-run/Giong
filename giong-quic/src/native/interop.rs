@@ -11,11 +11,12 @@ use bytes::{Bytes, BytesMut};
 use quinn_proto as qp;
 
 use super::cid::ConnectionId;
-use super::conn::{Config, Connection, Event};
+use super::conn::{Closed, Config, Connection, Event};
 use super::packet;
 use super::recovery::EcnCodepoint;
 use super::stream::{Dir, StreamId};
 use super::tls::tests::configs;
+use super::token::ResetKey;
 
 const OURS: &str = "127.0.0.1:5544";
 
@@ -24,21 +25,31 @@ struct Quinn {
     conn: Option<(qp::ConnectionHandle, qp::Connection)>,
     /// Streams quinn accepted, with what it read from them.
     read: Vec<(qp::StreamId, Vec<u8>, bool)>,
+    /// A server that answers a first Initial with a Retry.
+    retry: bool,
+    /// Where our datagrams come from, as quinn sees them.
+    peer: SocketAddr,
 }
 
 impl Quinn {
     fn server(tls: &rustls::ServerConfig, seed: u8) -> Quinn {
+        Self::server_with(tls, seed, qp::EndpointConfig::default())
+    }
+
+    fn server_with(tls: &rustls::ServerConfig, seed: u8, config: qp::EndpointConfig) -> Quinn {
         let crypto = qp::crypto::rustls::QuicServerConfig::try_from(tls.clone()).unwrap();
         let server = qp::ServerConfig::with_crypto(Arc::new(crypto));
         Quinn {
             ep: qp::Endpoint::new(
-                Arc::new(qp::EndpointConfig::default()),
+                Arc::new(config),
                 Some(Arc::new(server)),
                 false,
                 Some([seed; 32]),
             ),
             conn: None,
             read: Vec::new(),
+            retry: false,
+            peer: OURS.parse().unwrap(),
         }
     }
 
@@ -62,6 +73,8 @@ impl Quinn {
             ep,
             conn: Some(conn),
             read: Vec::new(),
+            retry: false,
+            peer: OURS.parse().unwrap(),
         }
     }
 
@@ -79,12 +92,19 @@ impl Quinn {
         replies: &mut Vec<Vec<u8>>,
     ) {
         let mut buf = Vec::new();
-        let from: SocketAddr = OURS.parse().unwrap();
+        let from = self.peer;
         let ecn = ecn.and_then(|e| qp::EcnCodepoint::from_bits(e.bits()));
         match self
             .ep
             .handle(now, from, None, ecn, BytesMut::from(data), &mut buf)
         {
+            Some(qp::DatagramEvent::NewConnection(inc))
+                if self.retry && !inc.remote_address_validated() =>
+            {
+                let mut b = Vec::new();
+                let t = self.ep.retry(inc, &mut b).unwrap();
+                replies.push(b[..t.size].to_vec());
+            }
             Some(qp::DatagramEvent::NewConnection(inc)) => {
                 let mut b = Vec::new();
                 let c = self.ep.accept(inc, now, &mut b, None).unwrap();
@@ -108,6 +128,15 @@ impl Quinn {
 
     /// Datagrams quinn wants to send now, with their ECN codepoints.
     fn transmit_ecn(&mut self, now: Instant) -> Vec<(Vec<u8>, Option<EcnCodepoint>)> {
+        self.transmit_to(now)
+            .into_iter()
+            .map(|(d, e, _)| (d, e))
+            .collect()
+    }
+
+    /// Datagrams quinn wants to send now, with their ECN codepoints and
+    /// destinations.
+    fn transmit_to(&mut self, now: Instant) -> Vec<(Vec<u8>, Option<EcnCodepoint>, SocketAddr)> {
         let mut out = Vec::new();
         let Some((h, c)) = self.conn.as_mut() else {
             return out;
@@ -127,6 +156,7 @@ impl Quinn {
                 Some(t) => out.push((
                     buf[..t.size].to_vec(),
                     t.ecn.and_then(|e| EcnCodepoint::from_bits(e as u8)),
+                    t.destination,
                 )),
                 None => break,
             }
@@ -435,6 +465,520 @@ fn quinn_against_server(seed: u8) -> u32 {
 /// The 1 MiB echo through a path that loses one datagram in ten each way:
 /// our loss recovery against quinn-proto's, both ways.
 #[test]
+fn our_client_follows_a_quinn_retry() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 9);
+    quinn.retry = true;
+    let mut ours = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(
+        ours.is_established(),
+        "handshake with quinn after its Retry"
+    );
+    assert!(ours.retry_scid.is_some());
+    echo_with_quinn(&mut ours, &mut quinn, &mut now);
+}
+
+#[test]
+fn a_quinn_client_follows_our_retry() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 11);
+    let key = super::token::TokenKey::random();
+    let peer = [127, 0, 0, 1, 0x15, 0xb8];
+    // The first Initial: answered with a Retry.
+    let first = quinn.transmit(now);
+    let h = packet::parse(&first[0], 8).unwrap();
+    let odcid = ConnectionId::new(h.dcid).unwrap();
+    let token = key.retry_token(&peer, &odcid, 50);
+    let mut retry = [0; 256];
+    let r = packet::write_retry(&mut retry, h.scid, &cid(9), &odcid, &token).unwrap();
+    let mut none = Vec::new();
+    quinn.handle(now, &retry[..r], &mut none);
+    // The second carries the token, to the Retry's Source Connection ID.
+    let second = quinn.transmit(now);
+    let h = packet::parse(&second[0], 8).unwrap();
+    assert_eq!(h.dcid, &cid(9)[..]);
+    let original = key.validate_retry(h.token, &peer, 51, 10).unwrap();
+    assert_eq!(original, odcid);
+    let mut ours = Connection::accept_retried(
+        sc,
+        Config::default(),
+        cid(2),
+        cid(9),
+        ConnectionId::new(h.scid).unwrap(),
+        original,
+        now,
+    )
+    .unwrap();
+    for mut d in second {
+        ours.handle(now, &mut d);
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    assert!(
+        !quinn.c().is_handshaking(),
+        "quinn took our Retry's parameters"
+    );
+}
+
+/// A 1 MiB echo through quinn's echo server.
+fn echo_with_quinn(ours: &mut Connection, quinn: &mut Quinn, now: &mut Instant) {
+    let msg = message();
+    let id = ours.open(Dir::Bi).unwrap();
+    ours.write(id, Bytes::from(msg.clone()));
+    ours.finish(id);
+    let mut back = Vec::new();
+    run(ours, quinn, now, |o, q| {
+        q.echo();
+        q.pending();
+        o.read(id, |b| back.extend_from_slice(b));
+    });
+    assert!(back == msg);
+}
+
+/// Configurations for early data.
+fn early_configs() -> (rustls::ServerConfig, Arc<rustls::ClientConfig>) {
+    let (sc, cc) = configs();
+    let mut sc = (*sc).clone();
+    sc.max_early_data_size = u32::MAX;
+    let mut cc = (*cc).clone();
+    cc.enable_early_data = true;
+    (sc, Arc::new(cc))
+}
+
+#[test]
+fn our_client_sends_early_data_to_quinn() {
+    let (sc, cc) = early_configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 21);
+    let connect = |now| {
+        Connection::connect(
+            cc.clone(),
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap()
+    };
+    // The first connection leaves a ticket.
+    let mut ours = connect(now);
+    assert!(!ours.has_0rtt());
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    // The second sends its request in 0-RTT.
+    let mut quinn = Quinn::server(&sc, 22);
+    let mut ours = connect(now);
+    assert!(ours.has_0rtt());
+    let id = ours.open(Dir::Bi).unwrap();
+    ours.write(id, Bytes::from_static(b"early request"));
+    ours.finish(id);
+    let mut back = Vec::new();
+    // Whether quinn was still in its handshake when the stream came.
+    let mut early_at_quinn = None;
+    run(&mut ours, &mut quinn, &mut now, |o, q| {
+        q.echo();
+        if early_at_quinn.is_none() && !q.read.is_empty() {
+            early_at_quinn = Some(q.c().is_handshaking());
+        }
+        q.pending();
+        o.read(id, |b| back.extend_from_slice(b));
+    });
+    assert!(ours.accepted_0rtt());
+    assert_eq!(early_at_quinn, Some(true), "quinn took the stream in 0-RTT");
+    assert_eq!(back, b"early request");
+}
+
+#[test]
+fn a_quinn_client_sends_early_data_to_us() {
+    let (sc, cc) = early_configs();
+    let sc = Arc::new(sc);
+    let accept = |quinn: &mut Quinn, now| {
+        let first = quinn.transmit(now);
+        let h = packet::parse(&first[0], 8).unwrap();
+        let mut ours = Connection::accept(
+            sc.clone(),
+            Config::default(),
+            cid(2),
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+            now,
+        )
+        .unwrap();
+        for mut d in first {
+            ours.handle(now, &mut d);
+        }
+        ours
+    };
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 23);
+    let mut ours = accept(&mut quinn, now);
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    // Again: quinn opens a stream before its first flight.
+    let mut quinn = Quinn::client(&cc, now, 24);
+    let c = quinn.c();
+    assert!(c.has_0rtt(), "quinn resumes with early data");
+    let qid = c.streams().open(qp::Dir::Bi).unwrap();
+    c.send_stream(qid).write(b"early hello").unwrap();
+    c.send_stream(qid).finish().unwrap();
+    let mut ours = accept(&mut quinn, now);
+    assert!(ours.has_0rtt());
+    // The first flight brought the stream; answered at once.
+    let id = StreamId(0);
+    let mut got = Vec::new();
+    let mut answered = false;
+    run(&mut ours, &mut quinn, &mut now, |o, _| {
+        while o.accept_stream().is_some() {}
+        o.read(id, |b| got.extend_from_slice(b));
+        if !answered && o.is_finished(id) {
+            o.write(id, Bytes::from_static(b"hi"));
+            o.finish(id);
+            answered = true;
+        }
+    });
+    assert_eq!(got, b"early hello");
+    assert!(answered);
+    assert!(quinn.c().accepted_0rtt());
+}
+
+#[test]
+fn datagrams_go_both_ways_with_quinn() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 31);
+    let config = Config {
+        datagram_frame_size: Some(65_535),
+        ..Config::default()
+    };
+    let mut ours = Connection::connect(
+        cc,
+        config,
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    for i in 0..5u8 {
+        ours.send_datagram(Bytes::from(vec![i; 900])).unwrap();
+    }
+    quinn
+        .c()
+        .datagrams()
+        .send(Bytes::from_static(b"from quinn"), false)
+        .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    let at_quinn: Vec<Bytes> = std::iter::from_fn(|| quinn.c().datagrams().recv()).collect();
+    assert_eq!(at_quinn.len(), 5);
+    assert!(at_quinn
+        .iter()
+        .enumerate()
+        .all(|(i, d)| d[..] == [i as u8; 900][..]));
+    assert_eq!(ours.recv_datagram().as_deref(), Some(&b"from quinn"[..]));
+}
+
+/// Connection IDs both ways, and quinn's stateless reset closing our
+/// client once the quinn endpoint has forgotten the connection.
+#[test]
+fn our_client_takes_quinn_ids_and_its_stateless_reset() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    // IDs any endpoint with the same keys takes as its own (the default
+    // ones carry a per-endpoint hash).
+    let mut ec = qp::EndpointConfig::default();
+    ec.cid_generator(|| Box::new(qp::RandomConnectionIdGenerator::new(8)));
+    let mut quinn = Quinn::server_with(&sc, 41, ec);
+    let mut ours = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    // quinn fills our limit of 4.
+    assert_eq!(ours.remote_cid_count(), 4);
+    let wanted = ours.cids_wanted();
+    assert!(wanted > 0);
+    for b in 0..wanted as u8 {
+        assert!(ours.add_cid(cid(30 + b)));
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    // At least once each: probes may repeat them.
+    assert!(quinn.c().stats().frame_rx.new_connection_id >= wanted as u64);
+    assert!(ours.is_established());
+    while ours.poll_event().is_some() {}
+    // A new endpoint with the same keys, as after a restart: our next
+    // packet draws a reset.
+    let config = Arc::new(quinn.ep.config().clone());
+    quinn.ep = qp::Endpoint::new(config, None, false, None);
+    quinn.conn = None;
+    let id = ours.open(Dir::Bi).unwrap();
+    ours.write(id, Bytes::from_static(b"anyone there?"));
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert_eq!(ours.poll_event(), Some(Event::Closed(Closed::Reset)));
+}
+
+/// Our server's IDs and reset tokens, as a quinn client takes them.
+#[test]
+fn a_quinn_client_takes_our_ids_and_our_stateless_reset() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 43);
+    let first = quinn.transmit(now);
+    let h = packet::parse(&first[0], 8).unwrap();
+    let key = Arc::new(ResetKey::random());
+    let config = Config {
+        reset_key: Some(key.clone()),
+        ..Config::default()
+    };
+    let mut ours = Connection::accept(
+        sc,
+        config,
+        cid(2),
+        ConnectionId::new(h.dcid).unwrap(),
+        ConnectionId::new(h.scid).unwrap(),
+        now,
+    )
+    .unwrap();
+    for mut d in first {
+        ours.handle(now, &mut d);
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    assert!(ours.is_established());
+    let wanted = ours.cids_wanted();
+    assert!(wanted > 0);
+    for b in 0..wanted as u8 {
+        assert!(ours.add_cid(cid(20 + b)));
+    }
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    // At least once each: a probe on this run's 30 ms steps (past our
+    // PTO, before quinn's delayed ACK) may repeat them.
+    assert!(quinn.c().stats().frame_rx.new_connection_id >= wanted as u64);
+    // The reset our endpoint would send for a packet to cid(2) once it
+    // forgot the connection.
+    let mut reset = [0; 43];
+    let n =
+        packet::write_stateless_reset(&mut reset, 43, &key.token(&cid(2)), &[0x33; 64]).unwrap();
+    let mut replies = Vec::new();
+    quinn.handle(now, &reset[..n], &mut replies);
+    let mut lost = None;
+    while let Some(e) = quinn.c().poll() {
+        if let qp::Event::ConnectionLost { reason } = e {
+            lost = Some(reason);
+        }
+    }
+    assert_eq!(lost, Some(qp::ConnectionError::Reset));
+}
+
+/// Moves datagrams with addresses until `app` says it is done: ours come
+/// to quinn from `quinn.peer`, and reach it only if sent to `quinn_at`
+/// (when ours is the server); quinn's reach ours only if sent to
+/// `quinn.peer`, from `quinn_at`. Timers fire on virtual time.
+fn run_at(
+    ours: &mut Connection,
+    quinn: &mut Quinn,
+    now: &mut Instant,
+    mut quinn_at: impl FnMut() -> SocketAddr,
+    mut app: impl FnMut(&mut Connection, &mut Quinn, Instant) -> bool,
+) {
+    let start = *now;
+    let mut buf = vec![0; 65536];
+    let server = !ours.is_client();
+    loop {
+        let mut moved = false;
+        let mut to_ours = Vec::new();
+        while let Some(t) = ours.poll_transmit_to(*now, &mut buf) {
+            moved = true;
+            if !server || t.to == Some(quinn_at()) {
+                let mut replies = Vec::new();
+                quinn.handle_ecn(*now, &buf[..t.len], t.ecn, &mut replies);
+                to_ours.extend(replies.into_iter().map(|d| (d, None)));
+            }
+        }
+        for (d, ecn, to) in quinn.transmit_to(*now) {
+            moved = true;
+            if server || to == quinn.peer {
+                to_ours.push((d, ecn));
+            }
+        }
+        for (mut d, ecn) in to_ours {
+            ours.handle_from(*now, quinn_at(), &mut d, ecn);
+        }
+        if app(ours, quinn, *now) {
+            return;
+        }
+        if !moved {
+            let theirs = quinn.conn.as_mut().and_then(|(_, c)| c.poll_timeout());
+            let t = [ours.next_timeout(), theirs]
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("a timer");
+            *now = (*now).max(t);
+            ours.on_timeout(*now);
+        }
+        assert!(*now - start < Duration::from_secs(60), "stuck");
+    }
+}
+
+/// Our client moves to a new address halfway through an upload; quinn's
+/// server follows it and validates the path, and ours validates its own.
+#[test]
+fn our_client_moves_and_a_quinn_server_follows() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 51);
+    let server_at: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let mut ours = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || server_at,
+        |o, _, _| {
+            if o.is_established() {
+                for b in 0..o.cids_wanted() as u8 {
+                    o.add_cid(cid(30 + b));
+                }
+            }
+            o.is_established() && o.remote_cid_count() > 1
+        },
+    );
+    let id = ours.open(Dir::Uni).unwrap();
+    let total = 1 << 20;
+    ours.write(id, Bytes::from(vec![5; total]));
+    ours.finish(id);
+    let mut read = 0;
+    let mut moved = false;
+    let new_at: SocketAddr = "203.0.113.9:50001".parse().unwrap();
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || server_at,
+        |o, q, t| {
+            let c = q.c();
+            if let Some(qid) = c.streams().accept(qp::Dir::Uni) {
+                assert_eq!(qid.index(), 0);
+            }
+            let qid = qp::StreamId::new(qp::Side::Client, qp::Dir::Uni, 0);
+            let mut rs = c.recv_stream(qid);
+            if let Ok(mut chunks) = rs.read(true) {
+                while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                    read += chunk.bytes.len();
+                }
+                let _ = chunks.finalize();
+            }
+            if !moved && read > total / 3 {
+                assert!(o.migrate(t));
+                q.peer = new_at;
+                moved = true;
+            }
+            read == total && o.path_validated()
+        },
+    );
+    assert!(moved);
+    assert_eq!(quinn.c().remote_address(), new_at);
+    assert!(ours.is_established());
+}
+
+/// A quinn client's NAT rebinding: our server follows it to the new port
+/// and validates the path with quinn's PATH_RESPONSE.
+#[test]
+fn our_server_follows_a_rebound_quinn_client() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 53);
+    let first = quinn.transmit(now);
+    let h = packet::parse(&first[0], 8).unwrap();
+    let mut ours = Connection::accept(
+        sc,
+        Config::default(),
+        cid(2),
+        ConnectionId::new(h.dcid).unwrap(),
+        ConnectionId::new(h.scid).unwrap(),
+        now,
+    )
+    .unwrap();
+    let old_at: SocketAddr = "198.51.100.7:50000".parse().unwrap();
+    let new_at: SocketAddr = "198.51.100.7:61000".parse().unwrap();
+    for mut d in first {
+        ours.handle_from(now, old_at, &mut d, None);
+    }
+    let at = std::cell::Cell::new(old_at);
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || at.get(),
+        |o, q, _| {
+            if o.is_established() {
+                for b in 0..o.cids_wanted() as u8 {
+                    o.add_cid(cid(20 + b));
+                }
+            }
+            o.is_established() && !q.c().is_handshaking() && o.remote_cid_count() > 1
+        },
+    );
+    let qid = quinn.c().streams().open(qp::Dir::Uni).unwrap();
+    let total = 1 << 20;
+    let msg = vec![9u8; total];
+    let mut sent = 0;
+    let mut got = 0;
+    run_at(
+        &mut ours,
+        &mut quinn,
+        &mut now,
+        || at.get(),
+        |o, q, _| {
+            let c = q.c();
+            while sent < total {
+                match c.send_stream(qid).write(&msg[sent..]) {
+                    Ok(n) if n > 0 => sent += n,
+                    _ => break,
+                }
+            }
+            if sent == total {
+                let _ = c.send_stream(qid).finish();
+            }
+            while o.accept_stream().is_some() {}
+            o.read(StreamId(2), |b| got += b.len());
+            if got > total / 3 {
+                at.set(new_at);
+            }
+            got == total && o.path_validated()
+        },
+    );
+    assert_eq!(ours.remote_addr(), Some(new_at));
+}
+
+#[test]
 fn echoes_with_quinn_survive_loss() {
     for every in [10, 7] {
         let (lost_c, back_c) = client_against_quinn_lossy(every);
@@ -452,7 +996,7 @@ fn client_against_quinn_lossy(every: usize) -> (u64, usize) {
     let mut quinn = Quinn::server(&sc, 3);
     let mut ours = Connection::connect(
         cc,
-        Config::default(),
+        lossy_config(),
         "localhost".try_into().unwrap(),
         cid(1),
         cid(7),
@@ -482,10 +1026,20 @@ fn client_against_quinn_lossy(every: usize) -> (u64, usize) {
     (ours.lost_packets, back.len())
 }
 
-/// Our side validated quinn's ECN counts, and quinn kept marking, so it
-/// validated ours.
+/// Our side updates its keys every 64 packets.
+fn lossy_config() -> Config {
+    Config {
+        key_update_after: Some(64),
+        ..Config::default()
+    }
+}
+
+/// Our side validated quinn's ECN counts, quinn kept marking, so it
+/// validated ours, and it followed our key updates.
 fn assert_ecn_both_ways(ours: &Connection) {
     assert!(ours.ecn_capable(), "ours did not validate quinn's counts");
+    // ... and quinn followed our key updates.
+    assert!(ours.own_key_updates > 10, "{}", ours.own_key_updates);
     let ect0 = ours.ecn_received().ect0;
     assert!(ect0 > 200, "quinn marked {ect0} packets");
 }
@@ -498,7 +1052,7 @@ fn quinn_against_server_lossy(every: usize) -> (u64, usize) {
     let h = packet::parse(&first[0].0, 8).unwrap();
     let mut ours = Connection::accept(
         sc,
-        Config::default(),
+        lossy_config(),
         cid(2),
         ConnectionId::new(h.dcid).unwrap(),
         ConnectionId::new(h.scid).unwrap(),

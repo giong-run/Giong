@@ -226,11 +226,160 @@ Done on the branch:
     ECN validates in both directions; over UDP on giong with the default windows (4 MiB echo,
     where loopback's own drops are recovered); the `conn` fuzz target.
 
-Next, in order: Retry, resumption and 0-RTT, our own key updates, version negotiation
-(milestone 4); migration and datagrams (milestone 5); the native endpoint
-(routing by connection ID per worker) and the swap behind the public API;
-the interop runner against quiche, ngtcp2 and msquic and the benchmarks
-against quinn (milestone 6); then the eBPF steering measurement.
+- Native, milestone 4 (done):
+  - Our own key updates (RFC 9001, 6): `Connection::initiate_key_update`,
+    and on their own after `Config::key_update_after` packets (by default
+    7/8 of the AEAD's confidentiality limit, 2^23 packets for AES-GCM);
+    the next update waits for an ACK of a packet in the current phase; a
+    packet in the other phase is the peer's update only above the lowest
+    packet number received in the current phase, and older ones use the
+    previous key, kept for three PTOs (6.5). The integrity limit closes
+    the connection with AEAD_LIMIT_REACHED (6.6), as does a used-up key
+    that cannot be updated.
+  - Checked: our updates every 50 packets through loss and reordering in
+    memory; quinn-proto follows ours (every 64 packets) both ways under
+    loss; the `conn` fuzz target updates every 40 packets and on demand.
+  - Retry (RFC 9000 8.1 and 17.2.5, RFC 9001 5.8): `packet::write_retry`
+    and the integrity tag (checked against RFC 9001 A.4);
+    `native::token::TokenKey` seals stateless tokens (the first
+    Destination Connection ID and the time issued, AES-256-GCM, the
+    client's address as associated data); the client takes one Retry
+    before any server Initial if its tag is right, sends its handshake
+    again to the new ID with the token and new Initial keys, and checks
+    retry_source_connection_id; `Connection::accept_retried` serves a
+    client whose token checked out, its address validated.
+  - Checked: in memory both ways, Retries with a wrong tag, an empty
+    token or the same ID dropped, a second Retry ignored, a server
+    claiming a Retry it never sent refused; quinn-proto's Retry followed
+    by our client and ours by quinn-proto's client.
+  - Version negotiation (RFC 9000, 6): `packet::write_version_negotiation`
+    for the endpoint; a client that has heard nothing else from the server
+    takes one for its own IDs, drops it if it lists QUIC v1, and otherwise
+    ends the attempt with `Closed::VersionMismatch`.
+  - 0-RTT (RFC 9001 4.6, RFC 9000 7.4.1): a client resuming with early
+    data opens streams before the handshake ends within the server's
+    remembered limits and sends them in 0-RTT packets (coalesced after
+    its Initial); a server whose rustls took the early data opens them
+    with the 0-RTT keys until the first 1-RTT packet. With the 1-RTT keys
+    the client learns the answer: accepted, the server's limits may not
+    have shrunk; refused, the 0-RTT packets are dropped unsent, its
+    streams are gone and their numbers start again
+    (`Event::ZeroRttRejected`), as quinn-proto does. rustls's session
+    cache lets each ticket carry early data once per server.
+  - Checked: early data read by the server from the first datagram and
+    answered; a refusal and the stream reopened; our client's early data
+    taken by quinn-proto during its handshake, and quinn-proto's by our
+    server; the `conn` fuzz target's warm-up connection makes the next
+    one resume with early data.
+
+- Native, milestone 5 (done):
+  - Unreliable datagrams (RFC 9221): `Config::datagram_frame_size` offers
+    them; `send_datagram` (refused when the peer takes none or it does not
+    fit one packet), `recv_datagram`, `Event::Datagrams`,
+    `max_datagram_size`; DATAGRAM frames are ack-eliciting and congestion
+    controlled but never sent again; past `Config::datagram_buffer` bytes
+    the oldest go. Checked in memory (both ways, under loss, a full
+    queue) and both ways with quinn-proto.
+  - ACKs ride only on packets sent after something ack-eliciting arrived
+    (or when one is due), not on every packet: 31 MiB in memory went from
+    436.4M to 412.9M instructions (callgrind, -5.4%; quinn-proto 557.2M).
+  - Connection IDs (RFC 9000, 5.1): `cids_wanted` and `add_cid` issue
+    spare IDs (NEW_CONNECTION_ID, up to the peer's
+    `active_connection_id_limit` or 8); packets to any of them are ours;
+    the peer's are kept up to `Config::active_cid_limit` (4), and a raised
+    retire_prior_to moves us to its lowest remaining ID and retires the
+    rest (RETIRE_CONNECTION_ID); a peer retiring ours gives
+    `Event::CidRetired` for the endpoint to forget it. Sequence numbers
+    reused for another ID or token, IDs past the limit, a retirement of
+    an ID never issued or of the one the packet came to all close the
+    connection.
+  - Stateless reset (RFC 9000, 10.3): `token::ResetKey` derives each
+    ID's token (HMAC-SHA256), so an endpoint that forgot a connection
+    can still answer for it (`packet::write_stateless_reset`); a short
+    packet nothing could be read from that ends in the token of the
+    peer's ID we use closes the connection (`Closed::Reset`), compared in
+    constant time. Checked in memory, by quinn-proto's reset after its
+    endpoint forgot our client, by quinn-proto's client taking our
+    server's reset, and by the `conn` fuzz target forging resets with
+    the ends' key.
+  - Path validation and migration (RFC 9000, 8.2 and 9): datagrams come
+    in with `handle_from` (the sender's address) and go out with
+    `poll_transmit_to` (`Transmit::to`). A server follows its client to a
+    new address when a packet from there is the newest yet and carries
+    more than probing frames: it moves to a fresh ID of the client's,
+    keeps congestion control and RTT when only the port changed (a NAT
+    rebinding) and starts both afresh otherwise, holds to three times
+    what it received there until a padded PATH_CHALLENGE is answered,
+    and goes back to the last validated path if none is (three PTOs, at
+    least 2 s). Probes from elsewhere are answered there and move
+    nothing; clients drop datagrams from anywhere but the server, and no
+    one moves before the handshake is confirmed. A client whose socket
+    moved calls `migrate` (a new server ID, fresh congestion control, a
+    PATH_CHALLENGE), unless the server sent disable_active_migration.
+    Checked in memory (rebinding mid-transfer, a client moving, probes
+    from elsewhere, an attacker's forwarded copy that fails validation),
+    against quinn-proto both ways (our client moving under a quinn
+    server, a quinn client rebinding under ours), over real loopback
+    sockets (`tests/native_udp.rs` now sends where `Transmit::to` says),
+    and in the `conn` fuzz target (the client's address changing with
+    or without `migrate`, copies forwarded from other addresses).
+  - What milestone 5 costs: the same 31 MiB in memory takes 426.5M
+    instructions against 422.9M for the commit before it, built and
+    counted again on the same machine and compiler (+0.8%; the cached
+    reset token, the tail read in place and the cold path frames took
+    back what they could). quinn-proto: 556.8M, so ours is 23% under.
+
+- Native endpoint (done):
+  - `native::endpoint`, without I/O like the connection: datagrams are
+    routed by Destination Connection ID (ours name the worker, as
+    quinn-proto's do through `route::WorkerCids`), and a client's
+    Initial is routed by the ID it chose until the handshake ends. A
+    first Initial of 1,200 bytes or more makes a connection, draws a
+    Retry once `retry_above` connections wait to be accepted, or a
+    CONNECTION_REFUSED past `max_unaccepted` or once the endpoint is
+    closed (the quinn-proto engine's bounds, 64 and 1,024). An unknown
+    version draws a version negotiation; a short packet for an ID laid
+    out as ours that is no longer known draws a stateless reset one byte
+    smaller than it, at most one per 20 ms; one that ends in the reset
+    token of a connection's peer goes to that connection first (a map
+    by token, not a look at every connection). Spare IDs are issued as
+    each connection takes them and stop being routed when the peer
+    retires them. Checked in memory (a connection, Retry, refusal,
+    version negotiation, a forgotten connection reset, a client moving
+    to a new ID and address) and by the `endpoint` fuzz target (real
+    handshakes, damaged and made-up datagrams, no answer larger than
+    three times its datagram): clean over about 1.6 million runs in 15
+    minutes.
+- Native engine behind the public API (opt-in):
+  - `src/engine.rs` puts either engine under `Endpoint`, `Connection`
+    and the streams; with `unstable-native-quic`, `GIONG_QUIC_ENGINE=native`
+    in the environment picks the native one when an endpoint is bound.
+    `src/drive.rs` is `src/proto.rs` for the native endpoint: one per
+    worker, GSO batches of up to ten datagrams of one size to one place,
+    the cross-worker routing of `src/route.rs`, answers from the local
+    address the peer sent to, and the same errors in the same words.
+  - What the driver needed from the connection: stream reset and stop
+    codes in events (a stream may be gone before they are read), a
+    connection-wide send buffer with `Event::WriteRoom`, writes held to
+    the peer's MAX_STREAM_DATA as quinn-proto holds them (HTTP/3's QPACK
+    decoder stream cap relies on a writer seeing that), RESET_STREAM
+    acknowledgements (sent again when lost, even once the stream is gone;
+    `send_done` and `flushed` wait for them), keep-alive PINGs,
+    `Event::StreamsAvailable`, stats, and stream priorities: streams with
+    something to send wait in a queue by priority and take turns a packet
+    each, where building a packet used to look at every stream.
+  - The native server also refuses a version 1 ClientHello whose
+    transport parameters are only under the drafts' codepoint
+    (`missing_extension`, RFC 9001 8.2), as `src/crypto.rs` does for
+    quinn-proto.
+  - Checked: giong-quic's integration tests (`echo`, `route`, `config`)
+    and giong-http's 87 HTTP/3 tests pass on it, in about the time they
+    take on quinn-proto.
+
+Next, in order: HTTP/3 against Chrome and aioquic and h3spec on the
+native engine; the interop runner against quiche, ngtcp2 and msquic and
+the benchmarks against quinn-proto over real sockets (milestone 6); then
+the native engine as the default, and the eBPF steering measurement.
 
 Not decided: giong-quic's MSRV. quinn-proto 0.11.19 needs Rust 1.85
 (giong's libraries: 1.80); either pin an older quinn-proto for the fallback

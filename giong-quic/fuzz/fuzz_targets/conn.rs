@@ -3,8 +3,11 @@
 //! duplicated, corrupted or made up, frames of the fuzzer's choosing handed
 //! in as if they came in authenticated packets (`Connection::fuzz_frames`,
 //! past the AEAD a fuzzer cannot forge), the clock moved, and the
-//! application opening, writing, reading, resetting, stopping and closing.
-//! Never panic, never loop, and never send a datagram larger than allowed.
+//! application opening, writing, reading, resetting, stopping and closing,
+//! updating keys, sending datagrams and issuing connection IDs; stateless
+//! resets forged with the ends' own reset key; the client's address
+//! changing (with or without its knowing) and datagrams forwarded from
+//! elsewhere. Never panic, never loop, and never send a datagram larger than allowed.
 //!
 //! The first byte is the mode: bit 0, the handshake completes cleanly
 //! before the fuzzer's operations (else they start from the client's first
@@ -17,15 +20,18 @@
 #![no_main]
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use giong_quic::native::cid::ConnectionId;
 use giong_quic::native::conn::{Closed, Config, Connection, Event};
+use giong_quic::native::packet;
 use giong_quic::native::recovery::EcnCodepoint;
 use giong_quic::native::space::SpaceId;
 use giong_quic::native::stream::{Dir, StreamId};
+use giong_quic::native::token::ResetKey;
 use giong_quic::rustls;
 use libfuzzer_sys::fuzz_target;
 
@@ -33,6 +39,9 @@ use libfuzzer_sys::fuzz_target;
 /// this target only (the key protects nothing).
 const CERT: &[u8] = include_bytes!("../certs/localhost.der");
 const KEY: &[u8] = include_bytes!("../certs/localhost.key.der");
+
+/// The secret both ends derive their stateless reset tokens from.
+const RESET_SECRET: [u8; 32] = [0x5e; 32];
 
 /// At most this many datagrams wait in each direction.
 const QUEUE: usize = 256;
@@ -51,6 +60,8 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
         .with_single_cert(vec![cert.clone()], key.into())
         .unwrap();
     server.alpn_protocols = vec![b"giong".to_vec()];
+    // A warm-up connection's ticket lets the next one send 0-RTT data.
+    server.max_early_data_size = u32::MAX;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut client = rustls::ClientConfig::builder_with_provider(provider)
@@ -59,6 +70,7 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     client.alpn_protocols = vec![b"giong".to_vec()];
+    client.enable_early_data = true;
     (Arc::new(server), Arc::new(client))
 }
 
@@ -68,6 +80,12 @@ fn config() -> Config {
         conn_window: 64 * 1024,
         max_streams_bidi: 4,
         max_streams_uni: 4,
+        // Key updates within a run, on top of those asked for.
+        key_update_after: Some(40),
+        datagram_frame_size: Some(1200),
+        datagram_buffer: 8 * 1024,
+        // Fixed, so that the network can forge stateless resets.
+        reset_key: Some(Arc::new(ResetKey::new(&RESET_SECRET))),
         ..Config::default()
     }
 }
@@ -95,8 +113,9 @@ impl Ops<'_> {
 
 struct End {
     c: Connection,
-    /// Datagrams on their way to this end, with their ECN codepoints.
-    inbox: VecDeque<(Vec<u8>, Option<EcnCodepoint>)>,
+    /// Datagrams on their way to this end, with their ECN codepoints and
+    /// where they come from.
+    inbox: VecDeque<(Vec<u8>, Option<EcnCodepoint>, SocketAddr)>,
     /// Streams this end opened or accepted.
     streams: Vec<StreamId>,
 }
@@ -107,6 +126,8 @@ struct Net {
     /// The largest datagram the path carries: larger ones vanish, as path
     /// MTU discovery's probes do on a narrow path.
     path_mtu: usize,
+    /// The ends' addresses: the client's moves.
+    at: [SocketAddr; 2],
 }
 
 impl Net {
@@ -115,21 +136,24 @@ impl Net {
         let mut buf = [0; 1500];
         for i in 0..2 {
             for _ in 0..QUEUE {
-                let Some((n, ecn)) = self.ends[i].c.poll_transmit_ecn(self.now, &mut buf) else {
+                let Some(t) = self.ends[i].c.poll_transmit_to(self.now, &mut buf) else {
                     break;
                 };
+                let n = t.len;
                 assert!(n <= config().max_mtu, "a datagram of {n} bytes");
+                // To an address the other end left: gone.
+                let there = !t.to.is_some_and(|to| to != self.at[1 - i]);
                 let inbox = &mut self.ends[1 - i].inbox;
-                if n <= self.path_mtu && inbox.len() < QUEUE {
-                    inbox.push_back((buf[..n].to_vec(), ecn));
+                if there && n <= self.path_mtu && inbox.len() < QUEUE {
+                    inbox.push_back((buf[..n].to_vec(), t.ecn, self.at[i]));
                 }
             }
         }
     }
 
     fn deliver(&mut self, i: usize) {
-        if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
-            self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+        if let Some((mut d, ecn, from)) = self.ends[i].inbox.pop_front() {
+            self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
         }
     }
 
@@ -164,7 +188,7 @@ impl Net {
         let op = ops.byte();
         let pick = usize::from(ops.byte());
         let id = (!e.streams.is_empty()).then(|| e.streams[pick % e.streams.len()]);
-        match op % 8 {
+        match op % 12 {
             0 => {
                 let dir = if pick & 1 == 0 { Dir::Bi } else { Dir::Uni };
                 if let Some(id) = e.c.open(dir) {
@@ -203,7 +227,27 @@ impl Net {
                     let _ = e.c.send_credit(id);
                 }
             }
-            _ => e.c.close(self.now, u64::from(ops.byte()), "fuzz"),
+            7 => e.c.close(self.now, u64::from(ops.byte()), "fuzz"),
+            8 => {
+                let _ = e.c.initiate_key_update(self.now);
+            }
+            9 => {
+                let n = usize::from(ops.u16() % 1500);
+                let _ = e.c.send_datagram(Bytes::from(vec![op; n]));
+                while e.c.recv_datagram().is_some() {}
+            }
+            10 => {
+                // A spare ID, sometimes one it already has, or of the
+                // wrong length.
+                if e.c.cids_wanted() > 0 || pick & 0x80 != 0 {
+                    let len = if pick & 0x40 != 0 { 4 } else { 8 };
+                    let _ =
+                        e.c.add_cid(ConnectionId::new(&[pick as u8; 8][..len]).unwrap());
+                }
+            }
+            _ => {
+                let _ = e.c.local_cids().count();
+            }
         }
         while e.c.poll_event().is_some() {}
     }
@@ -245,6 +289,10 @@ impl Net {
             ends: [end(client), end(server)],
             now,
             path_mtu,
+            at: [
+                SocketAddr::from(([10, 0, 0, 1], 40_000)),
+                SocketAddr::from(([10, 0, 0, 2], 443)),
+            ],
         }
     }
 
@@ -275,8 +323,8 @@ impl Net {
                 52..=55 => {
                     // Remarked: CE, ECT(1), or bleached.
                     let ecn = EcnCodepoint::from_bits(ops.byte());
-                    if let Some((mut d, _)) = self.ends[i].inbox.pop_front() {
-                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+                    if let Some((mut d, _, from)) = self.ends[i].inbox.pop_front() {
+                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
                     }
                 }
                 48..=51 => {
@@ -289,17 +337,18 @@ impl Net {
                     // Corrupted on the way.
                     let at = usize::from(ops.u16());
                     let x = ops.byte() | 1;
-                    if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
+                    if let Some((mut d, ecn, from)) = self.ends[i].inbox.pop_front() {
                         let n = d.len();
                         d[at % n] ^= x;
-                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
                     }
                 }
                 64..=71 => {
                     // Made up whole.
                     let n = usize::from(ops.u16() % 1500);
                     let mut d = ops.bytes(n).to_vec();
-                    self.ends[i].c.handle(self.now, &mut d);
+                    let from = self.at[1 - i];
+                    self.ends[i].c.handle_from(self.now, from, &mut d, None);
                 }
                 72..=95 => {
                     // Frames of a hostile peer, in an authenticated packet.
@@ -312,6 +361,55 @@ impl Net {
                     let n = usize::from(ops.byte()) * 4;
                     let payload = ops.bytes(n).to_vec();
                     self.ends[i].c.fuzz_frames(self.now, space, pn, &payload);
+                }
+                108..=111 => {
+                    // The client's address changes: a NAT rebinding (a new
+                    // port) or a move to another network, which the client
+                    // itself may know of and migrate for.
+                    let b = ops.byte();
+                    let ip = if b & 1 == 0 {
+                        [10, 0, 0, 1]
+                    } else {
+                        [10, 0, b, 2]
+                    };
+                    self.at[0] = SocketAddr::from((ip, 40_000 + u16::from(b)));
+                    if b & 2 != 0 {
+                        let now = self.now;
+                        let _ = self.ends[0].c.migrate(now);
+                    }
+                }
+                112..=115 => {
+                    // An on-path attacker forwards a copy of the next
+                    // datagram from its own address, ahead of the original.
+                    let b = ops.byte();
+                    if let Some((d, ecn, _)) = self.ends[i].inbox.front() {
+                        let mut d = d.clone();
+                        let ecn = *ecn;
+                        let from = SocketAddr::from(([198, 18, 0, b], 4433));
+                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
+                    }
+                }
+                104..=107 => {
+                    // A stateless reset from the other end's side, for one
+                    // of its IDs (only the one in use may count) or for
+                    // none.
+                    let other = &self.ends[1 - i].c;
+                    let ids: Vec<ConnectionId> = other.local_cids().copied().collect();
+                    let pick = usize::from(ops.byte());
+                    let token = match ids.get(pick % (ids.len() + 1)) {
+                        Some(id) => ResetKey::new(&RESET_SECRET).token(id),
+                        None => [pick as u8; 16],
+                    };
+                    let len = packet::MIN_STATELESS_RESET + usize::from(ops.byte() % 48);
+                    let mut random = ops.bytes(len - 16).to_vec();
+                    random.resize(len - 16, 0x40);
+                    let mut d = vec![0; len];
+                    if let Some(n) = packet::write_stateless_reset(&mut d, len, &token, &random) {
+                        let from = self.at[1 - i];
+                        self.ends[i]
+                            .c
+                            .handle_from(self.now, from, &mut d[..n], None);
+                    }
                 }
                 96..=103 => {
                     let ms = u64::from(ops.byte()) * u64::from(ops.byte() % 64 + 1);

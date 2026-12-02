@@ -49,13 +49,15 @@ fn config() -> Config {
     Config::default()
 }
 
-/// Sends whatever the connection has to send, with the ECN bits it asks
-/// for.
+/// Sends whatever the connection has to send, where it says (`peer`
+/// until it knows), with the ECN bits it asks for.
 async fn flush(sock: &UdpSocket, peer: SocketAddr, c: &mut Connection) {
     let mut buf = vec![0; 2048];
-    while let Some((n, ecn)) = c.poll_transmit_ecn(Instant::now(), &mut buf) {
-        let options = SendOptions::new().ecn(ecn.map_or(0, EcnCodepoint::bits));
-        let (r, _) = sock.send_to_with(buf[..n].to_vec(), peer, &options).await;
+    while let Some(t) = c.poll_transmit_to(Instant::now(), &mut buf) {
+        let options = SendOptions::new().ecn(t.ecn.map_or(0, EcnCodepoint::bits));
+        let to = t.to.unwrap_or(peer);
+        assert_eq!(to, peer);
+        let (r, _) = sock.send_to_with(buf[..t.len].to_vec(), to, &options).await;
         r.unwrap();
     }
 }
@@ -70,11 +72,11 @@ async fn step(sock: &UdpSocket, c: &mut Connection) {
         })
         .min(Duration::from_millis(50));
     match giong::time::timeout(wait, sock.recv_from()).await {
-        Ok(Ok((d, _))) => {
+        Ok(Ok((d, from))) => {
             let mut copy = d.to_vec();
             let ecn = EcnCodepoint::from_bits(d.ecn());
             drop(d);
-            c.handle_ecn(Instant::now(), &mut copy, ecn);
+            c.handle_from(Instant::now(), from, &mut copy, ecn);
         }
         _ => c.on_timeout(Instant::now()),
     }
@@ -106,7 +108,7 @@ fn our_client_and_server_echo_over_udp() {
                     Instant::now(),
                 )
                 .unwrap();
-                c.handle(Instant::now(), &mut first);
+                c.handle_from(Instant::now(), peer, &mut first, None);
                 let mut data = Vec::new();
                 let mut echoed = false;
                 let started = Instant::now();

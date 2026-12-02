@@ -13,6 +13,8 @@ pub mod cid;
 #[cfg(feature = "unstable-native-quic")]
 pub mod conn;
 #[cfg(feature = "unstable-native-quic")]
+pub mod endpoint;
+#[cfg(feature = "unstable-native-quic")]
 pub mod frame;
 pub mod hello;
 #[cfg(feature = "unstable-native-quic")]
@@ -30,6 +32,8 @@ pub mod space;
 pub mod stream;
 #[cfg(feature = "unstable-native-quic")]
 pub mod tls;
+#[cfg(feature = "unstable-native-quic")]
+pub mod token;
 pub mod varint;
 
 #[cfg(all(test, feature = "unstable-native-quic"))]
