@@ -194,12 +194,39 @@ Done on the branch:
     `Connection::fuzz_frames` under `cfg(fuzzing)`), with clock jumps and
     the application's stream calls. Its first minute found a panic on a
     late frame for a stream already dropped, now fixed.
-  - Not yet: loss recovery. A lost packet is not sent again, so the
-    engine runs only on lossless paths; the UDP test keeps its windows
-    small enough that a burst never overflows a socket buffer.
+- Native, milestone 3 (loss recovery and congestion control, RFC 9002):
+  - `native::recovery`: the RTT estimate, the packet and time thresholds,
+    the probe timeout with backoff (capped), persistent congestion,
+    CUBIC (RFC 9438, the default) and NewReno, and a token-bucket pacer
+    (5/4 of window / smoothed RTT, bursts of ten datagrams).
+  - In `native::conn`: lost CRYPTO, STREAM and control frames go again
+    with current values; up to two probes per PTO, resending the oldest
+    data in flight or a PING; the client's anti-deadlock probe; a full
+    window or the pacer lets only ACKs out; a closing endpoint answers
+    each datagram with another CONNECTION_CLOSE; draining lasts three PTOs
+    and the idle timeout is at least three.
+  - `native::mtu`: path MTU discovery (RFC 9000 14.3, RFC 8899): padded
+    PING probes from 1,200 bytes up to `Config::max_mtu` (1,452) and the
+    peer's max_udp_payload_size; the first probe tries the ceiling, the
+    rest bisect; a size lost three times lowers the ceiling; lost probes
+    are not congestion.
+  - ECN (RFC 9000 13.4, RFC 9002 7.1): received codepoints are counted
+    per space and reported in ACK frames (a CE mark is acknowledged at
+    once); once the handshake is confirmed the first ten datagrams go out
+    ECT(0), and marking goes on only if the peer's counts add up to the
+    marked packets it acknowledges (no counts, ECT(1), counts that drop or
+    exceed what was sent, or every marked packet lost turn it off); a CE
+    count that rises is a congestion event. `Connection::handle_ecn` and
+    `poll_transmit_ecn` carry the codepoints, `Config::ecn` turns it off.
+  - Checked: lossy in-memory paths (one datagram in ten lost, bursts of
+    ten, reordering, lost handshake flights, a window held without
+    ACKs, a path that drops datagrams over 1,400 bytes; ECN through a
+    path that passes, bleaches, remarks or CE-marks datagrams); against
+    quinn-proto both ways with one datagram in ten or seven lost, where
+    ECN validates in both directions; over UDP on giong with the default windows (4 MiB echo,
+    where loopback's own drops are recovered); the `conn` fuzz target.
 
-Next, in order: loss recovery and NewReno then CUBIC (RFC 9002, milestone
-3); Retry, resumption and 0-RTT, our own key updates, version negotiation
+Next, in order: Retry, resumption and 0-RTT, our own key updates, version negotiation
 (milestone 4); migration and datagrams (milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks

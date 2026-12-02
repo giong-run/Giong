@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::frame::{Ack, Ecn};
 use super::ranges::RangeSet;
+use super::recovery::EcnCodepoint;
 
 /// The three spaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,6 +40,8 @@ pub struct Sent {
     /// Where the frames to resend live, in the connection's retransmit
     /// queue (opaque here).
     pub token: u32,
+    /// Sent with the ECT(0) codepoint, for ECN validation.
+    pub ecn: bool,
 }
 
 /// What an ACK frame did to a space.
@@ -84,6 +87,13 @@ pub struct Space {
     ack_now: bool,
     /// ECN counts of received packets (RFC 9000, 13.4.1).
     pub ecn_received: Ecn,
+    /// When the last ack-eliciting packet was sent, for the probe timeout.
+    last_eliciting: Option<Instant>,
+    /// Ack-eliciting packets in flight.
+    eliciting_in_flight: usize,
+    /// When the oldest packet not yet lost by time becomes lost (RFC 9002,
+    /// 6.1.2), if one is waiting.
+    pub loss_time: Option<Instant>,
 }
 
 /// How a received packet should be acknowledged in the application space
@@ -123,6 +133,9 @@ impl Space {
             ack_deadline: None,
             ack_now: false,
             ecn_received: Ecn::default(),
+            last_eliciting: None,
+            eliciting_in_flight: 0,
+            loss_time: None,
         }
     }
 
@@ -154,9 +167,14 @@ impl Space {
         ack_eliciting: bool,
         in_flight: bool,
         token: u32,
+        ecn: bool,
     ) -> u64 {
         let pn = self.next_pn;
         self.next_pn += 1;
+        if ack_eliciting {
+            self.last_eliciting = Some(now);
+            self.eliciting_in_flight += 1;
+        }
         if ack_eliciting || in_flight {
             self.sent.push_back(Sent {
                 pn,
@@ -165,6 +183,7 @@ impl Space {
                 ack_eliciting,
                 in_flight,
                 token,
+                ecn,
             });
         }
         pn
@@ -205,6 +224,29 @@ impl Space {
         } else if self.ack_deadline.is_none() {
             self.ack_deadline = Some(now + policy.max_delay);
         }
+    }
+
+    /// Counts the ECN codepoint of a packet just recorded by
+    /// [`Space::on_received`] (RFC 9000, 13.4.1). A CE mark on an
+    /// ack-eliciting packet is acknowledged at once, so the sender reacts
+    /// to the congestion within a round trip (RFC 9000, 13.2.1).
+    pub fn on_ecn(&mut self, codepoint: EcnCodepoint, ack_eliciting: bool) {
+        match codepoint {
+            EcnCodepoint::Ect0 => self.ecn_received.ect0 += 1,
+            EcnCodepoint::Ect1 => self.ecn_received.ect1 += 1,
+            EcnCodepoint::Ce => {
+                self.ecn_received.ce += 1;
+                if ack_eliciting {
+                    self.ack_now = true;
+                }
+            }
+        }
+    }
+
+    /// The ECN counts to put in an ACK frame: none until a marked packet
+    /// arrived.
+    pub fn ecn_counts(&self) -> Option<Ecn> {
+        (self.ecn_received != Ecn::default()).then_some(self.ecn_received)
     }
 
     /// Whether the next packet of this space should carry an ACK.
@@ -272,6 +314,9 @@ impl Space {
             let hit = r.peek().is_some_and(|x| x.contains(&s.pn));
             if hit {
                 any_eliciting |= s.ack_eliciting;
+                if s.ack_eliciting {
+                    self.eliciting_in_flight -= 1;
+                }
                 if s.pn == ack.largest {
                     largest_newly = Some(s.time);
                 }
@@ -286,16 +331,62 @@ impl Space {
     }
 
     /// Removes packets the loss detector declared lost and returns them.
-    pub fn remove_lost(&mut self, lost: impl Fn(&Sent) -> bool) -> Vec<Sent> {
+    pub fn remove_lost(&mut self, mut lost: impl FnMut(&Sent) -> bool) -> Vec<Sent> {
         let mut gone = Vec::new();
+        let mut eliciting = 0;
         self.sent.retain(|s| {
             let l = lost(s);
             if l {
+                eliciting += usize::from(s.ack_eliciting);
                 gone.push(*s);
             }
             !l
         });
+        self.eliciting_in_flight -= eliciting;
         gone
+    }
+
+    /// Declares lost what was sent before the largest acknowledged packet
+    /// and is either [`PACKET_THRESHOLD`] packets older than it or sent
+    /// more than `loss_delay` ago (RFC 9002, 6.1), sets
+    /// [`Space::loss_time`] for the oldest packet that is neither yet, and
+    /// returns the lost packets, lowest first.
+    ///
+    /// [`PACKET_THRESHOLD`]: super::recovery::PACKET_THRESHOLD
+    pub fn detect_lost(&mut self, now: Instant, loss_delay: Duration) -> Vec<Sent> {
+        self.loss_time = None;
+        let Some(largest) = self.largest_acked else {
+            return Vec::new();
+        };
+        let lost_before = now.checked_sub(loss_delay);
+        let mut loss_time = None;
+        let lost = self.remove_lost(|s| {
+            if s.pn > largest {
+                return false;
+            }
+            if lost_before.is_some_and(|b| s.time <= b)
+                || largest >= s.pn + super::recovery::PACKET_THRESHOLD
+            {
+                return true;
+            }
+            let t = s.time + loss_delay;
+            loss_time = Some(loss_time.map_or(t, |l: Instant| l.min(t)));
+            false
+        });
+        self.loss_time = loss_time;
+        lost
+    }
+
+    /// When the last ack-eliciting packet was sent, while one is in flight.
+    pub fn last_eliciting(&self) -> Option<Instant> {
+        (self.eliciting_in_flight > 0)
+            .then_some(self.last_eliciting)
+            .flatten()
+    }
+
+    /// The oldest ack-eliciting packet in flight, for a probe to resend.
+    pub fn oldest_eliciting(&self) -> Option<&Sent> {
+        self.sent.iter().find(|s| s.ack_eliciting)
     }
 
     /// Drops everything sent and received: the space's keys were discarded
@@ -304,6 +395,8 @@ impl Space {
     pub fn discard(&mut self) -> Vec<Sent> {
         self.received = RangeSet::new();
         self.on_ack_sent();
+        self.eliciting_in_flight = 0;
+        self.loss_time = None;
         self.sent.drain(..).collect()
     }
 }
@@ -329,11 +422,18 @@ mod tests {
         let t0 = Instant::now();
         let mut s = Space::new(SpaceId::Data);
         for i in 0..10 {
-            let pn = s.on_sent(t0 + Duration::from_millis(i), 1200, true, true, i as u32);
+            let pn = s.on_sent(
+                t0 + Duration::from_millis(i),
+                1200,
+                true,
+                true,
+                i as u32,
+                false,
+            );
             assert_eq!(pn, i);
         }
         // An ACK-only packet is numbered but not remembered.
-        assert_eq!(s.on_sent(t0, 50, false, false, 0), 10);
+        assert_eq!(s.on_sent(t0, 50, false, false, 0, false), 10);
         assert_eq!(s.sent().count(), 10);
         let mut buf = [0; 64];
         let n = ack_of(&[7..=9, 2..=4], &mut buf);

@@ -11,7 +11,8 @@
 //! flight); bit 1, a warm-up connection with the same configurations runs
 //! first, so that the TLS session is resumed (with whatever tickets the
 //! operations left in the client's cache), and bit 2 lets its handshake
-//! complete cleanly before them. Every later byte is an
+//! complete cleanly before them; bits 3 and 4 pick the path MTU (1,500,
+//! 1,200, 1,300 or 1,400 bytes). Every later byte is an
 //! operation, some followed by their arguments; 0xff ends the warm-up's.
 #![no_main]
 
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use giong_quic::native::cid::ConnectionId;
-use giong_quic::native::conn::{Closed, Config, Connection, Event, MIN_INITIAL};
+use giong_quic::native::conn::{Closed, Config, Connection, Event};
+use giong_quic::native::recovery::EcnCodepoint;
 use giong_quic::native::space::SpaceId;
 use giong_quic::native::stream::{Dir, StreamId};
 use giong_quic::rustls;
@@ -93,8 +95,8 @@ impl Ops<'_> {
 
 struct End {
     c: Connection,
-    /// Datagrams on their way to this end.
-    inbox: VecDeque<Vec<u8>>,
+    /// Datagrams on their way to this end, with their ECN codepoints.
+    inbox: VecDeque<(Vec<u8>, Option<EcnCodepoint>)>,
     /// Streams this end opened or accepted.
     streams: Vec<StreamId>,
 }
@@ -102,6 +104,9 @@ struct End {
 struct Net {
     ends: [End; 2],
     now: Instant,
+    /// The largest datagram the path carries: larger ones vanish, as path
+    /// MTU discovery's probes do on a narrow path.
+    path_mtu: usize,
 }
 
 impl Net {
@@ -110,21 +115,21 @@ impl Net {
         let mut buf = [0; 1500];
         for i in 0..2 {
             for _ in 0..QUEUE {
-                let Some(n) = self.ends[i].c.poll_transmit(self.now, &mut buf) else {
+                let Some((n, ecn)) = self.ends[i].c.poll_transmit_ecn(self.now, &mut buf) else {
                     break;
                 };
-                assert!(n <= MIN_INITIAL, "a datagram of {n} bytes");
+                assert!(n <= config().max_mtu, "a datagram of {n} bytes");
                 let inbox = &mut self.ends[1 - i].inbox;
-                if inbox.len() < QUEUE {
-                    inbox.push_back(buf[..n].to_vec());
+                if n <= self.path_mtu && inbox.len() < QUEUE {
+                    inbox.push_back((buf[..n].to_vec(), ecn));
                 }
             }
         }
     }
 
     fn deliver(&mut self, i: usize) {
-        if let Some(mut d) = self.ends[i].inbox.pop_front() {
-            self.ends[i].c.handle(self.now, &mut d);
+        if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
+            self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
         }
     }
 
@@ -205,7 +210,12 @@ impl Net {
 }
 
 impl Net {
-    fn new(sc: &Arc<rustls::ServerConfig>, cc: &Arc<rustls::ClientConfig>, now: Instant) -> Net {
+    fn new(
+        sc: &Arc<rustls::ServerConfig>,
+        cc: &Arc<rustls::ClientConfig>,
+        now: Instant,
+        path_mtu: usize,
+    ) -> Net {
         // The client's first Initial goes to [7; 8] from [1; 8]: the
         // server takes those as a listener would from the datagram.
         let client = Connection::connect(
@@ -234,6 +244,7 @@ impl Net {
         Net {
             ends: [end(client), end(server)],
             now,
+            path_mtu,
         }
     }
 
@@ -261,7 +272,14 @@ impl Net {
                         self.ends[i].inbox.push_back(d);
                     }
                 }
-                48..=55 => {
+                52..=55 => {
+                    // Remarked: CE, ECT(1), or bleached.
+                    let ecn = EcnCodepoint::from_bits(ops.byte());
+                    if let Some((mut d, _)) = self.ends[i].inbox.pop_front() {
+                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+                    }
+                }
+                48..=51 => {
                     // Reordered: the next datagram goes to the back.
                     if let Some(d) = self.ends[i].inbox.pop_front() {
                         self.ends[i].inbox.push_back(d);
@@ -271,10 +289,10 @@ impl Net {
                     // Corrupted on the way.
                     let at = usize::from(ops.u16());
                     let x = ops.byte() | 1;
-                    if let Some(mut d) = self.ends[i].inbox.pop_front() {
+                    if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
                         let n = d.len();
                         d[at % n] ^= x;
-                        self.ends[i].c.handle(self.now, &mut d);
+                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
                     }
                 }
                 64..=71 => {
@@ -322,19 +340,21 @@ fuzz_target!(|data: &[u8]| {
     let mut ops = Ops(data);
     let mode = ops.byte();
     let now = Instant::now();
+    // Bits 3 and 4: the path MTU.
+    let path_mtu = [1500, 1200, 1300, 1400][usize::from(mode >> 3) & 3];
     if mode & 2 == 2 {
         // A warm-up connection first, run by the operations up to the
         // first 0xff, so that the next one resumes its TLS session (or
         // tries to, with whatever tickets the operations left).
         // Bit 2: its handshake completes cleanly first.
-        let mut warm = Net::new(&sc, &cc, now);
+        let mut warm = Net::new(&sc, &cc, now, path_mtu);
         if mode & 4 == 4 {
             warm.settle(32);
         }
         warm.run(&mut ops);
         warm.finish();
     }
-    let mut net = Net::new(&sc, &cc, now);
+    let mut net = Net::new(&sc, &cc, now, path_mtu);
     if mode & 1 == 1 {
         net.settle(32);
         if !(net.ends[0].c.is_established() && net.ends[1].c.is_established()) {

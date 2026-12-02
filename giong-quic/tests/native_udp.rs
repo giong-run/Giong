@@ -2,9 +2,8 @@
 //! sockets on giong: our client and our server on loopback, each in its own
 //! task, a stream echoed through them.
 //!
-//! The engine has no loss recovery yet (milestone 3), so the windows are
-//! kept small enough that a burst never overflows a socket's receive
-//! buffer on loopback.
+//! The windows are the default ones, so a burst can overflow a socket's
+//! receive buffer: what loopback drops, loss recovery sends again.
 
 #![cfg(feature = "unstable-native-quic")]
 
@@ -13,10 +12,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use giong::net::UdpSocket;
+use giong::net::{SendOptions, UdpSocket};
 use giong_quic::native::cid::ConnectionId;
 use giong_quic::native::conn::{Closed, Config, Connection, Event};
 use giong_quic::native::packet;
+use giong_quic::native::recovery::EcnCodepoint;
 use giong_quic::native::stream::{Dir, StreamId};
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -46,18 +46,16 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
 }
 
 fn config() -> Config {
-    Config {
-        stream_window: 48 * 1024,
-        conn_window: 96 * 1024,
-        ..Config::default()
-    }
+    Config::default()
 }
 
-/// Sends whatever the connection has to send.
+/// Sends whatever the connection has to send, with the ECN bits it asks
+/// for.
 async fn flush(sock: &UdpSocket, peer: SocketAddr, c: &mut Connection) {
     let mut buf = vec![0; 2048];
-    while let Some(n) = c.poll_transmit(Instant::now(), &mut buf) {
-        let (r, _) = sock.send_to(buf[..n].to_vec(), peer).await;
+    while let Some((n, ecn)) = c.poll_transmit_ecn(Instant::now(), &mut buf) {
+        let options = SendOptions::new().ecn(ecn.map_or(0, EcnCodepoint::bits));
+        let (r, _) = sock.send_to_with(buf[..n].to_vec(), peer, &options).await;
         r.unwrap();
     }
 }
@@ -74,8 +72,9 @@ async fn step(sock: &UdpSocket, c: &mut Connection) {
     match giong::time::timeout(wait, sock.recv_from()).await {
         Ok(Ok((d, _))) => {
             let mut copy = d.to_vec();
+            let ecn = EcnCodepoint::from_bits(d.ecn());
             drop(d);
-            c.handle(Instant::now(), &mut copy);
+            c.handle_ecn(Instant::now(), &mut copy, ecn);
         }
         _ => c.on_timeout(Instant::now()),
     }
@@ -90,6 +89,9 @@ fn our_client_and_server_echo_over_udp() {
             let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
             let server_addr = server_sock.local_addr().unwrap();
             let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            // The kernel says which ECN bits each datagram came with.
+            let ecn =
+                server_sock.set_recv_ecn(true).is_ok() && client_sock.set_recv_ecn(true).is_ok();
 
             let server = giong::spawn(async move {
                 let (first, peer) = server_sock.recv_from().await.unwrap();
@@ -128,7 +130,7 @@ fn our_client_and_server_echo_over_udp() {
                 }
             });
 
-            let msg: Vec<u8> = (0..256u32 * 1024).map(|i| (i % 249) as u8).collect();
+            let msg: Vec<u8> = (0..4u32 << 20).map(|i| (i % 249) as u8).collect();
             let mut c = Connection::connect(
                 cc,
                 config(),
@@ -164,8 +166,17 @@ fn our_client_and_server_echo_over_udp() {
                 );
             }
             assert!(back == msg);
+            // Loopback passes ECN marks on: validated.
+            if ecn && cfg!(target_os = "linux") {
+                assert!(c.ecn_capable(), "ECN validated over loopback");
+            }
             c.close(Instant::now(), 0, "done");
-            flush(&client_sock, server_addr, &mut c).await;
+            // Closing, then draining: a CONNECTION_CLOSE the path lost goes
+            // again when the server's next datagram arrives.
+            while !c.is_closed() {
+                flush(&client_sock, server_addr, &mut c).await;
+                step(&client_sock, &mut c).await;
+            }
             let why = server.await.unwrap();
             assert_eq!(
                 why,

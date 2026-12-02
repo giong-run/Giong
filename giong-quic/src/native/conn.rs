@@ -3,12 +3,12 @@
 //! time is passed in. The endpoint (one per worker) owns the socket and
 //! routes datagrams to connections by connection ID.
 //!
-//! Milestone 2 of the own-engine plan: the handshake, the three packet
-//! number spaces, ACKs, streams and flow control, closing. Loss recovery,
-//! congestion control and pacing (milestone 3), Retry, resumption, 0-RTT,
-//! key updates (milestone 4) and migration (milestone 5) come next; until
-//! loss recovery lands, a lost packet is not sent again, so this runs only
-//! on lossless paths (the tests' memory hand-over, loopback).
+//! Milestones 2 and 3 of the own-engine plan: the handshake, the three
+//! packet number spaces, ACKs, streams and flow control, closing, then loss
+//! recovery and congestion control (RFC 9002, `super::recovery`): lost
+//! frames go again with current values, probe timeouts, CUBIC or NewReno,
+//! pacing. Retry, resumption's 0-RTT, our own key updates (milestone 4)
+//! and migration (milestone 5) come next.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
@@ -20,8 +20,10 @@ use rustls::quic::{self as rq, Keys, Secrets};
 
 use super::cid::ConnectionId;
 use super::frame::{self, code, ty, Close, Frame};
+use super::mtu::MtuSearch;
 use super::packet::{self, Kind};
 use super::params::TransportParams;
+use super::recovery::{self, Congestion, Controller, EcnCodepoint, EcnValidation, Pacer, Rtt};
 use super::space::{AckPolicy, Space, SpaceId};
 use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, StreamId};
 use super::tls::{self, Event as TlsEvent, Handshake};
@@ -41,9 +43,23 @@ pub struct Config {
     pub max_streams_bidi: u64,
     pub max_streams_uni: u64,
     pub idle_timeout: Duration,
-    /// Largest datagram sent (before path MTU discovery, milestone 3).
+    /// The datagram size every path carries, sent until path MTU discovery
+    /// finds a larger one.
     pub max_datagram: usize,
+    /// The largest datagram path MTU discovery tries (1,452: a 1,500-byte
+    /// Ethernet MTU under IPv6 and UDP headers); `max_datagram` turns it
+    /// off.
+    pub max_mtu: usize,
     pub ack: AckPolicy,
+    /// The congestion controller (CUBIC unless set).
+    pub congestion: Congestion,
+    /// Spread each window over a round trip (RFC 9002, 7.7); on unless
+    /// turned off.
+    pub pacing: bool,
+    /// Mark datagrams ECT(0) once the handshake is confirmed, and react to
+    /// CE marks, if the path and the peer pass validation (RFC 9000, 13.4);
+    /// on unless turned off.
+    pub ecn: bool,
 }
 
 impl Default for Config {
@@ -55,7 +71,11 @@ impl Default for Config {
             max_streams_uni: 100,
             idle_timeout: Duration::from_secs(30),
             max_datagram: MIN_INITIAL,
+            max_mtu: 1452,
             ack: AckPolicy::default(),
+            congestion: Congestion::default(),
+            pacing: true,
+            ecn: true,
         }
     }
 }
@@ -117,6 +137,14 @@ enum Retx {
         fin: bool,
     },
     HandshakeDone,
+    MaxData,
+    MaxStreams(Dir),
+    MaxStreamData(StreamId),
+    /// RESET_STREAM: stream, error code, final size.
+    ResetStream(StreamId, u64, u64),
+    StopSending(StreamId, u64),
+    /// A path MTU probe of this size.
+    MtuProbe(usize),
 }
 
 #[derive(Debug)]
@@ -215,6 +243,37 @@ pub struct Connection {
     idle_deadline: Instant,
     drain_deadline: Option<Instant>,
     events: VecDeque<Event>,
+    // Loss recovery and congestion control (RFC 9002).
+    rtt: Rtt,
+    cc: Controller,
+    pacer: Pacer,
+    /// When the pacer lets the next datagram go, while it holds one back.
+    paced_until: Option<Instant>,
+    /// Bytes of packets in flight.
+    in_flight: u64,
+    /// Probe timeouts in a row without an acknowledgement.
+    pto_count: u32,
+    /// Ack-eliciting probe packets owed per space after a PTO.
+    probes: [u8; 3],
+    /// When the last packet was sent (the client's anti-deadlock timer).
+    last_sent: Instant,
+    /// Packets declared lost so far.
+    pub(crate) lost_packets: u64,
+    /// Set while the congestion window is full: packets carry ACKs only.
+    ack_only: bool,
+    /// The last time the connection could have sent more than it did, it
+    /// had nothing to send (RFC 9002, 7.8): the window does not grow.
+    app_limited: bool,
+    mtu: MtuSearch,
+    /// Set while a path MTU probe is built: PING and padding only.
+    probe_only: bool,
+    ecn: EcnValidation,
+    /// The ECN codepoint of the datagram being handled.
+    rx_ecn: Option<EcnCodepoint>,
+    /// Whether the datagram being built is marked ECT(0).
+    tx_ecn: bool,
+    /// Congestion events from CE marks.
+    pub(crate) ce_events: u64,
 }
 
 fn sidx(s: SpaceId) -> usize {
@@ -326,6 +385,23 @@ impl Connection {
             idle_deadline: now + config.idle_timeout,
             drain_deadline: None,
             events: VecDeque::new(),
+            rtt: Rtt::default(),
+            cc: Controller::new(config.congestion, config.max_datagram),
+            pacer: Pacer::new(),
+            paced_until: None,
+            in_flight: 0,
+            pto_count: 0,
+            probes: [0; 3],
+            last_sent: now,
+            lost_packets: 0,
+            ack_only: false,
+            app_limited: true,
+            mtu: MtuSearch::new(config.max_datagram, config.max_mtu),
+            probe_only: false,
+            ecn: EcnValidation::new(config.ecn),
+            rx_ecn: None,
+            tx_ecn: false,
+            ce_events: 0,
             local_params,
             config,
         }
@@ -409,8 +485,37 @@ impl Connection {
 
     /// A datagram from the peer. It is decrypted in place.
     pub fn handle(&mut self, now: Instant, datagram: &mut [u8]) {
+        self.handle_ecn(now, datagram, None);
+    }
+
+    /// A datagram from the peer that arrived with the ECN codepoint `ecn`
+    /// in its IP header (`None` for Not-ECT, or where the socket does not
+    /// say). It is decrypted in place.
+    pub fn handle_ecn(&mut self, now: Instant, datagram: &mut [u8], ecn: Option<EcnCodepoint>) {
+        self.rx_ecn = ecn;
+        self.handle_datagram(now, datagram);
+        self.rx_ecn = None;
+    }
+
+    /// Whether ECN validation succeeded: datagrams go out marked ECT(0).
+    pub fn ecn_capable(&self) -> bool {
+        self.ecn.is_capable()
+    }
+
+    /// The ECN counts of the 1-RTT packets received.
+    #[cfg(test)]
+    pub(crate) fn ecn_received(&self) -> frame::Ecn {
+        self.spaces[sidx(SpaceId::Data)].ecn_received
+    }
+
+    fn handle_datagram(&mut self, now: Instant, datagram: &mut [u8]) {
         if matches!(self.state, State::Draining | State::Closed) {
             return;
+        }
+        if self.state == State::Closing {
+            // The peer did not hear our CONNECTION_CLOSE: one more for each
+            // datagram it sends (RFC 9000, 10.2.1).
+            self.close_sent = false;
         }
         self.bytes_in += datagram.len() as u64;
         let mut at = 0;
@@ -588,6 +693,9 @@ impl Connection {
         }
         if !self.discarded[i] {
             self.spaces[i].on_received(now, pn, eliciting, &self.config.ack);
+            if let Some(cp) = self.rx_ecn {
+                self.spaces[i].on_ecn(cp, eliciting);
+            }
         }
         Ok(())
     }
@@ -605,13 +713,56 @@ impl Connection {
                 let acked = self.spaces[sidx(space)].on_ack(now, &ack).map_err(|_| {
                     TransportError::new(code::PROTOCOL_VIOLATION, t, "ACK of an unsent packet")
                 })?;
+                if acked.packets.is_empty() {
+                    return Ok(());
+                }
+                if acked.largest_increased {
+                    let marked = acked.packets.iter().filter(|p| p.ecn).count() as u64;
+                    if self.ecn.on_ack(sidx(space), marked, ack.ecn) {
+                        // A CE mark: a congestion event as of the newest
+                        // packet acknowledged (RFC 9002, 7.1 and B.7).
+                        if let Some(p) = acked.packets.last() {
+                            self.ce_events += 1;
+                            self.cc.on_congestion(now, p.time);
+                        }
+                    }
+                }
+                if let Some(sample) = acked.rtt_sample {
+                    // The peer's ack delay counts in the application space
+                    // only (RFC 9002, 5.3).
+                    let delay = if space == SpaceId::Data {
+                        let exp = self
+                            .peer_params
+                            .as_ref()
+                            .map_or(3, |p| p.ack_delay_exponent);
+                        Duration::from_micros(ack.delay.checked_shl(exp as u32).unwrap_or(u64::MAX))
+                    } else {
+                        Duration::ZERO
+                    };
+                    let max = self.peer_max_ack_delay();
+                    self.rtt.update(now, sample, delay, max, self.confirmed);
+                }
+                // The window grows only while the sender is using it (RFC
+                // 9002, 7.8).
+                let limited = self.app_limited;
                 for p in acked.packets {
+                    if p.in_flight {
+                        self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
+                        self.cc
+                            .on_ack(now, p.time, u64::from(p.size), limited, &self.rtt);
+                    }
                     if let Some(records) = self.retx.remove(&p.token) {
                         for r in records {
                             self.on_acked(r);
                         }
                     }
                 }
+                // A client's PTO backoff survives an Initial ACK until it
+                // knows the server validated its address (RFC 9002, 6.2.1).
+                if !(self.side == Initiator::Client && space == SpaceId::Initial) {
+                    self.pto_count = 0;
+                }
+                self.detect_lost(now, space);
             }
             Frame::Crypto { offset, data } => {
                 self.hs.on_crypto(space, offset, data)?;
@@ -756,7 +907,207 @@ impl Connection {
                 }
                 self.maybe_drop_stream(id);
             }
-            Retx::HandshakeDone => {}
+            Retx::HandshakeDone
+            | Retx::MaxData
+            | Retx::MaxStreams(_)
+            | Retx::MaxStreamData(_)
+            | Retx::ResetStream(..)
+            | Retx::StopSending(..) => {}
+            Retx::MtuProbe(size) => self.mtu.on_probe_acked(size),
+        }
+    }
+
+    /// A frame of a lost packet: what still matters goes again, with
+    /// current values (RFC 9000, 13.3).
+    fn on_lost(&mut self, r: Retx) {
+        match r {
+            Retx::Crypto(space, range) => {
+                if !self.discarded[sidx(space)] {
+                    self.hs.crypto_send(space).on_lost(range);
+                }
+            }
+            Retx::Stream { id, range, fin } => {
+                if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                    if send.reset.is_none() {
+                        send.buf.on_lost(range.clone());
+                        // A FIN alone goes again by itself; one with data
+                        // rides on the data resent.
+                        if fin && range.is_empty() && !send.fin_acked {
+                            send.fin_sent = false;
+                        }
+                    }
+                }
+            }
+            Retx::HandshakeDone => self.handshake_done_due = true,
+            Retx::MaxData => self.flow.max_data_due = true,
+            Retx::MaxStreams(Dir::Bi) => self.bidi.max_streams_due = true,
+            Retx::MaxStreams(Dir::Uni) => self.uni.max_streams_due = true,
+            Retx::MaxStreamData(id) => {
+                if let Some(r) = self.streams.get_mut(&id).and_then(|s| s.recv.as_mut()) {
+                    if !r.is_finished() && r.reset.is_none() {
+                        r.max_data_due = true;
+                    }
+                }
+            }
+            Retx::ResetStream(id, error, size) => {
+                if self.streams.contains_key(&id) {
+                    self.resets_due.push((id, error, size));
+                }
+            }
+            Retx::MtuProbe(size) => self.mtu.on_probe_lost(size),
+            Retx::StopSending(id, error) => {
+                let open = self
+                    .streams
+                    .get(&id)
+                    .and_then(|s| s.recv.as_ref())
+                    .is_some_and(|r| !r.is_finished() && r.reset.is_none());
+                if open {
+                    self.stops_due.push((id, error));
+                }
+            }
+        }
+    }
+
+    fn peer_max_ack_delay(&self) -> Duration {
+        Duration::from_millis(self.peer_params.as_ref().map_or(25, |p| p.max_ack_delay))
+    }
+
+    /// Declares lost what the packet and time thresholds say is lost in
+    /// `space`, sends its frames again and tells congestion control.
+    fn detect_lost(&mut self, now: Instant, space: SpaceId) {
+        let lost = self.spaces[sidx(space)].detect_lost(now, self.rtt.loss_delay());
+        if lost.is_empty() {
+            return;
+        }
+        let mut newest = None;
+        // Runs of consecutive lost ack-eliciting packets, for persistent
+        // congestion: (first sent, last sent, last pn).
+        let mut run: Option<(Instant, Instant, u64)> = None;
+        let mut persistent = false;
+        let max_ack_delay = self.peer_max_ack_delay();
+        for p in &lost {
+            let records = self.retx.remove(&p.token).unwrap_or_default();
+            // A lost MTU probe says the path is narrower, not congested
+            // (RFC 9000, 14.4).
+            let probe = records.iter().any(|r| matches!(r, Retx::MtuProbe(_)));
+            for r in records {
+                self.on_lost(r);
+            }
+            if p.in_flight {
+                self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
+            }
+            if p.ecn {
+                self.ecn.on_marked_lost();
+            }
+            if probe {
+                continue;
+            }
+            self.lost_packets += 1;
+            if p.in_flight {
+                newest = Some(newest.map_or(p.time, |t: Instant| t.max(p.time)));
+            }
+            if p.ack_eliciting {
+                run = match run {
+                    Some((first, _, pn)) if pn + 1 == p.pn => Some((first, p.time, p.pn)),
+                    _ => Some((p.time, p.time, p.pn)),
+                };
+                if let Some((first, last, _)) = run {
+                    persistent |=
+                        recovery::persistent_congestion(&self.rtt, max_ack_delay, first, last);
+                }
+            }
+        }
+        if let Some(sent) = newest {
+            self.cc.on_congestion(now, sent);
+            if persistent {
+                self.cc.on_persistent_congestion();
+            }
+        }
+    }
+
+    /// The loss detection timer (RFC 9002, 6.2 and A.8): the earliest time
+    /// threshold of a space, else the probe timeout. `true` with a loss
+    /// time, `false` with a PTO.
+    fn loss_timer(&self) -> Option<(Instant, SpaceId, bool)> {
+        let loss = SPACES
+            .into_iter()
+            .filter_map(|s| self.spaces[sidx(s)].loss_time.map(|t| (t, s)))
+            .min_by_key(|(t, _)| *t);
+        if let Some((t, s)) = loss {
+            return Some((t, s, true));
+        }
+        // A server held by the amplification limit sends nothing, so it
+        // arms nothing either.
+        if !self.validated && 3 * self.bytes_in <= self.bytes_out {
+            return None;
+        }
+        let mut best: Option<(Instant, SpaceId)> = None;
+        for s in SPACES {
+            let i = sidx(s);
+            if self.keys[i].is_none() {
+                continue;
+            }
+            let Some(last) = self.spaces[i].last_eliciting() else {
+                continue;
+            };
+            let mut base = self.rtt.pto_base();
+            if s == SpaceId::Data {
+                // Application data is not probed before the handshake is
+                // confirmed, and its PTO includes max_ack_delay.
+                if !self.confirmed {
+                    continue;
+                }
+                base += self.peer_max_ack_delay();
+            }
+            let t = last + recovery::pto(base, self.pto_count);
+            if best.is_none_or(|(b, _)| t < b) {
+                best = Some((t, s));
+            }
+        }
+        if best.is_none()
+            && self.side == Initiator::Client
+            && !self.confirmed
+            && self.spaces[sidx(SpaceId::Handshake)]
+                .largest_acked()
+                .is_none()
+        {
+            // The client's anti-deadlock probe (RFC 9002, 6.2.2.1): until
+            // it knows the server validated its address, it keeps a PTO
+            // armed with nothing in flight.
+            let s = if self.keys[sidx(SpaceId::Handshake)].is_some() {
+                SpaceId::Handshake
+            } else {
+                SpaceId::Initial
+            };
+            if self.keys[sidx(s)].is_some() {
+                let t = self.last_sent + recovery::pto(self.rtt.pto_base(), self.pto_count);
+                best = Some((t, s));
+            }
+        }
+        best.map(|(t, s)| (t, s, false))
+    }
+
+    /// A PTO fired in `space`: up to two ack-eliciting probes, carrying the
+    /// data of the oldest packets in flight again when there is no new
+    /// data (RFC 9002, 6.2.4).
+    fn on_pto(&mut self, space: SpaceId) {
+        self.pto_count += 1;
+        let i = sidx(space);
+        self.probes[i] = 2;
+        let tokens: Vec<u32> = self.spaces[i]
+            .sent()
+            .filter(|p| p.ack_eliciting)
+            .take(2)
+            .map(|p| p.token)
+            .collect();
+        for token in tokens {
+            if let Some(records) = self.retx.get(&token).cloned() {
+                for r in records {
+                    if !matches!(r, Retx::MtuProbe(_)) {
+                        self.on_lost(r);
+                    }
+                }
+            }
         }
     }
 
@@ -807,6 +1158,7 @@ impl Connection {
                 return Err(bad("retry_source_connection_id without a Retry"));
             }
         }
+        self.mtu.set_peer_max(p.max_udp_payload_size);
         self.flow.on_max_data(p.initial_max_data);
         self.bidi.on_max_streams(p.initial_max_streams_bidi);
         self.uni.on_max_streams(p.initial_max_streams_uni);
@@ -847,25 +1199,34 @@ impl Connection {
             self.discarded[i] = true;
             self.keys[i] = None;
             for p in self.spaces[i].discard() {
+                if p.in_flight {
+                    self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
+                }
                 self.retx.remove(&p.token);
             }
+            self.probes[i] = 0;
+            self.pto_count = 0;
         }
     }
 
+    /// The smaller of the two sides' idle timeouts, at least three PTOs so
+    /// that a slow path does not look idle (RFC 9000, 10.1).
     fn idle_timeout(&self) -> Duration {
         let peer = self.peer_params.as_ref().map_or(0, |p| p.max_idle_timeout);
         let ours = self.config.idle_timeout;
-        if peer == 0 {
+        let agreed = if peer == 0 {
             ours
         } else {
             ours.min(Duration::from_millis(peer))
-        }
+        };
+        agreed.max((self.rtt.pto_base() + self.peer_max_ack_delay()) * 3)
     }
 
     /// Three PTOs; without RTT estimates (milestone 3), three times the
     /// initial PTO of RFC 9002 (333 ms RTT, 6.2.2).
+    /// Three times the current PTO (RFC 9000, 10.2).
     fn drain_time(&self) -> Duration {
-        Duration::from_millis(3 * 999)
+        (self.rtt.pto_base() + self.peer_max_ack_delay()) * 3
     }
 
     /// Checks that a frame may name stream `id`, opening the peer's streams
@@ -1108,8 +1469,17 @@ impl Connection {
             State::Closed => None,
             State::Draining | State::Closing => self.drain_deadline,
             _ => {
-                let ack = self.spaces[2].ack_deadline();
-                Some(ack.map_or(self.idle_deadline, |a| a.min(self.idle_deadline)))
+                let mut t = self.idle_deadline;
+                if let Some(a) = self.spaces[2].ack_deadline() {
+                    t = t.min(a);
+                }
+                if let Some((l, _, _)) = self.loss_timer() {
+                    t = t.min(l);
+                }
+                if let Some(p) = self.paced_until {
+                    t = t.min(p);
+                }
+                Some(t)
             }
         }
     }
@@ -1126,6 +1496,16 @@ impl Connection {
                 if now >= self.idle_deadline {
                     self.state = State::Closed;
                     self.events.push_back(Event::Closed(Closed::Idle));
+                    return;
+                }
+                if let Some((t, space, loss)) = self.loss_timer() {
+                    if now >= t {
+                        if loss {
+                            self.detect_lost(now, space);
+                        } else {
+                            self.on_pto(space);
+                        }
+                    }
                 }
             }
         }
@@ -1135,14 +1515,43 @@ impl Connection {
 
     /// Writes the next datagram into `out` and returns its length, or
     /// `None` when there is nothing to send now. Packets of several spaces
-    /// are coalesced into one datagram.
+    /// are coalesced into one datagram. It goes out Not-ECT: a socket that
+    /// can set the ECN field uses [`Connection::poll_transmit_ecn`].
     pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        self.poll_transmit_ecn(now, out).map(|(n, _)| n)
+    }
+
+    /// [`Connection::poll_transmit`], with the ECN codepoint to send the
+    /// datagram with.
+    pub fn poll_transmit_ecn(
+        &mut self,
+        now: Instant,
+        out: &mut [u8],
+    ) -> Option<(usize, Option<EcnCodepoint>)> {
+        self.tx_ecn = false;
+        let n = self.transmit(now, out)?;
+        let ecn = if self.tx_ecn {
+            self.ecn.on_datagram_marked();
+            Some(EcnCodepoint::Ect0)
+        } else {
+            None
+        };
+        self.tx_ecn = false;
+        Some((n, ecn))
+    }
+
+    fn transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
         match self.state {
             State::Draining | State::Closed => return None,
             State::Closing => return self.send_close(now, out),
             _ => {}
         }
-        let mut room = out.len().min(self.config.max_datagram);
+        if let Some(n) = self.poll_mtu_probe(now, out) {
+            self.bytes_out += n as u64;
+            self.last_sent = now;
+            return Some(n);
+        }
+        let mut room = out.len().min(self.mtu.current());
         if !self.validated {
             let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
             room = room.min(allowed as usize);
@@ -1150,11 +1559,33 @@ impl Connection {
         if room < 64 {
             return None;
         }
+        // Congestion control: with the window full, only ACKs and probes go
+        // out (RFC 9002, 7).
+        let probing = self.probes.iter().any(|p| *p > 0);
+        self.ack_only = self.in_flight >= self.cc.window() && !probing;
+        self.paced_until = None;
+        if !self.ack_only && !probing && self.config.pacing {
+            if let Some(t) = self.pacer.delay(
+                now,
+                self.mtu.current() as u64,
+                self.cc.window(),
+                self.rtt.smoothed,
+                self.mtu.current() as u64,
+            ) {
+                // Held by the pacer: ACKs may go, the rest waits for `t`
+                // (on the timer only if there is something to send).
+                self.ack_only = true;
+                self.paced_until = Some(t);
+            }
+        }
         let wants: Vec<SpaceId> = SPACES
             .into_iter()
             .filter(|s| self.has_to_send(now, *s))
             .collect();
         let last = *wants.last()?;
+        // Marked once confirmed only: by then every packet is 1-RTT, and a
+        // path that drops marked packets cannot stall the handshake.
+        self.tx_ecn = self.confirmed && self.ecn.may_mark();
         let mut len = 0;
         let mut initial_eliciting = false;
         let mut has_initial = false;
@@ -1189,11 +1620,63 @@ impl Connection {
                 self.discard(SpaceId::Initial);
             }
         }
+        let paced = self.ack_only && self.paced_until.is_some();
+        let blocked = self.ack_only;
+        self.ack_only = false;
+        // Held back by the window or the pacer: using all it may. Free to
+        // send and out of data: application limited.
+        if blocked {
+            self.app_limited = false;
+        } else if !SPACES.into_iter().any(|s| self.has_to_send(now, s)) {
+            self.app_limited = true;
+        }
+        if paced && !SPACES.into_iter().any(|s| self.has_to_send(now, s)) {
+            self.paced_until = None;
+        }
         if len == 0 {
             return None;
         }
         self.bytes_out += len as u64;
+        self.last_sent = now;
         Some(len)
+    }
+
+    /// A path MTU probe, when one is due and the window and the pacer
+    /// leave room for it: a PING padded to the size tried, alone in its
+    /// datagram.
+    fn poll_mtu_probe(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        if self.state != State::Established || !self.confirmed {
+            return None;
+        }
+        let size = self.mtu.next_probe()?;
+        if size > out.len()
+            || self.probes.iter().any(|p| *p > 0)
+            || self.in_flight + size as u64 > self.cc.window()
+        {
+            return None;
+        }
+        if self.config.pacing
+            && self
+                .pacer
+                .delay(
+                    now,
+                    size as u64,
+                    self.cc.window(),
+                    self.rtt.smoothed,
+                    self.mtu.current() as u64,
+                )
+                .is_some()
+        {
+            return None;
+        }
+        self.ack_only = true;
+        self.probe_only = true;
+        let built = self.build_packet(now, SpaceId::Data, &mut out[..size], size);
+        self.ack_only = false;
+        self.probe_only = false;
+        let (n, _) = built?;
+        self.mtu.on_probe_sent(size);
+        Some(n)
     }
 
     fn has_to_send(&self, now: Instant, space: SpaceId) -> bool {
@@ -1203,6 +1686,12 @@ impl Connection {
         }
         let sp = &self.spaces[i];
         if sp.ack_due(now) {
+            return true;
+        }
+        if self.ack_only {
+            return false;
+        }
+        if self.probes[i] > 0 {
             return true;
         }
         if self.hs_send_pending(space) {
@@ -1351,18 +1840,19 @@ impl Connection {
                 } else {
                     0
                 };
-                if let Some((n, _)) = frame::write_ack(&mut out[w..end], &ranges, delay, None) {
+                let ecn = self.spaces[i].ecn_counts();
+                if let Some((n, _)) = frame::write_ack(&mut out[w..end], &ranges, delay, ecn) {
                     w += n;
                     ack_sent = true;
                 }
             }
-            if space == SpaceId::Data {
+            if space == SpaceId::Data && !self.ack_only {
                 w = self.write_control(&mut out[..end], w, &mut records, &mut eliciting);
             }
             // CRYPTO.
             loop {
                 let avail = end - w;
-                if avail < 16 || !self.hs.has_crypto(space) {
+                if self.ack_only || avail < 16 || !self.hs.has_crypto(space) {
                     break;
                 }
                 let Some((offset, data)) = self.hs.crypto_send(space).next_piece(avail - 11) else {
@@ -1376,8 +1866,16 @@ impl Connection {
                 records.push(Retx::Crypto(space, offset..offset + data.len() as u64));
                 eliciting = true;
             }
-            if space == SpaceId::Data {
+            if space == SpaceId::Data && !self.ack_only {
                 w = self.write_streams(&mut out[..end], w, &mut records, &mut eliciting);
+            }
+            // A probe must elicit an ACK: PING when nothing else does.
+            if (self.probes[i] > 0 || self.probe_only) && !eliciting && end > w {
+                w += Frame::Ping.encode(&mut out[w..end]).expect("room checked");
+                eliciting = true;
+            }
+            if self.probe_only {
+                records.push(Retx::MtuProbe(out.len()));
             }
         }
         if w == header_len {
@@ -1421,7 +1919,17 @@ impl Connection {
             self.retx.insert(token, records);
         }
         let in_flight = eliciting || padded;
-        self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token);
+        if self.tx_ecn {
+            self.ecn.on_packet_marked(i);
+        }
+        self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token, self.tx_ecn);
+        if in_flight {
+            self.in_flight += total as u64;
+            self.pacer.on_sent(total as u64);
+        }
+        if eliciting {
+            self.probes[i] = self.probes[i].saturating_sub(1);
+        }
         if ack_sent {
             self.spaces[i].on_ack_sent();
         }
@@ -1458,6 +1966,7 @@ impl Connection {
         }
         if self.flow.max_data_due && put(&mut w, Frame::MaxData(self.flow.recv_max)) {
             self.flow.max_data_due = false;
+            records.push(Retx::MaxData);
         }
         if self.bidi.max_streams_due
             && put(
@@ -1469,6 +1978,7 @@ impl Connection {
             )
         {
             self.bidi.max_streams_due = false;
+            records.push(Retx::MaxStreams(Dir::Bi));
         }
         if self.uni.max_streams_due
             && put(
@@ -1480,6 +1990,7 @@ impl Connection {
             )
         {
             self.uni.max_streams_due = false;
+            records.push(Retx::MaxStreams(Dir::Uni));
         }
         for (id, s) in self.streams.iter_mut() {
             if let Some(r) = s.recv.as_mut() {
@@ -1493,6 +2004,7 @@ impl Connection {
                     )
                 {
                     r.max_data_due = false;
+                    records.push(Retx::MaxStreamData(*id));
                 }
             }
         }
@@ -1508,12 +2020,14 @@ impl Connection {
                 break;
             }
             self.resets_due.pop();
+            records.push(Retx::ResetStream(id, error, final_size));
         }
         while let Some(&(id, error)) = self.stops_due.last() {
             if !put(&mut w, Frame::StopSending { id: id.0, error }) {
                 break;
             }
             self.stops_due.pop();
+            records.push(Retx::StopSending(id, error));
         }
         w
     }
@@ -1692,6 +2206,94 @@ mod tests {
         }
     }
 
+    /// A path that loses, reorders or delays datagrams: `fate(dir, n)` for
+    /// the n-th datagram from the client (`dir` 0) or the server (1).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fate {
+        Deliver,
+        Drop,
+        /// Held back until the next datagram the same way has gone.
+        Hold,
+        /// Delivered with this ECN codepoint, whatever it was sent with.
+        Mark(Option<EcnCodepoint>),
+        /// Delivered marked CE if it was sent ECT, as a congested router
+        /// does.
+        Ce,
+    }
+
+    impl Pair {
+        /// Runs until `app` says it is done, letting timers fire on virtual
+        /// time when nothing moves. Panics after `limit` of virtual time.
+        fn run_lossy(
+            &mut self,
+            limit: Duration,
+            mut fate: impl FnMut(usize, usize, usize) -> Fate,
+            mut app: impl FnMut(&mut Connection, &mut Connection) -> bool,
+        ) {
+            let start = self.now;
+            let mut buf = vec![0; 65536];
+            let mut held: [Option<(Vec<u8>, Option<EcnCodepoint>)>; 2] = [None, None];
+            loop {
+                let mut moved = false;
+                for (dir, slot) in held.iter_mut().enumerate() {
+                    loop {
+                        let (from, to) = if dir == 0 {
+                            (&mut self.client, &mut self.server)
+                        } else {
+                            (&mut self.server, &mut self.client)
+                        };
+                        let Some((n, ecn)) = from.poll_transmit_ecn(self.now, &mut buf) else {
+                            break;
+                        };
+                        moved = true;
+                        self.largest = self.largest.max(n);
+                        let k = self.sent[dir];
+                        self.sent[dir] += 1;
+                        let ecn = match fate(dir, k, n) {
+                            Fate::Drop => continue,
+                            Fate::Hold if slot.is_none() => {
+                                *slot = Some((buf[..n].to_vec(), ecn));
+                                continue;
+                            }
+                            Fate::Mark(m) => m,
+                            Fate::Ce => ecn.map(|_| EcnCodepoint::Ce),
+                            Fate::Deliver | Fate::Hold => ecn,
+                        };
+                        to.handle_ecn(self.now, &mut buf[..n], ecn);
+                        if let Some((mut d, e)) = slot.take() {
+                            to.handle_ecn(self.now, &mut d, e);
+                        }
+                    }
+                }
+                if app(&mut self.client, &mut self.server) {
+                    return;
+                }
+                if !moved {
+                    let t = [self.client.next_timeout(), self.server.next_timeout()]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "no timer: client {:?}, server {:?}, after {:?}",
+                                events(&mut self.client),
+                                events(&mut self.server),
+                                self.now - start
+                            )
+                        });
+                    self.now = self.now.max(t);
+                    self.client.on_timeout(self.now);
+                    self.server.on_timeout(self.now);
+                }
+                assert!(
+                    self.now - start < limit,
+                    "stuck: {:?} of virtual time",
+                    self.now - start
+                );
+            }
+        }
+    }
+
     fn events(c: &mut Connection) -> Vec<Event> {
         std::iter::from_fn(|| c.poll_event()).collect()
     }
@@ -1709,7 +2311,7 @@ mod tests {
         for c in [&p.client, &p.server] {
             assert!(c.keys[0].is_none() && c.keys[1].is_none() && c.keys[2].is_some());
         }
-        assert!(p.largest <= MIN_INITIAL);
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
     }
 
     /// 3 MiB up and back on one stream: three times the stream window, so
@@ -1742,11 +2344,213 @@ mod tests {
         assert!(at_server == msg);
         assert!(back == msg, "{} of {} bytes back", back.len(), msg.len());
         assert!(p.client.is_finished(id));
-        // About 1,100 stream bytes per 1,200-byte datagram each way.
-        assert!(p.sent[0] > 2_700 && p.sent[1] > 2_700, "{:?}", p.sent);
+        // About 1,350 stream bytes per 1,452-byte datagram each way, once
+        // path MTU discovery found the in-memory path carries them.
+        assert!(p.sent[0] > 2_200 && p.sent[1] > 2_200, "{:?}", p.sent);
+        assert_eq!(p.client.mtu.current(), 1452);
         // Both halves done: the stream is gone on both sides.
         assert!(p.client.streams.is_empty() && p.server.streams.is_empty());
-        assert!(p.largest <= MIN_INITIAL);
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
+    }
+
+    /// The 1 MiB echo through paths that lose datagrams: every lost
+    /// packet's data goes again, by the packet threshold, the time
+    /// threshold or the probe timeout.
+    fn echo_through(fate: impl FnMut(usize, usize, usize) -> Fate) -> Pair {
+        let mut p = pair(Config::default());
+        let msg: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+        let mut id = None;
+        let mut at_server = Vec::new();
+        let mut back = Vec::new();
+        let mut echoed = false;
+        p.run_lossy(Duration::from_secs(600), fate, |c, s| {
+            if id.is_none() && c.is_established() {
+                let i = c.open(Dir::Bi).unwrap();
+                c.write(i, Bytes::from(msg.clone()));
+                c.finish(i);
+                id = Some(i);
+            }
+            let Some(id) = id else {
+                return false;
+            };
+            while s.accept_stream().is_some() {}
+            s.read(id, |b| at_server.extend_from_slice(b));
+            if !echoed && s.is_finished(id) && at_server.len() == msg.len() {
+                s.write(id, Bytes::from(at_server.clone()));
+                s.finish(id);
+                echoed = true;
+            }
+            c.read(id, |b| back.extend_from_slice(b));
+            c.is_finished(id) && back.len() == msg.len()
+        });
+        assert!(at_server == msg);
+        assert!(back == msg);
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
+        p
+    }
+
+    #[test]
+    fn an_echo_survives_one_datagram_in_ten_lost() {
+        let p = echo_through(|_, n, _| {
+            if n % 10 == 7 {
+                Fate::Drop
+            } else {
+                Fate::Deliver
+            }
+        });
+        assert!(p.client.lost_packets > 0 && p.server.lost_packets > 0);
+    }
+
+    #[test]
+    fn an_echo_survives_bursts_of_loss() {
+        // Ten datagrams in a row lost each way, every 300: the tail of a
+        // flight gone, probes included, found again by the probe timeout.
+        let p = echo_through(|_, n, _| {
+            if n % 300 >= 290 {
+                Fate::Drop
+            } else {
+                Fate::Deliver
+            }
+        });
+        assert!(p.client.lost_packets > 0 && p.server.lost_packets > 0);
+    }
+
+    #[test]
+    fn an_echo_survives_reordering() {
+        // Every fifth datagram arrives after the next one.
+        let p = echo_through(|_, n, _| {
+            if n % 5 == 2 {
+                Fate::Hold
+            } else {
+                Fate::Deliver
+            }
+        });
+        // Reordering by one is under the packet threshold: nothing is lost.
+        assert_eq!((p.client.lost_packets, p.server.lost_packets), (0, 0));
+    }
+
+    #[test]
+    fn the_handshake_survives_its_first_flights_lost() {
+        // The client's first Initial, then the server's first two
+        // datagrams: the probe timeouts on both sides bring them back.
+        let mut p = pair(Config::default());
+        // pair() already handed the first Initial to the server; lose the
+        // server's whole first flight instead, then the client's next one.
+        p.run_lossy(
+            Duration::from_secs(60),
+            |dir, n, _| {
+                if (dir == 1 && n < 2) || (dir == 0 && n == 1) {
+                    Fate::Drop
+                } else {
+                    Fate::Deliver
+                }
+            },
+            |c, s| c.is_established() && s.is_established(),
+        );
+    }
+
+    #[test]
+    fn path_mtu_discovery_finds_a_narrower_path() {
+        // A path that drops datagrams over 1,400 bytes, both ways: the
+        // probes find it, the echo goes on meanwhile, and a lost probe is
+        // not taken for congestion.
+        let p = echo_through(|_, _, len| {
+            if len > 1400 {
+                Fate::Drop
+            } else {
+                Fate::Deliver
+            }
+        });
+        for c in [&p.client, &p.server] {
+            let mtu = c.mtu.current();
+            assert!((1381..=1400).contains(&mtu), "{mtu}");
+            assert_eq!(c.lost_packets, 0, "probes counted as lost packets");
+        }
+        // Turned off: datagrams stay at 1,200 bytes.
+        let mut p = pair(Config {
+            max_mtu: MIN_INITIAL,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        assert_eq!(p.largest, MIN_INITIAL);
+        assert_eq!(p.client.mtu.current(), MIN_INITIAL);
+    }
+
+    #[test]
+    fn ecn_validates_where_the_path_passes_marks() {
+        let p = echo_through(|_, _, _| Fate::Deliver);
+        assert!(p.client.ecn_capable() && p.server.ecn_capable());
+        assert_eq!((p.client.ce_events, p.server.ce_events), (0, 0));
+        // Turned off: never marked, so never validated.
+        let mut p = pair(Config {
+            ecn: false,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        assert!(!p.client.ecn_capable() && !p.server.ecn_capable());
+    }
+
+    #[test]
+    fn ecn_turns_off_where_marks_are_bleached_or_remarked() {
+        for mark in [None, Some(EcnCodepoint::Ect1)] {
+            let p = echo_through(|_, _, _| Fate::Mark(mark));
+            for c in [&p.client, &p.server] {
+                assert!(!c.ecn_capable() && c.ecn.is_failed(), "{mark:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ce_marks_slow_the_sender_without_a_loss() {
+        // One datagram in 40 from the client marked CE by the path.
+        let p = echo_through(|dir, n, _| {
+            if dir == 0 && n % 40 == 39 {
+                Fate::Ce
+            } else {
+                Fate::Deliver
+            }
+        });
+        assert!(p.client.ecn_capable());
+        assert!(p.client.ce_events > 0);
+        assert_eq!(p.client.lost_packets, 0);
+        assert_eq!(p.server.ce_events, 0);
+    }
+
+    #[test]
+    fn congestion_control_holds_the_window() {
+        // Without acknowledgements (all the server's datagrams lost after
+        // the handshake), the client sends at most a window, then probes.
+        // Pacing off, so the window goes in one burst.
+        let mut p = pair(Config {
+            pacing: false,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from(vec![7; 1 << 20]));
+        let mut buf = vec![0; 2048];
+        let mut sent = 0;
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            sent += n;
+        }
+        let window = p.client.cc.window() as usize;
+        assert_eq!(window, 12_000);
+        assert!(
+            sent <= window + MIN_INITIAL,
+            "{sent} bytes past a window of {window}"
+        );
+        assert!(
+            sent >= window - MIN_INITIAL,
+            "{sent} bytes, window {window}"
+        );
+        // The PTO fires and lets two probes out, no more.
+        let t = p.client.next_timeout().unwrap();
+        p.client.on_timeout(t);
+        let mut probes = 0;
+        while p.client.poll_transmit(t, &mut buf).is_some() {
+            probes += 1;
+        }
+        assert_eq!(probes, 2);
     }
 
     #[test]
