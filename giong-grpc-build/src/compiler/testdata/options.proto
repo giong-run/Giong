@@ -1,0 +1,99 @@
+// Options of every kind, custom ones included.
+syntax = "proto2";
+
+package corp.app.v1;
+
+import "pkg/reexport.proto";
+import "google/protobuf/any.proto";
+
+option (corp.base.file_tag) = "app";
+option cc_enable_arenas = true;
+option go_package = "example.com/app;app";
+option deprecated = false;
+
+message Order {
+  option (corp.base.rule) = {
+    name: "order"
+    codes: [1, 2, 3]
+    codes: 4
+    level: LOW
+    child { name: "inner" level: HIGH }
+    [corp.app.v1.priority]: 7
+  };
+  option (corp.base.labels) = "a";
+  option (corp.base.labels) = "b";
+  option (corp.base.rule).codes = 9;
+  option deprecated = true;
+
+  required int64 id = 1 [(corp.base.weight) = 2.5, deprecated = true];
+  optional string note = 2 [default = "hi \"there\"\n", json_name = "memo"];
+  optional bytes raw = 3 [default = "\001\377abc", (corp.base.blob) = "\x00\x01"];
+  optional float ratio = 4 [default = 1e10];
+  optional double big = 5 [default = -1.5e-3];
+  optional double nan = 6 [default = nan];
+  optional uint64 max = 7 [default = 18446744073709551615];
+  optional sint32 neg = 8 [default = -2147483648];
+  optional bool flag = 9 [default = true];
+  repeated int32 packed = 10 [packed = true];
+  optional corp.base.Rule.Level level = 11 [default = LOW, (corp.base.level) = HIGH];
+  optional group Item = 12 {
+    optional int32 a = 1;
+    optional Item inner = 2;
+  }
+  map<string, Status> statuses = 13;
+  map<int32, Order> children = 14;
+  optional corp.base.Wrapper wrapper = 15;
+  optional google.protobuf.Any extra = 16;
+  oneof choice {
+    option (corp.base.oneof_tag) = 1;
+    string by_name = 20;
+    int32 by_id = 21;
+  }
+  oneof other {
+    Order nested = 22;
+  }
+  reserved 30 to 39, 50;
+  reserved "old", "older";
+  extensions 100 to 110;
+
+  enum Status {
+    option allow_alias = true;
+    UNKNOWN = 0;
+    ACTIVE = 1 [(corp.base.legacy) = -5, deprecated = true];
+    RUNNING = 1;
+    reserved 10 to 20, 99;
+    reserved "GONE";
+  }
+
+  message Nested {
+    optional Status status = 1;
+    optional .corp.app.v1.Order.Nested self = 2;
+    optional Order.Item item = 3;
+  }
+
+  extend Order {
+    optional int32 local_ext = 100;
+  }
+}
+
+extend corp.base.Rule {
+  optional int32 priority = 100;
+  optional group Extra = 101 {
+    optional string x = 1;
+  }
+}
+
+enum Top {
+  TOP_A = 0;
+  TOP_B = -1;
+}
+
+service Shop {
+  option deprecated = true;
+  rpc Buy (Order) returns (Order.Nested) {
+    option idempotency_level = IDEMPOTENT;
+    option deprecated = false;
+  }
+  rpc Watch (stream Order) returns (stream corp.base.Rule);
+  rpc Ping (.corp.app.v1.Order) returns (Order);
+}
