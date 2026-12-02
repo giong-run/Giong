@@ -6,14 +6,17 @@
 //! application opening, writing, reading, resetting, stopping and closing.
 //! Never panic, never loop, and never send a datagram larger than allowed.
 //!
-//! The first byte picks whether the handshake completes cleanly before the
-//! fuzzer's operations (bit 0) or the operations start from the client's
-//! first flight; every later byte is an operation, some followed by their
-//! arguments.
+//! The first byte is the mode: bit 0, the handshake completes cleanly
+//! before the fuzzer's operations (else they start from the client's first
+//! flight); bit 1, a warm-up connection with the same configurations runs
+//! first, so that the TLS session is resumed (with whatever tickets the
+//! operations left in the client's cache), and bit 2 lets its handshake
+//! complete cleanly before them. Every later byte is an
+//! operation, some followed by their arguments; 0xff ends the warm-up's.
 #![no_main]
 
 use std::collections::VecDeque;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -32,30 +35,29 @@ const KEY: &[u8] = include_bytes!("../certs/localhost.key.der");
 /// At most this many datagrams wait in each direction.
 const QUEUE: usize = 256;
 
-fn configs() -> &'static (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
-    static CONFIGS: OnceLock<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)> =
-        OnceLock::new();
-    CONFIGS.get_or_init(|| {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cert = rustls::pki_types::CertificateDer::from(CERT.to_vec());
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(KEY.to_vec());
-        let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key.into())
-            .unwrap();
-        server.alpn_protocols = vec![b"giong".to_vec()];
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert).unwrap();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        client.alpn_protocols = vec![b"giong".to_vec()];
-        (Arc::new(server), Arc::new(client))
-    })
+/// Fresh configurations for each run, so that a run never depends on the
+/// TLS sessions an earlier one left in a cache (libFuzzer needs every input
+/// to replay alike); the warm-up connection makes resumption part of a run.
+fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cert = rustls::pki_types::CertificateDer::from(CERT.to_vec());
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(KEY.to_vec());
+    let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.into())
+        .unwrap();
+    server.alpn_protocols = vec![b"giong".to_vec()];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client.alpn_protocols = vec![b"giong".to_vec()];
+    (Arc::new(server), Arc::new(client))
 }
 
 fn config() -> Config {
@@ -202,109 +204,141 @@ impl Net {
     }
 }
 
+impl Net {
+    fn new(sc: &Arc<rustls::ServerConfig>, cc: &Arc<rustls::ClientConfig>, now: Instant) -> Net {
+        // The client's first Initial goes to [7; 8] from [1; 8]: the
+        // server takes those as a listener would from the datagram.
+        let client = Connection::connect(
+            cc.clone(),
+            config(),
+            "localhost".try_into().unwrap(),
+            ConnectionId::new(&[1; 8]).unwrap(),
+            ConnectionId::new(&[7; 8]).unwrap(),
+            now,
+        )
+        .unwrap();
+        let server = Connection::accept(
+            sc.clone(),
+            config(),
+            ConnectionId::new(&[2; 8]).unwrap(),
+            ConnectionId::new(&[7; 8]).unwrap(),
+            ConnectionId::new(&[1; 8]).unwrap(),
+            now,
+        )
+        .unwrap();
+        let end = |c| End {
+            c,
+            inbox: VecDeque::new(),
+            streams: Vec::new(),
+        };
+        Net {
+            ends: [end(client), end(server)],
+            now,
+        }
+    }
+
+    /// The fuzzer's operations, until the input ends, a 0xff byte (the
+    /// end of the warm-up connection's part) or 4096 of them.
+    fn run(&mut self, ops: &mut Ops) {
+        for _ in 0..4096 {
+            if ops.0.is_empty() {
+                return;
+            }
+            let op = ops.byte();
+            if op == 0xff {
+                return;
+            }
+            // Bit 7 picks the end: 0 the client, 1 the server.
+            let i = usize::from(op >> 7);
+            match op & 0x7f {
+                0..=31 => self.deliver(i),
+                32..=39 => {
+                    self.ends[i].inbox.pop_front();
+                }
+                40..=47 => {
+                    // Duplicated.
+                    if let Some(d) = self.ends[i].inbox.front().cloned() {
+                        self.ends[i].inbox.push_back(d);
+                    }
+                }
+                48..=55 => {
+                    // Reordered: the next datagram goes to the back.
+                    if let Some(d) = self.ends[i].inbox.pop_front() {
+                        self.ends[i].inbox.push_back(d);
+                    }
+                }
+                56..=63 => {
+                    // Corrupted on the way.
+                    let at = usize::from(ops.u16());
+                    let x = ops.byte() | 1;
+                    if let Some(mut d) = self.ends[i].inbox.pop_front() {
+                        let n = d.len();
+                        d[at % n] ^= x;
+                        self.ends[i].c.handle(self.now, &mut d);
+                    }
+                }
+                64..=71 => {
+                    // Made up whole.
+                    let n = usize::from(ops.u16() % 1500);
+                    let mut d = ops.bytes(n).to_vec();
+                    self.ends[i].c.handle(self.now, &mut d);
+                }
+                72..=95 => {
+                    // Frames of a hostile peer, in an authenticated packet.
+                    let space = match ops.byte() % 8 {
+                        0 => SpaceId::Initial,
+                        1 => SpaceId::Handshake,
+                        _ => SpaceId::Data,
+                    };
+                    let pn = u64::from(ops.u16());
+                    let n = usize::from(ops.byte()) * 4;
+                    let payload = ops.bytes(n).to_vec();
+                    self.ends[i].c.fuzz_frames(self.now, space, pn, &payload);
+                }
+                96..=103 => {
+                    let ms = u64::from(ops.byte()) * u64::from(ops.byte() % 64 + 1);
+                    self.advance(Duration::from_millis(ms));
+                }
+                _ => self.app(i, ops),
+            }
+            self.pump();
+        }
+    }
+
+    /// Whatever state the operations left: the network turns honest and
+    /// the clock runs on, until both ends close or idle out.
+    fn finish(&mut self) {
+        for _ in 0..64 {
+            self.settle(16);
+            self.advance(Duration::from_millis(500));
+        }
+        self.advance(Duration::from_secs(120));
+        self.settle(16);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let (sc, cc) = configs();
     let mut ops = Ops(data);
     let mode = ops.byte();
     let now = Instant::now();
-    // The client's first Initial goes to [7; 8] from [1; 8]: the server
-    // takes those as a listener would from the datagram.
-    let client = Connection::connect(
-        cc.clone(),
-        config(),
-        "localhost".try_into().unwrap(),
-        ConnectionId::new(&[1; 8]).unwrap(),
-        ConnectionId::new(&[7; 8]).unwrap(),
-        now,
-    )
-    .unwrap();
-    let server = Connection::accept(
-        sc.clone(),
-        config(),
-        ConnectionId::new(&[2; 8]).unwrap(),
-        ConnectionId::new(&[7; 8]).unwrap(),
-        ConnectionId::new(&[1; 8]).unwrap(),
-        now,
-    )
-    .unwrap();
-    let end = |c| End {
-        c,
-        inbox: VecDeque::new(),
-        streams: Vec::new(),
-    };
-    let mut net = Net {
-        ends: [end(client), end(server)],
-        now,
-    };
+    if mode & 2 == 2 {
+        // A warm-up connection first, run by the operations up to the
+        // first 0xff, so that the next one resumes its TLS session (or
+        // tries to, with whatever tickets the operations left).
+        // Bit 2: its handshake completes cleanly first.
+        let mut warm = Net::new(&sc, &cc, now);
+        if mode & 4 == 4 {
+            warm.settle(32);
+        }
+        warm.run(&mut ops);
+        warm.finish();
+    }
+    let mut net = Net::new(&sc, &cc, now);
     if mode & 1 == 1 {
         net.settle(32);
         assert!(net.ends[0].c.is_established() && net.ends[1].c.is_established());
     }
-    let mut steps = 0;
-    while !ops.0.is_empty() && steps < 4096 {
-        steps += 1;
-        let op = ops.byte();
-        // Bit 7 picks the end: 0 the client, 1 the server.
-        let i = usize::from(op >> 7);
-        match op & 0x7f {
-            0..=31 => net.deliver(i),
-            32..=39 => {
-                net.ends[i].inbox.pop_front();
-            }
-            40..=47 => {
-                // Duplicated.
-                if let Some(d) = net.ends[i].inbox.front().cloned() {
-                    net.ends[i].inbox.push_back(d);
-                }
-            }
-            48..=55 => {
-                // Reordered: the next datagram goes to the back.
-                if let Some(d) = net.ends[i].inbox.pop_front() {
-                    net.ends[i].inbox.push_back(d);
-                }
-            }
-            56..=63 => {
-                // Corrupted on the way.
-                let at = usize::from(ops.u16());
-                let x = ops.byte() | 1;
-                if let Some(mut d) = net.ends[i].inbox.pop_front() {
-                    let n = d.len();
-                    d[at % n] ^= x;
-                    net.ends[i].c.handle(net.now, &mut d);
-                }
-            }
-            64..=71 => {
-                // Made up whole.
-                let n = usize::from(ops.u16() % 1500);
-                let mut d = ops.bytes(n).to_vec();
-                net.ends[i].c.handle(net.now, &mut d);
-            }
-            72..=95 => {
-                // Frames of a hostile peer, in an authenticated packet.
-                let space = match ops.byte() % 8 {
-                    0 => SpaceId::Initial,
-                    1 => SpaceId::Handshake,
-                    _ => SpaceId::Data,
-                };
-                let pn = u64::from(ops.u16());
-                let n = usize::from(ops.byte()) * 4;
-                let payload = ops.bytes(n).to_vec();
-                net.ends[i].c.fuzz_frames(net.now, space, pn, &payload);
-            }
-            96..=103 => {
-                let ms = u64::from(ops.byte()) * u64::from(ops.byte() % 64 + 1);
-                net.advance(Duration::from_millis(ms));
-            }
-            _ => net.app(i, &mut ops),
-        }
-        net.pump();
-    }
-    // Whatever state the operations left: the network turns honest and the
-    // clock runs on, until both ends close or idle out.
-    for _ in 0..64 {
-        net.settle(16);
-        net.advance(Duration::from_millis(500));
-    }
-    net.advance(Duration::from_secs(120));
-    net.settle(16);
+    net.run(&mut ops);
+    net.finish();
 });

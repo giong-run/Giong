@@ -1617,6 +1617,14 @@ mod tests {
 
     fn pair(config: Config) -> Pair {
         let (sc, cc) = configs();
+        pair_with(config, sc, cc)
+    }
+
+    fn pair_with(
+        config: Config,
+        sc: Arc<rustls::ServerConfig>,
+        cc: Arc<rustls::ClientConfig>,
+    ) -> Pair {
         let now = Instant::now();
         let mut client = Connection::connect(
             cc,
@@ -1785,6 +1793,30 @@ mod tests {
         assert_eq!(opened, 40, "MAX_STREAMS should have let all 40 open");
         assert!(p.client.streams.is_empty(), "{:?}", p.client.streams.keys());
         let _ = done;
+    }
+
+    /// A second connection with the same configurations resumes the TLS
+    /// session (a PSK, no certificate) and completes all the same.
+    #[test]
+    fn a_resumed_session_completes() {
+        let (sc, cc) = configs();
+        for round in 0..3 {
+            let mut p = pair_with(Config::default(), sc.clone(), cc.clone());
+            p.run(|_, _| {});
+            assert!(
+                p.client.is_established() && p.server.is_established(),
+                "round {round}"
+            );
+            let id = p.client.open(Dir::Bi).unwrap();
+            p.client.write(id, Bytes::from_static(b"hi"));
+            p.client.finish(id);
+            let mut got = Vec::new();
+            p.run(|_, s| {
+                while s.accept_stream().is_some() {}
+                s.read(id, |b| got.extend_from_slice(b));
+            });
+            assert_eq!(got, b"hi", "round {round}");
+        }
     }
 
     /// Found by the `conn` fuzz target: a peer's late STREAM or
