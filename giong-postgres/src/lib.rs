@@ -43,10 +43,13 @@
 //! * **`LISTEN`/`NOTIFY`**, with the `listen` feature: `Pool::listen` gives a
 //!   `Listener` on a connection of its own, which opens again by itself and
 //!   says when notifications may have been missed.
+//! * **`COPY`**, with the `copy` feature: `Client::copy_in` streams data
+//!   into a table (`COPY ... FROM STDIN`) and `Client::copy_out` streams it
+//!   out (`COPY ... TO STDOUT`), each in bounded memory.
 //!
 //! ## What it does not do (yet)
 //!
-//! `COPY`, streaming rows one at a time, arrays and other
+//! Streaming rows one at a time (other than as `COPY` data), arrays and other
 //! types beyond those listed in [`types`] (read them as strings), channel
 //! binding (`SCRAM-SHA-256-PLUS`), several hosts with failover, and SASLprep
 //! normalization of non-ASCII passwords.
@@ -78,6 +81,8 @@ mod text;
 pub mod types;
 
 pub use client::{CancelToken, Client, Transaction};
+#[cfg(feature = "copy")]
+pub use client::{CopyIn, CopyOut};
 pub use config::{AuthMethod, Config, Tls};
 pub use error::{DbError, Error, ErrorKind};
 #[cfg(feature = "listen")]

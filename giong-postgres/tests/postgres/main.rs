@@ -5,6 +5,8 @@
 mod arena;
 mod auth;
 mod client;
+#[cfg(feature = "copy")]
+mod copy;
 #[cfg(feature = "unstable-grants")]
 mod grants;
 #[cfg(feature = "listen")]

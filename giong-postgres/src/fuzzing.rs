@@ -58,6 +58,8 @@ pub(crate) fn messages(input: &[u8], cut: usize) {
         let _ = data_row(&bytes, 1, |_| {});
         #[cfg(feature = "listen")]
         let _ = crate::protocol::notification(&bytes);
+        #[cfg(feature = "copy")]
+        let _ = crate::protocol::copy_response(&bytes);
     }
 }
 
@@ -116,6 +118,12 @@ pub(crate) mod flags {
     pub const DROPPED: u8 = 8;
     /// A transaction: `BEGIN`, a statement, `COMMIT`.
     pub const TRANSACTION: u8 = 16;
+    /// `COPY ... FROM STDIN` of more than its buffer holds, then
+    /// `COPY ... TO STDOUT` read to the end (with the `copy` feature).
+    pub const COPY: u8 = 32;
+    /// With [`COPY`]: the `CopyIn` is dropped instead of finished, and the
+    /// `CopyOut` after its first chunk.
+    pub const COPY_DROPPED: u8 = 64;
 }
 
 /// How long the fake server waits for the client's next request before it
@@ -125,7 +133,7 @@ pub(crate) mod flags {
 const SERVER_PATIENCE: Duration = Duration::from_millis(10);
 
 /// Plays a server on `sock` that answers each request of the client (each
-/// `Sync` and each simple query) with the next of `answers`, as it is,
+/// `Sync`, simple query, `CopyDone` and `CopyFail`) with the next of `answers`, as it is,
 /// whether or not it makes sense. It closes the connection when the answers
 /// run out, when the client says goodbye, or when the client stops asking.
 async fn serve(sock: UnixStream, answers: Vec<Vec<u8>>, patience: Duration) {
@@ -142,7 +150,7 @@ async fn serve(sock: UnixStream, answers: Vec<Vec<u8>>, patience: Duration) {
             let tag = pending[0];
             pending.drain(..1 + len);
             match tag {
-                b'S' | b'Q' => requests += 1,
+                b'S' | b'Q' | b'c' | b'f' => requests += 1,
                 b'X' => return,
                 _ => {}
             }
@@ -255,6 +263,10 @@ pub(crate) async fn session_with(
             client.end_lease();
             outcomes.push(client.query_one("SELECT 1", &[]).await.map(|_| ()));
         }
+        #[cfg(feature = "copy")]
+        if flags & flags::COPY != 0 {
+            outcomes.push(copy(&mut client, flags & flags::COPY_DROPPED != 0).await);
+        }
         if client.is_closed() {
             assert_eq!(
                 client.in_flight(),
@@ -271,6 +283,31 @@ pub(crate) async fn session_with(
         });
     let _ = server.await;
     outcomes
+}
+
+/// Copies data in, more than the copy's buffer holds so that it waits for
+/// the writer, and then out, through [`session`]'s connection.
+#[cfg(feature = "copy")]
+async fn copy(client: &mut Client, drop_early: bool) -> Result<(), Error> {
+    let mut copy = client.copy_in("COPY t FROM STDIN").await?;
+    let row = [b'7'; 4095];
+    for _ in 0..80 {
+        copy.send(&row).await?;
+        copy.send(b"\n").await?;
+    }
+    if drop_early {
+        drop(copy);
+    } else {
+        copy.finish().await?;
+    }
+    let mut out = client.copy_out("COPY t TO STDOUT").await?;
+    while let Some(chunk) = out.chunk().await? {
+        assert!(!chunk.is_empty(), "an empty chunk");
+        if drop_early {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Splits fuzz input into answers: each is a little-endian `u16` length and

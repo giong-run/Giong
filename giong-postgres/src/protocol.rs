@@ -133,6 +133,20 @@ pub(crate) fn close_statement(out: &mut Vec<u8>, name: &str) -> Result<(), Error
     })
 }
 
+/// `CopyDone`: the end of a `COPY ... FROM STDIN` data stream.
+#[cfg(feature = "copy")]
+pub(crate) fn copy_done(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[b'c', 0, 0, 0, 4]);
+}
+
+/// `CopyFail`: the server ends the `COPY ... FROM STDIN` with an error that
+/// says `reason`, and copies nothing.
+#[cfg(feature = "copy")]
+pub(crate) fn copy_fail(out: &mut Vec<u8>, reason: &str) -> Result<(), Error> {
+    check_text("the reason for failing the COPY", reason)?;
+    message(out, b'f', |out| cstr(out, reason))
+}
+
 pub(crate) fn sync(out: &mut Vec<u8>) {
     out.extend_from_slice(&[b'S', 0, 0, 0, 4]);
 }
@@ -228,10 +242,13 @@ pub(crate) enum Backend<'a> {
     BindComplete,
     CloseComplete,
     CommandComplete(&'a str),
-    CopyData,
+    /// The body: bytes of a `COPY ... TO STDOUT` data stream.
+    CopyData(&'a [u8]),
     CopyDone,
-    CopyInResponse,
-    CopyOutResponse,
+    /// The body, read with `copy_response` (the `copy` feature).
+    CopyInResponse(&'a [u8]),
+    /// The body, read with `copy_response` (the `copy` feature).
+    CopyOutResponse(&'a [u8]),
     CopyBothResponse,
     /// The body of a `DataRow`: read it with [`DataRow`].
     DataRow(&'a [u8]),
@@ -352,6 +369,33 @@ pub(crate) fn notification(body: &[u8]) -> Result<(i32, &str, &str), Error> {
     Ok((process_id, channel, payload))
 }
 
+/// Takes apart the body of a `CopyInResponse` or `CopyOutResponse`: whether
+/// the data is in binary (`true`) or text, and how many columns it has. The
+/// column formats must agree with the overall one: all text for a text
+/// copy, text or binary (all binary, as servers send it) for a binary one.
+#[cfg(feature = "copy")]
+pub(crate) fn copy_response(body: &[u8]) -> Result<(bool, u16), Error> {
+    let mut c = Cursor::new(body, "CopyInResponse or CopyOutResponse");
+    let binary = match c.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(c.bad()),
+    };
+    let columns = c.i16()?;
+    if columns < 0 {
+        return Err(c.bad());
+    }
+    for _ in 0..columns {
+        match c.i16()? {
+            0 => {}
+            1 if binary => {}
+            _ => return Err(c.bad()),
+        }
+    }
+    c.end()?;
+    Ok((binary, columns as u16))
+}
+
 /// Takes apart one message: `tag` and its body (without the length).
 pub(crate) fn parse_backend(tag: u8, body: &[u8]) -> Result<Backend<'_>, Error> {
     use Backend::*;
@@ -410,10 +454,10 @@ pub(crate) fn parse_backend(tag: u8, body: &[u8]) -> Result<Backend<'_>, Error> 
             c.end()?;
             Ok(CommandComplete(tag))
         }
-        b'd' => Ok(CopyData),
+        b'd' => Ok(CopyData(body)),
         b'c' => empty(CopyDone, "CopyDone"),
-        b'G' => Ok(CopyInResponse),
-        b'H' => Ok(CopyOutResponse),
+        b'G' => Ok(CopyInResponse(body)),
+        b'H' => Ok(CopyOutResponse(body)),
         b'W' => Ok(CopyBothResponse),
         b'D' => Ok(DataRow(body)),
         b'I' => empty(EmptyQueryResponse, "EmptyQueryResponse"),
@@ -598,6 +642,27 @@ mod tests {
         assert!(data_row(&[0, 1, 0, 0, 0, 9, b'x'], 1, |_| {}).is_err());
         assert!(data_row(&[0, 1, 0, 0, 0, 0, b'x'], 1, |_| {}).is_err());
         assert!(data_row(&[0, 1, 0xff, 0xff, 0xff, 0xfe], 1, |_| {}).is_err());
+    }
+
+    #[cfg(feature = "copy")]
+    #[test]
+    fn copy_responses_are_checked() {
+        assert_eq!(copy_response(&[0, 0, 2, 0, 0, 0, 0]).unwrap(), (false, 2));
+        assert_eq!(copy_response(&[1, 0, 1, 0, 1]).unwrap(), (true, 1));
+        assert_eq!(copy_response(&[0, 0, 0]).unwrap(), (false, 0));
+        // A binary column in a text copy, an unknown format, a short body,
+        // a negative count, bytes left over.
+        assert!(copy_response(&[0, 0, 1, 0, 1]).is_err());
+        assert!(copy_response(&[2, 0, 0]).is_err());
+        assert!(copy_response(&[0, 0, 2, 0, 0]).is_err());
+        assert!(copy_response(&[0, 0xff, 0xff]).is_err());
+        assert!(copy_response(&[0, 0, 0, 9]).is_err());
+        assert!(copy_response(&[]).is_err());
+        let mut out = Vec::new();
+        copy_done(&mut out);
+        copy_fail(&mut out, "stop").unwrap();
+        assert_eq!(out, b"c\0\0\0\x04f\0\0\0\x09stop\0");
+        assert!(copy_fail(&mut out, "a\0b").is_err());
     }
 
     #[test]
