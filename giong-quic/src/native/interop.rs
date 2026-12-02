@@ -452,7 +452,7 @@ fn client_against_quinn_lossy(every: usize) -> (u64, usize) {
     let mut quinn = Quinn::server(&sc, 3);
     let mut ours = Connection::connect(
         cc,
-        Config::default(),
+        lossy_config(),
         "localhost".try_into().unwrap(),
         cid(1),
         cid(7),
@@ -482,10 +482,20 @@ fn client_against_quinn_lossy(every: usize) -> (u64, usize) {
     (ours.lost_packets, back.len())
 }
 
-/// Our side validated quinn's ECN counts, and quinn kept marking, so it
-/// validated ours.
+/// Our side updates its keys every 64 packets.
+fn lossy_config() -> Config {
+    Config {
+        key_update_after: Some(64),
+        ..Config::default()
+    }
+}
+
+/// Our side validated quinn's ECN counts, quinn kept marking, so it
+/// validated ours, and it followed our key updates.
 fn assert_ecn_both_ways(ours: &Connection) {
     assert!(ours.ecn_capable(), "ours did not validate quinn's counts");
+    // ... and quinn followed our key updates.
+    assert!(ours.own_key_updates > 10, "{}", ours.own_key_updates);
     let ect0 = ours.ecn_received().ect0;
     assert!(ect0 > 200, "quinn marked {ect0} packets");
 }
@@ -498,7 +508,7 @@ fn quinn_against_server_lossy(every: usize) -> (u64, usize) {
     let h = packet::parse(&first[0].0, 8).unwrap();
     let mut ours = Connection::accept(
         sc,
-        Config::default(),
+        lossy_config(),
         cid(2),
         ConnectionId::new(h.dcid).unwrap(),
         ConnectionId::new(h.scid).unwrap(),

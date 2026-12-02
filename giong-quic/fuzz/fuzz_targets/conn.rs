@@ -68,6 +68,8 @@ fn config() -> Config {
         conn_window: 64 * 1024,
         max_streams_bidi: 4,
         max_streams_uni: 4,
+        // Key updates within a run, on top of those asked for.
+        key_update_after: Some(40),
         ..Config::default()
     }
 }
@@ -164,7 +166,7 @@ impl Net {
         let op = ops.byte();
         let pick = usize::from(ops.byte());
         let id = (!e.streams.is_empty()).then(|| e.streams[pick % e.streams.len()]);
-        match op % 8 {
+        match op % 9 {
             0 => {
                 let dir = if pick & 1 == 0 { Dir::Bi } else { Dir::Uni };
                 if let Some(id) = e.c.open(dir) {
@@ -203,7 +205,10 @@ impl Net {
                     let _ = e.c.send_credit(id);
                 }
             }
-            _ => e.c.close(self.now, u64::from(ops.byte()), "fuzz"),
+            7 => e.c.close(self.now, u64::from(ops.byte()), "fuzz"),
+            _ => {
+                let _ = e.c.initiate_key_update(self.now);
+            }
         }
         while e.c.poll_event().is_some() {}
     }

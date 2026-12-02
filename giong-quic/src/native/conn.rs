@@ -7,8 +7,8 @@
 //! packet number spaces, ACKs, streams and flow control, closing, then loss
 //! recovery and congestion control (RFC 9002, `super::recovery`): lost
 //! frames go again with current values, probe timeouts, CUBIC or NewReno,
-//! pacing. Retry, resumption's 0-RTT, our own key updates (milestone 4)
-//! and migration (milestone 5) come next.
+//! pacing, path MTU discovery, ECN; our own key updates. Retry,
+//! resumption's 0-RTT (milestone 4) and migration (milestone 5) come next.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
@@ -60,6 +60,10 @@ pub struct Config {
     /// CE marks, if the path and the peer pass validation (RFC 9000, 13.4);
     /// on unless turned off.
     pub ecn: bool,
+    /// Packets sent with one 1-RTT key before we update it (RFC 9001,
+    /// 6); `None` updates shortly before the AEAD's confidentiality limit
+    /// (2^23 packets for AES-GCM).
+    pub key_update_after: Option<u64>,
 }
 
 impl Default for Config {
@@ -76,6 +80,7 @@ impl Default for Config {
             congestion: Congestion::default(),
             pacing: true,
             ecn: true,
+            key_update_after: None,
         }
     }
 }
@@ -207,8 +212,27 @@ pub struct Connection {
     /// The peer's previous key, for packets reordered across an update.
     prev_remote: Option<Box<dyn rustls::quic::PacketKey>>,
     key_phase: bool,
-    /// Key updates so far (the peer's).
+    /// Key updates so far, ours and the peer's, and ours alone.
     pub(crate) key_updates: u32,
+    pub(crate) own_key_updates: u32,
+    /// The first packet number we sent in the current key phase, and
+    /// whether one sent in it was acknowledged: our next update waits for
+    /// that (RFC 9001, 6.1).
+    phase_first_sent: Option<u64>,
+    phase_acked: bool,
+    /// Packets sent with the current 1-RTT key.
+    phase_sent: u64,
+    /// The lowest packet number received in the current key phase: a
+    /// packet in the other phase above it is the peer's update, one below
+    /// it was sent before the update (RFC 9001, 6.5).
+    phase_first_received: Option<u64>,
+    /// When the peer's previous key goes: three PTOs after the update
+    /// (RFC 9001, 6.5).
+    prev_remote_until: Option<Instant>,
+    /// The AEAD's confidentiality and integrity limits (RFC 9001, 6.6),
+    /// and the packets received so far that failed authentication.
+    aead_limits: (u64, u64),
+    auth_failures: u64,
     discarded: [bool; 3],
     local_cid: ConnectionId,
     remote_cid: ConnectionId,
@@ -358,6 +382,15 @@ impl Connection {
             prev_remote: None,
             key_phase: false,
             key_updates: 0,
+            own_key_updates: 0,
+            phase_first_sent: None,
+            phase_acked: false,
+            phase_sent: 0,
+            phase_first_received: None,
+            prev_remote_until: None,
+            // Initial keys are AES-128-GCM's; the 1-RTT keys set them.
+            aead_limits: (1 << 23, 1 << 52),
+            auth_failures: 0,
             discarded: [false; 3],
             local_cid,
             remote_cid,
@@ -614,10 +647,18 @@ impl Connection {
         // phase (the peer updated), the previous one for an older packet.
         let phase = u.first & 0x04 != 0;
         let mut update = false;
+        if self.prev_remote_until.is_some_and(|t| now >= t) {
+            self.prev_remote = None;
+            self.prev_remote_until = None;
+        }
+        let newer = match self.phase_first_received {
+            Some(first) => u.pn > first,
+            None => self.prev_remote.is_none(),
+        };
         let key: &dyn rustls::quic::PacketKey = if space != SpaceId::Data || phase == self.key_phase
         {
             keys.remote.packet.as_ref()
-        } else if largest < Some(u.pn) {
+        } else if newer {
             match &self.next_keys {
                 Some(next) => {
                     update = true;
@@ -632,12 +673,27 @@ impl Connection {
             }
         };
         let Ok(payload) = packet::decrypt(buf, &header, &u, key) else {
-            // Not authenticated: dropped without a word (RFC 9000, 12.2).
+            // Not authenticated: dropped without a word (RFC 9000, 12.2),
+            // up to the AEAD's integrity limit (RFC 9001, 6.6).
+            self.auth_failures += 1;
+            if self.auth_failures > self.aead_limits.1 {
+                return Err(TransportError::new(
+                    code::AEAD_LIMIT_REACHED,
+                    0,
+                    "too many packets failed authentication",
+                ));
+            }
             return Ok(());
         };
         let pn = u.pn;
         if update {
-            self.update_keys();
+            self.update_keys(now);
+        }
+        if space == SpaceId::Data
+            && phase == self.key_phase
+            && self.phase_first_received.unwrap_or(u64::MAX) > pn
+        {
+            self.phase_first_received = Some(pn);
         }
         if self.spaces[i].is_duplicate(pn) {
             return Ok(());
@@ -713,6 +769,13 @@ impl Connection {
                 let acked = self.spaces[sidx(space)].on_ack(now, &ack).map_err(|_| {
                     TransportError::new(code::PROTOCOL_VIOLATION, t, "ACK of an unsent packet")
                 })?;
+                if space == SpaceId::Data
+                    && self
+                        .phase_first_sent
+                        .is_some_and(|first| ack.largest >= first)
+                {
+                    self.phase_acked = true;
+                }
                 if acked.packets.is_empty() {
                     return Ok(());
                 }
@@ -1122,6 +1185,10 @@ impl Connection {
             match e {
                 TlsEvent::HandshakeKeys(keys) => self.keys[1] = Some(keys),
                 TlsEvent::OneRttKeys { keys, mut next } => {
+                    self.aead_limits = (
+                        keys.local.packet.confidentiality_limit(),
+                        keys.remote.packet.integrity_limit(),
+                    );
                     self.keys[2] = Some(keys);
                     self.next_keys = Some(next.next_packet_keys());
                     self.next_secrets = Some(next);
@@ -1166,9 +1233,37 @@ impl Connection {
         Ok(())
     }
 
-    /// Moves to the next key phase (RFC 9001, 6): the peer updated, so our
-    /// sending key moves too. Our own updates come with milestone 4.
-    fn update_keys(&mut self) {
+    /// Starts a key update (RFC 9001, 6.1) if one may start: the handshake
+    /// is confirmed and a packet sent with the current key was
+    /// acknowledged. Returns whether it started. Updates also start on
+    /// their own after [`Config::key_update_after`] packets.
+    pub fn initiate_key_update(&mut self, now: Instant) -> bool {
+        if !self.may_update_keys() {
+            return false;
+        }
+        self.update_keys(now);
+        self.own_key_updates += 1;
+        true
+    }
+
+    fn may_update_keys(&self) -> bool {
+        self.confirmed && self.phase_acked && self.next_keys.is_some()
+    }
+
+    /// Packets one 1-RTT key protects before we update it.
+    fn key_update_threshold(&self) -> u64 {
+        let limit = self.aead_limits.0;
+        self.config
+            .key_update_after
+            .unwrap_or(limit - limit / 8)
+            .min(limit)
+    }
+
+    /// Moves to the next key phase (RFC 9001, 6), ours or the peer's: both
+    /// directions take the next keys, the peer's old key stays for three
+    /// PTOs for packets reordered across the update.
+    fn update_keys(&mut self, now: Instant) {
+        let keep_old = now + self.drain_time();
         let (Some(next), Some(keys), Some(secrets)) = (
             self.next_keys.take(),
             self.keys[2].as_mut(),
@@ -1179,9 +1274,14 @@ impl Connection {
         let old = std::mem::replace(&mut keys.remote.packet, next.remote);
         keys.local.packet = next.local;
         self.prev_remote = Some(old);
+        self.prev_remote_until = Some(keep_old);
         self.key_phase = !self.key_phase;
         self.key_updates += 1;
         self.next_keys = Some(secrets.next_packet_keys());
+        self.phase_first_sent = None;
+        self.phase_acked = false;
+        self.phase_sent = 0;
+        self.phase_first_received = None;
     }
 
     fn confirm(&mut self) {
@@ -1222,8 +1322,6 @@ impl Connection {
         agreed.max((self.rtt.pto_base() + self.peer_max_ack_delay()) * 3)
     }
 
-    /// Three PTOs; without RTT estimates (milestone 3), three times the
-    /// initial PTO of RFC 9002 (333 ms RTT, 6.2.2).
     /// Three times the current PTO (RFC 9000, 10.2).
     fn drain_time(&self) -> Duration {
         (self.rtt.pto_base() + self.peer_max_ack_delay()) * 3
@@ -1780,6 +1878,20 @@ impl Connection {
     ) -> Option<(usize, bool)> {
         let i = sidx(space);
         self.keys[i].as_ref()?;
+        if space == SpaceId::Data && self.state != State::Closing {
+            if self.phase_sent >= self.key_update_threshold() {
+                self.initiate_key_update(now);
+            }
+            if self.phase_sent >= self.aead_limits.0 {
+                // No update possible and the key is used up (RFC 9001, 6.6).
+                self.fail(TransportError::new(
+                    code::AEAD_LIMIT_REACHED,
+                    0,
+                    "confidentiality limit reached without a key update",
+                ));
+                return None;
+            }
+        }
         let tag = 16;
         let pn = self.spaces[i].next_pn();
         let pn_len = packet::pn_len(pn, self.spaces[i].largest_acked());
@@ -1919,6 +2031,10 @@ impl Connection {
             self.retx.insert(token, records);
         }
         let in_flight = eliciting || padded;
+        if space == SpaceId::Data {
+            self.phase_first_sent.get_or_insert(pn);
+            self.phase_sent += 1;
+        }
         if self.tx_ecn {
             self.ecn.on_packet_marked(i);
         }
@@ -2357,7 +2473,11 @@ mod tests {
     /// packet's data goes again, by the packet threshold, the time
     /// threshold or the probe timeout.
     fn echo_through(fate: impl FnMut(usize, usize, usize) -> Fate) -> Pair {
-        let mut p = pair(Config::default());
+        echo_through_with(Config::default(), fate)
+    }
+
+    fn echo_through_with(config: Config, fate: impl FnMut(usize, usize, usize) -> Fate) -> Pair {
+        let mut p = pair(config);
         let msg: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
         let mut id = None;
         let mut at_server = Vec::new();
@@ -2514,6 +2634,74 @@ mod tests {
         assert!(p.client.ce_events > 0);
         assert_eq!(p.client.lost_packets, 0);
         assert_eq!(p.server.ce_events, 0);
+    }
+
+    #[test]
+    fn our_key_updates_are_followed_through_loss_and_reordering() {
+        let config = Config {
+            key_update_after: Some(50),
+            ..Config::default()
+        };
+        let p = echo_through_with(config, |_, n, _| match n % 10 {
+            3 => Fate::Drop,
+            6 => Fate::Hold,
+            _ => Fate::Deliver,
+        });
+        for c in [&p.client, &p.server] {
+            assert!(c.own_key_updates > 5, "{} updates", c.own_key_updates);
+            assert!(c.lost_packets > 0);
+        }
+    }
+
+    #[test]
+    fn a_key_update_waits_for_an_ack_of_the_current_phase() {
+        let mut p = pair(Config::default());
+        assert!(!p.client.initiate_key_update(p.now), "before confirmation");
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from(vec![1; 5000]));
+        p.run(|_, _| {});
+        assert!(p.client.initiate_key_update(p.now));
+        assert!(!p.client.initiate_key_update(p.now), "nothing acked yet");
+        p.client.write(id, Bytes::from(vec![2; 5000]));
+        p.run(|_, _| {});
+        assert!(p.client.initiate_key_update(p.now));
+        p.client.write(id, Bytes::from(vec![3; 5000]));
+        p.client.finish(id);
+        p.run(|_, _| {});
+        // The server followed both and the data came through.
+        assert_eq!((p.client.own_key_updates, p.server.key_updates), (2, 2));
+        let mut got = Vec::new();
+        p.server.accept_stream();
+        p.server.read(id, |b| got.extend_from_slice(b));
+        assert_eq!(got.len(), 15_000);
+        assert!(p.server.is_finished(id));
+    }
+
+    #[test]
+    fn too_many_forged_packets_close_the_connection() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        p.server.aead_limits.1 = 3;
+        let mut buf = vec![0; 2048];
+        let id = p.client.open(Dir::Bi).unwrap();
+        for k in 0..4 {
+            p.client.write(id, Bytes::from(vec![k; 100]));
+            let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+            buf[n - 1] ^= 1;
+            assert!(!p.server.is_closed());
+            p.server.handle(p.now, &mut buf[..n]);
+        }
+        let closed = events(&mut p.server).into_iter().any(|e| {
+            matches!(
+                e,
+                Event::Closed(Closed::Local {
+                    code: code::AEAD_LIMIT_REACHED,
+                    ..
+                })
+            )
+        });
+        assert!(closed);
     }
 
     #[test]

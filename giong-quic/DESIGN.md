@@ -226,8 +226,22 @@ Done on the branch:
     ECN validates in both directions; over UDP on giong with the default windows (4 MiB echo,
     where loopback's own drops are recovered); the `conn` fuzz target.
 
-Next, in order: Retry, resumption and 0-RTT, our own key updates, version negotiation
-(milestone 4); migration and datagrams (milestone 5); the native endpoint
+- Native, milestone 4 (in progress):
+  - Our own key updates (RFC 9001, 6): `Connection::initiate_key_update`,
+    and on their own after `Config::key_update_after` packets (by default
+    7/8 of the AEAD's confidentiality limit, 2^23 packets for AES-GCM);
+    the next update waits for an ACK of a packet in the current phase; a
+    packet in the other phase is the peer's update only above the lowest
+    packet number received in the current phase, and older ones use the
+    previous key, kept for three PTOs (6.5). The integrity limit closes
+    the connection with AEAD_LIMIT_REACHED (6.6), as does a used-up key
+    that cannot be updated.
+  - Checked: our updates every 50 packets through loss and reordering in
+    memory; quinn-proto follows ours (every 64 packets) both ways under
+    loss; the `conn` fuzz target updates every 40 packets and on demand.
+
+Next, in order: Retry, resumption and 0-RTT, version negotiation (the
+rest of milestone 4); migration and datagrams (milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks
 against quinn (milestone 6); then the eBPF steering measurement.
