@@ -267,6 +267,11 @@ impl Handshake {
         &mut self.send[index(space)]
     }
 
+    /// Whether `space` has CRYPTO data waiting to be sent.
+    pub fn has_crypto(&self, space: SpaceId) -> bool {
+        self.send[index(space)].has_data()
+    }
+
     pub fn is_complete(&self) -> bool {
         self.complete
     }
@@ -314,7 +319,7 @@ fn tls_error(alert: Option<u8>, e: rustls::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::native::cid::ConnectionId;
 

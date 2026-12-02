@@ -5,6 +5,7 @@
 
 pub mod assemble;
 pub mod cid;
+pub mod conn;
 pub mod frame;
 pub mod hello;
 pub mod packet;

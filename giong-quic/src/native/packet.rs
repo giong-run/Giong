@@ -300,6 +300,33 @@ pub fn write_long(
     Some((end, end - pn_len))
 }
 
+/// Writes a short (1-RTT) header into `out`: `(header_len, pn_offset)`.
+/// The spin bit and the reserved bits are zero.
+pub fn write_short(
+    out: &mut [u8],
+    dcid: &[u8],
+    key_phase: bool,
+    pn: u64,
+    pn_len: usize,
+) -> Option<(usize, usize)> {
+    let len = 1 + dcid.len() + pn_len;
+    let out = out.get_mut(..len)?;
+    out[0] = 0x40 | (u8::from(key_phase) << 2) | (pn_len as u8 - 1);
+    out[1..1 + dcid.len()].copy_from_slice(dcid);
+    out[1 + dcid.len()..].copy_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
+    Some((len, 1 + dcid.len()))
+}
+
+/// Bytes of the long header [`write_long`] writes.
+pub fn long_header_len(kind: Kind, dcid: usize, scid: usize, token: usize, pn_len: usize) -> usize {
+    let token_field = if kind == Kind::Initial {
+        varint::size(token as u64).unwrap_or(8) + token
+    } else {
+        0
+    };
+    1 + 4 + 1 + dcid + 1 + scid + token_field + 2 + pn_len
+}
+
 /// Encrypts the payload and adds header protection, in place. `packet`
 /// holds the header (ending with the packet number at `pn_offset`), the
 /// plaintext payload, and room for the tag at its end.
