@@ -28,7 +28,7 @@ use super::packet::{self, Kind};
 use super::params::TransportParams;
 use super::recovery::{self, Congestion, Controller, EcnCodepoint, EcnValidation, Pacer, Rtt};
 use super::space::{AckPolicy, Space, SpaceId};
-use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, StreamId};
+use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, SendQueue, StreamId};
 use super::tls::{self, Event as TlsEvent, Handshake};
 
 /// The smallest datagram a client may send an Initial packet in, and the
@@ -454,6 +454,10 @@ pub struct Connection {
     /// error) frames to send.
     resets_due: Vec<(StreamId, u64, u64)>,
     stops_due: Vec<(StreamId, u64)>,
+    /// Streams with something to send, in the order they send it.
+    send_queue: SendQueue,
+    /// Streams whose MAX_STREAM_DATA may be due (some may no longer be).
+    windows_due: Vec<StreamId>,
     close_sent: bool,
     /// Anti-amplification (RFC 9000, 8.1): a server sends at most three
     /// times what it received until the client's address is validated.
@@ -675,6 +679,8 @@ impl Connection {
             stats: Stats::default(),
             resets_due: Vec::new(),
             stops_due: Vec::new(),
+            send_queue: SendQueue::default(),
+            windows_due: Vec::new(),
             close_sent: false,
             validated: side == Initiator::Client,
             bytes_in: 0,
@@ -1769,6 +1775,7 @@ impl Connection {
                 }
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
                     send.on_max_data(max);
+                    self.queue_send(id);
                     self.events.push_back(Event::Writable(id));
                 }
             }
@@ -1916,6 +1923,7 @@ impl Connection {
                         if fin && range.is_empty() && !send.fin_acked {
                             send.fin_sent = false;
                         }
+                        self.queue_send(id);
                     }
                 }
             }
@@ -1925,8 +1933,9 @@ impl Connection {
             Retx::MaxStreams(Dir::Uni) => self.uni.max_streams_due = true,
             Retx::MaxStreamData(id) => {
                 if let Some(r) = self.streams.get_mut(&id).and_then(|s| s.recv.as_mut()) {
-                    if !r.is_finished() && r.reset.is_none() {
+                    if !r.is_finished() && r.reset.is_none() && !r.max_data_due {
                         r.max_data_due = true;
+                        self.windows_due.push(id);
                     }
                 }
             }
@@ -2185,6 +2194,8 @@ impl Connection {
             self.retx.remove(&sent.token);
         }
         self.streams.clear();
+        self.send_queue.clear();
+        self.windows_due.clear();
         self.buffered = 0;
         self.accept_queue.clear();
         self.resets_due.clear();
@@ -2501,6 +2512,7 @@ impl Connection {
                 let n = data.len() as u64;
                 s.buf.push(data);
                 self.buffered += n;
+                self.queue_send(id);
                 true
             }
             _ => false,
@@ -2523,10 +2535,14 @@ impl Connection {
     /// [`Connection::recv_reset`]) or the stream has no receiving half.
     pub fn read_chunk(&mut self, id: StreamId) -> Option<Bytes> {
         let recv = self.streams.get_mut(&id)?.recv.as_mut()?;
+        let due = recv.max_data_due;
         let mut out = bytes::BytesMut::new();
         let n = recv.read(|b| out.extend_from_slice(b));
         if n == 0 {
             return None;
+        }
+        if recv.max_data_due && !due {
+            self.windows_due.push(id);
         }
         self.flow.on_consumed(n as u64);
         self.maybe_drop_stream(id);
@@ -2569,6 +2585,7 @@ impl Connection {
         match self.send_half(id) {
             Some(s) if s.reset.is_none() => {
                 s.fin = true;
+                self.queue_send(id);
                 true
             }
             _ => false,
@@ -2579,7 +2596,11 @@ impl Connection {
     /// for a stream without a receiving half.
     pub fn read(&mut self, id: StreamId, f: impl FnMut(&[u8])) -> Option<usize> {
         let recv = self.streams.get_mut(&id)?.recv.as_mut()?;
+        let due = recv.max_data_due;
         let n = recv.read(f);
+        if recv.max_data_due && !due {
+            self.windows_due.push(id);
+        }
         self.flow.on_consumed(n as u64);
         self.maybe_drop_stream(id);
         Some(n)
@@ -2976,9 +2997,12 @@ impl Connection {
             || self.uni.max_streams_due
             || !self.resets_due.is_empty()
             || !self.stops_due.is_empty()
-            || self.streams.iter().any(|(_, s)| {
-                s.recv.as_ref().is_some_and(|r| r.max_data_due)
-                    || s.send.as_ref().is_some_and(|x| self.stream_has_data(x))
+            || !self.windows_due.is_empty()
+            || self.send_queue.iter().any(|id| {
+                self.streams
+                    .get(&id)
+                    .and_then(|s| s.send.as_ref())
+                    .is_some_and(|x| self.stream_has_data(x))
             })
             || (!(self.new_cids_due.is_empty() && self.retires_due.is_empty())
                 && self.keys[2].is_some())
@@ -3316,21 +3340,23 @@ impl Connection {
             self.uni.max_streams_due = false;
             records.push(Retx::MaxStreams(Dir::Uni));
         }
-        for (id, s) in self.streams.iter_mut() {
-            if let Some(r) = s.recv.as_mut() {
-                if r.max_data_due
-                    && put(
+        while let Some(&id) = self.windows_due.last() {
+            if let Some(r) = self.streams.get_mut(&id).and_then(|s| s.recv.as_mut()) {
+                if r.max_data_due {
+                    if !put(
                         &mut w,
                         Frame::MaxStreamData {
                             id: id.0,
                             max: r.max_data,
                         },
-                    )
-                {
+                    ) {
+                        break;
+                    }
                     r.max_data_due = false;
-                    records.push(Retx::MaxStreamData(*id));
+                    records.push(Retx::MaxStreamData(id));
                 }
             }
+            self.windows_due.pop();
         }
         while let Some(&(id, error, final_size)) = self.resets_due.last() {
             if !put(
@@ -3400,6 +3426,37 @@ impl Connection {
         w
     }
 
+    /// Queues a stream that may have something to send now.
+    fn queue_send(&mut self, id: StreamId) {
+        if let Some(s) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+            if !s.queued && s.reset.is_none() {
+                s.queued = true;
+                self.send_queue.push_back(s.priority, id);
+            }
+        }
+    }
+
+    /// Sets a stream's priority: of the streams with something to send,
+    /// those with the highest go first, and those of one priority take
+    /// turns, a packet each. False without a sending half.
+    pub fn set_priority(&mut self, id: StreamId, priority: i32) -> bool {
+        let Some(s) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) else {
+            return false;
+        };
+        if s.priority != priority {
+            let was = std::mem::replace(&mut s.priority, priority);
+            if s.queued {
+                self.send_queue.remove(was, id);
+                self.send_queue.push_back(priority, id);
+            }
+        }
+        true
+    }
+
+    /// Stream frames from the queued streams, the highest priority first:
+    /// each stream fills what it can of the packet, then goes to the back
+    /// of its priority's queue if it has more, so that streams of one
+    /// priority share the connection a packet at a time.
     fn write_streams(
         &mut self,
         out: &mut [u8],
@@ -3407,74 +3464,127 @@ impl Connection {
         records: &mut Vec<Retx>,
         eliciting: &mut bool,
     ) -> usize {
-        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
-        for id in ids {
-            loop {
-                let avail = out.len() - w;
-                // Type, ID, offset and length at their largest, plus a byte.
-                let worst = 1 + 8 + 8 + 2;
-                if avail <= worst {
-                    return w;
-                }
-                let credit = self.flow.credit();
-                let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) else {
+        let mut level = 0;
+        while level < self.send_queue.levels() {
+            // Each stream queued now gets one turn: those that go to the
+            // back have their next in the next packet.
+            for _ in 0..self.send_queue.len_at(level) {
+                let Some((priority, id)) = self.send_queue.pop_at(level) else {
                     break;
                 };
-                if send.reset.is_some() {
-                    break;
-                }
-                let was_next = send.buf.next_offset();
-                let limit = send.max_data.min(was_next + credit);
-                let max = (avail - worst) as u64;
-                match send.buf.next_range(max, limit) {
-                    Some(range) => {
-                        let len = (range.end - range.start) as usize;
-                        if range.start >= was_next {
-                            self.flow.sent += len as u64;
+                let before = w;
+                match self.write_stream(id, out, &mut w, records, eliciting) {
+                    Turn::Over => {
+                        if let Some(s) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                            s.queued = false;
                         }
-                        let fin = send.fin && range.end == send.buf.end();
-                        let h = frame::write_stream_header(
-                            &mut out[w..],
-                            id.0,
-                            range.start,
-                            len,
-                            true,
-                            fin,
-                        )
-                        .expect("room checked");
-                        w += h;
-                        for piece in send.buf.slices(range.clone()) {
-                            out[w..w + piece.len()].copy_from_slice(piece);
-                            w += piece.len();
-                        }
-                        if fin {
-                            send.fin_sent = true;
-                        }
-                        records.push(Retx::Stream { id, range, fin });
-                        *eliciting = true;
                     }
-                    None => {
-                        if send.fin && !send.fin_sent && !send.buf.has_new() {
-                            let at = send.buf.end();
-                            let h =
-                                frame::write_stream_header(&mut out[w..], id.0, at, 0, true, true)
-                                    .expect("room checked");
-                            w += h;
-                            send.fin_sent = true;
-                            records.push(Retx::Stream {
-                                id,
-                                range: at..at,
-                                fin: true,
-                            });
-                            *eliciting = true;
-                        }
-                        break;
+                    Turn::Waiting => self.send_queue.push_back(priority, id),
+                    Turn::Full if w == before => {
+                        self.send_queue.push_front(priority, id);
+                        return w;
+                    }
+                    Turn::Full => {
+                        self.send_queue.push_back(priority, id);
+                        return w;
                     }
                 }
             }
+            level += 1;
         }
         w
     }
+
+    /// One stream's frames, as many as fit.
+    fn write_stream(
+        &mut self,
+        id: StreamId,
+        out: &mut [u8],
+        w: &mut usize,
+        records: &mut Vec<Retx>,
+        eliciting: &mut bool,
+    ) -> Turn {
+        loop {
+            let avail = out.len() - *w;
+            // Type, ID, offset and length at their largest, plus a byte.
+            let worst = 1 + 8 + 8 + 2;
+            let credit = self.flow.credit();
+            let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) else {
+                return Turn::Over;
+            };
+            if send.reset.is_some() {
+                return Turn::Over;
+            }
+            if avail <= worst {
+                return Turn::Full;
+            }
+            let was_next = send.buf.next_offset();
+            let limit = send.max_data.min(was_next + credit);
+            let max = (avail - worst) as u64;
+            match send.buf.next_range(max, limit) {
+                Some(range) => {
+                    let len = (range.end - range.start) as usize;
+                    if range.start >= was_next {
+                        self.flow.sent += len as u64;
+                    }
+                    let fin = send.fin && range.end == send.buf.end();
+                    let h = frame::write_stream_header(
+                        &mut out[*w..],
+                        id.0,
+                        range.start,
+                        len,
+                        true,
+                        fin,
+                    )
+                    .expect("room checked");
+                    *w += h;
+                    for piece in send.buf.slices(range.clone()) {
+                        out[*w..*w + piece.len()].copy_from_slice(piece);
+                        *w += piece.len();
+                    }
+                    if fin {
+                        send.fin_sent = true;
+                    }
+                    records.push(Retx::Stream { id, range, fin });
+                    *eliciting = true;
+                }
+                None => {
+                    if send.fin && !send.fin_sent && !send.buf.has_new() {
+                        let at = send.buf.end();
+                        let h = frame::write_stream_header(&mut out[*w..], id.0, at, 0, true, true)
+                            .expect("room checked");
+                        *w += h;
+                        send.fin_sent = true;
+                        records.push(Retx::Stream {
+                            id,
+                            range: at..at,
+                            fin: true,
+                        });
+                        *eliciting = true;
+                    }
+                    // New data the connection's limit holds back: the
+                    // stream waits its turn for MAX_DATA. One its own
+                    // limit holds back comes back with MAX_STREAM_DATA.
+                    let held = send.buf.has_new() && send.buf.next_offset() < send.max_data;
+                    return if held && credit == 0 {
+                        Turn::Waiting
+                    } else {
+                        Turn::Over
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// How a stream's turn in [`Connection::write_streams`] ended.
+enum Turn {
+    /// Nothing more to send until something new queues it again.
+    Over,
+    /// Held back by the connection's flow control.
+    Waiting,
+    /// The packet is full.
+    Full,
 }
 
 #[cfg(test)]
@@ -4694,6 +4804,52 @@ mod tests {
         assert_eq!(p.server.remote_addr(), Some(at(CLIENT_AT)));
         assert!(p.server.path_validated());
         assert_eq!(p.server.state, State::Established);
+    }
+
+    #[test]
+    fn priorities_go_first_and_equals_take_turns() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let n = 200 * 1024;
+        let ids: Vec<_> = (0..3).map(|_| p.client.open(Dir::Bi).unwrap()).collect();
+        // The last opened goes first; the other two share.
+        assert!(p.client.set_priority(ids[2], 1));
+        for &id in &ids {
+            assert!(p.client.write(id, Bytes::from(vec![7; n])));
+            assert!(p.client.finish(id));
+        }
+        let mut got = [0usize; 3];
+        // What the others had when each one was complete.
+        let mut at_end: [Option<[usize; 3]>; 3] = [None; 3];
+        p.run(|_, server| {
+            while server.accept_stream().is_some() {}
+            for (i, &id) in ids.iter().enumerate() {
+                server.read(id, |b| got[i] += b.len());
+                if got[i] == n && at_end[i].is_none() {
+                    at_end[i] = Some(got);
+                }
+            }
+        });
+        assert_eq!(got, [n; 3]);
+        let first = at_end[2].unwrap();
+        assert!(
+            first[0] + first[1] < n / 4,
+            "the high priority stream shared: {first:?}"
+        );
+        let a = at_end[0].unwrap();
+        let b = at_end[1].unwrap();
+        // Whichever ended first, the other was nearly there.
+        let other = if a[0] == n && a[1] < n { a[1] } else { b[0] };
+        assert!(
+            other > n * 3 / 4,
+            "equal priorities took no turns: {a:?} {b:?}"
+        );
+        // A stream with no sending half has no priority.
+        let uni = p.server.open(Dir::Uni).unwrap();
+        assert!(p.server.write(uni, Bytes::from_static(b"x")));
+        p.run(|_, _| {});
+        assert_eq!(p.client.accept_stream(), Some(uni));
+        assert!(!p.client.set_priority(uni, 3));
     }
 
     #[test]

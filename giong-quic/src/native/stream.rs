@@ -215,6 +215,88 @@ pub struct Send {
     pub stop_requested: Option<u64>,
     /// The limit at which STREAM_DATA_BLOCKED was last sent.
     pub blocked_at: Option<u64>,
+    /// Streams with higher priorities send first (0 to start with).
+    pub priority: i32,
+    /// In the connection's [`SendQueue`].
+    pub queued: bool,
+}
+
+/// The streams that may have something to send, highest priority first,
+/// each priority's in turn (one packet each): a stream is queued when data,
+/// its FIN, a loss or flow control credit gives it something to send, and
+/// leaves when it has nothing more.
+#[derive(Debug, Default)]
+pub struct SendQueue {
+    /// By priority, highest first.
+    levels: Vec<(i32, VecDeque<StreamId>)>,
+}
+
+impl SendQueue {
+    /// Queues `id` last among those of `priority`.
+    pub fn push_back(&mut self, priority: i32, id: StreamId) {
+        let at = self.level(priority);
+        self.levels[at].1.push_back(id);
+    }
+
+    /// Queues `id` first among those of `priority`.
+    pub fn push_front(&mut self, priority: i32, id: StreamId) {
+        let at = self.level(priority);
+        self.levels[at].1.push_front(id);
+    }
+
+    fn level(&mut self, priority: i32) -> usize {
+        match self.levels.binary_search_by(|(p, _)| priority.cmp(p)) {
+            Ok(at) => at,
+            Err(_) => {
+                // Empty levels stay for reuse, a handful at most.
+                if self.levels.len() >= 8 {
+                    self.levels.retain(|(_, q)| !q.is_empty());
+                }
+                let at = self
+                    .levels
+                    .binary_search_by(|(p, _)| priority.cmp(p))
+                    .unwrap_err();
+                self.levels.insert(at, (priority, VecDeque::new()));
+                at
+            }
+        }
+    }
+
+    /// Takes `id` out of the queue of `priority`.
+    pub fn remove(&mut self, priority: i32, id: StreamId) {
+        if let Ok(at) = self.levels.binary_search_by(|(p, _)| priority.cmp(p)) {
+            self.levels[at].1.retain(|&x| x != id);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.levels.iter().all(|(_, q)| q.is_empty())
+    }
+
+    pub fn clear(&mut self) {
+        self.levels.clear();
+    }
+
+    /// Every queued stream, in the order they send.
+    pub fn iter(&self) -> impl Iterator<Item = StreamId> + '_ {
+        self.levels.iter().flat_map(|(_, q)| q.iter().copied())
+    }
+
+    /// The number of priorities with a queue.
+    pub fn levels(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// How many are queued at the `level`-th priority from the top.
+    pub fn len_at(&self, level: usize) -> usize {
+        self.levels.get(level).map_or(0, |(_, q)| q.len())
+    }
+
+    /// The next stream of the `level`-th priority, and that priority.
+    pub fn pop_at(&mut self, level: usize) -> Option<(i32, StreamId)> {
+        let (p, q) = self.levels.get_mut(level)?;
+        Some((*p, q.pop_front()?))
+    }
 }
 
 impl Send {
