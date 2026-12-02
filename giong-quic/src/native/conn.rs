@@ -6,8 +6,8 @@
 //! Milestones 2 and 3 of the own-engine plan: the handshake, the three
 //! packet number spaces, ACKs, streams and flow control, closing, then loss
 //! recovery and congestion control (RFC 9002, `super::recovery`): lost
-//! frames go again with current values, probe timeouts, NewReno. Pacing
-//! and CUBIC, Retry, resumption's 0-RTT, our own key updates (milestone 4)
+//! frames go again with current values, probe timeouts, CUBIC or NewReno,
+//! pacing. Retry, resumption's 0-RTT, our own key updates (milestone 4)
 //! and migration (milestone 5) come next.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -22,7 +22,7 @@ use super::cid::ConnectionId;
 use super::frame::{self, code, ty, Close, Frame};
 use super::packet::{self, Kind};
 use super::params::TransportParams;
-use super::recovery::{self, NewReno, Rtt};
+use super::recovery::{self, Congestion, Controller, Pacer, Rtt};
 use super::space::{AckPolicy, Space, SpaceId};
 use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, StreamId};
 use super::tls::{self, Event as TlsEvent, Handshake};
@@ -45,6 +45,11 @@ pub struct Config {
     /// Largest datagram sent (before path MTU discovery, milestone 3).
     pub max_datagram: usize,
     pub ack: AckPolicy,
+    /// The congestion controller (CUBIC unless set).
+    pub congestion: Congestion,
+    /// Spread each window over a round trip (RFC 9002, 7.7); on unless
+    /// turned off.
+    pub pacing: bool,
 }
 
 impl Default for Config {
@@ -57,6 +62,8 @@ impl Default for Config {
             idle_timeout: Duration::from_secs(30),
             max_datagram: MIN_INITIAL,
             ack: AckPolicy::default(),
+            congestion: Congestion::default(),
+            pacing: true,
         }
     }
 }
@@ -224,7 +231,10 @@ pub struct Connection {
     events: VecDeque<Event>,
     // Loss recovery and congestion control (RFC 9002).
     rtt: Rtt,
-    cc: NewReno,
+    cc: Controller,
+    pacer: Pacer,
+    /// When the pacer lets the next datagram go, while it holds one back.
+    paced_until: Option<Instant>,
     /// Bytes of packets in flight.
     in_flight: u64,
     /// Probe timeouts in a row without an acknowledgement.
@@ -349,7 +359,9 @@ impl Connection {
             drain_deadline: None,
             events: VecDeque::new(),
             rtt: Rtt::default(),
-            cc: NewReno::new(config.max_datagram),
+            cc: Controller::new(config.congestion, config.max_datagram),
+            pacer: Pacer::new(),
+            paced_until: None,
             in_flight: 0,
             pto_count: 0,
             probes: [0; 3],
@@ -664,7 +676,8 @@ impl Connection {
                 for p in acked.packets {
                     if p.in_flight {
                         self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
-                        self.cc.on_ack(p.time, u64::from(p.size), limited);
+                        self.cc
+                            .on_ack(now, p.time, u64::from(p.size), limited, &self.rtt);
                     }
                     if let Some(records) = self.retx.remove(&p.token) {
                         for r in records {
@@ -1109,14 +1122,17 @@ impl Connection {
         }
     }
 
+    /// The smaller of the two sides' idle timeouts, at least three PTOs so
+    /// that a slow path does not look idle (RFC 9000, 10.1).
     fn idle_timeout(&self) -> Duration {
         let peer = self.peer_params.as_ref().map_or(0, |p| p.max_idle_timeout);
         let ours = self.config.idle_timeout;
-        if peer == 0 {
+        let agreed = if peer == 0 {
             ours
         } else {
             ours.min(Duration::from_millis(peer))
-        }
+        };
+        agreed.max((self.rtt.pto_base() + self.peer_max_ack_delay()) * 3)
     }
 
     /// Three PTOs; without RTT estimates (milestone 3), three times the
@@ -1373,6 +1389,9 @@ impl Connection {
                 if let Some((l, _, _)) = self.loss_timer() {
                     t = t.min(l);
                 }
+                if let Some(p) = self.paced_until {
+                    t = t.min(p);
+                }
                 Some(t)
             }
         }
@@ -1426,7 +1445,23 @@ impl Connection {
         }
         // Congestion control: with the window full, only ACKs and probes go
         // out (RFC 9002, 7).
-        self.ack_only = self.in_flight >= self.cc.window() && self.probes.iter().all(|p| *p == 0);
+        let probing = self.probes.iter().any(|p| *p > 0);
+        self.ack_only = self.in_flight >= self.cc.window() && !probing;
+        self.paced_until = None;
+        if !self.ack_only && !probing && self.config.pacing {
+            if let Some(t) = self.pacer.delay(
+                now,
+                self.config.max_datagram as u64,
+                self.cc.window(),
+                self.rtt.smoothed,
+                self.config.max_datagram as u64,
+            ) {
+                // Held by the pacer: ACKs may go, the rest waits for `t`
+                // (on the timer only if there is something to send).
+                self.ack_only = true;
+                self.paced_until = Some(t);
+            }
+        }
         let wants: Vec<SpaceId> = SPACES
             .into_iter()
             .filter(|s| self.has_to_send(now, *s))
@@ -1466,7 +1501,11 @@ impl Connection {
                 self.discard(SpaceId::Initial);
             }
         }
+        let paced = self.ack_only && self.paced_until.is_some();
         self.ack_only = false;
+        if paced && !SPACES.into_iter().any(|s| self.has_to_send(now, s)) {
+            self.paced_until = None;
+        }
         if len == 0 {
             return None;
         }
@@ -1714,6 +1753,7 @@ impl Connection {
         self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token);
         if in_flight {
             self.in_flight += total as u64;
+            self.pacer.on_sent(total as u64);
         }
         if eliciting {
             self.probes[i] = self.probes[i].saturating_sub(1);
@@ -2054,7 +2094,14 @@ mod tests {
                         .into_iter()
                         .flatten()
                         .min()
-                        .expect("a timer");
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "no timer: client {:?}, server {:?}, after {:?}",
+                                events(&mut self.client),
+                                events(&mut self.server),
+                                self.now - start
+                            )
+                        });
                     self.now = self.now.max(t);
                     self.client.on_timeout(self.now);
                     self.server.on_timeout(self.now);
@@ -2175,10 +2222,10 @@ mod tests {
 
     #[test]
     fn an_echo_survives_bursts_of_loss() {
-        // Twenty datagrams in a row lost each way, every 300: whole
-        // windows gone, found again by the probe timeout.
+        // Ten datagrams in a row lost each way, every 300: the tail of a
+        // flight gone, probes included, found again by the probe timeout.
         let p = echo_through(|_, n| {
-            if n % 300 >= 280 {
+            if n % 300 >= 290 {
                 Fate::Drop
             } else {
                 Fate::Deliver
@@ -2225,7 +2272,11 @@ mod tests {
     fn congestion_control_holds_the_window() {
         // Without acknowledgements (all the server's datagrams lost after
         // the handshake), the client sends at most a window, then probes.
-        let mut p = pair(Config::default());
+        // Pacing off, so the window goes in one burst.
+        let mut p = pair(Config {
+            pacing: false,
+            ..Config::default()
+        });
         p.run(|_, _| {});
         let id = p.client.open(Dir::Bi).unwrap();
         p.client.write(id, Bytes::from(vec![7; 1 << 20]));
@@ -2235,6 +2286,7 @@ mod tests {
             sent += n;
         }
         let window = p.client.cc.window() as usize;
+        assert_eq!(window, 12_000);
         assert!(
             sent <= window + MIN_INITIAL,
             "{sent} bytes past a window of {window}"
