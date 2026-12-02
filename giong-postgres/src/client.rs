@@ -18,6 +18,7 @@ use crate::connect::{self, ReadBuf, Startup, Stream};
 use crate::error::{DbError, Error, ErrorKind};
 use crate::protocol::{self, parse_backend, Backend, MAX_PARAMS};
 use crate::row::{Column, ResultSet, Row, RowsBuilder};
+use crate::sql_hash::SqlHash;
 use crate::store::Store;
 use crate::types::{ToSql, Type};
 
@@ -182,7 +183,7 @@ struct State {
     closing: bool,
     /// The transaction status from the last `ReadyForQuery`.
     status: u8,
-    cache: HashMap<Rc<str>, Entry>,
+    cache: HashMap<Rc<str>, Entry, SqlHash>,
     clock: u64,
     next_name: u64,
     server_params: Vec<(String, String)>,
@@ -538,7 +539,7 @@ impl Client {
                 broken: None,
                 closing: false,
                 status,
-                cache: HashMap::new(),
+                cache: HashMap::default(),
                 clock: 0,
                 next_name: 0,
                 server_params: params,

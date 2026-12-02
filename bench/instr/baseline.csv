@@ -249,6 +249,13 @@
 # the VM). The resident-set rows are the middle of the rounds seen locally
 # and on CI (5,050 to 5,607 and 4,776 to 5,417 bytes), which move with the
 # allocator.
+# The postgres-query and mysql-query instruction rows: the statement caches
+# hash SQL text with a seeded hasher that reads eight bytes at a time instead
+# of SipHash (changelog.d/perf-sql-hash.md, bench/results/sql-hash/),
+# measured on main 189fd66 and on the change, 3 rounds on a 4-vCPU cloud VM:
+# -217 instructions per query for postgres (-2.3% io_uring, -2.1% epoll) and
+# -227 for mysql (-1.7%, -1.6%); each committed row moved by that amount,
+# allocations unchanged.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1011.4,1
 io_uring,spawn,allocations,0.000,1
@@ -282,9 +289,9 @@ io_uring,web,instructions,8917.2,1
 io_uring,web,allocations,2.000,1
 io_uring,redis-get,instructions,7176.7,1
 io_uring,redis-get,allocations,2.000,1
-io_uring,postgres-query,instructions,9550.6,1
+io_uring,postgres-query,instructions,9333.6,1
 io_uring,postgres-query,allocations,14.000,1
-io_uring,mysql-query,instructions,13034.6,1
+io_uring,mysql-query,instructions,12807.6,1
 io_uring,mysql-query,allocations,23.000,1
 io_uring,idle-http1,heap_bytes,1080.0,1
 io_uring,idle-http1,rss_bytes,1185.8,10
@@ -330,9 +337,9 @@ epoll,web,instructions,9740.0,1
 epoll,web,allocations,2.000,1
 epoll,redis-get,instructions,7825.0,1
 epoll,redis-get,allocations,2.000,1
-epoll,postgres-query,instructions,10242.7,1
+epoll,postgres-query,instructions,10025.7,1
 epoll,postgres-query,allocations,14.000,1
-epoll,mysql-query,instructions,13727.7,1
+epoll,mysql-query,instructions,13500.7,1
 epoll,mysql-query,allocations,23.000,1
 epoll,idle-http1,heap_bytes,1136.4,1
 epoll,idle-http1,rss_bytes,1232.9,10

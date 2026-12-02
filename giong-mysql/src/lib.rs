@@ -75,6 +75,7 @@ mod protocol;
 mod row;
 mod secret;
 mod session;
+mod sql_hash;
 // Needs Rust 1.100 with the `allocator-api` feature (the stable `Allocator`
 // trait), above the crate's `rust-version`: Clippy checks it against that.
 #[cfg_attr(feature = "allocator-api", clippy::msrv = "1.100")]

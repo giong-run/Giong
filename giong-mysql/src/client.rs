@@ -19,6 +19,7 @@ use crate::error::{DbError, Error, ErrorKind};
 use crate::protocol::{self, com, status, Reader};
 use crate::row::{Column, ResultSet, Row, RowsBuilder};
 use crate::session;
+use crate::sql_hash::SqlHash;
 use crate::store::Store;
 use crate::types::{ColumnType, ToSql};
 
@@ -329,7 +330,7 @@ struct State {
     closing: bool,
     /// The server status from the last OK packet.
     status: u16,
-    cache: HashMap<Rc<str>, Entry>,
+    cache: HashMap<Rc<str>, Entry, SqlHash>,
     clock: u64,
 }
 
@@ -616,7 +617,7 @@ impl Client {
                 broken: None,
                 closing: false,
                 status,
-                cache: HashMap::new(),
+                cache: HashMap::default(),
                 clock: 0,
             }),
         });
