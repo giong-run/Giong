@@ -2,9 +2,8 @@
 //! sockets on giong: our client and our server on loopback, each in its own
 //! task, a stream echoed through them.
 //!
-//! The engine has no loss recovery yet (milestone 3), so the windows are
-//! kept small enough that a burst never overflows a socket's receive
-//! buffer on loopback.
+//! The windows are the default ones, so a burst can overflow a socket's
+//! receive buffer: what loopback drops, loss recovery sends again.
 
 #![cfg(feature = "unstable-native-quic")]
 
@@ -46,11 +45,7 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
 }
 
 fn config() -> Config {
-    Config {
-        stream_window: 48 * 1024,
-        conn_window: 96 * 1024,
-        ..Config::default()
-    }
+    Config::default()
 }
 
 /// Sends whatever the connection has to send.
@@ -128,7 +123,7 @@ fn our_client_and_server_echo_over_udp() {
                 }
             });
 
-            let msg: Vec<u8> = (0..256u32 * 1024).map(|i| (i % 249) as u8).collect();
+            let msg: Vec<u8> = (0..4u32 << 20).map(|i| (i % 249) as u8).collect();
             let mut c = Connection::connect(
                 cc,
                 config(),
@@ -165,7 +160,12 @@ fn our_client_and_server_echo_over_udp() {
             }
             assert!(back == msg);
             c.close(Instant::now(), 0, "done");
-            flush(&client_sock, server_addr, &mut c).await;
+            // Closing, then draining: a CONNECTION_CLOSE the path lost goes
+            // again when the server's next datagram arrives.
+            while !c.is_closed() {
+                flush(&client_sock, server_addr, &mut c).await;
+                step(&client_sock, &mut c).await;
+            }
             let why = server.await.unwrap();
             assert_eq!(
                 why,

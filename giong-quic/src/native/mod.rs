@@ -21,6 +21,8 @@ pub mod params;
 #[cfg(feature = "unstable-native-quic")]
 pub mod ranges;
 #[cfg(feature = "unstable-native-quic")]
+pub mod recovery;
+#[cfg(feature = "unstable-native-quic")]
 pub mod space;
 #[cfg(feature = "unstable-native-quic")]
 pub mod stream;

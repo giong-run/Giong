@@ -225,6 +225,57 @@ fn run(
     panic!("no quiet");
 }
 
+/// Like `run`, through a path that drops every `every`-th datagram each
+/// way, until `app` says it is done; timers fire on virtual time.
+fn run_lossy(
+    ours: &mut Connection,
+    quinn: &mut Quinn,
+    now: &mut Instant,
+    every: usize,
+    mut app: impl FnMut(&mut Connection, &mut Quinn) -> bool,
+) {
+    let start = *now;
+    let mut buf = vec![0; 65536];
+    let mut n = [0usize; 2];
+    let mut keep = |dir: usize| {
+        n[dir] += 1;
+        n[dir] % every != 0
+    };
+    loop {
+        let mut moved = false;
+        let mut to_ours = Vec::new();
+        while let Some(len) = ours.poll_transmit(*now, &mut buf) {
+            moved = true;
+            if keep(0) {
+                quinn.handle(*now, &buf[..len], &mut to_ours);
+            }
+        }
+        for d in quinn.transmit(*now) {
+            moved = true;
+            if keep(1) {
+                to_ours.push(d);
+            }
+        }
+        for mut d in to_ours {
+            ours.handle(*now, &mut d);
+        }
+        if app(ours, quinn) {
+            return;
+        }
+        if !moved {
+            let theirs = quinn.conn.as_mut().and_then(|(_, c)| c.poll_timeout());
+            let t = [ours.next_timeout(), theirs]
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("a timer");
+            *now = (*now).max(t);
+            ours.on_timeout(*now);
+        }
+        assert!(*now - start < Duration::from_secs(600), "stuck");
+    }
+}
+
 fn cid(b: u8) -> ConnectionId {
     ConnectionId::new(&[b; 8]).unwrap()
 }
@@ -355,4 +406,124 @@ fn quinn_against_server(seed: u8) -> u32 {
     assert_eq!(back.len(), msg.len());
     assert!(back == msg);
     ours.key_updates
+}
+
+/// The 1 MiB echo through a path that loses one datagram in ten each way:
+/// our loss recovery against quinn-proto's, both ways.
+#[test]
+fn echoes_with_quinn_survive_loss() {
+    for every in [10, 7] {
+        let (lost_c, back_c) = client_against_quinn_lossy(every);
+        assert!(lost_c > 0, "our client lost nothing");
+        assert_eq!(back_c, 1 << 20);
+        let (lost_s, at_ours) = quinn_against_server_lossy(every);
+        assert!(lost_s > 0, "our server lost nothing");
+        assert_eq!(at_ours, 1 << 20);
+    }
+}
+
+fn client_against_quinn_lossy(every: usize) -> (u64, usize) {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::server(&sc, 3);
+    let mut ours = Connection::connect(
+        cc,
+        Config::default(),
+        "localhost".try_into().unwrap(),
+        cid(1),
+        cid(7),
+        now,
+    )
+    .unwrap();
+    let msg = message();
+    let mut id = None;
+    let mut back = Vec::new();
+    run_lossy(&mut ours, &mut quinn, &mut now, every, |o, q| {
+        if id.is_none() && o.is_established() {
+            let i = o.open(Dir::Bi).unwrap();
+            o.write(i, Bytes::from(msg.clone()));
+            o.finish(i);
+            id = Some(i);
+        }
+        let Some(id) = id else {
+            return false;
+        };
+        q.echo();
+        q.pending();
+        o.read(id, |b| back.extend_from_slice(b));
+        o.is_finished(id) && back.len() == msg.len()
+    });
+    assert!(back == msg);
+    (ours.lost_packets, back.len())
+}
+
+fn quinn_against_server_lossy(every: usize) -> (u64, usize) {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut quinn = Quinn::client(&cc, now, 5);
+    let first = quinn.transmit(now);
+    let h = packet::parse(&first[0], 8).unwrap();
+    let mut ours = Connection::accept(
+        sc,
+        Config::default(),
+        cid(2),
+        ConnectionId::new(h.dcid).unwrap(),
+        ConnectionId::new(h.scid).unwrap(),
+        now,
+    )
+    .unwrap();
+    for mut d in first {
+        ours.handle(now, &mut d);
+    }
+    let msg = message();
+    let mut qid = None;
+    let mut sent = 0;
+    let mut at_ours = Vec::new();
+    let mut echoed = false;
+    let mut back = Vec::new();
+    run_lossy(&mut ours, &mut quinn, &mut now, every, |o, q| {
+        let c = q.c();
+        if qid.is_none() && !c.is_handshaking() {
+            qid = c.streams().open(qp::Dir::Bi);
+        }
+        let Some(qid) = qid else {
+            return false;
+        };
+        while sent < msg.len() {
+            match c.send_stream(qid).write(&msg[sent..]) {
+                Ok(n) if n > 0 => sent += n,
+                _ => break,
+            }
+        }
+        if sent == msg.len() {
+            let _ = c.send_stream(qid).finish();
+        }
+        let id = StreamId(0);
+        while o.accept_stream().is_some() {}
+        o.read(id, |b| at_ours.extend_from_slice(b));
+        if !echoed && o.is_finished(id) && at_ours.len() == msg.len() {
+            o.write(id, Bytes::from(at_ours.clone()));
+            o.finish(id);
+            echoed = true;
+        }
+        let mut rs = c.recv_stream(qid);
+        let mut finished = false;
+        if let Ok(mut chunks) = rs.read(true) {
+            loop {
+                match chunks.next(usize::MAX) {
+                    Ok(Some(chunk)) => back.extend_from_slice(&chunk.bytes),
+                    Ok(None) => {
+                        finished = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = chunks.finalize();
+        };
+        finished && back.len() == msg.len()
+    });
+    assert!(at_ours == msg);
+    assert!(back == msg);
+    (ours.lost_packets, at_ours.len())
 }
