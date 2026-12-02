@@ -53,6 +53,9 @@ fn assert_same(got: &FileDescriptorSet, want: &FileDescriptorSet) {
 #[test]
 fn the_repository_protos_compile_as_protox_compiles_them() {
     let r = root();
+    if !r.join("giong-grpc/proto").exists() {
+        return; // run without the source tree (scripts/kernels.sh copies only the binaries)
+    }
     let cases: &[(&str, &str)] = &[
         ("examples/grpc-hello/proto", "greeter.proto"),
         ("examples/proto-hello/proto", "shop.proto"),
@@ -96,6 +99,9 @@ fn testdata() -> PathBuf {
 #[test]
 fn options_extensions_groups_and_defaults_compile_as_protox_compiles_them() {
     let inc = testdata();
+    if !inc.exists() {
+        return; // run without the source tree (scripts/kernels.sh copies only the binaries)
+    }
     same(
         &[inc.join("options.proto"), inc.join("proto3.proto")],
         std::slice::from_ref(&inc),
