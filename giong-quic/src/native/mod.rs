@@ -3,6 +3,7 @@
 //! rustls (and ring); this module owns packets, frames, loss recovery,
 //! congestion control and the connection state machine.
 
+pub mod assemble;
 pub mod cid;
 pub mod frame;
 pub mod hello;
