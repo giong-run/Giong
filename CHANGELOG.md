@@ -8,6 +8,19 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Timers and pinned workers. A timer further away than the timer wheel's range (795 days),
+such as a `Duration::MAX` timeout, no longer holds back other timers: while one was armed, a
+timer crossing the next 12.4-day mark of a runtime's life fired up to 795 days late. With
+workers pinned (the default), giong's own threads and child processes no longer share the
+one CPU of the worker that started them: 20 CPU-heavy `spawn_blocking` jobs from a busy
+worker take 1.43-1.51 s instead of 2.88-2.97 s, and a child running four CPU-bound loops
+no longer takes 1.94-2.08 s where 0.53-0.56 s will do. On io_uring, spawning and awaiting a
+task takes 5.5% fewer instructions and `yield_now` 8.4%. `Builder::balance_by_cpu_time`, off
+by default, lets balanced listeners place connections by recent CPU time (short connections
+next to a hot one: p99 508 to 198 µs). A lane thread no longer dies on a panic after its
+closure, and with `unstable-grants` lane closures run under the caller's grant. One method
+is added; no API is removed or changed.
+
 ## [1.6.6] - 2026-12-01
 
 Fewer system calls on epoll. A TCP stream on the epoll driver no longer calls `recv` once
