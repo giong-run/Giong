@@ -210,14 +210,23 @@ Done on the branch:
     peer's max_udp_payload_size; the first probe tries the ceiling, the
     rest bisect; a size lost three times lowers the ceiling; lost probes
     are not congestion.
+  - ECN (RFC 9000 13.4, RFC 9002 7.1): received codepoints are counted
+    per space and reported in ACK frames (a CE mark is acknowledged at
+    once); once the handshake is confirmed the first ten datagrams go out
+    ECT(0), and marking goes on only if the peer's counts add up to the
+    marked packets it acknowledges (no counts, ECT(1), counts that drop or
+    exceed what was sent, or every marked packet lost turn it off); a CE
+    count that rises is a congestion event. `Connection::handle_ecn` and
+    `poll_transmit_ecn` carry the codepoints, `Config::ecn` turns it off.
   - Checked: lossy in-memory paths (one datagram in ten lost, bursts of
     ten, reordering, lost handshake flights, a window held without
-    ACKs, a path that drops datagrams over 1,400 bytes); against quinn-proto both ways with one datagram in ten or
-    seven lost; over UDP on giong with the default windows (4 MiB echo,
+    ACKs, a path that drops datagrams over 1,400 bytes; ECN through a
+    path that passes, bleaches, remarks or CE-marks datagrams); against
+    quinn-proto both ways with one datagram in ten or seven lost, where
+    ECN validates in both directions; over UDP on giong with the default windows (4 MiB echo,
     where loopback's own drops are recovered); the `conn` fuzz target.
 
-Next, in order: ECN (the rest of milestone 3);
-Retry, resumption and 0-RTT, our own key updates, version negotiation
+Next, in order: Retry, resumption and 0-RTT, our own key updates, version negotiation
 (milestone 4); migration and datagrams (milestone 5); the native endpoint
 (routing by connection ID per worker) and the swap behind the public API;
 the interop runner against quiche, ngtcp2 and msquic and the benchmarks

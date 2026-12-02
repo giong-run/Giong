@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use giong_quic::native::cid::ConnectionId;
 use giong_quic::native::conn::{Closed, Config, Connection, Event};
+use giong_quic::native::recovery::EcnCodepoint;
 use giong_quic::native::space::SpaceId;
 use giong_quic::native::stream::{Dir, StreamId};
 use giong_quic::rustls;
@@ -94,8 +95,8 @@ impl Ops<'_> {
 
 struct End {
     c: Connection,
-    /// Datagrams on their way to this end.
-    inbox: VecDeque<Vec<u8>>,
+    /// Datagrams on their way to this end, with their ECN codepoints.
+    inbox: VecDeque<(Vec<u8>, Option<EcnCodepoint>)>,
     /// Streams this end opened or accepted.
     streams: Vec<StreamId>,
 }
@@ -114,21 +115,21 @@ impl Net {
         let mut buf = [0; 1500];
         for i in 0..2 {
             for _ in 0..QUEUE {
-                let Some(n) = self.ends[i].c.poll_transmit(self.now, &mut buf) else {
+                let Some((n, ecn)) = self.ends[i].c.poll_transmit_ecn(self.now, &mut buf) else {
                     break;
                 };
                 assert!(n <= config().max_mtu, "a datagram of {n} bytes");
                 let inbox = &mut self.ends[1 - i].inbox;
                 if n <= self.path_mtu && inbox.len() < QUEUE {
-                    inbox.push_back(buf[..n].to_vec());
+                    inbox.push_back((buf[..n].to_vec(), ecn));
                 }
             }
         }
     }
 
     fn deliver(&mut self, i: usize) {
-        if let Some(mut d) = self.ends[i].inbox.pop_front() {
-            self.ends[i].c.handle(self.now, &mut d);
+        if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
+            self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
         }
     }
 
@@ -271,7 +272,14 @@ impl Net {
                         self.ends[i].inbox.push_back(d);
                     }
                 }
-                48..=55 => {
+                52..=55 => {
+                    // Remarked: CE, ECT(1), or bleached.
+                    let ecn = EcnCodepoint::from_bits(ops.byte());
+                    if let Some((mut d, _)) = self.ends[i].inbox.pop_front() {
+                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
+                    }
+                }
+                48..=51 => {
                     // Reordered: the next datagram goes to the back.
                     if let Some(d) = self.ends[i].inbox.pop_front() {
                         self.ends[i].inbox.push_back(d);
@@ -281,10 +289,10 @@ impl Net {
                     // Corrupted on the way.
                     let at = usize::from(ops.u16());
                     let x = ops.byte() | 1;
-                    if let Some(mut d) = self.ends[i].inbox.pop_front() {
+                    if let Some((mut d, ecn)) = self.ends[i].inbox.pop_front() {
                         let n = d.len();
                         d[at % n] ^= x;
-                        self.ends[i].c.handle(self.now, &mut d);
+                        self.ends[i].c.handle_ecn(self.now, &mut d, ecn);
                     }
                 }
                 64..=71 => {

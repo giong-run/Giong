@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::frame::{Ack, Ecn};
 use super::ranges::RangeSet;
+use super::recovery::EcnCodepoint;
 
 /// The three spaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,6 +40,8 @@ pub struct Sent {
     /// Where the frames to resend live, in the connection's retransmit
     /// queue (opaque here).
     pub token: u32,
+    /// Sent with the ECT(0) codepoint, for ECN validation.
+    pub ecn: bool,
 }
 
 /// What an ACK frame did to a space.
@@ -164,6 +167,7 @@ impl Space {
         ack_eliciting: bool,
         in_flight: bool,
         token: u32,
+        ecn: bool,
     ) -> u64 {
         let pn = self.next_pn;
         self.next_pn += 1;
@@ -179,6 +183,7 @@ impl Space {
                 ack_eliciting,
                 in_flight,
                 token,
+                ecn,
             });
         }
         pn
@@ -219,6 +224,29 @@ impl Space {
         } else if self.ack_deadline.is_none() {
             self.ack_deadline = Some(now + policy.max_delay);
         }
+    }
+
+    /// Counts the ECN codepoint of a packet just recorded by
+    /// [`Space::on_received`] (RFC 9000, 13.4.1). A CE mark on an
+    /// ack-eliciting packet is acknowledged at once, so the sender reacts
+    /// to the congestion within a round trip (RFC 9000, 13.2.1).
+    pub fn on_ecn(&mut self, codepoint: EcnCodepoint, ack_eliciting: bool) {
+        match codepoint {
+            EcnCodepoint::Ect0 => self.ecn_received.ect0 += 1,
+            EcnCodepoint::Ect1 => self.ecn_received.ect1 += 1,
+            EcnCodepoint::Ce => {
+                self.ecn_received.ce += 1;
+                if ack_eliciting {
+                    self.ack_now = true;
+                }
+            }
+        }
+    }
+
+    /// The ECN counts to put in an ACK frame: none until a marked packet
+    /// arrived.
+    pub fn ecn_counts(&self) -> Option<Ecn> {
+        (self.ecn_received != Ecn::default()).then_some(self.ecn_received)
     }
 
     /// Whether the next packet of this space should carry an ACK.
@@ -394,11 +422,18 @@ mod tests {
         let t0 = Instant::now();
         let mut s = Space::new(SpaceId::Data);
         for i in 0..10 {
-            let pn = s.on_sent(t0 + Duration::from_millis(i), 1200, true, true, i as u32);
+            let pn = s.on_sent(
+                t0 + Duration::from_millis(i),
+                1200,
+                true,
+                true,
+                i as u32,
+                false,
+            );
             assert_eq!(pn, i);
         }
         // An ACK-only packet is numbered but not remembered.
-        assert_eq!(s.on_sent(t0, 50, false, false, 0), 10);
+        assert_eq!(s.on_sent(t0, 50, false, false, 0, false), 10);
         assert_eq!(s.sent().count(), 10);
         let mut buf = [0; 64];
         let n = ack_of(&[7..=9, 2..=4], &mut buf);

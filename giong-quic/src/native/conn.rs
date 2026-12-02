@@ -23,7 +23,7 @@ use super::frame::{self, code, ty, Close, Frame};
 use super::mtu::MtuSearch;
 use super::packet::{self, Kind};
 use super::params::TransportParams;
-use super::recovery::{self, Congestion, Controller, Pacer, Rtt};
+use super::recovery::{self, Congestion, Controller, EcnCodepoint, EcnValidation, Pacer, Rtt};
 use super::space::{AckPolicy, Space, SpaceId};
 use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, StreamId};
 use super::tls::{self, Event as TlsEvent, Handshake};
@@ -56,6 +56,10 @@ pub struct Config {
     /// Spread each window over a round trip (RFC 9002, 7.7); on unless
     /// turned off.
     pub pacing: bool,
+    /// Mark datagrams ECT(0) once the handshake is confirmed, and react to
+    /// CE marks, if the path and the peer pass validation (RFC 9000, 13.4);
+    /// on unless turned off.
+    pub ecn: bool,
 }
 
 impl Default for Config {
@@ -71,6 +75,7 @@ impl Default for Config {
             ack: AckPolicy::default(),
             congestion: Congestion::default(),
             pacing: true,
+            ecn: true,
         }
     }
 }
@@ -262,6 +267,13 @@ pub struct Connection {
     mtu: MtuSearch,
     /// Set while a path MTU probe is built: PING and padding only.
     probe_only: bool,
+    ecn: EcnValidation,
+    /// The ECN codepoint of the datagram being handled.
+    rx_ecn: Option<EcnCodepoint>,
+    /// Whether the datagram being built is marked ECT(0).
+    tx_ecn: bool,
+    /// Congestion events from CE marks.
+    pub(crate) ce_events: u64,
 }
 
 fn sidx(s: SpaceId) -> usize {
@@ -386,6 +398,10 @@ impl Connection {
             app_limited: true,
             mtu: MtuSearch::new(config.max_datagram, config.max_mtu),
             probe_only: false,
+            ecn: EcnValidation::new(config.ecn),
+            rx_ecn: None,
+            tx_ecn: false,
+            ce_events: 0,
             local_params,
             config,
         }
@@ -469,6 +485,30 @@ impl Connection {
 
     /// A datagram from the peer. It is decrypted in place.
     pub fn handle(&mut self, now: Instant, datagram: &mut [u8]) {
+        self.handle_ecn(now, datagram, None);
+    }
+
+    /// A datagram from the peer that arrived with the ECN codepoint `ecn`
+    /// in its IP header (`None` for Not-ECT, or where the socket does not
+    /// say). It is decrypted in place.
+    pub fn handle_ecn(&mut self, now: Instant, datagram: &mut [u8], ecn: Option<EcnCodepoint>) {
+        self.rx_ecn = ecn;
+        self.handle_datagram(now, datagram);
+        self.rx_ecn = None;
+    }
+
+    /// Whether ECN validation succeeded: datagrams go out marked ECT(0).
+    pub fn ecn_capable(&self) -> bool {
+        self.ecn.is_capable()
+    }
+
+    /// The ECN counts of the 1-RTT packets received.
+    #[cfg(test)]
+    pub(crate) fn ecn_received(&self) -> frame::Ecn {
+        self.spaces[sidx(SpaceId::Data)].ecn_received
+    }
+
+    fn handle_datagram(&mut self, now: Instant, datagram: &mut [u8]) {
         if matches!(self.state, State::Draining | State::Closed) {
             return;
         }
@@ -653,6 +693,9 @@ impl Connection {
         }
         if !self.discarded[i] {
             self.spaces[i].on_received(now, pn, eliciting, &self.config.ack);
+            if let Some(cp) = self.rx_ecn {
+                self.spaces[i].on_ecn(cp, eliciting);
+            }
         }
         Ok(())
     }
@@ -672,6 +715,17 @@ impl Connection {
                 })?;
                 if acked.packets.is_empty() {
                     return Ok(());
+                }
+                if acked.largest_increased {
+                    let marked = acked.packets.iter().filter(|p| p.ecn).count() as u64;
+                    if self.ecn.on_ack(sidx(space), marked, ack.ecn) {
+                        // A CE mark: a congestion event as of the newest
+                        // packet acknowledged (RFC 9002, 7.1 and B.7).
+                        if let Some(p) = acked.packets.last() {
+                            self.ce_events += 1;
+                            self.cc.on_congestion(now, p.time);
+                        }
+                    }
                 }
                 if let Some(sample) = acked.rtt_sample {
                     // The peer's ack delay counts in the application space
@@ -941,6 +995,9 @@ impl Connection {
             }
             if p.in_flight {
                 self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
+            }
+            if p.ecn {
+                self.ecn.on_marked_lost();
             }
             if probe {
                 continue;
@@ -1458,8 +1515,32 @@ impl Connection {
 
     /// Writes the next datagram into `out` and returns its length, or
     /// `None` when there is nothing to send now. Packets of several spaces
-    /// are coalesced into one datagram.
+    /// are coalesced into one datagram. It goes out Not-ECT: a socket that
+    /// can set the ECN field uses [`Connection::poll_transmit_ecn`].
     pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        self.poll_transmit_ecn(now, out).map(|(n, _)| n)
+    }
+
+    /// [`Connection::poll_transmit`], with the ECN codepoint to send the
+    /// datagram with.
+    pub fn poll_transmit_ecn(
+        &mut self,
+        now: Instant,
+        out: &mut [u8],
+    ) -> Option<(usize, Option<EcnCodepoint>)> {
+        self.tx_ecn = false;
+        let n = self.transmit(now, out)?;
+        let ecn = if self.tx_ecn {
+            self.ecn.on_datagram_marked();
+            Some(EcnCodepoint::Ect0)
+        } else {
+            None
+        };
+        self.tx_ecn = false;
+        Some((n, ecn))
+    }
+
+    fn transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
         match self.state {
             State::Draining | State::Closed => return None,
             State::Closing => return self.send_close(now, out),
@@ -1502,6 +1583,9 @@ impl Connection {
             .filter(|s| self.has_to_send(now, *s))
             .collect();
         let last = *wants.last()?;
+        // Marked once confirmed only: by then every packet is 1-RTT, and a
+        // path that drops marked packets cannot stall the handshake.
+        self.tx_ecn = self.confirmed && self.ecn.may_mark();
         let mut len = 0;
         let mut initial_eliciting = false;
         let mut has_initial = false;
@@ -1756,7 +1840,8 @@ impl Connection {
                 } else {
                     0
                 };
-                if let Some((n, _)) = frame::write_ack(&mut out[w..end], &ranges, delay, None) {
+                let ecn = self.spaces[i].ecn_counts();
+                if let Some((n, _)) = frame::write_ack(&mut out[w..end], &ranges, delay, ecn) {
                     w += n;
                     ack_sent = true;
                 }
@@ -1834,7 +1919,10 @@ impl Connection {
             self.retx.insert(token, records);
         }
         let in_flight = eliciting || padded;
-        self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token);
+        if self.tx_ecn {
+            self.ecn.on_packet_marked(i);
+        }
+        self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token, self.tx_ecn);
         if in_flight {
             self.in_flight += total as u64;
             self.pacer.on_sent(total as u64);
@@ -2126,6 +2214,11 @@ mod tests {
         Drop,
         /// Held back until the next datagram the same way has gone.
         Hold,
+        /// Delivered with this ECN codepoint, whatever it was sent with.
+        Mark(Option<EcnCodepoint>),
+        /// Delivered marked CE if it was sent ECT, as a congested router
+        /// does.
+        Ce,
     }
 
     impl Pair {
@@ -2139,7 +2232,7 @@ mod tests {
         ) {
             let start = self.now;
             let mut buf = vec![0; 65536];
-            let mut held: [Option<Vec<u8>>; 2] = [None, None];
+            let mut held: [Option<(Vec<u8>, Option<EcnCodepoint>)>; 2] = [None, None];
             loop {
                 let mut moved = false;
                 for (dir, slot) in held.iter_mut().enumerate() {
@@ -2149,24 +2242,26 @@ mod tests {
                         } else {
                             (&mut self.server, &mut self.client)
                         };
-                        let Some(n) = from.poll_transmit(self.now, &mut buf) else {
+                        let Some((n, ecn)) = from.poll_transmit_ecn(self.now, &mut buf) else {
                             break;
                         };
                         moved = true;
                         self.largest = self.largest.max(n);
                         let k = self.sent[dir];
                         self.sent[dir] += 1;
-                        match fate(dir, k, n) {
-                            Fate::Drop => {}
+                        let ecn = match fate(dir, k, n) {
+                            Fate::Drop => continue,
                             Fate::Hold if slot.is_none() => {
-                                *slot = Some(buf[..n].to_vec());
+                                *slot = Some((buf[..n].to_vec(), ecn));
+                                continue;
                             }
-                            _ => {
-                                to.handle(self.now, &mut buf[..n]);
-                                if let Some(mut d) = slot.take() {
-                                    to.handle(self.now, &mut d);
-                                }
-                            }
+                            Fate::Mark(m) => m,
+                            Fate::Ce => ecn.map(|_| EcnCodepoint::Ce),
+                            Fate::Deliver | Fate::Hold => ecn,
+                        };
+                        to.handle_ecn(self.now, &mut buf[..n], ecn);
+                        if let Some((mut d, e)) = slot.take() {
+                            to.handle_ecn(self.now, &mut d, e);
                         }
                     }
                 }
@@ -2379,6 +2474,46 @@ mod tests {
         p.run(|_, _| {});
         assert_eq!(p.largest, MIN_INITIAL);
         assert_eq!(p.client.mtu.current(), MIN_INITIAL);
+    }
+
+    #[test]
+    fn ecn_validates_where_the_path_passes_marks() {
+        let p = echo_through(|_, _, _| Fate::Deliver);
+        assert!(p.client.ecn_capable() && p.server.ecn_capable());
+        assert_eq!((p.client.ce_events, p.server.ce_events), (0, 0));
+        // Turned off: never marked, so never validated.
+        let mut p = pair(Config {
+            ecn: false,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        assert!(!p.client.ecn_capable() && !p.server.ecn_capable());
+    }
+
+    #[test]
+    fn ecn_turns_off_where_marks_are_bleached_or_remarked() {
+        for mark in [None, Some(EcnCodepoint::Ect1)] {
+            let p = echo_through(|_, _, _| Fate::Mark(mark));
+            for c in [&p.client, &p.server] {
+                assert!(!c.ecn_capable() && c.ecn.is_failed(), "{mark:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ce_marks_slow_the_sender_without_a_loss() {
+        // One datagram in 40 from the client marked CE by the path.
+        let p = echo_through(|dir, n, _| {
+            if dir == 0 && n % 40 == 39 {
+                Fate::Ce
+            } else {
+                Fate::Deliver
+            }
+        });
+        assert!(p.client.ecn_capable());
+        assert!(p.client.ce_events > 0);
+        assert_eq!(p.client.lost_packets, 0);
+        assert_eq!(p.server.ce_events, 0);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use quinn_proto as qp;
 use super::cid::ConnectionId;
 use super::conn::{Config, Connection, Event};
 use super::packet;
+use super::recovery::EcnCodepoint;
 use super::stream::{Dir, StreamId};
 use super::tls::tests::configs;
 
@@ -66,11 +67,23 @@ impl Quinn {
 
     /// A datagram from our side.
     fn handle(&mut self, now: Instant, data: &[u8], replies: &mut Vec<Vec<u8>>) {
+        self.handle_ecn(now, data, None, replies);
+    }
+
+    /// A datagram from our side, with the ECN codepoint it arrived with.
+    fn handle_ecn(
+        &mut self,
+        now: Instant,
+        data: &[u8],
+        ecn: Option<EcnCodepoint>,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
         let mut buf = Vec::new();
         let from: SocketAddr = OURS.parse().unwrap();
+        let ecn = ecn.and_then(|e| qp::EcnCodepoint::from_bits(e.bits()));
         match self
             .ep
-            .handle(now, from, None, None, BytesMut::from(data), &mut buf)
+            .handle(now, from, None, ecn, BytesMut::from(data), &mut buf)
         {
             Some(qp::DatagramEvent::NewConnection(inc)) => {
                 let mut b = Vec::new();
@@ -90,6 +103,11 @@ impl Quinn {
 
     /// Datagrams quinn wants to send now.
     fn transmit(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        self.transmit_ecn(now).into_iter().map(|(d, _)| d).collect()
+    }
+
+    /// Datagrams quinn wants to send now, with their ECN codepoints.
+    fn transmit_ecn(&mut self, now: Instant) -> Vec<(Vec<u8>, Option<EcnCodepoint>)> {
         let mut out = Vec::new();
         let Some((h, c)) = self.conn.as_mut() else {
             return out;
@@ -106,7 +124,10 @@ impl Quinn {
         loop {
             buf.clear();
             match c.poll_transmit(now, 1, &mut buf) {
-                Some(t) => out.push(buf[..t.size].to_vec()),
+                Some(t) => out.push((
+                    buf[..t.size].to_vec(),
+                    t.ecn.and_then(|e| EcnCodepoint::from_bits(e as u8)),
+                )),
                 None => break,
             }
         }
@@ -226,7 +247,8 @@ fn run(
 }
 
 /// Like `run`, through a path that drops every `every`-th datagram each
-/// way, until `app` says it is done; timers fire on virtual time.
+/// way and passes ECN marks on, until `app` says it is done; timers fire
+/// on virtual time.
 fn run_lossy(
     ours: &mut Connection,
     quinn: &mut Quinn,
@@ -244,20 +266,22 @@ fn run_lossy(
     loop {
         let mut moved = false;
         let mut to_ours = Vec::new();
-        while let Some(len) = ours.poll_transmit(*now, &mut buf) {
+        while let Some((len, ecn)) = ours.poll_transmit_ecn(*now, &mut buf) {
             moved = true;
             if keep(0) {
-                quinn.handle(*now, &buf[..len], &mut to_ours);
+                let mut replies = Vec::new();
+                quinn.handle_ecn(*now, &buf[..len], ecn, &mut replies);
+                to_ours.extend(replies.into_iter().map(|d| (d, None)));
             }
         }
-        for d in quinn.transmit(*now) {
+        for d in quinn.transmit_ecn(*now) {
             moved = true;
             if keep(1) {
                 to_ours.push(d);
             }
         }
-        for mut d in to_ours {
-            ours.handle(*now, &mut d);
+        for (mut d, ecn) in to_ours {
+            ours.handle_ecn(*now, &mut d, ecn);
         }
         if app(ours, quinn) {
             return;
@@ -454,15 +478,24 @@ fn client_against_quinn_lossy(every: usize) -> (u64, usize) {
         o.is_finished(id) && back.len() == msg.len()
     });
     assert!(back == msg);
+    assert_ecn_both_ways(&ours);
     (ours.lost_packets, back.len())
+}
+
+/// Our side validated quinn's ECN counts, and quinn kept marking, so it
+/// validated ours.
+fn assert_ecn_both_ways(ours: &Connection) {
+    assert!(ours.ecn_capable(), "ours did not validate quinn's counts");
+    let ect0 = ours.ecn_received().ect0;
+    assert!(ect0 > 200, "quinn marked {ect0} packets");
 }
 
 fn quinn_against_server_lossy(every: usize) -> (u64, usize) {
     let (sc, cc) = configs();
     let mut now = Instant::now();
     let mut quinn = Quinn::client(&cc, now, 5);
-    let first = quinn.transmit(now);
-    let h = packet::parse(&first[0], 8).unwrap();
+    let first = quinn.transmit_ecn(now);
+    let h = packet::parse(&first[0].0, 8).unwrap();
     let mut ours = Connection::accept(
         sc,
         Config::default(),
@@ -472,8 +505,8 @@ fn quinn_against_server_lossy(every: usize) -> (u64, usize) {
         now,
     )
     .unwrap();
-    for mut d in first {
-        ours.handle(now, &mut d);
+    for (mut d, ecn) in first {
+        ours.handle_ecn(now, &mut d, ecn);
     }
     let msg = message();
     let mut qid = None;
@@ -525,6 +558,7 @@ fn quinn_against_server_lossy(every: usize) -> (u64, usize) {
     });
     assert!(at_ours == msg);
     assert!(back == msg);
+    assert_ecn_both_ways(&ours);
     (ours.lost_packets, at_ours.len())
 }
 

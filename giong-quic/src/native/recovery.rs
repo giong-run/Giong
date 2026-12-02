@@ -1,12 +1,14 @@
 //! Loss detection and congestion control (RFC 9002): the round-trip time
 //! estimate, the thresholds that declare a packet lost, the probe timeout,
-//! the congestion window (CUBIC, RFC 9438, or NewReno) and pacing. The connection owns one `Recovery`,
-//! feeds it what the packet number spaces report, and asks it how much may
-//! be in flight.
+//! the congestion window (CUBIC, RFC 9438, or NewReno), pacing, and ECN
+//! validation (RFC 9000, 13.4). The connection feeds these what the packet
+//! number spaces report, and asks them how much may be in flight.
 //!
 //! Time comes in as an argument, never from the clock.
 
 use std::time::{Duration, Instant};
+
+use super::frame::Ecn;
 
 /// RFC 9002's kInitialRtt: the RTT assumed before the first sample.
 pub const INITIAL_RTT: Duration = Duration::from_millis(333);
@@ -485,6 +487,164 @@ pub fn persistent_congestion(
     last.saturating_duration_since(first) > period
 }
 
+/// The ECN field of an IP packet (RFC 3168, 5): the two low bits of the
+/// IPv4 TOS or IPv6 Traffic Class byte. Not-ECT is `None` where one is
+/// taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcnCodepoint {
+    Ect0,
+    Ect1,
+    Ce,
+}
+
+impl EcnCodepoint {
+    /// From the TOS or Traffic Class byte; `None` for Not-ECT.
+    pub fn from_bits(tos: u8) -> Option<EcnCodepoint> {
+        match tos & 0b11 {
+            0b10 => Some(EcnCodepoint::Ect0),
+            0b01 => Some(EcnCodepoint::Ect1),
+            0b11 => Some(EcnCodepoint::Ce),
+            _ => None,
+        }
+    }
+
+    /// The two bits to set in the TOS or Traffic Class byte.
+    pub fn bits(self) -> u8 {
+        match self {
+            EcnCodepoint::Ect0 => 0b10,
+            EcnCodepoint::Ect1 => 0b01,
+            EcnCodepoint::Ce => 0b11,
+        }
+    }
+}
+
+/// Datagrams marked ECT(0) before validation waits for an answer (RFC
+/// 9000, 13.4.2: "the first ten outgoing packets").
+pub const ECN_TESTING: u32 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EcnPhase {
+    /// Marking the first [`ECN_TESTING`] datagrams.
+    Testing,
+    /// Not marking, waiting for an ACK of a marked packet.
+    Unknown,
+    /// The path and the peer pass the marks on: every datagram is marked.
+    Capable,
+    /// Turned off, or the path or the peer got the marks wrong: nothing is
+    /// marked and CE counts are ignored.
+    Failed,
+}
+
+/// ECN validation on a path (RFC 9000, 13.4.2): marks the first datagrams
+/// ECT(0), checks the counts the peer reports against the marked packets
+/// they acknowledge, and keeps marking only if they add up. A CE count
+/// that goes up is a congestion event (RFC 9002, 7.1).
+#[derive(Clone, Debug)]
+pub struct EcnValidation {
+    phase: EcnPhase,
+    tested: u32,
+    /// Packets marked before validation succeeded, and those of them
+    /// declared lost: all of them lost means the marks are dropped.
+    unvalidated: u64,
+    unvalidated_lost: u64,
+    /// Packets sent marked, per space: the peer cannot count more.
+    sent: [u64; 3],
+    /// The counts the peer last reported, per space.
+    reported: [Ecn; 3],
+}
+
+impl EcnValidation {
+    pub fn new(enabled: bool) -> EcnValidation {
+        EcnValidation {
+            phase: if enabled {
+                EcnPhase::Testing
+            } else {
+                EcnPhase::Failed
+            },
+            tested: 0,
+            unvalidated: 0,
+            unvalidated_lost: 0,
+            sent: [0; 3],
+            reported: [Ecn::default(); 3],
+        }
+    }
+
+    /// Whether the next datagram may be marked ECT(0).
+    pub fn may_mark(&self) -> bool {
+        matches!(self.phase, EcnPhase::Testing | EcnPhase::Capable)
+    }
+
+    pub fn is_capable(&self) -> bool {
+        self.phase == EcnPhase::Capable
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.phase == EcnPhase::Failed
+    }
+
+    /// A datagram went out marked.
+    pub fn on_datagram_marked(&mut self) {
+        if self.phase == EcnPhase::Testing {
+            self.tested += 1;
+            if self.tested >= ECN_TESTING {
+                self.phase = EcnPhase::Unknown;
+            }
+        }
+    }
+
+    /// A packet of `space` went out marked.
+    pub fn on_packet_marked(&mut self, space: usize) {
+        self.sent[space] += 1;
+        if self.phase != EcnPhase::Capable {
+            self.unvalidated += 1;
+        }
+    }
+
+    /// A marked packet was declared lost.
+    pub fn on_marked_lost(&mut self) {
+        if matches!(self.phase, EcnPhase::Testing | EcnPhase::Unknown) {
+            self.unvalidated_lost += 1;
+            if self.phase == EcnPhase::Unknown && self.unvalidated_lost >= self.unvalidated {
+                self.phase = EcnPhase::Failed;
+            }
+        }
+    }
+
+    /// An ACK frame of `space` that raised the largest acknowledged packet
+    /// number (older ones are not compared, RFC 9000 13.4.2.1), newly
+    /// acknowledging `marked` packets sent ECT(0), with the ECN `counts` it
+    /// carried. Returns whether CE went up: a congestion event.
+    pub fn on_ack(&mut self, space: usize, marked: u64, counts: Option<Ecn>) -> bool {
+        if self.phase == EcnPhase::Failed {
+            return false;
+        }
+        let Some(c) = counts else {
+            // Marked packets acknowledged without counts: the peer or the
+            // path does not do ECN.
+            if marked > 0 {
+                self.phase = EcnPhase::Failed;
+            }
+            return false;
+        };
+        let old = self.reported[space];
+        let valid = c.ect0 >= old.ect0
+            && c.ce >= old.ce
+            // Only ECT(0) is sent: an ECT(1) count means remarking.
+            && c.ect1 == 0
+            && c.ect0.saturating_add(c.ce) <= self.sent[space]
+            && (c.ect0 - old.ect0) + (c.ce - old.ce) >= marked;
+        if !valid {
+            self.phase = EcnPhase::Failed;
+            return false;
+        }
+        self.reported[space] = c;
+        if marked > 0 {
+            self.phase = EcnPhase::Capable;
+        }
+        c.ce > old.ce
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +826,97 @@ mod tests {
             p.on_sent(d);
         }
         assert!(p.delay(later, d, w, rtt, d).is_some());
+    }
+
+    fn counts(ect0: u64, ce: u64) -> Option<Ecn> {
+        Some(Ecn { ect0, ect1: 0, ce })
+    }
+
+    #[test]
+    fn ecn_validates_on_counts_that_add_up_and_reports_ce() {
+        let mut e = EcnValidation::new(true);
+        for _ in 0..ECN_TESTING {
+            assert!(e.may_mark());
+            e.on_datagram_marked();
+            e.on_packet_marked(2);
+        }
+        // Testing is over: nothing marked until an answer comes.
+        assert!(!e.may_mark());
+        assert!(!e.on_ack(2, 4, counts(4, 0)));
+        assert!(e.is_capable() && e.may_mark());
+        // Two more acknowledged, one of them CE: congestion.
+        assert!(e.on_ack(2, 2, counts(5, 1)));
+        // The same counts again: nothing new.
+        assert!(!e.on_ack(2, 0, counts(5, 1)));
+        assert!(e.is_capable());
+    }
+
+    #[test]
+    fn ecn_fails_on_bleaching_remarking_and_lost_marks() {
+        let marked = |e: &mut EcnValidation, n| {
+            for _ in 0..n {
+                e.on_datagram_marked();
+                e.on_packet_marked(2);
+            }
+        };
+        // Marks bleached: no counts in the ACK.
+        let mut e = EcnValidation::new(true);
+        marked(&mut e, 3);
+        assert!(!e.on_ack(2, 3, None));
+        assert!(e.is_failed() && !e.may_mark());
+        // ACKs of unmarked packets without counts change nothing.
+        let mut e = EcnValidation::new(true);
+        assert!(!e.on_ack(2, 0, None));
+        assert!(e.may_mark());
+        // Remarked to ECT(1).
+        let mut e = EcnValidation::new(true);
+        marked(&mut e, 3);
+        e.on_ack(
+            2,
+            3,
+            Some(Ecn {
+                ect0: 0,
+                ect1: 3,
+                ce: 0,
+            }),
+        );
+        assert!(e.is_failed());
+        // Fewer counted than acknowledged.
+        let mut e = EcnValidation::new(true);
+        marked(&mut e, 3);
+        e.on_ack(2, 3, counts(2, 0));
+        assert!(e.is_failed());
+        // More counted than ever sent.
+        let mut e = EcnValidation::new(true);
+        marked(&mut e, 3);
+        e.on_ack(2, 3, counts(4, 0));
+        assert!(e.is_failed());
+        // Counts going down.
+        let mut e = EcnValidation::new(true);
+        marked(&mut e, 4);
+        e.on_ack(2, 2, counts(2, 0));
+        assert!(e.is_capable());
+        e.on_ack(2, 1, counts(1, 0));
+        assert!(e.is_failed());
+        // A failed path ignores CE.
+        assert!(!e.on_ack(2, 1, counts(3, 1)));
+        // Every marked packet lost once testing is over.
+        let mut e = EcnValidation::new(true);
+        marked(&mut e, ECN_TESTING);
+        for _ in 0..ECN_TESTING {
+            assert!(!e.is_failed());
+            e.on_marked_lost();
+        }
+        assert!(e.is_failed());
+        // Turned off.
+        assert!(!EcnValidation::new(false).may_mark());
+    }
+
+    #[test]
+    fn ecn_codepoints_round_trip() {
+        for c in [EcnCodepoint::Ect0, EcnCodepoint::Ect1, EcnCodepoint::Ce] {
+            assert_eq!(EcnCodepoint::from_bits(c.bits() | 0xb8), Some(c));
+        }
+        assert_eq!(EcnCodepoint::from_bits(0xb8), None);
     }
 }
