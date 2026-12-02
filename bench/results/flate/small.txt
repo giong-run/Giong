@@ -1,0 +1,6 @@
+level 1 1024 B: giong-flate 6.12 µs (238 B), miniz_oxide 9.11 µs (244 B)
+level 1 8192 B: giong-flate 12.38 µs (1252 B), miniz_oxide 15.95 µs (1315 B)
+level 1 65536 B: giong-flate 75.33 µs (8874 B), miniz_oxide 83.22 µs (9760 B)
+level 6 1024 B: giong-flate 8.22 µs (233 B), miniz_oxide 11.52 µs (234 B)
+level 6 8192 B: giong-flate 44.23 µs (1208 B), miniz_oxide 70.69 µs (1207 B)
+level 6 65536 B: giong-flate 565.43 µs (7958 B), miniz_oxide 732.36 µs (7939 B)

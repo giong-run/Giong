@@ -1,0 +1,25 @@
+[package]
+name = "giong-flate"
+version = "1.6.8"
+edition = "2021"
+rust-version = "1.80"
+description = "deflate, zlib and gzip for giong: compression and decompression in safe Rust, in steps or at once, with limits against decompression bombs"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/giong-run/Giong"
+documentation = "https://docs.rs/giong-flate"
+keywords = ["deflate", "gzip", "zlib", "compression", "inflate"]
+categories = ["compression"]
+# Not on crates.io yet: its first publish is by hand, before giong-http and
+# giong-web move to it from miniz_oxide (docs/RELEASING.md, "Adding a crate").
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+# The referee: streams are checked against miniz_oxide's both ways.
+miniz_oxide = "0.9"
+
+[lints.rust]
+# Set by `cargo fuzz` (see fuzz/).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
