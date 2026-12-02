@@ -282,6 +282,21 @@ A prototype for giong 1.1, not published yet; its codes are `giong_proto::ErrorK
 | [GIONG-E4007](E4007.md) | `ErrorKind::BadPacked` | malformed packed field |
 | [GIONG-E4008](E4008.md) | `ErrorKind::TooLarge` | message larger than 2 GiB |
 
+## giong-json
+
+New in giong 1.6: JSON parsing and writing. Its codes are `giong_json::ErrorKind`, since the crate does not depend on giong.
+
+| Code | `ErrorKind::` | Meaning |
+|---|---|---|
+| [GIONG-E4301](E4301.md) | `ErrorKind::Syntax` | the text is not valid JSON |
+| [GIONG-E4302](E4302.md) | `ErrorKind::Truncated` | the JSON ends early |
+| [GIONG-E4303](E4303.md) | `ErrorKind::String` | a JSON string is not valid |
+| [GIONG-E4304](E4304.md) | `ErrorKind::Number` | a JSON number is not valid |
+| [GIONG-E4305](E4305.md) | `ErrorKind::TooDeep` | the JSON nests deeper than the limit |
+| [GIONG-E4306](E4306.md) | `ErrorKind::DuplicateKey` | a JSON object has the same key twice |
+| [GIONG-E4307](E4307.md) | `ErrorKind::TooLarge` | the JSON is longer than the limit |
+| [GIONG-E4308](E4308.md) | `ErrorKind::TrailingData` | text follows the JSON value |
+
 ## giong-grpc
 
 New in giong 1.1. A call that fails ends with a gRPC status; the statuses giong-grpc raises itself carry one of these codes at the start of their message and in `Status::error_code`.

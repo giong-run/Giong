@@ -1,0 +1,21 @@
+# giong-json against serde_json (what giong-mcp and giong-cli use): parse
+# and write speed on the usual documents (twitter, citm_catalog, canada)
+# and on a small JSON-RPC message. Run with ../json.sh, which writes the raw
+# numbers to bench/results/json.
+[package]
+name = "json-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+giong-json = { path = "../../giong-json" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1
