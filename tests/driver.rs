@@ -74,11 +74,16 @@ fn driver_names_are_what_giong_driver_accepts() {
 
 const CHILD: &str = "GIONG_TEST_DRIVER_CHILD";
 
+// Children run with `--quiet`: on a machine with one CPU libtest runs tests
+// one at a time and writes `test <name> ... ` before the test's own output,
+// on the same line, so the lines the parent looks for would not start the
+// line.
+
 /// Runs test `name` again in a child process with `GIONG_DRIVER` set, so
 /// that the variable does not leak into the tests running alongside.
 fn child_with_env(name: &str, value: &str) -> String {
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", name, "--nocapture", "--quiet"])
         .env(CHILD, "1")
         .env("GIONG_DRIVER", value)
         .output()
@@ -261,6 +266,7 @@ fn the_default_driver_is_the_expected_one() {
             "--exact",
             "the_default_driver_is_the_expected_one",
             "--nocapture",
+            "--quiet",
         ])
         .env(CHILD, "1")
         .env_remove("GIONG_DRIVER")
@@ -541,6 +547,7 @@ fn io_uring_features_are_the_ones_the_kernel_has() {
                 "--exact",
                 "io_uring_features_are_the_ones_the_kernel_has",
                 "--nocapture",
+                "--quiet",
             ])
             .env(CHILD, "1")
             .env("GIONG_IO_URING_OFF", off)

@@ -2490,6 +2490,11 @@ const TRIM_GAP: Duration = Duration::from_secs(1);
 /// How many times as long as a `malloc_trim` took the next one waits.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 const TRIM_SHARE: u64 = 1000;
+/// The longest time between two `malloc_trim` calls of the process: a
+/// thread stalled during one (a CPU quota running out, a busy host) would
+/// otherwise hold off the next for a thousand times the stall.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+const TRIM_WAIT_MAX: Duration = Duration::from_secs(60);
 
 /// When the next `malloc_trim` may run, on [`crate::observe::clock_ns`];
 /// `u64::MAX` while one runs.
@@ -2500,7 +2505,14 @@ static NEXT_TRIM_NS: AtomicU64 = AtomicU64::new(0);
 fn trim_heap() -> bool {
     let start = crate::observe::clock_ns();
     let next = NEXT_TRIM_NS.load(Ordering::Relaxed);
-    if start < next
+    // A wait is never longer than `TRIM_WAIT_MAX`, so a `next` further
+    // ahead than that (with room for the clock readings of two threads)
+    // was set on a clock that has since started again: giong-sim starts
+    // every run at the same virtual time, in one process. Kept, it would
+    // refuse every release of the next run.
+    let waiting =
+        next == u64::MAX || (start < next && next - start <= 2 * TRIM_WAIT_MAX.as_nanos() as u64);
+    if waiting
         || NEXT_TRIM_NS
             .compare_exchange(next, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -2514,7 +2526,7 @@ fn trim_heap() -> bool {
     let wait = end
         .saturating_sub(start)
         .saturating_mul(TRIM_SHARE)
-        .max(TRIM_GAP.as_nanos() as u64);
+        .clamp(TRIM_GAP.as_nanos() as u64, TRIM_WAIT_MAX.as_nanos() as u64);
     NEXT_TRIM_NS.store(end.saturating_add(wait), Ordering::Relaxed);
     true
 }

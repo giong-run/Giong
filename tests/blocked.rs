@@ -19,12 +19,17 @@ use giong::{ChosenBy, DriverKind};
 
 const CHILD: &str = "GIONG_TEST_BLOCKED_CHILD";
 
+// Children run with `--quiet`: on a machine with one CPU libtest runs tests
+// one at a time and writes `test <name> ... ` before the test's own output,
+// on the same line, so the lines the parent looks for would not start the
+// line.
+
 /// Runs the test `name` again in a child process, which blocks io_uring
 /// itself, and returns what it printed on stdout and stderr. Panics if the
 /// child failed.
 fn run_blocked_child_with_stderr(name: &str) -> (String, String) {
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", name, "--nocapture", "--quiet"])
         .env(CHILD, "1")
         .env_remove("GIONG_DRIVER")
         .output()
