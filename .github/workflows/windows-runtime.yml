@@ -125,7 +125,7 @@ jobs:
           cargo test --workspace --all-features --locked --no-fail-fast --exclude giong
       - run: >
           cargo test -p giong --features unstable-udp-offload --locked --no-fail-fast
-          --test udp_offload --test udp --test unix
+          --test udp_offload --test udp --test udp_idle --test unix
 
   # The minimum Rust versions, checked by scripts/msrv.sh as on Linux.
   # Not `msrv`: a job of that name would also count as main's required
