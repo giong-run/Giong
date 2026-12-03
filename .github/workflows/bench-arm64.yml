@@ -48,6 +48,9 @@ jobs:
           lscpu > results/core/machine.txt
           uname -a >> results/core/machine.txt
           { echo '```'; cat results/core/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # The raw data in the log too, for a reader who cannot download
+          # artifacts.
+          for f in raw.csv machine.txt; do echo "=== results/core/$f"; cat "results/core/$f"; echo "=== end"; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -90,6 +93,7 @@ jobs:
           lscpu > "$OUT/machine.txt"
           uname -a >> "$OUT/machine.txt"
           { echo '```'; cat "$OUT/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          for f in raw.csv machine.txt; do echo "=== $(basename "$OUT")/$f"; cat "$OUT/$f"; echo "=== end"; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
