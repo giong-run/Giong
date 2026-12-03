@@ -21,9 +21,9 @@ webpki-roots = ["dep:webpki-roots"]
 # promise: these follow the rustls version giong-tls uses, which a minor
 # release may raise (see docs/STABILITY.md).
 unstable-rustls = []
-# Post-quantum key exchange: aws-lc-rs as the cryptography instead of *ring*,
-# and X25519MLKEM768 offered first, on the server and the client. Building
-# aws-lc-rs needs a C compiler and CMake.
+# aws-lc-rs as the cryptography instead of *ring*, with its X25519MLKEM768
+# offered first in place of giong-tls' own (which is offered first without
+# this feature). Building aws-lc-rs needs a C compiler and CMake.
 post-quantum = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
 # `TlsStream` implements `giong::grant::Destination` (capability grants,
 # giong's `unstable-grants`): a secret bound to a host can be revealed to a

@@ -1,0 +1,8 @@
+date: 2026-12-03T14:54Z
+cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+cores: 4
+kernel: 6.18.44-fc-v1157
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+valgrind: valgrind-3.22.0
+pinned to cpu: 2
+commit: dac6f15

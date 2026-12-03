@@ -642,6 +642,11 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
     let mut woken = Vec::new();
     async move {
         let parking = &*guard.0;
+        // Without the hand-over the wait ends only once.
+        #[cfg_attr(
+            not(all(feature = "unstable-handoff", target_os = "linux")),
+            allow(clippy::never_loop)
+        )]
         loop {
             let swept = poll_fn(|cx| loop {
                 std::mem::swap(&mut woken, &mut *parking.ready.borrow_mut());

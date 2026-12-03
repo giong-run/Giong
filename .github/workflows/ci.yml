@@ -1017,6 +1017,63 @@ jobs:
                 "$t" -q
               done'
 
+  # Linux on arm64 (ubuntu-24.04-arm): giong's own io_uring binding, its
+  # syscall layer and its lock-free code under a weak memory model, where a
+  # missing barrier shows that x86's stronger ordering hides; and aarch64's ABI
+  # (an unsigned c_char, other struct layouts). The tests on io_uring and on
+  # epoll, two rounds each, with a build of their own (the `build` job's is
+  # x86_64; it takes about 15 minutes here, a round about 6), and
+  # ThreadSanitizer once on each driver: four jobs side by side. The merge
+  # queue only (Workflow v2.2, docs/WORKFLOW.md); a pull request that wants it
+  # dispatches CI on its branch.
+  arm64:
+    name: arm64 (${{ matrix.check }})
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [io_uring, epoll, tsan io_uring, tsan epoll]
+    env:
+      ROUNDS: 2
+      GIONG_TEST_EXPECT_DRIVER: io_uring
+      GIONG_KTLS_REQUIRED: 1
+      GIONG_PGBOUNCER_REQUIRED: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ startsWith(matrix.check, 'tsan') && 'nightly' || env.RUST_STABLE }}
+          components: ${{ startsWith(matrix.check, 'tsan') && 'rust-src' || '' }}
+      - run: uname -r
+      # As in `test`: Redis and PgBouncer from the cache of .deb files, the
+      # image's own PostgreSQL 16 and MySQL 8.0 (the arm64 image ships them
+      # too), the kernel's tls module.
+      - name: "net: install redis-server and pgbouncer, load tls"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: redis-server pgbouncer
+          stop-services: redis-server pgbouncer
+          modules: tls
+      # ThreadSanitizer cannot map its shadow memory with more address-space
+      # randomisation (28 bits is this image's default; set it in case that changes).
+      - if: startsWith(matrix.check, 'tsan')
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      # The locked-memory limit is lifted as in the test job.
+      - name: Tests (${{ matrix.check }})
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          case "$CHECK" in
+              io_uring) scripts/check.sh test ;;
+              epoll) scripts/check.sh epoll ;;
+              "tsan io_uring") ROUNDS=1 scripts/check.sh tsan ;;
+              "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 scripts/check.sh tsan ;;
+          esac
+
   # The macOS and Windows workflows, run from here outside pull requests (the
   # merge queue, a push to main that no queue run tested, a dispatch), so that
   # `all-checks` fails when they do: main requires only this workflow's checks,
@@ -1039,12 +1096,12 @@ jobs:
   # the jobs that are not required by themselves (Miri, Kani, the kernels,
   # Docker, the other server versions, loom, h2spec, h3spec, the HTTP/3
   # interop checks, the lowest dependency versions, the simulation, gVisor,
-  # musl) hold a merge back as well. When `plan` chose a
+  # musl, Linux arm64) hold a merge back as well. When `plan` chose a
   # short set (any pull request, or a merge group that changes no code), the jobs it
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, kani, verus, sim, quic, musl, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, kani, verus, sim, quic, musl, arm64, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
