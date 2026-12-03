@@ -1071,6 +1071,22 @@ jobs:
               "tsan io_uring") ROUNDS=1 scripts/check.sh tsan ;;
               "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 scripts/check.sh tsan ;;
           esac
+      - name: "WIP: debug a TSan crash"
+        if: failure() && startsWith(matrix.check, 'tsan')
+        run: |
+          sudo apt-get install -y -q gdb > /dev/null 2>&1 || true
+          bin="$(ls -t target/tsan/aarch64-unknown-linux-gnu/debug/build/giong/*/out/giong-* 2>/dev/null | head -n 1)"
+          [ -n "$bin" ] || bin="$(find target/tsan -type f -executable -name 'giong-*' | head -n 1)"
+          echo "binary: $bin"; file "$bin" || true
+          getconf PAGESIZE; cat /proc/self/maps | tail -n 5
+          grep -i va_bits /boot/config-$(uname -r) || true
+          TSAN_OPTIONS="verbosity=2" "$bin" --list 2>&1 | head -n 40 || true
+          gdb -batch -ex run -ex bt -ex 'info registers pc' --args "$bin" --list 2>&1 | tail -n 40 || true
+          for bits in 24 18; do
+              sudo sysctl vm.mmap_rnd_bits=$bits
+              "$bin" --list > /dev/null 2>&1 && echo "rnd_bits=$bits: starts" || echo "rnd_bits=$bits: exit $?"
+          done
+          setarch -R "$bin" --list > /dev/null 2>&1 && echo "setarch -R: starts" || echo "setarch -R: exit $?"
 
   # The macOS and Windows workflows, run from here outside pull requests (the
   # merge queue, a push to main that no queue run tested, a dispatch), so that
