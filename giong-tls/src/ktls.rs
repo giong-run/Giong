@@ -1531,6 +1531,7 @@ impl<'a> Handshake<'a> {
             peer_certificates: common.peer_certificates().map(<[_]>::to_vec),
             resumed: common.handshake_kind() == Some(HandshakeKind::Resumed),
         };
+        crate::observed::count(common.negotiated_key_exchange_group().map(|g| g.name()));
         let suite = common
             .negotiated_cipher_suite()
             .ok_or_else(|| unexpected("no cipher suite after the handshake"))?;
