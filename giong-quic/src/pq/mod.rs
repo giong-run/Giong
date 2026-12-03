@@ -21,6 +21,37 @@ use rustls::crypto::{
 };
 use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
 
+/// Defines a function whose body is compiled twice on x86-64: as for any
+/// processor, and for those with AVX2 and BMI, which run that copy. The
+/// text is the same and safe, so the two give the same answer; the second
+/// handles 16 coefficients at a time where the first handles 8, and Keccak
+/// gets the three-operand instructions it is written for.
+///
+/// What the body calls is compiled for those processors too only where it
+/// is inlined, hence the `#[inline(always)]` on this module's helpers.
+macro_rules! wide {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
+        $(#[$attr])*
+        $vis fn $name($($arg: $ty),*) $(-> $ret)? {
+            #[inline(always)]
+            fn any($($arg: $ty),*) $(-> $ret)? $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,bmi1,bmi2")]
+                unsafe fn wide($($arg: $ty),*) $(-> $ret)? {
+                    any($($arg),*)
+                }
+                if super::has_wide() {
+                    // SAFETY: the processor has the three features `wide`
+                    // is compiled for: `has_wide` asked it.
+                    return unsafe { wide($($arg),*) };
+                }
+            }
+            any($($arg),*)
+        }
+    };
+}
+
 pub(crate) mod mlkem;
 pub(crate) mod sha3;
 
@@ -40,13 +71,59 @@ impl Plain for u64 {}
 
 /// Overwrites a secret with zeros. The writes are volatile and followed by
 /// a compiler fence, so the compiler cannot drop them as dead stores to
-/// memory about to be freed.
+/// memory about to be freed. They are eight bytes wide where the secret
+/// lies on a boundary of eight: a key exchange wipes some 30,000 bytes,
+/// and a volatile write is one the compiler may not join with the next.
 pub(crate) fn wipe<T: Plain>(secret: &mut [T]) {
-    for item in secret.iter_mut() {
+    // SAFETY: a `Plain` type is an integer, whose bytes may be any bytes:
+    // the aligned middle of the slice is as much a slice of `u64`.
+    let (head, words, tail) = unsafe { secret.align_to_mut::<u64>() };
+    for item in head.iter_mut().chain(tail) {
         // SAFETY: a valid, aligned reference, and zeros are a `T`.
         unsafe { ptr::write_volatile(item, std::mem::zeroed()) };
     }
+    for word in words {
+        // SAFETY: a valid, aligned reference.
+        unsafe { ptr::write_volatile(word, 0) };
+    }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Whether this processor runs the code compiled for AVX2 and BMI (see
+/// `wide!`) and Keccak on four states at once. Never on another
+/// architecture; never in a build with `--cfg giong_pq_portable`, which is
+/// how a benchmark measures the other code on a processor that has them.
+#[inline]
+pub(crate) fn has_wide() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(giong_pq_portable)))]
+    {
+        #[cfg(any(test, fuzzing))]
+        if PORTABLE.with(std::cell::Cell::get) {
+            return false;
+        }
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(giong_pq_portable))))]
+    false
+}
+
+#[cfg(any(test, fuzzing))]
+thread_local! {
+    /// Set while a test runs the code for any processor.
+    static PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the code for any processor, whatever this one has: tests
+/// and the fuzz target check both codes this way.
+#[cfg(any(test, fuzzing))]
+#[allow(dead_code)]
+pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
+    let before = PORTABLE.with(|p| p.replace(true));
+    let result = f();
+    PORTABLE.with(|p| p.set(before));
+    result
 }
 
 /// `provider` with X25519MLKEM768 ahead of its other key exchange groups,
@@ -317,6 +394,12 @@ pub mod mlkem768 {
         }
     }
 
+    /// Runs `f` with the code for any processor, whatever this one has:
+    /// the target runs every input through both.
+    pub fn portable<R>(f: impl FnOnce() -> R) -> R {
+        super::portable(f)
+    }
+
     /// A ciphertext for the key and its secret, from the 32 random bytes
     /// `m`; `None` when the key is not one (the length and modulus checks).
     pub fn encapsulate(encaps_key: &[u8], m: [u8; 32]) -> Option<([u8; 1088], [u8; 32])> {
@@ -460,6 +543,24 @@ mod tests {
         let mut words = [u64::MAX; 5];
         wipe(&mut words);
         assert_eq!(words, [0; 5]);
+        // Every start and length around the boundaries of eight bytes:
+        // all of the slice, and nothing next to it.
+        for start in 0..9 {
+            for len in 0..40 {
+                let mut bytes = [7u8; 64];
+                wipe(&mut bytes[start..start + len]);
+                for (at, byte) in bytes.iter().enumerate() {
+                    let inside = (start..start + len).contains(&at);
+                    assert_eq!(*byte, if inside { 0 } else { 7 }, "{start} {len} {at}");
+                }
+                let mut numbers = [-3i16; 64];
+                wipe(&mut numbers[start..start + len]);
+                for (at, number) in numbers.iter().enumerate() {
+                    let inside = (start..start + len).contains(&at);
+                    assert_eq!(*number, if inside { 0 } else { -3 }, "{start} {len} {at}");
+                }
+            }
+        }
     }
 
     /// What the fuzz target checks holds for shares of every kind: none,

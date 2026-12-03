@@ -25,9 +25,15 @@ fn array<const N: usize>(text: &str) -> [u8; N] {
 
 /// Every ML-KEM-768 case NIST publishes for key generation,
 /// encapsulation, decapsulation (changed ciphertexts included) and the
-/// check of an encapsulation key.
+/// check of an encapsulation key: with the code this processor runs, and
+/// with the code for any processor.
 #[test]
 fn the_acvp_vectors_of_nist_pass() {
+    acvp_vectors();
+    crate::pq::portable(acvp_vectors);
+}
+
+fn acvp_vectors() {
     let vectors = include_str!("../tests/data/mlkem768-acvp.txt");
     let mut seen = [0; 4];
     for line in vectors.lines().filter(|l| !l.starts_with('#')) {
@@ -80,9 +86,15 @@ fn the_acvp_vectors_of_nist_pass() {
 /// shared secret and the secret a random ciphertext is answered with
 /// gives the 32 bytes Go expects, after 100 rounds and after all of them.
 /// A build without optimisation stops at 100: the rest takes it a minute.
+/// With the code this processor runs, and with the code for any processor.
 #[test]
 #[cfg_attr(miri, ignore = "a hundred key exchanges and more")]
 fn the_accumulated_vectors_pass() {
+    accumulated_vectors();
+    crate::pq::portable(accumulated_vectors);
+}
+
+fn accumulated_vectors() {
     let rounds = if cfg!(debug_assertions) { 101 } else { 10_000 };
     let mut random = shake128(&[]);
     let mut all = Vec::new();

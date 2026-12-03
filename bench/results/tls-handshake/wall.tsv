@@ -1,13 +1,15 @@
 stack	key exchange	driver	handshake	median us	fastest us
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	598.9	538.2
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	391.2	357.3
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	617.4	560.2
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	405.1	359.6
-giong	X25519	io_uring	full	475.1	444.3
-giong	X25519	io_uring	resumed	269.1	251.9
-giong	X25519	epoll	full	504.1	467.6
-giong	X25519	epoll	resumed	290.7	256.8
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	634.5	548.7
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	427.7	354.2
-tokio-rustls (ring)	X25519	epoll	full	519.3	469.7
-tokio-rustls (ring)	X25519	epoll	resumed	323.8	303.3
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	482.8	449.8
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	314.1	295.0
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	512.8	480.2
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	303.9	286.5
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	502.0	480.9
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	340.4	306.4
+giong	X25519	io_uring	full	404.0	373.3
+giong	X25519	io_uring	resumed	235.7	214.8
+giong	X25519	epoll	full	401.1	378.3
+giong	X25519	epoll	resumed	239.7	222.8
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	535.5	477.1
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	344.5	312.0
+tokio-rustls (ring)	X25519	epoll	full	439.4	414.1
+tokio-rustls (ring)	X25519	epoll	resumed	281.3	258.5
