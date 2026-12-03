@@ -1,6 +1,6 @@
 [package]
 name = "giong-json"
-version = "1.6.8"
+version = "1.6.9"
 edition = "2021"
 rust-version = "1.80"
 description = "JSON for giong: strict parsing with limits and coded errors, insertion-ordered objects, numbers kept exactly, in safe Rust with no dependencies"
@@ -10,9 +10,6 @@ repository = "https://github.com/giong-run/Giong"
 documentation = "https://docs.rs/giong-json"
 keywords = ["json", "parser", "serialization"]
 categories = ["encoding", "parser-implementations"]
-# Not on crates.io yet: its first publish is by hand, before giong-mcp and
-# giong-cli move to it from serde_json (docs/RELEASING.md, "Adding a crate").
-publish = false
 
 [features]
 # `giong_json::serde`: read JSON into any `Deserialize` type and write any

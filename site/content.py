@@ -155,6 +155,26 @@ CRATES = {
                "Every finding has a `GIONG-E50xx` code, its place in the source, the cause and the fix",
                "Loopback only, a token for the dashboard, secrets kept out of recordings, MCP read-only"],
         fact="0 failed requests over 100 restarts"),
+    "giong-json": dict(
+        layer="protocols", tests=50,
+        short="JSON parsing and writing in safe Rust: strict, with limits and coded errors, and serde behind a feature.",
+        lede="JSON values and typed data in safe Rust: strict RFC 8259 and I-JSON reading with limits "
+             "and coded errors, numbers kept exactly, and serde behind a feature, with no serde_json.",
+        items=["`parse`, `to_string` and `json!` for values; `Options` for depth, size and repeated keys",
+               "Repeated keys, lone surrogates and too-deep nesting refused, each with a `GIONG-E43xx` code",
+               "`giong_json::serde::{from_str, to_vec}` for any `Deserialize` or `Serialize` type",
+               "Floats printed and read by its own code, byte for byte as serde_json writes them"],
+        fact="parses 1.5 to 2.1 times as fast as serde_json"),
+    "giong-flate": dict(
+        layer="protocols", tests=24,
+        short="deflate, zlib and gzip in safe Rust, in steps or at once, with limits against decompression bombs.",
+        lede="deflate, zlib and gzip in safe Rust: compression at levels 0 to 9 and decompression, "
+             "in steps or at once, with a size limit against decompression bombs.",
+        items=["`gzip::compress` and `gzip::decompress` for whole buffers; `Encoder` and `Decoder` in steps",
+               "Raw deflate, zlib and gzip framing, with checksums checked",
+               "Every error coded `GIONG-E42xx`, with the place and the fix",
+               "Smaller and faster than miniz_oxide on the Silesia corpus at levels 1, 6 and 9"],
+        fact="decompresses 1.19 times as fast as miniz_oxide"),
     "giong-compat": dict(
         layer="protocols", tests=42,
         short="Tokio's and futures-io's I/O traits for giong's streams, for h2, tokio-rustls and the like.",

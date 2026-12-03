@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.8"
+version = "1.6.9"
 dependencies = [
  "miniz_oxide",
 ]
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
-version = "1.6.8"
+version = "1.6.9"
 dependencies = [
  "serde",
  "serde_json",
