@@ -7,8 +7,8 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::secret::Wiped;
 use giong_tls::TlsConnector;
-use zeroize::Zeroizing;
 
 use crate::error::{Error, ErrorKind};
 
@@ -71,7 +71,7 @@ pub(crate) enum Host {
 /// A password, wiped from memory when dropped (and so in each clone of a
 /// [`Config`] as it goes).
 #[derive(Clone)]
-pub(crate) struct Password(Zeroizing<String>);
+pub(crate) struct Password(Wiped<String>);
 
 impl std::ops::Deref for Password {
     type Target = str;
@@ -232,7 +232,7 @@ impl Config {
     /// The copy kept here, and every copy made while logging in, is wiped
     /// from memory when dropped; the string passed in is the caller's.
     pub fn password(mut self, password: &str) -> Self {
-        self.password = Some(Password(Zeroizing::new(password.to_owned())));
+        self.password = Some(Password(Wiped::new(password.to_owned())));
         self
     }
 
@@ -607,7 +607,7 @@ fn percent_decode(s: &str, what: &str) -> Result<String, Error> {
     let bytes = s.as_bytes();
     // The bytes may be a password: wiped unless they are kept, also when the
     // URL turns out to be malformed half way. Sized so that nothing moves.
-    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    let mut out = Wiped::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -630,7 +630,7 @@ fn percent_decode(s: &str, what: &str) -> Result<String, Error> {
         }
     }
     String::from_utf8(std::mem::take(&mut *out)).map_err(|e| {
-        zeroize::Zeroize::zeroize(&mut e.into_bytes());
+        crate::secret::Wipe::wipe(&mut e.into_bytes());
         Error::config(format!("the {what} in the URL is not UTF-8 once decoded"))
     })
 }
@@ -696,7 +696,7 @@ fn parse(url: &str) -> Result<Config, Error> {
                 config.user = Some(percent_decode(user, "user")?);
             }
             if let Some(p) = password {
-                config.password = Some(Password(Zeroizing::new(percent_decode(p, "password")?)));
+                config.password = Some(Password(Wiped::new(percent_decode(p, "password")?)));
             }
             hostport
         }

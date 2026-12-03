@@ -282,6 +282,19 @@ A prototype for giong 1.1, not published yet; its codes are `giong_proto::ErrorK
 | [GIONG-E4007](E4007.md) | `ErrorKind::BadPacked` | malformed packed field |
 | [GIONG-E4008](E4008.md) | `ErrorKind::TooLarge` | message larger than 2 GiB |
 
+## giong-flate
+
+New in giong 1.6: deflate, zlib and gzip, compression and decompression. Its codes are `giong_flate::ErrorKind`, since the crate does not depend on giong.
+
+| Code | `ErrorKind::` | Meaning |
+|---|---|---|
+| [GIONG-E4201](E4201.md) | `ErrorKind::Damaged` | the compressed data is damaged |
+| [GIONG-E4202](E4202.md) | `ErrorKind::Truncated` | the compressed data ends early |
+| [GIONG-E4203](E4203.md) | `ErrorKind::TooLarge` | the data decompresses past the limit |
+| [GIONG-E4204](E4204.md) | `ErrorKind::Checksum` | the checksum does not match the data |
+| [GIONG-E4205](E4205.md) | `ErrorKind::Header` | the gzip or zlib header is not valid |
+| [GIONG-E4206](E4206.md) | `ErrorKind::TrailingData` | bytes follow the end of the compressed data |
+
 ## giong-json
 
 New in giong 1.6: JSON parsing and writing. Its codes are `giong_json::ErrorKind`, since the crate does not depend on giong.

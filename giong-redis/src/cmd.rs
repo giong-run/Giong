@@ -126,7 +126,7 @@ impl Cmd {
 
     /// Overwrites the arguments with zeros once the command is sent.
     pub(crate) fn wipe(mut self) {
-        zeroize::Zeroize::zeroize(&mut self.body);
+        crate::secret::Wipe::wipe(&mut self.body);
     }
 
     /// The room for arguments, to check that a secret never moved.

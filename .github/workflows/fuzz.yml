@@ -35,6 +35,7 @@ on:
       - "giong-proto/**"
       - "giong-json/**"
       - "giong-quic/**"
+      - "giong-flate/**"
       - "src/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
@@ -57,6 +58,7 @@ on:
       - "giong-proto/**"
       - "giong-json/**"
       - "giong-quic/**"
+      - "giong-flate/**"
       - "src/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
@@ -138,6 +140,8 @@ jobs:
           { "crate": "giong-json", "target": "parse" }
           { "crate": "giong-proto", "target": "differential" }
           { "crate": "giong-grpc", "target": "framing" }
+          { "crate": "giong-flate", "target": "decode" }
+          { "crate": "giong-flate", "target": "round_trip" }
           { "crate": "giong-grpc", "target": "gzip" }
           { "crate": "giong-grpc", "target": "timeout" }
           { "crate": "giong-grpc", "target": "status_message" }

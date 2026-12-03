@@ -38,13 +38,15 @@ fn every_code_has_its_page() {
     for entry in fs::read_dir(&dir).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         // E4001-E4099 are giong-proto's (a prototype for 1.1 with its own
-        // `ErrorKind`, checked by giong-proto/tests/error_docs.rs); E4301-E4399
-        // giong-json's (its own `ErrorKind`, giong-json/tests/error_docs.rs); E5000-E5099
+        // `ErrorKind`, checked by giong-proto/tests/error_docs.rs); E4201-E4299
+        // giong-flate's and E4301-E4399 giong-json's (each with its own `ErrorKind`, checked by
+        // its tests/error_docs.rs); E5000-E5099
         // are the giong command's (checked in giong-cli/src/code.rs, its tests).
         assert!(
             name == "README.md"
                 || pages.contains(&name)
                 || name.starts_with("E40")
+                || name.starts_with("E42")
                 || name.starts_with("E43")
                 || name.starts_with("E50"),
             "docs/errors/{name} belongs to no code"

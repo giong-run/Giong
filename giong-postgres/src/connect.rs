@@ -6,10 +6,10 @@ use std::net::Shutdown;
 use std::ops::{Deref, Range};
 use std::time::Duration;
 
+use crate::secret::{Wipe, Wiped};
 use giong::net::{Keepalive, TcpStream, UnixStream};
 use giong::RecvBuf;
 use giong_tls::TlsStream;
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{md5_password, Scram};
 use crate::config::{AuthMethod, Config, Host};
@@ -576,7 +576,7 @@ pub(crate) async fn startup(stream: Stream, config: &Config) -> Result<Startup, 
                 // Sized so that nothing moves (and leaves a copy behind)
                 // before it is wiped.
                 let password = password()?;
-                let mut data = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+                let mut data = Wiped::new(Vec::with_capacity(password.len() + 1));
                 data.extend_from_slice(password.as_bytes());
                 data.push(0);
                 out.reserve_exact(5 + data.len());
@@ -611,7 +611,7 @@ pub(crate) async fn startup(stream: Stream, config: &Config) -> Result<Startup, 
                     Error::protocol("the server continued a SASL exchange that was never started")
                 })?;
                 let (salt, iterations) = s.server_first(data)?;
-                let salted = Zeroizing::new(
+                let salted = Wiped::new(
                     config
                         .scram_keys
                         .salted_password(s.password(), &salt, iterations)
@@ -657,7 +657,7 @@ pub(crate) async fn startup(stream: Stream, config: &Config) -> Result<Startup, 
         if !out.is_empty() {
             // It may hold the password: wiped once written.
             let (r, mut out) = stream.write_all(out).await;
-            out.zeroize();
+            out.wipe();
             r.map_err(|e| Error::io(ErrorKind::Connect, "writing to the server failed", e))?;
         }
     }

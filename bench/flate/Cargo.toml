@@ -1,0 +1,22 @@
+# giong-flate against miniz_oxide (what giong used) and libdeflate (the
+# fastest deflate there is, giong-web's `fast-gzip`): size and speed of
+# compression at levels 1, 6 and 9, and speed of decompression.
+# Run with ../flate.sh, which writes the raw numbers to bench/results/flate.
+[package]
+name = "flate-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+giong-flate = { path = "../../giong-flate" }
+miniz_oxide = "0.9"
+libdeflater = "1.26"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1

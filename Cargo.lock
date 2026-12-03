@@ -480,6 +480,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "giong-flate"
+version = "1.6.8"
+dependencies = [
+ "miniz_oxide",
+]
+
+[[package]]
 name = "giong-grpc"
 version = "1.6.8"
 dependencies = [
@@ -551,7 +558,6 @@ dependencies = [
  "rcgen",
  "ring",
  "socket2",
- "zeroize",
 ]
 
 [[package]]
@@ -564,7 +570,6 @@ dependencies = [
  "rcgen",
  "ring",
  "socket2",
- "zeroize",
 ]
 
 [[package]]
@@ -595,7 +600,6 @@ dependencies = [
  "libc",
  "rcgen",
  "socket2",
- "zeroize",
 ]
 
 [[package]]

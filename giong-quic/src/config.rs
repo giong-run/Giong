@@ -121,6 +121,25 @@ impl TransportConfig {
     }
 }
 
+#[cfg(feature = "unstable-native-quic")]
+impl TransportConfig {
+    /// The native engine's settings.
+    pub(crate) fn to_native(&self) -> crate::native::conn::Config {
+        crate::native::conn::Config {
+            stream_window: self.stream_window.into(),
+            conn_window: self.connection_window.into(),
+            max_streams_bidi: self.max_bidi_streams.into(),
+            max_streams_uni: self.max_uni_streams.into(),
+            idle_timeout: self.idle_timeout,
+            keep_alive: self.keep_alive,
+            // As much in flight unacknowledged as the peer may have
+            // unread, as with quinn-proto's `send_window`.
+            send_buffer: self.connection_window.into(),
+            ..crate::native::conn::Config::default()
+        }
+    }
+}
+
 /// What a server endpoint needs: its TLS 1.3 configuration (certificate,
 /// ALPN protocols) and transport settings.
 #[derive(Clone)]
@@ -427,7 +446,7 @@ fn no_alpn_server() -> io::Error {
     )
 }
 
-fn no_alpn_client() -> io::Error {
+pub(crate) fn no_alpn_client() -> io::Error {
     error::config(
         "the client's TLS configuration names no ALPN protocol, which QUIC requires",
         "name the protocol the server speaks with ClientConfig::alpn, for example \

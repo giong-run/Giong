@@ -3194,6 +3194,99 @@ The path of the request, `/package.Service/Method`, names a service that was not
 
 [All error codes](README.md)
 "#),
+    (4201, r#"# GIONG-E4201: the compressed data is damaged
+
+Raised by giong-flate, when decompressing deflate, zlib or gzip data. In code: `giong_flate::ErrorKind::Damaged`.
+
+## What happened
+
+The deflate data does not follow RFC 1951 at some point. The error's detail says where it broke: a block of the reserved type 3, a stored block whose length does not match its complement, a Huffman code that cannot exist (more codes than its lengths allow, or a set of lengths that leaves codes unused where deflate does not allow it), a code that is not in its table, a match that reaches back before the start of the data, or code lengths that run past the number of codes. The offset is where in the input it was found.
+
+Usually the bytes are not deflate at all: the body was declared `Content-Encoding: deflate` but is zlib or gzip, or it is not compressed. Otherwise the bytes were changed or cut and spliced in transit, or they come from a peer that is probing the decoder.
+
+## How to fix it
+
+- Check which format the data is: raw deflate (`giong_flate::inflate`), zlib (`giong_flate::zlib`, starts with `0x78` most of the time) or gzip (`giong_flate::gzip`, starts with `0x1f 0x8b`). `giong_flate::zlib::is_header` tells zlib from raw deflate.
+- If a peer sent it, refuse the message (HTTP 400): a damaged stream cannot be repaired.
+- If your own code compressed it, check that the whole output was kept, in order, and nothing was added between the pieces.
+
+[All error codes](README.md)
+"#),
+    (4202, r#"# GIONG-E4202: the compressed data ends early
+
+Raised by giong-flate, when decompressing deflate, zlib or gzip data. In code: `giong_flate::ErrorKind::Truncated`.
+
+## What happened
+
+The input ends before the compressed stream does: in the middle of a block, before the last block, or (zlib and gzip) before the trailer. Decoding in steps (`Inflate`, `zlib::Decoder`, `gzip::Decoder`) never raises this by itself, since more input may follow; the one-call functions and `gzip::Decoder::finish` do, when they have been given everything.
+
+## How to fix it
+
+- Pass all of the data. With a stream that arrives in pieces, decode in steps and call the one-call function only on the whole body.
+- If the data was cut in transit (a connection closed early, a file copied in part), fetch it again.
+
+[All error codes](README.md)
+"#),
+    (4203, r#"# GIONG-E4203: the data decompresses past the limit
+
+Raised by giong-flate, when decompressing deflate, zlib or gzip data. In code: `giong_flate::ErrorKind::TooLarge`.
+
+## What happened
+
+The data decompresses to more bytes than the limit passed to the call. Every way to decompress takes a limit, so that a small input that expands to gigabytes (a decompression bomb: deflate can expand about 1000 times) is refused before it fills memory. Decoding stops at the limit; nothing past it is written.
+
+## How to fix it
+
+- If such sizes are expected, raise the limit to the largest you accept.
+- Otherwise refuse the data (HTTP 413): it may be a decompression bomb.
+
+[All error codes](README.md)
+"#),
+    (4204, r#"# GIONG-E4204: the checksum does not match the data
+
+Raised by giong-flate, when decompressing deflate, zlib or gzip data. In code: `giong_flate::ErrorKind::Checksum`.
+
+## What happened
+
+The data decompressed, but the checksum in its trailer disagrees with it: the gzip CRC-32 or length (the length modulo 2^32), or the zlib Adler-32. The bytes were changed after they were compressed, or the trailer belongs to other data.
+
+## How to fix it
+
+- Fetch the data again: it was damaged on the way or on disk.
+- If your own code wrote it, check that the trailer is written after all of the data, from the same checksum.
+
+[All error codes](README.md)
+"#),
+    (4205, r#"# GIONG-E4205: the gzip or zlib header is not valid
+
+Raised by giong-flate, when decompressing deflate, zlib or gzip data. In code: `giong_flate::ErrorKind::Header`.
+
+## What happened
+
+The data does not start with a header of the format it was decoded as. For gzip: the magic bytes `0x1f 0x8b` are missing, the method is not deflate (8), reserved flags are set, the header's CRC-16 does not match, or a name, comment or extra field is longer than 64 KiB. For zlib: the method is not deflate, the window is larger than 32 KiB, the check bits are wrong, or the stream needs a preset dictionary, which giong-flate does not support.
+
+## How to fix it
+
+- Check the encoding: the data may be raw deflate (`giong_flate::inflate`), the other one of zlib and gzip, or not compressed at all.
+- A zlib stream with a preset dictionary needs that dictionary; giong-flate refuses such streams.
+
+[All error codes](README.md)
+"#),
+    (4206, r#"# GIONG-E4206: bytes follow the end of the compressed data
+
+Raised by giong-flate, when decompressing deflate, zlib or gzip data. In code: `giong_flate::ErrorKind::TrailingData`.
+
+## What happened
+
+The compressed stream ended (its last block, and for zlib its trailer) before the input did. The one-call functions require the input to be exactly one stream (for gzip, one or more whole members), so that nothing is silently dropped. Decoding in steps reports how much input it took instead.
+
+## How to fix it
+
+- Pass only the compressed bytes. If the stream is followed by other data on purpose, decode in steps (`Inflate`, `zlib::Decoder`) and read the rest from where `Step::read` says the stream ended.
+- If a peer sent it, the message is malformed: refuse it.
+
+[All error codes](README.md)
+"#),
     (4301, r#"# GIONG-E4301: the text is not valid JSON
 
 Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::Syntax`.

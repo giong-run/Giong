@@ -19,9 +19,6 @@ unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
 [dependencies]
 giong = { path = "..", version = "1.6.8" }
 giong-tls = { path = "../giong-tls", version = "1.6.8" }
-# Wipes the password when it is dropped, and the command that carried it.
-# Already compiled in through rustls.
-zeroize = "1"
 
 [dev-dependencies]
 # Test sockets made by another implementation than giong's.
