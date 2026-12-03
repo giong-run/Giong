@@ -1,0 +1,7 @@
+binary,round,connections,rss_anon_kib_per_conn,vmrss_kib_per_conn,vmrss_after_mib
+main,1,8000,2.95,2.99,27.4
+park,1,8000,1.91,1.93,19.6
+main,2,8000,2.94,2.98,27.5
+park,2,8000,1.86,1.87,19.2
+main,3,8000,2.94,2.98,27.5
+park,3,8000,1.88,1.90,19.3

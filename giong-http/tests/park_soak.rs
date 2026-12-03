@@ -14,9 +14,11 @@
 //! GIONG_SOAK_SECS=7200 cargo test --release -p giong-http --test park_soak -- --ignored --nocapture
 //! ```
 //!
-//! `GIONG_DRIVER=epoll` soaks the epoll driver.
+//! `GIONG_DRIVER=epoll` soaks the epoll driver. `GIONG_SOAK_TLS=1` (with the
+//! `tls` feature) soaks the TLS connections of `Server::serve_tls` instead,
+//! which park too, their record keys given back.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -67,15 +69,69 @@ enum Got {
     Closed,
 }
 
-fn connect(addr: SocketAddr) -> TcpStream {
+fn tcp(addr: SocketAddr) -> TcpStream {
     let s = TcpStream::connect(addr).expect("connect");
     s.set_nodelay(true).unwrap();
     s.set_read_timeout(Some(STALL)).unwrap();
     s
 }
 
+/// A client connection: plain, or TLS when the soak runs `serve_tls`.
+enum Conn {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Where the clients connect, and how.
+#[derive(Clone)]
+struct Target {
+    addr: SocketAddr,
+    #[cfg(feature = "tls")]
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+fn connect(target: &Target) -> Conn {
+    let s = tcp(target.addr);
+    #[cfg(feature = "tls")]
+    if let Some(config) = &target.tls {
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(config.clone(), name).unwrap();
+        return Conn::Tls(Box::new(rustls::StreamOwned::new(conn, s)));
+    }
+    Conn::Plain(s)
+}
+
 /// Reads one answer, or the end of the stream (or a reset) before it.
-fn read_answer(s: &mut TcpStream) -> Got {
+fn read_answer(s: &mut Conn) -> Got {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -105,7 +161,14 @@ fn read_answer(s: &mut TcpStream) -> Got {
                 return Got::Closed;
             }
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => {
+            // A TLS session closed without `close_notify` ends with
+            // `UnexpectedEof`.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+                ) =>
+            {
                 assert!(buf.is_empty(), "reset after part of an answer");
                 return Got::Closed;
             }
@@ -117,11 +180,11 @@ fn read_answer(s: &mut TcpStream) -> Got {
     }
 }
 
-fn client(id: u64, addr: SocketAddr, stop: &AtomicBool, counts: &Counts) {
+fn client(id: u64, target: &Target, stop: &AtomicBool, counts: &Counts) {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (id + 1).wrapping_mul(0x2545_F491_4F6C_DD1D));
     let mut n = 0u64;
     'connections: while !stop.load(Ordering::Relaxed) {
-        let mut s = connect(addr);
+        let mut s = connect(target);
         counts.connects.fetch_add(1, Ordering::Relaxed);
         let mut paused = Duration::ZERO;
         while !stop.load(Ordering::Relaxed) {
@@ -136,11 +199,12 @@ fn client(id: u64, addr: SocketAddr, stop: &AtomicBool, counts: &Counts) {
             let sent = if rng.below(8) == 0 {
                 let cut = request.len() / 2;
                 s.write_all(&request.as_bytes()[..cut]).and_then(|()| {
+                    s.flush()?;
                     std::thread::sleep(Duration::from_millis(30 + rng.below(60)));
                     s.write_all(&request.as_bytes()[cut..])
                 })
             } else {
-                s.write_all(request.as_bytes())
+                s.write_all(request.as_bytes()).and_then(|()| s.flush())
             };
             let got = match sent {
                 Ok(()) => read_answer(&mut s),
@@ -254,30 +318,72 @@ fn parked_connections_soak() {
         .build()
         .unwrap();
     let handle = rt.handle();
+    let tls = std::env::var("GIONG_SOAK_TLS").is_ok_and(|v| v == "1");
+    #[cfg(not(feature = "tls"))]
+    assert!(!tls, "GIONG_SOAK_TLS=1 needs the `tls` feature");
+    #[cfg(feature = "tls")]
+    let (acceptor, client_tls) = if tls {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let acceptor = giong_tls::TlsAcceptor::with_certificates(
+            &giong_tls::Certificates::from_pem(
+                key.cert.pem().as_bytes(),
+                key.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                key.cert.der().to_vec(),
+            ))
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        (Some(acceptor), Some(Arc::new(config)))
+    } else {
+        (None, None)
+    };
     let (tx, rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
         rt.run(move |_| {
             let tx = tx.clone();
+            #[cfg(feature = "tls")]
+            let acceptor = acceptor.clone();
             async move {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 tx.send(listener.local_addr().unwrap()).unwrap();
-                Server::new()
+                let server = Server::new()
                     .park_idle_after(PARK)
                     .idle_timeout(IDLE)
-                    .max_connections(MAX_CONNECTIONS)
-                    .serve(listener, echo)
-                    .await;
+                    .max_connections(MAX_CONNECTIONS);
+                #[cfg(feature = "tls")]
+                if let Some(acceptor) = acceptor {
+                    server.serve_tls(listener, acceptor, echo).await;
+                    return;
+                }
+                server.serve(listener, echo).await;
             }
         })
         .unwrap();
     });
-    let addr = rx.recv().unwrap();
+    let target = Target {
+        addr: rx.recv().unwrap(),
+        #[cfg(feature = "tls")]
+        tls: client_tls,
+    };
     // A first connection, so that what the server opens once (the files it
     // reads free memory from) is open before the count.
     {
-        let mut s = connect(addr);
+        let mut s = connect(&target);
         s.write_all(b"GET /warm HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
             .unwrap();
+        s.flush().unwrap();
         assert!(matches!(read_answer(&mut s), Got::Answer(_)));
         assert!(matches!(read_answer(&mut s), Got::Closed));
     }
@@ -286,8 +392,9 @@ fn parked_connections_soak() {
     let base_fds = open_fds();
     println!("descriptors at the start: {}", fd_list());
     println!(
-        "park soak: {secs} s, driver {}, {CLIENTS} clients, max_connections {MAX_CONNECTIONS}",
-        std::env::var("GIONG_DRIVER").unwrap_or_else(|_| "default".into())
+        "park soak: {secs} s, driver {}, {}, {CLIENTS} clients, max_connections {MAX_CONNECTIONS}",
+        std::env::var("GIONG_DRIVER").unwrap_or_else(|_| "default".into()),
+        if tls { "TLS" } else { "plain TCP" }
     );
 
     let counts = Arc::new(Counts::default());
@@ -303,8 +410,8 @@ fn parked_connections_soak() {
         let stop = Arc::new(AtomicBool::new(false));
         let threads: Vec<_> = (0..CLIENTS as u64)
             .map(|id| {
-                let (stop, counts) = (stop.clone(), counts.clone());
-                std::thread::spawn(move || client(id + rounds * 1000, addr, &stop, &counts))
+                let (stop, counts, target) = (stop.clone(), counts.clone(), target.clone());
+                std::thread::spawn(move || client(id + rounds * 1000, &target, &stop, &counts))
             })
             .collect();
         std::thread::sleep(round.min(deadline.saturating_duration_since(Instant::now())));

@@ -127,7 +127,10 @@ the others are from 0.4's run on the same kind of VM.
   10.8 KiB until rustls' buffered connection, which keeps a 4 KiB receive buffer for the life
   of every connection, was replaced by its unbuffered API in 1.5.2. 8,000 idle connections
   to one worker take 45.7 MiB of resident memory instead of 89.8 (`bench/tls-idle.sh`,
-  [`bench/results/tls-idle/`](../bench/results/tls-idle/README.md)).
+  [`bench/results/tls-idle/`](../bench/results/tls-idle/README.md)). On `main` after
+  1.6.9 (not released yet), an idle HTTPS/1.1 connection parks out of its task with its
+  record keys given back: 1.6 KiB of heap, and 8,000 of them take 19.3 MiB instead of 27.5
+  ([`bench/results/tls-park/`](../bench/results/tls-park/README.md)).
 - **A connection's future keeps across an `.await` only what waiting for the next request
   needs** (1.5.2). rustc gives every local that lives across more than one `.await` its own
   room in every state of the future, waiting included, so the request being answered, the

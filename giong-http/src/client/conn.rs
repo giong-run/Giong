@@ -285,6 +285,14 @@ impl Conn {
         self.stream
     }
 
+    /// The connection has waited in the pool for a while: a TLS one gives
+    /// back its record keys, built again for its next request.
+    pub(crate) fn rest(&self) {
+        if let Stream::Tls(tls) = &self.stream {
+            tls.idle();
+        }
+    }
+
     /// Whether a connection that sat idle can no longer carry a request: the
     /// server closed it, it failed, or the server sent something nobody
     /// asked for. Such bytes (a `408 Request Timeout` sent just before the

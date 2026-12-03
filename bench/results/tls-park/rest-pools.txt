@@ -1,0 +1,17 @@
+# Heap given back per idle pooled TLS connection, bench/instr with the cases of
+# rest_cases.rs.txt added for the run (one worker, local servers: giong-http
+# serve_tls with park_idle_after(0), PostgreSQL 16 with ssl=on, Redis 7.0.15
+# with tls-port; ECDSA P-256 certificate). Each case opens the connections,
+# lets them idle, and reports the drop of the live heap after the pool's sweep
+# (HTTP client: the next request after SWEEP_EVERY; database pools: the reaper,
+# idle_timeout 4 s, so a period of 1 s).
+binary,driver,case,connections,freed_bytes_per_conn
+main 5210914,io_uring,rest-client-https,500,-0.5
+main 5210914,epoll,rest-client-https,500,-0.5
+change,io_uring,rest-client-https,500,1085.3
+change,epoll,rest-client-https,500,1085.3
+main 5210914,io_uring,rest-pg,200,0.0
+change,io_uring,rest-pg,200,1088.0
+change,epoll,rest-pg,200,1088.0
+change,io_uring,rest-redis,200,1088.0
+change,epoll,rest-redis,200,1088.0

@@ -1,0 +1,50 @@
+# scripts/instr.py, 3 rounds, 2000 operations after 500 of warm-up, 2000 idle connections
+# rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
+# valgrind: valgrind-3.22.0
+# kernel: 6.18.44-fc-v1157
+# driver io_uring: io_uring (named by GIONG_DRIVER), using packed-buffers, registered-ring, zero-copy-send, linked-deadlines
+# driver epoll: epoll (named by GIONG_DRIVER)
+# cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+round,driver,case,metric,value
+1,io_uring,http1,instructions,6424.338
+1,io_uring,http1,allocations,0.000
+1,io_uring,https,instructions,23623.535
+1,io_uring,https,allocations,8.035
+1,io_uring,idle-https,heap_bytes,1734.500
+1,io_uring,idle-https,rss_bytes,4143.100
+1,io_uring,idle-https,allocations,125.420
+1,epoll,http1,instructions,7269.293
+1,epoll,http1,allocations,0.000
+1,epoll,https,instructions,24552.852
+1,epoll,https,allocations,8.000
+1,epoll,idle-https,heap_bytes,1788.100
+1,epoll,idle-https,rss_bytes,4026.400
+1,epoll,idle-https,allocations,124.380
+2,io_uring,http1,instructions,6426.886
+2,io_uring,http1,allocations,0.000
+2,io_uring,https,instructions,23623.745
+2,io_uring,https,allocations,8.035
+2,io_uring,idle-https,heap_bytes,1733.100
+2,io_uring,idle-https,rss_bytes,4245.500
+2,io_uring,idle-https,allocations,125.450
+2,epoll,http1,instructions,7268.858
+2,epoll,http1,allocations,0.000
+2,epoll,https,instructions,24556.369
+2,epoll,https,allocations,8.000
+2,epoll,idle-https,heap_bytes,1795.900
+2,epoll,idle-https,rss_bytes,3663.900
+2,epoll,idle-https,allocations,124.260
+3,io_uring,http1,instructions,6426.252
+3,io_uring,http1,allocations,0.000
+3,io_uring,https,instructions,23623.694
+3,io_uring,https,allocations,8.035
+3,io_uring,idle-https,heap_bytes,1733.300
+3,io_uring,idle-https,rss_bytes,4137.000
+3,io_uring,idle-https,allocations,125.410
+3,epoll,http1,instructions,7271.581
+3,epoll,http1,allocations,0.000
+3,epoll,https,instructions,24552.270
+3,epoll,https,allocations,8.000
+3,epoll,idle-https,heap_bytes,1796.100
+3,epoll,idle-https,rss_bytes,3733.500
+3,epoll,idle-https,allocations,124.280

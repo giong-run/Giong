@@ -203,10 +203,12 @@ numbers in scheduling order, so the table grew by different steps from run to ru
 2,211 heap bytes per `idle-http1` connection from the same build, 2026-11-22). For
 `idle-https` the child does each TLS handshake and one keep-alive request with rustls, then
 drops its TLS state and keeps the socket (the server cannot tell; nothing is sent);
-`idle-h2-tls` does the same with ALPN `h2` and the HTTP/2 exchange of `idle-h2` inside TLS. The server counts `idle-https` and `idle-h2-tls` 1.5 s after the last connection opened, when every connection has been idle past `Server::park_idle_after` (1 s) and has given its TLS record keys back; the other cases count after 200 ms. Counted after 200 ms, `idle-https` caught some connections before that and some after, since 2,000 handshakes take longer than a second, and its heap per connection moved by 15% between rounds (2026-12-02). `BENCH_IDLE_SETTLE_MS` sets the wait for every case. Every count
+`idle-h2-tls` does the same with ALPN `h2` and the HTTP/2 exchange of `idle-h2` inside TLS. The server counts `idle-h2-tls` 1.5 s after the last connection opened, when every connection has been idle past `Server::park_idle_after` (1 s) and has given its TLS record keys back, and `idle-https` 2.5 s after, when every connection has parked, its keys given back, and the parked tasks' memory has gone back to the allocator (a second after the last park); the other cases count after 200 ms. Counted after 200 ms, `idle-https` caught some connections before that and some after, since 2,000 handshakes take longer than a second, and its heap per connection moved by 15% between rounds (2026-12-02). `BENCH_IDLE_SETTLE_MS` sets the wait for every case. Every count
 is the server's alone, handshakes included. The child opens its connections 32 at a time, each
 batch once the server has accepted the last (the parent waits with `yield_now`, which allocates
-nothing). `idle-http1` sends no request, so before that nothing made the child wait for the
+nothing): once the server runs a task for each connection of the batch, or, for the cases
+that send a request, once the child says the batch has its answers (an HTTPS connection may
+have parked by then, and has no task). `idle-http1` sends no request, so before that nothing made the child wait for the
 server, and how many connections the server took in one turn depended on the runner's speed;
 the io_uring driver's completion queue and reap buffer grow to the largest such turn, and CI
 read 1,262.3, 1,237.7 or 1,225.4 heap bytes per connection from the same tree, on aws and
