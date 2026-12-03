@@ -1029,13 +1029,13 @@ jobs:
     needs: plan
     if: needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        check: [io_uring, epoll, tsan io_uring, tsan epoll]
+        check: [io_uring, epoll, no-features, coop, basic, sandbox, wake and soak, tsan io_uring, tsan epoll]
     env:
-      ROUNDS: ${{ needs.plan.outputs.rounds }}
+      ROUNDS: 5
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
       GIONG_PGBOUNCER_REQUIRED: 1
@@ -1068,6 +1068,10 @@ jobs:
           case "$CHECK" in
               io_uring) scripts/check.sh test ;;
               epoll) scripts/check.sh epoll ;;
+              no-features|coop|basic|sandbox) scripts/check.sh fallback "$CHECK" ;;
+              "wake and soak")
+                  for i in 1 2 3 4 5; do cargo test --release --quiet -p giong --test wake -- --ignored; done
+                  SOAK_SECS=600 scripts/check.sh soak ;;
               "tsan io_uring") ROUNDS=1 scripts/check.sh tsan ;;
               "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 scripts/check.sh tsan ;;
           esac
