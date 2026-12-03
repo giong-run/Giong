@@ -1,6 +1,6 @@
 [package]
 name = "giong-flate"
-version = "1.6.8"
+version = "1.6.9"
 edition = "2021"
 rust-version = "1.80"
 description = "deflate, zlib and gzip for giong: compression and decompression in safe Rust, in steps or at once, with limits against decompression bombs"
@@ -10,9 +10,6 @@ repository = "https://github.com/giong-run/Giong"
 documentation = "https://docs.rs/giong-flate"
 keywords = ["deflate", "gzip", "zlib", "compression", "inflate"]
 categories = ["compression"]
-# Not on crates.io yet: its first publish is by hand, before giong-http and
-# giong-web move to it from miniz_oxide (docs/RELEASING.md, "Adding a crate").
-publish = false
 
 [dependencies]
 

@@ -4,8 +4,7 @@ JSON for [giong](https://github.com/giong-run/Giong): parsing, writing and a `js
 in safe Rust (`#![forbid(unsafe_code)]`), with no dependencies by default and serde only
 with the `serde` feature.
 
-> **Not on crates.io yet.** It is written to replace serde_json in giong-mcp, giong-cli and
-> giong-web; they move to it in later pull requests, after its first publish.
+It is written to replace serde_json in giong-mcp, giong-cli and giong-web.
 
 ## Use
 

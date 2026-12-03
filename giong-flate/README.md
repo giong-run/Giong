@@ -6,8 +6,7 @@ deflate ([RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)), zlib
 compression and decompression in safe Rust (`#![forbid(unsafe_code)]`), with no
 dependencies.
 
-> **Not on crates.io yet.** It is written to replace miniz_oxide in giong-http and giong-web;
-> they move to it in later pull requests, after its first publish.
+It is written to replace miniz_oxide in giong-http and giong-web.
 
 ## Use
 

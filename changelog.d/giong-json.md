@@ -1,6 +1,6 @@
 ### Added
 
-- **giong-json** (new crate, not on crates.io yet): JSON parsing, writing and a `json!` macro
+- **giong-json** (new crate): JSON parsing, writing and a `json!` macro
   in safe Rust with no dependencies, to replace serde_json in giong-mcp and giong-cli. Strict
   RFC 8259 and I-JSON: repeated keys, lone surrogates and nesting past 128 levels (by
   default) are refused, with coded errors `GIONG-E4301` to `GIONG-E4308` that give the

@@ -205,6 +205,8 @@ const TAKEN: &[&str] = &[
     "giong-grpc-build",
     "giong-compat",
     "giong-quic",
+    "giong-json",
+    "giong-flate",
     "giong-cli",
 ];
 
