@@ -793,6 +793,8 @@ async fn hand_over_to<S: Parkable>(
             }
             drop(slot);
         }
+        let detach_ns = start.elapsed().as_nanos() as u64;
+        let batches = out.len().div_ceil(handoff::BATCH) as u64;
         for batch in out.chunks(handoff::BATCH) {
             handoff::send_batch(&stream, S::KIND, batch).await?;
         }
@@ -801,6 +803,8 @@ async fn hand_over_to<S: Parkable>(
             s.sent += out.len() as u64;
             s.dropped += dropped;
             s.send_ns += ns;
+            s.detach_ns += detach_ns;
+            s.batches += batches;
         });
     }
 }

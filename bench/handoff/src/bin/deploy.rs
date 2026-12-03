@@ -36,6 +36,7 @@ struct Args {
     handoff: bool,
     workers: usize,
     client_workers: usize,
+    park_ms: u64,
     server: PathBuf,
 }
 
@@ -50,6 +51,7 @@ fn args() -> Args {
         handoff: false,
         workers: 2,
         client_workers: 2,
+        park_ms: 1000,
         server: std::env::current_exe().unwrap().with_file_name("server"),
     };
     let mut it = std::env::args().skip(1);
@@ -64,6 +66,7 @@ fn args() -> Args {
             "--workers" => a.workers = v().parse().unwrap(),
             "--client-workers" => a.client_workers = v().parse().unwrap(),
             "--server" => a.server = v().into(),
+            "--park-ms" => a.park_ms = v().parse().unwrap(),
             "--plain" => a.tls = false,
             "--handoff" => a.handoff = true,
             _ => panic!("unknown argument {k}"),
@@ -93,6 +96,7 @@ fn spawn_generation(a: &Args, listen_fd: i32, dir: &std::path::Path) -> Child {
         .arg(&a.server)
         .env("LISTEN_FDS", "1")
         .env("WORKERS", a.workers.to_string())
+        .env("PARK_MS", a.park_ms.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if a.tls {
@@ -134,8 +138,9 @@ async fn one_client(
         Tcp(TcpStream),
     }
     let request = b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n".to_vec();
+    // The first request within 100 ms, then one per period.
     let mut next = Instant::now()
-        + period.mul_f64(rand_frac(
+        + Duration::from_millis(100).mul_f64(rand_frac(
             addr.port() as u64 ^ t0.elapsed().as_nanos() as u64,
         ));
     'outer: while !stop.load(Ordering::Relaxed) {

@@ -130,6 +130,11 @@ pub struct HandoffStats {
     pub send_ns: u64,
     /// Nanoseconds spent rebuilding connections in the new process.
     pub adopt_ns: u64,
+    /// Of `send_ns`: taking connections out of the driver (and the TLS
+    /// state out of the stream).
+    pub detach_ns: u64,
+    /// Batches sent.
+    pub batches: u64,
 }
 
 static STATS: Mutex<HandoffStats> = Mutex::new(HandoffStats {
@@ -139,6 +144,8 @@ static STATS: Mutex<HandoffStats> = Mutex::new(HandoffStats {
     state_bytes: 0,
     send_ns: 0,
     adopt_ns: 0,
+    detach_ns: 0,
+    batches: 0,
 });
 
 /// What this process has handed over and taken up so far. Hidden;

@@ -58,7 +58,7 @@ fn main() {
     .unwrap();
     let s = giong_http::handoff_stats();
     eprintln!(
-        "STATS pid={pid} sent={} dropped={} adopted={} state_bytes={} send_ns={} adopt_ns={}",
-        s.sent, s.dropped, s.adopted, s.state_bytes, s.send_ns, s.adopt_ns
+        "STATS pid={pid} sent={} dropped={} adopted={} state_bytes={} send_ns={} adopt_ns={} detach_ns={} batches={}",
+        s.sent, s.dropped, s.adopted, s.state_bytes, s.send_ns, s.adopt_ns, s.detach_ns, s.batches
     );
 }

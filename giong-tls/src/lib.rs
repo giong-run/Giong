@@ -1465,6 +1465,8 @@ impl TlsStream {
     /// prototype for giong-http's connection hand-over (`unstable-handoff`).
     #[doc(hidden)]
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    // The stream comes back whole on refusal: the caller goes on with it.
+    #[allow(clippy::result_large_err)]
     pub async fn detach(self) -> Result<(std::os::fd::OwnedFd, HandoffState), (Self, io::Error)> {
         let refuse = |why: &str| io::Error::new(io::ErrorKind::WouldBlock, why.to_string());
         let ready = self.sending.get()
