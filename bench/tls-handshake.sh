@@ -15,7 +15,8 @@
 #     (the key exchange still runs: psk_dhe_ke).
 #   * instructions.tsv: instructions per connection, both ends together,
 #     under callgrind: the run of 140 connections minus the run of 40,
-#     over 100. Repeatable to the instruction, so one run each.
+#     over 100. One run each: keys and signatures are random, so a count
+#     repeats to about 0.1%, not to the instruction.
 #   * wall.tsv: microseconds per connection over CONNECTIONS (default 2000)
 #     connections, the rows taken in turn for ROUNDS (default 9) rounds:
 #     median and fastest. On a shared machine only the order of the rows
