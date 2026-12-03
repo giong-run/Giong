@@ -1,0 +1,17 @@
+SHA-256 in 200 resumed handshakes with either key exchange, both ends, under callgrind
+(instructions of ring's sha256_block_data_order_avx, the function callgrind's processor
+makes ring choose; whole runs, the set-up of the benchmark included):
+
+$ GIONG_DRIVER=io_uring valgrind --tool=callgrind --callgrind-out-file=pq.out \
+    bench/tls-handshake/target/release/bench-tls-handshake giong resumed 200
+$ GIONG_DRIVER=io_uring GIONG_TLS_KX=classical valgrind --tool=callgrind \
+    --callgrind-out-file=classical.out \
+    bench/tls-handshake/target/release/bench-tls-handshake giong resumed 200
+$ callgrind_annotate pq.out | grep -E 'PROGRAM TOTALS|sha256-x86_64'
+
+key exchange	all instructions	SHA-256
+X25519MLKEM768	601718120	159773044
+X25519	440012162	111773807
+
+(159773044 - 111773807) / 200 = 239,996 instructions of SHA-256 more per connection,
+of the 808,529 a connection runs more in these two runs.
