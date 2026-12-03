@@ -308,7 +308,24 @@ async fn handler(req: Request) -> Response {
 - [Autobahn TestSuite](https://github.com/crossbario/autobahn-testsuite): every case passes, server and client, with compression `Dedicated` and `Shared` (517 cases each: 514 OK, 3 informational) and `Off` (301 cases, sections 12 and 13 being compression). `giong-http/autobahn/run.sh [mode]` and `run-client.sh [mode]` run it in Docker.
 - A fuzz target for the frame parser (`fuzz/fuzz_targets/websocket.rs`), and 3,000 random frame streams in the tests, fed whole and in random pieces, compressed and not.
 
-<!--WEBSOCKET-PERF-->
+### Performance
+
+Against Bun (uWebSockets underneath), fastwebsockets (on hyper), tokio-tungstenite and Go's gorilla/websocket. All are driven by the same load generator, each server on one pinned core (giong with one worker, Tokio current-thread, `GOMAXPROCS=1`), on a 4-vCPU cloud VM; best of 3 rounds. To reproduce: `bench/websocket.sh`; raw data in `bench/results/websocket/`.
+
+| Case | giong | Best other |
+|---|---|---|
+| Echo, 100 connections × 16 messages of 1 KiB in flight | **883k msg/s** | Bun 731k (fastwebsockets 204k) |
+| Echo, 1 connection, 20 B to 16 KiB | 24k to 30k msg/s, p99 59 to 72 µs | the same within 5% (fastwebsockets, tungstenite, Bun) |
+| Echo, 100 connections, 20 B / 1 KiB / 16 KiB | 236k / 171k / 72k msg/s | Bun 258k, fastwebsockets 226k / 102k |
+| Broadcast to 10,000 subscribers, one message at a time | **206k deliveries/s**, p99 78 ms | Bun 203k, p99 76 ms |
+| Broadcast to 1,000 subscribers, one message at a time | 273k deliveries/s | Bun 328k |
+| Broadcast bursts (16 messages in flight) to 1,000 / 10,000 subscribers | 1.93M / 1.30M deliveries/s | Bun 3.46M / 2.52M (fastwebsockets 0.45M / 0.29M) |
+| Memory per idle connection (10,000 open) | 1.25 KB | Bun 0.99 KB, fastwebsockets 5.8 KB, gorilla 19.6 KB, tungstenite 133 KB |
+
+Losses, as measured:
+- Burst broadcast runs at about half of Bun's rate. Each subscriber that has frames waiting costs giong a writer task and a write submitted to the driver. Bun writes to each socket straight from the publishing call.
+- With 100 busy connections and one message each in flight, fastwebsockets is ahead by 1.3x to 1.4x. A `send` that is not batched waits for its write: one turn of the event loop.
+- An idle connection costs about 260 bytes more than Bun's. Most of that is the handler's own task, which giong-http cannot park the way it parks idle HTTP connections, because the handler owns it.
 
 ## Client
 
