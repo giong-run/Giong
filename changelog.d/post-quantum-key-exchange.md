@@ -12,8 +12,8 @@
   byte (fuzz targets `mlkem_reference` and `key_shares`).
   A new connection costs more: the ClientHello grows by 1,222 bytes and the ServerHello by
   1,088, and client and server together run 32% more instructions for a full handshake
-  (5.26 M against 3.97 M) and 59% more for a resumed one (3.69 M against 2.31 M); measured
-  as time, 413 µs against 328 and 257 µs against 191. tokio-rustls with aws-lc-rs' ML-KEM
+  (5.25 M against 3.97 M) and 59% more for a resumed one (3.68 M against 2.31 M); measured
+  as time, 415 µs against 341 and 291 µs against 211. tokio-rustls with aws-lc-rs' ML-KEM
   runs 17% and 22% fewer instructions than giong for the same handshakes, in the same time
   within noise (`bench/results/tls-handshake`). Requests on an open connection cost what
   they did. `GIONG_TLS_KX=classical` in the environment keeps X25519 first; configurations
