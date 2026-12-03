@@ -11,8 +11,18 @@ publish = false
 [workspace]
 
 [dependencies]
-giong-json = { path = "../../giong-json" }
+giong-json = { path = "../../giong-json", features = ["serde"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# json-benchmark's structs (src/typed.rs) compile their serde impls under
+# `feature = "serde"` and the files under `file-*`.
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+default = ["serde", "file-canada", "file-citm-catalog", "file-twitter"]
+file-canada = []
+file-citm-catalog = []
+file-twitter = []
+lib-rustc-serialize = []
 
 [profile.release]
 opt-level = 3

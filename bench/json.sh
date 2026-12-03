@@ -15,6 +15,9 @@
 #     rounds of RUNS/3 runs (RUNS default 60), the fastest run of each, in
 #     MB/s of the document's text. Before timing, both parse the document
 #     and serde_json reads giong-json's output back as the same document.
+#   * parse-struct and write-struct: the same documents read into and
+#     written from json-benchmark's own typed structs through serde
+#     (giong_json::serde against serde_json), timed the same way.
 #   * heap: bytes held by the parsed value; allocs: allocations made while
 #     parsing it (a counting global allocator over the system one).
 #   * The whole run is repeated ROUNDS times (default 3) into raw.tsv; best.tsv
@@ -37,13 +40,15 @@ REPO=https://github.com/serde-rs/json-benchmark.git
 COMMIT=17b13dd2d7a5e5fdd5594e847077932f955b5e2b
 mkdir -p "$OUT"
 
-if [ ! -f "$DATA/twitter.json" ]; then
-  echo "fetching the documents..." >&2
+if [ ! -f "$DATA/twitter.json" ] || [ ! -f "$DATA/jb-src/copy/twitter.rs" ]; then
+  echo "fetching the documents and the structs they are read into..." >&2
   tmp=$(mktemp -d)
   git clone -q "$REPO" "$tmp/jb"
   git -C "$tmp/jb" checkout -q "$COMMIT"
-  mkdir -p "$DATA"
+  mkdir -p "$DATA/jb-src/copy"
   cp "$tmp"/jb/data/{canada,citm_catalog,twitter}.json "$DATA"
+  cp "$tmp"/jb/src/{enums,canada,color,empty,prim_str}.rs "$DATA/jb-src"
+  cp "$tmp"/jb/src/copy/{mod,citm_catalog,twitter}.rs "$DATA/jb-src/copy"
   rm -rf "$tmp"
 fi
 (cd "$DATA" && sha256sum -c --quiet) <<'SUMS'

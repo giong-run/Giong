@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::shortest;
+
 /// A JSON number.
 ///
 /// Integers that fit in `u64` or `i64` are stored as such. Any other number
@@ -188,7 +190,7 @@ macro_rules! from_signed {
 }
 from_signed!(i8 i16 i32 i64 isize);
 
-const DIGITS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+pub(crate) const DIGITS: &[u8; 200] = b"0001020304050607080910111213141516171819\
 2021222324252627282930313233343536373839\
 4041424344454647484950515253545556575859\
 6061626364656667686970717273747576777879\
@@ -216,28 +218,80 @@ pub(crate) fn write_u64(out: &mut String, mut n: u64) {
     out.push_str(std::str::from_utf8(&buf[at..]).expect("digits"));
 }
 
+/// Writes `n` in decimal into bytes: four digits per division, and 32-bit
+/// arithmetic once the rest fits 32 bits.
+#[cfg(feature = "serde")]
+#[inline]
+pub(crate) fn write_u64_bytes(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    while n > u64::from(u32::MAX) {
+        let rem = (n % 10_000) as usize;
+        n /= 10_000;
+        at -= 4;
+        buf[at..at + 2].copy_from_slice(&DIGITS[rem / 100 * 2..rem / 100 * 2 + 2]);
+        buf[at + 2..at + 4].copy_from_slice(&DIGITS[rem % 100 * 2..rem % 100 * 2 + 2]);
+    }
+    let mut n = n as u32;
+    while n >= 10_000 {
+        let rem = (n % 10_000) as usize;
+        n /= 10_000;
+        at -= 4;
+        buf[at..at + 2].copy_from_slice(&DIGITS[rem / 100 * 2..rem / 100 * 2 + 2]);
+        buf[at + 2..at + 4].copy_from_slice(&DIGITS[rem % 100 * 2..rem % 100 * 2 + 2]);
+    }
+    let mut n = n as usize;
+    if n >= 100 {
+        let d = n % 100 * 2;
+        n /= 100;
+        at -= 2;
+        buf[at..at + 2].copy_from_slice(&DIGITS[d..d + 2]);
+    }
+    if n >= 10 {
+        at -= 2;
+        buf[at..at + 2].copy_from_slice(&DIGITS[n * 2..n * 2 + 2]);
+    } else {
+        at -= 1;
+        buf[at] = b'0' + n as u8;
+    }
+    out.extend_from_slice(&buf[at..]);
+}
+
 /// Writes a finite float in the fewest digits that read back as the same
 /// float, in decimal from 1e-5 up to 1e16 and with an exponent outside that
 /// range (1e+16, 1.5e-7), as serde_json writes them; an integral value keeps a `.0`.
-fn write_f64(out: &mut String, f: f64) {
-    use std::fmt::Write;
-    let a = f.abs();
+pub(crate) fn write_f64(out: &mut String, f: f64) {
+    let mut buf = [0; shortest::MAX_LEN];
+    let n = shortest::format64(f, &mut buf);
+    // ASCII.
+    out.push_str(std::str::from_utf8(&buf[..n]).expect("digits"));
+}
+
+/// [`write_f64`] into bytes.
+#[cfg(feature = "serde")]
+#[inline]
+pub(crate) fn write_f64_bytes(out: &mut Vec<u8>, f: f64) {
+    // Room at the end, written in place, then cut to length: fixed-size
+    // stores, no copy.
     let start = out.len();
-    if a != 0.0 && !(1e-5..1e16).contains(&a) {
-        // `{:e}` is the shortest round-trip form too: 1e300, 1.5e-7. A
-        // positive exponent gets a `+`, as serde_json writes it: 1e+300.
-        let _ = write!(out, "{f:e}");
-        if let Some(e) = out[start..].find('e') {
-            if out.as_bytes()[start + e + 1] != b'-' {
-                out.insert(start + e + 1, '+');
-            }
-        }
-    } else {
-        let _ = write!(out, "{f}");
-        if !out[start..].contains('.') {
-            out.push_str(".0");
-        }
-    }
+    out.resize(start + shortest::MAX_LEN, 0);
+    let room: &mut [u8; shortest::MAX_LEN] = (&mut out[start..]).try_into().expect("room");
+    let n = shortest::format64(f, room);
+    out.truncate(start + n);
+}
+
+/// The same for an `f32`, in the fewest digits that read back as the same
+/// `f32` (`0.1f32` is `0.1`).
+#[cfg(feature = "serde")]
+#[inline]
+pub(crate) fn write_f32_bytes(out: &mut Vec<u8>, f: f32) {
+    // Room at the end, written in place, then cut to length: fixed-size
+    // stores, no copy.
+    let start = out.len();
+    out.resize(start + shortest::MAX_LEN, 0);
+    let room: &mut [u8; shortest::MAX_LEN] = (&mut out[start..]).try_into().expect("room");
+    let n = shortest::format32(f, room);
+    out.truncate(start + n);
 }
 
 #[cfg(test)]

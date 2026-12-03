@@ -10,6 +10,29 @@ use std::time::{Duration, Instant};
 
 /// The system allocator, counting live bytes and allocations.
 struct Counting;
+mod typed;
+
+// serde-rs/json-benchmark's structs, for typed.rs.
+#[macro_use]
+#[path = "../data/jb-src/enums.rs"]
+#[allow(dead_code, clippy::all)]
+mod enums;
+#[path = "../data/jb-src/canada.rs"]
+#[allow(dead_code, clippy::all)]
+mod canada;
+#[path = "../data/jb-src/color.rs"]
+#[allow(dead_code, clippy::all)]
+mod color;
+#[path = "../data/jb-src/copy/mod.rs"]
+#[allow(dead_code, clippy::all)]
+mod copy;
+#[path = "../data/jb-src/empty.rs"]
+#[allow(dead_code, clippy::all)]
+mod empty;
+#[path = "../data/jb-src/prim_str.rs"]
+#[allow(dead_code, clippy::all)]
+mod prim_str;
+
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,6 +79,15 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(30);
+    if std::env::var("PROF").is_ok() {
+        // typed.rs's profiling mode: nothing else runs.
+        for path in std::env::args().skip(1) {
+            let text = std::fs::read_to_string(&path).expect("read the file");
+            let name = path.rsplit('/').next().unwrap().trim_end_matches(".json");
+            typed::bench(name, &text, 0);
+        }
+        return;
+    }
     println!("case\tbytes\top\tgiong_json\tserde_json\tunit\tratio");
     for path in std::env::args().skip(1) {
         let text = std::fs::read_to_string(&path).expect("read the file");
@@ -101,6 +133,7 @@ fn main() {
             mbs(wt),
             mbs(wo) / mbs(wt)
         );
+        typed::bench(&name, &text, runs);
         let r = |a: usize, b: usize| b as f64 / a as f64;
         println!(
             "{name}\t{n}\theap\t{ours_heap}\t{theirs_heap}\tbytes\t{:.2}",

@@ -17,9 +17,9 @@ pub const MAX_DEPTH: usize = 4096;
 /// been used to slip values past checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    max_depth: usize,
-    max_bytes: usize,
-    allow_duplicate_keys: bool,
+    pub(crate) max_depth: usize,
+    pub(crate) max_bytes: usize,
+    pub(crate) allow_duplicate_keys: bool,
 }
 
 impl Default for Options {
@@ -108,16 +108,27 @@ enum Frame {
     Object(usize, String, usize),
 }
 
-struct Parser<'a> {
-    input: &'a [u8],
-    pos: usize,
-    opts: Options,
+/// A number as read: an integer that fits 64 bits, or the text of any
+/// other number.
+pub(crate) enum Num<'a> {
+    Pos(u64),
+    Neg(i64),
+    /// Read as an f64 in the same pass (`scan_number::<true>`).
+    #[cfg_attr(not(feature = "serde"), allow(dead_code))]
+    Float(f64),
+    Text(&'a str),
+}
+
+pub(crate) struct Parser<'a> {
+    pub(crate) input: &'a [u8],
+    pub(crate) pos: usize,
+    pub(crate) opts: Options,
     /// The input as `&str` when it is known to be UTF-8.
     text: Option<&'a str>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(input: &'a [u8], opts: Options, text: Option<&'a str>) -> Parser<'a> {
+    pub(crate) fn new(input: &'a [u8], opts: Options, text: Option<&'a str>) -> Parser<'a> {
         Parser {
             input,
             pos: 0,
@@ -126,22 +137,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn err(&self, kind: ErrorKind, detail: &'static str) -> Error {
+    pub(crate) fn err(&self, kind: ErrorKind, detail: &'static str) -> Error {
         Error::at(kind, detail, self.input, self.pos)
     }
 
-    fn err_at(&self, kind: ErrorKind, detail: &'static str, at: usize) -> Error {
+    pub(crate) fn err_at(&self, kind: ErrorKind, detail: &'static str, at: usize) -> Error {
         Error::at(kind, detail, self.input, at)
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.input.get(self.pos).copied()
     }
 
-    fn skip_ws(&mut self) {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
-            self.pos += 1;
+    #[inline]
+    pub(crate) fn skip_ws(&mut self) {
+        let input = self.input;
+        let mut pos = self.pos;
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = input.get(pos) {
+            pos += 1;
+            // Indentation: eight spaces at a time.
+            while let Some(chunk) = input.get(pos..pos + 8) {
+                if chunk != b"        " {
+                    break;
+                }
+                pos += 8;
+            }
         }
+        self.pos = pos;
     }
 
     fn document(mut self) -> Result<Value, Error> {
@@ -190,47 +212,14 @@ impl<'a> Parser<'a> {
                 Some(b'f') => self.word(b"false", Value::Bool(false))?,
                 Some(b'n') => self.word(b"null", Value::Null)?,
                 Some(b'-' | b'0'..=b'9') => Value::Number(self.number()?),
-                Some(b'+' | b'.') => {
-                    return Err(self.err(ErrorKind::Number, "a number starts with `-` or a digit"));
-                }
-                Some(b'N' | b'I') => {
-                    return Err(
-                        self.err(ErrorKind::Number, "NaN and Infinity are not JSON numbers")
-                    );
-                }
-                Some(b']' | b'}') if self.after_comma() => {
-                    return Err(self.err(ErrorKind::Syntax, "a comma is followed by no item"));
-                }
-                Some(b'\'') => {
-                    return Err(
-                        self.err(ErrorKind::Syntax, "strings take double quotes, not single")
-                    );
-                }
-                Some(b'/') => return Err(self.err(ErrorKind::Syntax, "JSON has no comments")),
-                Some(_) => return Err(self.err(ErrorKind::Syntax, "expected a value")),
-                None => {
-                    return Err(self.err(
-                        ErrorKind::Truncated,
-                        if stack.is_empty() && self.input.iter().all(u8::is_ascii_whitespace) {
-                            "there is no value"
-                        } else {
-                            "expected a value"
-                        },
-                    ));
-                }
+                _ => return Err(self.not_a_value(stack.is_empty())),
             };
             // `v` is complete: give it to the array or object it is in,
             // closing those that end with it.
             loop {
                 match stack.last_mut() {
                     None => {
-                        self.skip_ws();
-                        if self.pos != self.input.len() {
-                            if let Some(b"//" | b"/*") = self.input.get(self.pos..self.pos + 2) {
-                                return Err(self.err(ErrorKind::Syntax, "JSON has no comments"));
-                            }
-                            return Err(self.err(ErrorKind::TrailingData, "text follows the value"));
-                        }
+                        self.end()?;
                         return Ok(v);
                     }
                     Some(&mut Frame::Array(start)) => {
@@ -330,6 +319,44 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The error for what is at `pos`, which does not start a value;
+    /// `top`: the value is the document's, not an item or a member.
+    #[cold]
+    pub(crate) fn not_a_value(&self, top: bool) -> Error {
+        match self.peek() {
+            Some(b'+' | b'.') => self.err(ErrorKind::Number, "a number starts with `-` or a digit"),
+            Some(b'N' | b'I') => {
+                self.err(ErrorKind::Number, "NaN and Infinity are not JSON numbers")
+            }
+            Some(b']' | b'}') if self.after_comma() => {
+                self.err(ErrorKind::Syntax, "a comma is followed by no item")
+            }
+            Some(b'\'') => self.err(ErrorKind::Syntax, "strings take double quotes, not single"),
+            Some(b'/') => self.err(ErrorKind::Syntax, "JSON has no comments"),
+            Some(_) => self.err(ErrorKind::Syntax, "expected a value"),
+            None => self.err(
+                ErrorKind::Truncated,
+                if top && self.input.iter().all(u8::is_ascii_whitespace) {
+                    "there is no value"
+                } else {
+                    "expected a value"
+                },
+            ),
+        }
+    }
+
+    /// Checks that only white space follows the document's value.
+    pub(crate) fn end(&mut self) -> Result<(), Error> {
+        self.skip_ws();
+        if self.pos != self.input.len() {
+            if let Some(b"//" | b"/*") = self.input.get(self.pos..self.pos + 2) {
+                return Err(self.err(ErrorKind::Syntax, "JSON has no comments"));
+            }
+            return Err(self.err(ErrorKind::TrailingData, "text follows the value"));
+        }
+        Ok(())
+    }
+
     /// Whether the last byte before `pos` that is not white space is a
     /// comma.
     fn after_comma(&self) -> bool {
@@ -341,7 +368,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Checks that one more level of nesting is allowed.
-    fn deeper(&self, depth: usize) -> Result<(), Error> {
+    pub(crate) fn deeper(&self, depth: usize) -> Result<(), Error> {
         if depth >= self.opts.max_depth {
             return Err(self.err(
                 ErrorKind::TooDeep,
@@ -354,30 +381,45 @@ impl<'a> Parser<'a> {
     /// A key and its colon; the key's offset.
     fn key(&mut self) -> Result<(String, usize), Error> {
         let at = self.pos;
-        match self.peek() {
-            Some(b'"') => {}
-            Some(b'}') => return Err(self.err(ErrorKind::Syntax, "a comma is followed by no key")),
-            Some(b'\'') => {
-                return Err(self.err(ErrorKind::Syntax, "keys take double quotes, not single"));
-            }
-            None => return Err(self.err(ErrorKind::Truncated, "an object is not closed")),
-            Some(_) => return Err(self.err(ErrorKind::Syntax, "expected a key in double quotes")),
-        }
+        self.key_start()?;
         let key = self.string()?;
+        self.colon()?;
+        Ok((key, at))
+    }
+
+    /// Checks that a key starts at `pos`.
+    pub(crate) fn key_start(&self) -> Result<(), Error> {
+        match self.peek() {
+            Some(b'"') => Ok(()),
+            Some(b'}') => Err(self.err(ErrorKind::Syntax, "a comma is followed by no key")),
+            Some(b'\'') => Err(self.err(ErrorKind::Syntax, "keys take double quotes, not single")),
+            None => Err(self.err(ErrorKind::Truncated, "an object is not closed")),
+            Some(_) => Err(self.err(ErrorKind::Syntax, "expected a key in double quotes")),
+        }
+    }
+
+    /// The colon after a key, and the white space around it.
+    pub(crate) fn colon(&mut self) -> Result<(), Error> {
         self.skip_ws();
         match self.peek() {
             Some(b':') => self.pos += 1,
             None => return Err(self.err(ErrorKind::Truncated, "an object is not closed")),
             Some(_) => return Err(self.err(ErrorKind::Syntax, "expected `:` after a key")),
         }
-        Ok((key, at))
+        Ok(())
     }
 
     fn word(&mut self, word: &'static [u8], v: Value) -> Result<Value, Error> {
+        self.literal(word)?;
+        Ok(v)
+    }
+
+    /// `true`, `false` or `null`, whose first letter is at `pos`.
+    pub(crate) fn literal(&mut self, word: &'static [u8]) -> Result<(), Error> {
         let rest = &self.input[self.pos..];
         if rest.starts_with(word) {
             self.pos += word.len();
-            return Ok(v);
+            return Ok(());
         }
         if word.starts_with(rest) {
             self.pos = self.input.len();
@@ -397,7 +439,81 @@ impl<'a> Parser<'a> {
         self.pos - start
     }
 
+    /// The digits after a number's `.`, as [`digits`](Self::digits), also
+    /// adding them to `man` while it has room for 19 significant digits
+    /// (each one lowering `exp10`); a nonzero digit past those sets
+    /// `inexact`. Eight digits at a time while they fit.
+    #[cfg(feature = "serde")]
+    fn fraction(
+        &mut self,
+        man: &mut u64,
+        taken: &mut u32,
+        exp10: &mut i32,
+        inexact: &mut bool,
+    ) -> usize {
+        let input = self.input;
+        let start = self.pos;
+        let mut pos = start;
+        while *taken <= 11 {
+            let Some(chunk) = input.get(pos..pos + 8) else {
+                break;
+            };
+            let v = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+            // Every byte 0x30..=0x39.
+            if (v & 0xf0f0_f0f0_f0f0_f0f0)
+                | (((v.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0) >> 4)
+                != 0x3333_3333_3333_3333
+            {
+                break;
+            }
+            *man = *man * 100_000_000 + eight_digits(v);
+            if *man != 0 {
+                *taken += 8;
+            }
+            *exp10 -= 8;
+            pos += 8;
+        }
+        while let Some(&d @ b'0'..=b'9') = input.get(pos) {
+            if *taken < 19 {
+                *man = *man * 10 + u64::from(d - b'0');
+                *exp10 -= 1;
+                if *man != 0 {
+                    *taken += 1;
+                }
+            } else if d != b'0' {
+                *inexact = true;
+            }
+            pos += 1;
+        }
+        self.pos = pos;
+        pos - start
+    }
+
+    #[cfg(not(feature = "serde"))]
+    fn fraction(&mut self, _: &mut u64, _: &mut u32, _: &mut i32, _: &mut bool) -> usize {
+        self.digits()
+    }
+
     fn number(&mut self) -> Result<Number, Error> {
+        Ok(Number(match self.number_raw()? {
+            Num::Pos(n) => N::Pos(n),
+            Num::Neg(n) => N::Neg(n),
+            Num::Float(f) => N::Float(f),
+            Num::Text(t) => N::text(t),
+        }))
+    }
+
+    /// A number, whose first character (`-` or a digit) is at `pos`.
+    pub(crate) fn number_raw(&mut self) -> Result<Num<'a>, Error> {
+        self.scan_number::<false>()
+    }
+
+    /// [`number_raw`](Self::number_raw), and with `FLOAT` a number that is
+    /// not a 64-bit integer is read as an f64 in the same pass where it
+    /// can be ([`Num::Float`]); otherwise, and always without `FLOAT`, it
+    /// is kept as text.
+    #[inline]
+    pub(crate) fn scan_number<const FLOAT: bool>(&mut self) -> Result<Num<'a>, Error> {
         let start = self.pos;
         let neg = self.peek() == Some(b'-');
         if neg {
@@ -406,6 +522,7 @@ impl<'a> Parser<'a> {
         // The integer part.
         let mut magnitude: u64 = 0;
         let mut fits = true;
+        let integer_start = self.pos;
         match self.peek() {
             Some(b'0') => {
                 self.pos += 1;
@@ -426,11 +543,26 @@ impl<'a> Parser<'a> {
             None => return Err(self.err(ErrorKind::Truncated, "the text ends inside a number")),
             Some(_) => return Err(self.err(ErrorKind::Number, "expected a digit after `-`")),
         }
+        // For FLOAT: the significant digits so far (up to 19) as an
+        // integer, the power of ten that scales it, and whether a nonzero
+        // digit was dropped.
+        let mut taken = (self.pos - integer_start) as u32;
+        let mut inexact = !fits || taken > 19;
+        let mut man = magnitude;
+        let mut exp10 = 0i32;
+        if magnitude == 0 {
+            taken = 0;
+        }
         let mut integer = true;
         if self.peek() == Some(b'.') {
             integer = false;
             self.pos += 1;
-            if self.digits() == 0 {
+            let count = if FLOAT && !inexact {
+                self.fraction(&mut man, &mut taken, &mut exp10, &mut inexact)
+            } else {
+                self.digits()
+            };
+            if count == 0 {
                 return Err(match self.peek() {
                     None => self.err(ErrorKind::Truncated, "the text ends inside a number"),
                     Some(_) => self.err(ErrorKind::Number, "expected a digit after `.`"),
@@ -440,35 +572,63 @@ impl<'a> Parser<'a> {
         if let Some(b'e' | b'E') = self.peek() {
             integer = false;
             self.pos += 1;
+            let negative = self.peek() == Some(b'-');
             if let Some(b'+' | b'-') = self.peek() {
                 self.pos += 1;
             }
-            if self.digits() == 0 {
+            let start = self.pos;
+            let mut e = 0i32;
+            while let Some(d @ b'0'..=b'9') = self.peek() {
+                // Far past any float's range is as good as further.
+                e = (e * 10 + i32::from(d - b'0')).min(100_000);
+                self.pos += 1;
+            }
+            if self.pos == start {
                 return Err(match self.peek() {
                     None => self.err(ErrorKind::Truncated, "the text ends inside a number"),
                     Some(_) => self.err(ErrorKind::Number, "expected a digit in the exponent"),
                 });
             }
+            exp10 += if negative { -e } else { e };
         }
         if integer && fits {
             if !neg {
-                return Ok(Number(N::Pos(magnitude)));
+                return Ok(Num::Pos(magnitude));
             }
             if magnitude != 0 && magnitude <= 1 << 63 {
-                return Ok(Number(N::Neg((magnitude as i64).wrapping_neg())));
+                return Ok(Num::Neg((magnitude as i64).wrapping_neg()));
+            }
+        }
+        #[cfg(not(feature = "serde"))]
+        let _ = (man, exp10, inexact);
+        #[cfg(feature = "serde")]
+        if FLOAT && !inexact {
+            if let Some(f) = crate::read_float::decimal_to_f64(man, exp10) {
+                return Ok(Num::Float(if neg { -f } else { f }));
             }
         }
         // Everything else (fractions, exponents, -0, integers past 64 bits)
         // is kept as written; it is ASCII.
-        let text = std::str::from_utf8(&self.input[start..self.pos]).expect("ASCII");
-        Ok(Number(N::text(text)))
+        let text = &self.input[start..self.pos];
+        Ok(Num::Text(std::str::from_utf8(text).expect("ASCII")))
     }
 
     /// A string; `pos` is at its opening quote.
     fn string(&mut self) -> Result<String, Error> {
+        let mut out = String::new();
+        Ok(match self.string_parts(&mut out)? {
+            Some(s) => s.to_owned(),
+            None => out,
+        })
+    }
+
+    /// A string; `pos` is at its opening quote. A string with no escapes
+    /// is given as a slice of the input; one with escapes is decoded
+    /// into `out` (cleared first), and `None` is given.
+    pub(crate) fn string_parts(&mut self, out: &mut String) -> Result<Option<&'a str>, Error> {
         self.pos += 1;
         let mut start = self.pos;
-        let mut out: Option<String> = None;
+        let mut escaped = false;
         loop {
             self.scan();
             let run = &self.input[start..self.pos];
@@ -476,21 +636,26 @@ impl<'a> Parser<'a> {
                 Some(b'"') => {
                     let s = self.text(run, start)?;
                     self.pos += 1;
-                    return Ok(match out {
-                        None => s.to_owned(),
-                        Some(mut o) => {
-                            o.push_str(s);
-                            o
-                        }
-                    });
+                    if !escaped {
+                        return Ok(Some(s));
+                    }
+                    out.push_str(s);
+                    return Ok(None);
                 }
                 Some(b'\\') => {
                     let s = self.text(run, start)?;
-                    let o = out.get_or_insert_with(|| String::with_capacity(run.len() + 16));
-                    o.push_str(s);
-                    let c = self.escape()?;
-                    let o = out.as_mut().expect("just set");
-                    o.push(c);
+                    if !escaped {
+                        escaped = true;
+                        out.clear();
+                        out.reserve(run.len() + 16);
+                    }
+                    out.push_str(s);
+                    out.push(self.escape()?);
+                    // Escapes often come in runs (\u3042\u3044): the next
+                    // one directly, without looking for the end of a run.
+                    while self.peek() == Some(b'\\') {
+                        out.push(self.escape()?);
+                    }
                     start = self.pos;
                 }
                 Some(b) => {
@@ -598,6 +763,15 @@ impl<'a> Parser<'a> {
     }
 
     fn hex4(&mut self) -> Result<u32, Error> {
+        // Four digits by table; anything else goes the slow way, which
+        // names the error.
+        if let Some(&[a, b, c, d]) = self.input.get(self.pos..self.pos + 4) {
+            let v = [a, b, c, d].map(|x| HEX[usize::from(x)]);
+            if v.iter().all(|&x| x >= 0) {
+                self.pos += 4;
+                return Ok(v.iter().fold(0, |n, &x| n << 4 | x as u32));
+            }
+        }
         let mut n = 0;
         for _ in 0..4 {
             let d = match self.peek() {
@@ -614,6 +788,35 @@ impl<'a> Parser<'a> {
         }
         Ok(n)
     }
+}
+
+/// Each byte's value as a hexadecimal digit, or -1.
+const HEX: [i8; 256] = {
+    let mut table = [-1i8; 256];
+    let mut i = 0;
+    while i < 10 {
+        table[b'0' as usize + i] = i as i8;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 6 {
+        table[b'a' as usize + i] = 10 + i as i8;
+        table[b'A' as usize + i] = 10 + i as i8;
+        i += 1;
+    }
+    table
+};
+
+/// The value of eight ASCII digits loaded little-endian (first digit in
+/// the lowest byte).
+#[cfg(feature = "serde")]
+#[inline]
+fn eight_digits(v: u64) -> u64 {
+    let v = v - 0x3030_3030_3030_3030;
+    let v = v * 10 + (v >> 8);
+    ((v & 0x0000_00ff_0000_00ff).wrapping_mul(100 + (1_000_000 << 32))
+        + ((v >> 16) & 0x0000_00ff_0000_00ff).wrapping_mul(1 + (10_000 << 32)))
+        >> 32
 }
 
 #[cfg(test)]

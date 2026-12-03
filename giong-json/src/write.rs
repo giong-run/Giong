@@ -54,8 +54,22 @@ pub(crate) fn next_special(bytes: &[u8], mut at: usize) -> usize {
 }
 
 /// Writes `s` as a JSON string, quotes included.
+#[inline]
 pub(crate) fn write_str(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
+    // Most strings are short (keys, names, ids) and need no escape: one
+    // table check per byte and one copy.
+    if s.len() <= 24 && s.bytes().all(|b| ESCAPE[b as usize] == 0) {
+        out.push_str(s);
+    } else {
+        write_escaped(out, s);
+    }
+    out.push('"');
+}
+
+/// Writes `s` escaped, without quotes.
+pub(crate) fn write_escaped(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
     let mut start = 0;
     loop {
@@ -76,7 +90,46 @@ pub(crate) fn write_str(out: &mut String, s: &str) {
         }
         start = i + 1;
     }
-    out.push('"');
+}
+
+#[cfg(feature = "serde")]
+/// Writes `s` as a JSON string, quotes included, into bytes.
+#[inline]
+pub(crate) fn write_str_bytes(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    if s.len() <= 24 && bytes.iter().all(|&b| ESCAPE[b as usize] == 0) {
+        out.extend_from_slice(bytes);
+    } else {
+        write_escaped_bytes(out, bytes);
+    }
+    out.push(b'"');
+}
+
+/// Writes the bytes of a `str` escaped, without quotes.
+#[cfg(feature = "serde")]
+pub(crate) fn write_escaped_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0;
+    loop {
+        let i = next_special(bytes, start);
+        out.extend_from_slice(&bytes[start..i]);
+        let Some(&b) = bytes.get(i) else { break };
+        let e = ESCAPE[b as usize];
+        if e == b'u' {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 0xf) as usize],
+            ]);
+        } else {
+            out.extend_from_slice(&[b'\\', e]);
+        }
+        start = i + 1;
+    }
 }
 
 /// The length of `s` written as a JSON string, quotes included.
