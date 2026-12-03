@@ -11,7 +11,7 @@ here, compared with Restate and DBOS on the same machine? The answer, with raw d
 [`bench/durable/`](../bench/durable/README.md).
 
 ```rust
-use giong_durable::{Durable, Journal, Run, Error};
+use giong_durable::{file::FileJournal, Durable, Journal, Run, Error};
 
 async fn checkout(run: &mut Run<impl Journal>) -> Result<u64, Error> {
     let order: u64 = run.input()?;
@@ -23,7 +23,7 @@ async fn checkout(run: &mut Run<impl Journal>) -> Result<u64, Error> {
 }
 
 // One per worker:
-let durable = Durable::new(SqliteJournal::open(format!("data/journal-{worker}.db"))?);
+let durable = Durable::new(FileJournal::open(format!("data/journal-{worker}.log"))?);
 let mut run = durable.start(order_id, &order_id).await?;
 let out = checkout(&mut run).await?;
 run.finish(out).await?;
@@ -38,6 +38,7 @@ for mut run in durable.recover().await? {
 
 | Journal | Feature | How a record becomes durable |
 |---|---|---|
+| `file::FileJournal` | | giong's own: one append-only log file per worker, written through giong's file I/O (io_uring on Linux), no database and no blocking threads. The appends of one worker turn share one write and one `fdatasync`; records carry a CRC-32C, and a batch a crash tore is cut off on open. |
 | `sqlite::SqliteJournal` | `sqlite` | One SQLite file per worker, WAL, `synchronous = FULL`. The appends of one worker turn share one transaction (one fsync), run on giong's blocking lane. |
 | `postgres::PgJournal` | `postgres` | The same group commit as one multi-row `INSERT` into `giong_durable_journal`. |
 | `Run::tx_step` on `PgJournal` | `postgres` | The record is inserted **inside the step's own transaction**: the step's writes and its record commit together, so the step never runs twice and never half-happens. |
@@ -141,9 +142,37 @@ durable.send(order_id, "approval", &true, Some(&webhook_delivery_id)).await?;
   2-6% on plain steps at conc 8 and 64 (4-vCPU VM, `bench/durable/README.md`): finishes
   are notified a batch per worker turn, because notifying inside each finishing
   transaction cost 45% at conc 64 (PostgreSQL serializes notifying commits).
-- Messages live in the journal's database (`messages` in the SQLite file,
+- Messages live in the journal (records in the log file, `messages` in the SQLite file,
   `giong_durable_messages` in PostgreSQL) and are deleted with their workflow by
   `compact` and `forget`.
+
+## The file journal
+
+`FileJournal` needs no database and no dependency beyond giong. Its format, recovery and
+limits:
+
+- The file starts with `GIONGJL1`; each record is framed with its length and a CRC-32C.
+  One batch (the appends of one worker turn) is one write and one `fdatasync`, and the next
+  batch is written only after that, so a crash can tear only the last batch. On open the
+  log is read up to the first record that is cut short or fails its CRC; anything after it
+  is zeroed (`cut_on_open` says how many bytes). Every acknowledged record survives.
+- The file is grown with zeros a few MiB ahead of the log, so that each `fdatasync`
+  flushes data blocks only, with no file size or extent change to journal.
+- The index of live records is in memory (about 40 bytes per entry and per message, plus
+  topics and keys); the values stay in the file and are read when asked for. `compact` and
+  `forget` append delete records, and once dead bytes outweigh live ones (and pass 1 MiB)
+  the log is rewritten with only its live records into `<path>.new`, made durable and
+  renamed over the old file.
+- One journal per file: opening takes an exclusive lock on `<path>.lock` (Unix), and a
+  second open fails.
+- Damage in the middle of the file (as opposed to a torn tail) also stops the read there:
+  no record is misread, but the records after the damage are not recovered.
+
+Against the SQLite journal on the same disk, 5-step workflows with plain steps on one
+worker (`bench/durable-journal.sh`, medians of 3 rounds in
+`bench/results/durable-journal`): 1.09x the workflows per second at conc 1, 1.19x at
+conc 8 and 1.39x at conc 64, with 10%, 20% and 36% less CPU per workflow and a lower
+p99 at every concurrency.
 
 ## Retention
 
@@ -197,9 +226,9 @@ clock (`at`, milliseconds) and indexes finish records by it.
   yet: both count as `unrecorded`. Version 0's branch can go once every workflow it counts
   was started by the new code.
 - Deadlines follow the wall clock: setting it back lengthens every wait by as much.
-- A message is stored in the journal it is sent through. With SQLite (one file per worker),
+- A message is stored in the journal it is sent through. With a log file or SQLite (one file per worker),
   send through the worker that runs the receiving workflow; with PostgreSQL, any worker.
-- Without the `listen` feature (and always with SQLite), messages and finished children
+- Without the `listen` feature (and always with a log file or SQLite), messages and finished children
   from other processes are found at the waiting workflow's next poll, not at once.
 - Steps are explicit: `run.step`, `run.tx_step`, `run.http`. There is no journaling below
   the step level, for the reason given under "Why requests".

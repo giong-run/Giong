@@ -12,14 +12,21 @@ use std::future::{poll_fn, Future};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use crate::{Entry, Error};
+use crate::Error;
 
 /// Where a batch goes.
 pub(crate) trait Backend: 'static {
-    /// Makes every entry durable, in one commit, and says for each whether
+    /// What a batch holds: journal entries, or for the file journal any of
+    /// its records.
+    type Item: 'static;
+
+    /// Makes every item durable, in one commit, and says for each whether
     /// it was written (`false`: the journal already held an entry at its
     /// place, which is left as it was).
-    fn commit(&self, batch: &[Entry]) -> impl Future<Output = Result<Vec<bool>, Error>>;
+    fn commit(&self, batch: &[Self::Item]) -> impl Future<Output = Result<Vec<bool>, Error>>;
+
+    /// The error for an item that was not written.
+    fn refused(item: &Self::Item) -> Error;
 }
 
 /// Counters, for the benchmarks.
@@ -39,16 +46,16 @@ struct Slot {
     waker: Option<Waker>,
 }
 
-struct State {
-    pending: Vec<Entry>,
+struct State<T> {
+    pending: Vec<T>,
     slots: Vec<Rc<RefCell<Slot>>>,
     flushing: bool,
     stats: GroupStats,
 }
 
-pub(crate) struct GroupCommit<B> {
+pub(crate) struct GroupCommit<B: Backend> {
     backend: B,
-    state: RefCell<State>,
+    state: RefCell<State<B::Item>>,
 }
 
 impl<B: Backend> GroupCommit<B> {
@@ -73,7 +80,7 @@ impl<B: Backend> GroupCommit<B> {
     }
 
     /// Adds `entry` to the current batch and waits until it is durable.
-    pub(crate) async fn append(self: &Rc<Self>, entry: Entry) -> Result<(), Error> {
+    pub(crate) async fn append(self: &Rc<Self>, entry: B::Item) -> Result<(), Error> {
         let slot = Rc::new(RefCell::new(Slot::default()));
         {
             let mut st = self.state.borrow_mut();
@@ -120,7 +127,7 @@ async fn flush<B: Backend>(gc: Rc<GroupCommit<B>>) {
             let mut s = slot.borrow_mut();
             s.result = Some(match &result {
                 Ok(written) if written.get(i) == Some(&true) => Ok(()),
-                Ok(_) => Err(Error::duplicate(&batch[i])),
+                Ok(_) => Err(B::refused(&batch[i])),
                 Err(e) => Err(e.clone()),
             });
             if let Some(w) = s.waker.take() {

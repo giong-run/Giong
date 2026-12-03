@@ -19,6 +19,10 @@
 //! ```
 //!
 //! Journals:
+//! - [`file::FileJournal`]: giong's own, one append-only log file per
+//!   worker, written through giong's file I/O (io_uring on Linux) with no
+//!   database and no blocking threads; the appends of one worker turn share
+//!   one write and one `fdatasync`.
 //! - [`sqlite::SqliteJournal`] (feature `sqlite`): one SQLite file in WAL mode
 //!   per worker; the appends of one worker turn share one commit (one fsync).
 //! - [`postgres::PgJournal`] (feature `postgres`): the same group commit into
@@ -40,8 +44,7 @@
 #![warn(missing_docs)]
 
 pub mod error;
-// Only the journals with a database behind them group their commits.
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
+pub mod file;
 mod group;
 mod value;
 mod wait;

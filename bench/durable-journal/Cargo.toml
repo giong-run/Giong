@@ -1,0 +1,16 @@
+# The file journal against the SQLite journal, plain steps, one worker. Run
+# with ../durable-journal.sh, which writes bench/results/durable-journal.
+[package]
+name = "durable-journal-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+giong = { path = "../.." }
+giong-durable = { path = "../../giong-durable", features = ["sqlite"] }
+
+[profile.release]
+debug = 1

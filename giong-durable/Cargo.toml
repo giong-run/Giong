@@ -32,6 +32,10 @@ giong-http = { path = "../giong-http", features = ["client"], optional = true }
 giong-postgres = { path = "../giong-postgres", optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# `flock`, so that one journal file has one writer.
+libc = "0.2.172"
+
 [dev-dependencies]
-libc = "0.2"
+libc = "0.2.172"
 tempfile = "3"
