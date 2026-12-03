@@ -1046,16 +1046,19 @@ jobs:
           toolchain: ${{ startsWith(matrix.check, 'tsan') && 'nightly' || env.RUST_STABLE }}
           components: ${{ startsWith(matrix.check, 'tsan') && 'rust-src' || '' }}
       - run: uname -a && nproc && lscpu | head -20
-      # The arm64 image ships no PostgreSQL or MySQL server, unlike the x86_64
-      # one: Ubuntu's, from the cache of .deb files, as Redis and PgBouncer
-      # in `test`. The tests start their own servers.
-      - name: "net: install the servers, load tls"
+      # As in `test`: Redis and PgBouncer from the cache of .deb files, the
+      # image's own PostgreSQL 16 and MySQL 8.0 (the arm64 image ships them
+      # too), the kernel's tls module.
+      - name: "net: install redis-server and pgbouncer, load tls"
         uses: ./.github/actions/apt-install
         with:
-          packages: redis-server pgbouncer postgresql-16 mysql-server-8.0
-          stop-services: redis-server pgbouncer postgresql mysql
+          packages: redis-server pgbouncer
+          stop-services: redis-server pgbouncer
           modules: tls
-      - run: sysctl vm.mmap_rnd_bits; dpkg -l | grep -E 'postgres|mysql' || true; ls /usr/lib/postgresql || true
+      # ThreadSanitizer cannot map its shadow memory with the runner's default
+      # address-space randomisation.
+      - if: startsWith(matrix.check, 'tsan')
+        run: sudo sysctl vm.mmap_rnd_bits; sudo sysctl vm.mmap_rnd_bits=28
       # The locked-memory limit is lifted as in the test job.
       - name: Tests (${{ matrix.check }})
         env:
