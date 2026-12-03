@@ -28,7 +28,7 @@ impl Client {
     /// and with its TLS settings, connect timeout and head size limit.
     ///
     /// ```no_run
-    /// # async fn f() -> Result<(), giong_http::client::Error> {
+    /// # async fn f() -> Result<(), Box<dyn std::error::Error>> {
     /// use giong_http::client::Client;
     ///
     /// let client = Client::new();
