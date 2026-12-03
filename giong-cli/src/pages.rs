@@ -3290,6 +3290,151 @@ The compressed stream ended (its last block, and for zlib its trailer) before th
 
 [All error codes](README.md)
 "#),
+    (4301, r#"# GIONG-E4301: the text is not valid JSON
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::Syntax`.
+
+## What happened
+
+A character appears where JSON does not allow it. The error's detail says which rule was broken, and the line, column and byte say where: a comma followed by no item (`[1,]`, `{"a": 1,}`), a key that is not in double quotes, a missing `:` or `,`, a single-quoted string, a comment (`//` or `/* */`), or a word other than `true`, `false` and `null` (`True`, `None`, `undefined`).
+
+giong-json reads JSON strictly as RFC 8259 defines it, with no extensions: what one parser accepts loosely another reads differently, and that gap is where request smuggling and injection live. A UTF-8 byte order mark at the start is refused too.
+
+## How to fix it
+
+- If your own code writes the document, write it with a JSON writer (`giong_json::to_string`, `json!`) instead of by hand or with string formatting.
+- If it is a configuration file written by people, remove the comments and trailing commas, or keep that file in a format that allows them.
+- If a peer sent it, refuse the request (HTTP 400) and return the error's detail, which says where the text breaks.
+
+[All error codes](README.md)
+"#),
+    (4302, r#"# GIONG-E4302: the JSON ends early
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::Truncated`.
+
+## What happened
+
+The text ends before the value does: a string, array or object is not closed, or the text ends inside a number or a word (`tru`). The error's detail says which; its byte offset is the length of the text.
+
+Usually the document was cut: a body read before it was all received, a `Content-Length` smaller than the body, a buffer of fixed size, or a file read while it was still being written. Parsing an empty text gives this error too.
+
+## How to fix it
+
+- Read the whole body before parsing it (the full `Content-Length`, or to the end of a chunked body).
+- When reading line by line or in frames, check that the frame boundary does not fall inside the document.
+- If a peer sent it, refuse the request (HTTP 400); fetching or sending it again usually works.
+
+[All error codes](README.md)
+"#),
+    (4303, r#"# GIONG-E4303: a JSON string is not valid
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::String`.
+
+## What happened
+
+A string breaks one of JSON's rules for strings:
+
+- a control character (a byte below `0x20`, such as a raw tab or newline) appears unescaped;
+- an escape that JSON does not have (`\x41`, `\'`, `\a`), or `\u` without four hexadecimal digits;
+- a UTF-16 surrogate escape alone: a high one (`\ud83d`) not followed by a low one, or a low one with no high one before it. Such a string has no meaning as Unicode, and I-JSON (RFC 7493) refuses it;
+- bytes that are not UTF-8 (only with `parse_bytes`; `parse` takes `&str`, which is UTF-8 already).
+
+The line, column and byte point at the character or escape.
+
+## How to fix it
+
+- Write control characters as escapes: `\n`, `\t`, `\u0001`. A JSON writer (`giong_json::to_string`) does this.
+- Encode text as UTF-8 before sending it, not Latin-1 or Windows-1252.
+- Write characters outside the Basic Multilingual Plane as a pair of escapes (`😀`), or as UTF-8 directly.
+- If a peer sent it, refuse the request (HTTP 400).
+
+[All error codes](README.md)
+"#),
+    (4304, r#"# GIONG-E4304: a JSON number is not valid
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::Number`.
+
+## What happened
+
+A number is not written the way JSON writes numbers: it has a leading zero (`012`), starts with `+` or `.` (`+1`, `.5`), has no digit after `-`, `.` or the exponent (`[-]`, `[1.]`, `[1e]`), or is `NaN` or `Infinity`, which JSON does not have.
+
+Numbers that are valid but large, such as `1e400` or a 30-digit integer, are not an error: giong-json keeps them as written (`Number::as_str`) and `Number::as_f64` rounds them when asked.
+
+## How to fix it
+
+- Write numbers as JSON does: `-12`, `0`, `0.5`, `1e9`.
+- Send `NaN` and the infinities as strings or `null`; `giong_json::Value::from(f64::NAN)` gives `null`.
+- Send identifiers with leading zeros (postal codes, account numbers) as strings.
+
+[All error codes](README.md)
+"#),
+    (4305, r#"# GIONG-E4305: the JSON nests deeper than the limit
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::TooDeep`.
+
+## What happened
+
+Arrays and objects nest deeper than the limit: 128 levels by default, set with `Options::max_depth` up to `giong_json::MAX_DEPTH` (4096). The byte offset is the `[` or `{` that went past it.
+
+The parser does not recurse, so depth cannot overflow the stack, but each level costs memory and real documents rarely pass a few dozen levels. A document thousands of levels deep (`[[[[...`) is usually built to exhaust a parser or the code that walks its result.
+
+## How to fix it
+
+- If a peer sent it, refuse the request (HTTP 400).
+- If the depth is expected (deep trees, generated documents), raise the limit: `giong_json::Options::default().max_depth(1000).parse(text)`.
+- Otherwise flatten the document: a list of nodes with parent ids instead of nested children.
+
+[All error codes](README.md)
+"#),
+    (4306, r#"# GIONG-E4306: a JSON object has the same key twice
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::DuplicateKey`.
+
+## What happened
+
+An object has the same key more than once: `{"role": "user", "role": "admin"}`. The byte offset is the second one.
+
+RFC 8259 leaves the meaning of a repeated key open, and parsers differ: most keep the last value, some the first, some refuse. When two programs read the same document differently, a check made by one (a proxy, a signature, a validator) does not hold for the other, so I-JSON (RFC 7493) forbids repeated keys and giong-json refuses them by default. Keys are compared after escapes are decoded, so `"a"` and `"a"` are the same key.
+
+## How to fix it
+
+- Send each key once.
+- If you must read documents with repeated keys and accept that the last value wins, as most parsers do, turn the check off: `giong_json::Options::default().allow_duplicate_keys(true).parse(text)`.
+- If a peer sent it, refuse the request (HTTP 400).
+
+[All error codes](README.md)
+"#),
+    (4307, r#"# GIONG-E4307: the JSON is longer than the limit
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::TooLarge`.
+
+## What happened
+
+The text is longer than the limit set with `Options::max_bytes`. It is refused before any of it is read. There is no limit by default.
+
+## How to fix it
+
+- If the size is expected, raise the limit to the largest document you accept.
+- Otherwise refuse the request (HTTP 413). Better still, limit the body size where it is received, before it is read into memory.
+
+[All error codes](README.md)
+"#),
+    (4308, r#"# GIONG-E4308: text follows the JSON value
+
+Raised by giong-json, when parsing text with `giong_json::parse` or `giong_json::parse_bytes`. In code: `giong_json::ErrorKind::TrailingData`.
+
+## What happened
+
+The text holds a complete JSON value, and then something other than white space: a second value (`{"a":1}{"b":2}`), a stray character, or a NUL byte padding a buffer. A document is exactly one value; accepting what follows would hide a second message inside the first.
+
+## How to fix it
+
+- Send exactly one value. For several, put them in an array, or send one per line (JSON Lines) and parse each line on its own.
+- When parsing from a buffer, pass only the bytes that were received, not the whole buffer.
+- If a peer sent it, refuse the request (HTTP 400).
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.

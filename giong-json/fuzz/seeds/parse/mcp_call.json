@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stats","arguments":{"since":"1m","limit":10,"ratio":0.25,"tags":["a","b"],"none":null,"ok":true}}}

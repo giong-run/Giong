@@ -1,0 +1,14 @@
+case	bytes	op	giong_json	serde_json	unit	ratio
+canada	2251051	parse	390	206	MB/s	1.89
+canada	2251051	write	1074	845	MB/s	1.27
+canada	2251051	heap	5349978	21942538	bytes	4.10
+canada	2251051	allocs	56080	57687	count	1.03
+citm_catalog	1727204	parse	714	456	MB/s	1.57
+citm_catalog	1727204	write	3695	3307	MB/s	1.12
+citm_catalog	1727204	heap	2121133	5954623	bytes	2.81
+citm_catalog	1727204	allocs	40063	53652	count	1.34
+twitter	631514	parse	473	336	MB/s	1.41
+twitter	631514	write	2711	1902	MB/s	1.43
+twitter	631514	heap	1394098	2622845	bytes	1.88
+twitter	631514	allocs	21235	23904	count	1.13
+rpc_call	178	parse+reply	1443	1848	ns	1.28
