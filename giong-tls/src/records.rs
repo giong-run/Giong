@@ -985,6 +985,12 @@ pub fn check_records(
     let mut plain = Vec::new();
     let mut tainted = false;
     let mut failed = false;
+    // Key updates since the last record of data: past `KEY_UPDATES` in a
+    // row the server refuses them, as it should.
+    let mut updates_in_a_row = 0u32;
+    // Key updates the server sends back: the client reads no data from the
+    // server here, so past `KEY_UPDATES` of them it refuses the next.
+    let mut answered = 0u32;
     let mut bytes = input.iter().copied();
     let mut deliver = |pair: &mut Pair,
                        wire: &mut Vec<u8>,
@@ -1022,6 +1028,9 @@ pub fn check_records(
                 let data: Vec<u8> = (0..len).map(|i| (i * 31 + len) as u8).collect();
                 client.seal(&data, &mut wire).expect("sealed");
                 expected.extend_from_slice(&data);
+                if !data.is_empty() {
+                    updates_in_a_row = 0;
+                }
             }
             2 => {
                 let typ = bytes.next().unwrap_or(0);
@@ -1030,12 +1039,23 @@ pub fn check_records(
                 seal(client, typ, &payload, &mut wire);
                 if typ == APPLICATION_DATA {
                     expected.extend_from_slice(&payload);
+                    updates_in_a_row = 0;
                 } else {
                     tainted = true;
                 }
             }
-            3 => key_update(client, &mut wire),
-            4 => request_key_update(client, &mut wire),
+            3 | 4 => {
+                if op % 8 == 3 {
+                    key_update(client, &mut wire);
+                } else {
+                    request_key_update(client, &mut wire);
+                    answered += 1;
+                }
+                updates_in_a_row += 1;
+                if updates_in_a_row > u32::from(KEY_UPDATES) || answered > u32::from(KEY_UPDATES) {
+                    tainted = true;
+                }
+            }
             5 => {
                 // Data with padding after its content type.
                 let pad = usize::from(bytes.next().unwrap_or(0)) * 8;
@@ -1044,6 +1064,7 @@ pub fn check_records(
                 inner.resize(inner.len() + pad, 0);
                 seal_inner(client, &inner, &mut wire);
                 expected.extend_from_slice(b"padded");
+                updates_in_a_row = 0;
             }
             6 => {
                 // A flipped bit, or bytes no record has.
