@@ -1,6 +1,0 @@
-STATS pid=3959 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0
-STATS pid=3967 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0
-STATS pid=3971 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0
-STATS pid=3975 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0
-STATS pid=3979 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0
-STATS pid=3983 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0
