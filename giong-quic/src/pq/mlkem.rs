@@ -562,7 +562,10 @@ impl DecapsKey {
         for (a, b) in again.iter().zip(c) {
             differ |= a ^ b;
         }
-        // All ones when the two are equal, zero otherwise.
+        // All ones when the two are equal, zero otherwise. The compiler
+        // is kept from knowing what `differ` came from, so that it has no
+        // reason to make the selection below a branch on a secret.
+        let differ = core::hint::black_box(differ);
         let equal = ((u16::from(differ).wrapping_sub(1)) >> 8) as u8;
         let mut shared = [0u8; SHARED];
         for ((out, k), no) in shared.iter_mut().zip(&g[..32]).zip(&rejected) {

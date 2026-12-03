@@ -196,6 +196,8 @@ X25519 is *ring*'s. ML-KEM-768 and the SHA-3 under it are giong-tls' own (`src/p
 
 What it costs, per new connection (`bench/tls-handshake.sh`, [results](../bench/results/tls-handshake/README.md)): the ClientHello grows by 1,222 bytes and the ServerHello by 1,088; client and server together run 5.25 M instructions for a full handshake instead of 3.97 M (+32%) and 3.68 M for a resumed one instead of 2.31 M (+59%), which on the test machine was 415 µs instead of 341 and 291 µs instead of 211. tokio-rustls with rustls' defaults (aws-lc-rs, the same group) runs 4.35 M and 2.89 M instructions, 17% and 22% fewer, in 426 and 282 µs: the same time within the noise of that machine. Nothing changes after the handshake.
 
+Each worker counts the handshakes it completes by what they agreed on. `giong::observe::snapshot()` lists them as a source of kind `tls` named `key exchange`, with `post_quantum`, `classical` and `resumed_without` (TLS 1.2 sessions resumed, which have no exchange of their own), and giong-mcp's `sources` tool reports them: the share of a service's connections that a recording could still be decrypted from later.
+
 `GIONG_TLS_KX=classical` in the environment (read once per process) keeps X25519 first, for a network path that drops a ClientHello of two packets. Configurations given to `from_rustls` keep their own provider. With the `post-quantum` feature giong-tls uses aws-lc-rs instead of *ring* for all its cryptography and offers aws-lc-rs' X25519MLKEM768; building it needs a C compiler and CMake.
 
 ## Not there yet

@@ -183,6 +183,13 @@ impl User {
         }
     }
 
+    /// The group the handshake agreed its keys with, while rustls has the
+    /// connection: asked once, when the handshake ends.
+    fn key_exchange(&self) -> Option<rustls::NamedGroup> {
+        let group = self.common_state()?.negotiated_key_exchange_group()?;
+        Some(group.name())
+    }
+
     /// Moves a connection whose handshake is over from rustls to
     /// [`Records`], when it may and nothing is in the way: rustls holds no
     /// received bytes (`partial` is empty) and nothing has failed.
@@ -319,7 +326,13 @@ impl User {
         if let Side::Records(_) = self.side {
             return self.read_records(input, plain);
         }
+        let handshaking = self.is_handshaking();
         let res = self.read_rustls(input, plain);
+        if handshaking && !self.is_handshaking() {
+            // Every handshake ends on something read; rustls still has
+            // the connection here, and with it what the two agreed on.
+            crate::observed::count(self.key_exchange());
+        }
         if res.is_ok() && self.records {
             self.take_records();
         }

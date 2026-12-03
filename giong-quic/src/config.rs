@@ -157,6 +157,10 @@ pub struct ServerConfig {
     /// with: one for every endpoint built from this configuration, so that
     /// a token one worker gave is good on another.
     pub(crate) token_key: Arc<[u8; 64]>,
+    /// The NEW_TOKEN tokens taken, each once: one log for every endpoint
+    /// built from this configuration, as for the key (the native engine).
+    #[cfg(feature = "unstable-native-quic")]
+    pub(crate) token_log: Arc<crate::native::token::TokenLog>,
 }
 
 impl ServerConfig {
@@ -245,6 +249,8 @@ impl ServerConfig {
             early_data: false,
             reset_key,
             token_key: Arc::new(token_key),
+            #[cfg(feature = "unstable-native-quic")]
+            token_log: Arc::default(),
         };
         Ok(cfg.early_data(false))
     }

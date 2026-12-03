@@ -34,32 +34,48 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start(dir: &std::path::Path, port: u16) -> Dashboard {
-    let mut child = Command::new(GIONG)
-        .args(["dashboard", "--port", &port.to_string(), "--json"])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start giong dashboard");
-    let mut first_line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut first_line)
-        .unwrap();
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "the dashboard never listened"
-        );
-        std::thread::sleep(Duration::from_millis(50));
+/// A dashboard on a port that was free a moment ago. Another test (or
+/// process) can take that port between `free_port` and the dashboard's bind;
+/// the dashboard then exits with its coded port-in-use failure
+/// (GIONG-E5053), and the start is tried again on another port. Any other
+/// first line is left to the test to judge.
+fn start(dir: &std::path::Path) -> Dashboard {
+    let mut failures = Vec::new();
+    for _ in 0..5 {
+        let port = free_port();
+        let mut child = Command::new(GIONG)
+            .args(["dashboard", "--port", &port.to_string(), "--json"])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start giong dashboard");
+        let mut first_line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut first_line)
+            .unwrap();
+        let report = serde_json::from_str::<Value>(first_line.trim()).unwrap_or_default();
+        if report["error"]["code"] == "GIONG-E5053" {
+            let _ = child.wait();
+            failures.push(first_line);
+            continue;
+        }
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the dashboard never listened"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Dashboard {
+            child,
+            first_line,
+            port,
+        };
     }
-    Dashboard {
-        child,
-        first_line,
-        port,
-    }
+    panic!("every port tried was taken: {failures:?}");
 }
 
 /// A raw request: (status, headers and body as text).
@@ -91,7 +107,7 @@ fn it_answers_its_own_page_and_refuses_other_hosts_and_sites() {
         return;
     }
     let dir = TempDir::new("dashboard-who");
-    let d = start(dir.path(), free_port());
+    let d = start(dir.path());
     let p = d.port;
     let host = format!("Host: 127.0.0.1:{p}\r\n");
 
@@ -152,7 +168,7 @@ fn it_listens_on_loopback_only() {
         return;
     };
     let dir = TempDir::new("dashboard-loopback");
-    let d = start(dir.path(), free_port());
+    let d = start(dir.path());
     let reached = TcpStream::connect_timeout(&SocketAddr::new(ip, d.port), Duration::from_secs(2));
     assert!(reached.is_err(), "the dashboard answers on {ip}:{}", d.port);
 }
@@ -183,7 +199,7 @@ fn the_json_line_is_a_report() {
         return;
     }
     let dir = TempDir::new("dashboard-json");
-    let d = start(dir.path(), free_port());
+    let d = start(dir.path());
     let v: Value = crate::schema::parse_single_document(&d.first_line)
         .unwrap_or_else(|e| panic!("{e}: {:?}", d.first_line));
     crate::schema::check_report(&v, "dashboard").unwrap_or_else(|e| panic!("{e}: {v}"));
@@ -203,7 +219,7 @@ fn the_api_needs_the_token_printed_at_start() {
         return;
     }
     let dir = TempDir::new("dashboard-token");
-    let a = start(dir.path(), free_port());
+    let a = start(dir.path());
     let v: Value = serde_json::from_str(a.first_line.trim()).unwrap();
     let url_a = v["data"]["url"].as_str().unwrap().to_string();
     let token = |u: &str| u.rsplit(['=', '/']).next().unwrap_or("").to_string();
@@ -225,7 +241,7 @@ fn the_api_needs_the_token_printed_at_start() {
     assert_eq!(s, 200, "the printed token was refused: {body}");
     drop(a);
     // A new start makes a new token.
-    let b = start(dir.path(), free_port());
+    let b = start(dir.path());
     let v: Value = serde_json::from_str(b.first_line.trim()).unwrap();
     assert_ne!(
         token(&url_a),
