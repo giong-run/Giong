@@ -813,6 +813,15 @@ async fn send(sh: Rc<Shared>, s: Send) {
     sh.st.borrow_mut().spare.push(v);
 }
 
+/// A number from the environment, for the settings the QUIC interop
+/// runner's test cases need and the API does not offer (see
+/// `giong-quic/interop`): `GIONG_QUIC_KEY_UPDATE_AFTER=<packets>` starts a
+/// key update after that many 1-RTT packets, `GIONG_QUIC_RETRY=always` has
+/// a server send every client a Retry first. The native engine only.
+pub(crate) fn env_number(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
 pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Result<Rc<Shared>> {
     if let Some(config) = server {
         // The same checks, and refusals, as with quinn-proto.
@@ -843,6 +852,9 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         key.copy_from_slice(&c.token_key[..32]);
         config.token_key = Arc::new(TokenKey::new(&key));
         config.token_log = c.token_log.clone();
+    }
+    if std::env::var_os("GIONG_QUIC_RETRY").is_some_and(|v| v == "always") {
+        config.retry_above = 0;
     }
     let route = match server {
         Some(_) => Some(Member::join(sock.local_addr()?, worker)),

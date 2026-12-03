@@ -103,11 +103,19 @@ value; unidirectional streams and datagrams (RFC 9221).
 ## 4. The referee and the checkpoint
 
 The QUIC interop runner (github.com/quic-interop/quic-interop-runner)
-against quinn, quiche, ngtcp2 and msquic. It needs Docker and an endpoint
-image (`run_endpoint.sh` with the runner's test cases as `TESTCASE`), which
-this cloud container cannot run; it goes in a CI job on the branch. Cases in
-order: handshake, transfer, retry, resumption, http3, multiconnect,
-chacha20, keyupdate, then rebind-port, rebind-addr, connectionmigration.
+against quinn, quiche, ngtcp2 and msquic. The endpoint is
+`giong-http/examples/qns.rs` (HTTP/0.9 as `hq-interop`, and HTTP/3 through
+giong-http), its image `giong-quic/interop/` (one per engine), and
+`giong-quic/interop/run.sh` runs the runner on every pair that includes
+giong. The cloud containers giong is developed in run Docker but have no
+IPv6, which the runner's network simulator needs (quinn's own image fails
+there too), so it runs in the `QUIC interop` workflow, by hand or on a pull
+request that changes the endpoint. Two settings only the runner needs come
+from the environment, native engine only: `GIONG_QUIC_RETRY=always` and
+`GIONG_QUIC_KEY_UPDATE_AFTER=<packets>`. Outside Docker the endpoint passes
+handshake, transfer, retry, resumption, zerortt, http3, multiconnect,
+chacha20 and keyupdate against itself on both engines; it does not take v2
+or connectionmigration (no preferred address yet).
 
 Checkpoint (plan, section 11): about four weeks of work on the native
 engine. If by then it does not pass handshake, transfer, retry, resumption
