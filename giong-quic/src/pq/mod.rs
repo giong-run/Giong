@@ -35,7 +35,7 @@ pub(crate) const SERVER_SHARE: usize = mlkem::CIPHERTEXT + X25519_LEN;
 /// An integer type: any bytes, zeros included, are a value of it.
 pub(crate) trait Plain: Copy {}
 impl Plain for u8 {}
-impl Plain for u16 {}
+impl Plain for i16 {}
 impl Plain for u64 {}
 
 /// Overwrites a secret with zeros. The writes are volatile and followed by
@@ -203,6 +203,127 @@ impl ActiveKeyExchange for Active {
     }
 }
 
+/// For the fuzz target and the tests: `input` as the key share a peer
+/// sends, to a server and to a client, and as changes to the share of an
+/// honest server. Never panics. A server takes a share only when it has
+/// the length of one, every coefficient of its ML-KEM key is below q and
+/// X25519 takes its public key; a client always arrives at a secret for a
+/// share of the right length that X25519 takes, and at the server's
+/// ML-KEM secret only when the ciphertext is the one the server sent.
+// giong-quic keeps a copy and no fuzz target for it: giong-tls' covers
+// both.
+#[cfg(any(test, fuzzing))]
+#[cfg_attr(fuzzing, allow(dead_code))]
+pub fn check_key_shares(input: &[u8]) {
+    let x25519_takes = |public: &[u8]| {
+        let (key, _) = x25519_key().expect("a key");
+        x25519_agree(key, public).is_ok()
+    };
+
+    // To a server.
+    let coefficients = mlkem::ENCAPS_KEY - 32;
+    let well_formed = input.len() == CLIENT_SHARE
+        && input[..coefficients].chunks_exact(3).all(|c| {
+            let low = u16::from(c[0]) | (u16::from(c[1] & 0x0f) << 8);
+            let high = u16::from(c[1] >> 4) | (u16::from(c[2]) << 4);
+            low < 3329 && high < 3329
+        })
+        && x25519_takes(&input[mlkem::ENCAPS_KEY..]);
+    match X25519MLKEM768.start_and_complete(input) {
+        Ok(done) => {
+            assert!(well_formed, "a server took a malformed key share");
+            assert_eq!(done.group, NamedGroup::X25519MLKEM768);
+            assert_eq!(done.pub_key.len(), SERVER_SHARE);
+            assert_eq!(done.secret.secret_bytes().len(), 64);
+        }
+        Err(_) => assert!(!well_formed, "a server refused a well-formed key share"),
+    }
+
+    // To a client.
+    let client = X25519MLKEM768.start().expect("a key pair");
+    let well_formed = input.len() == SERVER_SHARE && x25519_takes(&input[mlkem::CIPHERTEXT..]);
+    match client.complete(input) {
+        Ok(secret) => {
+            assert!(well_formed, "a client took a malformed key share");
+            assert_eq!(secret.secret_bytes().len(), 64);
+        }
+        Err(_) => assert!(!well_formed, "a client refused a well-formed key share"),
+    }
+
+    // An honest exchange, the server's share changed on its way: every
+    // three bytes of the input change one byte of it.
+    let client = X25519MLKEM768.start().expect("a key pair");
+    let server = X25519MLKEM768
+        .start_and_complete(client.pub_key())
+        .expect("an honest client's share");
+    let mut share = server.pub_key.clone();
+    for change in input.chunks_exact(3) {
+        let at = usize::from(u16::from_le_bytes([change[0], change[1]])) % SERVER_SHARE;
+        share[at] ^= change[2];
+    }
+    let same = share == server.pub_key;
+    let same_ciphertext = share[..mlkem::CIPHERTEXT] == server.pub_key[..mlkem::CIPHERTEXT];
+    match client.complete(&share) {
+        Ok(secret) => {
+            let (ours, theirs) = (secret.secret_bytes(), server.secret.secret_bytes());
+            assert_eq!(
+                ours[..mlkem::SHARED] == theirs[..mlkem::SHARED],
+                same_ciphertext,
+                "the ML-KEM secrets agree only for the ciphertext that was sent"
+            );
+            assert!(
+                !same || ours == theirs,
+                "an unchanged share, another secret"
+            );
+        }
+        // X25519 refused its half: a point of small order now.
+        Err(_) => assert!(!same, "an honest server's share was refused"),
+    }
+}
+
+/// For the fuzz target that compares this ML-KEM-768 with another
+/// implementation, byte for byte: the three algorithms of FIPS 203 with
+/// their randomness given (KeyGen_internal, Encaps_internal,
+/// Decaps_internal).
+// As with `check_key_shares`, giong-quic's copy is not used.
+#[cfg(fuzzing)]
+#[allow(dead_code)]
+pub mod mlkem768 {
+    use super::mlkem;
+
+    /// A decapsulation key.
+    pub struct Key(Box<mlkem::DecapsKey>);
+
+    /// The key pair of 64 random bytes (`d` then `z`).
+    pub fn generate(seed: [u8; 64]) -> Key {
+        Key(mlkem::DecapsKey::generate(seed))
+    }
+
+    impl Key {
+        /// The 1,184 bytes of the encapsulation key.
+        pub fn encaps_key(&self) -> &[u8] {
+            self.0.encaps_key()
+        }
+
+        /// The 2,400 bytes of the decapsulation key, as FIPS 203 lays
+        /// them out.
+        pub fn to_bytes(&self) -> Vec<u8> {
+            self.0.to_bytes()
+        }
+
+        /// The secret of a ciphertext of 1,088 bytes.
+        pub fn decapsulate(&self, ciphertext: &[u8; 1088]) -> [u8; 32] {
+            self.0.decapsulate(ciphertext)
+        }
+    }
+
+    /// A ciphertext for the key and its secret, from the 32 random bytes
+    /// `m`; `None` when the key is not one (the length and modulus checks).
+    pub fn encapsulate(encaps_key: &[u8], m: [u8; 32]) -> Option<([u8; 1088], [u8; 32])> {
+        mlkem::encapsulate(encaps_key, m)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +460,41 @@ mod tests {
         let mut words = [u64::MAX; 5];
         wipe(&mut words);
         assert_eq!(words, [0; 5]);
+    }
+
+    /// What the fuzz target checks holds for shares of every kind: none,
+    /// noise of every length near the real ones, and honest ones.
+    #[test]
+    fn the_checks_of_the_fuzz_target_hold() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        check_key_shares(&[]);
+        for len in [
+            1,
+            3,
+            32,
+            96,
+            SERVER_SHARE - 1,
+            SERVER_SHARE,
+            CLIENT_SHARE,
+            CLIENT_SHARE + 1,
+        ] {
+            for _ in 0..4 {
+                let noise: Vec<u8> = (0..len).map(|_| next()).collect();
+                check_key_shares(&noise);
+                // Noise with coefficients below q: a key a server takes.
+                let low: Vec<u8> = noise.iter().map(|b| b & 0x77).collect();
+                check_key_shares(&low);
+            }
+        }
+        let client = X25519MLKEM768.start().unwrap();
+        check_key_shares(client.pub_key());
+        let server = X25519MLKEM768.start_and_complete(client.pub_key()).unwrap();
+        check_key_shares(&server.pub_key);
     }
 }

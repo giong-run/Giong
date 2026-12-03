@@ -4,7 +4,7 @@
 //! giong-tls and giong-quic each keep an identical copy of the files in
 //! `src/pq`; a change to one goes to both.
 
-/// The round constants of Keccak-f[1600] (FIPS 202, section 3.2.5).
+/// The round constants of Keccak-f\[1600\] (FIPS 202, section 3.2.5).
 const ROUND: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -32,55 +32,109 @@ const ROUND: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
-/// How far each lane turns in the rho step, in the order the pi step visits
-/// the lanes.
-const TURN: [u32; 24] = [
-    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
-];
-
-/// Where the pi step moves each lane.
-const MOVE: [usize; 24] = [
-    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
-];
-
-/// Keccak-f[1600]: the permutation under every function here.
+/// Keccak-f\[1600\]: the permutation under every function here. The 25 lanes
+/// are kept in variables and every step is written out, which is about
+/// half the instructions of loops over an array.
 fn permute(a: &mut [u64; 25]) {
+    let (mut a0, mut a1, mut a2, mut a3, mut a4) = (a[0], a[1], a[2], a[3], a[4]);
+    let (mut a5, mut a6, mut a7, mut a8, mut a9) = (a[5], a[6], a[7], a[8], a[9]);
+    let (mut a10, mut a11, mut a12, mut a13, mut a14) = (a[10], a[11], a[12], a[13], a[14]);
+    let (mut a15, mut a16, mut a17, mut a18, mut a19) = (a[15], a[16], a[17], a[18], a[19]);
+    let (mut a20, mut a21, mut a22, mut a23, mut a24) = (a[20], a[21], a[22], a[23], a[24]);
     for round in ROUND {
-        // Theta.
-        let mut c = [0u64; 5];
-        for x in 0..5 {
-            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-        }
-        for x in 0..5 {
-            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
-            for y in 0..5 {
-                a[x + 5 * y] ^= d;
-            }
-        }
-        // Rho and pi.
-        let mut carried = a[1];
-        for i in 0..24 {
-            let to = MOVE[i];
-            let next = a[to];
-            a[to] = carried.rotate_left(TURN[i]);
-            carried = next;
-        }
-        // Chi.
-        for y in 0..5 {
-            let row = [
-                a[5 * y],
-                a[5 * y + 1],
-                a[5 * y + 2],
-                a[5 * y + 3],
-                a[5 * y + 4],
-            ];
-            for x in 0..5 {
-                a[5 * y + x] = row[x] ^ (!row[(x + 1) % 5] & row[(x + 2) % 5]);
-            }
-        }
-        // Iota.
-        a[0] ^= round;
+        // Theta: the parity of each column, mixed into its neighbours.
+        let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
+        let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+        let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
+        let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
+        let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+        let d0 = c4 ^ c1.rotate_left(1);
+        let d1 = c0 ^ c2.rotate_left(1);
+        let d2 = c1 ^ c3.rotate_left(1);
+        let d3 = c2 ^ c4.rotate_left(1);
+        let d4 = c3 ^ c0.rotate_left(1);
+        // Rho and pi: each lane turned and moved; then chi, a row at a
+        // time; iota on the first lane.
+        let b0 = a0 ^ d0;
+        let b1 = (a6 ^ d1).rotate_left(44);
+        let b2 = (a12 ^ d2).rotate_left(43);
+        let b3 = (a18 ^ d3).rotate_left(21);
+        let b4 = (a24 ^ d4).rotate_left(14);
+        let n0 = b0 ^ (!b1 & b2);
+        let n1 = b1 ^ (!b2 & b3);
+        let n2 = b2 ^ (!b3 & b4);
+        let n3 = b3 ^ (!b4 & b0);
+        let n4 = b4 ^ (!b0 & b1);
+        let b0 = (a3 ^ d3).rotate_left(28);
+        let b1 = (a9 ^ d4).rotate_left(20);
+        let b2 = (a10 ^ d0).rotate_left(3);
+        let b3 = (a16 ^ d1).rotate_left(45);
+        let b4 = (a22 ^ d2).rotate_left(61);
+        let n5 = b0 ^ (!b1 & b2);
+        let n6 = b1 ^ (!b2 & b3);
+        let n7 = b2 ^ (!b3 & b4);
+        let n8 = b3 ^ (!b4 & b0);
+        let n9 = b4 ^ (!b0 & b1);
+        let b0 = (a1 ^ d1).rotate_left(1);
+        let b1 = (a7 ^ d2).rotate_left(6);
+        let b2 = (a13 ^ d3).rotate_left(25);
+        let b3 = (a19 ^ d4).rotate_left(8);
+        let b4 = (a20 ^ d0).rotate_left(18);
+        let n10 = b0 ^ (!b1 & b2);
+        let n11 = b1 ^ (!b2 & b3);
+        let n12 = b2 ^ (!b3 & b4);
+        let n13 = b3 ^ (!b4 & b0);
+        let n14 = b4 ^ (!b0 & b1);
+        let b0 = (a4 ^ d4).rotate_left(27);
+        let b1 = (a5 ^ d0).rotate_left(36);
+        let b2 = (a11 ^ d1).rotate_left(10);
+        let b3 = (a17 ^ d2).rotate_left(15);
+        let b4 = (a23 ^ d3).rotate_left(56);
+        let n15 = b0 ^ (!b1 & b2);
+        let n16 = b1 ^ (!b2 & b3);
+        let n17 = b2 ^ (!b3 & b4);
+        let n18 = b3 ^ (!b4 & b0);
+        let n19 = b4 ^ (!b0 & b1);
+        let b0 = (a2 ^ d2).rotate_left(62);
+        let b1 = (a8 ^ d3).rotate_left(55);
+        let b2 = (a14 ^ d4).rotate_left(39);
+        let b3 = (a15 ^ d0).rotate_left(41);
+        let b4 = (a21 ^ d1).rotate_left(2);
+        let n20 = b0 ^ (!b1 & b2);
+        let n21 = b1 ^ (!b2 & b3);
+        let n22 = b2 ^ (!b3 & b4);
+        let n23 = b3 ^ (!b4 & b0);
+        let n24 = b4 ^ (!b0 & b1);
+        a0 = n0 ^ round;
+        a1 = n1;
+        a2 = n2;
+        a3 = n3;
+        a4 = n4;
+        a5 = n5;
+        a6 = n6;
+        a7 = n7;
+        a8 = n8;
+        a9 = n9;
+        a10 = n10;
+        a11 = n11;
+        a12 = n12;
+        a13 = n13;
+        a14 = n14;
+        a15 = n15;
+        a16 = n16;
+        a17 = n17;
+        a18 = n18;
+        a19 = n19;
+        a20 = n20;
+        a21 = n21;
+        a22 = n22;
+        a23 = n23;
+        a24 = n24;
     }
+    *a = [
+        a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
+        a20, a21, a22, a23, a24,
+    ];
 }
 
 /// The bytes of a block for SHAKE128.
@@ -110,10 +164,19 @@ impl Sponge {
         }
     }
 
-    fn absorb(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.state[self.at / 8] ^= u64::from(byte) << (8 * (self.at % 8));
-            self.at += 1;
+    fn absorb(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if self.at % 8 == 0 && data.len() >= 8 && self.rate - self.at >= 8 {
+                // A whole lane at once.
+                let (lane, rest) = data.split_at(8);
+                self.state[self.at / 8] ^= u64::from_le_bytes(lane.try_into().expect("8 bytes"));
+                self.at += 8;
+                data = rest;
+            } else {
+                self.state[self.at / 8] ^= u64::from(data[0]) << (8 * (self.at % 8));
+                self.at += 1;
+                data = &data[1..];
+            }
             if self.at == self.rate {
                 permute(&mut self.state);
                 self.at = 0;
@@ -131,14 +194,23 @@ impl Sponge {
     }
 
     /// The next bytes of the output.
-    pub(crate) fn squeeze(&mut self, out: &mut [u8]) {
-        for byte in out {
+    pub(crate) fn squeeze(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
             if self.at == self.rate {
                 permute(&mut self.state);
                 self.at = 0;
             }
-            *byte = (self.state[self.at / 8] >> (8 * (self.at % 8))) as u8;
-            self.at += 1;
+            if self.at % 8 == 0 && out.len() >= 8 && self.rate - self.at >= 8 {
+                // A whole lane at once.
+                let (lane, rest) = out.split_at_mut(8);
+                lane.copy_from_slice(&self.state[self.at / 8].to_le_bytes());
+                self.at += 8;
+                out = rest;
+            } else {
+                out[0] = (self.state[self.at / 8] >> (8 * (self.at % 8))) as u8;
+                self.at += 1;
+                out = &mut out[1..];
+            }
         }
     }
 

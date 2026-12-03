@@ -3,7 +3,13 @@
 //! Written for one use: a key pair made for a single TLS handshake and
 //! dropped with it. Everything that touches a secret runs in constant time
 //! all the same: no branch, table index or division depends on one.
-//! Coefficients are kept reduced, in `[0, q)`, in a `u16`.
+//!
+//! The arithmetic is that of the reference implementation: coefficients
+//! are signed 16-bit numbers, products are reduced by Montgomery's method
+//! (a multiplication's two halves, no division), and sums are left to
+//! grow for a few steps before a Barrett reduction. Written this way the
+//! compiler turns the loops into vector instructions, eight coefficients
+//! at a time with what every x86-64 and AArch64 processor has.
 //!
 //! giong-tls and giong-quic each keep an identical copy of the files in
 //! `src/pq`; a change to one goes to both.
@@ -14,7 +20,7 @@ use super::wipe;
 /// The coefficients of a polynomial.
 const N: usize = 256;
 /// The prime every coefficient is taken modulo.
-const Q: u16 = 3329;
+const Q: i16 = 3329;
 /// The rank of ML-KEM-768: polynomials per vector.
 const K: usize = 3;
 
@@ -27,23 +33,39 @@ pub(crate) const CIPHERTEXT: usize = 320 * K + 128;
 /// The bytes of the secret both sides arrive at.
 pub(crate) const SHARED: usize = 32;
 
-/// A polynomial, in the normal or the NTT domain, with every coefficient
-/// in `[0, q)`.
-type Poly = [u16; N];
+/// A polynomial, in the normal or the NTT domain. Between steps every
+/// coefficient is at most q in absolute value unless a comment says how
+/// far it may have grown.
+type Poly = [i16; N];
 type Vector = [Poly; K];
 
 const ZERO: Poly = [0; N];
 
-/// 17 to the power `e` modulo q; 17 is the 256th root of unity FIPS 203
-/// uses.
-const fn pow17(e: u32) -> u16 {
-    let mut r = 1u32;
+/// 2¹⁶ modulo q: Montgomery's R.
+const R: u32 = (1 << 16) % Q as u32;
+/// q⁻¹ modulo 2¹⁶, as a signed number.
+const Q_INVERSE: i16 = -3327;
+/// R² modulo q: a Montgomery product with it multiplies by R.
+const R_SQUARED: i16 = (R * R % Q as u32) as i16;
+/// R² / 128 modulo q: what ends an inverse NTT, where it also undoes the
+/// 1/R a product of the NTT domain left.
+const INVERSE_NTT_SCALE: i16 = 1441;
+
+/// 17 to the power `e`, times R, modulo q, as the representative nearest
+/// zero; 17 is the 256th root of unity FIPS 203 uses.
+const fn root(e: u32) -> i16 {
+    let q = Q as u32;
+    let mut r = R;
     let mut i = 0;
     while i < e {
-        r = r * 17 % Q as u32;
+        r = r * 17 % q;
         i += 1;
     }
-    r as u16
+    if r > q / 2 {
+        r as i16 - Q
+    } else {
+        r as i16
+    }
 }
 
 /// The seven low bits of `i`, reversed.
@@ -51,173 +73,219 @@ const fn reversed7(i: usize) -> u32 {
     ((i as u8).reverse_bits() >> 1) as u32
 }
 
-/// 17^BitRev7(i): the roots of the NTT's layers (FIPS 203, appendix A).
-const ZETAS: [u16; 128] = {
+/// 17^BitRev7(i): the roots of the NTT's layers (FIPS 203, appendix A),
+/// in Montgomery form.
+const ZETAS: [i16; 128] = {
     let mut z = [0; 128];
     let mut i = 0;
     while i < 128 {
-        z[i] = pow17(reversed7(i));
+        z[i] = root(reversed7(i));
         i += 1;
     }
     z
 };
 
-/// 17^(2·BitRev7(i) + 1): the roots the products of the NTT domain use.
-const GAMMAS: [u16; 128] = {
+/// 17^(2·BitRev7(i) + 1): the roots the products of the NTT domain use, in
+/// Montgomery form.
+const GAMMAS: [i16; 128] = {
     let mut g = [0; 128];
     let mut i = 0;
     while i < 128 {
-        g[i] = pow17(2 * reversed7(i) + 1);
+        g[i] = root(2 * reversed7(i) + 1);
         i += 1;
     }
     g
 };
 
-/// ⌊2²⁴ / q⌋, for Barrett reduction.
+/// The high 16 bits of a product of two 16-bit numbers.
+#[inline(always)]
+fn high(a: i16, b: i16) -> i16 {
+    ((i32::from(a) * i32::from(b)) >> 16) as i16
+}
+
+/// `a · b / R` modulo q, at most q in absolute value, for
+/// `|a · b| ≤ 2¹⁵ · q`: true of any `b` when `|a| ≤ q`. (Montgomery
+/// reduction on the two halves of the product: what is subtracted has the
+/// same low half, so the difference of the high halves is exact.)
+#[inline(always)]
+fn montgomery(a: i16, b: i16) -> i16 {
+    let m = a.wrapping_mul(b).wrapping_mul(Q_INVERSE);
+    high(a, b).wrapping_sub(high(m, Q))
+}
+
+/// `a` modulo q in `[0, q]`, for any `a` (Barrett reduction: 20159 is
+/// 2²⁶ / q rounded).
+#[inline(always)]
+fn reduce(a: i16) -> i16 {
+    let quotient = high(a, 20159) >> 10;
+    a.wrapping_sub(quotient.wrapping_mul(Q))
+}
+
+/// `a` modulo q in `[0, q)`, for any `a`: what is encoded and compressed.
+#[inline(always)]
+fn canonical(a: i16) -> u16 {
+    let r = reduce(a) - Q;
+    // Negative unless `reduce` gave q itself: add q back then.
+    (r + ((r >> 15) & Q)) as u16
+}
+
+fn reduce_all(f: &mut Poly) {
+    for c in f.iter_mut() {
+        *c = reduce(*c);
+    }
+}
+
+/// ⌊2²⁴ / q⌋, to divide by q with a multiplication.
 const BARRETT: u64 = 5039;
 const BARRETT_SHIFT: u32 = 24;
-
-/// `a` or `a - q`, whichever is in `[0, q)`, for `a < 2q`.
-#[inline]
-fn reduce_once(a: u16) -> u16 {
-    let x = a.wrapping_sub(Q);
-    // The top bit says the subtraction went below zero: add q back then.
-    x.wrapping_add((x >> 15).wrapping_mul(Q))
-}
-
-/// `a` modulo q, for `a < 2q²`.
-#[inline]
-fn reduce(a: u32) -> u16 {
-    let quotient = ((u64::from(a) * BARRETT) >> BARRETT_SHIFT) as u32;
-    reduce_once((a - quotient * u32::from(Q)) as u16)
-}
-
-#[inline]
-fn add(a: u16, b: u16) -> u16 {
-    reduce_once(a + b)
-}
-
-#[inline]
-fn sub(a: u16, b: u16) -> u16 {
-    reduce_once(a + Q - b)
-}
-
-#[inline]
-fn mul(a: u16, b: u16) -> u16 {
-    reduce(u32::from(a) * u32::from(b))
-}
 
 /// Compress_d (FIPS 203, 4.7): `x` in `[0, q)` to `d` bits, the nearest
 /// multiple of q / 2^d. Division by q is a multiplication, never the
 /// processor's division, whose time depends on its operands.
 #[inline]
 fn compress(x: u16, d: u32) -> u16 {
+    let q = Q as u32;
     let dividend = u32::from(x) << d;
     let mut quotient = ((u64::from(dividend) * BARRETT) >> BARRETT_SHIFT) as u32;
     // The quotient is at most one too small. The remainder says by how
     // much to move it: one for that, and one more to round to nearest.
-    let remainder = dividend - quotient * u32::from(Q);
-    let half = u32::from(Q) / 2;
+    let remainder = dividend - quotient * q;
+    let half = q / 2;
     quotient += (half.wrapping_sub(remainder) >> 31) & 1;
-    quotient += ((u32::from(Q) + half).wrapping_sub(remainder) >> 31) & 1;
+    quotient += ((q + half).wrapping_sub(remainder) >> 31) & 1;
     (quotient & ((1 << d) - 1)) as u16
 }
 
 /// Decompress_d (FIPS 203, 4.8): `d` bits back to `[0, q)`.
 #[inline]
-fn decompress(y: u16, d: u32) -> u16 {
-    let dividend = u32::from(y) * u32::from(Q);
+fn decompress(y: u16, d: u32) -> i16 {
+    let dividend = u32::from(y) * Q as u32;
     let mut quotient = dividend >> d;
     // Round to nearest: the bit below the ones kept.
     quotient += (dividend >> (d - 1)) & 1;
-    quotient as u16
+    quotient as i16
 }
 
-/// NTT (FIPS 203, algorithm 9), in place.
+/// One layer of the NTT on blocks of `2 · LEN` coefficients, each with the
+/// next root. The length is a constant so that the compiler sees how often
+/// the inner loop runs and that its two halves do not overlap.
+#[inline(always)]
+fn ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
+    for block in f.chunks_exact_mut(2 * LEN) {
+        let zeta = ZETAS[*k];
+        *k += 1;
+        let (low, high) = block.split_at_mut(LEN);
+        for (a, b) in low.iter_mut().zip(high) {
+            let t = montgomery(zeta, *b);
+            *b = *a - t;
+            *a += t;
+        }
+    }
+}
+
+/// NTT (FIPS 203, algorithm 9), in place. Coefficients below q in
+/// absolute value on the way in; each of the seven layers lets them grow
+/// by q, which a 16-bit number holds (8q is 26,632), and the end reduces
+/// them.
 fn ntt(f: &mut Poly) {
     let mut k = 1;
-    let mut len = 128;
-    while len >= 2 {
-        for start in (0..N).step_by(2 * len) {
-            let zeta = ZETAS[k];
-            k += 1;
-            let (low, high) = f[start..start + 2 * len].split_at_mut(len);
-            for (a, b) in low.iter_mut().zip(high) {
-                let t = mul(zeta, *b);
-                *b = sub(*a, t);
-                *a = add(*a, t);
-            }
+    ntt_layer::<128>(f, &mut k);
+    ntt_layer::<64>(f, &mut k);
+    ntt_layer::<32>(f, &mut k);
+    ntt_layer::<16>(f, &mut k);
+    ntt_layer::<8>(f, &mut k);
+    ntt_layer::<4>(f, &mut k);
+    ntt_layer::<2>(f, &mut k);
+    reduce_all(f);
+}
+
+/// One layer of the inverse NTT, with the roots taken backwards.
+#[inline(always)]
+fn inverse_ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
+    for block in f.chunks_exact_mut(2 * LEN) {
+        let zeta = ZETAS[*k];
+        *k -= 1;
+        let (low, high) = block.split_at_mut(LEN);
+        for (a, b) in low.iter_mut().zip(high) {
+            let t = *a;
+            *a = reduce(t + *b);
+            *b = montgomery(zeta, *b - t);
         }
-        len /= 2;
     }
 }
 
-/// NTT⁻¹ (FIPS 203, algorithm 10), in place.
+/// NTT⁻¹ (FIPS 203, algorithm 10), in place, of a product of the NTT
+/// domain: the 1/R the product carries is undone on the way. Any
+/// coefficients on the way in (they are reduced first); below q in
+/// absolute value on the way out.
 fn inverse_ntt(f: &mut Poly) {
+    reduce_all(f);
     let mut k = 127;
-    let mut len = 2;
-    while len <= 128 {
-        for start in (0..N).step_by(2 * len) {
-            let zeta = ZETAS[k];
-            k -= 1;
-            let (low, high) = f[start..start + 2 * len].split_at_mut(len);
-            for (a, b) in low.iter_mut().zip(high) {
-                let t = *a;
-                *a = add(t, *b);
-                *b = mul(zeta, sub(*b, t));
-            }
-        }
-        len *= 2;
-    }
+    inverse_ntt_layer::<2>(f, &mut k);
+    inverse_ntt_layer::<4>(f, &mut k);
+    inverse_ntt_layer::<8>(f, &mut k);
+    inverse_ntt_layer::<16>(f, &mut k);
+    inverse_ntt_layer::<32>(f, &mut k);
+    inverse_ntt_layer::<64>(f, &mut k);
+    inverse_ntt_layer::<128>(f, &mut k);
     for c in f.iter_mut() {
-        // 3303 = 128⁻¹ modulo q.
-        *c = mul(*c, 3303);
+        *c = montgomery(INVERSE_NTT_SCALE, *c);
     }
 }
 
 /// Adds the product of two polynomials of the NTT domain to `acc`
-/// (MultiplyNTTs, FIPS 203, algorithm 11).
+/// (MultiplyNTTs, FIPS 203, algorithm 11), divided by R. Both at most q
+/// in absolute value; every call lets `acc` grow by 2q, so three calls on
+/// a polynomial that starts at zero stay within a 16-bit number.
 fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
-    for i in 0..N / 2 {
-        let (a0, a1) = (u32::from(a[2 * i]), u32::from(a[2 * i + 1]));
-        let (b0, b1) = (u32::from(b[2 * i]), u32::from(b[2 * i + 1]));
-        let a1b1 = u32::from(reduce(a1 * b1));
-        let c0 = reduce(a0 * b0 + a1b1 * u32::from(GAMMAS[i]));
-        let c1 = reduce(a0 * b1 + a1 * b0);
-        acc[2 * i] = add(acc[2 * i], c0);
-        acc[2 * i + 1] = add(acc[2 * i + 1], c1);
+    let pairs = acc
+        .chunks_exact_mut(2)
+        .zip(a.chunks_exact(2))
+        .zip(b.chunks_exact(2));
+    for (((acc, a), b), gamma) in pairs.zip(GAMMAS) {
+        let high = montgomery(gamma, montgomery(a[1], b[1]));
+        acc[0] += montgomery(a[0], b[0]) + high;
+        acc[1] += montgomery(a[0], b[1]) + montgomery(a[1], b[0]);
     }
 }
 
 fn add_to(acc: &mut Poly, b: &Poly) {
     for (a, b) in acc.iter_mut().zip(b) {
-        *a = add(*a, *b);
+        *a += *b;
     }
 }
 
 /// A polynomial of the NTT domain from the output of SHAKE128 over the
-/// seed and two indices (SampleNTT, FIPS 203, algorithm 7). The seed is
-/// public, so this may branch on what it reads.
+/// seed and two indices (SampleNTT, FIPS 203, algorithm 7): every 12 bits
+/// of the output that are a number below q are a coefficient, until there
+/// are 256. The seed is public, so how long this takes may depend on what
+/// it reads.
 fn sample_uniform(rho: &[u8; 32], j: u8, i: u8) -> Poly {
+    /// Three bytes give two numbers.
+    const PER_BLOCK: usize = SHAKE128_RATE / 3 * 2;
     let mut xof = shake128(&[rho, &[j, i]]);
-    let mut out = ZERO;
+    // Room for a whole block after the last coefficient but one: every
+    // number is written where the next coefficient goes, and stays there
+    // only when it is below q.
+    let mut taken = [0i16; N - 1 + PER_BLOCK];
     let mut n = 0;
     let mut block = [0u8; SHAKE128_RATE];
     while n < N {
         xof.squeeze(&mut block);
-        for c in block.chunks_exact(3) {
-            let d1 = u16::from(c[0]) | (u16::from(c[1] & 0x0f) << 8);
-            let d2 = u16::from(c[1] >> 4) | (u16::from(c[2]) << 4);
-            if d1 < Q && n < N {
-                out[n] = d1;
-                n += 1;
-            }
-            if d2 < Q && n < N {
-                out[n] = d2;
-                n += 1;
-            }
+        for (c, room) in block.chunks_exact(3).zip(0..) {
+            // A block ago `n` was below 256, and it grew by two at most
+            // for each of the three bytes before these.
+            debug_assert!(n < N + 2 * room);
+            let d1 = i16::from(c[0]) | (i16::from(c[1] & 0x0f) << 8);
+            let d2 = i16::from(c[1] >> 4) | (i16::from(c[2]) << 4);
+            taken[n] = d1;
+            n += usize::from(d1 < Q);
+            taken[n] = d2;
+            n += usize::from(d2 < Q);
         }
     }
+    let mut out = ZERO;
+    out.copy_from_slice(&taken[..N]);
     out
 }
 
@@ -240,9 +308,9 @@ fn sample_small(seed: &[u8; 32], counter: u8) -> Poly {
     let mut out = ZERO;
     for (pair, byte) in out.chunks_exact_mut(2).zip(&bytes) {
         for (c, nibble) in pair.iter_mut().zip([byte & 0x0f, byte >> 4]) {
-            let x = u16::from(nibble & 1) + u16::from((nibble >> 1) & 1);
-            let y = u16::from((nibble >> 2) & 1) + u16::from(nibble >> 3);
-            *c = sub(x, y);
+            let x = i16::from(nibble & 1) + i16::from((nibble >> 1) & 1);
+            let y = i16::from((nibble >> 2) & 1) + i16::from(nibble >> 3);
+            *c = x - y;
         }
     }
     wipe(&mut bytes);
@@ -252,9 +320,10 @@ fn sample_small(seed: &[u8; 32], counter: u8) -> Poly {
 /// ByteEncode₁₂: 384 bytes for a polynomial.
 fn encode12(f: &Poly, out: &mut [u8]) {
     for (pair, bytes) in f.chunks_exact(2).zip(out.chunks_exact_mut(3)) {
-        bytes[0] = pair[0] as u8;
-        bytes[1] = (pair[0] >> 8) as u8 | (pair[1] << 4) as u8;
-        bytes[2] = (pair[1] >> 4) as u8;
+        let (a, b) = (canonical(pair[0]), canonical(pair[1]));
+        bytes[0] = a as u8;
+        bytes[1] = (a >> 8) as u8 | (b << 4) as u8;
+        bytes[2] = (b >> 4) as u8;
     }
 }
 
@@ -263,8 +332,8 @@ fn encode12(f: &Poly, out: &mut [u8]) {
 fn decode12(bytes: &[u8]) -> Option<Poly> {
     let mut f = ZERO;
     for (pair, bytes) in f.chunks_exact_mut(2).zip(bytes.chunks_exact(3)) {
-        pair[0] = u16::from(bytes[0]) | (u16::from(bytes[1] & 0x0f) << 8);
-        pair[1] = u16::from(bytes[1] >> 4) | (u16::from(bytes[2]) << 4);
+        pair[0] = i16::from(bytes[0]) | (i16::from(bytes[1] & 0x0f) << 8);
+        pair[1] = i16::from(bytes[1] >> 4) | (i16::from(bytes[2]) << 4);
         if pair[0] >= Q || pair[1] >= Q {
             return None;
         }
@@ -276,10 +345,10 @@ fn decode12(bytes: &[u8]) -> Option<Poly> {
 fn compress10(f: &Poly, out: &mut [u8]) {
     for (four, bytes) in f.chunks_exact(4).zip(out.chunks_exact_mut(5)) {
         let c = [
-            compress(four[0], 10),
-            compress(four[1], 10),
-            compress(four[2], 10),
-            compress(four[3], 10),
+            compress(canonical(four[0]), 10),
+            compress(canonical(four[1]), 10),
+            compress(canonical(four[2]), 10),
+            compress(canonical(four[3]), 10),
         ];
         bytes[0] = c[0] as u8;
         bytes[1] = (c[0] >> 8) as u8 | (c[1] << 2) as u8;
@@ -311,7 +380,8 @@ fn decompress10(bytes: &[u8]) -> Poly {
 /// Compress₄ then ByteEncode₄: 128 bytes for a polynomial.
 fn compress4(f: &Poly, out: &mut [u8]) {
     for (pair, byte) in f.chunks_exact(2).zip(out) {
-        *byte = compress(pair[0], 4) as u8 | (compress(pair[1], 4) << 4) as u8;
+        let (a, b) = (canonical(pair[0]), canonical(pair[1]));
+        *byte = compress(a, 4) as u8 | (compress(b, 4) << 4) as u8;
     }
 }
 
@@ -332,7 +402,7 @@ fn message_poly(m: &[u8; 32]) -> Poly {
     let mut f = ZERO;
     for (eight, byte) in f.chunks_exact_mut(8).zip(m) {
         for (bit, c) in eight.iter_mut().enumerate() {
-            let mask = 0u16.wrapping_sub(u16::from((byte >> bit) & 1));
+            let mask = -i16::from((byte >> bit) & 1);
             *c = mask & ((Q + 1) / 2);
         }
     }
@@ -345,7 +415,7 @@ fn poly_message(f: &Poly) -> [u8; 32] {
     let mut m = [0u8; 32];
     for (eight, byte) in f.chunks_exact(8).zip(&mut m) {
         for (bit, c) in eight.iter().enumerate() {
-            *byte |= (compress(*c, 1) as u8) << bit;
+            *byte |= (compress(canonical(*c), 1) as u8) << bit;
         }
     }
     m
@@ -435,11 +505,17 @@ impl DecapsKey {
         }
         // t̂ = Â ∘ ŝ + ê
         for i in 0..K {
-            let mut t = sample_small(&sigma, (K + i) as u8);
-            ntt(&mut t);
+            let mut t = ZERO;
             for j in 0..K {
                 add_product(&mut t, &key.a[i][j], &key.s[j]);
             }
+            let mut e = sample_small(&sigma, (K + i) as u8);
+            ntt(&mut e);
+            for (t, e) in t.iter_mut().zip(&e) {
+                // The products carry 1/R: times R, then the noise.
+                *t = canonical(montgomery(R_SQUARED, *t) + *e) as i16;
+            }
+            wipe(&mut e);
             encode12(&t, &mut key.encaps_key[384 * i..384 * (i + 1)]);
             key.t[i] = t;
         }
@@ -470,7 +546,7 @@ impl DecapsKey {
         inverse_ntt(&mut product);
         let mut w = decompress4(&c[320 * K..]);
         for (w, p) in w.iter_mut().zip(&product) {
-            *w = sub(*w, *p);
+            *w -= *p;
         }
         let mut m = poly_message(&w);
         wipe(&mut product);
@@ -504,7 +580,7 @@ impl DecapsKey {
 /// its hash, z), which the standard's test vectors use; a handshake never
 /// stores or sends one. (The tests that use them are giong-tls'; the copy
 /// of this file in giong-quic has them unused.)
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 #[allow(dead_code)]
 impl DecapsKey {
     pub(crate) const BYTES: usize = 384 * K + ENCAPS_KEY + 64;
@@ -580,9 +656,9 @@ mod tests {
     /// plain division.
     #[test]
     fn compression_is_the_rounding_of_the_standard() {
-        let q = u64::from(Q);
+        let q = Q as u64;
         for d in [1u32, 4, 10] {
-            for x in 0..Q {
+            for x in 0..Q as u16 {
                 // ⌈(2^d / q) · x⌋ mod 2^d, halves rounding up.
                 let exact = ((2 * (u64::from(x) << d) + q) / (2 * q)) % (1 << d);
                 assert_eq!(u64::from(compress(x, d)), exact, "Compress_{d}({x})");
@@ -590,92 +666,143 @@ mod tests {
             for y in 0..1u16 << d {
                 // ⌈(q / 2^d) · y⌋
                 let exact = (2 * q * u64::from(y) + (1 << d)) >> (d + 1);
-                assert_eq!(u64::from(decompress(y, d)), exact, "Decompress_{d}({y})");
-                assert_eq!(compress(decompress(y, d), d), y);
+                assert_eq!(decompress(y, d) as u64, exact, "Decompress_{d}({y})");
+                assert_eq!(compress(decompress(y, d) as u16, d), y);
             }
         }
     }
 
+    /// `a` modulo q, the slow way.
+    fn modulo(a: i64) -> i64 {
+        a.rem_euclid(i64::from(Q))
+    }
+
+    /// Every 16-bit number: `reduce` stays within `[0, q]` and `canonical`
+    /// within `[0, q)`, both congruent to what they were given.
     #[test]
-    fn the_field_arithmetic_is_arithmetic_modulo_q() {
-        let q = u32::from(Q);
-        // Every product when the test is cheap; under Miri a few rows.
-        let step = if cfg!(miri) { 409 } else { 1 };
-        for a in (0..Q).step_by(step) {
-            for b in (0..Q).step_by(if cfg!(miri) { 127 } else { 1 }) {
-                assert_eq!(u32::from(mul(a, b)), u32::from(a) * u32::from(b) % q);
-            }
-            let b = Q - 1 - a;
-            assert_eq!(u32::from(add(a, b)), (u32::from(a) + u32::from(b)) % q);
-            assert_eq!(u32::from(sub(a, b)), (u32::from(a) + q - u32::from(b)) % q);
+    fn reductions_of_every_number_are_right() {
+        for a in i16::MIN..=i16::MAX {
+            let r = reduce(a);
+            assert!((0..=Q).contains(&r), "reduce({a}) = {r}");
+            assert_eq!(modulo(r.into()), modulo(a.into()), "reduce({a})");
+            let c = canonical(a);
+            assert!(c < Q as u16, "canonical({a}) = {c}");
+            assert_eq!(i64::from(c), modulo(a.into()), "canonical({a})");
         }
-        // The largest value `reduce` is given: two products added.
-        let most = 2 * (q - 1) * (q - 1);
-        assert_eq!(u32::from(reduce(most)), most % q);
     }
 
-    /// The tables against the values FIPS 203 prints (appendix A).
+    /// Montgomery products over the whole range they are used on: one
+    /// factor at most q in absolute value, the other any 16-bit number.
+    #[test]
+    fn montgomery_products_are_products_divided_by_r() {
+        // Every `a` when the test is cheap; under Miri a few.
+        let step = if cfg!(miri) { 2731 } else { 1 };
+        for a in (-Q..=Q).step_by(step) {
+            for b in (i16::MIN..=i16::MAX).step_by(if cfg!(miri) { 4099 } else { 61 }) {
+                let r = montgomery(a, b);
+                assert!((-Q..=Q).contains(&r), "montgomery({a}, {b}) = {r}");
+                // r · R = a · b modulo q
+                let (a, b, r) = (i64::from(a), i64::from(b), i64::from(r));
+                assert_eq!(modulo(r << 16), modulo(a * b), "montgomery({a}, {b})");
+            }
+        }
+        for b in [i16::MIN, -Q, -1, 0, 1, Q, i16::MAX] {
+            for a in [-Q, Q] {
+                let r = i64::from(montgomery(a, b));
+                assert!(r.abs() <= i64::from(Q));
+                assert_eq!(modulo(r << 16), modulo(i64::from(a) * i64::from(b)));
+            }
+        }
+        assert_eq!((i64::from(Q_INVERSE) * i64::from(Q)) & 0xffff, 1);
+        assert_eq!(R_SQUARED, 1353);
+        // INVERSE_NTT_SCALE · 128 = R² modulo q
+        assert_eq!(modulo(i64::from(INVERSE_NTT_SCALE) * 128), 1353);
+    }
+
+    /// The tables against the values FIPS 203 prints (appendix A), once
+    /// out of Montgomery form.
     #[test]
     fn the_roots_are_those_of_the_standard() {
-        assert_eq!(ZETAS[..8], [1, 1729, 2580, 3289, 2642, 630, 1897, 848]);
-        assert_eq!(ZETAS[64..68], [17, 2761, 583, 2649]);
+        let plain = |table: &[i16]| -> Vec<u16> {
+            table.iter().map(|z| canonical(montgomery(*z, 1))).collect()
+        };
+        let (zetas, gammas) = (plain(&ZETAS), plain(&GAMMAS));
+        assert_eq!(zetas[..8], [1, 1729, 2580, 3289, 2642, 630, 1897, 848]);
+        assert_eq!(zetas[64..68], [17, 2761, 583, 2649]);
         assert_eq!(
-            ZETAS[120..],
+            zetas[120..],
             [1722, 1212, 1874, 1029, 2110, 2935, 885, 2154]
         );
-        assert_eq!(GAMMAS[..8], [17, 3312, 2761, 568, 583, 2746, 2649, 680]);
+        assert_eq!(gammas[..8], [17, 3312, 2761, 568, 583, 2746, 2649, 680]);
         for i in 0..64 {
-            assert_eq!(GAMMAS[2 * i], ZETAS[64 + i]);
-            assert_eq!(GAMMAS[2 * i + 1], Q - ZETAS[64 + i]);
+            assert_eq!(gammas[2 * i], zetas[64 + i]);
+            assert_eq!(gammas[2 * i + 1], Q as u16 - zetas[64 + i]);
         }
-        // 17 is a 256th root of unity, and a primitive one.
-        assert_eq!(mul(ZETAS[1], ZETAS[1]), Q - 1);
+        // Each is the representative nearest zero.
+        assert!(ZETAS.iter().chain(&GAMMAS).all(|z| z.abs() <= Q / 2));
     }
 
     fn pattern(seed: u16) -> Poly {
         let mut f = ZERO;
         for (i, c) in f.iter_mut().enumerate() {
-            *c = ((i as u32 * 2971 + u32::from(seed) * 811 + 5) % u32::from(Q)) as u16;
+            *c = ((i as u32 * 2971 + u32::from(seed) * 811 + 5) % Q as u32) as i16;
         }
         f
     }
 
-    #[test]
-    fn the_inverse_ntt_undoes_the_ntt() {
-        for seed in 0..4 {
-            let f = pattern(seed);
-            let mut g = f;
-            ntt(&mut g);
-            assert_ne!(g, f);
-            inverse_ntt(&mut g);
-            assert_eq!(g, f);
-        }
+    fn canonical_all(f: &Poly) -> Vec<u16> {
+        f.iter().map(|c| canonical(*c)).collect()
     }
 
-    /// The product in the NTT domain is the product of the polynomials
-    /// modulo X²⁵⁶ + 1, worked out the slow way.
+    /// The product in the NTT domain, brought back, is the product of the
+    /// polynomials modulo X²⁵⁶ + 1, worked out the slow way; and so is the
+    /// sum of three, the most `add_product` is asked for.
     #[test]
     fn products_of_the_ntt_domain_are_products_of_polynomials() {
-        let (f, g) = (pattern(1), pattern(2));
-        let q = u64::from(Q);
-        let mut slow = [0u64; N];
-        for i in 0..N {
-            for j in 0..N {
-                let p = u64::from(f[i]) * u64::from(g[j]) % q;
-                if i + j < N {
-                    slow[i + j] = (slow[i + j] + p) % q;
-                } else {
-                    slow[i + j - N] = (slow[i + j - N] + q - p) % q;
+        let q = Q as u64;
+        let slow = |f: &Poly, g: &Poly| {
+            let mut out = [0u64; N];
+            for i in 0..N {
+                for j in 0..N {
+                    let p = u64::from(canonical(f[i])) * u64::from(canonical(g[j])) % q;
+                    if i + j < N {
+                        out[i + j] = (out[i + j] + p) % q;
+                    } else {
+                        out[i + j - N] = (out[i + j - N] + q - p) % q;
+                    }
                 }
             }
+            out
+        };
+        let pairs = [
+            (pattern(1), pattern(2)),
+            (pattern(3), [Q - 1; N]),
+            ([Q - 1; N], [Q - 1; N]),
+        ];
+        let mut sum = ZERO;
+        let mut slow_sum = [0u64; N];
+        for (f, g) in &pairs {
+            let (mut a, mut b) = (*f, *g);
+            ntt(&mut a);
+            ntt(&mut b);
+            let mut c = ZERO;
+            add_product(&mut c, &a, &b);
+            add_product(&mut sum, &a, &b);
+            inverse_ntt(&mut c);
+            let expected = slow(f, g);
+            assert!(canonical_all(&c)
+                .iter()
+                .zip(expected)
+                .all(|(c, s)| u64::from(*c) == s));
+            for (sum, e) in slow_sum.iter_mut().zip(expected) {
+                *sum = (*sum + e) % q;
+            }
         }
-        let (mut a, mut b) = (f, g);
-        ntt(&mut a);
-        ntt(&mut b);
-        let mut c = ZERO;
-        add_product(&mut c, &a, &b);
-        inverse_ntt(&mut c);
-        assert!(c.iter().zip(slow).all(|(c, s)| u64::from(*c) == s));
+        inverse_ntt(&mut sum);
+        assert!(canonical_all(&sum)
+            .iter()
+            .zip(slow_sum)
+            .all(|(c, s)| u64::from(*c) == s));
     }
 
     #[test]
@@ -684,6 +811,13 @@ mod tests {
         let mut bytes = [0u8; 384];
         encode12(&f, &mut bytes);
         assert_eq!(decode12(&bytes), Some(f));
+        // Any representative of a coefficient encodes as the one in [0, q).
+        let mut loose = f;
+        loose[0] -= Q;
+        loose[1] += 2 * Q;
+        let mut same = [0u8; 384];
+        encode12(&loose, &mut same);
+        assert_eq!(same, bytes);
         // A coefficient of q, or more, is refused.
         bytes[0] = 0x01;
         bytes[1] = (bytes[1] & 0xf0) | 0x0d; // 0xd01 = 3329
@@ -700,7 +834,7 @@ mod tests {
         assert_eq!(c10, again);
         // Rounding to 10 bits moves a coefficient by at most ⌈q / 2¹¹⌉.
         for (a, b) in f.iter().zip(&back) {
-            let d = sub(*a, *b).min(sub(*b, *a));
+            let d = canonical(a - b).min(canonical(b - a));
             assert!(d <= 2, "{a} came back as {b}");
         }
         let mut c4 = [0u8; 128];

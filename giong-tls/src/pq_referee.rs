@@ -1,12 +1,14 @@
 //! This crate's ML-KEM-768 ([`crate::pq::mlkem`]) against its referees:
 //! the test vectors of NIST's ACVP server, the accumulated vectors other
-//! implementations publish, and libcrux's formally verified ML-KEM-768,
-//! byte for byte.
+//! implementations publish, and handshakes with aws-lc-rs. (A third, the
+//! formally verified ML-KEM-768 of libcrux, is compared byte for byte by
+//! the fuzz target `mlkem_reference`: it needs a newer Rust than this
+//! crate's tests may ask for.)
 //!
 //! Kept out of `src/pq`, whose files giong-quic copies: the copy is
 //! checked to be identical there, so these tests stand for both.
 
-use crate::pq::mlkem::{self, DecapsKey, CIPHERTEXT, ENCAPS_KEY};
+use crate::pq::mlkem::{self, DecapsKey, CIPHERTEXT};
 use crate::pq::sha3::{sha3_256, shake128};
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -119,77 +121,6 @@ fn digest(all: &[u8]) -> String {
     let mut out = [0u8; 32];
     shake128(&[all]).squeeze(&mut out);
     out.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Random keys, messages and ciphertexts: this crate and libcrux give the
-/// same bytes at every step, whichever of the two made the key or the
-/// ciphertext.
-#[test]
-#[cfg_attr(miri, ignore = "libcrux picks its code by processor at run time")]
-fn every_step_gives_the_bytes_libcrux_gives() {
-    use libcrux_ml_kem::mlkem768 as referee;
-    use ring::rand::{SecureRandom, SystemRandom};
-
-    let rng = SystemRandom::new();
-    for round in 0..300 {
-        let mut seed = [0u8; 64];
-        let mut m = [0u8; 32];
-        rng.fill(&mut seed).unwrap();
-        rng.fill(&mut m).unwrap();
-        let context = || format!("round {round}, seed {seed:02x?}, m {m:02x?}");
-
-        let ours = DecapsKey::generate(seed);
-        let theirs = referee::generate_key_pair(seed);
-        assert_eq!(
-            ours.encaps_key(),
-            theirs.public_key().as_slice(),
-            "{}",
-            context()
-        );
-        assert_eq!(
-            ours.to_bytes(),
-            theirs.private_key().as_slice(),
-            "{}",
-            context()
-        );
-
-        let (c, k) = mlkem::encapsulate(ours.encaps_key(), m).unwrap();
-        let (their_c, their_k) = referee::encapsulate(theirs.public_key(), m);
-        assert_eq!(&c, their_c.as_slice(), "{}", context());
-        assert_eq!(k, their_k, "{}", context());
-        assert_eq!(ours.decapsulate(&c), k, "{}", context());
-        assert_eq!(
-            referee::decapsulate(theirs.private_key(), &their_c),
-            k,
-            "{}",
-            context()
-        );
-
-        // A ciphertext changed in one bit, and one of random bytes.
-        let mut changed = c;
-        changed[usize::from(seed[0]) * 4 + usize::from(seed[1] % 64)] ^= 1 << (seed[2] % 8);
-        let mut noise = [0u8; CIPHERTEXT];
-        rng.fill(&mut noise).unwrap();
-        for bad in [changed, noise] {
-            let their_bad = referee::MlKem768Ciphertext::from(bad);
-            assert_eq!(
-                ours.decapsulate(&bad),
-                referee::decapsulate(theirs.private_key(), &their_bad),
-                "{}, ciphertext {bad:02x?}",
-                context()
-            );
-        }
-
-        // Both agree on which keys are keys: one coefficient pushed to q
-        // or above is refused by both.
-        let mut bad_key = *ours.encaps_key();
-        let pair = usize::from(seed[3]) % (ENCAPS_KEY / 3 - 11);
-        bad_key[3 * pair] = 0xff;
-        bad_key[3 * pair + 1] |= 0x0f;
-        let their_key = referee::MlKem768PublicKey::from(bad_key);
-        assert!(!referee::validate_public_key(&their_key), "{}", context());
-        assert!(mlkem::encapsulate(&bad_key, m).is_none(), "{}", context());
-    }
 }
 
 mod handshakes {

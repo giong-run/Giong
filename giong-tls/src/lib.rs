@@ -4,6 +4,11 @@
 //! and 1.3, `ring` for cryptography, no OpenSSL): [`TlsAcceptor`] for
 //! servers, [`TlsConnector`] for clients. Both produce a [`TlsStream`].
 //!
+//! TLS 1.3 connections agree on their keys with X25519MLKEM768 when the
+//! peer knows it: a key exchange that stays secret from an attacker who
+//! records the traffic today and has a quantum computer later. Peers that
+//! do not know it get X25519 as before, in the same round trips.
+//!
 //! A server:
 //!
 //! ```no_run
@@ -108,6 +113,7 @@ pub use rustls_pki_types::CertificateDer;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
+    pub use crate::pq::{check_key_shares, mlkem768};
     pub use crate::records::check_records;
 }
 
