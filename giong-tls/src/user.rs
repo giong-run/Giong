@@ -787,7 +787,8 @@ fn close_step<Data>(
         ConnectionState::PeerClosed => Some(true),
         ConnectionState::WriteTraffic(mut w) => {
             let start = queued.len();
-            queued.resize(start + MAX_RECORD, 0);
+            // As in `encode`: the alert stays queued in rustls when there
+            // is no room for it, and the second call takes it.
             let res = match w.queue_close_notify(&mut queued[start..]) {
                 Err(EncryptError::InsufficientSize(s)) => {
                     queued.resize(start + s.required_size, 0);
@@ -808,10 +809,11 @@ fn close_step<Data>(
 /// Appends a record rustls emits to `queued`, making room as it asks.
 fn encode(queued: &mut Vec<u8>, mut encode: impl FnMut(&mut [u8]) -> Result<usize, EncodeError>) {
     let start = queued.len();
-    queued.resize(start + MAX_RECORD, 0);
+    // Asked with no room first: rustls then says how much the record
+    // needs and keeps it, and exactly that much is made (and zeroed)
+    // instead of a whole record's 18 KiB for a flight of a few hundred
+    // bytes.
     let res = match encode(&mut queued[start..]) {
-        // A flight bigger than a record (a long certificate chain): rustls
-        // says how much room it needs.
         Err(EncodeError::InsufficientSize(s)) => {
             queued.resize(start + s.required_size, 0);
             encode(&mut queued[start..])
@@ -821,5 +823,54 @@ fn encode(queued: &mut Vec<u8>, mut encode: impl FnMut(&mut [u8]) -> Result<usiz
     match res {
         Ok(n) => queued.truncate(start + n),
         Err(_) => queued.truncate(start),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::unbuffered::InsufficientSizeError;
+
+    use super::*;
+
+    /// A stand-in for rustls with a record of `len` bytes to hand over: it
+    /// refuses a buffer that is too small and says what it needs, as
+    /// `EncodeTlsData::encode` does.
+    fn record(
+        len: usize,
+        calls: &mut usize,
+    ) -> impl FnMut(&mut [u8]) -> Result<usize, EncodeError> + '_ {
+        move |out| {
+            *calls += 1;
+            if out.len() < len {
+                return Err(InsufficientSizeError { required_size: len }.into());
+            }
+            out[..len].fill(0xa5);
+            Ok(len)
+        }
+    }
+
+    #[test]
+    fn a_record_gets_the_room_it_asks_for_and_no_more() {
+        let mut queued = vec![1, 2, 3];
+        let mut calls = 0;
+        encode(&mut queued, record(300, &mut calls));
+        assert_eq!(calls, 2);
+        assert_eq!(queued.len(), 303);
+        assert_eq!(&queued[..3], &[1, 2, 3]);
+        assert!(queued[3..].iter().all(|&b| b == 0xa5));
+        // Not a whole record's worth (18 KiB) for 300 bytes.
+        assert!(queued.capacity() < 1024, "{}", queued.capacity());
+
+        // A flight longer than a record (a long certificate chain) fits too.
+        let mut calls = 0;
+        encode(&mut queued, record(40_000, &mut calls));
+        assert_eq!(queued.len(), 40_303);
+    }
+
+    #[test]
+    fn a_record_rustls_fails_to_hand_over_leaves_nothing_behind() {
+        let mut queued = vec![1, 2, 3];
+        encode(&mut queued, |_| Err(EncodeError::AlreadyEncoded));
+        assert_eq!(queued, [1, 2, 3]);
     }
 }

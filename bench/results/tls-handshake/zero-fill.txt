@@ -1,0 +1,49 @@
+What zeroing a record's worth of buffer costs: counted by callgrind, and in time.
+Same machine and toolchain as machine.txt. The program (rustc -O m.rs):
+
+    use std::hint::black_box;
+    fn main() {
+        let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
+        let mut v: Vec<u8> = Vec::with_capacity(40000);
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let start = v.len();
+            v.resize(black_box(start + 18437), 0);
+            black_box(&mut v);
+            v.truncate(start + 300);
+            black_box(&mut v);
+            v.clear();
+        }
+        eprintln!("{:?} per round", t.elapsed() / n as u32);
+    }
+
+$ valgrind --tool=callgrind --callgrind-out-file=/dev/null ./m 1000   # then 2000
+Collected : 18928036
+Collected : 37415992
+(37415992 - 18928036) / 1000 = 18,488 instructions per round of 18,437 bytes
+
+$ taskset -c 2 ./m 1000000   # twice
+132ns per round
+136ns per round
+
+Instructions per connection with and without the fills (bench/tls-handshake.sh's
+method, giong rows, io_uring; main at 9d34839 against this change):
+
+key exchange	handshake	before	after
+X25519MLKEM768	full	5250172	5120617
+X25519MLKEM768	resumed	3679157	3551275
+X25519	full	3971441	3839394
+X25519	resumed	2313655	2184438
+
+The request path and an idle connection, with and without the change
+(scripts/instr.py measure --cases https,idle-https --rounds 3; the idle rows three
+times each, resident set per run):
+
+row	driver	before	after
+https instructions per request	io_uring	23627.2	23630.7
+https instructions per request	epoll	24556.8	24564.4
+https allocations per request	both	8.0	8.0
+idle-https heap bytes per connection	io_uring	1591.6	1591.5
+idle-https heap bytes per connection	epoll	1648.3	1648.3
+idle-https resident bytes per connection	io_uring	4255.7 3881.0 3649.5	4206.6 3680.3 3862.5
+idle-https resident bytes per connection	epoll	3784.7 3766.3 3555.3	4069.4 3221.5 3749.9
