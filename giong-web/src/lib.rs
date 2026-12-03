@@ -133,7 +133,7 @@ pub use req::Req;
 pub use router::{App, Router};
 pub use routes::{RouteEntry, RouteList};
 
-/// WebSocket routes: giong-http's [`websocket`](giong_http::websocket)
+/// WebSocket routes: giong-http's [`websocket`]
 /// module, re-exported (feature `websocket`).
 ///
 /// ```no_run

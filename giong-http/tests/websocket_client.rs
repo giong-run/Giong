@@ -2,7 +2,6 @@
 //! and without permessage-deflate, and against a server that is not
 //! giong's (tokio-tungstenite, on Tokio in another thread).
 
-use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
