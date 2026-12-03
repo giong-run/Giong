@@ -64,7 +64,7 @@ enum Side {
     /// rustls, until the handshake is over (and after it, for a connection
     /// [`Records`] does not take). Boxed, so that the stream is not the
     /// size of rustls' connection once records take over.
-    Server(Box<UnbufferedServerConnection>),
+    Server(Box<Server>),
     Client(Box<UnbufferedClientConnection>),
     /// After the handshake: see [`records`].
     Records(Box<Records>),
@@ -102,6 +102,27 @@ pub(crate) struct User {
     failed: Option<rustls::Error>,
 }
 
+/// A server's rustls connection, and the application traffic secrets
+/// caught during its handshake for [`Records`] (see [`records::capture`]).
+struct Server {
+    conn: UnbufferedServerConnection,
+    traffic: Option<records::capture::Traffic>,
+}
+
+impl std::ops::Deref for Server {
+    type Target = UnbufferedServerConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
 impl User {
     /// `records`: the connection may move to [`Records`] after its
     /// handshake (see [`records::allowed`]).
@@ -109,7 +130,13 @@ impl User {
         conn: UnbufferedServerConnection,
         records: bool,
     ) -> Result<Self, rustls::Error> {
-        Self::new(Side::Server(Box::new(conn)), records)
+        Self::new(
+            Side::Server(Box::new(Server {
+                conn,
+                traffic: None,
+            })),
+            records,
+        )
     }
 
     pub(crate) fn client(
@@ -204,7 +231,7 @@ impl User {
             return;
         }
         let taken = match mem::replace(&mut self.side, Side::Moving) {
-            Side::Server(c) => Records::server(*c),
+            Side::Server(c) => Records::server(c.conn, c.traffic),
             Side::Client(c) => Records::client(*c),
             other => {
                 self.side = other;
@@ -405,7 +432,17 @@ impl User {
             let incoming = &mut buf[*used..];
             let (discard, step) = match &mut self.side {
                 Side::Server(c) => {
-                    let status = c.process_tls_records(incoming);
+                    // A connection that will move to records catches the
+                    // secrets rustls makes on this call (see `capture`).
+                    let catch = self.records && c.traffic.is_none();
+                    if catch {
+                        records::capture::arm();
+                    }
+                    let Server { conn, traffic } = &mut **c;
+                    let status = conn.process_tls_records(incoming);
+                    if catch {
+                        *traffic = records::capture::take();
+                    }
                     handle(status, &mut self.queued, plain)
                 }
                 Side::Client(c) => {

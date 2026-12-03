@@ -701,7 +701,7 @@ impl Server {
     /// session), still watched for the next request, and its place under
     /// [`max_connections`](Self::max_connections) are kept: about 190 bytes
     /// of resident memory per idle plain connection instead of 1.2 KiB, and
-    /// 1.9 KiB per idle HTTPS one instead of 3.0 KiB (a TLS
+    /// 1.2 KiB per idle HTTPS one instead of 3.0 KiB (a TLS
     /// connection also gives back its record keys, built again for its next
     /// request). When the client sends its next request (or closes), a new
     /// task serves the connection as the old one would have. The idle

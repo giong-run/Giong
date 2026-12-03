@@ -5,17 +5,18 @@
 //! hands its traffic keys over, as it would to the kernel for kTLS
 //! (`dangerous_into_kernel_connection`), and [`Records`] encrypts and
 //! decrypts the records from then on, with the same `ring` AEAD rustls would
-//! have called. rustls' `KernelConnection` stays for what still needs the
-//! key schedule: new keys after a `KeyUpdate`, and the session tickets a
-//! server sends a client.
+//! have called. New keys after a `KeyUpdate` come from a server's own key
+//! schedule ([`Schedule`], from the traffic secrets caught during its
+//! handshake, see [`capture`]); a client keeps rustls' `KernelConnection`,
+//! which also takes the session tickets the server sends it.
 //!
 //! Why: a connection rustls keeps after its handshake holds about 3.4 KiB
 //! (the connection itself, 640 bytes of handshake reassembly kept for the
 //! connection's life, its state machine, the boxed keys, two queues), and
 //! every record goes through its deframer, message types and state machine.
-//! What is kept here is the two keys, their sequence numbers and rustls'
-//! `KernelConnection`; a record costs a header check, the AEAD and the
-//! content type.
+//! What a server keeps here is the two keys, their sequence numbers and its
+//! two traffic secrets (352 bytes in all; with rustls' `KernelConnection` it
+//! was 1,016); a record costs a header check, the AEAD and the content type.
 //!
 //! What a record may be follows RFC 8446 section 5 and what rustls accepts:
 //! the outer type is always application data, the record at most 2^14 + 256
@@ -25,6 +26,7 @@
 //! with the alert rustls would send.
 
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::hkdf;
 use rustls::client::{ClientConnectionData, UnbufferedClientConnection};
 use rustls::kernel::KernelConnection;
 use rustls::pki_types::CertificateDer;
@@ -108,18 +110,35 @@ pub(crate) fn takes(version: Option<ProtocolVersion>, suite: Option<SupportedCip
 struct Key {
     sealing: Option<Box<LessSafeKey>>,
     algorithm: &'static aead::Algorithm,
-    secret: Secret,
+    secret: Secret<32>,
     iv: [u8; aead::NONCE_LEN],
     seq: u64,
 }
 
-/// A key's bytes (16 or 32), zeroed when dropped.
-struct Secret {
-    bytes: [u8; 32],
+/// Secret bytes, up to `N`: a key (16 or 32) or a traffic secret (32 or
+/// 48), zeroed when dropped.
+pub(crate) struct Secret<const N: usize> {
+    bytes: [u8; N],
     len: u8,
 }
 
-impl Drop for Secret {
+impl<const N: usize> Secret<N> {
+    /// `None` if `bytes` is longer than `N`.
+    fn new(bytes: &[u8]) -> Option<Self> {
+        let mut secret = Secret {
+            bytes: [0; N],
+            len: u8::try_from(bytes.len()).ok()?,
+        };
+        secret.bytes.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(secret)
+    }
+
+    fn get(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+impl<const N: usize> Drop for Secret<N> {
     fn drop(&mut self) {
         for b in &mut self.bytes {
             // SAFETY: a write to a byte this struct owns; volatile, so that
@@ -143,19 +162,22 @@ impl Key {
                 ))
             }
         };
-        let key = key.as_ref();
-        if key.len() != algorithm.key_len() || key.len() > 32 {
-            return Err(Error::General("a key of the wrong length".into()));
-        }
-        let mut secret = Secret {
-            bytes: [0; 32],
-            len: key.len() as u8,
-        };
-        secret.bytes[..key.len()].copy_from_slice(key);
         let iv = iv
             .as_ref()
             .try_into()
             .map_err(|_| Error::General("an IV of the wrong length".into()))?;
+        Self::from_parts(seq, algorithm, key.as_ref(), iv)
+    }
+
+    fn from_parts(
+        seq: u64,
+        algorithm: &'static aead::Algorithm,
+        key: &[u8],
+        iv: [u8; aead::NONCE_LEN],
+    ) -> Result<Self, Error> {
+        let secret = Secret::new(key)
+            .filter(|_| key.len() == algorithm.key_len())
+            .ok_or_else(|| Error::General("a key of the wrong length".into()))?;
         let mut key = Key {
             sealing: None,
             algorithm,
@@ -178,8 +200,7 @@ impl Key {
 
     #[cold]
     fn build(&self) -> Result<Box<LessSafeKey>, Error> {
-        let secret = &self.secret.bytes[..usize::from(self.secret.len)];
-        let key = UnboundKey::new(self.algorithm, secret)
+        let key = UnboundKey::new(self.algorithm, self.secret.get())
             .map_err(|_| Error::General("a key of the wrong length".into()))?;
         Ok(Box::new(LessSafeKey::new(key)))
     }
@@ -195,19 +216,233 @@ impl Key {
     }
 }
 
-/// rustls' half of the connection: the key schedule.
+/// What makes the next keys after a `KeyUpdate`: a server's own key
+/// schedule, or rustls' `KernelConnection`.
 enum Peer {
-    Server(KernelConnection<ServerConnectionData>),
-    Client(KernelConnection<ClientConnectionData>),
+    /// A server whose traffic secrets rustls logged during the handshake
+    /// (see [`capture`]): rustls' connection is dropped, and what an idle
+    /// HTTPS connection keeps falls by about 780 bytes (rustls'
+    /// `KernelConnection` is 560 bytes, most of it QUIC state a TCP
+    /// connection never uses, and its key schedule 224 more).
+    Server(Schedule),
+    /// A server whose secrets were not caught (a configuration made
+    /// elsewhere, as for kTLS): rustls keeps the key schedule.
+    ServerRustls(Box<KernelConnection<ServerConnectionData>>),
+    /// A client: rustls also takes the server's session tickets.
+    Client(Box<KernelConnection<ClientConnectionData>>),
 }
 
 impl Peer {
-    fn next_secrets(&mut self, sending: bool) -> Result<(u64, ConnectionTrafficSecrets), Error> {
-        match (self, sending) {
-            (Peer::Server(c), true) => c.update_tx_secret(),
-            (Peer::Server(c), false) => c.update_rx_secret(),
-            (Peer::Client(c), true) => c.update_tx_secret(),
-            (Peer::Client(c), false) => c.update_rx_secret(),
+    fn next_key(&mut self, sending: bool) -> Result<Key, Error> {
+        let (seq, secrets) = match (self, sending) {
+            (Peer::Server(s), _) => return s.next_key(sending),
+            (Peer::ServerRustls(c), true) => c.update_tx_secret()?,
+            (Peer::ServerRustls(c), false) => c.update_rx_secret()?,
+            (Peer::Client(c), true) => c.update_tx_secret()?,
+            (Peer::Client(c), false) => c.update_rx_secret()?,
+        };
+        Key::new(seq, &secrets)
+    }
+}
+
+/// A TLS 1.3 server's key schedule after the handshake (RFC 8446, section
+/// 7): the two application traffic secrets, from which a `KeyUpdate` makes
+/// the next ones (7.2) and their keys (7.3), with `ring`'s HKDF. What
+/// rustls' `KernelConnection` does, without the rest of what it holds.
+struct Schedule {
+    hkdf: hkdf::Algorithm,
+    aead: &'static aead::Algorithm,
+    rx: Secret<48>,
+    tx: Secret<48>,
+}
+
+impl Schedule {
+    /// The server's schedule from the secrets caught during its handshake,
+    /// if they are the ones `secrets` (rustls' sending key) came from.
+    fn server(traffic: &capture::Traffic, secrets: &ConnectionTrafficSecrets) -> Option<Self> {
+        let (aead, hkdf, iv) = match secrets {
+            ConnectionTrafficSecrets::Aes128Gcm { iv, .. } => {
+                (&aead::AES_128_GCM, hkdf::HKDF_SHA256, iv)
+            }
+            ConnectionTrafficSecrets::Aes256Gcm { iv, .. } => {
+                (&aead::AES_256_GCM, hkdf::HKDF_SHA384, iv)
+            }
+            ConnectionTrafficSecrets::Chacha20Poly1305 { iv, .. } => {
+                (&aead::CHACHA20_POLY1305, hkdf::HKDF_SHA256, iv)
+            }
+            _ => return None,
+        };
+        let hash_len = hkdf.hmac_algorithm().digest_algorithm().output_len();
+        if traffic.client.get().len() != hash_len || traffic.server.get().len() != hash_len {
+            return None;
+        }
+        // The IV of the sending key, made again from the caught server
+        // secret: it matches only if the secrets are this connection's.
+        let mut check = [0; aead::NONCE_LEN];
+        expand_label(hkdf, traffic.server.get(), b"iv", &mut check);
+        if check != *iv.as_ref() {
+            return None;
+        }
+        Some(Schedule {
+            hkdf,
+            aead,
+            rx: Secret::new(traffic.client.get())?,
+            tx: Secret::new(traffic.server.get())?,
+        })
+    }
+
+    /// Moves one direction to its next traffic secret and returns its key,
+    /// whose records count from 0.
+    fn next_key(&mut self, sending: bool) -> Result<Key, Error> {
+        let secret = if sending { &mut self.tx } else { &mut self.rx };
+        let mut next = Secret::<48> {
+            bytes: [0; 48],
+            len: secret.len,
+        };
+        expand_label(
+            self.hkdf,
+            secret.get(),
+            b"traffic upd",
+            &mut next.bytes[..usize::from(secret.len)],
+        );
+        *secret = next;
+        let mut key = Secret::<32> {
+            bytes: [0; 32],
+            len: self.aead.key_len() as u8,
+        };
+        let mut iv = [0; aead::NONCE_LEN];
+        let len = usize::from(key.len);
+        expand_label(self.hkdf, secret.get(), b"key", &mut key.bytes[..len]);
+        expand_label(self.hkdf, secret.get(), b"iv", &mut iv);
+        Key::from_parts(0, self.aead, key.get(), iv)
+    }
+}
+
+/// HKDF-Expand-Label(secret, label, "", out.len()) (RFC 8446, section 7.1).
+fn expand_label(algorithm: hkdf::Algorithm, secret: &[u8], label: &[u8], out: &mut [u8]) {
+    struct Len(usize);
+    impl hkdf::KeyType for Len {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+    let length = (out.len() as u16).to_be_bytes();
+    let label_len = [(b"tls13 ".len() + label.len()) as u8];
+    let info: [&[u8]; 5] = [&length, &label_len, b"tls13 ", label, &[0]];
+    hkdf::Prk::new_less_safe(algorithm, secret)
+        .expand(&info, Len(out.len()))
+        .and_then(|okm| okm.fill(out))
+        .expect("at most 255 hash lengths");
+}
+
+/// Catching a server's application traffic secrets as rustls makes them.
+///
+/// rustls hands them to the configuration's `KeyLog` (as it does for
+/// `SSLKEYLOGFILE`) and to nothing else a caller can reach. A server
+/// configuration of this crate gets a [`Catcher`] in front of its own
+/// `KeyLog`; while a connection that will move to [`Records`] has rustls
+/// process its records, the thread is armed ([`arm`]), and the secrets
+/// rustls makes on that call are taken ([`take`]) into the connection
+/// before anything else runs on the thread. [`Schedule::server`] then
+/// checks they are this connection's. Secrets caught nowhere else are
+/// never kept: arming drops what an earlier call left.
+pub(crate) mod capture {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use rustls::KeyLog;
+
+    use super::Secret;
+
+    const CLIENT: &str = "CLIENT_TRAFFIC_SECRET_0";
+    const SERVER: &str = "SERVER_TRAFFIC_SECRET_0";
+
+    /// A server's first application traffic secrets.
+    pub(crate) struct Traffic {
+        pub(super) client: Secret<48>,
+        pub(super) server: Secret<48>,
+    }
+
+    #[derive(Default)]
+    struct Caught {
+        armed: bool,
+        client: Option<Secret<48>>,
+        server: Option<Secret<48>>,
+    }
+
+    thread_local! {
+        static CAUGHT: RefCell<Caught> = RefCell::new(Caught::default());
+    }
+
+    /// The thread catches the next secrets rustls logs.
+    pub(crate) fn arm() {
+        CAUGHT.with(|c| {
+            *c.borrow_mut() = Caught {
+                armed: true,
+                ..Caught::default()
+            }
+        });
+    }
+
+    /// Disarms the thread; returns both secrets if they were caught.
+    pub(crate) fn take() -> Option<Traffic> {
+        CAUGHT.with(|c| {
+            let caught = std::mem::take(&mut *c.borrow_mut());
+            Some(Traffic {
+                client: caught.client?,
+                server: caught.server?,
+            })
+        })
+    }
+
+    /// The `KeyLog` of a server configuration: catches the two secrets on
+    /// an armed thread, and passes everything on to the configuration's
+    /// own `KeyLog` as before.
+    #[derive(Debug)]
+    pub(crate) struct Catcher {
+        inner: Arc<dyn KeyLog>,
+    }
+
+    impl Catcher {
+        /// Puts a catcher in front of `config`'s `KeyLog`, once.
+        pub(crate) fn install(config: &mut rustls::ServerConfig) {
+            if config.key_log.will_log(MARK) {
+                return;
+            }
+            config.key_log = Arc::new(Catcher {
+                inner: config.key_log.clone(),
+            });
+        }
+    }
+
+    /// A label no rustls secret has: a catcher says it logs it, which is
+    /// how [`Catcher::install`] knows one is in place.
+    const MARK: &str = "GIONG_TLS_CATCHER";
+
+    impl KeyLog for Catcher {
+        fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+            if label == CLIENT || label == SERVER {
+                CAUGHT.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.armed {
+                        let slot = if label == CLIENT {
+                            &mut c.client
+                        } else {
+                            &mut c.server
+                        };
+                        *slot = Secret::new(secret);
+                    }
+                });
+            }
+            if self.inner.will_log(label) {
+                self.inner.log(label, client_random, secret);
+            }
+        }
+
+        fn will_log(&self, label: &str) -> bool {
+            label == MARK
+                || ((label == CLIENT || label == SERVER) && CAUGHT.with(|c| c.borrow().armed))
+                || self.inner.will_log(label)
         }
     }
 }
@@ -253,17 +488,30 @@ pub(crate) struct Records {
 impl Records {
     /// Takes over a server connection whose handshake is over. The caller
     /// has checked [`takes`] and that rustls holds no received bytes.
-    pub(crate) fn server(conn: UnbufferedServerConnection) -> Result<Self, Error> {
+    /// `traffic`: the secrets caught during its handshake (see
+    /// [`capture`]), if any; without them rustls keeps the key schedule.
+    pub(crate) fn server(
+        conn: UnbufferedServerConnection,
+        traffic: Option<capture::Traffic>,
+    ) -> Result<Self, Error> {
         let settled = describe(&conn);
         let (secrets, kernel) = conn.dangerous_into_kernel_connection()?;
-        Self::new(secrets, Peer::Server(kernel), settled)
+        let schedule = traffic.and_then(|t| Schedule::server(&t, &secrets.tx.1));
+        let peer = match schedule {
+            Some(schedule) => {
+                drop(kernel);
+                Peer::Server(schedule)
+            }
+            None => Peer::ServerRustls(Box::new(kernel)),
+        };
+        Self::new(secrets, peer, settled)
     }
 
     /// [`server`](Self::server) for a client connection.
     pub(crate) fn client(conn: UnbufferedClientConnection) -> Result<Self, Error> {
         let settled = describe(&conn);
         let (secrets, kernel) = conn.dangerous_into_kernel_connection()?;
-        Self::new(secrets, Peer::Client(kernel), settled)
+        Self::new(secrets, Peer::Client(Box::new(kernel)), settled)
     }
 
     fn new(secrets: rustls::ExtractedSecrets, peer: Peer, settled: Settled) -> Result<Self, Error> {
@@ -284,7 +532,7 @@ impl Records {
     }
 
     pub(crate) fn is_server(&self) -> bool {
-        matches!(self.peer, Peer::Server(_))
+        matches!(self.peer, Peer::Server(_) | Peer::ServerRustls(_))
     }
 
     /// The connection is idle: the expanded keys go back (see [`Key`]).
@@ -505,7 +753,7 @@ impl Records {
                     Peer::Client(c) => c
                         .handle_new_session_ticket(body)
                         .map_err(|e| fail(AlertDescription::DecodeError, e))?,
-                    Peer::Server(_) => return Err(unexpected_handshake()),
+                    Peer::Server(_) | Peer::ServerRustls(_) => return Err(unexpected_handshake()),
                 },
                 KEY_UPDATE => {
                     // The keys change after this message, so it has to end
@@ -553,11 +801,10 @@ impl Records {
             ));
         }
         self.key_updates_left -= 1;
-        let (seq, secrets) = self
+        self.rx = self
             .peer
-            .next_secrets(false)
+            .next_key(false)
             .map_err(|e| fail(AlertDescription::InternalError, e))?;
-        self.rx = Key::new(seq, &secrets).map_err(|e| fail(AlertDescription::InternalError, e))?;
         if requested {
             self.update_sending_key(queued)
                 .map_err(|e| fail(AlertDescription::InternalError, e))?;
@@ -569,8 +816,7 @@ impl Records {
     /// sending key.
     fn update_sending_key(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
         self.seal_record(HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 0], out)?;
-        let (seq, secrets) = self.peer.next_secrets(true)?;
-        self.tx = Key::new(seq, &secrets)?;
+        self.tx = self.peer.next_key(true)?;
         Ok(())
     }
 
@@ -778,8 +1024,7 @@ pub(crate) mod harness {
         records
             .seal_record(HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 1], out)
             .expect("sealed");
-        let (seq, secrets) = records.peer.next_secrets(true).expect("next key");
-        records.tx = Key::new(seq, &secrets).expect("a key");
+        records.tx = records.peer.next_key(true).expect("next key");
     }
 
     /// Sends a KeyUpdate that asks for none back.
@@ -956,6 +1201,7 @@ mod tests {
             )
             .unwrap();
         server.enable_secret_extraction = true;
+        capture::Catcher::install(&mut server);
         let mut roots = RootCertStore::empty();
         roots.add(chain[0].clone()).unwrap();
         let mut client = ClientConfig::builder_with_provider(provider)
@@ -998,6 +1244,12 @@ mod tests {
             let mut pair = Pair::with(server, client, true, true);
             assert!(pair.client.records_mut().is_some(), "{suite:?} client");
             assert!(pair.server.records_mut().is_some(), "{suite:?} server");
+            // The server keeps the key schedule itself, rustls' connection
+            // gone.
+            assert!(
+                matches!(pair.server.records_mut().unwrap().peer, Peer::Server(_)),
+                "{suite:?} server schedule"
+            );
             for len in [
                 0,
                 1,
@@ -1063,6 +1315,44 @@ mod tests {
                     .expect("rustls took the key update");
                 assert_eq!(send(rustls, records, b"after"), b"after");
                 assert_eq!(send(records, rustls, b"after"), b"after");
+            }
+        }
+    }
+
+    /// The server's own key schedule makes the keys rustls makes, through
+    /// a chain of key updates both ways, with each suite's hash.
+    #[test]
+    fn the_servers_own_key_schedule_follows_rustls_through_key_updates() {
+        let cert = cert();
+        for suite in tls13() {
+            let (server, client) = configs(&cert, suite);
+            // The client is rustls alone, records and key schedule.
+            let mut pair = Pair::with(server, client, false, true);
+            let _ = pair.exchange();
+            assert!(pair.client.records_mut().is_none());
+            assert!(matches!(
+                pair.server.records_mut().unwrap().peer,
+                Peer::Server(_)
+            ));
+            for round in 0..5 {
+                let mut wire = Vec::new();
+                request_key_update(pair.server.records_mut().unwrap(), &mut wire);
+                let mut plain = Vec::new();
+                pair.client
+                    .read_tls(&wire, &mut plain)
+                    .ok()
+                    .expect("rustls took the key update");
+                let d = data(1000 + round);
+                assert_eq!(
+                    send(&mut pair.client, &mut pair.server, &d),
+                    d,
+                    "{suite:?} {round}"
+                );
+                assert_eq!(
+                    send(&mut pair.server, &mut pair.client, &d),
+                    d,
+                    "{suite:?} {round}"
+                );
             }
         }
     }

@@ -26,9 +26,10 @@
 //! generation and the deadline), its place in the deadline queue (12) and
 //! the driver's registration of its receive, instead of about 1.2 KiB
 //! (`bench/results/idle-park`). A TLS one's entry holds its `TlsStream`,
-//! whose session (the traffic secrets, rustls' state for key updates and
-//! the stream's buffers) stays on the heap: 1.9 KiB of resident memory per
-//! idle HTTPS connection instead of 3.0 KiB (`bench/results/tls-park`). After a burst of connections parks, the
+//! whose session (its traffic secrets and key schedule) stays on the heap:
+//! 1.2 KiB of resident memory per idle HTTPS connection instead of 3.0 KiB
+//! (`bench/results/tls-park`, `bench/results/tls-schedule`). After a burst
+//! of connections parks, the
 //! memory of their tasks goes back to the system (see
 //! `giong::release_free_memory`). A connection busier than one request per
 //! `park_idle_after` never parks, and the request path pays nothing: the

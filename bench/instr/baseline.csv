@@ -265,6 +265,14 @@
 # in this case of 2,000 connections. The instruction rows moved by the
 # difference measured on main 5210914 and the change, 3 rounds on a 4-vCPU cloud
 # VM: https +19.3 (io_uring) and +24.4 (epoll), http1 -4.8 and -5.4.
+# The idle-https and idle-h2-tls heap and resident-set rows: a TLS server
+# keeps its own TLS 1.3 key schedule after the handshake and drops rustls'
+# KernelConnection and its state (changelog.d/perf-tls-own-key-schedule.md,
+# bench/results/tls-schedule/). Moved by the difference measured on main
+# 3d6d786 and the change, scripts/instr.py measure, 3 rounds on a 4-vCPU cloud
+# VM: heap -664.0 bytes per connection on both rows and drivers; resident set
+# idle-https -645.2 (io_uring) and -567.3 (epoll), idle-h2-tls -647.2 and
+# -698.4. Instructions and allocations unchanged.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1011.4,1
 io_uring,spawn,allocations,0.000,1
@@ -308,11 +316,11 @@ io_uring,idle-http1,allocations,3.030,1
 io_uring,idle-h2,heap_bytes,2334.3,1
 io_uring,idle-h2,rss_bytes,2662.4,10
 io_uring,idle-h2,allocations,23.040,1
-io_uring,idle-https,heap_bytes,1591.6,1
-io_uring,idle-https,rss_bytes,4528.1,10
+io_uring,idle-https,heap_bytes,927.6,1
+io_uring,idle-https,rss_bytes,3882.9,10
 io_uring,idle-https,allocations,125.580,1
-io_uring,idle-h2-tls,heap_bytes,3970.4,1
-io_uring,idle-h2-tls,rss_bytes,5330.0,10
+io_uring,idle-h2-tls,heap_bytes,3306.4,1
+io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,143.500,1
 epoll,spawn,instructions,979.5,1
 epoll,spawn,allocations,0.000,1
@@ -356,9 +364,9 @@ epoll,idle-http1,allocations,3.030,1
 epoll,idle-h2,heap_bytes,2294.5,1
 epoll,idle-h2,rss_bytes,2605.1,10
 epoll,idle-h2,allocations,22.030,1
-epoll,idle-https,heap_bytes,1648.3,1
-epoll,idle-https,rss_bytes,4276.2,10
+epoll,idle-https,heap_bytes,984.3,1
+epoll,idle-https,rss_bytes,3708.9,10
 epoll,idle-https,allocations,124.530,1
-epoll,idle-h2-tls,heap_bytes,3931.2,1
-epoll,idle-h2-tls,rss_bytes,5100.0,10
+epoll,idle-h2-tls,heap_bytes,3267.2,1
+epoll,idle-h2-tls,rss_bytes,4401.6,10
 epoll,idle-h2-tls,allocations,142.600,1
