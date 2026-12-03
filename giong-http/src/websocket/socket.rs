@@ -516,6 +516,25 @@ impl Tx {
         self.total += bytes.len() as u64;
     }
 
+    /// Appends a buffer of ours: taken as it is when nothing small waits
+    /// before it, copied onto the last piece otherwise.
+    fn push_owned(&mut self, bytes: Vec<u8>) {
+        match self.queue.last() {
+            Some(Piece::Owned(v)) if v.len() + bytes.len() <= SEPARATE_AT * 4 => {
+                self.push_bytes(&bytes)
+            }
+            _ => {
+                let n = bytes.len();
+                if self.queue.capacity() == 0 {
+                    self.queue.reserve(8);
+                }
+                self.queue.push(Piece::Owned(bytes));
+                self.queued += n;
+                self.total += n as u64;
+            }
+        }
+    }
+
     fn push_piece(&mut self, piece: Piece) {
         let n = piece.as_ref().len();
         if let Piece::Owned(v) = &piece {
@@ -997,9 +1016,17 @@ impl Inner {
         if payload.len() >= SEPARATE_AT {
             tx.push_bytes(&head);
             tx.push_piece(Piece::Owned(payload));
+        } else if tx.queue.is_empty() && payload.capacity() - payload.len() >= head.len() {
+            // The frame built in the payload's own buffer: no copy beyond
+            // moving the payload up by the head's few bytes.
+            let n = head.len();
+            payload.splice(0..0, head);
+            debug_assert!(payload.len() >= n);
+            tx.push_owned(payload);
         } else {
+            head.reserve(payload.len());
             head.extend_from_slice(&payload);
-            tx.push_bytes(&head);
+            tx.push_owned(head);
         }
         Ok(tx.total)
     }

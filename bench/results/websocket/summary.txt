@@ -1,0 +1,91 @@
+echo conns 1 size 20 pipeline 1
+  fastwebsockets  30,074 msg/s  p50 31 p99 61 µs   (1.00x the best)
+  tungstenite     29,899 msg/s  p50 31 p99 59 µs   (0.99x the best)
+  giong           28,441 msg/s  p50 33 p99 66 µs   (0.95x the best)
+  bun             28,111 msg/s  p50 33 p99 70 µs   (0.93x the best)
+  gorilla         22,768 msg/s  p50 42 p99 83 µs   (0.76x the best)
+
+echo conns 1 size 1024 pipeline 1
+  giong           29,923 msg/s  p50 31 p99 59 µs   (1.00x the best)
+  fastwebsockets  29,053 msg/s  p50 32 p99 64 µs   (0.97x the best)
+  tungstenite     28,740 msg/s  p50 32 p99 63 µs   (0.96x the best)
+  bun             28,209 msg/s  p50 33 p99 70 µs   (0.94x the best)
+  gorilla         21,754 msg/s  p50 44 p99 89 µs   (0.73x the best)
+
+echo conns 1 size 16384 pipeline 1
+  fastwebsockets  25,397 msg/s  p50 37 p99 72 µs   (1.00x the best)
+  tungstenite     24,653 msg/s  p50 38 p99 73 µs   (0.97x the best)
+  giong           24,295 msg/s  p50 39 p99 72 µs   (0.96x the best)
+  bun             21,750 msg/s  p50 42 p99 117 µs   (0.86x the best)
+  gorilla         15,569 msg/s  p50 59 p99 142 µs   (0.61x the best)
+
+echo conns 100 size 20 pipeline 1
+  bun             258,396 msg/s  p50 345 p99 805 µs   (1.00x the best)
+  fastwebsockets  247,589 msg/s  p50 357 p99 1279 µs   (0.96x the best)
+  giong           235,519 msg/s  p50 382 p99 989 µs   (0.91x the best)
+  gorilla         169,916 msg/s  p50 527 p99 2116 µs   (0.66x the best)
+  tungstenite     66,049 msg/s  p50 1353 p99 3402 µs   (0.26x the best)
+
+echo conns 100 size 1024 pipeline 1
+  fastwebsockets  225,711 msg/s  p50 402 p99 1143 µs   (1.00x the best)
+  bun             179,833 msg/s  p50 487 p99 1582 µs   (0.80x the best)
+  giong           171,439 msg/s  p50 546 p99 1318 µs   (0.76x the best)
+  gorilla         116,622 msg/s  p50 671 p99 3872 µs   (0.52x the best)
+  tungstenite     79,785 msg/s  p50 1172 p99 3075 µs   (0.35x the best)
+
+echo conns 100 size 16384 pipeline 1
+  fastwebsockets  102,136 msg/s  p50 872 p99 2220 µs   (1.00x the best)
+  giong           71,746 msg/s  p50 1151 p99 3510 µs   (0.70x the best)
+  tungstenite     61,766 msg/s  p50 1569 p99 2727 µs   (0.60x the best)
+  bun             60,996 msg/s  p50 1445 p99 3487 µs   (0.60x the best)
+  gorilla         21,132 msg/s  p50 3083 p99 65480 µs   (0.21x the best)
+
+echo conns 100 size 1024 pipeline 16
+  giong           882,931 msg/s  p50 - p99 - µs   (1.00x the best)
+  bun             731,390 msg/s  p50 - p99 - µs   (0.83x the best)
+  fastwebsockets  204,107 msg/s  p50 - p99 - µs   (0.23x the best)
+  tungstenite     168,794 msg/s  p50 - p99 - µs   (0.19x the best)
+  gorilla         96,753 msg/s  p50 - p99 - µs   (0.11x the best)
+
+broadcast subs 1000 size 20 window 1
+  bun             328,399 deliveries/s  p50 2611 p99 6997 µs   (1.00x the best)
+  fastwebsockets  284,299 deliveries/s  p50 2973 p99 6924 µs   (0.87x the best)
+  giong           272,598 deliveries/s  p50 3010 p99 7945 µs   (0.83x the best)
+  gorilla         165,100 deliveries/s  p50 5932 p99 11175 µs   (0.50x the best)
+  tungstenite     34,400 deliveries/s  p50 26926 p99 40859 µs   (0.10x the best)
+
+broadcast subs 1000 size 20 window 16
+  bun             3,463,921 deliveries/s  p50 - p99 - µs   (1.00x the best)
+  giong           1,933,799 deliveries/s  p50 - p99 - µs   (0.56x the best)
+  fastwebsockets  450,599 deliveries/s  p50 - p99 - µs   (0.13x the best)
+  gorilla         363,800 deliveries/s  p50 - p99 - µs   (0.11x the best)
+  tungstenite     183,300 deliveries/s  p50 - p99 - µs   (0.05x the best)
+
+broadcast subs 10000 size 20 window 1
+  giong           205,999 deliveries/s  p50 45642 p99 77750 µs   (1.00x the best)
+  bun             202,999 deliveries/s  p50 45628 p99 75763 µs   (0.99x the best)
+  fastwebsockets  166,000 deliveries/s  p50 56846 p99 109845 µs   (0.81x the best)
+  gorilla         99,000 deliveries/s  p50 93547 p99 202618 µs   (0.48x the best)
+  tungstenite     33,000 deliveries/s  p50 289178 p99 393852 µs   (0.16x the best)
+
+broadcast subs 10000 size 20 window 16
+  bun             2,520,997 deliveries/s  p50 - p99 - µs   (1.00x the best)
+  giong           1,297,999 deliveries/s  p50 - p99 - µs   (0.51x the best)
+  fastwebsockets  290,000 deliveries/s  p50 - p99 - µs   (0.12x the best)
+  gorilla         212,000 deliveries/s  p50 - p99 - µs   (0.08x the best)
+  tungstenite     130,000 deliveries/s  p50 - p99 - µs   (0.05x the best)
+
+broadcast subs 1000 size 1024 window 16
+  bun             2,415,498 deliveries/s  p50 - p99 - µs   (1.00x the best)
+  giong           1,320,199 deliveries/s  p50 - p99 - µs   (0.55x the best)
+  fastwebsockets  400,099 deliveries/s  p50 - p99 - µs   (0.17x the best)
+  gorilla         337,400 deliveries/s  p50 - p99 - µs   (0.14x the best)
+  tungstenite     174,500 deliveries/s  p50 - p99 - µs   (0.07x the best)
+
+idle 10000 conns
+  bun             992 B/conn (RSS 24300 -> 33996 KiB)   (1.00x the best)
+  giong           1251 B/conn (RSS 3856 -> 16076 KiB)   (1.26x the best)
+  fastwebsockets  5781 B/conn (RSS 3208 -> 59672 KiB)   (5.83x the best)
+  gorilla         19569 B/conn (RSS 12496 -> 203604 KiB)   (19.73x the best)
+  tungstenite     133503 B/conn (RSS 3160 -> 1306904 KiB)   (134.58x the best)
+
