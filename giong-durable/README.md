@@ -152,10 +152,12 @@ durable.send(order_id, "approval", &true, Some(&webhook_delivery_id)).await?;
 limits:
 
 - The file starts with `GIONGJL1`; each record is framed with its length and a CRC-32C.
-  One batch (the appends of one worker turn) is one write and one `fdatasync`, and the next
-  batch is written only after that, so a crash can tear only the last batch. On open the
-  log is read up to the first record that is cut short or fails its CRC; anything after it
-  is zeroed (`cut_on_open` says how many bytes). Every acknowledged record survives.
+  One batch (the appends of one worker turn, ended by a commit record that names where the
+  batch starts) is one write and one `fdatasync`, and the next batch is written only after
+  that, so a crash can tear only the last batch. On open the log is read batch by batch up
+  to the first record that is cut short or fails its CRC. If no later batch follows, that
+  is the torn last batch: it is zeroed (`cut_on_open` says how many bytes), and every
+  acknowledged record survives.
 - The file is grown with zeros a few MiB ahead of the log, so that each `fdatasync`
   flushes data blocks only, with no file size or extent change to journal.
 - The index of live records is in memory (about 40 bytes per entry and per message, plus
@@ -165,14 +167,17 @@ limits:
   renamed over the old file.
 - One journal per file: opening takes an exclusive lock on `<path>.lock` (Unix), and a
   second open fails.
-- Damage in the middle of the file (as opposed to a torn tail) also stops the read there:
-  no record is misread, but the records after the damage are not recovered.
+- Damage before the last batch (a flipped bit on the disk, say) is told apart from a tear
+  by the commit records of the batches after it: those batches were written after the
+  damaged one was acknowledged. The journal then refuses to open with `GIONG-E0700` and
+  leaves the file as it is, rather than drop acknowledged records. Damage in the last
+  batch cannot be told from a tear and is cut like one.
 
 Against the SQLite journal on the same disk, 5-step workflows with plain steps on one
-worker (`bench/durable-journal.sh`, medians of 3 rounds in
-`bench/results/durable-journal`): 1.09x the workflows per second at conc 1, 1.19x at
-conc 8 and 1.39x at conc 64, with 10%, 20% and 36% less CPU per workflow and a lower
-p99 at every concurrency.
+worker (`bench/durable-journal.sh`, medians of 5 rounds in
+`bench/results/durable-journal`): the same workflows per second at conc 1 (1.02x, within
+the disk's noise), 1.19x at conc 8 and 1.50x at conc 64, with 7%, 17% and 39% less CPU
+per workflow and a lower p99 at every concurrency.
 
 ## Retention
 

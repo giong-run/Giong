@@ -339,6 +339,93 @@ fn appends_after_a_cut_follow_the_valid_records() {
     });
 }
 
+/// Damage in a batch that later batches follow was acknowledged: the
+/// journal refuses to open rather than cut it, and leaves the file as it
+/// is. Every byte of every batch but the last is tried.
+#[test]
+fn damage_before_the_last_batch_refuses_to_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.log");
+    let sizes = write_in_commits(&path);
+    let file = std::fs::read(&path).unwrap();
+    let last_batch = sizes[sizes.len() - 2] as usize;
+    let bad = dir.path().join("bad.log");
+    for at in sizes[0] as usize..last_batch {
+        let mut bytes = file.clone();
+        bytes[at] ^= 0x10;
+        std::fs::write(&bad, &bytes).unwrap();
+        let Some(err) = FileJournal::open(&bad).err() else {
+            panic!("byte {at} of {last_batch} ({sizes:?}): opened");
+        };
+        assert_eq!(err.code(), giong::error::Code::DurableJournal);
+        assert!(
+            err.message().contains("damaged"),
+            "byte {at}: {}",
+            err.message()
+        );
+        assert_eq!(
+            std::fs::read(&bad).unwrap(),
+            bytes,
+            "byte {at}: file changed"
+        );
+    }
+}
+
+/// The case from the review: three batches, a bit flipped in the first.
+#[test]
+fn a_flipped_bit_in_the_first_of_three_batches_refuses_to_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.log");
+    let first = giong::block_on(async {
+        let d = Durable::new(FileJournal::open(&path).unwrap());
+        let mut ends = Vec::new();
+        for id in 0..3u64 {
+            d.start(id, &id).await.unwrap();
+            ends.push(d.journal().size().0);
+        }
+        ends[0]
+    });
+    let mut bytes = std::fs::read(&path).unwrap();
+    // A byte of the first record's body.
+    bytes[8 + 8 + 3] ^= 0x01;
+    assert!(8 + 8 + 3 < first as usize);
+    std::fs::write(&path, &bytes).unwrap();
+    let err = FileJournal::open(&path).err().expect("refused");
+    assert!(
+        err.message().contains("damaged at byte 8"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// The rewrite's temporary file is `<path>.new`: journals `j.0` and `j.1`
+/// do not share one, and a file named `j.new` is not touched.
+#[test]
+fn the_rewrite_writes_next_to_its_own_log() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("j.new");
+    std::fs::write(&other, b"keep").unwrap();
+    let path = dir.path().join("j.0");
+    let big = vec![1u8; 64 * 1024];
+    giong::block_on(async {
+        let d = Durable::new(FileJournal::open(&path).unwrap());
+        for id in 0..20u64 {
+            let mut run = d.start(id, &id).await.unwrap();
+            let _: Vec<u8> = run.step("big", || async { big.clone() }).await.unwrap();
+            run.finish(id).await.unwrap();
+        }
+        giong::time::sleep(Duration::from_millis(5)).await;
+        d.journal().compact(Duration::from_millis(1)).await.unwrap();
+        let (size, _) = d.journal().size();
+        assert!(size < 64 * 1024, "rewritten: {size}");
+    });
+    assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+    assert!(!dir.path().join("j.0.new").exists());
+    assert_eq!(FileJournal::open(&path).unwrap().cut_on_open(), 0);
+}
+
 #[test]
 fn a_file_that_is_not_a_journal_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -385,7 +472,11 @@ fn the_log_is_rewritten_when_mostly_dead() {
             }
         }
         let (size, live) = d.journal().size();
-        assert!(size > 40 * 64 * 1024 && live == size, "{size} {live}");
+        // Dead so far: only the batches' commit records.
+        assert!(
+            size > 40 * 64 * 1024 && size > live && size - live < 4096,
+            "{size} {live}"
+        );
         giong::time::sleep(Duration::from_millis(5)).await;
         // 36 big steps and 36 messages.
         assert_eq!(

@@ -10,27 +10,38 @@
 //! ```text
 //! len: u32 LE   bytes of kind + body
 //! crc: u32 LE   CRC-32C of kind + body
-//! kind: u8      1 entry, 2 message, 3 consumed, 4 delete, 5 meta
+//! kind: u8      1 entry, 2 message, 3 consumed, 4 delete, 5 meta, 6 commit
 //! body
 //! ```
 //!
-//! The appends of one worker turn are encoded into one buffer, written at
-//! the end of the file in one write and made durable with one `fdatasync`
+//! The appends of one worker turn are encoded into one buffer that ends
+//! with a commit record (the offset where the batch starts), written at the
+//! end of the file in one write and made durable with one `fdatasync`
 //! before any of them is acknowledged; the next batch is written only after
 //! that. A crash can therefore only leave the last batch torn. On open the
-//! log is read up to the first record that is cut short or fails its CRC,
-//! and anything after it is zeroed: what remains is exactly a prefix of
-//! what was written, and every acknowledged record is in it. The file is
-//! grown with zeros a few MiB ahead of the log, so that each `fdatasync`
-//! flushes the batch's blocks and no file size or extent change.
+//! log is read batch by batch up to the first record that is cut short or
+//! fails its CRC; a batch counts only once its commit record is read.
+//!
+//! - If no whole batch follows the damage, the damage is the last batch,
+//!   torn by a crash before it was acknowledged: it is zeroed, and what
+//!   remains is every batch that was acknowledged.
+//! - If a commit record of a later batch follows it, the damage is in a
+//!   batch that was acknowledged (a flipped bit on the disk, say). The
+//!   journal then refuses to open with `GIONG-E0700` and leaves the file as
+//!   it is: cutting there would lose acknowledged records.
+//!
+//! A damaged last batch cannot be told from a torn one, so damage there is
+//! cut like a tear. The file is grown with zeros a few MiB ahead of the
+//! log, so that each `fdatasync` flushes the batch's blocks and no file
+//! size or extent change.
 //!
 //! The journal keeps an index of its live records in memory (about 40
 //! bytes per entry and per message, plus each message's topic and key); the
 //! values themselves stay in the file and are read when asked for.
 //! [`compact`](crate::Journal::compact) and [`forget`](crate::Journal::forget)
 //! append delete records, and once the dead bytes outweigh the live ones
-//! (and pass 1 MiB) the log is rewritten with only its live records into a
-//! new file that replaces the old one atomically.
+//! (and pass 1 MiB) the log is rewritten with only its live records into
+//! `<path>.new`, which then replaces the log atomically.
 //!
 //! One process at a time: opening takes an exclusive lock on `<path>.lock`
 //! (on Unix), and a second open fails.
@@ -64,6 +75,10 @@ const MESSAGE: u8 = 2;
 const CONSUMED: u8 = 3;
 const DELETE: u8 = 4;
 const META: u8 = 5;
+/// Ends a batch; its body is the offset where the batch starts.
+const COMMIT: u8 = 6;
+/// The bytes of a commit record.
+const COMMIT_SIZE: usize = FRAME + 1 + 8;
 
 /// A journal in one append-only file. Open one per worker, each on its own
 /// file.
@@ -168,7 +183,7 @@ impl FileJournal {
             sync_dir(&path).map_err(Error::journal)?;
             bytes.extend_from_slice(MAGIC);
         }
-        let (index, end) = read_log(&bytes)?;
+        let (index, end) = read_log(&bytes, &path)?;
         // Past the log: the zeros it was grown with, and perhaps the start
         // of a batch a crash tore, which is zeroed so that later batches
         // follow the valid records.
@@ -467,6 +482,7 @@ impl Backend for Log {
             }
         }
         if !buf.is_empty() {
+            encode_commit(&mut buf, base);
             let file = self.file.borrow().clone();
             let len = buf.len() as u64;
             let (mut res, _) = file.write_all_at(buf, base).await;
@@ -665,9 +681,16 @@ impl Log {
                     },
                 ));
             }
+            // The rewrite is one batch, starting after the header.
+            encode_commit(&mut buf, MAGIC.len() as u64);
+            new.live += COMMIT_SIZE as u64;
             (buf, new)
         };
-        let tmp = self.path.with_extension("new");
+        // `<path>.new`, whole name kept: journals named `j.0` and `j.1`
+        // must not share a temporary file.
+        let mut tmp = self.path.as_os_str().to_owned();
+        tmp.push(".new");
+        let tmp = PathBuf::from(tmp);
         let len = buf.len() as u64;
         let fresh = File::options()
             .read(true)
@@ -680,14 +703,22 @@ impl Log {
         let (res, _) = fresh.write_all_at(buf, 0).await;
         res.map_err(Error::journal)?;
         fresh.sync_all().await.map_err(Error::journal)?;
-        giong::fs::rename(&tmp, &self.path)
-            .await
-            .map_err(Error::journal)?;
-        sync_dir(&self.path).map_err(Error::journal)?;
+        if let Err(e) = giong::fs::rename(&tmp, &self.path).await {
+            // The rename may or may not have happened: which file the path
+            // names is unknown, so nothing more is written.
+            self.broken.set(true);
+            return Err(Error::journal(e));
+        }
+        // The path names the new file now: write there from here on, even
+        // if making the rename durable fails below.
         *self.file.borrow_mut() = Rc::new(fresh);
         self.end.set(len);
         self.allocated.set(len);
         *self.index.borrow_mut() = index;
+        if let Err(e) = sync_dir(&self.path) {
+            self.broken.set(true);
+            return Err(Error::journal(e));
+        }
         Ok(())
     }
 }
@@ -707,6 +738,11 @@ fn encode(buf: &mut Vec<u8>, kind: u8, body: impl FnOnce(&mut Vec<u8>)) {
     let crc = crc32c(&buf[head + FRAME..]);
     buf[head..head + 4].copy_from_slice(&len.to_le_bytes());
     buf[head + 4..head + 8].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Appends the commit record of a batch that starts at file offset `start`.
+fn encode_commit(buf: &mut Vec<u8>, start: u64) {
+    encode(buf, COMMIT, |b| b.extend_from_slice(&start.to_le_bytes()));
 }
 
 /// The bytes before an entry's data: frame, kind, workflow, seq, kind,
@@ -782,9 +818,35 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// Reads the log: its index and the end of its valid records, before the
-/// first record that is cut short or fails its CRC.
-fn read_log(bytes: &[u8]) -> Result<(Index, u64), Error> {
+/// The length of the record framed at `at`, if a whole record with a valid
+/// CRC is there.
+fn record_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let frame = bytes.get(at..at + FRAME)?;
+    let len = u32::from_le_bytes(frame[..4].try_into().expect("4 bytes")) as usize;
+    let crc = u32::from_le_bytes(frame[4..].try_into().expect("4 bytes"));
+    if len == 0 || len > MAX_RECORD {
+        return None;
+    }
+    let record = bytes.get(at + FRAME..at + FRAME + len)?;
+    (crc32c(record) == crc).then_some(len)
+}
+
+/// The start offset a commit record at `at` names, if a valid commit
+/// record is there.
+fn commit_at(bytes: &[u8], at: usize) -> Option<u64> {
+    let len = record_at(bytes, at)?;
+    let record = &bytes[at + FRAME..at + FRAME + len];
+    if len != COMMIT_SIZE - FRAME || record[0] != COMMIT {
+        return None;
+    }
+    Some(u64::from_le_bytes(record[1..].try_into().expect("8 bytes")))
+}
+
+/// Reads the log: its index and the end of its last whole batch, before
+/// the first record that is cut short or fails its CRC. Refuses a log
+/// where a later batch follows that damage: the damage is then in a batch
+/// that was acknowledged.
+fn read_log(bytes: &[u8], path: &Path) -> Result<(Index, u64), Error> {
     if bytes.get(..MAGIC.len()) != Some(MAGIC) {
         return Err(Error::journal(
             "the file is not a giong-durable journal (it does not start with GIONGJL1)",
@@ -795,31 +857,66 @@ fn read_log(bytes: &[u8]) -> Result<(Index, u64), Error> {
         live: MAGIC.len() as u64,
         ..Index::default()
     };
+    let unreadable = |at: usize| {
+        // A record that passes its CRC but cannot be read was written by
+        // something else: stop rather than guess.
+        Error::journal(format!(
+            "the journal record at byte {at} has a valid checksum but cannot be read"
+        ))
+    };
     let mut at = MAGIC.len();
-    while let Some(frame) = bytes.get(at..at + FRAME) {
-        let len = u32::from_le_bytes(frame[..4].try_into().expect("4 bytes")) as usize;
-        let crc = u32::from_le_bytes(frame[4..].try_into().expect("4 bytes"));
-        if len == 0 || len > MAX_RECORD {
-            break;
+    // The end of the last whole batch, and the records read since.
+    let mut end = at;
+    let mut batch: Vec<(usize, usize)> = Vec::new();
+    while let Some(len) = record_at(bytes, at) {
+        let record = &bytes[at + FRAME..at + FRAME + len];
+        if record[0] == COMMIT {
+            if commit_at(bytes, at) != Some(end as u64) {
+                return Err(unreadable(at));
+            }
+            for (start, len) in batch.drain(..) {
+                let record = &bytes[start + FRAME..start + FRAME + len];
+                decode(&mut index, record, start as u64, (FRAME + len) as u32)
+                    .ok_or_else(|| unreadable(start))?;
+            }
+            at += FRAME + len;
+            end = at;
+        } else {
+            batch.push((at, len));
+            at += FRAME + len;
         }
-        let Some(record) = bytes.get(at + FRAME..at + FRAME + len) else {
-            break;
-        };
-        if crc32c(record) != crc {
-            break;
-        }
-        let start = at as u64;
-        let size = (FRAME + len) as u32;
-        if decode(&mut index, record, start, size).is_none() {
-            // A record that passes its CRC but cannot be read was written by
-            // something else: stop rather than guess.
-            return Err(Error::journal(format!(
-                "the journal record at byte {at} has a valid checksum but cannot be read"
-            )));
-        }
-        at += FRAME + len;
     }
-    Ok((index, at as u64))
+    // A commit record past the damage, of a batch that starts after the
+    // batch at `end`: that batch was written after the damaged one was
+    // durable and acknowledged. (The batch at `end` naming itself is the
+    // one a crash may have torn, its commit written before its start.)
+    // The scan stops at the zeros the file was grown with; a commit record
+    // can end in zeros of its own (the high bytes of its offset).
+    let last = bytes
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |i| (i + COMMIT_SIZE).min(bytes.len()));
+    let later = (end + 1..(last + 1).saturating_sub(COMMIT_SIZE)).find(|&p| {
+        bytes[p..p + 4] == ((COMMIT_SIZE - FRAME) as u32).to_le_bytes()
+            && bytes[p + FRAME] == COMMIT
+            && commit_at(bytes, p).is_some_and(|start| start > end as u64 && start < p as u64)
+    });
+    if let Some(p) = later {
+        return Err(Error::new(
+            giong::error::Code::DurableJournal,
+            format!(
+                "the journal {} is damaged at byte {end}: a record there fails its checksum, \
+                 and the batch committed at byte {p} was written after it, so the damaged \
+                 records were acknowledged; the file was left as it is",
+                path.display()
+            ),
+            "restore the journal file from a backup or a replica; opening it would have to drop \
+             acknowledged records, which the journal never does on its own. To keep what can \
+             be read, copy the file and cut the copy at the damaged byte, knowing the records \
+             after it are lost.",
+        ));
+    }
+    Ok((index, end as u64))
 }
 
 /// Applies one record (kind and body) that starts at `start` to `index`.

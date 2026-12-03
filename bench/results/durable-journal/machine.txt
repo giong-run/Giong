@@ -1,8 +1,8 @@
-date: 2026-12-03T02:09Z
+date: 2026-12-03T03:04Z
 cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
 cores: 4
 kernel: 6.18.44-fc-v1157
 filesystem: ext4 on /dev/vda
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-rounds: 3, seconds per run: 5
-commit: 1a2709a7
+rounds: 5, seconds per run: 5
+commit: 425aca2b

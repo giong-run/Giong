@@ -7,7 +7,7 @@
 #   bench/durable-journal.sh
 #
 # Method
-#   * For each round (ROUNDS, default 3), each concurrency (1, 8, 64) and each
+#   * For each round (ROUNDS, default 5), each concurrency (1, 8, 64) and each
 #     journal, alternated: SECS (default 5) seconds measured after 1 second
 #     of warm-up, in a fresh directory under DIR (default a temporary one on
 #     the disk this script is on).
@@ -21,7 +21,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 OUT=${OUT:-results/durable-journal}
-ROUNDS=${ROUNDS:-3}
+ROUNDS=${ROUNDS:-5}
 SECS=${SECS:-5}
 BASE=${DIR:-$(pwd)}
 mkdir -p "$OUT"
