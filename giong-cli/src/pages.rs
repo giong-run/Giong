@@ -3432,6 +3432,51 @@ The text holds a complete JSON value, and then something other than white space:
 
 [All error codes](README.md)
 "#),
+    (4309, r#"# GIONG-E4309: the JSON does not fit the Rust type
+
+Raised by giong-json with the `serde` feature, when reading text into a type with `giong_json::serde::from_str`, `from_slice` or `from_slice_with`. In code: `giong_json::ErrorKind::Mismatch`.
+
+## What happened
+
+The text is valid JSON, but not what the type it is read into declares. The detail names what was found and what was expected, as serde words it:
+
+- a value of another type: `"7"` where a `u32` belongs (`invalid type: string "7", expected u32`), `null` for a field that is not an `Option`;
+- a number out of the type's range: `-1` or `4294967296` for a `u32`, a fraction for an integer, a number too large for an `f64` (`1e400`);
+- a missing field, or an unknown one on a struct with `#[serde(deny_unknown_fields)]`;
+- an unknown enum variant, or an enum variant written as an object with more than one key;
+- an array with more or fewer items than a tuple takes;
+- a struct written as an array: giong-json reads a struct from an object only.
+
+The line, column and byte are where the value that does not fit starts: the value itself, the key for a map key that is not the number the map's key type asks for, or the opening brace of an object that lacks a field.
+
+## How to fix it
+
+- If a peer sent it, refuse the request: HTTP 422 (the body is JSON, but not the JSON the endpoint takes), with the detail.
+- If the type is too narrow, change it: an `Option<T>` for a field that may be missing or `null`, `#[serde(default)]`, a wider integer, `f64` for numbers with fractions, a `String`, or `giong_json::Value` for any JSON.
+
+[All error codes](README.md)
+"#),
+    (4310, r#"# GIONG-E4310: the value cannot be written as JSON
+
+Raised by giong-json with the `serde` feature, when writing a value with `giong_json::serde::to_string`, `to_string_pretty`, `to_vec`, `to_vec_pretty` or `write_to`. In code: `giong_json::ErrorKind::Unwritable`.
+
+## What happened
+
+The Rust value has no JSON form:
+
+- a float that is NaN or infinite: JSON has no number for it. serde_json writes `null` in its place, which reads back as something else; giong-json refuses instead.
+- a map key that is not a string, an integer, a `bool` or a `char` (a struct, a vector, a float, `None`): JSON keys are strings, and integer, `bool` and `char` keys are written as strings of their text.
+- an error raised by the value's own `Serialize` implementation, whose message is the detail.
+
+The error has no line, column or byte: it comes from a value, not from text.
+
+## How to fix it
+
+- For a float that may be NaN or infinite, write it as an `Option<f64>` (`None` is `null`), or as a string with `#[serde(serialize_with = ...)]`.
+- For a map with structured keys, write it as an array of pairs (`Vec<(K, V)>`), or make the key a string.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.

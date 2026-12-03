@@ -58,6 +58,9 @@ dependencies = [
 [[package]]
 name = "giong-json"
 version = "1.6.8"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "giong-json-fuzz"

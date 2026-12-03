@@ -532,6 +532,7 @@ dependencies = [
 name = "giong-json"
 version = "1.6.8"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 

@@ -14,11 +14,22 @@ categories = ["encoding", "parser-implementations"]
 # giong-cli move to it from serde_json (docs/RELEASING.md, "Adding a crate").
 publish = false
 
+[features]
+# `giong_json::serde`: read JSON into any `Deserialize` type and write any
+# `Serialize` one, strictly and with coded errors, without serde_json.
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { version = "1.0.200", optional = true }
 
 [dev-dependencies]
 # The referee: values are checked against serde_json's both ways.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde = { version = "1.0.200", features = ["derive"] }
+
+[[test]]
+name = "serde"
+required-features = ["serde"]
 
 [lints.rust]
 # Set by `cargo fuzz` (see fuzz/).

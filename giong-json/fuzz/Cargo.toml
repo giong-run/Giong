@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-giong-json = { path = ".." }
+giong-json = { path = "..", features = ["serde"] }
 # The parser giong-json replaces: both must judge every input alike.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 
@@ -19,6 +19,13 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 [[bin]]
 name = "parse"
 path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "serde"
+path = "fuzz_targets/serde.rs"
 test = false
 doc = false
 bench = false

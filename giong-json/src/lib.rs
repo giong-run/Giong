@@ -7,6 +7,9 @@
 //!   (128 levels by default), length, and repeated keys refused.
 //! - [`to_string`], [`to_string_pretty`], `Display`: a value to text.
 //! - [`json!`]: a value written as JSON in Rust code.
+//! - With the `serde` feature, `giong_json::serde::from_slice` and `to_string`
+//!   read and write any type that derives `Deserialize` and `Serialize`,
+//!   as strictly as [`parse`], with no serde_json.
 //!
 //! Objects ([`Map`]) keep their keys in insertion order. Numbers keep the
 //! text they were read from unless they are 64-bit integers, so a value
@@ -38,6 +41,12 @@ mod error;
 pub mod map;
 mod number;
 mod parse;
+#[cfg(feature = "serde")]
+mod read_float;
+#[cfg(feature = "serde")]
+pub mod serde;
+mod shortest;
+mod shortest_tables;
 mod to_json;
 mod value;
 mod write;

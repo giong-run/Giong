@@ -31,6 +31,14 @@ pub enum ErrorKind {
     TooLarge,
     /// `GIONG-E4308`: something other than white space follows the value.
     TrailingData,
+    /// `GIONG-E4309`: the JSON is valid but does not fit the Rust type it is
+    /// read into (feature `serde`): a string where a number belongs, a
+    /// missing field, a number out of the type's range.
+    Mismatch,
+    /// `GIONG-E4310`: a Rust value cannot be written as JSON (feature
+    /// `serde`): a NaN or infinite float, a map key that is not a string or
+    /// a number, or an error raised by the value's own `Serialize`.
+    Unwritable,
 }
 
 impl ErrorKind {
@@ -44,6 +52,8 @@ impl ErrorKind {
         ErrorKind::DuplicateKey,
         ErrorKind::TooLarge,
         ErrorKind::TrailingData,
+        ErrorKind::Mismatch,
+        ErrorKind::Unwritable,
     ];
 
     /// The number in the kind's code: 4301 for `GIONG-E4301`.
@@ -57,6 +67,8 @@ impl ErrorKind {
             ErrorKind::DuplicateKey => 4306,
             ErrorKind::TooLarge => 4307,
             ErrorKind::TrailingData => 4308,
+            ErrorKind::Mismatch => 4309,
+            ErrorKind::Unwritable => 4310,
         }
     }
 
@@ -71,6 +83,8 @@ impl ErrorKind {
             ErrorKind::DuplicateKey => "a JSON object has the same key twice",
             ErrorKind::TooLarge => "the JSON is longer than the limit",
             ErrorKind::TrailingData => "text follows the JSON value",
+            ErrorKind::Mismatch => "the JSON does not fit the Rust type",
+            ErrorKind::Unwritable => "the value cannot be written as JSON",
         }
     }
 
@@ -105,13 +119,28 @@ impl ErrorKind {
             ErrorKind::TrailingData => {
                 "send exactly one value; for several, put them in an array or send one per line"
             }
+            ErrorKind::Mismatch => {
+                "send the fields and types the receiving type declares, or change the type (an \
+                 Option for a field that may be missing or null, a wider integer, a String)"
+            }
+            ErrorKind::Unwritable => {
+                "write NaN and the infinities as null or as strings (an Option, or a custom \
+                 Serialize), and use strings or integers as map keys"
+            }
         }
     }
 }
 
-/// Why text could not be read as JSON: the kind, what exactly, and where.
+/// Why text could not be read as JSON, or a value written as JSON: the
+/// kind, what exactly, and where in the text.
+///
+/// One pointer wide, so that a `Result` carrying it costs little where no
+/// error happens.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error {
+pub struct Error(Box<Inner>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Inner {
     kind: ErrorKind,
     detail: Cow<'static, str>,
     offset: usize,
@@ -141,59 +170,94 @@ impl Error {
             .iter()
             .filter(|&&b| b & 0xc0 != 0x80)
             .count();
-        Error {
+        Error(Box::new(Inner {
             kind,
             detail: detail.into(),
             offset,
             line,
             column,
+        }))
+    }
+
+    /// An error with no place yet: one raised by a `Deserialize` impl,
+    /// placed where reading stopped by [`Error::place`]; or one from
+    /// writing, which has no place.
+    #[cfg(feature = "serde")]
+    #[cold]
+    pub(crate) fn unplaced(kind: ErrorKind, detail: impl Into<Cow<'static, str>>) -> Error {
+        Error(Box::new(Inner {
+            kind,
+            detail: detail.into(),
+            offset: usize::MAX,
+            line: 0,
+            column: 0,
+        }))
+    }
+
+    /// The error placed at `offset` in `input`, unless it has a place.
+    #[cfg(feature = "serde")]
+    #[cold]
+    pub(crate) fn place(self, input: &[u8], offset: usize) -> Error {
+        if self.0.offset != usize::MAX {
+            return self;
         }
+        let Inner { kind, detail, .. } = *self.0;
+        Error::at(kind, detail, input, offset)
     }
 
     /// What went wrong.
     pub fn kind(&self) -> ErrorKind {
-        self.kind
+        self.0.kind
     }
 
     /// The code, such as `"GIONG-E4301"`.
     pub fn code(&self) -> String {
-        format!("GIONG-E{:04}", self.kind.number())
+        format!("GIONG-E{:04}", self.0.kind.number())
     }
 
     /// What exactly, such as "expected `,` or `]` after an array item".
     pub fn detail(&self) -> &str {
-        &self.detail
+        &self.0.detail
     }
 
-    /// The byte offset in the input where it was found.
+    /// The byte offset in the input where it was found; 0 for an error
+    /// from writing, which has no input.
     pub fn offset(&self) -> usize {
-        self.offset
+        if self.0.offset == usize::MAX {
+            0
+        } else {
+            self.0.offset
+        }
     }
 
-    /// The line where it was found, from 1.
+    /// The line where it was found, from 1; 0 for an error from writing.
     pub fn line(&self) -> usize {
-        self.line
+        self.0.line
     }
 
-    /// The column where it was found, from 1, in characters.
+    /// The column where it was found, from 1, in characters; 0 for an
+    /// error from writing.
     pub fn column(&self) -> usize {
-        self.column
+        self.0.column
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n = self.kind.number();
+        let e = &self.0;
+        let n = e.kind.number();
+        write!(f, "GIONG-E{n:04}: {}: {}", e.kind.summary(), e.detail)?;
+        if e.line != 0 {
+            write!(
+                f,
+                " (line {}, column {}, byte {})",
+                e.line, e.column, e.offset
+            )?;
+        }
         write!(
             f,
-            "GIONG-E{n:04}: {}: {} (line {}, column {}, byte {}). Fix: {}. See \
-             https://github.com/giong-run/Giong/blob/main/docs/errors/E{n:04}.md",
-            self.kind.summary(),
-            self.detail,
-            self.line,
-            self.column,
-            self.offset,
-            self.kind.fix()
+            ". Fix: {}. See https://github.com/giong-run/Giong/blob/main/docs/errors/E{n:04}.md",
+            e.kind.fix()
         )
     }
 }

@@ -309,6 +309,8 @@ New in giong 1.6: JSON parsing and writing. Its codes are `giong_json::ErrorKind
 | [GIONG-E4306](E4306.md) | `ErrorKind::DuplicateKey` | a JSON object has the same key twice |
 | [GIONG-E4307](E4307.md) | `ErrorKind::TooLarge` | the JSON is longer than the limit |
 | [GIONG-E4308](E4308.md) | `ErrorKind::TrailingData` | text follows the JSON value |
+| [GIONG-E4309](E4309.md) | `ErrorKind::Mismatch` | the JSON does not fit the Rust type |
+| [GIONG-E4310](E4310.md) | `ErrorKind::Unwritable` | the value cannot be written as JSON |
 
 ## giong-grpc
 

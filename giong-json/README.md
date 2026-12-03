@@ -53,7 +53,9 @@ Integers that fit `u64` or `i64` are kept as integers. Every other number read f
 kept exactly as written (inline when it is up to 22 bytes, as almost every float is), so
 `1.50`, `1e400` or a 30-digit id are written back digit for digit; `Number::as_f64` rounds
 when asked and `Number::as_str` gives the text. Floats made in code are written in the
-fewest digits that read back the same, as serde_json writes them.
+fewest digits that read back the same, byte for byte as serde_json writes them: by our own
+Ryū (integer arithmetic and tables of powers of five, src/shortest.rs), checked against
+serde_json on every `f32` and a billion random `f64`s.
 
 ## Errors
 
@@ -96,8 +98,6 @@ Losses and limits, stated:
 - `Number::as_f64` on a number kept as text parses that text on each call.
 - Write speeds vary run to run on this machine more than parse speeds do; citm_catalog writes
   ranged from 0.98x (one unpinned run) to 1.45x across runs while this was written.
-- A float exactly halfway between two shortest forms (3645055083840.65625) can be written
-  with the other last digit than serde_json chooses; both read back as the same float.
 - Numbers past `f64`'s range (`1e400`) are accepted and kept, where serde_json refuses them.
 
 ## License
