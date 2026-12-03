@@ -8,6 +8,22 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Own code under the runtime. The io_uring driver, sockets, TLS 1.3 records, the `.proto`
+compiler and the database clients' secret wiping are now Gióng's own instead of the
+`io-uring`, `socket2`, `protox` and `zeroize` crates; rustls still does every TLS handshake
+and checks every certificate. An HTTPS request takes 13.3% fewer instructions and 4 fewer
+allocations (12 to 8); an idle HTTPS connection holds 2,764 bytes of heap instead of 5,004
+(8,000 of them: 27.7 MiB of resident memory instead of 44.7), and an idle HTTP/2 connection
+over TLS 3,970 bytes instead of 6,211. `GIONG_TLS_RECORDS=rustls` keeps every connection on
+rustls' record layer. giong-grpc-build compiles `.proto` files with its own parser and linker
+(28 dependencies to 11, 37% less time, the same descriptors byte for byte) and refuses what
+`protoc` refuses and protox let through. `TcpStream::set_keepalive` and `set_user_timeout`
+are new, with `GIONG-E0112`. The native QUIC engine (`unstable-native-quic`, off by default)
+gains loss recovery, congestion control, migration, 0-RTT and its own endpoint, passes h3spec
+86 of 86, and runs the public API with `GIONG_QUIC_ENGINE=native`; without the feature nothing
+changes. giong-flate, deflate, zlib and gzip of our own, lands unpublished. Methods are added;
+no API is removed or changed.
+
 ## [1.6.8] - 2026-12-02
 
 Security floors and Postgres COPY. giong-quic and giong-tls no longer accept dependency
