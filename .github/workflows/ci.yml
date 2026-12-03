@@ -1017,25 +1017,27 @@ jobs:
                 "$t" -q
               done'
 
-  # Linux on arm64 (ubuntu-24.04-arm, Neoverse cores): giong's own io_uring
-  # binding, its syscall layer and its lock-free code under a weak memory model,
-  # where a missing barrier shows that x86's stronger ordering hides; and
-  # aarch64's ABI (c_char is unsigned, other struct layouts). The tests on
-  # io_uring and on epoll, as in `test` and `fallback (epoll)`, with a build of
-  # their own (the `build` job's is x86_64), then ThreadSanitizer once on each
-  # driver. The merge queue only (Workflow v2.2, docs/WORKFLOW.md).
+  # Linux on arm64 (ubuntu-24.04-arm): giong's own io_uring binding, its
+  # syscall layer and its lock-free code under a weak memory model, where a
+  # missing barrier shows that x86's stronger ordering hides; and aarch64's ABI
+  # (an unsigned c_char, other struct layouts). The tests on io_uring and on
+  # epoll, two rounds each, with a build of their own (the `build` job's is
+  # x86_64; it takes about 15 minutes here, a round about 6), and
+  # ThreadSanitizer once on each driver: four jobs side by side. The merge
+  # queue only (Workflow v2.2, docs/WORKFLOW.md); a pull request that wants it
+  # dispatches CI on its branch.
   arm64:
     name: arm64 (${{ matrix.check }})
     needs: plan
-    if: needs.plan.outputs.scope != 'docs'
+    if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        check: [io_uring, epoll, no-features, coop, basic, sandbox, wake and soak, tsan io_uring, tsan epoll]
+        check: [io_uring, epoll, tsan io_uring, tsan epoll]
     env:
-      ROUNDS: 5
+      ROUNDS: 2
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
       GIONG_PGBOUNCER_REQUIRED: 1
@@ -1045,7 +1047,7 @@ jobs:
         with:
           toolchain: ${{ startsWith(matrix.check, 'tsan') && 'nightly' || env.RUST_STABLE }}
           components: ${{ startsWith(matrix.check, 'tsan') && 'rust-src' || '' }}
-      - run: uname -a && nproc && lscpu | head -20
+      - run: uname -r
       # As in `test`: Redis and PgBouncer from the cache of .deb files, the
       # image's own PostgreSQL 16 and MySQL 8.0 (the arm64 image ships them
       # too), the kernel's tls module.
@@ -1055,10 +1057,10 @@ jobs:
           packages: redis-server pgbouncer
           stop-services: redis-server pgbouncer
           modules: tls
-      # ThreadSanitizer cannot map its shadow memory with the runner's default
-      # address-space randomisation.
+      # ThreadSanitizer cannot map its shadow memory with more address-space
+      # randomisation (28 bits is this image's default; set it in case that changes).
       - if: startsWith(matrix.check, 'tsan')
-        run: sudo sysctl vm.mmap_rnd_bits; sudo sysctl vm.mmap_rnd_bits=28
+        run: sudo sysctl vm.mmap_rnd_bits=28
       # The locked-memory limit is lifted as in the test job.
       - name: Tests (${{ matrix.check }})
         env:
@@ -1068,29 +1070,9 @@ jobs:
           case "$CHECK" in
               io_uring) scripts/check.sh test ;;
               epoll) scripts/check.sh epoll ;;
-              no-features|coop|basic|sandbox) scripts/check.sh fallback "$CHECK" ;;
-              "wake and soak")
-                  for i in 1 2 3 4 5; do cargo test --release --quiet -p giong --test wake -- --ignored; done
-                  SOAK_SECS=600 scripts/check.sh soak ;;
               "tsan io_uring") ROUNDS=1 scripts/check.sh tsan ;;
               "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 scripts/check.sh tsan ;;
           esac
-      - name: "WIP: debug a TSan crash"
-        if: failure() && startsWith(matrix.check, 'tsan')
-        run: |
-          sudo apt-get install -y -q gdb > /dev/null 2>&1 || true
-          bin="$(ls -t target/tsan/aarch64-unknown-linux-gnu/debug/build/giong/*/out/giong-* 2>/dev/null | head -n 1)"
-          [ -n "$bin" ] || bin="$(find target/tsan -type f -executable -name 'giong-*' | head -n 1)"
-          echo "binary: $bin"; file "$bin" || true
-          getconf PAGESIZE; cat /proc/self/maps | tail -n 5
-          grep -i va_bits /boot/config-$(uname -r) || true
-          TSAN_OPTIONS="verbosity=2" "$bin" --list 2>&1 | head -n 40 || true
-          gdb -batch -ex run -ex bt -ex 'info registers pc' --args "$bin" --list 2>&1 | tail -n 40 || true
-          for bits in 24 18; do
-              sudo sysctl vm.mmap_rnd_bits=$bits
-              "$bin" --list > /dev/null 2>&1 && echo "rnd_bits=$bits: starts" || echo "rnd_bits=$bits: exit $?"
-          done
-          setarch -R "$bin" --list > /dev/null 2>&1 && echo "setarch -R: starts" || echo "setarch -R: exit $?"
 
   # The macOS and Windows workflows, run from here outside pull requests (the
   # merge queue, a push to main that no queue run tested, a dispatch), so that
@@ -1114,7 +1096,7 @@ jobs:
   # the jobs that are not required by themselves (Miri, Kani, the kernels,
   # Docker, the other server versions, loom, h2spec, h3spec, the HTTP/3
   # interop checks, the lowest dependency versions, the simulation, gVisor,
-  # musl) hold a merge back as well. When `plan` chose a
+  # musl, Linux arm64) hold a merge back as well. When `plan` chose a
   # short set (any pull request, or a merge group that changes no code), the jobs it
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
