@@ -3440,7 +3440,11 @@ static UNPINNED: OnceLock<Vec<usize>> = OnceLock::new();
 /// workers were pinned. A thread inherits the CPUs of the thread that starts
 /// it, and these start on demand, mostly from a worker: left as they are,
 /// they would all run on that worker's one CPU and take turns with it
-/// (#647).
+/// (#647). On Linux the starting thread widens its own CPUs around the
+/// spawn ([`unpinned`]), so the new thread has every CPU from its first
+/// instruction: setting them from inside the new thread left it on the
+/// worker's CPU until it first ran, which a busy or slow machine can delay
+/// past the moment it is needed.
 pub(crate) fn spawn_helper<F, T>(
     builder: thread::Builder,
     f: F,
@@ -3449,22 +3453,31 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    builder.spawn(move || {
-        if let Some(cpus) = UNPINNED.get() {
-            sys::set_cpus(cpus);
-        }
-        f()
-    })
+    #[cfg(target_os = "linux")]
+    {
+        unpinned(|| builder.spawn(f))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder.spawn(move || {
+            if let Some(cpus) = UNPINNED.get() {
+                sys::set_cpus(cpus);
+            }
+            f()
+        })
+    }
 }
 
-/// Runs `f`, which starts a child process, with the calling thread on every
-/// CPU the process could use before workers were pinned, then puts the
-/// thread back on the CPUs it had. A Linux child process inherits the CPUs
-/// of the thread that starts it, and [`process::Command`] starts children
-/// from a worker: left as it is, every program a service runs would run on
-/// that worker's one CPU, and see one CPU (`nproc`) when it sizes its own
-/// threads (#652). Costs three system calls next to the spawn's own, and
-/// none when no worker was ever pinned.
+/// Runs `f`, which starts a child process or one of giong's own threads
+/// ([`spawn_helper`]), with the calling thread on every CPU the process
+/// could use before workers were pinned, then puts the thread back on the
+/// CPUs it had. A Linux child process or thread inherits the CPUs of the
+/// thread that starts it, and [`process::Command`] starts children from a
+/// worker: left as it is, every program a service runs would run on that
+/// worker's one CPU, and see one CPU (`nproc`) when it sizes its own
+/// threads (#652). Costs three system calls next to the spawn's own when the
+/// caller is pinned, one when it is not, and none when no worker was ever
+/// pinned.
 ///
 /// [`process::Command`]: crate::process::Command
 #[cfg(target_os = "linux")]
