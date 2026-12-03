@@ -4,8 +4,8 @@ Routing, middleware and JSON for HTTP services on the [giong](../README.md) runt
 
 ```toml
 [dependencies]
-giong = "1.6.8"
-giong-web = { version = "1.6.8", features = ["serde"] }
+giong = "1.6.9"
+giong-web = { version = "1.6.9", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 ```
 

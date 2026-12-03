@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.9] - 2026-12-03
+
 Own code under the runtime. The io_uring driver, sockets, TLS 1.3 records, the `.proto`
 compiler and the database clients' secret wiping are now Gióng's own instead of the
 `io-uring`, `socket2`, `protox` and `zeroize` crates; rustls still does every TLS handshake
@@ -23,6 +25,111 @@ gains loss recovery, congestion control, migration, 0-RTT and its own endpoint, 
 86 of 86, and runs the public API with `GIONG_QUIC_ENGINE=native`; without the feature nothing
 changes. giong-flate, deflate, zlib and gzip of our own, lands unpublished. Methods are added;
 no API is removed or changed.
+
+### Added
+
+- **giong-flate** (new crate, not on crates.io yet): deflate, zlib and gzip in safe Rust with
+  no dependencies, whole or in steps, with an output limit on every way to decompress
+  (decompression bombs are refused with `GIONG-E4203`) and coded errors `GIONG-E4201` to
+  `GIONG-E4206`. On the Silesia corpus it beats miniz_oxide, which giong-http and giong-web
+  use today, at every level on compression speed (1.03 to 1.25 times) and decompression
+  speed (1.08 to 1.34 times); level 1 output is 9.9% smaller, other levels within 0.3%.
+  8 KiB JSON bodies compress in 12.4 µs at level 1 against 16.0 µs. Checked against
+  miniz_oxide both ways and by two fuzz targets; raw data and losses in
+  `bench/results/flate`.
+- **giong-quic**: the native QUIC engine (`unstable-native-quic`, off by default, work in
+  progress) gains key updates of its own, Retry, version negotiation, 0-RTT, DATAGRAM frames
+  (RFC 9221), spare connection IDs, stateless resets, path validation and migration, an
+  endpoint that routes by connection ID, and stream priorities. With the feature on,
+  `GIONG_QUIC_ENGINE=native` in the environment runs `Endpoint`, `Connection` and the streams
+  on it instead of quinn-proto; giong-quic's and giong-http's HTTP/3 tests pass on it. Without
+  the variable nothing changes.
+- **giong-quic**: the `unstable-native-quic` feature (off by default) builds Gióng's own QUIC
+  engine, work in progress: frames, transport parameters, packet number spaces, the TLS 1.3
+  handshake through rustls, streams and flow control, interoperating with quinn-proto both
+  ways and over UDP on giong. The public API still runs on quinn-proto; the native engine
+  takes over only once it beats quinn-proto on every measurement.
+- **giong-quic**: the native QUIC engine (`unstable-native-quic`, off by default, work in
+  progress) gains loss recovery (RFC 9002) with NewReno and CUBIC congestion control, pacing,
+  path MTU discovery (DPLPMTUD, RFC 8899) and ECN (counts in ACKs, validation of the path,
+  CE marks as congestion). Moving 31 MiB over one stream in memory takes it 446.2M
+  instructions, quinn-proto 564.1M (callgrind, `bench_engines`). The public API still runs on
+  quinn-proto.
+- **giong**: `TcpStream::set_keepalive(Option<Keepalive>)` turns TCP keepalive on with the
+  given idle time, probe interval and number of probes, or off; `TcpStream::set_user_timeout`
+  (Linux) bounds how long sent data may go unacknowledged (`TCP_USER_TIMEOUT`). A client
+  holding idle connections notices a peer that vanished without a third-party socket
+  crate. Values some kernel would refuse are refused first with
+  `GIONG-E0112` (`Code::TcpOptionOutOfRange`), leaving the socket unchanged.
+
+### Changed
+
+- **giong**: the io_uring driver runs on giong's own binding (`src/sys/uring.rs`) instead
+  of the `io-uring` crate, which leaves giong's dependencies (it stays a test
+  dependency: a test checks that each of the 32 kinds of submission entry giong builds is
+  byte for byte the entry that crate builds). The ring keeps its own copies of the
+  submission tail and the completion head instead of making a queue view, with a load
+  and a store of the shared indices, at every use. Nothing changes in the API or in
+  behaviour.
+- **giong-grpc-build**: `.proto` files are compiled by the crate's own parser and linker
+  instead of protox, which takes 17 crates out of every build that generates code (28
+  dependencies to 11; a clean build of the crate takes 5.8 s instead of 9.2 s). The
+  descriptors, so the generated code, are the same as before byte for byte: checked on the
+  280 files of protobuf 21.12 and googleapis that protox compiles, and on the repository's
+  own. Compiling them takes 37% less time (25% in a debug build script); numbers in
+  `bench/results/own-proto`. It also refuses what `protoc` refuses and
+  protox let through: overlapping reserved and extension ranges, two extensions with one
+  number, `packed` on a field that cannot be packed, a proto2 enum in a proto3 message, a
+  proto3 extension that is not a custom option, `allow_alias` with no alias, a field named
+  in `reserved`, and `map_entry` set by hand. Messages nest at most 100 deep. A new fuzz
+  target, `proto_files`, runs the compiler and the code generator on arbitrary files.
+- **giong-postgres**, **giong-mysql**, **giong-redis**: passwords and what is derived from
+  them (SCRAM keys, MD5 and SHA scrambles, RSA-OAEP padding) are wiped by each crate's own
+  `secret` module instead of the `zeroize` crate, which leaves their dependencies. The
+  wipe is the same: volatile writes of zeros followed by a compiler fence, so they are not
+  removed as dead stores; a `Vec` or `String` is wiped to its whole capacity. Nothing
+  changes in the API or in behaviour.
+- **giong**: sockets are giong's own (`src/sys/socket.rs`: creation closed on exec, the
+  options giong sets, IP and Unix addresses on Linux, macOS and Windows) instead of the
+  `socket2` crate, which leaves giong's dependencies; it stays a test dependency, so the
+  tests still make sockets with another implementation. Nothing changes in behaviour.
+- **giong-postgres**, **giong-mysql**, **giong-redis**: keepalive and `TCP_USER_TIMEOUT`
+  are set through `TcpStream::set_keepalive` and `set_user_timeout`, with the same values
+  as before (a vanished server is noticed after about a minute); `socket2` leaves their
+  dependencies.
+- **giong-cli**: `giong dev` makes the listening sockets it hands to the service with its
+  own few system calls; **giong-mcp** tells a stale Unix socket file on Windows with a
+  Winsock connect of its own. Neither depends on `socket2` any more.
+- **giong-http**: an HTTP/2 connection over TLS with no stream open gives its expanded record
+  keys back after `Server::park_idle_after` (1 s by default), as an HTTP/1.1 one does, and
+  builds them again with the next record. An idle HTTP/2 connection over TLS holds 3,970 bytes
+  of heap instead of 5,058 (bench/instr `idle-h2-tls`), and 8,000 of them take 38.1 MiB of
+  resident memory instead of 45.2 (54.3 before giong-tls encrypted its own records;
+  `bench/results/h2-tls-rest/`).
+- **giong-tls**: after a TLS 1.3 handshake, giong-tls encrypts and decrypts the records
+  itself, with *ring*'s AES-GCM and ChaCha20-Poly1305 as rustls does, instead of through
+  rustls' general connection; rustls still does every handshake and checks every
+  certificate. Peers and programs see no difference: alerts, key updates (asked for, and
+  before a key reaches the suite's record limit), session tickets and `close_notify` work as
+  with rustls. An HTTPS request takes 13.3% fewer instructions (12.8% on epoll) and 4 fewer
+  allocations (12 to 8). TLS 1.2, configurations from `from_rustls` without
+  `enable_secret_extraction` and connections kernel TLS takes stay with rustls, and
+  `GIONG_TLS_RECORDS=rustls` keeps every connection there. The fuzz target `records` checks
+  the new record layer (`bench/results/tls-records/`).
+- **giong-http**: an idle HTTPS/1.1 connection gives its expanded record keys back after
+  `Server::park_idle_after` (1 s by default) and builds them again when data comes. With the
+  record layer above, an idle HTTPS connection holds 2,764 bytes of heap instead of
+  5,004 (bench/instr `idle-https`), and 8,000 of them take 27.7 MiB of resident memory
+  instead of 44.7 (`bench/tls-idle.sh`, one worker); an idle HTTP/2 connection over TLS
+  holds 18.6% less heap (6,211 to 5,058 bytes).
+
+### Fixed
+
+- **giong-quic**: the native QUIC engine (`unstable-native-quic`, off by default) refuses
+  packets with reserved header bits set, sends a CONNECTION_CLOSE during the handshake in every
+  packet space it has keys for (a client could not read one sent only in 1-RTT), and stops
+  reading packets once it is closing. HTTP/3 on it now passes h3spec 86 of 86 and
+  `scripts/h3-interop.sh` (Chromium, aioquic).
 
 ## [1.6.8] - 2026-12-02
 
@@ -4956,7 +5063,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.8...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.9...HEAD
+[1.6.9]: https://github.com/giong-run/Giong/compare/v1.6.8...v1.6.9
 [1.6.8]: https://github.com/giong-run/Giong/compare/v1.6.7...v1.6.8
 [1.6.7]: https://github.com/giong-run/Giong/compare/v1.6.6...v1.6.7
 [1.6.6]: https://github.com/giong-run/Giong/compare/v1.6.5...v1.6.6
