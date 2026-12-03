@@ -573,7 +573,13 @@ mod tests {
     }
 
     fn net(tweak: impl FnOnce(&mut EndpointConfig)) -> (Net, Arc<rustls::ClientConfig>) {
-        let (sc, cc) = configs();
+        net_with(configs(), tweak)
+    }
+
+    fn net_with(
+        (sc, cc): (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>),
+        tweak: impl FnOnce(&mut EndpointConfig),
+    ) -> (Net, Arc<rustls::ClientConfig>) {
         let mut config = EndpointConfig::new(Config::default(), Some(sc), 1);
         tweak(&mut config);
         let net = Net {
@@ -739,6 +745,44 @@ mod tests {
                 15
             )
             .is_none());
+    }
+
+    /// With X25519MLKEM768 a ClientHello is two Initial datagrams with the
+    /// same connection IDs: one connection, the second routed to it, and
+    /// nothing answered without one.
+    #[test]
+    fn a_client_hello_of_two_datagrams_makes_one_connection() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (mut n, cc) = net_with(post_quantum_configs(), |_| {});
+        let c = n.connect(cc);
+        let s = n.established(c);
+        assert_eq!(n.server.slots().count(), 1);
+        assert_eq!(n.server.unaccepted(), 1);
+        assert_eq!(n.answers, 0);
+        let group = Some(rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(n.server.conn(s).key_exchange(), group);
+        assert_eq!(n.client.conn(c).key_exchange(), group);
+    }
+
+    /// Sent back with a Retry, the client sends both halves of its
+    /// ClientHello again with the token, and the server takes them as one
+    /// connection from an address it has validated.
+    #[test]
+    fn a_client_hello_of_two_datagrams_comes_back_after_a_retry() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (mut n, cc) = net_with(post_quantum_configs(), |c| c.retry_above = 0);
+        let c = n.connect(cc);
+        let s = n.established(c);
+        assert_eq!(n.server.slots().count(), 1);
+        assert!(n.server.conn(s).path_validated());
+        assert_eq!(
+            n.server.conn(s).key_exchange(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // One Retry for each half that came without a token.
+        assert!((1..=2).contains(&n.answers), "{}", n.answers);
     }
 
     #[test]

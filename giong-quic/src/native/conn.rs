@@ -967,6 +967,12 @@ impl Connection {
         self.state == State::Established
     }
 
+    /// The group the handshake agreed its keys with, once it has.
+    #[cfg(test)]
+    pub(crate) fn key_exchange(&self) -> Option<rustls::NamedGroup> {
+        self.hs.key_exchange()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.state == State::Closed
     }
@@ -3936,6 +3942,173 @@ mod tests {
 
     fn events(c: &mut Connection) -> Vec<Event> {
         std::iter::from_fn(|| c.poll_event()).collect()
+    }
+
+    /// A client and what it sends first, undelivered, and a server for it.
+    fn unstarted(
+        sc: Arc<rustls::ServerConfig>,
+        cc: Arc<rustls::ClientConfig>,
+    ) -> (Pair, Vec<Vec<u8>>) {
+        let now = Instant::now();
+        let config = Config::default();
+        let mut client = Connection::connect(
+            cc,
+            config.clone(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let mut flight = Vec::new();
+        while let Some(n) = client.poll_transmit(now, &mut buf) {
+            flight.push(buf[..n].to_vec());
+        }
+        let h = packet::parse(&flight[0], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let server = Connection::accept(sc, config, cid(2), dcid, scid, now).unwrap();
+        let pair = Pair {
+            client,
+            server,
+            now,
+            sent: [flight.len(), 0],
+            largest: flight.iter().map(Vec::len).max().unwrap(),
+        };
+        (pair, flight)
+    }
+
+    /// How many times the client has to send before both ends have the
+    /// connection, on a path that loses nothing: the client's flights, each
+    /// answered by everything the server may send.
+    fn client_flights(sc: Arc<rustls::ServerConfig>, cc: Arc<rustls::ClientConfig>) -> usize {
+        let (mut p, flight) = unstarted(sc, cc);
+        for mut datagram in flight {
+            p.server.handle(p.now, &mut datagram);
+        }
+        let mut buf = vec![0; 65536];
+        let mut flights = 1;
+        while !(p.client.is_established() && p.server.is_established()) {
+            let mut answered = false;
+            while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+                p.client.handle(p.now, &mut buf[..n]);
+                answered = true;
+            }
+            let mut sent = false;
+            while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+                p.server.handle(p.now, &mut buf[..n]);
+                sent = true;
+            }
+            assert!(answered || sent, "stuck after {flights} flights");
+            flights += usize::from(sent);
+            assert!(flights < 10, "{flights} flights and no connection");
+        }
+        flights
+    }
+
+    /// With X25519MLKEM768 the ClientHello is some 1,400 bytes: two Initial
+    /// datagrams, each a full one, and the handshake agrees on the group.
+    #[test]
+    fn a_client_hello_of_two_datagrams_completes_the_handshake() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (sc, cc) = post_quantum_configs();
+        let (mut p, flight) = unstarted(sc, cc);
+        assert_eq!(flight.len(), 2, "the ClientHello's datagrams");
+        for datagram in &flight {
+            assert!(datagram.len() >= MIN_INITIAL, "{}", datagram.len());
+        }
+        let mut flight = flight.into_iter();
+        // Half a ClientHello: nothing for TLS yet, and no answer that
+        // would need one.
+        let mut first = flight.next().unwrap();
+        p.server.handle(p.now, &mut first);
+        assert!(!p.server.is_established() && !p.server.is_closed());
+        let mut second = flight.next().unwrap();
+        p.server.handle(p.now, &mut second);
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && p.server.is_established());
+        assert!(p.client.confirmed && p.server.confirmed);
+        for c in [&p.client, &p.server] {
+            assert_eq!(c.key_exchange(), Some(rustls::NamedGroup::X25519MLKEM768));
+        }
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
+    }
+
+    /// The halves of a ClientHello arrive in the other order, and each a
+    /// second time.
+    #[test]
+    fn the_halves_of_a_client_hello_arrive_in_any_order_and_twice() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (sc, cc) = post_quantum_configs();
+        let (mut p, flight) = unstarted(sc, cc);
+        for i in [1, 1, 0, 1, 0] {
+            let mut datagram = flight[i].clone();
+            p.server.handle(p.now, &mut datagram);
+        }
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && p.server.is_established());
+        assert_eq!(
+            p.server.key_exchange(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    /// Either half of the ClientHello lost: the client's probe timeout
+    /// brings it back.
+    #[test]
+    fn a_lost_half_of_a_client_hello_comes_back() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        for lost in 0..2 {
+            let (sc, cc) = post_quantum_configs();
+            let (mut p, mut flight) = unstarted(sc, cc);
+            p.server.handle(p.now, &mut flight[1 - lost]);
+            p.run_lossy(
+                Duration::from_secs(60),
+                |_, _, _| Fate::Deliver,
+                |c, s| c.is_established() && s.is_established(),
+            );
+            assert_eq!(
+                p.server.key_exchange(),
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                "half {lost} lost"
+            );
+        }
+    }
+
+    /// The longer ClientHello costs no round trip: two flights from the
+    /// client, as with X25519. And it buys one where the server's
+    /// certificate is long: a server may send three times what it has
+    /// received before the client's address is known to be its own
+    /// (RFC 9000, section 8.1), and two datagrams allow twice as much.
+    #[test]
+    fn a_post_quantum_handshake_takes_no_more_round_trips() {
+        use crate::native::tls::tests::{configs_with, post_quantum_provider};
+
+        let classical = || Arc::new(rustls::crypto::ring::default_provider());
+        let short = ["localhost".to_string()];
+        let (sc, cc) = configs_with(classical(), &short);
+        assert_eq!(client_flights(sc, cc), 2);
+        let (sc, cc) = configs_with(post_quantum_provider(), &short);
+        assert_eq!(client_flights(sc, cc), 2);
+
+        // A certificate of some 4,500 bytes: with the rest of the server's
+        // flight, more than three times one datagram of 1,200.
+        let mut long = short.to_vec();
+        long.extend((0..100).map(|i| format!("a-long-name-of-a-host-{i:04}.example.com")));
+        let (sc, cc) = configs_with(classical(), &long);
+        assert_eq!(client_flights(sc, cc), 3, "X25519, long certificate");
+        let (sc, cc) = configs_with(post_quantum_provider(), &long);
+        assert_eq!(
+            client_flights(sc, cc),
+            2,
+            "X25519MLKEM768, long certificate"
+        );
     }
 
     #[test]
