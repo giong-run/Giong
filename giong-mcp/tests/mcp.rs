@@ -1343,7 +1343,18 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
             checkout["tail"][&key].as_f64().unwrap()
                 - checkout["faster_half"][&key].as_f64().unwrap()
         };
-        assert!(grew("pool") >= 29.0, "{answer}");
+        // Most of the 30 ms wait, not all of it: the tail is cut at a
+        // latency bucket, so it also holds a few requests that waited for
+        // no connection and were slow for another reason (a runner stall).
+        // On macOS 116 tail requests averaged 28.6 ms of pool wait, one of
+        // them slow at 63 ms with none. Pool still grew the most of any
+        // phase.
+        assert!(grew("pool") >= 25.0, "{answer}");
+        for phase in [
+            "read", "poll", "query", "upstream", "other", "write", "blocked",
+        ] {
+            assert!(grew("pool") > grew(phase), "{phase}: {answer}");
+        }
         assert!(verdict["suggestion"]
             .as_str()
             .unwrap()
