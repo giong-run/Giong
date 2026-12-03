@@ -39,6 +39,8 @@
 
 mod deflate;
 pub(crate) mod frame;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzing;
 mod handshake;
 mod sha1;
 mod socket;
@@ -201,6 +203,16 @@ impl Config {
     pub fn any_origin(mut self) -> Self {
         self.origins = Origins::Any;
         self
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn offered_protocols(&self) -> &[String] {
+        &self.protocols
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn compression_mode(&self) -> Compression {
+        self.compression
     }
 
     fn settings(&self) -> Settings {
@@ -602,6 +614,78 @@ pub(crate) async fn serve<T: Transport, K>(
     };
     inner.finish(panicked).await;
     drop(hold);
+}
+
+/// A client's `Sec-WebSocket-Key` and the `Sec-WebSocket-Accept` the
+/// server must answer with.
+#[cfg(feature = "client")]
+pub(crate) fn client_key() -> (String, String) {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&random_u64().to_ne_bytes());
+    key[8..].copy_from_slice(&random_u64().to_ne_bytes());
+    let key = sha1::base64(&key);
+    let accept = sha1::accept_key(key.as_bytes());
+    (key, accept)
+}
+
+/// What the server's `Sec-WebSocket-Extensions` agreed to, as
+/// `(we keep our window, the server keeps its own)`; an error for an answer
+/// the client must refuse (an extension not offered, a parameter it cannot
+/// honour).
+#[cfg(feature = "client")]
+pub(crate) fn client_deflate<'a>(
+    values: impl Iterator<Item = &'a [u8]>,
+    offered: Compression,
+) -> Result<Option<(bool, bool)>, &'static str> {
+    let exts = handshake::extensions(values);
+    let Some((name, params)) = exts.first() else {
+        return Ok(None);
+    };
+    if exts.len() > 1
+        || !name.eq_ignore_ascii_case(b"permessage-deflate")
+        || offered == Compression::Off
+    {
+        return Err("the server agreed to an extension that was not offered");
+    }
+    let Some(answer) = handshake::parse_offer(params) else {
+        return Err("the server's permessage-deflate parameters are not valid");
+    };
+    // `client_max_window_bits` may only answer an offer that had it; giong
+    // offers none (its compressor keeps a 32 KiB window).
+    if answer.client_max_window_bits.is_some() {
+        return Err("the server limits the client's window, which was not offered");
+    }
+    let ours = offered == Compression::Dedicated && !answer.client_no_context_takeover;
+    Ok(Some((ours, !answer.server_no_context_takeover)))
+}
+
+/// A client's WebSocket over `io`, once the handshake is done.
+#[cfg(feature = "client")]
+pub(crate) fn open_client(
+    io: Io,
+    config: &Config,
+    protocol: Option<String>,
+    deflate: Option<(bool, bool)>,
+    input: Vec<u8>,
+) -> WebSocket {
+    let peer = match &io {
+        Io::Tcp(s) => s.peer_addr().ok(),
+        #[cfg(any(feature = "tls", feature = "client"))]
+        Io::Tls(s) => s.tcp().peer_addr().ok(),
+        _ => None,
+    };
+    let codec = deflate.map(|(ours, theirs)| deflate::Codec::new(ours, theirs));
+    WebSocket {
+        inner: Rc::new(Inner::new(
+            io,
+            false,
+            config.settings(),
+            protocol,
+            peer,
+            codec,
+            input,
+        )),
+    }
 }
 
 /// A random number for masks and keys: SipHash, keyed from the operating

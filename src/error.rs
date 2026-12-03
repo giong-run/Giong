@@ -519,6 +519,12 @@ codes! {
     /// `websocket::Config::max_queued_bytes` waiting for a peer that reads
     /// slower than frames are queued for it.
     WebSocketQueueFull = 1133, WouldBlock, "WebSocket send queue full";
+    /// `giong_http::client::Client::websocket` could not open the
+    /// WebSocket: the server answered with another status than `101`, or
+    /// with a `101` that does not complete the handshake (a wrong
+    /// `Sec-WebSocket-Accept`, a subprotocol or an extension that was not
+    /// offered).
+    WebSocketConnect = 1134, ConnectionRefused, "WebSocket upgrade refused";
 
     // --------------------------------------------------------- giong-web
     /// A route pattern given to the router is not valid. It panics with

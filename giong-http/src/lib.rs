@@ -151,4 +151,6 @@ pub mod fuzzing {
     };
     #[cfg(feature = "http3")]
     pub use crate::invariants::{check_h3_response, h3_connection, h3_input, H3Input, H3Request};
+    #[cfg(feature = "websocket")]
+    pub use crate::websocket::fuzzing::check_frames as check_websocket_frames;
 }
