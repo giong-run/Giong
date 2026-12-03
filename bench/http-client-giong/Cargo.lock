@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.8"
+version = "1.6.9"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "giong-http"
-version = "1.6.8"
+version = "1.6.9"
 dependencies = [
  "giong",
  "giong-tls",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.8"
+version = "1.6.9"
 dependencies = [
  "giong",
  "libc",
