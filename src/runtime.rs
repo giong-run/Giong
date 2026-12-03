@@ -3475,8 +3475,9 @@ where
 /// thread that starts it, and [`process::Command`] starts children from a
 /// worker: left as it is, every program a service runs would run on that
 /// worker's one CPU, and see one CPU (`nproc`) when it sizes its own
-/// threads (#652). Costs three system calls next to the spawn's own, and
-/// none when no worker was ever pinned or the caller is not pinned.
+/// threads (#652). Costs three system calls next to the spawn's own when the
+/// caller is pinned, one when it is not, and none when no worker was ever
+/// pinned.
 ///
 /// [`process::Command`]: crate::process::Command
 #[cfg(target_os = "linux")]
