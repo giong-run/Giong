@@ -1,0 +1,776 @@
+//! ML-KEM-768 (FIPS 203), the post-quantum half of X25519MLKEM768.
+//!
+//! Written for one use: a key pair made for a single TLS handshake and
+//! dropped with it. Everything that touches a secret runs in constant time
+//! all the same: no branch, table index or division depends on one.
+//! Coefficients are kept reduced, in `[0, q)`, in a `u16`.
+//!
+//! giong-tls and giong-quic each keep an identical copy of the files in
+//! `src/pq`; a change to one goes to both.
+
+use super::sha3::{sha3_256, sha3_512, shake128, shake256, SHAKE128_RATE};
+use super::wipe;
+
+/// The coefficients of a polynomial.
+const N: usize = 256;
+/// The prime every coefficient is taken modulo.
+const Q: u16 = 3329;
+/// The rank of ML-KEM-768: polynomials per vector.
+const K: usize = 3;
+
+/// The bytes of an encapsulation key: three polynomials at 12 bits a
+/// coefficient, then the seed of the matrix.
+pub(crate) const ENCAPS_KEY: usize = 384 * K + 32;
+/// The bytes of a ciphertext: three polynomials at 10 bits a coefficient,
+/// then one at 4.
+pub(crate) const CIPHERTEXT: usize = 320 * K + 128;
+/// The bytes of the secret both sides arrive at.
+pub(crate) const SHARED: usize = 32;
+
+/// A polynomial, in the normal or the NTT domain, with every coefficient
+/// in `[0, q)`.
+type Poly = [u16; N];
+type Vector = [Poly; K];
+
+const ZERO: Poly = [0; N];
+
+/// 17 to the power `e` modulo q; 17 is the 256th root of unity FIPS 203
+/// uses.
+const fn pow17(e: u32) -> u16 {
+    let mut r = 1u32;
+    let mut i = 0;
+    while i < e {
+        r = r * 17 % Q as u32;
+        i += 1;
+    }
+    r as u16
+}
+
+/// The seven low bits of `i`, reversed.
+const fn reversed7(i: usize) -> u32 {
+    ((i as u8).reverse_bits() >> 1) as u32
+}
+
+/// 17^BitRev7(i): the roots of the NTT's layers (FIPS 203, appendix A).
+const ZETAS: [u16; 128] = {
+    let mut z = [0; 128];
+    let mut i = 0;
+    while i < 128 {
+        z[i] = pow17(reversed7(i));
+        i += 1;
+    }
+    z
+};
+
+/// 17^(2·BitRev7(i) + 1): the roots the products of the NTT domain use.
+const GAMMAS: [u16; 128] = {
+    let mut g = [0; 128];
+    let mut i = 0;
+    while i < 128 {
+        g[i] = pow17(2 * reversed7(i) + 1);
+        i += 1;
+    }
+    g
+};
+
+/// ⌊2²⁴ / q⌋, for Barrett reduction.
+const BARRETT: u64 = 5039;
+const BARRETT_SHIFT: u32 = 24;
+
+/// `a` or `a - q`, whichever is in `[0, q)`, for `a < 2q`.
+#[inline]
+fn reduce_once(a: u16) -> u16 {
+    let x = a.wrapping_sub(Q);
+    // The top bit says the subtraction went below zero: add q back then.
+    x.wrapping_add((x >> 15).wrapping_mul(Q))
+}
+
+/// `a` modulo q, for `a < 2q²`.
+#[inline]
+fn reduce(a: u32) -> u16 {
+    let quotient = ((u64::from(a) * BARRETT) >> BARRETT_SHIFT) as u32;
+    reduce_once((a - quotient * u32::from(Q)) as u16)
+}
+
+#[inline]
+fn add(a: u16, b: u16) -> u16 {
+    reduce_once(a + b)
+}
+
+#[inline]
+fn sub(a: u16, b: u16) -> u16 {
+    reduce_once(a + Q - b)
+}
+
+#[inline]
+fn mul(a: u16, b: u16) -> u16 {
+    reduce(u32::from(a) * u32::from(b))
+}
+
+/// Compress_d (FIPS 203, 4.7): `x` in `[0, q)` to `d` bits, the nearest
+/// multiple of q / 2^d. Division by q is a multiplication, never the
+/// processor's division, whose time depends on its operands.
+#[inline]
+fn compress(x: u16, d: u32) -> u16 {
+    let dividend = u32::from(x) << d;
+    let mut quotient = ((u64::from(dividend) * BARRETT) >> BARRETT_SHIFT) as u32;
+    // The quotient is at most one too small. The remainder says by how
+    // much to move it: one for that, and one more to round to nearest.
+    let remainder = dividend - quotient * u32::from(Q);
+    let half = u32::from(Q) / 2;
+    quotient += (half.wrapping_sub(remainder) >> 31) & 1;
+    quotient += ((u32::from(Q) + half).wrapping_sub(remainder) >> 31) & 1;
+    (quotient & ((1 << d) - 1)) as u16
+}
+
+/// Decompress_d (FIPS 203, 4.8): `d` bits back to `[0, q)`.
+#[inline]
+fn decompress(y: u16, d: u32) -> u16 {
+    let dividend = u32::from(y) * u32::from(Q);
+    let mut quotient = dividend >> d;
+    // Round to nearest: the bit below the ones kept.
+    quotient += (dividend >> (d - 1)) & 1;
+    quotient as u16
+}
+
+/// NTT (FIPS 203, algorithm 9), in place.
+fn ntt(f: &mut Poly) {
+    let mut k = 1;
+    let mut len = 128;
+    while len >= 2 {
+        for start in (0..N).step_by(2 * len) {
+            let zeta = ZETAS[k];
+            k += 1;
+            let (low, high) = f[start..start + 2 * len].split_at_mut(len);
+            for (a, b) in low.iter_mut().zip(high) {
+                let t = mul(zeta, *b);
+                *b = sub(*a, t);
+                *a = add(*a, t);
+            }
+        }
+        len /= 2;
+    }
+}
+
+/// NTT⁻¹ (FIPS 203, algorithm 10), in place.
+fn inverse_ntt(f: &mut Poly) {
+    let mut k = 127;
+    let mut len = 2;
+    while len <= 128 {
+        for start in (0..N).step_by(2 * len) {
+            let zeta = ZETAS[k];
+            k -= 1;
+            let (low, high) = f[start..start + 2 * len].split_at_mut(len);
+            for (a, b) in low.iter_mut().zip(high) {
+                let t = *a;
+                *a = add(t, *b);
+                *b = mul(zeta, sub(*b, t));
+            }
+        }
+        len *= 2;
+    }
+    for c in f.iter_mut() {
+        // 3303 = 128⁻¹ modulo q.
+        *c = mul(*c, 3303);
+    }
+}
+
+/// Adds the product of two polynomials of the NTT domain to `acc`
+/// (MultiplyNTTs, FIPS 203, algorithm 11).
+fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
+    for i in 0..N / 2 {
+        let (a0, a1) = (u32::from(a[2 * i]), u32::from(a[2 * i + 1]));
+        let (b0, b1) = (u32::from(b[2 * i]), u32::from(b[2 * i + 1]));
+        let a1b1 = u32::from(reduce(a1 * b1));
+        let c0 = reduce(a0 * b0 + a1b1 * u32::from(GAMMAS[i]));
+        let c1 = reduce(a0 * b1 + a1 * b0);
+        acc[2 * i] = add(acc[2 * i], c0);
+        acc[2 * i + 1] = add(acc[2 * i + 1], c1);
+    }
+}
+
+fn add_to(acc: &mut Poly, b: &Poly) {
+    for (a, b) in acc.iter_mut().zip(b) {
+        *a = add(*a, *b);
+    }
+}
+
+/// A polynomial of the NTT domain from the output of SHAKE128 over the
+/// seed and two indices (SampleNTT, FIPS 203, algorithm 7). The seed is
+/// public, so this may branch on what it reads.
+fn sample_uniform(rho: &[u8; 32], j: u8, i: u8) -> Poly {
+    let mut xof = shake128(&[rho, &[j, i]]);
+    let mut out = ZERO;
+    let mut n = 0;
+    let mut block = [0u8; SHAKE128_RATE];
+    while n < N {
+        xof.squeeze(&mut block);
+        for c in block.chunks_exact(3) {
+            let d1 = u16::from(c[0]) | (u16::from(c[1] & 0x0f) << 8);
+            let d2 = u16::from(c[1] >> 4) | (u16::from(c[2]) << 4);
+            if d1 < Q && n < N {
+                out[n] = d1;
+                n += 1;
+            }
+            if d2 < Q && n < N {
+                out[n] = d2;
+                n += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The matrix Â of a seed: `a[i][j]` is its row `i`, column `j`.
+fn matrix(rho: &[u8; 32]) -> [Vector; K] {
+    let mut a = [[ZERO; K]; K];
+    for (i, row) in a.iter_mut().enumerate() {
+        for (j, entry) in row.iter_mut().enumerate() {
+            *entry = sample_uniform(rho, j as u8, i as u8);
+        }
+    }
+    a
+}
+
+/// A polynomial with small coefficients, from SHAKE256 over a secret seed
+/// and a counter (PRF and SamplePolyCBD with η = 2, FIPS 203, algorithm
+/// 8): each coefficient is two bits added minus two bits added.
+fn sample_small(seed: &[u8; 32], counter: u8) -> Poly {
+    let mut bytes: [u8; 128] = shake256(&[seed, &[counter]]);
+    let mut out = ZERO;
+    for (pair, byte) in out.chunks_exact_mut(2).zip(&bytes) {
+        for (c, nibble) in pair.iter_mut().zip([byte & 0x0f, byte >> 4]) {
+            let x = u16::from(nibble & 1) + u16::from((nibble >> 1) & 1);
+            let y = u16::from((nibble >> 2) & 1) + u16::from(nibble >> 3);
+            *c = sub(x, y);
+        }
+    }
+    wipe(&mut bytes);
+    out
+}
+
+/// ByteEncode₁₂: 384 bytes for a polynomial.
+fn encode12(f: &Poly, out: &mut [u8]) {
+    for (pair, bytes) in f.chunks_exact(2).zip(out.chunks_exact_mut(3)) {
+        bytes[0] = pair[0] as u8;
+        bytes[1] = (pair[0] >> 8) as u8 | (pair[1] << 4) as u8;
+        bytes[2] = (pair[1] >> 4) as u8;
+    }
+}
+
+/// ByteDecode₁₂, of a key the peer sent: `None` when a coefficient is not
+/// below q (the modulus check of FIPS 203, section 7.2).
+fn decode12(bytes: &[u8]) -> Option<Poly> {
+    let mut f = ZERO;
+    for (pair, bytes) in f.chunks_exact_mut(2).zip(bytes.chunks_exact(3)) {
+        pair[0] = u16::from(bytes[0]) | (u16::from(bytes[1] & 0x0f) << 8);
+        pair[1] = u16::from(bytes[1] >> 4) | (u16::from(bytes[2]) << 4);
+        if pair[0] >= Q || pair[1] >= Q {
+            return None;
+        }
+    }
+    Some(f)
+}
+
+/// Compress₁₀ then ByteEncode₁₀: 320 bytes for a polynomial.
+fn compress10(f: &Poly, out: &mut [u8]) {
+    for (four, bytes) in f.chunks_exact(4).zip(out.chunks_exact_mut(5)) {
+        let c = [
+            compress(four[0], 10),
+            compress(four[1], 10),
+            compress(four[2], 10),
+            compress(four[3], 10),
+        ];
+        bytes[0] = c[0] as u8;
+        bytes[1] = (c[0] >> 8) as u8 | (c[1] << 2) as u8;
+        bytes[2] = (c[1] >> 6) as u8 | (c[2] << 4) as u8;
+        bytes[3] = (c[2] >> 4) as u8 | (c[3] << 6) as u8;
+        bytes[4] = (c[3] >> 2) as u8;
+    }
+}
+
+/// ByteDecode₁₀ then Decompress₁₀.
+fn decompress10(bytes: &[u8]) -> Poly {
+    let mut f = ZERO;
+    for (four, b) in f.chunks_exact_mut(4).zip(bytes.chunks_exact(5)) {
+        let b = [
+            u16::from(b[0]),
+            u16::from(b[1]),
+            u16::from(b[2]),
+            u16::from(b[3]),
+            u16::from(b[4]),
+        ];
+        four[0] = decompress(b[0] | ((b[1] & 0x03) << 8), 10);
+        four[1] = decompress((b[1] >> 2) | ((b[2] & 0x0f) << 6), 10);
+        four[2] = decompress((b[2] >> 4) | ((b[3] & 0x3f) << 4), 10);
+        four[3] = decompress((b[3] >> 6) | (b[4] << 2), 10);
+    }
+    f
+}
+
+/// Compress₄ then ByteEncode₄: 128 bytes for a polynomial.
+fn compress4(f: &Poly, out: &mut [u8]) {
+    for (pair, byte) in f.chunks_exact(2).zip(out) {
+        *byte = compress(pair[0], 4) as u8 | (compress(pair[1], 4) << 4) as u8;
+    }
+}
+
+/// ByteDecode₄ then Decompress₄.
+fn decompress4(bytes: &[u8]) -> Poly {
+    let mut f = ZERO;
+    for (pair, byte) in f.chunks_exact_mut(2).zip(bytes) {
+        pair[0] = decompress(u16::from(byte & 0x0f), 4);
+        pair[1] = decompress(u16::from(byte >> 4), 4);
+    }
+    f
+}
+
+/// A 32-byte message as a polynomial: each bit is 0 or ⌈q/2⌋
+/// (ByteDecode₁ then Decompress₁). The bit picks the value through a mask,
+/// not a branch.
+fn message_poly(m: &[u8; 32]) -> Poly {
+    let mut f = ZERO;
+    for (eight, byte) in f.chunks_exact_mut(8).zip(m) {
+        for (bit, c) in eight.iter_mut().enumerate() {
+            let mask = 0u16.wrapping_sub(u16::from((byte >> bit) & 1));
+            *c = mask & ((Q + 1) / 2);
+        }
+    }
+    f
+}
+
+/// The message of a polynomial: one bit a coefficient, set when it is
+/// nearer to q/2 than to 0 (Compress₁ then ByteEncode₁).
+fn poly_message(f: &Poly) -> [u8; 32] {
+    let mut m = [0u8; 32];
+    for (eight, byte) in f.chunks_exact(8).zip(&mut m) {
+        for (bit, c) in eight.iter().enumerate() {
+            *byte |= (compress(*c, 1) as u8) << bit;
+        }
+    }
+    m
+}
+
+fn wipe_vector(v: &mut Vector) {
+    for p in v {
+        wipe(p);
+    }
+}
+
+/// K-PKE.Encrypt (FIPS 203, algorithm 14): the message `m` to the key
+/// `(t, a)` with the randomness `r`.
+fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPHERTEXT] {
+    let mut y = [ZERO; K];
+    for (i, y) in y.iter_mut().enumerate() {
+        *y = sample_small(r, i as u8);
+        ntt(y);
+    }
+    let mut c = [0u8; CIPHERTEXT];
+    // u = NTT⁻¹(Âᵀ ∘ ŷ) + e₁
+    for i in 0..K {
+        let mut u = ZERO;
+        for j in 0..K {
+            add_product(&mut u, &a[j][i], &y[j]);
+        }
+        inverse_ntt(&mut u);
+        let mut e1 = sample_small(r, (K + i) as u8);
+        add_to(&mut u, &e1);
+        compress10(&u, &mut c[320 * i..320 * (i + 1)]);
+        wipe(&mut e1);
+        wipe(&mut u);
+    }
+    // v = NTT⁻¹(t̂ᵀ ∘ ŷ) + e₂ + μ
+    let mut v = ZERO;
+    for i in 0..K {
+        add_product(&mut v, &t[i], &y[i]);
+    }
+    inverse_ntt(&mut v);
+    let mut e2 = sample_small(r, 2 * K as u8);
+    add_to(&mut v, &e2);
+    let mut mu = message_poly(m);
+    add_to(&mut v, &mu);
+    compress4(&v, &mut c[320 * K..]);
+    wipe(&mut e2);
+    wipe(&mut mu);
+    wipe(&mut v);
+    wipe_vector(&mut y);
+    c
+}
+
+/// A decapsulation key, with what a decapsulation needs of its
+/// encapsulation key kept ready. Wiped when dropped.
+pub(crate) struct DecapsKey {
+    /// ŝ: the secret.
+    s: Vector,
+    /// t̂ and Â: the encapsulation key, as numbers.
+    t: Vector,
+    a: [Vector; K],
+    /// The encapsulation key as the peer gets it, and its SHA3-256.
+    encaps_key: [u8; ENCAPS_KEY],
+    hash: [u8; 32],
+    /// What a ciphertext that does not decrypt is answered from.
+    z: [u8; 32],
+}
+
+impl DecapsKey {
+    /// ML-KEM.KeyGen_internal (FIPS 203, algorithm 16), from 64 random
+    /// bytes: `d` then `z`.
+    pub(crate) fn generate(mut seed: [u8; 64]) -> Box<Self> {
+        let mut g = sha3_512(&[&seed[..32], &[K as u8]]);
+        let rho: [u8; 32] = g[..32].try_into().expect("32 of 64 bytes");
+        let mut sigma: [u8; 32] = g[32..].try_into().expect("32 of 64 bytes");
+        // On the heap from the start: about 9 KiB, and a move would leave
+        // a copy of the secret behind.
+        let mut key = Box::new(Self {
+            s: [ZERO; K],
+            t: [ZERO; K],
+            a: matrix(&rho),
+            encaps_key: [0; ENCAPS_KEY],
+            hash: [0; 32],
+            z: seed[32..].try_into().expect("32 of 64 bytes"),
+        });
+        for (i, s) in key.s.iter_mut().enumerate() {
+            *s = sample_small(&sigma, i as u8);
+            ntt(s);
+        }
+        // t̂ = Â ∘ ŝ + ê
+        for i in 0..K {
+            let mut t = sample_small(&sigma, (K + i) as u8);
+            ntt(&mut t);
+            for j in 0..K {
+                add_product(&mut t, &key.a[i][j], &key.s[j]);
+            }
+            encode12(&t, &mut key.encaps_key[384 * i..384 * (i + 1)]);
+            key.t[i] = t;
+        }
+        key.encaps_key[384 * K..].copy_from_slice(&rho);
+        key.hash = sha3_256(&[&key.encaps_key]);
+        wipe(&mut seed);
+        wipe(&mut g);
+        wipe(&mut sigma);
+        key
+    }
+
+    /// The encapsulation key: what the peer is sent.
+    pub(crate) fn encaps_key(&self) -> &[u8; ENCAPS_KEY] {
+        &self.encaps_key
+    }
+
+    /// ML-KEM.Decaps_internal (FIPS 203, algorithm 18). A ciphertext that
+    /// was not made for this key gives a secret all the same, one nobody
+    /// else arrives at, in the same time.
+    pub(crate) fn decapsulate(&self, c: &[u8; CIPHERTEXT]) -> [u8; SHARED] {
+        // K-PKE.Decrypt: w = v − NTT⁻¹(ŝᵀ ∘ NTT(u))
+        let mut product = ZERO;
+        for i in 0..K {
+            let mut u = decompress10(&c[320 * i..320 * (i + 1)]);
+            ntt(&mut u);
+            add_product(&mut product, &self.s[i], &u);
+        }
+        inverse_ntt(&mut product);
+        let mut w = decompress4(&c[320 * K..]);
+        for (w, p) in w.iter_mut().zip(&product) {
+            *w = sub(*w, *p);
+        }
+        let mut m = poly_message(&w);
+        wipe(&mut product);
+        wipe(&mut w);
+
+        let mut g = sha3_512(&[&m, &self.hash]);
+        let mut r: [u8; 32] = g[32..].try_into().expect("32 of 64 bytes");
+        let mut rejected: [u8; SHARED] = shake256(&[&self.z, c]);
+        // Encrypt again: only the ciphertext made from this message, with
+        // this randomness, is taken.
+        let again = encrypt(&self.t, &self.a, &m, &r);
+        let mut differ = 0u8;
+        for (a, b) in again.iter().zip(c) {
+            differ |= a ^ b;
+        }
+        // All ones when the two are equal, zero otherwise.
+        let equal = ((u16::from(differ).wrapping_sub(1)) >> 8) as u8;
+        let mut shared = [0u8; SHARED];
+        for ((out, k), no) in shared.iter_mut().zip(&g[..32]).zip(&rejected) {
+            *out = (k & equal) | (no & !equal);
+        }
+        wipe(&mut r);
+        wipe(&mut m);
+        wipe(&mut g);
+        wipe(&mut rejected);
+        shared
+    }
+}
+
+/// The decapsulation key as FIPS 203 writes it (ŝ, the encapsulation key,
+/// its hash, z), which the standard's test vectors use; a handshake never
+/// stores or sends one. (The tests that use them are giong-tls'; the copy
+/// of this file in giong-quic has them unused.)
+#[cfg(test)]
+#[allow(dead_code)]
+impl DecapsKey {
+    pub(crate) const BYTES: usize = 384 * K + ENCAPS_KEY + 64;
+
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0; 384 * K];
+        for (s, bytes) in self.s.iter().zip(out.chunks_exact_mut(384)) {
+            encode12(s, bytes);
+        }
+        out.extend_from_slice(&self.encaps_key);
+        out.extend_from_slice(&self.hash);
+        out.extend_from_slice(&self.z);
+        out
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Box<Self> {
+        assert_eq!(bytes.len(), Self::BYTES);
+        let (s, rest) = bytes.split_at(384 * K);
+        let (encaps_key, rest) = rest.split_at(ENCAPS_KEY);
+        let poly = |bytes: &[u8], i: usize| decode12(&bytes[384 * i..384 * (i + 1)]).unwrap();
+        let rho: [u8; 32] = encaps_key[384 * K..].try_into().unwrap();
+        Box::new(Self {
+            s: std::array::from_fn(|i| poly(s, i)),
+            t: std::array::from_fn(|i| poly(encaps_key, i)),
+            a: matrix(&rho),
+            encaps_key: encaps_key.try_into().unwrap(),
+            hash: rest[..32].try_into().unwrap(),
+            z: rest[32..].try_into().unwrap(),
+        })
+    }
+}
+
+impl Drop for DecapsKey {
+    fn drop(&mut self) {
+        wipe_vector(&mut self.s);
+        wipe(&mut self.z);
+    }
+}
+
+/// ML-KEM.Encaps_internal (FIPS 203, algorithm 17) to the key a peer sent,
+/// with 32 random bytes: the ciphertext to send back and the shared
+/// secret. `None` when the key is not one: the wrong length, or a
+/// coefficient that is not below q.
+pub(crate) fn encapsulate(
+    encaps_key: &[u8],
+    mut m: [u8; 32],
+) -> Option<([u8; CIPHERTEXT], [u8; SHARED])> {
+    if encaps_key.len() != ENCAPS_KEY {
+        return None;
+    }
+    let mut t = [ZERO; K];
+    for (i, t) in t.iter_mut().enumerate() {
+        *t = decode12(&encaps_key[384 * i..384 * (i + 1)])?;
+    }
+    let rho: [u8; 32] = encaps_key[384 * K..].try_into().expect("32 bytes left");
+    let a = matrix(&rho);
+    let hash = sha3_256(&[encaps_key]);
+    let mut g = sha3_512(&[&m, &hash]);
+    let mut r: [u8; 32] = g[32..].try_into().expect("32 of 64 bytes");
+    let c = encrypt(&t, &a, &m, &r);
+    let shared: [u8; SHARED] = g[..32].try_into().expect("32 of 64 bytes");
+    wipe(&mut m);
+    wipe(&mut g);
+    wipe(&mut r);
+    Some((c, shared))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every value of the field against the definitions of FIPS 203 with
+    /// plain division.
+    #[test]
+    fn compression_is_the_rounding_of_the_standard() {
+        let q = u64::from(Q);
+        for d in [1u32, 4, 10] {
+            for x in 0..Q {
+                // ⌈(2^d / q) · x⌋ mod 2^d, halves rounding up.
+                let exact = ((2 * (u64::from(x) << d) + q) / (2 * q)) % (1 << d);
+                assert_eq!(u64::from(compress(x, d)), exact, "Compress_{d}({x})");
+            }
+            for y in 0..1u16 << d {
+                // ⌈(q / 2^d) · y⌋
+                let exact = (2 * q * u64::from(y) + (1 << d)) >> (d + 1);
+                assert_eq!(u64::from(decompress(y, d)), exact, "Decompress_{d}({y})");
+                assert_eq!(compress(decompress(y, d), d), y);
+            }
+        }
+    }
+
+    #[test]
+    fn the_field_arithmetic_is_arithmetic_modulo_q() {
+        let q = u32::from(Q);
+        // Every product when the test is cheap; under Miri a few rows.
+        let step = if cfg!(miri) { 409 } else { 1 };
+        for a in (0..Q).step_by(step) {
+            for b in (0..Q).step_by(if cfg!(miri) { 127 } else { 1 }) {
+                assert_eq!(u32::from(mul(a, b)), u32::from(a) * u32::from(b) % q);
+            }
+            let b = Q - 1 - a;
+            assert_eq!(u32::from(add(a, b)), (u32::from(a) + u32::from(b)) % q);
+            assert_eq!(u32::from(sub(a, b)), (u32::from(a) + q - u32::from(b)) % q);
+        }
+        // The largest value `reduce` is given: two products added.
+        let most = 2 * (q - 1) * (q - 1);
+        assert_eq!(u32::from(reduce(most)), most % q);
+    }
+
+    /// The tables against the values FIPS 203 prints (appendix A).
+    #[test]
+    fn the_roots_are_those_of_the_standard() {
+        assert_eq!(ZETAS[..8], [1, 1729, 2580, 3289, 2642, 630, 1897, 848]);
+        assert_eq!(ZETAS[64..68], [17, 2761, 583, 2649]);
+        assert_eq!(
+            ZETAS[120..],
+            [1722, 1212, 1874, 1029, 2110, 2935, 885, 2154]
+        );
+        assert_eq!(GAMMAS[..8], [17, 3312, 2761, 568, 583, 2746, 2649, 680]);
+        for i in 0..64 {
+            assert_eq!(GAMMAS[2 * i], ZETAS[64 + i]);
+            assert_eq!(GAMMAS[2 * i + 1], Q - ZETAS[64 + i]);
+        }
+        // 17 is a 256th root of unity, and a primitive one.
+        assert_eq!(mul(ZETAS[1], ZETAS[1]), Q - 1);
+    }
+
+    fn pattern(seed: u16) -> Poly {
+        let mut f = ZERO;
+        for (i, c) in f.iter_mut().enumerate() {
+            *c = ((i as u32 * 2971 + u32::from(seed) * 811 + 5) % u32::from(Q)) as u16;
+        }
+        f
+    }
+
+    #[test]
+    fn the_inverse_ntt_undoes_the_ntt() {
+        for seed in 0..4 {
+            let f = pattern(seed);
+            let mut g = f;
+            ntt(&mut g);
+            assert_ne!(g, f);
+            inverse_ntt(&mut g);
+            assert_eq!(g, f);
+        }
+    }
+
+    /// The product in the NTT domain is the product of the polynomials
+    /// modulo X²⁵⁶ + 1, worked out the slow way.
+    #[test]
+    fn products_of_the_ntt_domain_are_products_of_polynomials() {
+        let (f, g) = (pattern(1), pattern(2));
+        let q = u64::from(Q);
+        let mut slow = [0u64; N];
+        for i in 0..N {
+            for j in 0..N {
+                let p = u64::from(f[i]) * u64::from(g[j]) % q;
+                if i + j < N {
+                    slow[i + j] = (slow[i + j] + p) % q;
+                } else {
+                    slow[i + j - N] = (slow[i + j - N] + q - p) % q;
+                }
+            }
+        }
+        let (mut a, mut b) = (f, g);
+        ntt(&mut a);
+        ntt(&mut b);
+        let mut c = ZERO;
+        add_product(&mut c, &a, &b);
+        inverse_ntt(&mut c);
+        assert!(c.iter().zip(slow).all(|(c, s)| u64::from(*c) == s));
+    }
+
+    #[test]
+    fn encodings_decode_to_what_was_encoded() {
+        let f = pattern(3);
+        let mut bytes = [0u8; 384];
+        encode12(&f, &mut bytes);
+        assert_eq!(decode12(&bytes), Some(f));
+        // A coefficient of q, or more, is refused.
+        bytes[0] = 0x01;
+        bytes[1] = (bytes[1] & 0xf0) | 0x0d; // 0xd01 = 3329
+        assert_eq!(decode12(&bytes), None);
+        bytes[1] |= 0x0f;
+        bytes[0] = 0xff;
+        assert_eq!(decode12(&bytes), None);
+
+        let mut c10 = [0u8; 320];
+        compress10(&f, &mut c10);
+        let back = decompress10(&c10);
+        let mut again = [0u8; 320];
+        compress10(&back, &mut again);
+        assert_eq!(c10, again);
+        // Rounding to 10 bits moves a coefficient by at most ⌈q / 2¹¹⌉.
+        for (a, b) in f.iter().zip(&back) {
+            let d = sub(*a, *b).min(sub(*b, *a));
+            assert!(d <= 2, "{a} came back as {b}");
+        }
+        let mut c4 = [0u8; 128];
+        compress4(&f, &mut c4);
+        let mut again = [0u8; 128];
+        compress4(&decompress4(&c4), &mut again);
+        assert_eq!(c4, again);
+
+        let m: [u8; 32] = std::array::from_fn(|i| (i * 37 + 11) as u8);
+        assert_eq!(poly_message(&message_poly(&m)), m);
+    }
+
+    fn seed64(n: u8) -> [u8; 64] {
+        std::array::from_fn(|i| (i as u8).wrapping_mul(31).wrapping_add(n))
+    }
+
+    #[test]
+    fn both_sides_arrive_at_the_same_secret() {
+        for n in 0..if cfg!(miri) { 1 } else { 20 } {
+            let key = DecapsKey::generate(seed64(n));
+            let m = [n ^ 0x5a; 32];
+            let (c, shared) = encapsulate(key.encaps_key(), m).unwrap();
+            assert_eq!(key.decapsulate(&c), shared);
+            // Another key, or another message, gives another secret.
+            let other = DecapsKey::generate(seed64(n + 100));
+            assert_ne!(other.decapsulate(&c), shared);
+            let (c2, shared2) = encapsulate(key.encaps_key(), [n ^ 0xa5; 32]).unwrap();
+            assert_ne!(c2, c);
+            assert_ne!(shared2, shared);
+        }
+    }
+
+    /// A changed ciphertext is answered with the secret derived from `z`
+    /// and that ciphertext (implicit rejection), never with an error and
+    /// never with the secret of the ciphertext it was made from.
+    #[test]
+    fn a_changed_ciphertext_gives_the_rejection_secret() {
+        let seed = seed64(7);
+        let key = DecapsKey::generate(seed);
+        let (c, shared) = encapsulate(key.encaps_key(), [3; 32]).unwrap();
+        for at in [0, 1, 319, 320, 959, 960, 1087] {
+            let mut bad = c;
+            bad[at] ^= 0x04;
+            let got = key.decapsulate(&bad);
+            assert_ne!(got, shared, "byte {at}");
+            let expected: [u8; 32] = shake256(&[&seed[32..], &bad]);
+            assert_eq!(got, expected, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn keys_that_are_not_keys_are_refused() {
+        let key = DecapsKey::generate(seed64(1));
+        let good = *key.encaps_key();
+        assert!(encapsulate(&good, [0; 32]).is_some());
+        assert!(encapsulate(&good[..ENCAPS_KEY - 1], [0; 32]).is_none());
+        assert!(encapsulate(&[], [0; 32]).is_none());
+        let mut long = good.to_vec();
+        long.push(0);
+        assert!(encapsulate(&long, [0; 32]).is_none());
+        // A coefficient of 0xfff, in each of the three polynomials.
+        for poly in 0..K {
+            let mut bad = good;
+            bad[384 * poly] = 0xff;
+            bad[384 * poly + 1] |= 0x0f;
+            assert!(encapsulate(&bad, [0; 32]).is_none(), "polynomial {poly}");
+        }
+        // Any seed for the matrix is a key.
+        let mut other = good;
+        other[ENCAPS_KEY - 1] ^= 1;
+        assert!(encapsulate(&other, [0; 32]).is_some());
+    }
+}

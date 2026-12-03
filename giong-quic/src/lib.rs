@@ -51,6 +51,7 @@ mod error;
 /// target: not part of the API, and outside the semver promise.
 #[doc(hidden)]
 pub mod native;
+mod pq;
 mod proto;
 mod route;
 

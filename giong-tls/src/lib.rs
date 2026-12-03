@@ -82,6 +82,12 @@ mod certs;
 #[cfg(target_os = "macos")]
 mod keychain;
 mod ktls;
+// With the `post-quantum` feature aws-lc-rs brings the group; this one is
+// then built for the tests that pair the two.
+#[cfg_attr(feature = "post-quantum", allow(dead_code))]
+mod pq;
+#[cfg(test)]
+mod pq_referee;
 mod received;
 mod records;
 mod sys;
@@ -352,16 +358,17 @@ pub(crate) fn pem_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> 
     Ok(certs)
 }
 
-/// The cryptography every configuration giong-tls builds uses: *ring*, or
-/// aws-lc-rs with the `post-quantum` feature, whose key exchange offers
-/// X25519MLKEM768 (a post-quantum hybrid) first.
+/// The cryptography every configuration giong-tls builds uses: *ring*, with
+/// this crate's X25519MLKEM768 (a post-quantum hybrid, [`pq`]) as the key
+/// exchange offered first; or aws-lc-rs with the `post-quantum` feature,
+/// which offers its own X25519MLKEM768 first.
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(base_provider())
 }
 
 #[cfg(not(feature = "post-quantum"))]
 fn base_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    pq::offered_first(rustls::crypto::ring::default_provider())
 }
 
 #[cfg(feature = "post-quantum")]
@@ -2667,11 +2674,21 @@ mod tests {
     }
 
     #[test]
-    fn the_key_exchange_offers_post_quantum_first_with_the_feature() {
-        let first = provider().kx_groups[0].name();
+    fn the_key_exchange_offers_post_quantum_first() {
+        // With or without the `post-quantum` feature: this crate's group
+        // on *ring*, or aws-lc-rs' own.
         let pq = rustls::NamedGroup::X25519MLKEM768;
-        assert_eq!(first == pq, cfg!(feature = "post-quantum"), "{first:?}");
-        assert_eq!(provider_aes128_first().kx_groups[0].name(), first);
+        assert_eq!(provider().kx_groups[0].name(), pq);
+        assert_eq!(provider_aes128_first().kx_groups[0].name(), pq);
+        let named = |p: &rustls::crypto::CryptoProvider| {
+            p.kx_groups.iter().filter(|g| g.name() == pq).count()
+        };
+        assert_eq!(named(&provider()), 1, "offered once");
+        // X25519 stays, for peers without the group.
+        assert!(provider()
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == rustls::NamedGroup::X25519));
     }
 
     #[cfg(feature = "unstable-grants")]
