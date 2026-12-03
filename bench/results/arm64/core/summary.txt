@@ -1,0 +1,116 @@
+5 rounds; ns per operation, median [min-max]
+workload   runtime          wall      min      max      cpu
+spawn      giong            74.3     74.1     74.4     74.2
+spawn      tokio-ct        205.6    205.4    206.2    205.6
+spawn      tokio-local     176.8    176.7    177.3    176.7
+spawn      tokio-mt        616.3    601.4    660.2    987.0
+spawn      monoio           56.6     56.4     56.6     56.5
+spawn      glommio          85.3     84.8     85.5     85.6
+spawn      compio           88.5     88.4     89.0     88.5
+spawn      smol            235.3    235.1    235.4    235.6
+
+yield      giong            26.2     26.2     26.4     26.2
+yield      tokio-ct         59.0     58.8     59.1     59.0
+yield      tokio-local      67.2     67.1     67.2     67.2
+yield      tokio-mt         77.3     76.9     80.2    154.4
+yield      monoio           47.2     47.1     47.3     47.2
+yield      glommio          38.4     38.4     38.7     38.5
+yield      compio           33.0     33.0     33.1     33.0
+yield      smol            119.1    118.7    119.2    119.3
+
+pingpong   giong           182.0    181.7    183.0    181.9
+pingpong   tokio-ct        584.7    583.3    589.7    584.6
+pingpong   tokio-local     620.7    620.4    620.9    620.6
+pingpong   tokio-mt       8263.0   8231.7   8634.6   7964.7
+pingpong   monoio          256.9    256.6    258.7    256.9
+pingpong   glommio         167.3    167.0    168.0    167.6
+pingpong   compio          727.3    723.8    734.4    727.2
+pingpong   smol           2372.3   2360.4   2372.9   2373.3
+
+mpsc       giong            19.7     19.7     19.7     19.7
+mpsc       tokio-ct         49.5     49.5     49.5     49.5
+mpsc       tokio-local      50.3     50.2     50.3     50.3
+mpsc       tokio-mt        143.9    140.2    152.2    258.2
+mpsc       monoio           15.1     15.1     15.2     15.1
+mpsc       glommio          16.9     16.9     17.0     16.9
+mpsc       compio           90.1     90.1     91.6     90.1
+mpsc       smol             85.4     85.3     86.3     85.4
+
+bounded    giong            35.8     35.8     35.9     35.8
+bounded    tokio-ct         80.1     80.0     80.1     80.0
+bounded    tokio-local      81.1     80.8     81.2     81.0
+bounded    tokio-mt        273.1    266.8    293.1    512.1
+bounded    monoio           23.2     23.2     23.2     23.2
+bounded    glommio          26.5     26.5     26.6     26.5
+bounded    compio           82.3     82.3     83.4     82.3
+bounded    smol             98.8     98.6     98.9     98.8
+
+oneshot    giong           258.6    258.0    259.0    258.6
+oneshot    tokio-ct        645.3    640.8    652.1    645.2
+oneshot    tokio-local     647.3    646.9    653.4    647.2
+oneshot    tokio-mt      10463.3  10387.5  10595.1  11330.5
+oneshot    monoio          281.2    276.6    282.1    281.1
+oneshot    glommio         165.7    164.9    166.9    166.0
+oneshot    compio          471.6    470.9    472.0    471.6
+oneshot    smol           2159.8   2147.1   2180.2   2159.9
+
+chain      giong           181.5    181.0    182.6    181.5
+chain      tokio-ct        305.6    303.5    312.7    305.4
+chain      tokio-local     281.4    278.5    284.4    281.3
+chain      tokio-mt        962.9    928.5   1024.7   1340.5
+chain      monoio           97.9     97.9     98.1     97.9
+chain      glommio         278.4    278.2    279.4    278.5
+chain      compio          226.8    226.3    227.2    226.8
+chain      smol            370.9    370.3    373.5    371.4
+
+timers     giong           620.0    588.2    639.7    619.8
+timers     tokio-ct        723.9    716.3    750.8    723.7
+timers     tokio-local     685.7    669.9    696.2    685.5
+timers     tokio-mt        704.2    663.9    760.5   1214.7
+timers     monoio          618.5    610.8    626.5    608.3
+timers     glommio        1114.0    945.1   1178.1   1115.4
+timers     compio          843.4    789.7    847.2    843.0
+timers     smol            953.9    918.2    963.7    955.8
+
+timeout    giong            37.2     37.2     37.3     37.2
+timeout    tokio-ct         47.5     47.5     47.6     47.5
+timeout    tokio-local      46.6     46.5     46.6     46.6
+timeout    tokio-mt         47.7     47.5     48.1     47.9
+timeout    monoio           46.7     46.6     46.8     46.7
+timeout    glommio          57.2     57.0     57.3     57.3
+timeout    compio           61.5     61.3     62.1     61.4
+timeout    smol             35.3     35.2     35.5     35.2
+
+xthread    giong            57.4     49.9     65.8     99.5
+xthread    tokio-ct        150.2    145.0    170.3    276.6
+xthread    tokio-local     142.3    121.4    147.6    265.7
+xthread    tokio-mt        243.8    163.4    247.3    468.2
+xthread    monoio           59.8     59.3     60.8    119.4
+xthread    glommio          60.3     59.8     61.2    118.1
+xthread    compio           59.7     58.5     61.0    119.1
+xthread    smol             57.3     56.8     57.9    114.5
+
+tcp-rr     giong          6492.8   6461.1   6514.4   6489.6
+tcp-rr     tokio-ct       7263.2   7247.8   7300.0   7259.3
+tcp-rr     tokio-local    7483.4   7363.8   7508.1   7483.0
+tcp-rr     tokio-mt      31274.2  31103.6  31304.4  28139.2
+tcp-rr     monoio         6682.6   6670.0   6722.6   6680.6
+tcp-rr     glommio       17273.4  17129.8  17510.7  17273.6
+tcp-rr     compio         6833.7   6823.1   6861.8   6833.1
+tcp-rr     smol          11562.1  11510.7  11628.0  11565.7
+
+connect    giong         22791.2  22230.7  23751.4  22709.4
+connect    tokio-ct      26905.3  26569.9  27549.0  26627.7
+connect    tokio-local   27270.1  27043.5  27657.5  27067.0
+connect    tokio-mt      51632.8  51311.6  54386.9  67767.5
+connect    monoio        25987.4  25542.3  26506.7  25846.9
+connect    glommio       36311.3  34876.3  37637.4  35936.0
+connect    compio        24009.9  23140.8  24579.4  23896.4
+connect    smol          29818.6  29509.9  30479.3  29531.8
+
+lookup     giong           204.8    204.6    208.4    204.5
+lookup     tokio-ct      53550.4  52789.2  55014.7  48137.8
+lookup     tokio-local   54851.6  53829.8  59011.2  49396.4
+lookup     tokio-mt      55186.5  54795.0  59453.8  49646.2
+lookup     smol          53821.4  52349.7  54361.9  49478.7
+
