@@ -102,12 +102,20 @@ mod tests {
 
     #[test]
     fn buckets_spread() {
-        // 4,096 similar texts over 256 buckets of the low bits: none holds
-        // more than twice its share.
-        let mut buckets = [0u32; 256];
-        for i in 0..4096 {
-            buckets[(hash(&format!("SELECT * FROM t WHERE id = {i}")) & 255) as usize] += 1;
+        // 4,096 similar texts over 256 buckets of the low bits, with fixed
+        // seeds so the outcome does not change from run to run (the
+        // process's seed is random). A bucket's count is about binomial with
+        // mean 16 and standard deviation 4: with a random seed one bucket in
+        // 256 passes 32 about one run in thirty, so the bound is three times
+        // the share, which no uniform spread reaches but a hash that drops
+        // bits does.
+        for seed in [0, 1, 0x9e37_79b9_7f4a_7c15, u64::MAX] {
+            let mut buckets = [0u32; 256];
+            for i in 0..4096 {
+                let h = SqlHash(seed).hash_one(format!("SELECT * FROM t WHERE id = {i}"));
+                buckets[(h & 255) as usize] += 1;
+            }
+            assert!(buckets.iter().all(|&n| n <= 48), "seed {seed}: {buckets:?}");
         }
-        assert!(buckets.iter().all(|&n| n <= 32), "{buckets:?}");
     }
 }
