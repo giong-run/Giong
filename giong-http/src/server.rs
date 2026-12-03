@@ -647,9 +647,12 @@ pub struct Server {
     /// See [`park_idle_after`](Self::park_idle_after). Only the accept loop
     /// needs it: its connections find it in their slot's `Parking`.
     park_idle_after: Duration,
-    /// See `handoff_path`.
+    /// See [`handoff_path`](Self::handoff_path).
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     handoff: Option<std::path::PathBuf>,
+    /// See [`handoff_allow_exe`](Self::handoff_allow_exe).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    handoff_exe: Option<std::path::PathBuf>,
 }
 
 impl Default for Server {
@@ -688,23 +691,85 @@ impl Server {
             park_idle_after: Duration::from_secs(1),
             #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
             handoff: None,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            handoff_exe: None,
         }
     }
 
-    /// Hands live connections over on deploy (prototype; see
-    /// `crate::handoff`): at start, the server binds `path` (a Unix socket)
-    /// and takes up the idle HTTP/1.1 connections an older process of the
-    /// service hands it there; at shutdown, it hands its own to the process
-    /// that bound `path` since, if that process runs the same executable as
-    /// the same user. Needs connection parking (`park_idle_after`, on by
-    /// default) and a listening socket shared with the next process
-    /// (systemd socket activation, or a supervisor that passes it on).
+    /// Hands live connections to the next process of the service on
+    /// deploy, so that its keep-alive clients neither connect again nor
+    /// repeat a TLS handshake (feature `unstable-handoff`, Linux; off
+    /// unless called).
     ///
-    /// Hidden; outside the semver promise (`unstable-handoff`, Linux).
-    #[doc(hidden)]
+    /// At start the server binds `path`, a Unix socket (bound beside it and
+    /// renamed over it, so the path always leads to a live process), and
+    /// takes up the connections an older process of the service hands it
+    /// there. At shutdown it hands its own idle HTTP/1.1 connections, plain
+    /// or TLS 1.3, to the process that bound `path` since: the socket and,
+    /// for TLS, the connection's record state (about 100 bytes). Requests
+    /// being answered finish first, their connections left open, and
+    /// follow. The receiver must run as the same user, from the same
+    /// executable file or the one [`handoff_allow_exe`](Self::handoff_allow_exe)
+    /// names (`GIONG-E0055` otherwise). With no newer process at `path`, the
+    /// server shuts down as without it.
+    ///
+    /// Needs:
+    ///
+    /// - the listening socket shared with the next process, as for any
+    ///   restart that drops nothing: systemd socket activation
+    ///   (`giong::net::activated_sockets`), or a supervisor that passes it;
+    /// - connection parking ([`park_idle_after`](Self::park_idle_after), on
+    ///   by default): only parked connections move;
+    /// - the old process stopped (`SIGTERM`) once the new one has started;
+    /// - `path` in a directory only the service's user can write, such as
+    ///   systemd's `$RUNTIME_DIRECTORY`.
+    ///
+    /// HTTP/2, kernel TLS and TLS 1.2 connections close as at any shutdown.
+    /// A connection handed over cannot change its TLS keys later: a
+    /// `KeyUpdate` from the client closes it, and the client connects
+    /// again. Failures are printed on stderr with their codes
+    /// (`GIONG-E0055` to `GIONG-E0058`) and counted in
+    /// [`handoff_stats`](crate::handoff_stats); connections not handed over
+    /// close, and are never served by both processes.
+    ///
+    /// ```no_run
+    /// # async fn run(listener: giong::net::TcpListener) {
+    /// use giong_http::{Request, Response, Server};
+    ///
+    /// async fn hello(_: Request) -> Response {
+    ///     Response::new(200).body("hello")
+    /// }
+    ///
+    /// // `listener` came from systemd (`giong::net::activated_sockets`).
+    /// Server::new()
+    ///     .handoff_path("/run/app/handoff.sock")
+    ///     .serve(listener, hello)
+    ///     .await;
+    /// # }
+    /// ```
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub fn handoff_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.handoff = Some(path.into());
+        self
+    }
+
+    /// The executable file a process at the
+    /// [`handoff_path`](Self::handoff_path) may run to take this process's
+    /// connections, when a deploy installs the new build at another path
+    /// than the running one's (a versioned directory, a new store path).
+    /// Without it, only a process of this process's own executable file
+    /// may (compared by device and inode). The file is looked at when the
+    /// hand-over starts, so a symlink the deploy switches to the new build
+    /// before stopping the old process names the new one.
+    ///
+    /// ```no_run
+    /// let server = giong_http::Server::new()
+    ///     .handoff_path("/run/app/handoff.sock")
+    ///     .handoff_allow_exe("/srv/app/current/app");
+    /// ```
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub fn handoff_allow_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.handoff_exe = Some(path.into());
         self
     }
 
@@ -1464,8 +1529,13 @@ impl Server {
         };
         let mut slots = Slots::new(self.cfg.max_connections, max_per_ip);
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-        let parking = revive
-            .map(|revive| Parking::start(self.cfg.shutdown_linger, revive, self.handoff.clone()));
+        let handoff = self.handoff.clone().map(|path| crate::handoff::Config {
+            path,
+            allow_exe: self.handoff_exe.clone(),
+        });
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        let parking =
+            revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive, handoff.clone()));
         #[cfg(not(all(feature = "unstable-handoff", target_os = "linux")))]
         let parking = revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive));
         slots.parking = parking
@@ -1473,8 +1543,8 @@ impl Server {
             .map(|parking| -> Rc<dyn AnyParking> { parking });
         let slots = Rc::new(slots);
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-        if let (Some(path), Some(parking)) = (&self.handoff, parking) {
-            take_over(path, &slots, parking);
+        if let (Some(cfg), Some(parking)) = (&handoff, parking) {
+            take_over(&cfg.path, &slots, parking);
         }
         // The client's address, only for `max_connections_per_ip`.
         let ip_of = |stream: &S| {
@@ -1575,8 +1645,13 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
                         let Some(slots) = weak.upgrade() else {
                             return;
                         };
-                        let Ok((stream, received)) = P::attach(fd, state) else {
-                            return;
+                        let (stream, received) = match P::attach(fd, state) {
+                            Ok(attached) => attached,
+                            Err(e) => {
+                                // That connection closes; the others go on.
+                                crate::handoff::note_failure(&e);
+                                return;
+                            }
                         };
                         let mut slot = slots.take(false).await;
                         slot.set_fd(raw);
@@ -1584,6 +1659,7 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
                     }
                 };
                 if let Err(e) = crate::handoff::receive(stream, P::KIND, adopt).await {
+                    crate::handoff::note_failure(&e);
                     eprintln!("giong-http: a hand-over from an older process failed: {e}");
                 }
             }));

@@ -1,5 +1,5 @@
 //! Handing live HTTP/1.1 connections to a new process on deploy
-//! (prototype, `unstable-handoff`, Linux).
+//! (`unstable-handoff`, Linux).
 //!
 //! # What moves
 //!
@@ -38,8 +38,10 @@
 //! A connection that cannot move (HTTP/2, kernel TLS, TLS 1.2, a request
 //! still being answered when the runtime's grace runs out, records waiting
 //! to be sent) ends as at any shutdown. If the path does not answer, or
-//! answers with the process itself, the old process shuts down as it would
-//! without a hand-over.
+//! answers with the process itself (no newer process started), the old
+//! process shuts down as it would without a hand-over, quietly; any other
+//! failure is printed on stderr with its code (`GIONG-E0055` to
+//! `GIONG-E0058`) and counted in [`handoff_stats`].
 //!
 //! # Who may receive
 //!
@@ -48,8 +50,8 @@
 //! kernel's record of the connected socket (`SO_PEERCRED`, then a pidfd so
 //! that a reused process id cannot pass): same effective user, not itself,
 //! and the same executable file as its own (`/proc/<pid>/exe`, compared by
-//! device and inode), unless the path's owner allows another one by
-//! `GIONG_HANDOFF_EXE` naming it. The receiver checks the sender's user too.
+//! device and inode), or the one `Server::handoff_allow_exe` names. A
+//! refusal is `GIONG-E0055`. The receiver checks the sender's user too.
 //! Keep the path in a directory only the service's user can write.
 //!
 //! A process that can pass these checks runs as the same user from the same
@@ -71,6 +73,7 @@
 //! to old: `u16` count, per batch, once its connections run. The old
 //! process closes its side when it has no connection left.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -78,7 +81,16 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use giong::error::{Code, Error};
 use giong::net::{UnixListener, UnixStream};
+
+/// What a server's accept loops hand over with: `Server::handoff_path`
+/// and `Server::handoff_allow_exe`.
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+    pub(crate) path: PathBuf,
+    pub(crate) allow_exe: Option<PathBuf>,
+}
 
 /// The most connections in one batch (one message; Linux takes up to 253
 /// descriptors in one).
@@ -114,8 +126,11 @@ pub(crate) struct Outgoing {
     pub(crate) state: Secret,
 }
 
-/// Counts for the measurements (per process).
-#[derive(Clone, Copy, Debug, Default)]
+/// What this process has handed over and taken up so far, from
+/// [`handoff_stats`]: counts and time spent, summed over every server of
+/// the process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HandoffStats {
     /// Connections sent and acknowledged.
     pub sent: u64,
@@ -135,6 +150,12 @@ pub struct HandoffStats {
     pub detach_ns: u64,
     /// Batches sent.
     pub batches: u64,
+    /// Hand-overs that failed, on either side (not counting a shutdown
+    /// with no newer process to hand to).
+    pub failures: u64,
+    /// The code of the latest failure: `GIONG-E0055` to `GIONG-E0058`, or
+    /// `None` for an I/O error without one.
+    pub last_failure: Option<Code>,
 }
 
 static STATS: Mutex<HandoffStats> = Mutex::new(HandoffStats {
@@ -146,11 +167,19 @@ static STATS: Mutex<HandoffStats> = Mutex::new(HandoffStats {
     adopt_ns: 0,
     detach_ns: 0,
     batches: 0,
+    failures: 0,
+    last_failure: None,
 });
 
-/// What this process has handed over and taken up so far. Hidden;
-/// prototype only.
-#[doc(hidden)]
+/// What this process has handed over to a newer process of the service and
+/// taken up from an older one so far (`Server::handoff_path`): connections,
+/// bytes, time, and failures with their codes.
+///
+/// ```no_run
+/// // At the end of `main`, after the runtime shut down:
+/// let stats = giong_http::handoff_stats();
+/// eprintln!("handed over {} connections ({} closed instead)", stats.sent, stats.dropped);
+/// ```
 pub fn handoff_stats() -> HandoffStats {
     *STATS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -159,8 +188,59 @@ pub(crate) fn note(f: impl FnOnce(&mut HandoffStats)) {
     f(&mut STATS.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
-fn refused(why: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, why.into())
+/// Counts a failed hand-over, with its code.
+pub(crate) fn note_failure(e: &io::Error) {
+    let code = giong::error::code(e);
+    note(|s| {
+        s.failures += 1;
+        s.last_failure = code;
+    });
+}
+
+fn refused(why: impl Into<Cow<'static, str>>) -> io::Error {
+    Error::new(
+        Code::HandoffRefused,
+        why,
+        "run the new process as the same user from the same executable, or name its file with \
+         Server::handoff_allow_exe.",
+    )
+    .into()
+}
+
+fn unreadable(why: impl Into<Cow<'static, str>>) -> io::Error {
+    Error::new(
+        Code::HandoffFormat,
+        why,
+        "deploy builds that write the same hand-over format, with the same listeners in the same \
+         order.",
+    )
+    .into()
+}
+
+fn broken(why: impl Into<Cow<'static, str>>) -> io::Error {
+    Error::new(
+        Code::HandoffBroken,
+        why,
+        "keep the new process running until the old one has handed over; see its stderr for why \
+         it stopped.",
+    )
+    .into()
+}
+
+/// An I/O error on the hand-over socket, as a broken hand-over.
+fn broken_by(e: io::Error) -> io::Error {
+    if giong::error::code(&e).is_some() {
+        return e;
+    }
+    let msg = format!("the hand-over socket failed: {e}");
+    Error::new(
+        Code::HandoffBroken,
+        msg,
+        "keep the new process running until the old one has handed over; see its stderr for why \
+         it stopped.",
+    )
+    .with_source(e)
+    .into()
 }
 
 /// `(device, inode)` of the executable of the process `pidfd` refers to,
@@ -217,8 +297,9 @@ fn peer_pidfd(sock: BorrowedFd<'_>, pid: i32) -> io::Result<OwnedFd> {
 }
 
 /// Checks the process at the other end of `stream` may take this
-/// process's connections (see the module documentation).
-fn check_receiver(stream: &UnixStream) -> io::Result<()> {
+/// process's connections (see the module documentation). `Ok(false)`: the
+/// other end is this process (no newer one bound the path).
+fn check_receiver(stream: &UnixStream, allow_exe: Option<&Path>) -> io::Result<bool> {
     let cred = stream.peer_cred()?;
     // SAFETY: plain system calls.
     let (uid, pid) = unsafe { (libc::geteuid(), libc::getpid()) };
@@ -229,32 +310,60 @@ fn check_receiver(stream: &UnixStream) -> io::Result<()> {
         )));
     }
     if cred.pid == pid {
-        return Err(refused("the hand-over path leads back to this process"));
+        return Ok(false);
     }
     if cred.pid <= 0 {
         return Err(refused("the process at the hand-over path is not visible"));
     }
-    let pidfd = peer_pidfd(stream.as_fd(), cred.pid)?;
-    let theirs = exe_of(cred.pid, &pidfd)?;
-    let allowed = match std::env::var_os("GIONG_HANDOFF_EXE") {
-        Some(path) => std::fs::metadata(PathBuf::from(path))?,
-        None => std::fs::metadata("/proc/self/exe")?,
+    let pidfd = peer_pidfd(stream.as_fd(), cred.pid).map_err(|e| {
+        refused(format!(
+            "the process at the hand-over path cannot be checked: {e}"
+        ))
+    })?;
+    let theirs = exe_of(cred.pid, &pidfd).map_err(|e| match giong::error::code(&e) {
+        Some(_) => e,
+        None => refused(format!(
+            "the executable of process {} cannot be read: {e}",
+            cred.pid
+        )),
+    })?;
+    let (allowed, named) = match allow_exe {
+        Some(path) => (std::fs::metadata(path), path.display().to_string()),
+        None => (
+            std::fs::metadata("/proc/self/exe"),
+            "this process's executable".to_string(),
+        ),
     };
+    let allowed = allowed.map_err(|e| refused(format!("{named} cannot be read: {e}")))?;
     if theirs != (allowed.dev(), allowed.ino()) {
-        return Err(refused(
-            "the process at the hand-over path runs another executable than this one (set \
-             GIONG_HANDOFF_EXE to the new one's path to allow it)",
-        ));
+        return Err(refused(format!(
+            "process {} at the hand-over path runs another executable than {named}",
+            cred.pid
+        )));
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Connects to the process that bound `path` and checks it may take this
-/// process's connections.
-pub(crate) async fn connect(path: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(path).await?;
-    check_receiver(&stream)?;
-    Ok(stream)
+/// Connects to the process that bound the hand-over path and checks it may
+/// take this process's connections. `None`: no newer process to hand to
+/// (nothing at the path, nothing listening, or this process itself).
+pub(crate) async fn connect(cfg: &Config) -> io::Result<Option<UnixStream>> {
+    let stream = match UnixStream::connect(&cfg.path).await {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(broken_by(e)),
+    };
+    if !check_receiver(&stream, cfg.allow_exe.as_deref())? {
+        return Ok(None);
+    }
+    Ok(Some(stream))
 }
 
 /// Sends a batch of connections of one kind and waits for its
@@ -283,33 +392,33 @@ pub(crate) async fn send_batch(
     // The buffers go to the driver and come back, to be zeroed here.
     let (res, back) = stream.send_with_fds(std::mem::take(&mut msg.0), &fds).await;
     msg.0 = back;
-    let sent = res?;
+    let sent = res.map_err(broken_by)?;
     if sent < total {
         let mut rest = Secret(msg.0[sent..].to_vec());
         let (res, back) = stream.write_all(std::mem::take(&mut rest.0)).await;
         rest.0 = back;
-        res?;
+        res.map_err(broken_by)?;
     }
     note(|s| s.state_bytes += total as u64);
     let mut ack = [0u8; 2];
     let mut got = 0;
     while got < 2 {
         let (res, buf) = stream.read(vec![0u8; 2 - got]).await;
-        let n = res?;
+        let n = res.map_err(broken_by)?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the new process closed the hand-over before acknowledging",
+            return Err(broken(
+                "the new process closed the hand-over before acknowledging a batch",
             ));
         }
         ack[got..got + n].copy_from_slice(&buf[..n]);
         got += n;
     }
-    if u16::from_be_bytes(ack) as usize != batch.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the new process acknowledged another number of connections",
-        ));
+    let acked = u16::from_be_bytes(ack);
+    if usize::from(acked) != batch.len() {
+        return Err(broken(format!(
+            "the new process acknowledged {acked} connections of a batch of {}",
+            batch.len()
+        )));
     }
     Ok(())
 }
@@ -346,10 +455,14 @@ where
     F: Fn(OwnedFd, Secret) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cred = stream.peer_cred()?;
+    let cred = stream.peer_cred().map_err(broken_by)?;
     // SAFETY: plain system call.
-    if cred.uid != unsafe { libc::geteuid() } {
-        return Err(refused("a hand-over from another user"));
+    let uid = unsafe { libc::geteuid() };
+    if cred.uid != uid {
+        return Err(refused(format!(
+            "a hand-over from process {} of user {}, not {uid}",
+            cred.pid, cred.uid
+        )));
     }
     let mut buf = Secret(Vec::new());
     let mut fds: Vec<OwnedFd> = Vec::new();
@@ -362,22 +475,18 @@ where
         };
         while need(&buf.0).map_or(true, |n| buf.0.len() < n) {
             if need(&buf.0).is_some_and(|n| n > MAX_BATCH_BYTES) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "a batch too large",
-                ));
+                return Err(unreadable("a batch over 32 MiB"));
             }
             let (res, back) = stream.recv_with_fds(chunk).await;
             chunk = back;
-            let (n, got) = res?;
+            let (n, got) = res.map_err(broken_by)?;
             fds.extend(got);
             if n == 0 {
                 return if buf.0.is_empty() {
                     Ok(())
                 } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "a batch cut short",
+                    Err(broken(
+                        "the old process closed the hand-over in the middle of a batch",
                     ))
                 };
             }
@@ -388,45 +497,37 @@ where
         let end = need(&buf.0).expect("checked");
         let batch = &buf.0[4..end];
         let (&[version, got_kind, c0, c1], mut rest) = batch.split_at(4.min(batch.len())) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a batch without a header",
-            ));
+            return Err(unreadable("a batch without a header"));
         };
         if version != VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("hand-over format {version}, this build reads {VERSION}"),
-            ));
+            return Err(unreadable(format!(
+                "a batch in hand-over format {version}; this build reads format {VERSION}"
+            )));
         }
         if got_kind != kind {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "connections of another kind (TCP or TLS) than this server serves",
-            ));
+            let name = |k: u8| if k == KIND_TLS { "TLS" } else { "plain TCP" };
+            return Err(unreadable(format!(
+                "{} connections handed to an accept loop that serves {}",
+                name(got_kind),
+                name(kind)
+            )));
         }
         let count = usize::from(u16::from_be_bytes([c0, c1]));
         if fds.len() < count {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "fewer descriptors than connections",
-            ));
+            return Err(unreadable(format!(
+                "a batch of {count} connections with {} descriptors",
+                fds.len()
+            )));
         }
         let start = std::time::Instant::now();
         let mut states = Vec::with_capacity(count);
         for _ in 0..count {
             let Some((len, after)) = rest.split_first_chunk::<4>() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "a batch cut short",
-                ));
+                return Err(unreadable("a batch shorter than its connections"));
             };
             let len = u32::from_be_bytes(*len) as usize;
             if after.len() < len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "a batch cut short",
-                ));
+                return Err(unreadable("a connection's state past the end of its batch"));
             }
             states.push(Secret(after[..len].to_vec()));
             rest = &after[len..];
@@ -444,6 +545,6 @@ where
         let (res, _) = stream
             .write_all((count as u16).to_be_bytes().to_vec())
             .await;
-        res?;
+        res.map_err(broken_by)?;
     }
 }

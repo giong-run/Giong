@@ -118,7 +118,6 @@ mod trailers;
 
 pub use body::{BodySender, BodyStream, StreamBody};
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-#[doc(hidden)]
 pub use handoff::{handoff_stats, HandoffStats};
 pub use request::{Request, Version};
 pub use response::{reason_phrase, Body, FileBody, Response};

@@ -1,8 +1,9 @@
 # Handing live connections to a new process on deploy
 
-Status: prototype behind `unstable-handoff` (off by default, Linux only, none of it compiled
-when off). The public API below is a proposal and needs approval before it leaves the
-prototype.
+Status: behind the `unstable-handoff` features (off by default, Linux only, none of it
+compiled when off). Public API approved on 2026-12-03: `Server::handoff_path`,
+`Server::handoff_allow_exe`, `giong_http::handoff_stats`, codes `GIONG-E0055` to
+`GIONG-E0058`.
 
 ## The gap
 
@@ -19,7 +20,7 @@ They cannot do more because the TLS state lives inside OpenSSL or BoringSSL obje
 owns the TLS 1.3 record layer after rustls' handshake (`giong-tls/src/records.rs`), so a
 connection's state is about a hundred bytes it can write out.
 
-## What the prototype does
+## How it works
 
 1. **giong** `TcpStream::detach` (hidden): takes a connection out of the driver. On io_uring
    an idle stream keeps a multishot receive armed, which would take bytes meant for the new
@@ -34,7 +35,7 @@ connection's state is about a hundred bytes it can write out.
    session was resumed, and the ciphertext received and not opened yet. Version 1 format,
    98 bytes for AES-128-GCM without ALPN. Only an idle connection moves: nothing waiting to
    be sent or read, no post-handshake message half received, not kTLS, not TLS 1.2.
-3. **giong-http** `Server::handoff_path(path)` (hidden): a server binds `path` at start (beside
+3. **giong-http** `Server::handoff_path(path)`: a server binds `path` at start (beside
    it, then `rename` over it, so the path always leads to a live process) and takes up what
    older processes hand it there. At shutdown each accept loop connects to the path, checks
    the receiver, then sends its parked connections in batches of up to 128 descriptors
@@ -57,7 +58,11 @@ that bound the path, by the kernel's record of the connection (`SO_PEERCRED`, th
 - not the old process itself (nothing else bound the path since);
 - the same executable file as its own (`/proc/<pid>/exe`, device and inode), checked again
   through the pidfd after the read. A deploy that installs the new build at another path
-  names it in `GIONG_HANDOFF_EXE` (proposed API: `Server::handoff_allow_exe`).
+  names it with `Server::handoff_allow_exe(path)`.
+
+A refusal is `GIONG-E0055`; the old process then shuts down as without a hand-over. A path
+with nothing behind it, or that leads back to the old process itself (no newer process
+started), is a plain shutdown, not a failure.
 
 The receiver checks the sender's user. Keep the path in a directory only the service's user
 can write.
@@ -99,7 +104,7 @@ applies.
 - If the hand-over breaks half way, connections not acknowledged are closed (never served by
   both processes).
 
-## Measured (prototype, 4 vCPU cloud VM, loopback)
+## Measured (4 vCPU cloud VM, loopback)
 
 `bench/handoff/run.sh`, raw data in `bench/results/handoff/`. Supervisor binds the
 listening socket and passes it to each generation; a new generation every 4 s, SIGTERM to
@@ -131,11 +136,20 @@ batch on a saturated 4-vCPU box (client, two servers). 5,000 idle TLS connection
 
 Not measured yet: bare metal, 100k connections, CPU during the switch, nginx reload.
 
-## Proposed public API (needs approval)
+## Public API (approved 2026-12-03)
 
-- `Server::handoff_path(path)`, and `Server::handoff_allow_exe(path)` instead of
-  `GIONG_HANDOFF_EXE`; feature `unstable-handoff` until stabilised.
-- Coded errors E0055-E0058: receiver refused (user, executable, itself), format version
-  mismatch, hand-over broken half way, connection state not usable.
-- `giong_http::handoff_stats()` (counts and timings) or the same through `giong::observe`.
-- The hidden building blocks (`TcpStream::detach`, `TlsStream::detach/attach`) stay hidden.
+- `Server::handoff_path(path)` and `Server::handoff_allow_exe(path)`, feature
+  `unstable-handoff` until stabilised.
+- Coded errors, printed on stderr by the server and counted in `HandoffStats::failures` and
+  `last_failure`:
+  - `GIONG-E0055` `HandoffRefused`: the receiver runs as another user or another executable
+    (or, receiving, the sender runs as another user);
+  - `GIONG-E0056` `HandoffFormat`: another format version, connections of another kind than
+    the accept loop serves, or a malformed batch;
+  - `GIONG-E0057` `HandoffBroken`: the other process closed or failed before every batch was
+    acknowledged;
+  - `GIONG-E0058` `HandoffState`: a TLS connection's state does not rebuild (raised by
+    `TlsStream::attach`).
+- `giong_http::handoff_stats()`: connections sent, closed instead and adopted, state bytes,
+  time spent, failures.
+- The building blocks (`TcpStream::detach`, `TlsStream::detach/attach`) stay hidden.

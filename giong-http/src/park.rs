@@ -196,9 +196,10 @@ pub(crate) struct Parking<S> {
     last_park: Cell<Option<Instant>>,
     /// When the allocator was last asked.
     released: Cell<Option<Instant>>,
-    /// `Server::handoff_path`: where connections go at shutdown.
+    /// `Server::handoff_path` and `handoff_allow_exe`: where connections
+    /// go at shutdown.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-    handoff: Option<std::path::PathBuf>,
+    handoff: Option<handoff::Config>,
     /// The hand-over failed (or nothing took the connections): the
     /// shutdown goes on as without one.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -280,7 +281,7 @@ impl<S: Parkable> Parking<S> {
         linger: Duration,
         revive: Revive<S>,
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))] handoff: Option<
-            std::path::PathBuf,
+            handoff::Config,
         >,
     ) -> Rc<Self> {
         let parking = Rc::new(Self {
@@ -736,39 +737,51 @@ enum Swept {
 /// accept loop has no connection left. `Err` if the hand-over cannot start
 /// or breaks: connections not handed over then end as at any shutdown.
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-async fn hand_over<S: Parkable>(rc: &Rc<Parking<S>>) -> std::io::Result<()> {
+async fn hand_over<S: Parkable>(rc: &Rc<Parking<S>>) -> Result<(), ()> {
     let parking = &**rc;
-    let path = parking
+    let cfg = parking
         .handoff
         .clone()
         .expect("hands over only with a path");
     parking.handing.set(true);
-    let res = hand_over_to(rc, &path).await;
+    let res = hand_over_to(rc, &cfg).await;
     parking.handing.set(false);
-    if let Err(e) = &res {
-        parking.handoff_failed.set(true);
-        eprintln!(
-            "giong-http: connections not handed over to {}: {e}; they close as at any shutdown",
-            path.display()
-        );
+    match res {
+        Ok(true) => Ok(()),
+        // No newer process: a plain shutdown.
+        Ok(false) => {
+            parking.handoff_failed.set(true);
+            Err(())
+        }
+        Err(e) => {
+            parking.handoff_failed.set(true);
+            handoff::note_failure(&e);
+            eprintln!(
+                "giong-http: connections not handed over to {}: {e}; the rest close as at any \
+                 shutdown",
+                cfg.path.display()
+            );
+            Err(())
+        }
     }
-    res
 }
 
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 async fn hand_over_to<S: Parkable>(
     rc: &Rc<Parking<S>>,
-    path: &std::path::Path,
-) -> std::io::Result<()> {
+    cfg: &handoff::Config,
+) -> std::io::Result<bool> {
     let parking = &**rc;
-    let stream = handoff::connect(path).await?;
+    let Some(stream) = handoff::connect(cfg).await? else {
+        return Ok(false);
+    };
     loop {
         let conns = parking.take_all();
         if conns.is_empty() {
             // Only this task holds the `Parking`: the accept loop and every
             // connection of it are gone.
             if Rc::strong_count(rc) == 1 {
-                return Ok(());
+                return Ok(true);
             }
             poll_fn(|cx| {
                 if parking.inner.borrow().parked > 0 || Rc::strong_count(rc) == 1 {

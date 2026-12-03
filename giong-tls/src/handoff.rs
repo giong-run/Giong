@@ -24,7 +24,8 @@
 //! the stream is rebuilt.
 //!
 //! The format starts with a magic and a version: a build that reads another
-//! version refuses the state, and the old process keeps the connection.
+//! version refuses the state with `GIONG-E0058` (`Code::HandoffState`), as
+//! it refuses one cut short or naming what it lacks.
 
 use std::io;
 
@@ -81,10 +82,10 @@ pub(crate) fn header(out: &mut Vec<u8>) {
 
 pub(crate) fn invalid(what: &str) -> io::Error {
     giong::error::Error::new(
-        giong::error::Code::Unexpected,
+        giong::error::Code::HandoffState,
         format!("the TLS state handed over is not usable: {what}"),
-        "hand connections over only between builds of the same giong-tls version; the old \
-         process keeps the connections it could not hand over",
+        "hand connections over between builds of giong-tls that write the same state format, \
+         with the same TLS features; this connection closes and its client connects again.",
     )
     .into()
 }

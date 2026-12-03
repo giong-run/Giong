@@ -150,6 +150,11 @@ fn a_state_of_another_version_or_cut_short_is_refused() {
             )
             .unwrap_err();
             assert!(err.to_string().contains("not usable"), "{err}");
+            assert_eq!(
+                giong::error::code(&err),
+                Some(giong::error::Code::HandoffState),
+                "{err}"
+            );
         }
     });
 }

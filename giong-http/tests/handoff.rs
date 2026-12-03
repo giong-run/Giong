@@ -1,5 +1,5 @@
 //! Live connections handed to the next process of the service at shutdown
-//! (`Server::handoff_path`, prototype). The test process is the old
+//! (`Server::handoff_path`). The test process is the old
 //! generation; the new one is this test binary started again, running
 //! `child_generation` with the listening socket passed as systemd does.
 #![cfg(all(feature = "unstable-handoff", feature = "tls", target_os = "linux"))]
@@ -147,6 +147,14 @@ fn stop(mut child: Child) {
 
 /// The old generation: this process, until `handle.shutdown()`.
 fn start_old(s: &Setup, tls: bool) -> (giong::Handle, std::thread::JoinHandle<()>) {
+    start_old_allowing(s, tls, None)
+}
+
+fn start_old_allowing(
+    s: &Setup,
+    tls: bool,
+    allow_exe: Option<PathBuf>,
+) -> (giong::Handle, std::thread::JoinHandle<()>) {
     let rt = giong::Builder::new().workers(1).build().unwrap();
     let handle = rt.handle();
     let listener = s.listener.try_clone().unwrap();
@@ -154,10 +162,13 @@ fn start_old(s: &Setup, tls: bool) -> (giong::Handle, std::thread::JoinHandle<()
     let thread = std::thread::spawn(move || {
         let listener = Arc::new(listener);
         rt.run(move |_| {
-            let (listener, dir) = (listener.clone(), dir.clone());
+            let (listener, dir, allow_exe) = (listener.clone(), dir.clone(), allow_exe.clone());
             async move {
                 let listener = giong::net::TcpListener::from_std(listener.try_clone().unwrap());
-                let server = server(&dir.join("handoff.sock"));
+                let mut server = server(&dir.join("handoff.sock"));
+                if let Some(exe) = allow_exe {
+                    server = server.handoff_allow_exe(exe);
+                }
                 if tls {
                     server.serve_tls(listener, acceptor(&dir), answer).await;
                 } else {
@@ -289,5 +300,33 @@ fn without_a_new_process_connections_close_as_at_any_shutdown() {
     old.join().unwrap();
     let mut rest = Vec::new();
     assert_eq!(c.read_to_end(&mut rest).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn a_new_process_of_another_executable_gets_nothing() {
+    let s = setup("exe");
+    let addr = s.listener.local_addr().unwrap();
+    // Only /bin/sh may take the connections over: the new process (this
+    // test binary) is refused, and the old one shuts down as without it.
+    let (handle, old) = start_old_allowing(&s, false, Some(PathBuf::from("/bin/sh")));
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.write_all(GET).unwrap();
+    assert_eq!(pid_of(&read_response(&mut c).unwrap()), std::process::id());
+    let child = start_child(&s, false);
+    std::thread::sleep(PARK * 4);
+    handle.shutdown();
+    old.join().unwrap();
+    let mut rest = Vec::new();
+    assert_eq!(c.read_to_end(&mut rest).unwrap(), 0);
+    let stats = giong_http::handoff_stats();
+    assert!(stats.failures >= 1, "{stats:?}");
+    assert_eq!(
+        stats.last_failure,
+        Some(giong::error::Code::HandoffRefused),
+        "{stats:?}"
+    );
+    stop(child);
     let _ = std::fs::remove_dir_all(&s.dir);
 }
