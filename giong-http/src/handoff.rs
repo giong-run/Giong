@@ -261,7 +261,14 @@ fn exe_of(pid: i32, pidfd: &OwnedFd) -> io::Result<(u64, u64)> {
         )
     };
     if alive != 0 {
-        return Err(refused("the receiving process exited during the check"));
+        let e = io::Error::last_os_error();
+        return Err(refused(if e.raw_os_error() == Some(libc::ESRCH) {
+            format!("process {pid} at the hand-over path exited during the check")
+        } else {
+            format!(
+                "process {pid} at the hand-over path cannot be checked (pidfd_send_signal: {e})"
+            )
+        }));
     }
     Ok((meta.dev(), meta.ino()))
 }
