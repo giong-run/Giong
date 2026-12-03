@@ -103,9 +103,27 @@ impl Codec {
 
 fn inflate(d: &mut Inflate, payload: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> {
     const TAIL: [u8; 4] = [0, 0, 0xff, 0xff];
-    let mut out = Vec::with_capacity((payload.len() * 3).clamp(256, limit.saturating_add(1)));
-    for part in [payload, &TAIL[..]] {
-        let mut input = part;
+    if payload.is_empty() {
+        // Not deflate data at all (the empty message compresses to one
+        // byte, 0x00), but zlib-based peers read it as an empty message
+        // and some may send it: so does giong, leaving the decoder as it
+        // was.
+        return Ok(Vec::new());
+    }
+    // Not `clamp`: a limit under 255 bytes would put its bounds the wrong
+    // way round, and panic.
+    let mut out = Vec::with_capacity((payload.len() * 3).max(256).min(limit.saturating_add(1)));
+    // Input the decoder did not take (a block header cut short) must come
+    // again, followed by more: the payload's last bytes, then the tail.
+    let mut carry: Vec<u8> = Vec::new();
+    for (last, part) in [(false, payload), (true, &TAIL[..])] {
+        let joined = if carry.is_empty() {
+            None
+        } else {
+            carry.extend_from_slice(part);
+            Some(std::mem::take(&mut carry))
+        };
+        let mut input = joined.as_deref().unwrap_or(part);
         loop {
             if out.len() == out.capacity() {
                 out.reserve(out.len().max(1024));
@@ -129,7 +147,15 @@ fn inflate(d: &mut Inflate, payload: &[u8], limit: usize) -> Result<Vec<u8>, Inf
                 d.reset();
                 return Ok(out);
             }
-            if input.is_empty() && step.written < cap - len {
+            if step.written < cap - len {
+                // Stopped with room to spare: it needs more input.
+                if !input.is_empty() {
+                    if last {
+                        // The message ends in the middle of a block header.
+                        return Err(InflateError::Invalid);
+                    }
+                    carry = input.to_vec();
+                }
                 break;
             }
         }
@@ -182,5 +208,22 @@ mod tests {
             rx.decompress(&[0xff, 0xff, 0xff], 1000),
             Err(InflateError::Invalid)
         ));
+        // A payload that ends inside a block header: refused, not looped
+        // on (found by the fuzz target, with an empty payload, now read as
+        // an empty message).
+        assert_eq!(rx.decompress(&[], 1000).ok(), Some(Vec::new()));
+        assert!(matches!(
+            rx.decompress(&[0x02], 1000),
+            Err(InflateError::Invalid)
+        ));
+        // The empty message as compressors send it: one byte.
+        assert_eq!(rx.decompress(&[0], 1000).ok(), Some(Vec::new()));
+        // A limit smaller than the first buffer (found by the fuzz target).
+        let mut small = Vec::new();
+        tx.compress(b"hi", &mut small);
+        for limit in [0, 1, 2, 100] {
+            let got = rx.decompress(&small, limit);
+            assert_eq!(got.is_ok(), limit >= 2, "{limit}");
+        }
     }
 }
