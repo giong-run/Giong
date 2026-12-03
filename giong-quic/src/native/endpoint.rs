@@ -98,8 +98,9 @@ struct Slot {
     initial: Option<ConnectionId>,
     /// The peer's stateless reset token, as in [`Endpoint::tokens`].
     token: Option<[u8; 16]>,
-    /// Server: the client was given its NEW_TOKEN tokens.
-    new_tokens_sent: bool,
+    /// Server: the IP address the client was given its NEW_TOKEN tokens
+    /// for.
+    tokens_for: Option<std::net::IpAddr>,
 }
 
 pub struct Endpoint {
@@ -215,7 +216,7 @@ impl Endpoint {
             unaccepted,
             initial,
             token: None,
-            new_tokens_sent: false,
+            tokens_for: None,
         };
         let h = match self.free.pop() {
             Some(h) => {
@@ -376,21 +377,21 @@ impl Endpoint {
                 None => Received::Dropped,
             };
         }
-        // After the refusal, so that a refused client keeps its token's one
-        // use.
         let peer = addr_bytes(&from);
         let clock = token_clock(now);
-        // A token as long as ours for a later connection is one, or
-        // nothing; anything else may be the token of a Retry.
-        let known = h.token.len() == token::ADDRESS_TOKEN
-            && self.config.token_key.validate_address(
-                h.token,
-                &ip_bytes(&from),
-                clock,
-                self.config.new_token_lifetime.as_secs(),
-                &self.config.token_log,
-            );
-        let retried = (!h.token.is_empty() && !known)
+        let lifetime = self.config.new_token_lifetime.as_secs();
+        // A token that opens as ours for a later connection is one; it is
+        // taken (its one use spent) only once the connection exists, so
+        // that a refused or failed client keeps it. Anything else may be
+        // the token of a Retry.
+        let address = (h.token.len() == token::ADDRESS_TOKEN)
+            .then(|| {
+                self.config
+                    .token_key
+                    .open_address(h.token, &ip_bytes(&from), clock, lifetime)
+            })
+            .flatten();
+        let retried = (!h.token.is_empty() && address.is_none())
             .then(|| {
                 self.config.token_key.validate_retry(
                     h.token,
@@ -400,12 +401,16 @@ impl Endpoint {
                 )
             })
             .flatten();
-        if retried.is_none() && !known && self.unaccepted >= self.config.retry_above {
+        let retry = |out: &mut [u8], local: &ConnectionId| {
             let token = self.config.token_key.retry_token(&peer, &dcid, clock);
-            return match packet::write_retry(out, &scid, &local, &dcid, &token) {
+            match packet::write_retry(out, &scid, local, &dcid, &token) {
                 Some(n) => Received::Answer(n),
                 None => Received::Dropped,
-            };
+            }
+        };
+        let busy = self.unaccepted >= self.config.retry_above;
+        if retried.is_none() && address.is_none() && busy {
+            return retry(out, &local);
         }
         let conn = match retried {
             Some(original) => Connection::accept_retried(
@@ -422,8 +427,13 @@ impl Endpoint {
         let Ok(mut conn) = conn else {
             return Received::Dropped;
         };
-        if known {
-            conn.address_validated();
+        if let Some(t) = address {
+            if self.config.token_log.take(&t, clock, lifetime) {
+                conn.address_validated();
+            } else if busy {
+                // Used before: no better than no token.
+                return retry(out, &local);
+            }
         }
         let slot = self.insert(conn, true, Some(dcid));
         let s = self.slots[slot].as_mut().expect("just inserted");
@@ -486,19 +496,22 @@ impl Endpoint {
     fn after(&mut self, slot: usize, now: Instant) {
         if let Some(s) = self.slots[slot].as_mut() {
             let to = s.conn.remote_addr();
-            if !s.new_tokens_sent
-                && self.config.new_tokens > 0
-                && !s.conn.is_client()
-                && s.conn.is_established()
-            {
-                s.new_tokens_sent = true;
-                if let Some(to) = to {
-                    let (ip, clock) = (ip_bytes(&to), token_clock(now));
-                    for _ in 0..self.config.new_tokens {
-                        let nonce = nonce(&mut self.entropy);
-                        let token = self.config.token_key.address_token(nonce, &ip, clock);
-                        s.conn.send_new_token(token);
-                    }
+            // Tokens are good from one IP address: a client that moved to
+            // another (and proved it there) gets new ones for it (RFC
+            // 9000, 8.1.3).
+            if let Some(to) = to.filter(|to| {
+                self.config.new_tokens > 0
+                    && !s.conn.is_client()
+                    && s.conn.is_established()
+                    && s.conn.path_validated()
+                    && s.tokens_for != Some(to.ip())
+            }) {
+                s.tokens_for = Some(to.ip());
+                let (ip, clock) = (ip_bytes(&to), token_clock(now));
+                for _ in 0..self.config.new_tokens {
+                    let nonce = nonce(&mut self.entropy);
+                    let token = self.config.token_key.address_token(nonce, &ip, clock);
+                    s.conn.send_new_token(token);
                 }
             }
             let token = s.conn.peer_reset_token();
@@ -864,6 +877,42 @@ mod tests {
         assert!(!n.retried_with(&cc, Some(&tokens[0])));
         n.now += Duration::from_secs(2);
         assert!(n.retried_with(&cc, Some(&tokens[1])), "too old");
+    }
+
+    /// Tokens are bound to the client's IP address: one that moved to
+    /// another, once the server validated the new path, gets tokens good
+    /// there. A new port at the same address brings none.
+    #[test]
+    fn a_client_that_moves_gets_tokens_for_its_new_address() {
+        let (mut n, cc) = net(|c| c.new_token_lifetime = Duration::from_secs(600));
+        let c = n.connect(cc);
+        n.established(c);
+        let first = n.new_tokens(c, 2);
+        assert_eq!(first.len(), 2);
+        let send = |n: &mut Net| {
+            let conn = n.client.conn(c);
+            let id = conn.open(Dir::Bi).unwrap();
+            assert!(conn.write(id, Bytes::from_static(b"x")));
+        };
+        // Another port, same address: nothing new.
+        n.client_at = at("198.51.100.7:50001");
+        send(&mut n);
+        assert!(n.new_tokens(c, 0).is_empty());
+        // Another address.
+        n.client_at = at("203.0.113.9:40000");
+        send(&mut n);
+        let moved = n.new_tokens(c, 2);
+        assert_eq!(moved.len(), 2);
+        let s = n.server.slots().next().unwrap();
+        assert_eq!(n.server.conn(s).remote_addr(), Some(n.client_at));
+        let key = &n.server.config.token_key;
+        let clock = token_clock(n.now);
+        for t in &moved {
+            assert!(key.open_address(t, &[203, 0, 113, 9], clock, 600).is_some());
+        }
+        assert!(key
+            .open_address(&first[0], &[203, 0, 113, 9], clock, 600)
+            .is_none());
     }
 
     /// A server may send three times what it received until it knows the

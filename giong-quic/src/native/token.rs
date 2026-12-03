@@ -142,25 +142,47 @@ impl TokenKey {
         lifetime: u64,
         log: &TokenLog,
     ) -> bool {
+        self.open_address(token, ip, now, lifetime)
+            .is_some_and(|t| log.take(&t, now, lifetime))
+    }
+
+    /// `token` if it is one [`TokenKey::address_token`] made for `ip` no
+    /// more than `lifetime` seconds before `now`, whether used or not:
+    /// [`TokenLog::take`] says that, once the server knows it will use it.
+    pub fn open_address(
+        &self,
+        token: &[u8],
+        ip: &[u8],
+        now: u64,
+        lifetime: u64,
+    ) -> Option<AddressToken> {
         if token.len() != ADDRESS_TOKEN {
-            return false;
+            return None;
         }
         let id: [u8; NONCE_LEN] = token[..NONCE_LEN].try_into().expect("twelve bytes");
         let mut body = [0; 8 + 16];
         body.copy_from_slice(&token[NONCE_LEN..]);
-        let Ok(plain) = self.key.open_in_place(
-            Nonce::assume_unique_for_key(id),
-            Aad::from([ADDRESS_LABEL, ip].concat()),
-            &mut body,
-        ) else {
-            return false;
-        };
+        let plain = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(id),
+                Aad::from([ADDRESS_LABEL, ip].concat()),
+                &mut body,
+            )
+            .ok()?;
         let issued = u64::from_be_bytes(plain[..8].try_into().expect("eight bytes"));
         if issued > now || now - issued > lifetime {
-            return false;
+            return None;
         }
-        log.first_use(&id, issued, now, lifetime)
+        Some(AddressToken { id, issued })
     }
+}
+
+/// An address token that opened: its nonce and when it was issued.
+#[derive(Clone, Copy, Debug)]
+pub struct AddressToken {
+    id: [u8; NONCE_LEN],
+    issued: u64,
 }
 
 /// The NEW_TOKEN tokens a server took, so that none is taken twice: a
@@ -239,6 +261,11 @@ impl TokenLog {
     #[cfg(test)]
     pub(crate) fn taken(&self) -> usize {
         self.log.lock().unwrap().taken
+    }
+
+    /// Whether `token` is taken here for the first time; it is taken now.
+    pub fn take(&self, token: &AddressToken, now: u64, lifetime: u64) -> bool {
+        self.first_use(&token.id, token.issued, now, lifetime)
     }
 
     fn first_use(&self, id: &[u8; NONCE_LEN], issued: u64, now: u64, lifetime: u64) -> bool {
@@ -561,5 +588,20 @@ mod tests {
         assert_eq!(key.token(&[1; 8]), ResetKey::new(&[3; 32]).token(&[1; 8]));
         assert_ne!(key.token(&[1; 8]), key.token(&[2; 8]));
         assert_ne!(key.token(&[1; 8]), ResetKey::random().token(&[1; 8]));
+    }
+
+    #[test]
+    fn an_address_token_opens_without_being_used() {
+        let key = TokenKey::random();
+        let ip = [192, 0, 2, 1];
+        let t = key.address_token([5; NONCE_LEN], &ip, 1000);
+        let log = TokenLog::new(1 << 10);
+        // Opened as often as asked: only taking it spends its one use.
+        let a = key.open_address(&t, &ip, 1001, 60).unwrap();
+        assert!(key.open_address(&t, &ip, 1001, 60).is_some());
+        assert!(key.open_address(&t, &[192, 0, 2, 2], 1001, 60).is_none());
+        assert!(log.take(&a, 1001, 60));
+        assert!(!log.take(&a, 1001, 60));
+        assert!(!key.validate_address(&t, &ip, 1001, 60, &log));
     }
 }

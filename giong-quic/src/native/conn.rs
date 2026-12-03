@@ -470,6 +470,9 @@ pub struct Connection {
     /// set, as a broken peer's would.
     #[cfg(test)]
     reserved_out: u32,
+    /// Tests: no packet is built in this space, as when one cannot fit.
+    #[cfg(test)]
+    no_packets_in: Option<SpaceId>,
     /// Stream bytes written and not yet acknowledged or reset.
     buffered: u64,
     /// The application waits for room under `Config::send_buffer`.
@@ -710,6 +713,8 @@ impl Connection {
             rx_zero_rtt: false,
             #[cfg(test)]
             reserved_out: 0,
+            #[cfg(test)]
+            no_packets_in: None,
             buffered: 0,
             room_wanted: false,
             stats: Stats::default(),
@@ -3218,24 +3223,35 @@ impl Connection {
                 .collect()
         };
         let room = out.len().min(self.config.max_datagram);
+        // A client's datagram with an Initial in it is padded to the
+        // minimum (RFC 9000, 14.1), by its last packet.
+        let min = if self.side == Initiator::Client && spaces.first() == Some(&SpaceId::Initial) {
+            MIN_INITIAL.min(room)
+        } else {
+            0
+        };
         let mut w = 0;
+        let mut last = None;
         for (k, &space) in spaces.iter().enumerate() {
-            // A client's datagram with an Initial in it is padded to the
-            // minimum (RFC 9000, 14.1), by its last packet.
-            let pad = if self.side == Initiator::Client
-                && spaces[0] == SpaceId::Initial
-                && k == spaces.len() - 1
-            {
-                MIN_INITIAL.min(room).saturating_sub(w)
+            let pad = if k == spaces.len() - 1 {
+                min.saturating_sub(w)
             } else {
                 0
             };
             if let Some((n, _)) = self.build_packet(now, space, &mut out[w..room], pad) {
+                last = Some((w, space));
                 w += n;
             }
         }
-        if w == 0 {
-            return None;
+        let (at, space) = last?;
+        if w < min {
+            // The last space wrote nothing: the packet before it is built
+            // again, padded (under a new number, as a gap is allowed).
+            let old = out[at..w].to_vec();
+            match self.build_packet(now, space, &mut out[at..room], min - at) {
+                Some((n, _)) => w = at + n,
+                None => out[at..w].copy_from_slice(&old),
+            }
         }
         self.close_sent = true;
         Some(w)
@@ -3254,6 +3270,10 @@ impl Connection {
         let i = sidx(space);
         let zero = space == SpaceId::Data && self.sends_0rtt();
         if self.keys[i].is_none() && !zero {
+            return None;
+        }
+        #[cfg(test)]
+        if self.no_packets_in == Some(space) {
             return None;
         }
         if space == SpaceId::Data && self.state != State::Closing && !zero {
@@ -5739,5 +5759,28 @@ mod tests {
         p.server.close(p.now, 7, "bye");
         let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
         assert_eq!(packet::parse(&buf[..n], 8).unwrap().kind, Kind::Short);
+    }
+
+    #[test]
+    fn a_client_close_with_an_initial_is_padded_whatever_space_comes_last() {
+        // The client has heard the server's first flight: Initial,
+        // Handshake and 1-RTT keys, and closes before answering.
+        let mut buf = vec![0; 65536];
+        for skip in [None, Some(SpaceId::Data), Some(SpaceId::Handshake)] {
+            let mut p = pair(Config::default());
+            while !p.client.is_established() {
+                let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+                p.client.handle(p.now, &mut buf[..n]);
+            }
+            assert!(p.client.keys.iter().all(Option::is_some));
+            p.client.no_packets_in = skip;
+            p.client.close(p.now, 7, "bye");
+            let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+            assert!(n >= MIN_INITIAL, "{n} bytes without {skip:?}");
+            p.server.handle(p.now, &mut buf[..n]);
+            assert!(events(&mut p.server)
+                .iter()
+                .any(|e| matches!(e, Event::Closed(Closed::Peer { .. }))));
+        }
     }
 }

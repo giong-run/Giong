@@ -270,8 +270,12 @@ Done on the branch:
     on a probe), and a client reports one it sees twice once. The
     client side keeps tokens by server name with the client
     configuration (`ClientConfig`'s store, as for the quinn-proto
-    engine). Not done: new tokens after the client moves to another
-    address.
+    engine). A client that moves to another IP address gets new tokens
+    for it once the server has validated the new path (a new port alone
+    brings none). A token is taken (its one use spent) only once its
+    connection exists: a client refused, or whose connection could not
+    be made, keeps it; one used before counts as no token, so a server
+    under load answers it with a Retry.
   - Checked: tokens by address, age, use and key, and against Retry
     tokens; the log against a model over 400,000 random uses; a
     returning client spared the Retry once, from its IP address only;
