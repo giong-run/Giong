@@ -1017,6 +1017,58 @@ jobs:
                 "$t" -q
               done'
 
+  # Linux on arm64 (ubuntu-24.04-arm, Neoverse cores): giong's own io_uring
+  # binding, its syscall layer and its lock-free code under a weak memory model,
+  # where a missing barrier shows that x86's stronger ordering hides; and
+  # aarch64's ABI (c_char is unsigned, other struct layouts). The tests on
+  # io_uring and on epoll, as in `test` and `fallback (epoll)`, with a build of
+  # their own (the `build` job's is x86_64), then ThreadSanitizer once on each
+  # driver. The merge queue only (Workflow v2.2, docs/WORKFLOW.md).
+  arm64:
+    name: arm64 (${{ matrix.check }})
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [io_uring, epoll, tsan io_uring, tsan epoll]
+    env:
+      ROUNDS: ${{ needs.plan.outputs.rounds }}
+      GIONG_TEST_EXPECT_DRIVER: io_uring
+      GIONG_KTLS_REQUIRED: 1
+      GIONG_PGBOUNCER_REQUIRED: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ startsWith(matrix.check, 'tsan') && 'nightly' || env.RUST_STABLE }}
+          components: ${{ startsWith(matrix.check, 'tsan') && 'rust-src' || '' }}
+      - run: uname -a && nproc && lscpu | head -20
+      # The arm64 image ships no PostgreSQL or MySQL server, unlike the x86_64
+      # one: Ubuntu's, from the cache of .deb files, as Redis and PgBouncer
+      # in `test`. The tests start their own servers.
+      - name: "net: install the servers, load tls"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: redis-server pgbouncer postgresql-16 mysql-server-8.0
+          stop-services: redis-server pgbouncer postgresql mysql
+          modules: tls
+      - run: sysctl vm.mmap_rnd_bits; dpkg -l | grep -E 'postgres|mysql' || true; ls /usr/lib/postgresql || true
+      # The locked-memory limit is lifted as in the test job.
+      - name: Tests (${{ matrix.check }})
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          case "$CHECK" in
+              io_uring) scripts/check.sh test ;;
+              epoll) scripts/check.sh epoll ;;
+              "tsan io_uring") ROUNDS=1 scripts/check.sh tsan ;;
+              "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 scripts/check.sh tsan ;;
+          esac
+
   # The macOS and Windows workflows, run from here outside pull requests (the
   # merge queue, a push to main that no queue run tested, a dispatch), so that
   # `all-checks` fails when they do: main requires only this workflow's checks,
@@ -1044,7 +1096,7 @@ jobs:
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, kani, verus, sim, quic, musl, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, kani, verus, sim, quic, musl, arm64, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
