@@ -301,6 +301,10 @@ fn a_send_to_a_peer_that_has_gone_does_not_fail_later_receives() {
     giong::block_on(async {
         let (server, server_addr) = socket();
         let (client, client_addr) = socket();
+        // Bound before the gone port is free, so it cannot take that port
+        // and receive its own late replies (seen once: 10 bytes from the
+        // gone address instead of the client's 5).
+        let (second, second_addr) = socket();
         let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let gone_addr = gone.local_addr().unwrap();
         drop(gone);
@@ -323,7 +327,7 @@ fn a_send_to_a_peer_that_has_gone_does_not_fail_later_receives() {
             .expect("the receive goes on");
         assert_eq!((&*got, from), (&b"next"[..], client_addr));
         // And with a buffer of one's own.
-        let (server, server_addr) = socket();
+        let (server, server_addr) = (second, second_addr);
         for _ in 0..3 {
             server
                 .send_to(b"late reply".to_vec(), gone_addr)
