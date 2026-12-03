@@ -309,6 +309,35 @@ impl Response {
         }
     }
 
+    /// `101 Switching Protocols`, for `websocket::upgrade` only: the
+    /// server writes its head itself (see `write_upgrade_head`).
+    #[cfg(feature = "websocket")]
+    pub(crate) fn switching_protocols() -> Self {
+        Self::with_status(101)
+    }
+
+    /// Takes out the extension of type `T`, if attached.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn take_extension<T: 'static>(&mut self) -> Option<Box<T>> {
+        let list = &mut self.extensions.0;
+        let at = list.iter().position(|v| v.is::<T>())?;
+        list.swap_remove(at).downcast().ok()
+    }
+
+    /// Writes the head of a `101` that turns the connection into a
+    /// WebSocket: the handshake's headers, then those the handler added.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn write_upgrade_head(&self, out: &mut Vec<u8>, accept: &str) {
+        out.extend_from_slice(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Accept: ",
+        );
+        out.extend_from_slice(accept.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.headers);
+        out.extend_from_slice(b"\r\n");
+    }
+
     /// `200 OK` with a `text/plain; charset=utf-8` body.
     pub fn text(body: impl Into<Body>) -> Self {
         let mut resp = Self::with_status(200);

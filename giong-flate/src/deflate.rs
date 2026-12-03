@@ -327,6 +327,57 @@ impl Deflate {
         }
     }
 
+    /// Encodes all the input given so far and ends it with an empty stored
+    /// block (zlib's `Z_SYNC_FLUSH`): the output then ends on a byte
+    /// boundary with `00 00 FF FF`, and a decoder given it produces every
+    /// byte compressed so far. The stream goes on, and later input may
+    /// still refer back to earlier input.
+    ///
+    /// permessage-deflate (WebSocket compression, RFC 7692) ends each
+    /// message this way and leaves the last four bytes off.
+    ///
+    /// ```
+    /// let mut c = giong_flate::Deflate::new(6);
+    /// let mut out = Vec::new();
+    /// c.compress(b"hello hello", false, &mut out);
+    /// c.flush(&mut out);
+    /// assert!(out.ends_with(&[0, 0, 0xff, 0xff]));
+    /// let mut d = giong_flate::Inflate::new();
+    /// let mut text = [0u8; 64];
+    /// let step = d.decompress(&out, &mut text).unwrap();
+    /// assert_eq!(&text[..step.written], b"hello hello");
+    /// ```
+    pub fn flush(&mut self, out: &mut Vec<u8>) {
+        assert!(
+            !self.done,
+            "Deflate::flush after the last piece: reset it first"
+        );
+        loop {
+            self.encode(true, out);
+            if self.pending {
+                // The lazy parser holds the symbol at `pos - 1` back.
+                if self.prev_len >= MIN_MATCH {
+                    let (plen, pdist) = (self.prev_len, self.prev_dist);
+                    self.matched(plen, pdist, out);
+                    let next = self.pos - 1 + plen;
+                    self.insert_upto(next);
+                    self.pos = next;
+                } else {
+                    let b = self.buf[self.pos - 1];
+                    self.literal(b, out);
+                }
+                self.pending = false;
+                self.prev_len = 0;
+            }
+            if self.pos >= self.buf.len() {
+                break;
+            }
+        }
+        self.flush_block(false, out);
+        let end = self.buf.len();
+        self.stored(end, end, false, out);
+    }
+
     /// Drops the bytes before the window from the buffer, ending the
     /// block so that it can still be stored.
     fn slide(&mut self, out: &mut Vec<u8>) {

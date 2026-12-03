@@ -21,6 +21,9 @@ client = ["dep:giong-tls", "dep:libc", "dep:miniz_oxide"]
 # HTTP/3 (RFC 9114) over giong-quic: `Server::serve_h3`, and with `client`
 # the client's `http3` and `http3_prior_knowledge`. Stable from 1.6.0.
 http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
+# WebSocket (RFC 6455) for servers, `giong_http::websocket`, with
+# permessage-deflate (RFC 7692) on giong-flate. Off by default.
+websocket = ["dep:giong-flate"]
 # The name of `http3` before 1.6.0, kept for the rest of 1.x.
 unstable-http3 = ["http3"]
 # With `client`: `RequestBuilder::header_secret`, a header whose value is a
@@ -32,6 +35,7 @@ unstable-grants = ["client", "giong/unstable-grants", "giong-tls/unstable-grants
 giong = { path = "..", version = "1.6.9" }
 giong-tls = { path = "../giong-tls", version = "1.6.9", optional = true }
 giong-quic = { path = "../giong-quic", version = "1.6.9", optional = true }
+giong-flate = { path = "../giong-flate", version = "1.6.9", optional = true }
 libc = { version = "0.2.172", optional = true }
 miniz_oxide = { version = "0.9", optional = true }
 
@@ -69,6 +73,9 @@ h3-quinn = "0.0.10"
 http = "1.2"
 quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 tokio = { version = "1.38", features = ["rt", "net", "time", "macros"] }
+# A WebSocket client that is not giong's own, against `websocket::upgrade`.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
 [[test]]
 name = "tls"
@@ -93,6 +100,10 @@ required-features = ["client"]
 [[test]]
 name = "h3"
 required-features = ["http3"]
+
+[[test]]
+name = "websocket"
+required-features = ["websocket"]
 
 [[test]]
 name = "h3_priority"

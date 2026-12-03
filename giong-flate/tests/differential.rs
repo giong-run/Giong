@@ -267,3 +267,101 @@ fn damaged_streams_are_refused_not_panicked_on() {
         ErrorKind::TrailingData
     );
 }
+
+/// Splits `data` into messages of varied sizes, as permessage-deflate sees
+/// them.
+fn messages(data: &[u8], seed: u64) -> Vec<&[u8]> {
+    let mut r = Rng(seed | 1);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let n = match r.next() % 4 {
+            0 => 1 + (r.next() % 16) as usize,
+            1 => 1 + (r.next() % 2000) as usize,
+            2 => 1 + (r.next() % 40_000) as usize,
+            _ => 1 + (r.next() % 150_000) as usize,
+        };
+        let n = n.min(data.len() - at);
+        out.push(&data[at..at + n]);
+        at += n;
+    }
+    out
+}
+
+/// Inflates `input` (a whole stream so far, possibly sync-flushed) into a
+/// vector with `d`, which keeps its window across calls.
+fn inflate_some(d: &mut Inflate, mut input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 7_000];
+    loop {
+        let step = d.decompress(input, &mut chunk).expect("valid stream");
+        out.extend_from_slice(&chunk[..step.written]);
+        input = &input[step.read..];
+        if input.is_empty() && step.written < chunk.len() {
+            return out;
+        }
+    }
+}
+
+#[test]
+fn sync_flushes_end_messages_that_decode_one_by_one() {
+    for level in 0..=9u8 {
+        for (i, data) in inputs().iter().enumerate() {
+            let mut c = Deflate::new(level);
+            let mut ours = Inflate::new();
+            let mut theirs =
+                miniz_oxide::inflate::stream::InflateState::new(miniz_oxide::DataFormat::Raw);
+            for (m, msg) in messages(data, i as u64 * 31 + u64::from(level))
+                .iter()
+                .enumerate()
+            {
+                let mut out = Vec::new();
+                c.compress(msg, false, &mut out);
+                c.flush(&mut out);
+                assert!(
+                    out.ends_with(&[0, 0, 0xff, 0xff]),
+                    "level {level} input {i} message {m}"
+                );
+                // As permessage-deflate: the last four bytes left off on
+                // the wire, put back before decoding.
+                let wire = &out[..out.len() - 4];
+                let mut input = wire.to_vec();
+                input.extend_from_slice(&[0, 0, 0xff, 0xff]);
+                assert_eq!(
+                    inflate_some(&mut ours, &input),
+                    *msg,
+                    "level {level} input {i} message {m}"
+                );
+                let mut buf = vec![0u8; msg.len() + 64];
+                let res = miniz_oxide::inflate::stream::inflate(
+                    &mut theirs,
+                    &input,
+                    &mut buf,
+                    miniz_oxide::MZFlush::Sync,
+                );
+                assert_eq!(
+                    &buf[..res.bytes_written],
+                    *msg,
+                    "miniz, level {level} input {i} message {m}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_flush_with_nothing_new_is_an_empty_stored_block() {
+    let mut c = Deflate::new(6);
+    let mut out = Vec::new();
+    c.flush(&mut out);
+    assert_eq!(out, [0, 0, 0, 0xff, 0xff]);
+    out.clear();
+    c.compress(b"abcabcabc", false, &mut out);
+    c.flush(&mut out);
+    let len = out.len();
+    c.flush(&mut out);
+    // From a byte boundary: the block header takes a byte of its own.
+    assert_eq!(out[len..], [0, 0, 0, 0xff, 0xff]);
+    c.compress(b"abc", true, &mut out);
+    assert_eq!(giong_flate::inflate(&out, 100).unwrap(), b"abcabcabcabc");
+}

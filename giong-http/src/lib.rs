@@ -113,6 +113,8 @@ mod request;
 mod response;
 mod server;
 mod trailers;
+#[cfg(feature = "websocket")]
+pub mod websocket;
 
 pub use body::{BodySender, BodyStream, StreamBody};
 pub use request::{Request, Version};
