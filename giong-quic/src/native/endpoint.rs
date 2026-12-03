@@ -15,7 +15,7 @@ use super::cid::{self, ConnectionId};
 use super::conn::{Config, Connection, Event, TransportError, MIN_INITIAL};
 use super::packet::{self, Kind};
 use super::recovery::EcnCodepoint;
-use super::token::{ResetKey, TokenKey};
+use super::token::{self, ResetKey, TokenKey, TokenLog};
 
 /// What an endpoint is configured with.
 #[derive(Clone, Debug)]
@@ -41,6 +41,18 @@ pub struct EndpointConfig {
     pub max_unaccepted: usize,
     /// How long a Retry token stays good.
     pub retry_lifetime: Duration,
+    /// Tokens a server gives each client once its handshake is done
+    /// (NEW_TOKEN), each good for one later connection from the same IP
+    /// address: that connection's address is validated from its first
+    /// packet, so it gets no Retry and the server's first flight is not
+    /// held to three times what the client sent (RFC 9000, 8.1.3). 0 for
+    /// none.
+    pub new_tokens: usize,
+    /// How long such a token stays good.
+    pub new_token_lifetime: Duration,
+    /// The tokens taken, so that none is taken twice; endpoints that share
+    /// `token_key` share it.
+    pub token_log: Arc<TokenLog>,
 }
 
 impl EndpointConfig {
@@ -55,6 +67,9 @@ impl EndpointConfig {
             retry_above: 64,
             max_unaccepted: 1024,
             retry_lifetime: Duration::from_secs(15),
+            new_tokens: 2,
+            new_token_lifetime: Duration::from_secs(24 * 60 * 60),
+            token_log: Arc::new(TokenLog::default()),
         }
     }
 }
@@ -83,6 +98,8 @@ struct Slot {
     initial: Option<ConnectionId>,
     /// The peer's stateless reset token, as in [`Endpoint::tokens`].
     token: Option<[u8; 16]>,
+    /// Server: the client was given its NEW_TOKEN tokens.
+    new_tokens_sent: bool,
 }
 
 pub struct Endpoint {
@@ -103,6 +120,10 @@ pub struct Endpoint {
     /// The last stateless reset sent: at most one per
     /// [`RESET_INTERVAL`], so that resets cannot be made to flood.
     last_reset: Option<Instant>,
+    /// Random bytes for the nonces of NEW_TOKEN tokens, drawn from the
+    /// system a kilobyte at a time: one system call for some forty
+    /// connections.
+    entropy: Vec<u8>,
 }
 
 /// Stateless resets are sent at most this often.
@@ -114,6 +135,14 @@ fn token_clock(now: Instant) -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let epoch = *EPOCH.get_or_init(|| now);
     now.saturating_duration_since(epoch).as_secs()
+}
+
+/// An IP address as the bytes a NEW_TOKEN token is bound to.
+fn ip_bytes(a: &SocketAddr) -> Vec<u8> {
+    match a.ip() {
+        std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+        std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+    }
 }
 
 /// An address as the bytes a Retry token is bound to.
@@ -135,6 +164,17 @@ fn random<const N: usize>() -> [u8; N] {
     b
 }
 
+/// Twelve bytes off the end of `entropy`, refilled when it runs out.
+fn nonce(entropy: &mut Vec<u8>) -> [u8; 12] {
+    if entropy.len() < 12 {
+        *entropy = random::<1020>().to_vec();
+    }
+    let at = entropy.len() - 12;
+    let nonce = entropy[at..].try_into().expect("twelve bytes");
+    entropy.truncate(at);
+    nonce
+}
+
 impl Endpoint {
     pub fn new(mut config: EndpointConfig) -> Endpoint {
         config.conn.reset_key = Some(config.reset_key.clone());
@@ -148,6 +188,7 @@ impl Endpoint {
             unaccepted: 0,
             closed: false,
             last_reset: None,
+            entropy: Vec::new(),
         }
     }
 
@@ -174,6 +215,7 @@ impl Endpoint {
             unaccepted,
             initial,
             token: None,
+            new_tokens_sent: false,
         };
         let h = match self.free.pop() {
             Some(h) => {
@@ -289,7 +331,7 @@ impl Endpoint {
             return Received::Dropped;
         };
         s.conn.handle_from(now, from, datagram, ecn);
-        self.after(slot);
+        self.after(slot, now);
         Received::Conn(slot)
     }
 
@@ -320,18 +362,6 @@ impl Endpoint {
         if dcid.len() < 8 {
             return Received::Dropped;
         }
-        let peer = addr_bytes(&from);
-        let clock = token_clock(now);
-        let retried = (!h.token.is_empty())
-            .then(|| {
-                self.config.token_key.validate_retry(
-                    h.token,
-                    &peer,
-                    clock,
-                    self.config.retry_lifetime.as_secs(),
-                )
-            })
-            .flatten();
         let local = self.new_cid();
         if self.closed || self.unaccepted >= self.config.max_unaccepted {
             // Refused at once rather than left to its timeout.
@@ -346,7 +376,31 @@ impl Endpoint {
                 None => Received::Dropped,
             };
         }
-        if retried.is_none() && self.unaccepted >= self.config.retry_above {
+        // After the refusal, so that a refused client keeps its token's one
+        // use.
+        let peer = addr_bytes(&from);
+        let clock = token_clock(now);
+        // A token as long as ours for a later connection is one, or
+        // nothing; anything else may be the token of a Retry.
+        let known = h.token.len() == token::ADDRESS_TOKEN
+            && self.config.token_key.validate_address(
+                h.token,
+                &ip_bytes(&from),
+                clock,
+                self.config.new_token_lifetime.as_secs(),
+                &self.config.token_log,
+            );
+        let retried = (!h.token.is_empty() && !known)
+            .then(|| {
+                self.config.token_key.validate_retry(
+                    h.token,
+                    &peer,
+                    clock,
+                    self.config.retry_lifetime.as_secs(),
+                )
+            })
+            .flatten();
+        if retried.is_none() && !known && self.unaccepted >= self.config.retry_above {
             let token = self.config.token_key.retry_token(&peer, &dcid, clock);
             return match packet::write_retry(out, &scid, &local, &dcid, &token) {
                 Some(n) => Received::Answer(n),
@@ -365,13 +419,16 @@ impl Endpoint {
             ),
             None => Connection::accept(tls, self.config.conn.clone(), local, dcid, scid, now),
         };
-        let Ok(conn) = conn else {
+        let Ok(mut conn) = conn else {
             return Received::Dropped;
         };
+        if known {
+            conn.address_validated();
+        }
         let slot = self.insert(conn, true, Some(dcid));
         let s = self.slots[slot].as_mut().expect("just inserted");
         s.conn.handle_from(now, from, datagram, ecn);
-        self.after(slot);
+        self.after(slot, now);
         Received::New(slot)
     }
 
@@ -424,9 +481,26 @@ impl Endpoint {
     }
 
     /// After a connection was handled or driven: spare connection IDs
-    /// issued (and routed here) as it may take them.
-    fn after(&mut self, slot: usize) {
+    /// issued (and routed here) as it may take them, and a client whose
+    /// handshake is done given its tokens for later connections.
+    fn after(&mut self, slot: usize, now: Instant) {
         if let Some(s) = self.slots[slot].as_mut() {
+            let to = s.conn.remote_addr();
+            if !s.new_tokens_sent
+                && self.config.new_tokens > 0
+                && !s.conn.is_client()
+                && s.conn.is_established()
+            {
+                s.new_tokens_sent = true;
+                if let Some(to) = to {
+                    let (ip, clock) = (ip_bytes(&to), token_clock(now));
+                    for _ in 0..self.config.new_tokens {
+                        let nonce = nonce(&mut self.entropy);
+                        let token = self.config.token_key.address_token(nonce, &ip, clock);
+                        s.conn.send_new_token(token);
+                    }
+                }
+            }
             let token = s.conn.peer_reset_token();
             if token != s.token {
                 if let Some(old) = std::mem::replace(&mut s.token, token) {
@@ -481,7 +555,7 @@ impl Endpoint {
         now: Instant,
         out: &mut [u8],
     ) -> Option<super::conn::Transmit> {
-        self.after(slot);
+        self.after(slot, now);
         self.slots[slot].as_mut()?.conn.poll_transmit_to(now, out)
     }
 
@@ -570,10 +644,18 @@ mod tests {
         now: Instant,
         /// Datagrams the server answered without a connection.
         answers: usize,
+        /// Rounds in which the client sent something.
+        flights: usize,
     }
 
     fn net(tweak: impl FnOnce(&mut EndpointConfig)) -> (Net, Arc<rustls::ClientConfig>) {
-        let (sc, cc) = configs();
+        net_with(configs(), tweak)
+    }
+
+    fn net_with(
+        (sc, cc): (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>),
+        tweak: impl FnOnce(&mut EndpointConfig),
+    ) -> (Net, Arc<rustls::ClientConfig>) {
         let mut config = EndpointConfig::new(Config::default(), Some(sc), 1);
         tweak(&mut config);
         let net = Net {
@@ -582,6 +664,7 @@ mod tests {
             client_at: at("198.51.100.7:50000"),
             now: Instant::now(),
             answers: 0,
+            flights: 0,
         };
         (net, cc)
     }
@@ -600,9 +683,11 @@ mod tests {
             let mut answer = vec![0; 65536];
             loop {
                 let mut moved = false;
+                let mut sent = false;
                 for slot in self.client.slots().collect::<Vec<_>>() {
                     while let Some(t) = self.client.poll_transmit(slot, self.now, &mut buf) {
                         moved = true;
+                        sent = true;
                         assert_eq!(t.to, Some(at(SERVER_AT)));
                         let r = self.server.handle(
                             self.now,
@@ -623,6 +708,7 @@ mod tests {
                         }
                     }
                 }
+                self.flights += usize::from(sent);
                 for slot in self.server.slots().collect::<Vec<_>>() {
                     while let Some(t) = self.server.poll_transmit(slot, self.now, &mut buf) {
                         moved = true;
@@ -685,6 +771,152 @@ mod tests {
         std::iter::from_fn(|| ep.poll_event(slot)).collect()
     }
 
+    impl Net {
+        /// The tokens the server gives the client's connection `c` for
+        /// later ones, `want` of them.
+        fn new_tokens(&mut self, c: usize, want: usize) -> Vec<Vec<u8>> {
+            let mut tokens = Vec::new();
+            self.run(|n| {
+                tokens.extend(
+                    events(&mut n.client, c)
+                        .into_iter()
+                        .filter_map(|e| match e {
+                            Event::NewToken(t) => Some(t),
+                            _ => None,
+                        }),
+                );
+                tokens.len() >= want
+            });
+            tokens
+        }
+
+        /// Both ends drop their connections: the next one starts from
+        /// nothing but what the test carries over.
+        fn forget(&mut self) {
+            for s in self.client.slots().collect::<Vec<_>>() {
+                self.client.remove(s);
+            }
+            for s in self.server.slots().collect::<Vec<_>>() {
+                self.server.remove(s);
+            }
+        }
+
+        /// A connection with `token` in its first packets; whether the
+        /// server answered it with a Retry.
+        fn retried_with(&mut self, cc: &Arc<rustls::ClientConfig>, token: Option<&[u8]>) -> bool {
+            let before = self.answers;
+            let c = self.connect(cc.clone());
+            if let Some(t) = token {
+                self.client.conn(c).set_token(t.to_vec());
+            }
+            let s = self.established(c);
+            assert!(self.server.conn(s).path_validated());
+            self.forget();
+            self.answers > before
+        }
+    }
+
+    /// A server under load sends clients it does not know a Retry first.
+    /// One that comes back with a token from its last connection is known:
+    /// no Retry. The token is good once, from the IP address it was given
+    /// to (whatever the port), and for a while.
+    #[test]
+    fn a_token_from_the_last_connection_spares_the_retry_once() {
+        let (mut n, cc) = net(|c| {
+            c.retry_above = 0;
+            c.new_token_lifetime = Duration::from_secs(600);
+        });
+        let c = n.connect(cc.clone());
+        n.established(c);
+        assert_eq!(n.answers, 1, "a Retry for the unknown client");
+        let tokens = n.new_tokens(c, 2);
+        assert_eq!(tokens.len(), 2);
+        assert_ne!(tokens[0], tokens[1]);
+        assert!(tokens.iter().all(|t| t.len() == token::ADDRESS_TOKEN));
+        let more = n.new_tokens(c, 0);
+        assert!(more.is_empty(), "two tokens and no more");
+        n.forget();
+
+        assert!(n.retried_with(&cc, None));
+        assert!(!n.retried_with(&cc, Some(&tokens[0])), "known by its token");
+        assert!(
+            n.retried_with(&cc, Some(&tokens[0])),
+            "a token is good once"
+        );
+        // Not what a server would have given: taken for no token at all.
+        assert!(n.retried_with(&cc, Some(&[7; token::ADDRESS_TOKEN])));
+        assert!(n.retried_with(&cc, Some(b"x")));
+        // The other token: not from another host, and that try did not
+        // use it up; from another port of ours it is good.
+        let home = n.client_at;
+        n.client_at = at("198.51.100.8:50000");
+        assert!(n.retried_with(&cc, Some(&tokens[1])));
+        n.client_at = SocketAddr::new(home.ip(), 61000);
+        assert!(!n.retried_with(&cc, Some(&tokens[1])));
+        n.client_at = home;
+
+        // Each connection brought new ones; they age.
+        let c = n.connect(cc.clone());
+        n.established(c);
+        let tokens = n.new_tokens(c, 2);
+        n.forget();
+        n.now += Duration::from_secs(599);
+        assert!(!n.retried_with(&cc, Some(&tokens[0])));
+        n.now += Duration::from_secs(2);
+        assert!(n.retried_with(&cc, Some(&tokens[1])), "too old");
+    }
+
+    /// A server may send three times what it received until it knows the
+    /// client's address is its own. A certificate too long for that costs
+    /// a round trip, which a token from the last connection saves: the
+    /// address is known from the first packet.
+    #[test]
+    fn a_token_saves_a_long_certificate_its_extra_round_trip() {
+        use crate::native::tls::tests::configs_with;
+
+        let mut names = vec!["localhost".to_string()];
+        names.extend((0..100).map(|i| format!("a-long-name-of-a-host-{i:04}.example.com")));
+        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let (mut n, cc) = net_with(configs_with(ring, &names), |_| {});
+        // Full handshakes each time: a resumed one sends no certificate.
+        let mut full = (*cc).clone();
+        full.resumption = rustls::client::Resumption::disabled();
+        let cc = Arc::new(full);
+
+        let c = n.connect(cc.clone());
+        n.established(c);
+        assert_eq!(n.flights, 3, "the client had to send three times");
+        let tokens = n.new_tokens(c, 2);
+        n.forget();
+
+        n.flights = 0;
+        let c = n.connect(cc.clone());
+        n.client.conn(c).set_token(tokens[0].clone());
+        n.established(c);
+        assert_eq!(n.flights, 2, "with a token, twice");
+        n.forget();
+
+        // And not for a token already used.
+        n.flights = 0;
+        let c = n.connect(cc);
+        n.client.conn(c).set_token(tokens[0].clone());
+        n.established(c);
+        assert_eq!(n.flights, 3);
+    }
+
+    #[test]
+    fn a_server_told_to_gives_no_tokens() {
+        let (mut n, cc) = net(|c| c.new_tokens = 0);
+        let c = n.connect(cc);
+        let s = n.established(c);
+        n.run(|n| n.client.conn(c).cids_wanted() == 0 && n.server.conn(s).cids_wanted() == 0);
+        n.now += Duration::from_secs(1);
+        n.run(|_| true);
+        assert!(!events(&mut n.client, c)
+            .iter()
+            .any(|e| matches!(e, Event::NewToken(_))));
+    }
+
     #[test]
     fn a_connection_is_made_routed_and_given_spare_ids() {
         let (mut n, cc) = net(|_| {});
@@ -739,6 +971,44 @@ mod tests {
                 15
             )
             .is_none());
+    }
+
+    /// With X25519MLKEM768 a ClientHello is two Initial datagrams with the
+    /// same connection IDs: one connection, the second routed to it, and
+    /// nothing answered without one.
+    #[test]
+    fn a_client_hello_of_two_datagrams_makes_one_connection() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (mut n, cc) = net_with(post_quantum_configs(), |_| {});
+        let c = n.connect(cc);
+        let s = n.established(c);
+        assert_eq!(n.server.slots().count(), 1);
+        assert_eq!(n.server.unaccepted(), 1);
+        assert_eq!(n.answers, 0);
+        let group = Some(rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(n.server.conn(s).key_exchange(), group);
+        assert_eq!(n.client.conn(c).key_exchange(), group);
+    }
+
+    /// Sent back with a Retry, the client sends both halves of its
+    /// ClientHello again with the token, and the server takes them as one
+    /// connection from an address it has validated.
+    #[test]
+    fn a_client_hello_of_two_datagrams_comes_back_after_a_retry() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (mut n, cc) = net_with(post_quantum_configs(), |c| c.retry_above = 0);
+        let c = n.connect(cc);
+        let s = n.established(c);
+        assert_eq!(n.server.slots().count(), 1);
+        assert!(n.server.conn(s).path_validated());
+        assert_eq!(
+            n.server.conn(s).key_exchange(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // One Retry for each half that came without a token.
+        assert!((1..=2).contains(&n.answers), "{}", n.answers);
     }
 
     #[test]

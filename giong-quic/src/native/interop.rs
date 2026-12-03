@@ -54,20 +54,21 @@ impl Quinn {
     }
 
     fn client(tls: &rustls::ClientConfig, now: Instant, seed: u8) -> Quinn {
+        let crypto = qp::crypto::rustls::QuicClientConfig::try_from(tls.clone()).unwrap();
+        Self::client_with(qp::ClientConfig::new(Arc::new(crypto)), now, seed)
+    }
+
+    /// A client with a configuration of the caller's: its clones share
+    /// the tokens servers gave.
+    fn client_with(config: qp::ClientConfig, now: Instant, seed: u8) -> Quinn {
         let mut ep = qp::Endpoint::new(
             Arc::new(qp::EndpointConfig::default()),
             None,
             false,
             Some([seed; 32]),
         );
-        let crypto = qp::crypto::rustls::QuicClientConfig::try_from(tls.clone()).unwrap();
         let conn = ep
-            .connect(
-                now,
-                qp::ClientConfig::new(Arc::new(crypto)),
-                OURS.parse().unwrap(),
-                "localhost",
-            )
+            .connect(now, config, OURS.parse().unwrap(), "localhost")
             .unwrap();
         Quinn {
             ep,
@@ -529,6 +530,108 @@ fn a_quinn_client_follows_our_retry() {
         !quinn.c().is_handshaking(),
         "quinn took our Retry's parameters"
     );
+}
+
+/// quinn keeps the token of our NEW_TOKEN frame and brings it back in the
+/// Initial of its next connection, where it opens as ours.
+#[test]
+fn a_quinn_client_brings_our_token_back() {
+    let (sc, cc) = configs();
+    let crypto = qp::crypto::rustls::QuicClientConfig::try_from((*cc).clone()).unwrap();
+    let config = qp::ClientConfig::new(Arc::new(crypto));
+    let key = super::token::TokenKey::random();
+    let log = super::token::TokenLog::default();
+    let ip = [127, 0, 0, 1];
+    let mut now = Instant::now();
+    let connect = |seed: u8, now: &mut Instant, token: Option<&[u8]>| {
+        let mut quinn = Quinn::client_with(config.clone(), *now, seed);
+        let first = quinn.transmit(*now);
+        let h = packet::parse(&first[0], 8).unwrap();
+        assert_eq!(h.token, token.unwrap_or_default());
+        let mut ours = Connection::accept(
+            sc.clone(),
+            Config::default(),
+            cid(2),
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+            *now,
+        )
+        .unwrap();
+        if token.is_some() {
+            assert!(key.validate_address(h.token, &ip, 51, 100, &log));
+            ours.address_validated();
+            assert!(ours.path_validated());
+        }
+        for mut d in first {
+            ours.handle(*now, &mut d);
+        }
+        run(&mut ours, &mut quinn, now, |_, _| {});
+        assert!(ours.is_established());
+        assert!(!quinn.c().is_handshaking());
+        (ours, quinn)
+    };
+    let (mut ours, mut quinn) = connect(31, &mut now, None);
+    let token = key.address_token([9; 12], &ip, 50);
+    ours.send_new_token(token.clone());
+    run(&mut ours, &mut quinn, &mut now, |_, _| {});
+    connect(32, &mut now, Some(&token));
+    // quinn used it up: its third connection has none.
+    connect(33, &mut now, None);
+}
+
+/// Our client takes the tokens of a quinn server's NEW_TOKEN frames, and
+/// quinn reads the Initial that brings one back.
+#[test]
+fn our_client_takes_a_quinn_servers_tokens() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let connect = |seed: u8, now: &mut Instant, token: Option<Vec<u8>>| {
+        let crypto = qp::crypto::rustls::QuicServerConfig::try_from((*sc).clone()).unwrap();
+        let mut server = qp::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut tokens = qp::ValidationTokenConfig::default();
+        tokens.sent(2);
+        server.validation_token_config(tokens);
+        let mut quinn = Quinn {
+            ep: qp::Endpoint::new(
+                Arc::new(qp::EndpointConfig::default()),
+                Some(Arc::new(server)),
+                false,
+                Some([seed; 32]),
+            ),
+            conn: None,
+            read: Vec::new(),
+            retry: false,
+            peer: OURS.parse().unwrap(),
+        };
+        let mut ours = Connection::connect(
+            cc.clone(),
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            *now,
+        )
+        .unwrap();
+        if let Some(t) = token {
+            ours.set_token(t);
+        }
+        let mut got = Vec::new();
+        run(&mut ours, &mut quinn, now, |o, _| {
+            while let Some(e) = o.poll_event() {
+                if let Event::NewToken(t) = e {
+                    got.push(t);
+                }
+            }
+        });
+        assert!(ours.is_established());
+        got
+    };
+    let tokens = connect(41, &mut now, None);
+    assert_eq!(tokens.len(), 2, "{tokens:?}");
+    assert_ne!(tokens[0], tokens[1]);
+    // quinn without its log takes no token back, and the handshake goes
+    // on as with none.
+    connect(42, &mut now, Some(tokens[0].clone()));
 }
 
 /// A 1 MiB echo through quinn's echo server.

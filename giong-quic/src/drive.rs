@@ -99,6 +99,9 @@ struct Conn {
     /// The local address the peer's datagrams came to, on a wildcard
     /// bind: the answers leave from it.
     local: Option<IpAddr>,
+    /// Client: where the tokens the server gives for later connections
+    /// (NEW_TOKEN) are kept, and the server's name there.
+    tokens: Option<(Arc<quinn_proto::TokenMemoryCache>, Box<str>)>,
 }
 
 impl Conn {
@@ -123,6 +126,7 @@ impl Conn {
             incoming_bi: VecDeque::new(),
             incoming_uni: VecDeque::new(),
             local: None,
+            tokens: None,
         }
     }
 
@@ -493,6 +497,11 @@ impl State {
                 }
                 Event::WriteRoom => wake_all(&mut c.room),
                 Event::StreamsAvailable => wake_all(&mut c.waiters),
+                Event::NewToken(token) => {
+                    if let Some((store, name)) = &c.tokens {
+                        quinn_proto::TokenStore::insert(&**store, name, token.into());
+                    }
+                }
                 Event::ZeroRttRejected => {
                     // What was sent in early data is gone, and the stream
                     // numbers start again.
@@ -833,6 +842,7 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         let mut key = [0; 32];
         key.copy_from_slice(&c.token_key[..32]);
         config.token_key = Arc::new(TokenKey::new(&key));
+        config.token_log = c.token_log.clone();
     }
     let route = match server {
         Some(_) => Some(Member::join(sock.local_addr()?, worker)),
@@ -968,8 +978,15 @@ impl Shared {
                     to,
                 )
                 .map_err(|e| error::connect(e.reason))?;
+            // A token from an earlier connection to this server validates
+            // our address with the first packet.
+            if let Some(token) = quinn_proto::TokenStore::take(&*config.tokens, name) {
+                st.ep.conn(h).set_token(token.to_vec());
+            }
             let early = early && st.ep.conn(h).has_0rtt();
-            st.put(h, Conn::new(false, early));
+            let mut conn = Conn::new(false, early);
+            conn.tokens = Some((config.tokens.clone(), name.into()));
+            st.put(h, conn);
             st.mark(h);
             if early {
                 return Ok(h);
@@ -1382,5 +1399,74 @@ impl Shared {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::ClientConfig;
+
+    /// Over UDP, end to end: the tokens a server gives are kept with the
+    /// client's configuration, the next connection made with it brings one
+    /// along, and the server takes it.
+    #[test]
+    fn a_second_connection_brings_a_token_the_server_takes() {
+        giong::block_on(async {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let pem = cert.cert.pem();
+            let server =
+                ServerConfig::from_pem(pem.as_bytes(), cert.key_pair.serialize_pem().as_bytes())
+                    .unwrap()
+                    .alpn(&[b"t"]);
+            let client = ClientConfig::with_root_pem(pem.as_bytes())
+                .unwrap()
+                .alpn(&[b"t"]);
+            let listener = bind("127.0.0.1:0".parse().unwrap(), Some(&server)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let accepting = listener.clone();
+            giong::spawn(async move { while accepting.accept().await.is_some() {} });
+            let ep = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            let kept = |config: &ClientConfig| {
+                let mut tokens = Vec::new();
+                tokens.extend(quinn_proto::TokenStore::take(&*config.tokens, "localhost"));
+                tokens.extend(quinn_proto::TokenStore::take(&*config.tokens, "localhost"));
+                for t in &tokens {
+                    quinn_proto::TokenStore::insert(&*config.tokens, "localhost", t.clone());
+                }
+                tokens
+            };
+            let settle = |config: ClientConfig, want: usize| async move {
+                for _ in 0..2000 {
+                    if kept(&config).len() >= want {
+                        return;
+                    }
+                    giong::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("no tokens from the server");
+            };
+
+            assert!(kept(&client).is_empty());
+            ep.connect(&client, to, "localhost", false).await.unwrap();
+            settle(client.clone(), 2).await;
+            let first = kept(&client);
+            assert_eq!(server.token_log.taken(), 0);
+            // A clone of the configuration shares what was kept.
+            ep.connect(&client.clone(), to, "localhost", false)
+                .await
+                .unwrap();
+            assert_eq!(server.token_log.taken(), 1, "the server took the token");
+            // The connection used one up, and brought two more.
+            for _ in 0..2000 {
+                let now = kept(&client);
+                if now.len() == 2 && now.iter().all(|t| !first.contains(t)) {
+                    return;
+                }
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the second connection's tokens did not come");
+        });
     }
 }

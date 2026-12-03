@@ -246,6 +246,9 @@ pub enum Event {
     /// The peer raised its stream limit: [`Connection::open`] may succeed
     /// where it failed.
     StreamsAvailable,
+    /// Client: the server gave an address validation token (NEW_TOKEN)
+    /// for a later connection to it ([`Connection::set_token`]).
+    NewToken(Vec<u8>),
     /// Client: the server refused the early data. Every stream opened
     /// before the handshake ended is gone, stream numbers start again, and
     /// what was written on them has to be written again (RFC 9000, 7.4.1).
@@ -264,6 +267,9 @@ enum State {
     Closed,
 }
 
+/// A client remembers this many of the server's last tokens.
+const NEW_TOKENS_KEPT: usize = 8;
+
 /// What a packet carried that may need sending again or acting on when it
 /// is acknowledged.
 #[derive(Clone, Debug)]
@@ -275,6 +281,8 @@ enum Retx {
         fin: bool,
     },
     HandshakeDone,
+    /// NEW_TOKEN with this token.
+    NewToken(Vec<u8>),
     MaxData,
     MaxStreams(Dir),
     MaxStreamData(StreamId),
@@ -415,9 +423,11 @@ pub struct Connection {
     original_dcid: ConnectionId,
     /// A client takes the server's Source Connection ID once.
     remote_cid_set: bool,
-    /// The token of the server's Retry, for every Initial after it, and the
-    /// Source Connection ID it came from (RFC 9000, 17.2.5).
-    retry_token: Vec<u8>,
+    /// The token every Initial carries: the one of the server's Retry
+    /// after it came (RFC 9000, 17.2.5), before that the one an earlier
+    /// connection got in a NEW_TOKEN frame ([`Connection::set_token`]).
+    /// And the Source Connection ID the Retry came from.
+    token: Vec<u8>,
     pub(crate) retry_scid: Option<ConnectionId>,
     local_params: TransportParams,
     peer_params: Option<TransportParams>,
@@ -431,6 +441,12 @@ pub struct Connection {
     retx: HashMap<u32, Vec<Retx>>,
     next_token: u32,
     handshake_done_due: bool,
+    /// Server: tokens to send in NEW_TOKEN frames, and those sent and not
+    /// yet acknowledged (a lost one goes again while it is among them).
+    /// Client: the last tokens taken, so that one that comes twice (it
+    /// was sent again and both copies arrived) is reported once.
+    new_tokens_due: Vec<Vec<u8>>,
+    new_tokens: Vec<Vec<u8>>,
     confirmed: bool,
     path_response: Option<[u8; 8]>,
     /// The peer's address on the path in use, once known.
@@ -666,7 +682,7 @@ impl Connection {
             rx_dcid: local_cid,
             original_dcid,
             remote_cid_set: false,
-            retry_token: Vec::new(),
+            token: Vec::new(),
             retry_scid: None,
             peer_params: None,
             state: State::Handshaking,
@@ -679,6 +695,8 @@ impl Connection {
             retx: HashMap::new(),
             next_token: 0,
             handshake_done_due: false,
+            new_tokens_due: Vec::new(),
+            new_tokens: Vec::new(),
             confirmed: false,
             path_response: None,
             remote: None,
@@ -910,7 +928,7 @@ impl Connection {
         if h.token.is_empty() {
             return;
         }
-        self.retry_token = h.token.to_vec();
+        self.token = h.token.to_vec();
         self.retry_scid = Some(p.scid);
         self.remote_cid = p.scid;
         self.keys[0] = Some(initial_keys(&p.scid, rustls::Side::Client));
@@ -965,6 +983,40 @@ impl Connection {
 
     pub fn is_established(&self) -> bool {
         self.state == State::Established
+    }
+
+    /// Client, before anything is sent: a token the server gave an earlier
+    /// connection ([`Event::NewToken`]) goes in the Initial packets, and
+    /// may spare the connection the limit on what the server sends before
+    /// it knows our address, or a Retry (RFC 9000, 8.1.3). A token is for
+    /// one connection: the server may take it once.
+    pub fn set_token(&mut self, token: Vec<u8>) {
+        if self.side == Initiator::Client && !self.remote_cid_set && self.retry_scid.is_none() {
+            self.token = token;
+        }
+    }
+
+    /// Server: the client's first Initial brought a token of ours that
+    /// proves its address (RFC 9000, 8.1.3), so the limit of three times
+    /// what it sent does not hold us.
+    pub fn address_validated(&mut self) {
+        if self.side == Initiator::Server {
+            self.validated = true;
+        }
+    }
+
+    /// Server: sends the client `token` in a NEW_TOKEN frame, for its
+    /// next connection.
+    pub fn send_new_token(&mut self, token: Vec<u8>) {
+        if self.side == Initiator::Server && !token.is_empty() {
+            self.new_tokens_due.push(token);
+        }
+    }
+
+    /// The group the handshake agreed its keys with, once it has.
+    #[cfg(test)]
+    pub(crate) fn key_exchange(&self) -> Option<rustls::NamedGroup> {
+        self.hs.key_exchange()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1840,13 +1892,20 @@ impl Connection {
                 reset_token,
             } => self.on_new_cid(t, seq, retire_prior_to, cid, reset_token)?,
             Frame::RetireConnectionId(seq) => self.on_retire_cid(t, seq)?,
-            Frame::NewToken(_) => {
+            Frame::NewToken(token) => {
                 if self.side == Initiator::Server {
                     return Err(TransportError::new(
                         code::PROTOCOL_VIOLATION,
                         t,
                         "NEW_TOKEN from a client",
                     ));
+                }
+                if !self.new_tokens.iter().any(|t| t == token) {
+                    if self.new_tokens.len() == NEW_TOKENS_KEPT {
+                        self.new_tokens.remove(0);
+                    }
+                    self.new_tokens.push(token.to_vec());
+                    self.events.push_back(Event::NewToken(token.to_vec()));
                 }
             }
             Frame::PathChallenge(data) => match self.rx_from {
@@ -1947,6 +2006,7 @@ impl Connection {
                     self.events.push_back(Event::Writable(id));
                 }
             }
+            Retx::NewToken(token) => self.new_tokens.retain(|t| *t != token),
             Retx::HandshakeDone
             | Retx::MaxData
             | Retx::MaxStreams(_)
@@ -1980,6 +2040,12 @@ impl Connection {
                 }
             }
             Retx::HandshakeDone => self.handshake_done_due = true,
+            Retx::NewToken(token) => {
+                // Not if another packet brought it meanwhile.
+                if self.new_tokens.contains(&token) && !self.new_tokens_due.contains(&token) {
+                    self.new_tokens_due.push(token);
+                }
+            }
             Retx::MaxData => self.flow.max_data_due = true,
             Retx::MaxStreams(Dir::Bi) => self.bidi.max_streams_due = true,
             Retx::MaxStreams(Dir::Uni) => self.uni.max_streams_due = true,
@@ -2153,7 +2219,9 @@ impl Connection {
         for token in tokens {
             if let Some(records) = self.retx.get(&token).cloned() {
                 for r in records {
-                    if !matches!(r, Retx::MtuProbe(_)) {
+                    // Not a token: the peer would have it twice if the
+                    // packet was only late. It goes again once lost.
+                    if !matches!(r, Retx::MtuProbe(_) | Retx::NewToken(_)) {
                         self.on_lost(r);
                     }
                 }
@@ -3073,6 +3141,7 @@ impl Connection {
             return false;
         }
         self.handshake_done_due
+            || !self.new_tokens_due.is_empty()
             || self.path_response.is_some()
             || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
             || self.flow.max_data_due
@@ -3217,7 +3286,7 @@ impl Connection {
                 kind,
                 self.remote_cid.len(),
                 self.local_cid.len(),
-                self.retry_token.len(),
+                self.token.len(),
                 pn_len,
             )
         };
@@ -3344,7 +3413,7 @@ impl Connection {
                 self.version,
                 &self.remote_cid,
                 &self.local_cid,
-                &self.retry_token,
+                &self.token,
                 pn,
                 pn_len,
                 payload_len,
@@ -3420,6 +3489,17 @@ impl Connection {
         if self.handshake_done_due && put(&mut w, Frame::HandshakeDone) {
             self.handshake_done_due = false;
             records.push(Retx::HandshakeDone);
+        }
+        while let Some(token) = self.new_tokens_due.last() {
+            if !put(&mut w, Frame::NewToken(token)) {
+                break;
+            }
+            if let Some(token) = self.new_tokens_due.pop() {
+                if !self.new_tokens.contains(&token) {
+                    self.new_tokens.push(token.clone());
+                }
+                records.push(Retx::NewToken(token));
+            }
         }
         if let Some(d) = self.path_response {
             if put(&mut w, Frame::PathResponse(d)) {
@@ -3938,6 +4018,173 @@ mod tests {
         std::iter::from_fn(|| c.poll_event()).collect()
     }
 
+    /// A client and what it sends first, undelivered, and a server for it.
+    fn unstarted(
+        sc: Arc<rustls::ServerConfig>,
+        cc: Arc<rustls::ClientConfig>,
+    ) -> (Pair, Vec<Vec<u8>>) {
+        let now = Instant::now();
+        let config = Config::default();
+        let mut client = Connection::connect(
+            cc,
+            config.clone(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let mut flight = Vec::new();
+        while let Some(n) = client.poll_transmit(now, &mut buf) {
+            flight.push(buf[..n].to_vec());
+        }
+        let h = packet::parse(&flight[0], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let server = Connection::accept(sc, config, cid(2), dcid, scid, now).unwrap();
+        let pair = Pair {
+            client,
+            server,
+            now,
+            sent: [flight.len(), 0],
+            largest: flight.iter().map(Vec::len).max().unwrap(),
+        };
+        (pair, flight)
+    }
+
+    /// How many times the client has to send before both ends have the
+    /// connection, on a path that loses nothing: the client's flights, each
+    /// answered by everything the server may send.
+    fn client_flights(sc: Arc<rustls::ServerConfig>, cc: Arc<rustls::ClientConfig>) -> usize {
+        let (mut p, flight) = unstarted(sc, cc);
+        for mut datagram in flight {
+            p.server.handle(p.now, &mut datagram);
+        }
+        let mut buf = vec![0; 65536];
+        let mut flights = 1;
+        while !(p.client.is_established() && p.server.is_established()) {
+            let mut answered = false;
+            while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+                p.client.handle(p.now, &mut buf[..n]);
+                answered = true;
+            }
+            let mut sent = false;
+            while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+                p.server.handle(p.now, &mut buf[..n]);
+                sent = true;
+            }
+            assert!(answered || sent, "stuck after {flights} flights");
+            flights += usize::from(sent);
+            assert!(flights < 10, "{flights} flights and no connection");
+        }
+        flights
+    }
+
+    /// With X25519MLKEM768 the ClientHello is some 1,400 bytes: two Initial
+    /// datagrams, each a full one, and the handshake agrees on the group.
+    #[test]
+    fn a_client_hello_of_two_datagrams_completes_the_handshake() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (sc, cc) = post_quantum_configs();
+        let (mut p, flight) = unstarted(sc, cc);
+        assert_eq!(flight.len(), 2, "the ClientHello's datagrams");
+        for datagram in &flight {
+            assert!(datagram.len() >= MIN_INITIAL, "{}", datagram.len());
+        }
+        let mut flight = flight.into_iter();
+        // Half a ClientHello: nothing for TLS yet, and no answer that
+        // would need one.
+        let mut first = flight.next().unwrap();
+        p.server.handle(p.now, &mut first);
+        assert!(!p.server.is_established() && !p.server.is_closed());
+        let mut second = flight.next().unwrap();
+        p.server.handle(p.now, &mut second);
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && p.server.is_established());
+        assert!(p.client.confirmed && p.server.confirmed);
+        for c in [&p.client, &p.server] {
+            assert_eq!(c.key_exchange(), Some(rustls::NamedGroup::X25519MLKEM768));
+        }
+        assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
+    }
+
+    /// The halves of a ClientHello arrive in the other order, and each a
+    /// second time.
+    #[test]
+    fn the_halves_of_a_client_hello_arrive_in_any_order_and_twice() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        let (sc, cc) = post_quantum_configs();
+        let (mut p, flight) = unstarted(sc, cc);
+        for i in [1, 1, 0, 1, 0] {
+            let mut datagram = flight[i].clone();
+            p.server.handle(p.now, &mut datagram);
+        }
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && p.server.is_established());
+        assert_eq!(
+            p.server.key_exchange(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    /// Either half of the ClientHello lost: the client's probe timeout
+    /// brings it back.
+    #[test]
+    fn a_lost_half_of_a_client_hello_comes_back() {
+        use crate::native::tls::tests::post_quantum_configs;
+
+        for lost in 0..2 {
+            let (sc, cc) = post_quantum_configs();
+            let (mut p, mut flight) = unstarted(sc, cc);
+            p.server.handle(p.now, &mut flight[1 - lost]);
+            p.run_lossy(
+                Duration::from_secs(60),
+                |_, _, _| Fate::Deliver,
+                |c, s| c.is_established() && s.is_established(),
+            );
+            assert_eq!(
+                p.server.key_exchange(),
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                "half {lost} lost"
+            );
+        }
+    }
+
+    /// The longer ClientHello costs no round trip: two flights from the
+    /// client, as with X25519. And it buys one where the server's
+    /// certificate is long: a server may send three times what it has
+    /// received before the client's address is known to be its own
+    /// (RFC 9000, section 8.1), and two datagrams allow twice as much.
+    #[test]
+    fn a_post_quantum_handshake_takes_no_more_round_trips() {
+        use crate::native::tls::tests::{configs_with, post_quantum_provider};
+
+        let classical = || Arc::new(rustls::crypto::ring::default_provider());
+        let short = ["localhost".to_string()];
+        let (sc, cc) = configs_with(classical(), &short);
+        assert_eq!(client_flights(sc, cc), 2);
+        let (sc, cc) = configs_with(post_quantum_provider(), &short);
+        assert_eq!(client_flights(sc, cc), 2);
+
+        // A certificate of some 4,500 bytes: with the rest of the server's
+        // flight, more than three times one datagram of 1,200.
+        let mut long = short.to_vec();
+        long.extend((0..100).map(|i| format!("a-long-name-of-a-host-{i:04}.example.com")));
+        let (sc, cc) = configs_with(classical(), &long);
+        assert_eq!(client_flights(sc, cc), 3, "X25519, long certificate");
+        let (sc, cc) = configs_with(post_quantum_provider(), &long);
+        assert_eq!(
+            client_flights(sc, cc),
+            2,
+            "X25519MLKEM768, long certificate"
+        );
+    }
+
     #[test]
     fn our_client_and_server_complete_a_handshake() {
         let mut p = pair(Config::default());
@@ -4247,6 +4494,83 @@ mod tests {
         assert_eq!(got, 100_000);
     }
 
+    /// A token from an earlier connection goes in the client's Initial
+    /// packets until a Retry brings another, and once the server has
+    /// answered it is too late to set one.
+    #[test]
+    fn a_token_set_before_the_first_packet_goes_in_the_initial() {
+        let (sc, cc) = configs();
+        let (mut p, _) = unstarted(sc, cc.clone());
+        // Too late: the first flight is out.
+        let mut c = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            p.now,
+        )
+        .unwrap();
+        c.set_token(b"from last time".to_vec());
+        let mut buf = vec![0; 2048];
+        let n = c.poll_transmit(p.now, &mut buf).unwrap();
+        assert_eq!(
+            packet::parse(&buf[..n], 8).unwrap().token,
+            b"from last time"
+        );
+        // A Retry's token takes its place.
+        let mut retry = [0; 256];
+        let r = packet::write_retry(&mut retry, &cid(1), &cid(9), &cid(7), b"retry").unwrap();
+        c.handle(p.now, &mut retry[..r]);
+        c.set_token(b"again".to_vec());
+        let n = c.poll_transmit(p.now, &mut buf).unwrap();
+        assert_eq!(packet::parse(&buf[..n], 8).unwrap().token, b"retry");
+        // A server has no use for one.
+        p.server.set_token(b"x".to_vec());
+        assert!(p.server.token.is_empty());
+    }
+
+    /// NEW_TOKEN frames reach the client as events, each token once, also
+    /// when the packet that carried them is lost; a client's is refused.
+    #[test]
+    fn new_tokens_reach_the_client_through_loss() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        events(&mut p.client);
+        p.server.send_new_token(b"one".to_vec());
+        p.server.send_new_token(b"two".to_vec());
+        p.server.send_new_token(Vec::new());
+        p.client.send_new_token(b"not a client's to give".to_vec());
+        assert!(p.client.new_tokens_due.is_empty());
+        let from = p.sent[1];
+        let mut got = Vec::new();
+        p.run_lossy(
+            Duration::from_secs(60),
+            // The first packet with the tokens is lost.
+            |dir, k, _| {
+                if dir == 1 && k == from {
+                    Fate::Drop
+                } else {
+                    Fate::Deliver
+                }
+            },
+            |c, _| {
+                got.extend(events(c).into_iter().filter_map(|e| match e {
+                    Event::NewToken(t) => Some(t),
+                    _ => None,
+                }));
+                got.len() >= 2
+            },
+        );
+        got.sort();
+        assert_eq!(got, [b"one".to_vec(), b"two".to_vec()]);
+        p.run(|_, _| {});
+        assert!(!events(&mut p.client)
+            .iter()
+            .any(|e| matches!(e, Event::NewToken(_))));
+        assert!(p.server.new_tokens_due.is_empty());
+    }
+
     #[test]
     fn a_retry_is_taken_once_and_only_if_it_is_right() {
         let (_, cc) = configs();
@@ -4285,10 +4609,7 @@ mod tests {
         c.handle(now, &mut retry[..r]);
         let r = packet::write_retry(&mut retry, &cid(1), &cid(5), &cid(7), b"two").unwrap();
         c.handle(now, &mut retry[..r]);
-        assert_eq!(
-            (c.retry_scid, &c.retry_token[..]),
-            (Some(cid(9)), &b"one"[..])
-        );
+        assert_eq!((c.retry_scid, &c.token[..]), (Some(cid(9)), &b"one"[..]));
         // The resent Initial carries the whole ClientHello again, padded.
         let n = c.poll_transmit(now, &mut buf).unwrap();
         assert!(n >= MIN_INITIAL);
