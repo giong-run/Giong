@@ -773,6 +773,12 @@ impl Client {
         self.conn.state.borrow().broken.is_some()
     }
 
+    /// The connection has been idle in a pool for a while: a TLS one gives
+    /// back its record keys, built again on its next statement.
+    pub(crate) fn rest(&self) {
+        self.conn.stream.idle();
+    }
+
     /// How many requests have been sent and not answered yet.
     pub fn in_flight(&self) -> usize {
         let st = self.conn.state.borrow();

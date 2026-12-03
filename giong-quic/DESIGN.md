@@ -252,6 +252,41 @@ Done on the branch:
     token or the same ID dropped, a second Retry ignored, a server
     claiming a Retry it never sent refused; quinn-proto's Retry followed
     by our client and ours by quinn-proto's client.
+  - Tokens for later connections (NEW_TOKEN, RFC 9000 8.1.3): once a
+    client's handshake is done the endpoint gives it two tokens
+    (`EndpointConfig::new_tokens`), each the time issued sealed like a
+    Retry token with the client's IP address as associated data, 36
+    bytes, good for a day. A first Initial that brings one back is from
+    a known address: no Retry under load, and no limit of three times
+    what the client sent, which saves a round trip where the server's
+    first flight is longer than that (a long certificate chain). A
+    token is taken once: `token::TokenLog`, shared by a server's
+    workers, keeps the nonces of the tokens taken in two Bloom filters
+    of 1 MiB (allocated when the first token comes back) that turn
+    after a token's lifetime or when full; what a dropped filter may
+    have held is refused by its time of issue, so a token is never
+    taken twice, and under a flood of tokens their lifetime shrinks
+    instead. A token sent again goes only once its packet is lost (not
+    on a probe), and a client reports one it sees twice once. The
+    client side keeps tokens by server name with the client
+    configuration (`ClientConfig`'s store, as for the quinn-proto
+    engine). A client that moves to another IP address gets new tokens
+    for it once the server has validated the new path (a new port alone
+    brings none). A token is taken (its one use spent) only once its
+    connection exists: a client refused, or whose connection could not
+    be made, keeps it; one used before counts as no token, so a server
+    under load answers it with a Retry.
+  - Checked: tokens by address, age, use and key, and against Retry
+    tokens; the log against a model over 400,000 random uses; a
+    returning client spared the Retry once, from its IP address only;
+    a certificate of 4.5 kB in three flights of the client without a
+    token and two with one; NEW_TOKEN frames through loss; quinn-proto's
+    client brings our token back, and our client takes quinn-proto's.
+  - The ClientHello that offers X25519MLKEM768 is two Initial datagrams.
+    Checked: the halves in either order, twice, one lost, through the
+    endpoint as one connection and after a Retry. It costs no round
+    trip, and saves the one above (two datagrams received allow twice
+    as much to be sent).
   - Version negotiation (RFC 9000, 6): `packet::write_version_negotiation`
     for the endpoint; a client that has heard nothing else from the server
     takes one for its own IDs, drops it if it lists QUIC v1, and otherwise

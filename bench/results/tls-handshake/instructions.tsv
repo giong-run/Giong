@@ -1,0 +1,13 @@
+stack	key exchange	driver	handshake	instructions per connection
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	5120767
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	3550328
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	5112005
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	3549937
+giong	X25519	io_uring	full	3839734
+giong	X25519	io_uring	resumed	2184263
+giong	X25519	epoll	full	3835491
+giong	X25519	epoll	resumed	2182509
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	4345493
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	2885438
+tokio-rustls (ring)	X25519	epoll	full	3883904
+tokio-rustls (ring)	X25519	epoll	resumed	2289260

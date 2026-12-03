@@ -103,7 +103,7 @@ cd ../giong-postgres && cargo +nightly fuzz run messages   # also: scram, sessio
 cd ../giong-mysql && cargo +nightly fuzz run rows          # also: payload, framing, session, url
 cd ../giong-redis && cargo +nightly fuzz run replies       # also: connection, url
 cd ../giong-web && cargo +nightly fuzz run request         # also: routes
-cd ../giong-tls && cargo +nightly fuzz run ktls_records    # record framing and handshake messages around kernel TLS
+cd ../giong-tls && cargo +nightly fuzz run ktls_records    # record framing and handshake messages around kernel TLS; also: records, key_shares, mlkem_reference
 cd ../giong-mcp && cargo +nightly fuzz run request         # the MCP server's checks and dispatch
 cd .. && cargo +nightly fuzz run dns_response              # also: resolv_conf (the core crate's resolver)
 ```

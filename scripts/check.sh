@@ -131,12 +131,26 @@ run_tsan() {
     # allocator_may_return_null: TSan's malloc aborts the process on a request
     # over 1 TiB instead of failing it as the system allocator does, and the
     # fs test of #296 asks for 2^60 bytes through try_reserve.
+    # compiler_builtins is left uninstrumented, as libgcc is in a C program.
+    # -Zbuild-std builds it with the rest of the standard library, and since
+    # its exported aarch64 outline atomics (`__aarch64_swp1_acq` and the like)
+    # are Rust wrappers, they get TSan's function entry hook too. The
+    # TSan runtime calls them itself while it starts, before its shadow memory
+    # exists, so every test binary on Linux arm64 died at once with SIGSEGV in
+    # __tsan::TraceSwitchPart (seen on nightly 2026-12-02; rust-lang/rust#166163).
+    # The flags apply to that one crate only (-Zprofile-rustflags); on x86_64
+    # nothing calls into it early.
+    local builtins='["-Cllvm-args=-tsan-instrument-func-entry-exit=false",
+        "-Cllvm-args=-tsan-instrument-memory-accesses=false", "-Cllvm-args=-tsan-instrument-atomics=false"]'
     for round in $(seq 1 "$ROUNDS"); do
         echo "== ThreadSanitizer: round $round/$ROUNDS"
         RUSTFLAGS="-Zsanitizer=thread --cfg giong_tsan" \
         TSAN_OPTIONS="halt_on_error=1 allocator_may_return_null=1" \
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tsan" \
-            cargo +nightly test -Zbuild-std --target "$target" --tests --quiet --workspace --all-features \
+            cargo +nightly test -Zbuild-std -Zprofile-rustflags \
+            --config "profile.dev.package.compiler_builtins.rustflags=$builtins" \
+            --config "profile.test.package.compiler_builtins.rustflags=$builtins" \
+            --target "$target" --tests --quiet --workspace --all-features \
             -- "${skip[@]}"
     done
 }

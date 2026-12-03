@@ -17,6 +17,7 @@ per connection:
 Standard library only (OpenSSL through `ssl`).
 """
 
+import os
 import socket
 import ssl
 import sys
@@ -98,7 +99,10 @@ for _ in range(N):
     else:
         get_h1(tls)
     conns.append(tls)
-time.sleep(1.0)
+# Long enough for the last connection to give back its record keys and park
+# (Server::park_idle_after, 1 s by default), and for the parked tasks' memory
+# to go back (a second after the last park).
+time.sleep(float(os.environ.get("SETTLE_SECS", "3.0")))
 after = memory()
 print(
     f"{N},{(after['RssAnon'] - before['RssAnon']) / N:.2f},"

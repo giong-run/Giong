@@ -53,9 +53,14 @@ runs:
         # at once (20261116.133.1 and .376.1 on 2026-11-23), so a job falls
         # back to the files another version saved: scripts/ci-apt.sh installs
         # them only if they fit this image, and downloads otherwise.
+        # The arm64 image may share ImageOS with the x86_64 one, and its .deb
+        # files are another architecture's: the key names any architecture
+        # but x86_64's (whose keys stay as they were).
         sum="$(printf '%s\n%s\n' "$pkgs" "$SETUP" | sha256sum | cut -c1-16)"
-        echo "prefix=apt-${ImageOS:-unknown}-$sum-" >> "$GITHUB_OUTPUT"
-        echo "key=apt-${ImageOS:-unknown}-$sum-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+        os="${ImageOS:-unknown}"
+        if [ "${RUNNER_ARCH:-X64}" != X64 ]; then os="$os-$RUNNER_ARCH"; fi
+        echo "prefix=apt-$os-$sum-" >> "$GITHUB_OUTPUT"
+        echo "key=apt-$os-$sum-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
         echo "dir=$RUNNER_TEMP/apt-cache-$sum" >> "$GITHUB_OUTPUT"
     - name: "net: restore the .deb files"
       id: restore

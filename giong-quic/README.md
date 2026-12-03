@@ -35,6 +35,8 @@ Errors are `io::Error`s carrying a giong error code (`GIONG-E3601` to `GIONG-E36
 
 The engine underneath is quinn-proto. Nothing of it appears in the API, so a native engine built for io_uring can replace it later without a change for users.
 
+The configurations giong-quic builds itself (`ServerConfig::with_single_cert`, `ClientConfig::with_roots` and the others that take certificates) offer X25519MLKEM768 first: the post-quantum key exchange of [giong-tls](https://github.com/giong-run/Giong/tree/main/giong-tls#post-quantum-key-exchange), on the same ML-KEM-768 (a copy of giong-tls' `src/pq`, checked to be identical). A ClientHello then takes two Initial packets. Peers without the group agree on X25519 in the same round trips, `GIONG_TLS_KX=classical` in the environment keeps X25519 first, and configurations given to `new` keep their own provider.
+
 Linux and macOS, like giong. Minimum Rust version 1.85, above giong's 1.80: the fixed quinn-proto needs it.
 
 ## License

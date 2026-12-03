@@ -6,7 +6,7 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v2.1** (2026-11-28): v2 with `instr` back in the fast set.
+**Current: Workflow v2.2** (2026-12-03): v2.1 with Linux arm64 in the merge queue.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -20,6 +20,26 @@ pull request in the merge queue. Before anything with code in it lands, every jo
 every repetition, ThreadSanitizer, Miri, Kani, the kernels, macOS and Windows. A version
 may move a job between the pull request and the queue; it never removes one from the
 queue. No merge on red, no test skipped or rerun to green (the one exception is below).
+
+## Workflow v2.2
+
+One job added to the merge queue: `arm64`, on GitHub's `ubuntu-24.04-arm` runners
+(4 cores, Linux 7.0 on 2026-12-03). Before it no job ran giong on Linux arm64: arm64 was a
+release build target only, and macOS arm64 runs kqueue. It runs the tests on io_uring and
+on epoll (two rounds each, with a build of their own, since `build`'s is x86_64) and
+ThreadSanitizer once on each driver, as four jobs side by side. That is giong's own
+io_uring binding, syscall layer and lock-free code under a weak memory model, where a
+missing barrier shows that x86 hides, and aarch64's ABI (an unsigned `c_char`, other struct
+layouts). Measured on its pull request: the release build takes about 14.5 minutes and a
+round of the tests about 6 on these runners, so two rounds keep the job within the queue's
+time; the x86_64 jobs keep their five. A pull request does not run it (the fast set is
+unchanged); one that wants it dispatches CI on its branch, as for macOS and Windows.
+
+Its first run found that ThreadSanitizer could not start on Linux arm64 at all: see
+`run_tsan` in `scripts/check.sh` (compiler_builtins is now left uninstrumented). One
+heavier run on the pull request (#700) found nothing else: five rounds on io_uring and
+on epoll, every fallback tier, the lost wake-up race five times, and the runtime and
+TLS soaks for ten minutes each (11.7 million connections, kernel TLS on), all green.
 
 ## Workflow v2.1
 
@@ -60,9 +80,9 @@ kept the queue at two groups.
 | The run | What runs |
 |---|---|
 | Pull request, draft or ready, that changes no file a build or test reads (`site/`, `changelog.d/`, `bench/results/`, `docs/workflow/`, prose, `.github/known-flakes.txt`) | `lint` (fmt, clippy, docs, `release.py check`) and `msrv` |
-| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, h3-interop, musl, Docker, gVisor |
+| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, h3-interop, musl, Docker, gVisor, Linux arm64 |
 | ...that is ready for review and touches macOS or Windows code | also the macOS or Windows workflow, as in v1 |
-| Merge queue, group with code; a dispatch of CI; a push to `main` no queue run tested | every job with every repetition (five rounds, four fallback tiers, three TSan runs), macOS and Windows, as in v1 |
+| Merge queue, group with code; a dispatch of CI; a push to `main` no queue run tested | every job with every repetition (five rounds, four fallback tiers, three TSan runs), macOS and Windows, as in v1; Linux arm64 since v2.2 |
 | Merge queue, group with only docs | `lint` and `msrv` |
 
 **Platform code** (`ci-scope.py --platform`): the platform layer (`src/sys/`, the kqueue
@@ -176,6 +196,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v2.2** (2026-12-03): `arm64` in the merge queue: the tests on io_uring and on epoll
+  and ThreadSanitizer on Linux arm64 (`ubuntu-24.04-arm`).
 - **v2.1** (2026-11-28): `instr` runs on every pull request again (v2 measured: 3 of 7
   queue ejections were `instr`). v2 measured: ready to merged 201 to 62 minutes (median),
   queue 162 to 39, runner time on pull requests 5.9 to 1.9 hours each.

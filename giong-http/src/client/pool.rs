@@ -188,12 +188,20 @@ pub(crate) fn put_back(pool: &Shared, conn: Conn, idle_timeout: Duration) {
     p.idle.push(conn);
 }
 
-/// Closes the connections that have been idle for `idle_timeout`. Returns
-/// whether the origin is left with no connection and nobody waiting.
-pub(crate) fn sweep(pool: &Shared, idle_timeout: Duration) -> bool {
+/// Closes the connections that have been idle for `idle_timeout`, and lets
+/// those idle for `rest_after` give back their TLS record keys (see
+/// `Conn::rest`). Returns whether the origin is left with no connection and
+/// nobody waiting.
+pub(crate) fn sweep(pool: &Shared, idle_timeout: Duration, rest_after: Duration) -> bool {
     let mut p = pool.borrow_mut();
     let before = p.idle.len();
-    p.idle.retain(|c| idle_for(c.idle_since) < idle_timeout);
+    p.idle.retain(|c| {
+        let idle = idle_for(c.idle_since);
+        if idle >= rest_after && idle < idle_timeout {
+            c.rest();
+        }
+        idle < idle_timeout
+    });
     p.open -= before - p.idle.len();
     p.open == 0 && p.waiters.is_empty()
 }

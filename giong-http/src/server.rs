@@ -25,7 +25,7 @@ use crate::budget::{self, Charge, FREE};
 use crate::chunked::{Decoder, Progress};
 use crate::h2::PREFACE;
 use crate::heap::HeapFuture;
-use crate::park::{Parking, Reserved, Revive};
+use crate::park::{AnyParking, Parkable, Parking, Reserved, Revive};
 use crate::parse::{find_head_end, parse_head, Head};
 use crate::request::{BodyBytes, Request};
 use crate::response::{Body, Response};
@@ -693,24 +693,26 @@ impl Server {
         self
     }
 
-    /// How long a plain HTTP/1.1 keep-alive connection of
-    /// [`serve`](Self::serve) waits for its next request before it is
-    /// parked (default: 1 s).
+    /// How long an HTTP/1.1 keep-alive connection of [`serve`](Self::serve)
+    /// or [`serve_tls`](Self::serve_tls) waits for its next request before
+    /// it is parked (default: 1 s).
     ///
-    /// A parked connection gives up its task: only its socket, still
-    /// watched for the next request, and its place under
+    /// A parked connection gives up its task: only its socket (with its TLS
+    /// session), still watched for the next request, and its place under
     /// [`max_connections`](Self::max_connections) are kept: about 190 bytes
-    /// of resident memory per idle connection instead of 1.2 KiB. When the client sends its next request (or
-    /// closes), a new task serves the connection as the old one would have.
-    /// The idle timeout is unchanged. A connection that receives a request
-    /// at least once per `park_idle_after` never parks, so busy connections
-    /// pay nothing for it; a parked one pays for a task spawn when it wakes
-    /// up. Zero, or a value of at least [`idle_timeout`](Self::idle_timeout),
-    /// turns parking off, as does an idle timeout of 24 days or more. TLS,
-    /// HTTP/2 and Unix socket connections are not parked; a connection of
-    /// [`serve_tls`](Self::serve_tls), HTTP/1.1 or HTTP/2 with no stream
-    /// open, gives back its TLS record keys instead (about 1.1 KiB, built
-    /// again for its next request).
+    /// of resident memory per idle plain connection instead of 1.2 KiB, and
+    /// 1.9 KiB per idle HTTPS one instead of 3.0 KiB (a TLS
+    /// connection also gives back its record keys, built again for its next
+    /// request). When the client sends its next request (or closes), a new
+    /// task serves the connection as the old one would have. The idle
+    /// timeout is unchanged. A connection that receives a request at least
+    /// once per `park_idle_after` never parks, so busy connections pay
+    /// nothing for it; a parked one pays for a task spawn when it wakes up.
+    /// Zero, or a value of at least [`idle_timeout`](Self::idle_timeout),
+    /// turns parking off, as does an idle timeout of 24 days or more. HTTP/2
+    /// and Unix socket connections are not parked; an HTTP/2 connection of
+    /// `serve_tls` with no stream open gives back its TLS record keys
+    /// instead (about 1.1 KiB).
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
         self
@@ -1111,7 +1113,7 @@ impl Server {
         };
         let first = self.first_request_timeout;
         let accept = || listener.accept();
-        let revive: Option<Revive> = parks.then(|| {
+        let revive: Option<Revive<TcpStream>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
             Box::new(move |stream: TcpStream, slot: Slot| {
                 drop(giong::spawn(
@@ -1119,7 +1121,7 @@ impl Server {
                         .revived()
                         .serve(handler.clone()),
                 ));
-            }) as Revive
+            }) as Revive<TcpStream>
         });
         self.accept_loop(
             accept,
@@ -1171,7 +1173,7 @@ impl Server {
                 ));
             },
             refuse,
-            None,
+            None::<Revive<TcpStream>>,
         )
         .await;
     }
@@ -1204,8 +1206,12 @@ impl Server {
     ) {
         let handler = Rc::new(handler);
         // Idle connections give back their record keys after
-        // `park_idle_after` (see `Conn::idle_mode`, and the HTTP/2 loop).
+        // `park_idle_after` (see `Conn::idle_mode`, and the HTTP/2 loop), and
+        // HTTP/1.1 ones park, as those of `serve` do.
         let rests = !self.park_idle_after.is_zero() && self.park_idle_after < self.cfg.idle_timeout;
+        let parks = rests
+            && cfg!(target_pointer_width = "64")
+            && self.cfg.idle_timeout < crate::park::LONGEST_IDLE;
         let cfg = if rests {
             shared_config(&Config {
                 park_after: self.park_idle_after,
@@ -1223,6 +1229,16 @@ impl Server {
         };
         let first = self.first_request_timeout;
         let accept = || listener.accept();
+        let revive: Option<Revive<giong_tls::TlsStream>> = parks.then(|| {
+            let (cfg, handler) = (cfg.clone(), handler.clone());
+            Box::new(move |stream: giong_tls::TlsStream, slot: Slot| {
+                drop(giong::spawn(
+                    Conn::new(stream, cfg.clone(), Some(slot))
+                        .revived()
+                        .serve(handler.clone()),
+                ));
+            }) as Revive<giong_tls::TlsStream>
+        });
         self.accept_loop(
             accept,
             fd_of,
@@ -1277,7 +1293,7 @@ impl Server {
             // Nothing can be said before the handshake, which is what
             // costs memory: just close.
             |stream, _| drop(stream),
-            None,
+            revive,
         )
         .await;
     }
@@ -1375,7 +1391,7 @@ impl Server {
             },
             // Memory is low: H3_EXCESSIVE_LOAD (RFC 9114, section 8.1).
             |conn: giong_quic::Connection, _| conn.close(0x107, b""),
-            None,
+            None::<Revive<TcpStream>>,
         )
         .await;
     }
@@ -1386,14 +1402,14 @@ impl Server {
     /// (`min_free_memory`) or when its client's address has
     /// `max_connections_per_ip` open (`peer_ip` gives the address, and is
     /// only called with that limit on).
-    async fn accept_loop<S, A>(
+    async fn accept_loop<S, A, P: Parkable>(
         &self,
         accept: impl Fn() -> A,
         fd: impl Fn(&S) -> i32,
         peer_ip: impl Fn(&S) -> Option<IpAddr>,
         spawn: impl Fn(S, Slot),
         refuse: impl Fn(S, &'static [u8]),
-        revive: Option<Revive>,
+        revive: Option<Revive<P>>,
     ) where
         A: Future<Output = io::Result<S>>,
     {
@@ -1423,7 +1439,9 @@ impl Server {
             }
         };
         let mut slots = Slots::new(self.cfg.max_connections, max_per_ip);
-        slots.parking = revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive));
+        slots.parking = revive.map(|revive| -> Rc<dyn AnyParking> {
+            Parking::start(self.cfg.shutdown_linger, revive)
+        });
         let slots = Rc::new(slots);
         // The client's address, only for `max_connections_per_ip`.
         let ip_of = |stream: &S| {
@@ -1533,7 +1551,7 @@ struct Slots {
     per_ip: Option<PerIp>,
     /// Where idle connections park (`Server::park_idle_after`), for an
     /// accept loop whose connections may.
-    parking: Option<Rc<Parking>>,
+    parking: Option<Rc<dyn AnyParking>>,
 }
 
 /// The counts behind `Server::max_connections_per_ip`, in [`Slots`].
@@ -1813,7 +1831,7 @@ impl Drop for Slots {
 impl Slot {
     /// Where the connection parks when it has been idle for a while, if it
     /// may.
-    pub(crate) fn parking(&self) -> Option<&Rc<Parking>> {
+    pub(crate) fn parking(&self) -> Option<&Rc<dyn AnyParking>> {
         self.slots.parking.as_ref()
     }
 
@@ -2233,6 +2251,40 @@ pub(crate) fn is_tls<T: 'static>() -> bool {
 #[allow(clippy::extra_unused_type_parameters)] // the same signature as with `tls`
 pub(crate) fn is_tls<T: 'static>() -> bool {
     false
+}
+
+/// The park time of `Conn::recv_until` has come (`mode` is `Idle::Rest` or
+/// `Idle::Park`): the stream is told it is idle, the wait goes on to the
+/// idle timeout, and a connection that may park polls its receive once more
+/// with the waker of an entry reserved in its slot's `Parking`, ending the
+/// wait (`Waited::Park`) unless that receives something. Out of line, so
+/// that the request path keeps no room for it.
+#[cold]
+#[inline(never)]
+fn went_idle<T: Transport, F: Future<Output = io::Result<T::Chunk>>>(
+    mode: &mut Idle,
+    deadline: &mut Instant,
+    cfg: &Config,
+    stream: &T,
+    slot: &Option<Slot>,
+    recv: Pin<&mut F>,
+) -> Option<Waited<T::Chunk>> {
+    let parks = *mode == Idle::Park;
+    *mode = Idle::Wait;
+    *deadline += cfg.idle_timeout - cfg.park_after;
+    // A TLS stream gives back its record keys, parked or not (nothing for a
+    // TCP one).
+    stream.idle();
+    let parking = slot.as_ref().and_then(Slot::parking).filter(|_| parks)?;
+    let (reserved, waker) = parking.reserve(*deadline);
+    let mut cx = Context::from_waker(&waker);
+    Some(match recv.poll(&mut cx) {
+        Poll::Ready(received) => {
+            parking.unreserve(reserved);
+            Waited::Received(received)
+        }
+        Poll::Pending => Waited::Park(reserved),
+    })
 }
 
 /// How [`Conn::recv_until`] ended.
@@ -2670,19 +2722,32 @@ impl<T: Transport> Conn<T> {
         };
         let parking = slot.parking().expect("parks only with a Parking").clone();
         slot.stay_idle();
+        // The `Parking` of `serve` holds TCP streams, that of `serve_tls` TLS
+        // ones: the connection's stream is one of them.
+        let any = parking.clone().into_any();
         let mut stream = Some(stream);
-        let tcp = (&mut stream as &mut dyn std::any::Any)
-            .downcast_mut::<Option<TcpStream>>()
-            .and_then(Option::take);
-        match tcp {
-            Some(tcp) => {
-                tcp.recv_idle();
-                parking.park(reserved, tcp, slot);
+        let held: &mut dyn std::any::Any = &mut stream;
+        if let (Some(p), Some(tcp)) = (
+            any.downcast_ref::<Parking<TcpStream>>(),
+            held.downcast_mut::<Option<TcpStream>>(),
+        ) {
+            if let Some(tcp) = tcp.take() {
+                p.park(reserved, tcp, slot);
+                return;
             }
-            // Not reached: only `serve`'s connections, over TCP, have a
-            // `Parking` (see `parks`).
-            None => parking.unreserve(reserved),
         }
+        #[cfg(feature = "tls")]
+        if let (Some(p), Some(tls)) = (
+            any.downcast_ref::<Parking<giong_tls::TlsStream>>(),
+            held.downcast_mut::<Option<giong_tls::TlsStream>>(),
+        ) {
+            if let Some(tls) = tls.take() {
+                p.park(reserved, tls, slot);
+                return;
+            }
+        }
+        // Not reached: a `Parking` holds the streams of its accept loop.
+        parking.unreserve(reserved);
     }
 
     /// Goes on with a WebSocket in a task of its own, sized for it rather
@@ -3585,7 +3650,14 @@ impl<T: Transport> Conn<T> {
                 Idle::Wait
             }
         } else if is_tls::<T>() {
-            Idle::Rest
+            // A TLS connection parks too, its keys given back first; without
+            // a `Parking` (see `Server::serve_tls`) the wait goes on, as with
+            // `Idle::Rest`.
+            if self.traces.0 == 0 {
+                Idle::Park
+            } else {
+                Idle::Rest
+            }
         } else {
             Idle::Wait
         }
@@ -3638,24 +3710,16 @@ impl<T: Transport> Conn<T> {
                     };
                     match rang {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Rang::Deadline) if mode == Idle::Rest => {
-                            mode = Idle::Wait;
-                            deadline += cfg.idle_timeout - cfg.park_after;
-                            stream.idle();
-                        }
-                        Poll::Ready(Rang::Deadline) if mode == Idle::Park => {
-                            mode = Idle::Wait;
-                            deadline += cfg.idle_timeout - cfg.park_after;
-                            if let Some(parking) = slot.as_ref().and_then(Slot::parking) {
-                                let (reserved, waker) = parking.reserve(deadline);
-                                let mut cx = Context::from_waker(&waker);
-                                return Poll::Ready(match recv.as_mut().poll(&mut cx) {
-                                    Poll::Ready(received) => {
-                                        parking.unreserve(reserved);
-                                        Waited::Received(received)
-                                    }
-                                    Poll::Pending => Waited::Park(reserved),
-                                });
+                        Poll::Ready(Rang::Deadline) if mode != Idle::Wait => {
+                            if let Some(waited) = went_idle(
+                                &mut mode,
+                                &mut deadline,
+                                cfg,
+                                stream,
+                                slot,
+                                recv.as_mut(),
+                            ) {
+                                return Poll::Ready(waited);
                             }
                         }
                         Poll::Ready(Rang::Deadline) => return Poll::Ready(Waited::TimedOut),

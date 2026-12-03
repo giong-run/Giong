@@ -4,13 +4,31 @@
 //! it was issued, sealed with AES-256-GCM under a key only the server
 //! knows, with the client's address as associated data, so a token works
 //! only from the address it was sent to and only for a while.
+//!
+//! And the tokens a server hands out in NEW_TOKEN frames for a client's
+//! next connection (RFC 9000, 8.1.3): the time of issue, sealed the same
+//! way with the client's IP address (not its port, which the next
+//! connection changes) as associated data. Such a token stays good for
+//! much longer than a Retry token, so a [`TokenLog`] sees to it that each
+//! is taken once.
+
+use std::sync::Mutex;
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use super::cid::{self, ConnectionId};
 
-/// Seals and opens Retry tokens.
+/// How long a NEW_TOKEN token is on the wire: nonce, time of issue, tag.
+/// No Retry token is this short (its sealed part also holds a connection
+/// ID of 8 bytes or more), which is how a server tells them apart; the
+/// associated data keeps one from ever opening as the other.
+pub const ADDRESS_TOKEN: usize = NONCE_LEN + 8 + 16;
+
+/// Leads the associated data of a NEW_TOKEN token.
+const ADDRESS_LABEL: &[u8] = b"giong quic new_token";
+
+/// Seals and opens Retry tokens and NEW_TOKEN tokens.
 pub struct TokenKey {
     key: LessSafeKey,
     rng: SystemRandom,
@@ -91,6 +109,232 @@ impl TokenKey {
         }
         ConnectionId::new(&plain[9..])
     }
+
+    /// A token for the next connection of the client at `ip` (the bytes of
+    /// its IP address), issued at `now`: [`ADDRESS_TOKEN`] bytes, with
+    /// nothing in them an observer could tie to the connection they were
+    /// sent on (RFC 9000, 8.1.3). `nonce` is twelve random bytes, new for
+    /// each token: it makes the token unlike any other, and the
+    /// [`TokenLog`] counts on its bits being random.
+    pub fn address_token(&self, nonce: [u8; NONCE_LEN], ip: &[u8], now: u64) -> Vec<u8> {
+        let mut body = now.to_be_bytes().to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from([ADDRESS_LABEL, ip].concat()),
+                &mut body,
+            )
+            .expect("a short token");
+        let mut token = Vec::with_capacity(ADDRESS_TOKEN);
+        token.extend_from_slice(&nonce);
+        token.extend_from_slice(&body);
+        token
+    }
+
+    /// Whether `token` is one [`TokenKey::address_token`] made for `ip` no
+    /// more than `lifetime` seconds before `now`, and `log` sees it for
+    /// the first time.
+    pub fn validate_address(
+        &self,
+        token: &[u8],
+        ip: &[u8],
+        now: u64,
+        lifetime: u64,
+        log: &TokenLog,
+    ) -> bool {
+        self.open_address(token, ip, now, lifetime)
+            .is_some_and(|t| log.take(&t, now, lifetime))
+    }
+
+    /// `token` if it is one [`TokenKey::address_token`] made for `ip` no
+    /// more than `lifetime` seconds before `now`, whether used or not:
+    /// [`TokenLog::take`] says that, once the server knows it will use it.
+    pub fn open_address(
+        &self,
+        token: &[u8],
+        ip: &[u8],
+        now: u64,
+        lifetime: u64,
+    ) -> Option<AddressToken> {
+        if token.len() != ADDRESS_TOKEN {
+            return None;
+        }
+        let id: [u8; NONCE_LEN] = token[..NONCE_LEN].try_into().expect("twelve bytes");
+        let mut body = [0; 8 + 16];
+        body.copy_from_slice(&token[NONCE_LEN..]);
+        let plain = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(id),
+                Aad::from([ADDRESS_LABEL, ip].concat()),
+                &mut body,
+            )
+            .ok()?;
+        let issued = u64::from_be_bytes(plain[..8].try_into().expect("eight bytes"));
+        if issued > now || now - issued > lifetime {
+            return None;
+        }
+        Some(AddressToken { id, issued })
+    }
+}
+
+/// An address token that opened: its nonce and when it was issued.
+#[derive(Clone, Copy, Debug)]
+pub struct AddressToken {
+    id: [u8; NONCE_LEN],
+    issued: u64,
+}
+
+/// The NEW_TOKEN tokens a server took, so that none is taken twice: a
+/// token replayed from a forged address would have the server send its
+/// whole first flight there, past the limit of three times what it
+/// received (RFC 9000, 8.1.4). Shared by the endpoints that share the
+/// [`TokenKey`].
+///
+/// Two Bloom filters, one for the tokens taken lately and one for those
+/// before; the older one is dropped when the newer has stood for a
+/// token's lifetime, or is full. A token is looked up by its nonce, which
+/// is 96 random bits of the server's own choosing (nobody else can make a
+/// token that opens), so the nonce's three words are the filter's three
+/// hashes. Where the filters err, a token that was not used is refused,
+/// and the client's address is validated the usual way; a token that was
+/// used is never taken again: tokens issued before the dropped filter's
+/// time are refused too, so under a flood of tokens their lifetime
+/// shrinks to what the filters hold.
+pub struct TokenLog {
+    log: Mutex<Log>,
+}
+
+struct Log {
+    /// Tokens taken since `recent_since`, and how many.
+    recent: Vec<u64>,
+    taken: usize,
+    /// Those taken before.
+    older: Vec<u64>,
+    recent_since: Option<u64>,
+    /// Tokens issued before this were perhaps taken and forgotten.
+    not_before: u64,
+    /// The latest time any caller gave: the log's own clock never runs
+    /// back, whatever order the workers' calls come in.
+    latest: u64,
+    /// Bits per filter (a power of two).
+    bits: usize,
+}
+
+impl std::fmt::Debug for TokenLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenLog")
+    }
+}
+
+impl Default for TokenLog {
+    /// Two filters of 1 MiB each, allocated when the first token comes
+    /// back: 524,288 tokens per filter.
+    fn default() -> TokenLog {
+        TokenLog::new(1 << 23)
+    }
+}
+
+/// Bits of a filter per token it takes before it counts as full: with
+/// three bits set per token, a full filter refuses one unused token in
+/// 200, two full filters one in 100.
+const BITS_PER_TOKEN: usize = 16;
+
+impl TokenLog {
+    /// A log whose filters have `bits` bits each (rounded up to a power of
+    /// two, 1,024 at least).
+    pub fn new(bits: usize) -> TokenLog {
+        TokenLog {
+            log: Mutex::new(Log {
+                recent: Vec::new(),
+                taken: 0,
+                older: Vec::new(),
+                recent_since: None,
+                not_before: 0,
+                latest: 0,
+                bits: bits.max(1024).next_power_of_two(),
+            }),
+        }
+    }
+
+    /// Tokens taken since the filters last turned.
+    #[cfg(test)]
+    pub(crate) fn taken(&self) -> usize {
+        self.log.lock().unwrap().taken
+    }
+
+    /// Whether `token` is taken here for the first time; it is taken now.
+    pub fn take(&self, token: &AddressToken, now: u64, lifetime: u64) -> bool {
+        self.first_use(&token.id, token.issued, now, lifetime)
+    }
+
+    fn first_use(&self, id: &[u8; NONCE_LEN], issued: u64, now: u64, lifetime: u64) -> bool {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        // Two workers' clocks, read before either had the lock, may come
+        // in the wrong order; what follows counts on a token taken before
+        // a turn having been issued no later than the turn.
+        let now = now.max(log.latest);
+        log.latest = now;
+        let since = *log.recent_since.get_or_insert(now);
+        if now.saturating_sub(since) >= lifetime.max(1) {
+            log.turn(now);
+        }
+        if issued < log.not_before || log.holds(id) {
+            return false;
+        }
+        if log.taken >= log.bits / BITS_PER_TOKEN {
+            log.turn(now);
+            if issued < log.not_before {
+                return false;
+            }
+        }
+        log.put(id);
+        true
+    }
+}
+
+impl Log {
+    fn places(&self, id: &[u8; NONCE_LEN]) -> [(usize, u64); 3] {
+        let mut at = [(0, 0); 3];
+        for (place, word) in at.iter_mut().zip(id.chunks_exact(4)) {
+            let bit =
+                u32::from_le_bytes(word.try_into().expect("four bytes")) as usize & (self.bits - 1);
+            *place = (bit / 64, 1 << (bit % 64));
+        }
+        at
+    }
+
+    fn holds(&self, id: &[u8; NONCE_LEN]) -> bool {
+        let at = self.places(id);
+        [&self.recent, &self.older]
+            .iter()
+            .any(|f| !f.is_empty() && at.iter().all(|&(word, bit)| f[word] & bit != 0))
+    }
+
+    fn put(&mut self, id: &[u8; NONCE_LEN]) {
+        if self.recent.is_empty() {
+            self.recent = vec![0; self.bits / 64];
+        }
+        for (word, bit) in self.places(id) {
+            self.recent[word] |= bit;
+        }
+        self.taken += 1;
+    }
+
+    /// The older filter goes, the recent one becomes the older. What the
+    /// dropped one held was taken no later than `recent_since`, so it was
+    /// issued no later either: from now on only tokens issued after that
+    /// are taken.
+    fn turn(&mut self, now: u64) {
+        if !self.older.is_empty() {
+            self.not_before = self
+                .not_before
+                .max(self.recent_since.unwrap_or(now).saturating_add(1));
+        }
+        self.older = std::mem::take(&mut self.recent);
+        self.taken = 0;
+        self.recent_since = Some(now);
+    }
 }
 
 /// Makes the stateless reset token of each connection ID (RFC 9000,
@@ -164,10 +408,200 @@ mod tests {
     }
 
     #[test]
+    fn an_address_token_opens_for_its_ip_in_time_and_once() {
+        let key = TokenKey::random();
+        let ip = [198, 51, 100, 7];
+        let day = 86_400;
+        let fresh = || TokenLog::default();
+        let t = key.address_token(id(1), &ip, 1000);
+        assert_eq!(t.len(), ADDRESS_TOKEN);
+        assert_ne!(t, key.address_token(id(2), &ip, 1000));
+        let log = fresh();
+        assert!(key.validate_address(&t, &ip, 1000 + day, day, &log));
+        assert!(
+            !key.validate_address(&t, &ip, 1000 + day, day, &log),
+            "twice"
+        );
+        assert!(
+            !key.validate_address(&t, &ip, 1001 + day, day, &fresh()),
+            "too old"
+        );
+        assert!(
+            !key.validate_address(&t, &ip, 999, day, &fresh()),
+            "from the future"
+        );
+        assert!(!key.validate_address(&t, &[198, 51, 100, 8], 1005, day, &fresh()));
+        assert!(!TokenKey::random().validate_address(&t, &ip, 1005, day, &fresh()));
+        for n in 0..t.len() {
+            assert!(!key.validate_address(&t[..n], &ip, 1005, day, &fresh()));
+            let mut bad = t.clone();
+            bad[n] ^= 1;
+            assert!(!key.validate_address(&bad, &ip, 1005, day, &fresh()));
+        }
+        // A token that did not open was not used.
+        let log = fresh();
+        assert!(!key.validate_address(&t, &[198, 51, 100, 8], 1005, day, &log));
+        assert!(key.validate_address(&t, &ip, 1005, day, &log));
+    }
+
+    /// Neither kind of token opens as the other, whatever the lengths.
+    #[test]
+    fn retry_tokens_and_address_tokens_are_not_each_other() {
+        let key = TokenKey::random();
+        let ip = [198, 51, 100, 7];
+        let peer = [198, 51, 100, 7, 0x1f, 0x90];
+        let log = TokenLog::default();
+        let a = key.address_token(id(1), &ip, 1000);
+        for bound_to in [&ip[..], &peer[..]] {
+            assert_eq!(key.validate_retry(&a, bound_to, 1000, 10), None);
+        }
+        // The shortest Retry token a client could send back is longer.
+        let odcid = ConnectionId::new(&[7; 8]).unwrap();
+        let r = key.retry_token(&peer, &odcid, 1000);
+        assert!(r.len() > ADDRESS_TOKEN);
+        for bound_to in [&ip[..], &peer[..]] {
+            assert!(!key.validate_address(&r, bound_to, 1000, 10, &log));
+            assert!(!key.validate_address(&r[..ADDRESS_TOKEN], bound_to, 1000, 10, &log));
+        }
+    }
+
+    fn id(n: u64) -> [u8; NONCE_LEN] {
+        // Spread as random nonces are.
+        let d = ring::digest::digest(&ring::digest::SHA256, &n.to_le_bytes());
+        d.as_ref()[..NONCE_LEN].try_into().unwrap()
+    }
+
+    #[test]
+    fn the_log_forgets_only_what_it_then_refuses() {
+        // By time: after a lifetime the older filter goes, and so do the
+        // tokens old enough to have been in it.
+        let log = TokenLog::new(1024);
+        assert!(log.first_use(&id(1), 100, 100, 50));
+        assert!(!log.first_use(&id(1), 100, 100, 50));
+        assert!(log.first_use(&id(2), 120, 151, 50), "the filters turn");
+        assert!(!log.first_use(&id(1), 100, 151, 50), "still in the older");
+        assert!(log.first_use(&id(3), 190, 202, 50), "they turn again");
+        // The first token is forgotten, and refused for its age: here as a
+        // token good for longer would be.
+        assert!(!log.first_use(&id(1), 100, 202, 1000));
+        assert!(!log.first_use(&id(2), 120, 202, 1000), "in the older");
+        assert!(
+            !log.first_use(&id(4), 151, 202, 1000),
+            "issued before the turn"
+        );
+        assert!(log.first_use(&id(4), 152, 202, 1000), "issued after it");
+
+        // By number: a filter of 1,024 bits takes 64 tokens. (Tokens whose
+        // bits are all their own, so that the filters err on none here.)
+        let id = |n: u32| {
+            let mut id = [0; NONCE_LEN];
+            for (k, word) in id.chunks_exact_mut(4).enumerate() {
+                word.copy_from_slice(&(3 * n + k as u32).to_le_bytes());
+            }
+            id
+        };
+        let log = TokenLog::new(1024);
+        for n in 0..64 {
+            assert!(log.first_use(&id(n), 10, 20, 1000));
+        }
+        // The 65th turns the filters; nothing is forgotten yet.
+        assert!(log.first_use(&id(64), 10, 30, 1000));
+        for n in 0..=64 {
+            assert!(!log.first_use(&id(n), 10, 30, 1000));
+        }
+        for n in 65..128 {
+            assert!(log.first_use(&id(n), 10, 30, 1000));
+        }
+        // The next turn drops the first 64, taken up to second 30: what
+        // was issued by then is refused from now on, used or not.
+        assert!(!log.first_use(&id(1000), 30, 40, 1000));
+        assert!(!log.first_use(&id(0), 10, 40, 1000));
+        assert!(log.first_use(&id(1001), 31, 40, 1000));
+    }
+
+    /// A worker whose clock reading is a second behind another's turns
+    /// the filters: the token the other just took, issued in the second
+    /// between, is still refused once the filters forget it.
+    #[test]
+    fn the_log_keeps_its_own_time_when_the_callers_disagree() {
+        let id = |n: u32| {
+            let mut id = [0; NONCE_LEN];
+            for (k, word) in id.chunks_exact_mut(4).enumerate() {
+                word.copy_from_slice(&(3 * n + k as u32).to_le_bytes());
+            }
+            id
+        };
+        let log = TokenLog::new(1024);
+        for n in 0..63 {
+            assert!(log.first_use(&id(n), 100, 100, 1000));
+        }
+        // Issued and taken at 101, by a worker a second ahead.
+        assert!(log.first_use(&id(63), 101, 101, 1000));
+        // The other worker, still at 100, fills a filter and turns them
+        // twice.
+        for n in 64..128 {
+            assert!(log.first_use(&id(n), 100, 100, 1000));
+        }
+        assert!(!log.first_use(&id(128), 100, 100, 1000));
+        // The first filter is gone, and what it held stays refused.
+        assert!(!log.first_use(&id(63), 101, 102, 1000));
+        assert!(log.first_use(&id(200), 102, 102, 1000));
+    }
+
+    /// Whatever comes, in whatever order: no token is taken twice.
+    #[test]
+    fn the_log_never_takes_a_token_twice() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for bits in [1024, 4096] {
+            let log = TokenLog::new(bits);
+            let mut taken = std::collections::HashSet::new();
+            let (mut now, mut accepted) = (1000, 0);
+            for _ in 0..200_000 {
+                now += next(40) / 39;
+                // A worker a second behind, now and then.
+                let now = now - next(8) / 7;
+                // Tokens 0..3000, each issued at a time of its own.
+                let n = next(3000);
+                let issued = 1000 + n % 600;
+                if issued > now {
+                    continue;
+                }
+                let lifetime = [30, 300, 100_000][next(3) as usize];
+                if log.first_use(&id(n), issued, now, lifetime) {
+                    assert!(taken.insert(n), "token {n} taken twice at {now}");
+                    accepted += 1;
+                }
+            }
+            assert!(accepted > 100, "{accepted}");
+        }
+    }
+
+    #[test]
     fn reset_tokens_depend_on_the_id_and_the_key() {
         let key = ResetKey::new(&[3; 32]);
         assert_eq!(key.token(&[1; 8]), ResetKey::new(&[3; 32]).token(&[1; 8]));
         assert_ne!(key.token(&[1; 8]), key.token(&[2; 8]));
         assert_ne!(key.token(&[1; 8]), ResetKey::random().token(&[1; 8]));
+    }
+
+    #[test]
+    fn an_address_token_opens_without_being_used() {
+        let key = TokenKey::random();
+        let ip = [192, 0, 2, 1];
+        let t = key.address_token([5; NONCE_LEN], &ip, 1000);
+        let log = TokenLog::new(1 << 10);
+        // Opened as often as asked: only taking it spends its one use.
+        let a = key.open_address(&t, &ip, 1001, 60).unwrap();
+        assert!(key.open_address(&t, &ip, 1001, 60).is_some());
+        assert!(key.open_address(&t, &[192, 0, 2, 2], 1001, 60).is_none());
+        assert!(log.take(&a, 1001, 60));
+        assert!(!log.take(&a, 1001, 60));
+        assert!(!key.validate_address(&t, &ip, 1001, 60, &log));
     }
 }

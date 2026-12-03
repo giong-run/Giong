@@ -1,4 +1,6 @@
-//! Idle HTTP/1.1 connections parked out of their tasks.
+//! Idle HTTP/1.1 connections parked out of their tasks: plain TCP ones of
+//! `Server::serve` and TLS ones of `Server::serve_tls` (a TLS stream first
+//! gives back its record keys, see `giong_tls::TlsStream::idle`).
 //!
 //! A keep-alive connection waiting for its next request needs nothing but
 //! its socket, its place under `max_connections` and its idle deadline, yet
@@ -23,7 +25,10 @@
 //! A parked connection costs its entry (80 bytes: the socket, the slot, the
 //! generation and the deadline), its place in the deadline queue (12) and
 //! the driver's registration of its receive, instead of about 1.2 KiB
-//! (`bench/results/idle-park`). After a burst of connections parks, the
+//! (`bench/results/idle-park`). A TLS one's entry holds its `TlsStream`,
+//! whose session (the traffic secrets, rustls' state for key updates and
+//! the stream's buffers) stays on the heap: 1.9 KiB of resident memory per
+//! idle HTTPS connection instead of 3.0 KiB (`bench/results/tls-park`). After a burst of connections parks, the
 //! memory of their tasks goes back to the system (see
 //! `giong::release_free_memory`). A connection busier than one request per
 //! `park_idle_after` never parks, and the request path pays nothing: the
@@ -31,6 +36,7 @@
 //! instead of the idle deadline (`Config::park_after`), and parking itself
 //! is out of line.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
@@ -39,17 +45,54 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::task::{Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
-use giong::net::TcpStream;
 use giong::time::{Alarm, Rang};
 
 use crate::server::Slot;
 
-/// What a parked connection's task is rebuilt with: the socket and the
+/// What a parked connection's task is rebuilt with: the stream and the
 /// slot, given to a new connection task of the accept loop's server.
-pub(crate) type Revive = Box<dyn Fn(TcpStream, Slot)>;
+pub(crate) type Revive<S> = Box<dyn Fn(S, Slot)>;
+
+/// A stream that can park: its receive is left armed in the driver with the
+/// parked entry's waker, and what it no longer needs while parked goes.
+pub(crate) trait Parkable: 'static {
+    /// Called as the stream parks, after its receive was polled with the
+    /// entry's waker.
+    fn parked(&self);
+}
+
+impl Parkable for giong::net::TcpStream {
+    fn parked(&self) {
+        self.recv_idle();
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Parkable for giong_tls::TlsStream {
+    fn parked(&self) {
+        self.tcp().recv_idle();
+    }
+}
+
+/// What a connection's slot knows of its accept loop's [`Parking`], whatever
+/// the stream: enough to reserve an entry and wake the sweeper, and the
+/// `Parking` itself to park in.
+pub(crate) trait AnyParking {
+    fn reserve(&self, deadline: Instant) -> (Reserved, Waker);
+    fn unreserve(&self, reserved: Reserved);
+    fn wake_sweeper(&self);
+    fn into_any(self: Rc<Self>) -> Rc<dyn Any>;
+}
+
+/// What a waker reaches, whatever the stream.
+trait WakeEntry {
+    /// Entry `idx`'s full generation, if it can be read now.
+    fn generation(&self, idx: u32) -> Option<Option<u32>>;
+    fn woken(&self, idx: u32, generation: Option<u32>);
+}
 
 /// The parked connections of one accept loop on one worker.
-pub(crate) struct Parking {
+pub(crate) struct Parking<S> {
     /// Unique among the `Parking`s of the process (wrapping), so that a
     /// waker can name this one in the registry of its thread.
     id: u16,
@@ -58,8 +101,8 @@ pub(crate) struct Parking {
     linger: Duration,
     /// What deadlines in the queue count from, in milliseconds.
     epoch: Instant,
-    revive: Revive,
-    inner: RefCell<Inner>,
+    revive: Revive<S>,
+    inner: RefCell<Inner<S>>,
     /// Entries woken since the sweeper last ran, as `(index, generation)`;
     /// no generation for any connection in the entry. Apart from `inner`,
     /// so that a wake-up never finds it borrowed.
@@ -79,9 +122,8 @@ pub(crate) struct Parking {
     released: Cell<Option<Instant>>,
 }
 
-#[derive(Default)]
-struct Inner {
-    entries: Vec<Entry>,
+struct Inner<S> {
+    entries: Vec<Entry<S>>,
     /// Free entries, by index.
     free: Vec<u32>,
     /// Parked entries in the order they parked, with their idle deadlines.
@@ -102,14 +144,25 @@ struct Queued {
     deadline: u32,
 }
 
-struct Entry {
+impl<S> Default for Inner<S> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            free: Vec::new(),
+            queue: VecDeque::new(),
+            parked: 0,
+        }
+    }
+}
+
+struct Entry<S> {
     /// Bumped every time the entry is freed, so that a late wake-up or a
     /// queue entry for an earlier connection does not reach a later one.
     generation: u32,
     /// The connection's idle deadline, as in [`Queued`], from the time the
     /// entry is reserved.
     deadline: u32,
-    conn: Option<(TcpStream, Slot)>,
+    conn: Option<(S, Slot)>,
 }
 
 /// A place reserved in a [`Parking`] for a connection that is about to
@@ -131,13 +184,13 @@ static NEXT_ID: AtomicU16 = AtomicU16::new(0);
 
 thread_local! {
     /// The `Parking`s of this thread, for their wakers.
-    static REGISTRY: RefCell<Vec<(u16, Weak<Parking>)>> = const { RefCell::new(Vec::new()) };
+    static REGISTRY: RefCell<Vec<(u16, Weak<dyn WakeEntry>)>> = const { RefCell::new(Vec::new()) };
 }
 
-impl Parking {
+impl<S: Parkable> Parking<S> {
     /// A `Parking` for an accept loop, and its sweeper task (see the module
     /// documentation for why it starts now).
-    pub(crate) fn start(linger: Duration, revive: Revive) -> Rc<Self> {
+    pub(crate) fn start(linger: Duration, revive: Revive<S>) -> Rc<Self> {
         let parking = Rc::new(Self {
             id: unused_id(),
             linger,
@@ -155,7 +208,8 @@ impl Parking {
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
             r.retain(|(_, p)| p.strong_count() > 0);
-            r.push((parking.id, Rc::downgrade(&parking)));
+            let weak: Weak<dyn WakeEntry> = Rc::downgrade(&parking) as Weak<Self>;
+            r.push((parking.id, weak));
         });
         drop(giong::spawn(sweep(parking.clone())));
         parking
@@ -193,7 +247,8 @@ impl Parking {
 
     /// Parks a connection in the entry `reserved`, until its idle deadline
     /// at most.
-    pub(crate) fn park(&self, reserved: Reserved, stream: TcpStream, slot: Slot) {
+    pub(crate) fn park(&self, reserved: Reserved, stream: S, slot: Slot) {
+        stream.parked();
         let idx = reserved.0;
         let deadline = {
             let mut inner = self.inner.borrow_mut();
@@ -222,6 +277,7 @@ impl Parking {
             .armed
             .get()
             .map_or(true, |armed| after(armed, deadline))
+            || unreleased == 1
             || unreleased == RELEASE_MIN
         {
             self.wake_sweeper();
@@ -244,13 +300,27 @@ impl Parking {
     /// the system: once at least [`RELEASE_MIN`] have parked since the last
     /// time, when parking has paused for [`RELEASE_QUIET`] (a burst of
     /// connections going idle together is over) or [`RELEASE_WAIT`] after
-    /// the first of them, and never twice within `RELEASE_WAIT`.
+    /// the first of them; fewer, once parking has paused for `RELEASE_WAIT`
+    /// (the tail of a burst, or a quiet server's few connections); and never
+    /// twice within `RELEASE_WAIT`.
     fn release_at(&self) -> Option<Instant> {
-        if self.unreleased.get() < RELEASE_MIN {
+        let unreleased = self.unreleased.get();
+        if unreleased == 0 {
             return None;
         }
-        let quiet = self.last_park.get()? + RELEASE_QUIET;
-        let at = quiet.min(self.first_unreleased.get()? + RELEASE_WAIT);
+        // Fewer: once parking has paused for `RELEASE_WAIT`, so that the
+        // tail of a burst does not keep its tasks' memory for good.
+        let quiet = self.last_park.get()?
+            + if unreleased < RELEASE_MIN {
+                RELEASE_WAIT
+            } else {
+                RELEASE_QUIET
+            };
+        let at = if unreleased < RELEASE_MIN {
+            quiet
+        } else {
+            quiet.min(self.first_unreleased.get()? + RELEASE_WAIT)
+        };
         Some(match self.released.get() {
             Some(released) => at.max(released + RELEASE_WAIT),
             None => at,
@@ -284,7 +354,7 @@ impl Parking {
 
     /// Takes the connection out of entry `idx` if it is still the one
     /// `generation` names (any, for `None`).
-    fn take(&self, idx: u32, generation: Option<u32>) -> Option<(TcpStream, Slot)> {
+    fn take(&self, idx: u32, generation: Option<u32>) -> Option<(S, Slot)> {
         let mut inner = self.inner.borrow_mut();
         let entry = inner.entries.get_mut(idx as usize)?;
         if generation.is_some_and(|g| g != entry.generation) {
@@ -354,7 +424,36 @@ impl Parking {
     }
 }
 
-impl Drop for Parking {
+impl<S: Parkable> AnyParking for Parking<S> {
+    fn reserve(&self, deadline: Instant) -> (Reserved, Waker) {
+        Parking::reserve(self, deadline)
+    }
+
+    fn unreserve(&self, reserved: Reserved) {
+        Parking::unreserve(self, reserved);
+    }
+
+    fn wake_sweeper(&self) {
+        Parking::wake_sweeper(self);
+    }
+
+    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+        self
+    }
+}
+
+impl<S: Parkable> WakeEntry for Parking<S> {
+    fn generation(&self, idx: u32) -> Option<Option<u32>> {
+        let inner = self.inner.try_borrow().ok()?;
+        Some(inner.entries.get(idx as usize).map(|e| e.generation))
+    }
+
+    fn woken(&self, idx: u32, generation: Option<u32>) {
+        Parking::woken(self, idx, generation);
+    }
+}
+
+impl<S> Drop for Parking<S> {
     fn drop(&mut self) {
         let id = self.id;
         let _ = REGISTRY.try_with(|r| {
@@ -381,7 +480,7 @@ fn unused_id() -> u16 {
     })
 }
 
-fn free(inner: &mut Inner, idx: u32) {
+fn free<S>(inner: &mut Inner<S>, idx: u32) {
     let entry = &mut inner.entries[idx as usize];
     entry.generation = entry.generation.wrapping_add(1);
     inner.free.push(idx);
@@ -391,11 +490,11 @@ fn free(inner: &mut Inner, idx: u32) {
 /// gives the parked tasks' memory back after a burst. Ends once nothing is
 /// parked and either the runtime is shutting down or the accept loop's
 /// slots are gone (this task then holds the last reference).
-fn sweep(parking: Rc<Parking>) -> impl Future<Output = ()> {
+fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
     /// Drops the parked connections if the task is dropped before it ends
     /// (at the runtime's teardown).
-    struct Clear(Rc<Parking>);
-    impl Drop for Clear {
+    struct Clear<S: Parkable>(Rc<Parking<S>>);
+    impl<S: Parkable> Drop for Clear<S> {
         fn drop(&mut self) {
             self.0.sweeper.set(None);
             self.0.clear();
@@ -520,13 +619,8 @@ fn wake_raw(data: *const ()) {
         .ok()
         .flatten();
     if let Some(parking) = parking {
-        let full = parking
-            .inner
-            .try_borrow()
-            .ok()
-            .and_then(|inner| inner.entries.get(idx as usize).map(|e| e.generation));
-        match full {
-            Some(full) if full & 0xffff == generation => parking.woken(idx, Some(full)),
+        match parking.generation(idx) {
+            Some(Some(full)) if full & 0xffff == generation => parking.woken(idx, Some(full)),
             Some(_) => {}
             // Borrowed (never by the driver's wake-ups in practice): revive
             // whatever is in the entry, a spurious revival only costs a task.
