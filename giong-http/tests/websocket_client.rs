@@ -21,17 +21,15 @@ async fn echo(ws: WebSocket) {
     }
 }
 
-fn handler(req: Request) -> impl Future<Output = Response> {
-    async move {
-        let cfg = match req.path() {
-            "/shared" => Config::new().compression(Compression::Shared),
-            "/dedicated" => Config::new().compression(Compression::Dedicated),
-            "/proto" => Config::new().protocols(["b", "a"]),
-            "/nope" => return Response::new(403),
-            _ => Config::new(),
-        };
-        websocket::upgrade(&req, &cfg.max_message_size(4 << 20), echo)
-    }
+async fn handler(req: Request) -> Response {
+    let cfg = match req.path() {
+        "/shared" => Config::new().compression(Compression::Shared),
+        "/dedicated" => Config::new().compression(Compression::Dedicated),
+        "/proto" => Config::new().protocols(["b", "a"]),
+        "/nope" => return Response::new(403),
+        _ => Config::new(),
+    };
+    websocket::upgrade(&req, &cfg.max_message_size(4 << 20), echo)
 }
 
 fn serve() -> u16 {

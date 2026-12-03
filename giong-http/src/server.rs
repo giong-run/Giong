@@ -2637,7 +2637,7 @@ impl<T: Transport> Conn<T> {
                 Ran::Park(reserved) => conn.park(reserved),
                 #[cfg(feature = "websocket")]
                 Ran::Upgrade(upgrade, input) => {
-                    if let Some(serving) = conn.hand_over_to_websocket(upgrade, input) {
+                    if let Some(serving) = conn.hand_over_to_websocket(*upgrade, input) {
                         let _ = serving.await;
                     }
                 }
@@ -2695,7 +2695,7 @@ impl<T: Transport> Conn<T> {
     #[inline(never)]
     fn hand_over_to_websocket(
         self,
-        upgrade: Box<crate::websocket::Upgrade>,
+        upgrade: crate::websocket::Upgrade,
         input: Vec<u8>,
     ) -> Option<giong::JoinHandle<()>> {
         let Conn {

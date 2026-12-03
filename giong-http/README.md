@@ -1,6 +1,6 @@
 # giong-http
 
-A small, strict HTTP/1.1 and HTTP/2 server, and an HTTP/1.1 and HTTP/2 client, for the [giong](../README.md) runtime.
+A small, strict HTTP/1.1 and HTTP/2 server, and an HTTP/1.1 and HTTP/2 client, with WebSocket for both, for the [giong](../README.md) runtime.
 
 ```rust,no_run
 use std::time::Duration;
@@ -164,7 +164,7 @@ What a handler sees:
 - The response is written as HEADERS and DATA frames. Its headers are sent in lowercase, without those HTTP/2 forbids (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`); a streamed body (`Body::channel`) goes out as DATA frames instead of chunks.
 - A stream the client resets (`RST_STREAM`) drops its handler at once, as a dropped future: whatever it was waiting on is cancelled. A handler that answers before the request body has all arrived has its response sent, then the rest of the body is refused with `RST_STREAM(NO_ERROR)`; the connection stays open.
 - Streamed request bodies (`Handler::stream_body`), `Expect: 100-continue` and trailers (`BodyStream::trailers`, `BodySender::send_trailers`) work as over HTTP/1.1, and a handler can read the request body while it writes the response's (full duplex). Graceful shutdown sends a GOAWAY, and the streams in progress finish within the grace period.
-- Not done: server push, and priorities (the server says so with `SETTINGS_NO_RFC7540_PRIORITIES` and serves streams in turn). Extended CONNECT (WebSockets over HTTP/2) is not supported.
+- Not done: server push, and priorities (the server says so with `SETTINGS_NO_RFC7540_PRIORITIES` and serves streams in turn). Extended CONNECT (WebSocket over HTTP/2, RFC 8441) is not supported yet; WebSocket runs over HTTP/1.1 (see [WebSocket](#websocket)).
 
 ### Limits
 
@@ -266,6 +266,49 @@ async fn serve() -> std::io::Result<()> {
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
 - **Not measured yet** end to end; the QUIC layer underneath is in
   [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#quic).
+
+## WebSocket
+
+The `websocket` feature adds WebSocket (RFC 6455) to the server and, with `client`, to the client, with permessage-deflate (RFC 7692) on [`giong-flate`](../giong-flate/README.md): no third-party crate.
+
+```toml
+giong-http = { version = "1.6.9", features = ["websocket"] }
+```
+
+```rust,ignore
+use giong_http::websocket::{self, Config};
+
+async fn handler(req: Request) -> Response {
+    match req.path() {
+        "/echo" => websocket::upgrade(&req, &Config::new(), |ws| async move {
+            while let Ok(Some(msg)) = ws.recv().await {
+                if ws.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        }),
+        _ => Response::new(404),
+    }
+}
+```
+
+- `upgrade` checks the handshake (`400`, `426` or `403` with `GIONG-E1125` when it is not one) and answers `101`; the connection then runs `on_open` in a task of its own, and keeps its place under `max_connections`. `is_upgrade(&req)` tells upgrade requests from plain ones on the same path.
+- Without being asked, giong answers pings, pings a peer quiet for half of `idle_timeout` (120 s) and closes it after all of it (`GIONG-E1131`), echoes the peer's close, fails a connection that breaks the protocol with the right close code (1002, 1007, 1009, with `GIONG-E1126` to `E1128`), and sends `1001` when the runtime shuts down. A handler that panics closes its connection with `1011`.
+- Browsers: by default only pages of the same host may open a WebSocket (cross-site WebSocket hijacking); `Config::allow_origin` lists others, `any_origin` allows all.
+- Limits: messages up to `max_message_size` (1 MiB; checked at each frame's head, after decompression too), and `max_queued_bytes` (1 MiB) waiting for a slow peer, past which `queue` refuses (`GIONG-E1133`).
+- Broadcast: `Frame::text(...)` encodes a message once, and `ws.queue(&frame)` on each connection sends those same bytes (a reference count each, no copy; frames from 16 KiB go out with zero-copy sends). `queue` never waits.
+- Batching: when a client sends several messages at once, the answers to all of them leave in one write.
+- Compression: `Compression::Off` (default), `Shared` (no window kept between messages, one compressor per worker, nothing per connection) or `Dedicated` (each side keeps its window: the best ratio, about 330 KiB per connection). Clients that ask for a smaller server window (`server_max_window_bits`) get it.
+- Client: `client.websocket("wss://host/path").config(...).connect().await` over plain TCP or TLS, with the same `WebSocket` type; refusals are `GIONG-E1134` with the server's status.
+- In giong-web, the `websocket` feature re-exports this module; a route answers with `websocket::upgrade(req.http(), ...)`.
+- Not yet: WebSocket over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220).
+
+### Checked
+
+- [Autobahn TestSuite](https://github.com/crossbario/autobahn-testsuite): every case passes, server and client, with compression `Dedicated` and `Shared` (517 cases each: 514 OK, 3 informational) and `Off` (301 cases, sections 12 and 13 being compression). `giong-http/autobahn/run.sh [mode]` and `run-client.sh [mode]` run it in Docker.
+- A fuzz target for the frame parser (`fuzz/fuzz_targets/websocket.rs`), and 3,000 random frame streams in the tests, fed whole and in random pieces, compressed and not.
+
+<!--WEBSOCKET-PERF-->
 
 ## Client
 

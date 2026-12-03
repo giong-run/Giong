@@ -129,11 +129,12 @@ impl WebSocketBuilder {
         }
         match config.compression_mode() {
             Compression::Shared => req.push_str(
-                "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n",
+                "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; \
+                 client_max_window_bits\r\n",
             ),
-            Compression::Dedicated => {
-                req.push_str("Sec-WebSocket-Extensions: permessage-deflate\r\n")
-            }
+            Compression::Dedicated => req.push_str(
+                "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+            ),
             _ => {}
         }
         if !headers
@@ -237,7 +238,7 @@ impl WebSocketBuilder {
         };
         let io = match stream {
             Stream::Tcp(tcp) => websocket::Io::Tcp(tcp),
-            Stream::Tls(tls) => websocket::Io::Tls(*tls),
+            Stream::Tls(tls) => websocket::Io::Tls(tls),
         };
         let input = buf[end..].to_vec();
         Ok(websocket::open_client(

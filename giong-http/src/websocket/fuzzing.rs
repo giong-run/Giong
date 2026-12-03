@@ -89,7 +89,7 @@ pub fn check_frames(
         match s {
             Seen::Message(op, payload, compressed) => {
                 if *compressed {
-                    let mut c = Codec::new(false, false);
+                    let mut c = Codec::new(false, 15, false);
                     if let Ok(text) = c.decompress(payload, max) {
                         assert!(text.len() <= max);
                     }

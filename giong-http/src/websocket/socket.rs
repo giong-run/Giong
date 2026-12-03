@@ -30,6 +30,9 @@ pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const SEPARATE_AT: usize = 16 * 1024;
 
 /// Pieces a single write takes at most.
+/// A batch of frames up to this many bytes is copied into one buffer
+/// before it is written.
+const COALESCE_UP_TO: usize = 4096;
 const MAX_PIECES: usize = 64;
 
 /// The limits of a connection, from [`Config`](super::Config).
@@ -42,14 +45,13 @@ pub(crate) struct Settings {
 
 // ------------------------------------------------------------- transport
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
 /// A transport whose type is not one giong knows: reached through boxed
 /// futures.
 pub(crate) trait Erased {
     fn recv(&self) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + '_>>;
-    fn write_all(
-        &self,
-        buf: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = (io::Result<()>, Vec<u8>)> + '_>>;
+    fn write_all(&self, buf: Vec<u8>) -> BoxFuture<'_, (io::Result<()>, Vec<u8>)>;
     fn close_write(&self) -> Pin<Box<dyn Future<Output = ()> + '_>>;
 }
 
@@ -57,10 +59,7 @@ impl<T: Transport> Erased for T {
     fn recv(&self) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + '_>> {
         Box::pin(async move { Transport::recv(self).await.map(|c| c.to_vec()) })
     }
-    fn write_all(
-        &self,
-        buf: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = (io::Result<()>, Vec<u8>)> + '_>> {
+    fn write_all(&self, buf: Vec<u8>) -> BoxFuture<'_, (io::Result<()>, Vec<u8>)> {
         Box::pin(Transport::write_all(self, buf))
     }
     fn close_write(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
@@ -72,8 +71,10 @@ impl<T: Transport> Erased for T {
 pub(crate) enum Io {
     Tcp(TcpStream),
     Unix(UnixStream),
+    /// Boxed: a TLS stream is several times the size of the others, and
+    /// every connection's state holds an `Io`.
     #[cfg(any(feature = "tls", feature = "client"))]
-    Tls(giong_tls::TlsStream),
+    Tls(Box<giong_tls::TlsStream>),
     Other(Box<dyn Erased>),
 }
 
@@ -95,6 +96,13 @@ impl Deref for Chunk {
             Chunk::Tls(r) => r,
         }
     }
+}
+
+/// What one write sends: a single buffer, or several in one vectored
+/// write.
+pub(crate) enum Batch {
+    One(Piece),
+    Many(Vec<Piece>),
 }
 
 /// Bytes waiting to be sent: our own, or a frame shared with other
@@ -139,7 +147,7 @@ impl Io {
         }
         #[cfg(any(feature = "tls", feature = "client"))]
         if let Some(s) = any.downcast_mut::<Option<giong_tls::TlsStream>>() {
-            return Io::Tls(s.take().expect("present"));
+            return Io::Tls(Box::new(s.take().expect("present")));
         }
         Io::Other(Box::new(slot.take().expect("present")))
     }
@@ -149,30 +157,30 @@ impl Io {
             Io::Tcp(s) => s.recv().await.map(Chunk::Ring),
             Io::Unix(s) => s.recv().await.map(Chunk::Ring),
             #[cfg(any(feature = "tls", feature = "client"))]
-            Io::Tls(s) => s.recv().await.map(Chunk::Tls),
+            // Boxed, as below: a TLS receive's or write's future is
+            // several times a TCP one's, and would size every
+            // connection's waiting state.
+            Io::Tls(s) => Box::pin(s.recv()).await.map(Chunk::Tls),
             Io::Other(s) => s.recv().await.map(Chunk::Vec),
         }
     }
 
-    async fn write(&self, mut pieces: Vec<Piece>) -> io::Result<()> {
-        match self {
-            Io::Tcp(s) => {
-                if pieces.len() == 1 {
-                    s.write_all(pieces.pop().expect("one")).await.0
-                } else {
-                    s.write_all_vectored(pieces).await.0
-                }
-            }
-            Io::Unix(s) => {
-                if pieces.len() == 1 {
-                    s.write_all(pieces.pop().expect("one")).await.0
-                } else {
-                    s.write_all_vectored(pieces).await.0
-                }
-            }
+    async fn write(&self, batch: Batch) -> io::Result<()> {
+        match (self, batch) {
+            (Io::Tcp(s), Batch::One(p)) => s.write_all(p).await.0,
+            (Io::Tcp(s), Batch::Many(v)) => s.write_all_vectored(v).await.0,
+            (Io::Unix(s), Batch::One(p)) => s.write_all(p).await.0,
+            (Io::Unix(s), Batch::Many(v)) => s.write_all_vectored(v).await.0,
             #[cfg(any(feature = "tls", feature = "client"))]
-            Io::Tls(s) => s.write_all_vectored(pieces).await.0,
-            Io::Other(s) => {
+            (Io::Tls(s), Batch::One(p)) => Box::pin(s.write_all_vectored(vec![p])).await.0,
+            #[cfg(any(feature = "tls", feature = "client"))]
+            (Io::Tls(s), Batch::Many(v)) => Box::pin(s.write_all_vectored(v)).await.0,
+            (Io::Other(s), Batch::One(Piece::Owned(v))) => s.write_all(v).await.0,
+            (Io::Other(s), batch) => {
+                let pieces = match batch {
+                    Batch::One(p) => vec![p],
+                    Batch::Many(v) => v,
+                };
                 let mut all = Vec::with_capacity(pieces.iter().map(|p| p.as_ref().len()).sum());
                 for p in &pieces {
                     all.extend_from_slice(p.as_ref());
@@ -397,10 +405,8 @@ impl Parser {
                     self.op = head.opcode;
                     self.compressed = head.rsv1;
                 }
-                frame::CONTINUATION => {
-                    if self.op == 0 {
-                        return (at, Err(Fail::Sequence));
-                    }
+                frame::CONTINUATION if self.op == 0 => {
+                    return (at, Err(Fail::Sequence));
                 }
                 _ => {}
             }
@@ -517,6 +523,11 @@ impl Tx {
                 return self.push_bytes(v);
             }
         }
+        if self.queue.capacity() == 0 {
+            // Room for a burst at once (a broadcast queues frame after
+            // frame), instead of growing 4, 8, 16.
+            self.queue.reserve(8);
+        }
         self.queue.push(piece);
         self.queued += n;
         self.total += n as u64;
@@ -579,7 +590,9 @@ pub(crate) struct Inner {
     settings: Settings,
     protocol: Option<Box<str>>,
     peer: Option<SocketAddr>,
-    codec: Option<RefCell<Codec>>,
+    /// Boxed, like `peer_close`: most connections have none, and each
+    /// byte here is paid by every open connection.
+    codec: Option<Box<RefCell<Codec>>>,
     rx: RefCell<Rx>,
     tx: RefCell<Tx>,
     alarm: RefCell<Alarm>,
@@ -591,7 +604,7 @@ pub(crate) struct Inner {
     rx_done: Cell<bool>,
     /// When our close frame was queued.
     close_sent: Cell<Option<Instant>>,
-    peer_close: RefCell<Option<CloseFrame>>,
+    peer_close: RefCell<Option<Box<CloseFrame>>>,
 }
 
 impl Inner {
@@ -612,7 +625,7 @@ impl Inner {
             settings,
             protocol: protocol.map(String::into_boxed_str),
             peer,
-            codec: codec.map(RefCell::new),
+            codec: codec.map(|c| Box::new(RefCell::new(c))),
             rx: RefCell::new(Rx {
                 rest: input,
                 pos: 0,
@@ -638,7 +651,7 @@ impl Inner {
     }
 
     pub(crate) fn peer_close(&self) -> Option<CloseFrame> {
-        self.peer_close.borrow().clone()
+        self.peer_close.borrow().as_deref().cloned()
     }
 
     pub(crate) fn queued_bytes(&self) -> usize {
@@ -652,6 +665,9 @@ impl Inner {
 
     // ---- receiving
 
+    // The transport is borrowed across the wait: shared borrows only, and
+    // the one mutable borrow (`finish` dropping it) is a `try_borrow_mut`.
+    #[allow(clippy::await_holding_refcell_ref)]
     pub(crate) async fn recv(self: &Rc<Self>) -> io::Result<Option<Message>> {
         assert!(
             !self.receiving.replace(true),
@@ -872,7 +888,7 @@ impl Inner {
                     Err(fail) => return Err(self.fail(fail)),
                 };
                 let code = close.code.0;
-                *self.peer_close.borrow_mut() = Some(close);
+                *self.peer_close.borrow_mut() = Some(Box::new(close));
                 self.rx_done.set(true);
                 if self.close_sent.get().is_none() {
                     // Echo the code (none for none), then end.
@@ -995,11 +1011,9 @@ impl Inner {
             return Err(closed());
         }
         if self.server {
-            if bytes.len() >= SEPARATE_AT {
-                tx.push_piece(Piece::Shared(bytes.clone()));
-            } else {
-                tx.push_bytes(bytes);
-            }
+            // The shared bytes themselves, not a copy: one frame for
+            // thousands of connections costs a reference count each.
+            tx.push_piece(Piece::Shared(bytes.clone()));
         } else {
             // A client masks every frame: the shared bytes are re-encoded.
             let head = frame::parse_head(bytes, false, true)
@@ -1021,12 +1035,37 @@ impl Inner {
 
     pub(crate) async fn send(self: &Rc<Self>, msg: Message) -> io::Result<()> {
         let target = self.queue_message(msg)?;
+        if self.batching() {
+            return Ok(());
+        }
         self.written_up_to(target).await
     }
 
     pub(crate) async fn send_frame(self: &Rc<Self>, bytes: &Rc<[u8]>) -> io::Result<()> {
         let target = self.queue_frame(bytes)?;
+        if self.batching() {
+            return Ok(());
+        }
         self.written_up_to(target).await
+    }
+
+    /// Whether a frame just queued may go out with the next ones instead
+    /// of being written now: received bytes wait to be read, so the
+    /// handler is about to take its next message without waiting, and the
+    /// answers to a burst of messages leave in one write. A writer task
+    /// is started, which writes the queue when this task next waits, so
+    /// nothing stays queued past that. Not while the queue is over
+    /// `max_queued_bytes`: then the sender waits, as always.
+    fn batching(self: &Rc<Self>) -> bool {
+        let waiting = {
+            let rx = self.rx.borrow();
+            rx.pos < rx.rest.len()
+        };
+        if !waiting || self.tx.borrow().queued > self.settings.max_queued {
+            return false;
+        }
+        self.kick();
+        true
     }
 
     pub(crate) fn queue(self: &Rc<Self>, bytes: &Rc<[u8]>) -> io::Result<()> {
@@ -1091,7 +1130,10 @@ impl Inner {
             if !drive {
                 return Ok(());
             }
-            self.drive(Some(target)).await?;
+            // Boxed: a write's future is large, and a `send` future sits in
+            // every handler's future for as long as its connection lives,
+            // most of it waiting in `recv`.
+            Box::pin(self.drive(Some(target))).await?;
         }
     }
 
@@ -1114,6 +1156,8 @@ impl Inner {
     }
 
     /// Writes the queue (up to `target`, or all of it), as the one writer.
+    // As in `recv`: the transport's borrows across awaits are shared.
+    #[allow(clippy::await_holding_refcell_ref)]
     async fn drive(self: &Rc<Self>, target: Option<u64>) -> io::Result<()> {
         let mut guard = Driving {
             tx: &self.tx,
@@ -1141,9 +1185,27 @@ impl Inner {
                     break false;
                 }
                 let n = tx.queue.len().min(MAX_PIECES);
-                let batch: Vec<Piece> = tx.queue.drain(..n).collect();
+                let batch: Vec<Piece> = if n == tx.queue.len() {
+                    std::mem::take(&mut tx.queue)
+                } else {
+                    tx.queue.drain(..n).collect()
+                };
                 let bytes: usize = batch.iter().map(|p| p.as_ref().len()).sum();
                 tx.queued -= bytes;
+                let mut batch = batch;
+                let batch = if batch.len() == 1 {
+                    Batch::One(batch.pop().expect("one"))
+                } else if bytes <= COALESCE_UP_TO {
+                    // Small frames go out as one buffer: copying them costs
+                    // less than the vectored write's list of pieces.
+                    let mut one = Vec::with_capacity(bytes);
+                    for p in &batch {
+                        one.extend_from_slice(p.as_ref());
+                    }
+                    Batch::One(Piece::Owned(one))
+                } else {
+                    Batch::Many(batch)
+                };
                 (batch, bytes)
             };
             let res = {

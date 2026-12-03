@@ -22,7 +22,10 @@ pub(crate) const MIN_SIZE: usize = 64;
 thread_local! {
     /// The worker's compressor and decoder for connections that keep no
     /// window.
-    static SHARED_DEFLATE: RefCell<Option<Box<Deflate>>> = const { RefCell::new(None) };
+    /// Compressors by window size, `1 << (8 + i)` bytes: almost every
+    /// peer takes the full window, the last.
+    static SHARED_DEFLATE: RefCell<[Option<Box<Deflate>>; 8]> =
+        const { RefCell::new([None, None, None, None, None, None, None, None]) };
     static SHARED_INFLATE: RefCell<Option<Box<Inflate>>> = const { RefCell::new(None) };
 }
 
@@ -30,6 +33,9 @@ thread_local! {
 pub(crate) struct Codec {
     /// Ours, when we keep our window.
     deflate: Option<Box<Deflate>>,
+    /// How far back our matches may reach, as `log2` (8..=15): the
+    /// peer's decoder window.
+    window_bits: u8,
     /// The peer's, when it keeps its window.
     inflate: Option<Box<Inflate>>,
 }
@@ -43,10 +49,13 @@ pub(crate) enum InflateError {
 }
 
 impl Codec {
-    /// `ours_keeps`: we keep our window; `theirs_keeps`: the peer does.
-    pub(crate) fn new(ours_keeps: bool, theirs_keeps: bool) -> Self {
+    /// `ours_keeps`: we keep our window, whose size is `1 << window_bits`
+    /// (8..=15); `theirs_keeps`: the peer keeps its own.
+    pub(crate) fn new(ours_keeps: bool, window_bits: u8, theirs_keeps: bool) -> Self {
+        let window_bits = window_bits.clamp(8, 15);
         Self {
-            deflate: ours_keeps.then(|| Box::new(Deflate::new(LEVEL))),
+            deflate: ours_keeps.then(|| Box::new(Deflate::with_window(LEVEL, window_bits))),
+            window_bits,
             inflate: theirs_keeps.then(|| Box::new(Inflate::new())),
         }
     }
@@ -64,7 +73,9 @@ impl Codec {
             Some(d) => run(d, out),
             None => SHARED_DEFLATE.with(|s| {
                 let mut s = s.borrow_mut();
-                let d = s.get_or_insert_with(|| Box::new(Deflate::new(LEVEL)));
+                let bits = self.window_bits;
+                let d = s[usize::from(bits - 8)]
+                    .get_or_insert_with(|| Box::new(Deflate::with_window(LEVEL, bits)));
                 d.reset();
                 run(d, out);
             }),
@@ -132,10 +143,9 @@ mod tests {
 
     #[test]
     fn messages_round_trip_with_and_without_windows() {
-        for (ours, theirs) in [(false, false), (true, true), (true, false), (false, true)] {
-            let mut tx = Codec::new(ours, false);
-            let mut rx = Codec::new(false, ours);
-            let _ = theirs;
+        for (ours, bits) in [(false, 15), (true, 15), (false, 8), (true, 9)] {
+            let mut tx = Codec::new(ours, bits, false);
+            let mut rx = Codec::new(false, 15, ours);
             let messages: Vec<Vec<u8>> = (0..50)
                 .map(|i| {
                     format!("{{\"id\": {i}, \"text\": \"hello hello hello {i}\"}}")
@@ -156,8 +166,8 @@ mod tests {
 
     #[test]
     fn limits_and_garbage() {
-        let mut tx = Codec::new(false, false);
-        let mut rx = Codec::new(false, false);
+        let mut tx = Codec::new(false, 15, false);
+        let mut rx = Codec::new(false, 15, false);
         let mut wire = Vec::new();
         tx.compress(&vec![b'a'; 100_000], &mut wire);
         assert!(matches!(

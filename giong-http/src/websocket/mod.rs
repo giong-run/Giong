@@ -74,8 +74,9 @@ pub enum Compression {
     /// connection. Compresses repetitive messages (JSON with the same
     /// keys) less than [`Dedicated`](Self::Dedicated).
     Shared,
-    /// Each side keeps its 32 KiB window across messages, as the client
-    /// asks, for the best ratio on small repetitive messages. Costs a
+    /// Each side keeps its window across messages (32 KiB, or the smaller
+    /// one a client asks the server for), as the client asks, for the best
+    /// ratio on small repetitive messages. Costs a
     /// compressor (about 300 KiB) and a decoder (about 33 KiB) per
     /// connection: for a few connections, not for many.
     Dedicated,
@@ -430,6 +431,12 @@ impl WebSocket {
     /// `&[u8]`), and returns once it is written. With permessage-deflate
     /// agreed, messages from 64 bytes are compressed.
     ///
+    /// While received messages wait to be read (a client sent several at
+    /// once), it returns once the message is queued instead: the answers
+    /// to all of them leave in one write, made as soon as this task waits
+    /// for something, and a failure shows on the next call. A queue over
+    /// [`Config::max_queued_bytes`] still waits.
+    ///
     /// Not cancel safe for the task that happens to write: if its future
     /// is dropped part-way, the connection cannot send anything more
     /// (`GIONG-E1129` from then on), as a frame may have been cut.
@@ -572,21 +579,25 @@ where
 /// connection. `input` is what arrived after the upgrade request; `hold`
 /// is kept until the end (the connection's place under
 /// `max_connections`).
-pub(crate) async fn serve<T: Transport, K>(
+pub(crate) fn serve<T: Transport, K>(
     stream: T,
     peer: Option<SocketAddr>,
-    upgrade: Box<Upgrade>,
+    upgrade: Upgrade,
     input: Vec<u8>,
     hold: K,
-) {
+) -> impl Future<Output = ()> {
+    // Set up here rather than in the task, whose future then holds only
+    // what lives as long as the connection: its every byte is paid for by
+    // each open WebSocket.
     let Upgrade {
         settings,
         protocol,
         deflate,
         on_open,
         ..
-    } = *upgrade;
-    let codec = deflate.map(|d| deflate::Codec::new(d.server_takeover, d.client_takeover));
+    } = upgrade;
+    let codec =
+        deflate.map(|d| deflate::Codec::new(d.server_takeover, d.server_window, d.client_takeover));
     let inner = Rc::new(Inner::new(
         Io::from_transport(stream),
         true,
@@ -599,21 +610,25 @@ pub(crate) async fn serve<T: Transport, K>(
     let ws = WebSocket {
         inner: inner.clone(),
     };
-    let panicked = match crate::server::catching(|| on_open(ws)) {
-        Ok(mut fut) => {
-            std::future::poll_fn(
-                |cx| match crate::server::catching(|| fut.as_mut().poll(cx)) {
-                    Ok(Poll::Pending) => Poll::Pending,
-                    Ok(Poll::Ready(())) => Poll::Ready(false),
-                    Err(()) => Poll::Ready(true),
-                },
-            )
-            .await
-        }
-        Err(()) => true,
-    };
-    inner.finish(panicked).await;
-    drop(hold);
+    let started = crate::server::catching(|| on_open(ws));
+    async move {
+        let panicked = match started {
+            Ok(mut fut) => {
+                std::future::poll_fn(
+                    |cx| match crate::server::catching(|| fut.as_mut().poll(cx)) {
+                        Ok(Poll::Pending) => Poll::Pending,
+                        Ok(Poll::Ready(())) => Poll::Ready(false),
+                        Err(()) => Poll::Ready(true),
+                    },
+                )
+                .await
+            }
+            Err(()) => true,
+        };
+        // Boxed: needed once, at the end.
+        Box::pin(inner.finish(panicked)).await;
+        drop(hold);
+    }
 }
 
 /// A client's `Sec-WebSocket-Key` and the `Sec-WebSocket-Accept` the
@@ -636,7 +651,7 @@ pub(crate) fn client_key() -> (String, String) {
 pub(crate) fn client_deflate<'a>(
     values: impl Iterator<Item = &'a [u8]>,
     offered: Compression,
-) -> Result<Option<(bool, bool)>, &'static str> {
+) -> Result<Option<(bool, u8, bool)>, &'static str> {
     let exts = handshake::extensions(values);
     let Some((name, params)) = exts.first() else {
         return Ok(None);
@@ -650,13 +665,15 @@ pub(crate) fn client_deflate<'a>(
     let Some(answer) = handshake::parse_offer(params) else {
         return Err("the server's permessage-deflate parameters are not valid");
     };
-    // `client_max_window_bits` may only answer an offer that had it; giong
-    // offers none (its compressor keeps a 32 KiB window).
-    if answer.client_max_window_bits.is_some() {
-        return Err("the server limits the client's window, which was not offered");
-    }
+    // giong offers `client_max_window_bits`, so the server may limit our
+    // window, but must then say to what.
+    let window = match answer.client_max_window_bits {
+        None => 15,
+        Some(Some(bits)) => bits,
+        Some(None) => return Err("the server's client_max_window_bits has no value"),
+    };
     let ours = offered == Compression::Dedicated && !answer.client_no_context_takeover;
-    Ok(Some((ours, !answer.server_no_context_takeover)))
+    Ok(Some((ours, window, !answer.server_no_context_takeover)))
 }
 
 /// A client's WebSocket over `io`, once the handshake is done.
@@ -665,7 +682,7 @@ pub(crate) fn open_client(
     io: Io,
     config: &Config,
     protocol: Option<String>,
-    deflate: Option<(bool, bool)>,
+    deflate: Option<(bool, u8, bool)>,
     input: Vec<u8>,
 ) -> WebSocket {
     let peer = match &io {
@@ -674,7 +691,7 @@ pub(crate) fn open_client(
         Io::Tls(s) => s.tcp().peer_addr().ok(),
         _ => None,
     };
-    let codec = deflate.map(|(ours, theirs)| deflate::Codec::new(ours, theirs));
+    let codec = deflate.map(|(ours, window, theirs)| deflate::Codec::new(ours, window, theirs));
     WebSocket {
         inner: Rc::new(Inner::new(
             io,

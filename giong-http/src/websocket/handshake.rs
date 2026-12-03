@@ -27,6 +27,10 @@ pub(crate) struct Deflate {
     pub(crate) server_takeover: bool,
     /// The client keeps its window (no `client_no_context_takeover`).
     pub(crate) client_takeover: bool,
+    /// The server's matches reach back at most `1 << server_window`
+    /// bytes: 15 unless the client asked for less
+    /// (`server_max_window_bits`).
+    pub(crate) server_window: u8,
 }
 
 impl Deflate {
@@ -38,6 +42,10 @@ impl Deflate {
         }
         if !self.client_takeover {
             h.push_str("; client_no_context_takeover");
+        }
+        if self.server_window < 15 {
+            h.push_str("; server_max_window_bits=");
+            h.push_str(&self.server_window.to_string());
         }
         h
     }
@@ -277,8 +285,8 @@ pub(crate) fn extensions<'a>(
 /// The first permessage-deflate offer giong can take, as agreed under
 /// `mode`.
 ///
-/// giong-flate keeps a 32 KiB window, so an offer limiting the server's
-/// window (`server_max_window_bits` below 15) is declined. Any client
+/// An offer limiting the server's window (`server_max_window_bits`) is
+/// taken, and the compressor keeps its matches inside it. Any client
 /// window is fine: the decoder's window is 32 KiB. [`Compression::Shared`]
 /// asks both sides not to keep their windows (both
 /// `*_no_context_takeover`, which a server may add to any offer), so that
@@ -296,17 +304,17 @@ fn negotiate_deflate(req: &Request, mode: Compression) -> Option<Deflate> {
         let Some(offer) = parse_offer(&params) else {
             continue;
         };
-        if offer.server_max_window_bits.is_some_and(|b| b < 15) {
-            continue;
-        }
+        let server_window = offer.server_max_window_bits.unwrap_or(15);
         return Some(match mode {
             Compression::Shared => Deflate {
                 server_takeover: false,
                 client_takeover: false,
+                server_window,
             },
             _ => Deflate {
                 server_takeover: !offer.server_no_context_takeover,
                 client_takeover: !offer.client_no_context_takeover,
+                server_window,
             },
         });
     }
@@ -436,16 +444,16 @@ mod tests {
         );
         let d = check(&request(offer), &dedicated).unwrap().deflate.unwrap();
         assert_eq!(d.header(), "permessage-deflate");
-        // A small server window is declined; the next offer is taken.
+        // A small server window is taken, and stated in the answer.
         let two = "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=9, \
                    permessage-deflate; client_no_context_takeover\r\n";
         let d = check(&request(two), &dedicated).unwrap().deflate.unwrap();
-        assert_eq!(d.header(), "permessage-deflate; client_no_context_takeover");
-        let only_small =
-            "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=9\r\n";
+        assert_eq!(d.header(), "permessage-deflate; server_max_window_bits=9");
+        let s = check(&request(two), &shared).unwrap().deflate.unwrap();
         assert_eq!(
-            check(&request(only_small), &dedicated).unwrap().deflate,
-            None
+            s.header(),
+            "permessage-deflate; server_no_context_takeover; client_no_context_takeover; \
+             server_max_window_bits=9"
         );
         let other = "Sec-WebSocket-Extensions: x-webkit-deflate-frame\r\n";
         assert_eq!(check(&request(other), &dedicated).unwrap().deflate, None);

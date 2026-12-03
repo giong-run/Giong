@@ -5,7 +5,9 @@
 # (OK, NON-STRICT or INFORMATIONAL; UNIMPLEMENTED too with compression
 # off, where sections 12 and 13 cannot run).
 #
-#   giong-http/autobahn/run.sh [off|shared|dedicated]
+#   giong-http/autobahn/run.sh [off|shared|dedicated] [section ...]
+#
+# Sections (such as 13.3) limit the run to those; the default is all.
 #
 # Sections 12 and 13 (permessage-deflate) run one subsection per wstest
 # process: wstest keeps every frame of a run for its report, and one run of
@@ -22,11 +24,17 @@ trap 'kill $server 2>/dev/null || true' EXIT
 sleep 1
 rm -rf reports
 mkdir -p reports
-batches=('"1.*","2.*","3.*","4.*","5.*","6.*","7.*","9.*","10.*"')
-if [ "$mode" != off ]; then
-  for s in 12.1 12.2 12.3 12.4 12.5 13.1 13.2 13.3 13.4 13.5 13.6 13.7; do
-    batches+=("\"$s.*\"")
-  done
+shift || true
+if [ $# -gt 0 ]; then
+  batches=()
+  for s in "$@"; do batches+=("\"$s.*\""); done
+else
+  batches=('"1.*","2.*","3.*","4.*","5.*","6.*","7.*","9.*","10.*"')
+  if [ "$mode" != off ]; then
+    for s in 12.1 12.2 12.3 12.4 12.5 13.1 13.2 13.3 13.4 13.5 13.6 13.7; do
+      batches+=("\"$s.*\"")
+    done
+  fi
 fi
 i=0
 for cases in "${batches[@]}"; do

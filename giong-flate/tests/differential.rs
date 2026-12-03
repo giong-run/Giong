@@ -365,3 +365,172 @@ fn a_flush_with_nothing_new_is_an_empty_stored_block() {
     c.compress(b"abc", true, &mut out);
     assert_eq!(giong_flate::inflate(&out, 100).unwrap(), b"abcabcabcabc");
 }
+
+/// The farthest back any match in a raw deflate stream reaches: a small
+/// decoder of its own (after zlib's puff) so the check does not trust
+/// the decoder under test.
+fn max_distance(data: &[u8]) -> usize {
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+        bit: u32,
+    }
+    impl Bits<'_> {
+        fn get(&mut self, n: u32) -> usize {
+            let mut v = 0;
+            for i in 0..n {
+                let b = (self.data[self.pos] >> self.bit) & 1;
+                v |= usize::from(b) << i;
+                self.bit += 1;
+                if self.bit == 8 {
+                    self.bit = 0;
+                    self.pos += 1;
+                }
+            }
+            v
+        }
+    }
+    // Canonical Huffman: (count per length, symbols by code).
+    fn table(lens: &[u8]) -> (Vec<u16>, Vec<u16>) {
+        let mut count = vec![0u16; 16];
+        for &l in lens {
+            count[usize::from(l)] += 1;
+        }
+        count[0] = 0;
+        let mut offs = [0u16; 16];
+        for l in 1..15 {
+            offs[l + 1] = offs[l] + count[l];
+        }
+        let mut sym = vec![0u16; lens.len()];
+        for (s, &l) in lens.iter().enumerate() {
+            if l != 0 {
+                sym[usize::from(offs[usize::from(l)])] = s as u16;
+                offs[usize::from(l)] += 1;
+            }
+        }
+        (count, sym)
+    }
+    fn decode(b: &mut Bits, t: &(Vec<u16>, Vec<u16>)) -> usize {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for l in 1..16 {
+            code |= b.get(1) as i32;
+            let count = i32::from(t.0[l]);
+            if code - count < first {
+                return usize::from(t.1[(index + code - first) as usize]);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        panic!("bad code");
+    }
+    const LBASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEXT: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DBASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DEXT: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    let mut b = Bits {
+        data,
+        pos: 0,
+        bit: 0,
+    };
+    let mut far = 0;
+    loop {
+        let last = b.get(1);
+        match b.get(2) {
+            0 => {
+                if b.bit != 0 {
+                    b.bit = 0;
+                    b.pos += 1;
+                }
+                let len = usize::from(data[b.pos]) | usize::from(data[b.pos + 1]) << 8;
+                b.pos += 4 + len;
+            }
+            kind => {
+                let (lit, dist) = if kind == 1 {
+                    let mut l = [8u8; 288];
+                    l[144..256].fill(9);
+                    l[256..280].fill(7);
+                    (table(&l), table(&[5; 30]))
+                } else {
+                    let nlen = b.get(5) + 257;
+                    let ndist = b.get(5) + 1;
+                    let ncode = b.get(4) + 4;
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut cl = [0u8; 19];
+                    for &o in &ORDER[..ncode] {
+                        cl[o] = b.get(3) as u8;
+                    }
+                    let ct = table(&cl);
+                    let mut lens = Vec::new();
+                    while lens.len() < nlen + ndist {
+                        match decode(&mut b, &ct) {
+                            s @ 0..=15 => lens.push(s as u8),
+                            16 => {
+                                let p = *lens.last().unwrap();
+                                for _ in 0..3 + b.get(2) {
+                                    lens.push(p);
+                                }
+                            }
+                            17 => lens.extend(std::iter::repeat(0).take(3 + b.get(3))),
+                            _ => lens.extend(std::iter::repeat(0).take(11 + b.get(7))),
+                        }
+                    }
+                    (table(&lens[..nlen]), table(&lens[nlen..]))
+                };
+                loop {
+                    let s = decode(&mut b, &lit);
+                    if s == 256 {
+                        break;
+                    }
+                    if s > 256 {
+                        b.get(LEXT[s - 257]);
+                        let _ = LBASE[s - 257];
+                        let d = decode(&mut b, &dist);
+                        far = far.max(DBASE[d] + b.get(DEXT[d]));
+                    }
+                }
+            }
+        }
+        if last == 1 {
+            return far;
+        }
+    }
+}
+
+#[test]
+fn a_smaller_window_keeps_every_match_inside_it() {
+    let mut farthest = 0;
+    for data in inputs() {
+        for level in 1..=9 {
+            for bits in 8..=15u8 {
+                let mut c = Deflate::with_window(level, bits);
+                let mut out = Vec::new();
+                c.compress(&data, true, &mut out);
+                assert_eq!(
+                    giong_flate::inflate(&out, data.len()).unwrap(),
+                    data,
+                    "level {level}, bits {bits}"
+                );
+                let far = max_distance(&out);
+                assert!(far <= 1 << bits, "level {level}, bits {bits}: {far}");
+                farthest = farthest.max(far);
+            }
+        }
+    }
+    // The checker sees far matches when the window allows them.
+    assert!(farthest > 4096, "{farthest}");
+}

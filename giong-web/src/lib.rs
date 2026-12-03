@@ -95,6 +95,10 @@
 //! * `tls`: [`Server::serve_tls`], for HTTPS.
 //! * `tracing`: the `Trace` middleware, a [`tracing`](https://docs.rs/tracing)
 //!   span per request.
+//! * `websocket`: [`websocket`], giong-http's WebSocket (RFC 6455, with
+//!   permessage-deflate). A route answers an upgrade with
+//!   `websocket::upgrade(req.http(), &config, on_open)`; middleware sees
+//!   the `101` like any other response.
 
 #![warn(missing_docs)]
 
@@ -128,3 +132,27 @@ pub use next::{Middleware, Next};
 pub use req::Req;
 pub use router::{App, Router};
 pub use routes::{RouteEntry, RouteList};
+
+/// WebSocket routes: giong-http's [`websocket`](giong_http::websocket)
+/// module, re-exported (feature `websocket`).
+///
+/// ```no_run
+/// use giong_web::websocket::{self, Config};
+/// use giong_web::{Error, Req, Response, Router};
+///
+/// async fn live(req: Req) -> Result<Response, Error> {
+///     let room: String = req.param("room")?;
+///     Ok(websocket::upgrade(req.http(), &Config::new(), move |ws| async move {
+///         let _ = ws.send(format!("joined {room}")).await;
+///         while let Ok(Some(msg)) = ws.recv().await {
+///             if ws.send(msg).await.is_err() {
+///                 break;
+///             }
+///         }
+///     }))
+/// }
+///
+/// let app = Router::new().get("/live/{room}", live).build(());
+/// ```
+#[cfg(feature = "websocket")]
+pub use giong_http::websocket;
