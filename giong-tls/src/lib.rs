@@ -1461,12 +1461,14 @@ impl TlsStream {
     /// keys in the process, idle (nothing waiting to be sent or read) and
     /// open.
     ///
+    /// Not cancel safe: if the future is dropped, the connection is closed
+    /// (it was moved into the future).
+    ///
     /// Hidden from the documentation and outside the semver promise: a
     /// prototype for giong-http's connection hand-over (`unstable-handoff`).
     #[doc(hidden)]
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-    // The stream comes back whole on refusal: the caller goes on with it.
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err)] // the stream comes back whole on refusal
     pub async fn detach(self) -> Result<(std::os::fd::OwnedFd, HandoffState), (Self, io::Error)> {
         let refuse = |why: &str| io::Error::new(io::ErrorKind::WouldBlock, why.to_string());
         let ready = self.sending.get()

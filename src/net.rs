@@ -2039,6 +2039,9 @@ impl TcpStream {
     /// was, while a send of it is in flight or once the peer has ended its
     /// side.
     ///
+    /// Not cancel safe: if the future is dropped, the connection is closed
+    /// (it was moved into the future).
+    ///
     /// Hidden from the documentation and outside the semver promise: a
     /// prototype for giong-http's connection hand-over (`unstable-handoff`).
     #[doc(hidden)]
