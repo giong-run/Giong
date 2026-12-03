@@ -9,8 +9,13 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error;
 
+/// The cryptography of every configuration giong-quic builds: *ring*, with
+/// this crate's X25519MLKEM768 (a post-quantum hybrid, [`crate::pq`]) as
+/// the key exchange offered first.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(crate::pq::offered_first(
+        rustls::crypto::ring::default_provider(),
+    ))
 }
 
 fn alpn_list(protocols: &[&[u8]]) -> Vec<Vec<u8>> {

@@ -1,0 +1,24 @@
+[package]
+name = "bench-tls-handshake"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+giong = { path = "../.." }
+giong-tls = { path = "../../giong-tls" }
+rcgen = "0.13"
+# The reference: tokio-rustls with rustls as it comes (aws-lc-rs, the
+# post-quantum group preferred), and with *ring* (X25519 only).
+tokio = { version = "1", features = ["rt", "net", "io-util"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23.46", features = ["ring"] }
+
+# The same settings as the libraries' own release builds.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1
+
+[workspace]
