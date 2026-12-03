@@ -108,7 +108,7 @@ jobs:
     env:
       SUITES: >-
         --lib --test executor --test channels --test time --test shutdown
-        --test observe --test spin --test net --test udp --test cancel
+        --test observe --test spin --test net --test udp --test udp_idle --test cancel
         --test multi --test balance --test dns --test fs
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
