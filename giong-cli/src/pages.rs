@@ -1083,15 +1083,18 @@ A path that does not exist beneath the root is `NotFound`, as anywhere else, not
 "#),
     (700, r#"# GIONG-E0700: the durable journal could not be written or read
 
-Raised by giong-durable, writing or reading a workflow journal (SQLite or PostgreSQL). In code: `giong::error::Code::DurableJournal`.
+Raised by giong-durable, writing or reading a workflow journal (its own file journal, SQLite or PostgreSQL). In code: `giong::error::Code::DurableJournal`.
 
 ## What happened
 
 The journal's database refused or lost a write or a read: the database is down or unreachable, its disk is full, or the journal's table is missing.
 
+For `FileJournal`: the file could not be written or synced (a full disk, an I/O error; the journal then writes nothing more until it is opened again), the file is not a journal, another journal has it open, or the file is damaged before its last batch. That last one is a record that fails its checksum with later batches after it: those batches were written after the damaged one was acknowledged, so the journal refuses to open rather than drop acknowledged records, and leaves the file as it is.
+
 ## How to fix it
 
 - Check that the journal's database is reachable and has space; for PostgreSQL, run `PgJournal::migrate` once.
+- For a damaged journal file, restore it from a backup or a replica. To keep what can be read, copy the file and cut the copy at the damaged byte the message names; the records after it are lost.
 - The step that was being recorded may have had its effects: continue the workflow from `Durable::recover` rather than from the start, so that its recorded steps replay.
 
 [All error codes](README.md)

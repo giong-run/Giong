@@ -225,6 +225,12 @@ impl PgJournal {
 }
 
 impl Backend for Writer {
+    type Item = Entry;
+
+    fn refused(e: &Entry) -> Error {
+        Error::duplicate(e)
+    }
+
     async fn commit(&self, batch: &[Entry]) -> Result<Vec<bool>, Error> {
         let mut written_keys = Vec::with_capacity(batch.len());
         if batch.len() <= MAX_ROWS {

@@ -1,0 +1,7 @@
+journal	conc	workflows_per_s	p50_us	p99_us	commits_per_workflow	cpu_us_per_workflow
+file	1	519	1834	3863	7.000	621
+sqlite	1	510	1878	4231	7.000	671
+file	8	4329	1801	3226	0.875	83
+sqlite	8	3640	2087	4212	0.875	100
+file	64	29567	2044	4143	0.109	14
+sqlite	64	19699	3016	6772	0.109	23

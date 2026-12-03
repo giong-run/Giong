@@ -76,6 +76,12 @@ impl SqliteJournal {
 }
 
 impl Backend for Writer {
+    type Item = Entry;
+
+    fn refused(e: &Entry) -> Error {
+        Error::duplicate(e)
+    }
+
     async fn commit(&self, batch: &[Entry]) -> Result<Vec<bool>, Error> {
         let conn = self.conn.clone();
         let batch = batch.to_vec();

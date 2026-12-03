@@ -190,6 +190,87 @@ fn expected(id: u64) -> u64 {
     id * 10 + STEPS as u64
 }
 
+mod file {
+    use super::*;
+    use giong_durable::file::FileJournal;
+    use std::io::Write;
+
+    /// Records an attempt of the step keyed `key`: one line appended in one
+    /// write, which a kill of this process cannot tear or lose.
+    fn attempt(dir: &Path, key: &str) {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("attempts"))
+            .unwrap();
+        f.write_all(format!("{key}\n").as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn file_crash_child() {
+        if !child() {
+            return;
+        }
+        let dir = std::path::PathBuf::from(std::env::var("GIONG_DURABLE_CRASH_DIR").unwrap());
+        giong::block_on(async {
+            let d = Durable::new(FileJournal::open(dir.join("journal.log")).unwrap());
+            drive(&d, move |mut run| {
+                let dir = dir.clone();
+                async move {
+                    talk(&mut run).await?;
+                    let mut v: u64 = run.input::<u64>()? * 10;
+                    for s in 0..STEPS {
+                        let key = run.key();
+                        let dir = dir.clone();
+                        v = run
+                            .step(&format!("s{s}"), move || async move {
+                                attempt(&dir, &key);
+                                v + 1
+                            })
+                            .await?;
+                    }
+                    run.finish(v).await
+                }
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn file_journal_survives_random_kills() {
+        if child() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let killed = run_with_kills(
+            "file::file_crash_child",
+            &[("GIONG_DURABLE_CRASH_DIR", dir.path().display().to_string())],
+        );
+        let lines = std::fs::read_to_string(dir.path().join("attempts")).unwrap();
+        let attempts = lines.lines().count();
+        let effects: std::collections::HashSet<&str> = lines.lines().collect();
+        assert_eq!(
+            effects.len() as u64,
+            workflows() * STEPS as u64,
+            "every step ran"
+        );
+        giong::block_on(async {
+            let j = FileJournal::open(dir.path().join("journal.log")).unwrap();
+            let cut = j.cut_on_open();
+            let d = Durable::new(j);
+            assert!(d.recover().await.unwrap().is_empty());
+            for id in 0..workflows() {
+                assert_eq!(d.output::<u64>(id).await.unwrap(), Some(expected(id)));
+            }
+            eprintln!(
+                "file: {killed} kills, {} steps ran again after a kill, {cut} bytes cut on the last open",
+                attempts - effects.len()
+            );
+        });
+        assert!(killed > 0, "no kill landed: the test proved nothing");
+    }
+}
+
 #[cfg(feature = "sqlite")]
 mod sqlite {
     use super::*;
