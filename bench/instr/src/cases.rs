@@ -502,8 +502,7 @@ async fn https(m: &Meter) {
     let certs =
         giong_tls::Certificates::from_pem(cert.as_bytes(), key.key_pair.serialize_pem().as_bytes())
             .expect("the test certificate");
-    let acceptor =
-        giong_tls::TlsAcceptor::with_certificates(&certs).expect("the test certificate");
+    let acceptor = giong_tls::TlsAcceptor::with_certificates(&certs).expect("the test certificate");
     let _server =
         giong::spawn(async move { Server::new().serve_tls(listener, acceptor, json).await });
     let connector = giong_tls::TlsConnector::with_root_pem(cert.as_bytes()).expect("the test root");
@@ -620,17 +619,28 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
         .expect("start the client process");
     let mut to_child = child.stdin.take().expect("the child's stdin");
     let from_child = child.stdout.take().expect("the child's stdout");
-    // The child says "done" once every connection is open; a thread here
-    // waits for that line so the runtime is not blocked.
+    // The child says "batch" once each batch has its answers (but for
+    // `http1`, which sends no request) and "done" once every connection is
+    // open; a thread here reads those lines so the runtime is not blocked.
     let done = Arc::new(AtomicBool::new(false));
+    let batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reader = {
-        let done = done.clone();
+        let (done, batches) = (done.clone(), batches.clone());
         std::thread::spawn(move || {
-            let mut line = String::new();
-            std::io::BufReader::new(from_child)
-                .read_line(&mut line)
-                .expect("read from the client process");
-            assert_eq!(line.trim(), "done", "the client process failed");
+            let mut from_child = std::io::BufReader::new(from_child);
+            loop {
+                let mut line = String::new();
+                from_child
+                    .read_line(&mut line)
+                    .expect("read from the client process");
+                match line.trim() {
+                    "batch" => {
+                        batches.fetch_add(1, Ordering::AcqRel);
+                    }
+                    "done" => break,
+                    other => panic!("the client process failed: {other:?}"),
+                }
+            }
             done.store(true, Ordering::Release);
         })
     };
@@ -645,14 +655,21 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
     // runner is, and the driver's buffers sized by the largest such turn
     // moved the io_uring `idle-http1` heap by 24.6 or 36.9 bytes per
     // connection from one CI run to the next (#507).
+    // A connection that has had its answer was accepted too, and may have
+    // parked since (an HTTPS one, after 1 s of handshakes): its task is gone,
+    // so the task count alone could wait forever.
     let mut opened = 0;
+    let mut sent = 0;
     while opened < n {
         to_child
             .write_all(b"go\n")
             .expect("start the client process");
         to_child.flush().expect("start the client process");
         opened = (opened + IDLE_BATCH).min(n);
-        while giong::observe::worker_stats().tasks < tasks0 + opened {
+        sent += 1;
+        while giong::observe::worker_stats().tasks < tasks0 + opened
+            && (proto == Proto::Http1 || batches.load(Ordering::Acquire) < sent)
+        {
             giong::yield_now().await;
         }
     }
@@ -661,12 +678,19 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
     }
     // An idle TLS connection gives its record keys back after
     // Server::park_idle_after (1 s): wait until every connection has, or the
-    // count would depend on how long the handshakes took. The other cases
-    // measure after 200 ms. BENCH_IDLE_SETTLE_MS overrides both.
+    // count would depend on how long the handshakes took. An HTTPS one also
+    // parks then, and its task's memory goes back to the allocator at the
+    // latest a second after the last connection parked (`Parking::release_at`
+    // in giong-http): 2.5 s. The other cases measure after 200 ms.
+    // BENCH_IDLE_SETTLE_MS overrides them all.
     let settle = std::env::var("BENCH_IDLE_SETTLE_MS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(if matches!(proto, Proto::Https | Proto::H2Tls) { 1500 } else { 200 });
+        .unwrap_or(match proto {
+            Proto::Https => 2500,
+            Proto::H2Tls => 1500,
+            _ => 200,
+        });
     giong::time::sleep(Duration::from_millis(settle)).await;
     let (heap1, rss1, allocs1) = (crate::live_bytes(), crate::rss(), crate::allocations());
     let tasks1 = giong::observe::worker_stats().tasks;
@@ -729,7 +753,10 @@ pub fn idle_client(args: &[String]) {
         if i % IDLE_BATCH == 0 {
             // The parent's go-ahead for the next batch (see `idle`).
             line.clear();
-            stdin.lock().read_line(&mut line).expect("wait for the start");
+            stdin
+                .lock()
+                .read_line(&mut line)
+                .expect("wait for the start");
         }
         let mut s = std::net::TcpStream::connect(addr).expect("connect");
         match proto.as_str() {
@@ -740,6 +767,11 @@ pub fn idle_client(args: &[String]) {
             other => panic!("unknown protocol {other}"),
         }
         conns.push(s);
+        if proto != "http1" && (i + 1 == n || (i + 1) % IDLE_BATCH == 0) {
+            let mut out = std::io::stdout();
+            writeln!(out, "batch").expect("report to the parent");
+            out.flush().expect("report to the parent");
+        }
     }
     let mut out = std::io::stdout();
     writeln!(out, "done").expect("report to the parent");
@@ -805,7 +837,11 @@ fn tls_h2_request(config: std::sync::Arc<rustls::ClientConfig>, sock: &mut std::
     let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
     let mut conn = rustls::ClientConnection::new(config, name).expect("a TLS client");
     h2_request(&mut rustls::Stream::new(&mut conn, sock));
-    assert_eq!(conn.alpn_protocol(), Some(&b"h2"[..]), "the server did not pick h2");
+    assert_eq!(
+        conn.alpn_protocol(),
+        Some(&b"h2"[..]),
+        "the server did not pick h2"
+    );
 }
 
 /// A TLS handshake and one keep-alive `GET /json` over `sock`, read to the

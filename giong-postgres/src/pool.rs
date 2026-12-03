@@ -295,6 +295,19 @@ impl State {
         }
     }
 
+    /// Lets the free connections unused for `after` give back what they can
+    /// build again (a TLS connection's record keys, see `Client::rest`).
+    fn rest(&self, now: Instant, after: Duration) {
+        for m in &self.shared {
+            if m.is_free()
+                && m.client.in_flight() == 0
+                && now.saturating_duration_since(m.used) >= after
+            {
+                m.client.rest();
+            }
+        }
+    }
+
     /// Closes the shared connections that broke, and the free ones that are
     /// idle, too old, or on a standby.
     fn sweep(&mut self, now: Instant, idle_timeout: Duration) {
@@ -1041,7 +1054,11 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
         let Some(state) = state.upgrade() else { return };
         let wakers = {
             let mut st = state.borrow_mut();
-            st.sweep(Instant::now(), idle_timeout);
+            let now = Instant::now();
+            st.sweep(now, idle_timeout);
+            // Connections unused since the last round give back their TLS
+            // record keys: off the request path, and at most a period late.
+            st.rest(now, period);
             std::mem::take(&mut st.to_wake)
         };
         for w in wakers {

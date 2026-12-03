@@ -1109,10 +1109,9 @@ impl Client {
         shared.swept.set(now);
         shared.last.take();
         // A route some request still holds is kept, even when empty.
-        shared
-            .hosts
-            .borrow_mut()
-            .retain(|_, pool| !pool::sweep(pool, idle_timeout) || Rc::strong_count(pool) > 1);
+        shared.hosts.borrow_mut().retain(|_, pool| {
+            !pool::sweep(pool, idle_timeout, SWEEP_EVERY) || Rc::strong_count(pool) > 1
+        });
         // An HTTP/3 connection closes by its own idle timeout, QUIC's.
         #[cfg(feature = "http3")]
         shared

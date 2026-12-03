@@ -268,6 +268,19 @@ impl State {
         self.shared.iter().chain(&self.draining).map(|m| &m.client)
     }
 
+    /// Lets the free connections unused for `after` give back what they can
+    /// build again (a TLS connection's record keys, see `Client::rest`).
+    fn rest(&self, now: Instant, after: Duration) {
+        for m in &self.shared {
+            if m.is_free()
+                && m.client.in_flight() == 0
+                && now.saturating_duration_since(m.used) >= after
+            {
+                m.client.rest();
+            }
+        }
+    }
+
     /// Leaves out the connections that broke or whose server became a
     /// replica (they close once the commands on them are answered), and
     /// closes the free ones that are past their lifetime or, given the time,
@@ -824,7 +837,12 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
         let Some(state) = state.upgrade() else { return };
         let waiters = {
             let mut st = state.borrow_mut();
-            if st.sweep(Some(Instant::now()), idle_timeout) {
+            let now = Instant::now();
+            let room = st.sweep(Some(now), idle_timeout);
+            // Connections unused since the last round give back their TLS
+            // record keys: off the request path, and at most a period late.
+            st.rest(now, period);
+            if room {
                 // Room for a new connection.
                 std::mem::take(&mut st.waiters)
             } else {

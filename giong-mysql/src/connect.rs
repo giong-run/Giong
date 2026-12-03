@@ -193,6 +193,15 @@ impl Stream {
         };
     }
 
+    /// Gives back what a TLS connection can build again on its next record
+    /// (its expanded record keys, about 1.1 KiB): the pool's connection has
+    /// been idle a while. Nothing for other sockets.
+    pub(crate) fn idle(&self) {
+        if let Stream::Tls(s) = self {
+            s.idle();
+        }
+    }
+
     /// Whether a password may cross this connection in clear text: it is
     /// encrypted, or it never leaves the machine.
     fn is_secure(&self) -> bool {

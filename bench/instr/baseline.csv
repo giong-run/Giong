@@ -256,6 +256,15 @@
 # -217 instructions per query for postgres (-2.3% io_uring, -2.1% epoll) and
 # -227 for mysql (-1.7%, -1.6%); each committed row moved by that amount,
 # allocations unchanged.
+# The idle-https rows and the https and http1 instruction rows: idle HTTPS
+# connections park (changelog.d/perf-tls-park.md, bench/results/tls-park/), and
+# the case counts 2.5 s after the last connection, once the parked tasks' memory
+# has gone back. The heap rows equal this change's CI run and the VM (-1,172.8
+# and -1,075.8 bytes from main); the resident-set rows are the middle of CI
+# (4,583.4 and 4,362.2) and the VM (4,472.8 and 4,190.2), about 8% above main's
+# in this case of 2,000 connections. The instruction rows moved by the
+# difference measured on main 5210914 and the change, 3 rounds on a 4-vCPU cloud
+# VM: https +19.3 (io_uring) and +24.4 (epoll), http1 -4.8 and -5.4.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1011.4,1
 io_uring,spawn,allocations,0.000,1
@@ -273,7 +282,7 @@ io_uring,udp-echo,instructions,3720.4,1
 io_uring,udp-echo,allocations,1.000,1
 io_uring,file-read,instructions,190.2,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6418.6,1
+io_uring,http1,instructions,6413.8,1
 io_uring,http1,allocations,0.000,1
 io_uring,http1-browser,instructions,13958.0,1
 io_uring,http1-browser,allocations,0.000,1
@@ -283,7 +292,7 @@ io_uring,h2,instructions,24703.8,1
 io_uring,h2,allocations,13.001,1
 io_uring,h2-streams,instructions,199141.2,0.5
 io_uring,h2-streams,allocations,130.004,0.5
-io_uring,https,instructions,23554.0,1
+io_uring,https,instructions,23573.3,1
 io_uring,https,allocations,8.035,1
 io_uring,web,instructions,8917.2,1
 io_uring,web,allocations,2.000,1
@@ -299,8 +308,8 @@ io_uring,idle-http1,allocations,3.030,1
 io_uring,idle-h2,heap_bytes,2334.3,1
 io_uring,idle-h2,rss_bytes,2662.4,10
 io_uring,idle-h2,allocations,23.040,1
-io_uring,idle-https,heap_bytes,2764.4,1
-io_uring,idle-https,rss_bytes,4214.8,10
+io_uring,idle-https,heap_bytes,1591.6,1
+io_uring,idle-https,rss_bytes,4528.1,10
 io_uring,idle-https,allocations,125.580,1
 io_uring,idle-h2-tls,heap_bytes,3970.4,1
 io_uring,idle-h2-tls,rss_bytes,5330.0,10
@@ -321,7 +330,7 @@ epoll,udp-echo,instructions,4440.6,1
 epoll,udp-echo,allocations,1.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
-epoll,http1,instructions,7238.4,1
+epoll,http1,instructions,7233.0,1
 epoll,http1,allocations,0.000,1
 epoll,http1-browser,instructions,14737.3,1
 epoll,http1-browser,allocations,0.000,1
@@ -331,7 +340,7 @@ epoll,h2,instructions,25722.4,1
 epoll,h2,allocations,13.000,1
 epoll,h2-streams,instructions,200419.7,0.5
 epoll,h2-streams,allocations,130.004,0.5
-epoll,https,instructions,24550.8,1
+epoll,https,instructions,24575.2,1
 epoll,https,allocations,8.000,1
 epoll,web,instructions,9740.0,1
 epoll,web,allocations,2.000,1
@@ -347,8 +356,8 @@ epoll,idle-http1,allocations,3.030,1
 epoll,idle-h2,heap_bytes,2294.5,1
 epoll,idle-h2,rss_bytes,2605.1,10
 epoll,idle-h2,allocations,22.030,1
-epoll,idle-https,heap_bytes,2724.1,1
-epoll,idle-https,rss_bytes,3993.6,10
+epoll,idle-https,heap_bytes,1648.3,1
+epoll,idle-https,rss_bytes,4276.2,10
 epoll,idle-https,allocations,124.530,1
 epoll,idle-h2-tls,heap_bytes,3931.2,1
 epoll,idle-h2-tls,rss_bytes,5100.0,10

@@ -117,6 +117,32 @@ impl TestServer {
         self.client_with(&self.client_config)
     }
 
+    /// How many tasks the worker runs, counting the one that counts them.
+    fn tasks(&self) -> usize {
+        let (tx, rx) = mpsc::channel();
+        drop(self.handle.spawn_on(0, move || async move {
+            let _ = tx.send(giong::observe::snapshot().tasks);
+        }));
+        rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// Waits until the worker runs `tasks` tasks, as when every idle
+    /// connection has parked.
+    fn wait_for_tasks(&self, tasks: usize) {
+        let start = Instant::now();
+        loop {
+            let now = self.tasks();
+            if now == tasks {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{now} tasks, not {tasks}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Requests a shutdown and waits for the runtime to stop.
     fn stop(&mut self) -> Duration {
         let start = Instant::now();
@@ -372,6 +398,137 @@ fn errors_are_answered_and_the_session_is_closed() {
     c.send("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\n");
     assert_eq!(c.reply().status, 413);
     c.expect_closed();
+}
+
+/// Idle TLS connections park (their tasks end, their record keys given
+/// back), sit there without spending the CPU, and answer their next
+/// request, in one piece or pipelined.
+#[test]
+fn idle_tls_connections_park_and_serve_their_next_request() {
+    let server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut clients: Vec<Client> = (0..3)
+        .map(|i| {
+            let mut c = server.client();
+            c.send(format!("GET /{i} HTTP/1.1\r\nHost: t\r\n\r\n"));
+            assert_eq!(c.reply().status, 200);
+            c
+        })
+        .collect();
+    server.wait_for_tasks(base);
+
+    // Parked, the connections leave the worker asleep: no turn of its loop.
+    let ticks = || server.handle.pulse(0).ticks;
+    let before = ticks();
+    std::thread::sleep(Duration::from_millis(500));
+    let polled = ticks() - before;
+    assert!(polled <= 10, "{polled} turns of the event loop in 500 ms");
+    assert_eq!(server.tasks(), base);
+
+    clients[0].send("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(clients[0].reply().text().contains("/a"));
+    clients[1].send("GET /b1 HTTP/1.1\r\nHost: t\r\n\r\nGET /b2 HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(clients[1].reply().text().contains("/b1"));
+    assert!(clients[1].reply().text().contains("/b2"));
+    server.wait_for_tasks(base);
+
+    // Requests sent around the moment the connection parks.
+    let c = &mut clients[2];
+    for i in 0..10 {
+        std::thread::sleep(Duration::from_millis(40 + 2 * i));
+        c.send(format!("GET /r{i} HTTP/1.1\r\nHost: t\r\n\r\n"));
+        assert!(c.reply().text().contains(&format!("/r{i}")));
+    }
+
+    // A client that closes a parked connection: the server closes it too.
+    drop(clients.pop());
+    server.wait_for_tasks(base);
+    let mut last = clients.pop().unwrap();
+    last.send("GET /last HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    assert!(last.reply().text().contains("/last"));
+    last.expect_closed();
+}
+
+/// A parked TLS connection is revived by socket readiness alone: half a
+/// record that arrives while it is parked is kept in the TLS stream while it
+/// parks again, and with the rest of the record and a second one makes a
+/// request, which is answered.
+#[test]
+fn parked_tls_connections_keep_records_that_arrive_in_pieces() {
+    let server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut c = server.client();
+    c.send("GET /first HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(c.reply().text().contains("/first"));
+    server.wait_for_tasks(base);
+
+    // Two records: the first half of the request, then the rest.
+    let request = b"POST /split HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\nxyz";
+    let (front, back) = request.split_at(20);
+    let mut records = Vec::new();
+    for part in [front, back] {
+        c.stream.conn.writer().write_all(part).unwrap();
+        let mut record = Vec::new();
+        while c.stream.conn.wants_write() {
+            c.stream.conn.write_tls(&mut record).unwrap();
+        }
+        records.push(record);
+    }
+    let first = &records[0];
+    let cut = first.len() / 2;
+    // Half a record, then the connection parks again before the rest.
+    c.stream.sock.write_all(&first[..cut]).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    server.wait_for_tasks(base);
+    // The first record completes part of a request: the connection waits
+    // for the rest (the request timeout, not parked).
+    c.stream.sock.write_all(&first[cut..]).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(server.tasks(), base + 1);
+    c.stream.sock.write_all(&records[1]).unwrap();
+    let r = c.reply();
+    assert!(r.text().starts_with("POST /split "), "{}", r.text());
+    assert!(r.text().ends_with("body=xyz"), "{}", r.text());
+    server.wait_for_tasks(base);
+    c.send("GET /after HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(c.reply().text().contains("/after"));
+}
+
+/// A TLS 1.3 key update that reaches a parked connection on its own revives
+/// it; the connection takes the client's new keys, answers with its own, and
+/// serves the next request under them.
+#[test]
+fn parked_tls_connections_take_a_key_update() {
+    let server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut c = server.client_with(&client_config(
+        server.roots.clone(),
+        &[&rustls::version::TLS13],
+    ));
+    c.send("GET /first HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert!(c.reply().text().contains("/first"));
+    for round in 0..3 {
+        server.wait_for_tasks(base);
+        // The key update alone, while parked.
+        c.stream.conn.refresh_traffic_keys().unwrap();
+        while c.stream.conn.wants_write() {
+            c.stream.conn.write_tls(&mut c.stream.sock).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        c.send(format!("GET /k{round} HTTP/1.1\r\nHost: t\r\n\r\n"));
+        let r = c.reply();
+        assert!(r.text().contains(&format!("/k{round}")), "{}", r.text());
+    }
+    server.wait_for_tasks(base);
 }
 
 #[test]
