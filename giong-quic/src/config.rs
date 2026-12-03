@@ -467,6 +467,10 @@ impl ClientConfig {
 /// 1.3 suites but not that one: QUIC protects Initial packets with it
 /// whatever the handshake then picks (RFC 9001, 5.2). None where the
 /// provider has it (nothing to add) or has no TLS 1.3 suite at all.
+/// It is ring's suite even under another provider (giong-tls's aws-lc-rs
+/// `post-quantum` one): Initial keys come from public values, so which
+/// library seals those few packets does not matter, and ring is always
+/// there.
 fn initial_apart(provider: &rustls::crypto::CryptoProvider) -> Option<rustls::quic::Suite> {
     let tls13 = || provider.cipher_suites.iter().filter_map(|s| s.tls13());
     if tls13().next().is_none()
