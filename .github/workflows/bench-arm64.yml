@@ -32,7 +32,6 @@ env:
 
 jobs:
   core:
-    if: false # TEMPORARY A/B run
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
@@ -80,17 +79,9 @@ jobs:
           packages: wrk
       # `giong` and `tokio-raw` are the same program on the two runtimes (the
       # runtime comparison); `giong-http` and `axum` the two libraries.
-      # TEMPORARY A/B run: main's bench/giong as giong-main.
-      - name: Build main as giong-main
-        run: |
-          git fetch --no-tags --depth=1 origin main
-          git worktree add /tmp/main FETCH_HEAD
-          (cd /tmp/main/bench/giong && cargo build --release -q)
-          sed -i -e 's|^  \[giong\]="giong/target/release/bench-giong"|&\n  [giong-main]="/tmp/main/bench/giong/target/release/bench-giong"|' -e 's|\[giong\]=3006 |[giong]=3006 [giong-main]=3006 |' bench/run.sh
-          grep -n giong-main bench/run.sh
       - name: HTTP benchmarks
         env:
-          SERVERS: giong-main giong tokio-raw
+          SERVERS: giong tokio-raw giong-http axum
           SERVER_CPU: ${{ matrix.server_cpu }}
           LOAD_CPU: ${{ matrix.load_cpu }}
           WRK_THREADS: ${{ matrix.wrk_threads }}
@@ -98,7 +89,7 @@ jobs:
           OUT: ${{ github.workspace }}/results/http-${{ matrix.cores }}
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=65536:65536
-          bench/run.sh ${{ inputs.rounds || '7' }} 5
+          bench/run.sh ${{ inputs.rounds || '5' }} 5
           lscpu > "$OUT/machine.txt"
           uname -a >> "$OUT/machine.txt"
           { echo '```'; cat "$OUT/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

@@ -72,6 +72,25 @@ leans the wrong way.
 each): every row within 0.3%. io_uring udp-echo +10.0 per operation (+0.27%; a datagram's
 buffer is counted out and back), tcp-echo −5.9, http1 −8.1, redis-get −8.0; epoll +2 at most.
 
+## Linux arm64 (`arm64-*/`)
+
+The same comparison on a GitHub `ubuntu-24.04-arm` runner (Neoverse-V3, 4 vCPUs), run by
+`bench-arm64.yml` with main's `bench/giong` built beside this change's, 7 rounds of 5 s. This
+runner is far quieter than the VM above (min and max within 1%).
+
+| | 1 core: main | change | Tokio | 2 cores: main | change | Tokio |
+|---|---:|---:|---:|---:|---:|---:|
+| **memory (MB)** | 4.1 | **3.6** | 3.3 | 6.2 | **5.4** | 4.5 |
+| json (req/s) | 190,972 | 190,990 | 193,121 | 394,373 | 394,487 | 406,948 |
+| users (req/s) | 83,131 | 82,832 (−0.36%) | 69,242 | 166,678 | 166,265 (−0.25%) | 140,322 |
+| compute?n=25 (req/s) | 7,782 | 7,799 | 7,825 | 15,597 | 15,607 | 15,608 |
+| pipelined (req/s) | 1,819,798 | 1,826,735 | 1,813,808 | 3,637,312 | 3,648,001 | 3,739,589 |
+
+`users` is 0.25-0.36% lower here too, with the ranges of main and the change barely touching
+(1 core: 82,762-83,251 against 82,627-82,894). Taken with the paired runs above, a loss of
+about 0.3% on `users` looks real; its cause is not found (instruction counts and `ENOBUFS`
+are the same).
+
 ## Reproduce
 
 ```sh
