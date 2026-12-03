@@ -407,8 +407,11 @@ impl WebSocket {
     /// and from then on.
     ///
     /// Pings are answered and pongs taken here, so keep a task receiving
-    /// for as long as the connection is open. Cancel safe: dropping the
-    /// future loses nothing (use it in a `select` with a channel).
+    /// for as long as the connection is open.
+    ///
+    /// Cancel safe: dropping the future loses nothing; a message that has
+    /// partly arrived stays with the connection for the next call (use it
+    /// in a `select` with a channel).
     ///
     /// # Errors
     ///
@@ -452,6 +455,9 @@ impl WebSocket {
     /// Sends a frame encoded once for many connections, and returns once it
     /// is written. See [`queue`](Self::queue) to send without waiting.
     ///
+    /// Not cancel safe, as [`send`](Self::send): a future dropped part-way
+    /// through its write leaves the connection unable to send.
+    ///
     /// # Errors
     ///
     /// As [`send`](Self::send).
@@ -478,6 +484,10 @@ impl WebSocket {
     /// then returns `Ok(None)` when the peer answers (messages it sent
     /// before its answer still come first), or after 5 seconds without
     /// one. Nothing more can be sent. Closing twice does nothing.
+    ///
+    /// Not cancel safe, as [`send`](Self::send): the close frame stays
+    /// queued if the future is dropped, but one dropped part-way through
+    /// writing it leaves the connection unable to send at all.
     ///
     /// # Panics
     ///

@@ -74,6 +74,9 @@ impl WebSocketBuilder {
 
     /// Sends the upgrade request and checks the answer.
     ///
+    /// Cancel safe: a dropped future closes the connection it was opening,
+    /// and leaves nothing behind.
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::WebSocket`] (`GIONG-E1134`) if the server answers with
