@@ -33,6 +33,7 @@ on:
       - "giong-cli/**"
       - "giong-grpc-build/**"
       - "giong-proto/**"
+      - "giong-json/**"
       - "giong-quic/**"
       - "giong-flate/**"
       - "src/**"
@@ -55,6 +56,7 @@ on:
       - "giong-cli/**"
       - "giong-grpc-build/**"
       - "giong-proto/**"
+      - "giong-json/**"
       - "giong-quic/**"
       - "giong-flate/**"
       - "src/**"
@@ -135,6 +137,7 @@ jobs:
           { "crate": "giong-quic", "target": "frame" }
           { "crate": "giong-quic", "target": "params" }
           { "crate": "giong-quic", "target": "conn" }
+          { "crate": "giong-json", "target": "parse" }
           { "crate": "giong-proto", "target": "differential" }
           { "crate": "giong-grpc", "target": "framing" }
           { "crate": "giong-flate", "target": "decode" }

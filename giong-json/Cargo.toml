@@ -1,0 +1,25 @@
+[package]
+name = "giong-json"
+version = "1.6.8"
+edition = "2021"
+rust-version = "1.80"
+description = "JSON for giong: strict parsing with limits and coded errors, insertion-ordered objects, numbers kept exactly, in safe Rust with no dependencies"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/giong-run/Giong"
+documentation = "https://docs.rs/giong-json"
+keywords = ["json", "parser", "serialization"]
+categories = ["encoding", "parser-implementations"]
+# Not on crates.io yet: its first publish is by hand, before giong-mcp and
+# giong-cli move to it from serde_json (docs/RELEASING.md, "Adding a crate").
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+# The referee: values are checked against serde_json's both ways.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[lints.rust]
+# Set by `cargo fuzz` (see fuzz/).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

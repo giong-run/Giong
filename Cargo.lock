@@ -529,6 +529,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "giong-json"
+version = "1.6.8"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "giong-mcp"
 version = "1.6.9"
 dependencies = [

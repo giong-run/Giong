@@ -1,0 +1,10 @@
+date: 2026-12-02T21:55Z
+cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+cores: 4
+kernel: 6.18.44-fc-v1098
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+serde_json: 1.0.154
+pinned to cpu: 2
+runs: 60, rounds: 3
+commit: 6b08e86b
+documents: https://github.com/serde-rs/json-benchmark.git at 17b13dd2d7a5e5fdd5594e847077932f955b5e2b
