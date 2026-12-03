@@ -238,7 +238,7 @@ impl User {
     /// `crate::handoff`), with `received`, bytes that arrived after those
     /// this connection holds and were not processed, as the ciphertext to
     /// open next. `Err` with the reason when the connection cannot move now.
-    #[cfg(feature = "unstable-handoff")]
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub(crate) fn export(&self, received: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
         let Side::Records(records) = &self.side else {
             return Err("the connection is not TLS 1.3 with its keys in the process");
@@ -264,7 +264,7 @@ impl User {
     /// The connection [`export`](Self::export) wrote, and the application
     /// data of the whole records among the ciphertext it carried (appended
     /// to `plain`).
-    #[cfg(feature = "unstable-handoff")]
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub(crate) fn import(state: &[u8], plain: &mut Vec<u8>) -> std::io::Result<Self> {
         let mut r = crate::handoff::Reader::new(state)?;
         let records = Records::import(&mut r)?;

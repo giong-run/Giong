@@ -84,7 +84,7 @@
 #![warn(missing_docs)]
 
 mod certs;
-#[cfg(feature = "unstable-handoff")]
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 mod handoff;
 #[cfg(target_os = "macos")]
 mod keychain;
@@ -104,7 +104,7 @@ mod user;
 mod winstore;
 
 pub use certs::Certificates;
-#[cfg(feature = "unstable-handoff")]
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 pub use handoff::HandoffState;
 pub use ktls::{ktls_stats, ktls_support, Ktls, KtlsStats, KtlsSupport};
 pub use received::Received;

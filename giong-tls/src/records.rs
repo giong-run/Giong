@@ -201,7 +201,7 @@ enum Peer {
     Client(KernelConnection<ClientConnectionData>),
     /// Handed over from another process, which kept rustls' key schedule
     /// (see `handoff`): the keys cannot change.
-    #[cfg(feature = "unstable-handoff")]
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     HandedOver {
         server: bool,
     },
@@ -214,7 +214,7 @@ impl Peer {
             (Peer::Server(c), false) => c.update_rx_secret(),
             (Peer::Client(c), true) => c.update_tx_secret(),
             (Peer::Client(c), false) => c.update_rx_secret(),
-            #[cfg(feature = "unstable-handoff")]
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
             (Peer::HandedOver { .. }, _) => Err(Error::General(
                 "the keys of a connection handed over from another process cannot change".into(),
             )),
@@ -297,7 +297,7 @@ impl Records {
         match self.peer {
             Peer::Server(_) => true,
             Peer::Client(_) => false,
-            #[cfg(feature = "unstable-handoff")]
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
             Peer::HandedOver { server } => server,
         }
     }
@@ -523,9 +523,9 @@ impl Records {
                     Peer::Server(_) => return Err(unexpected_handshake()),
                     // A ticket for a session this process cannot store: the
                     // connection goes on, the ticket is dropped.
-                    #[cfg(feature = "unstable-handoff")]
+                    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
                     Peer::HandedOver { server: false } => {}
-                    #[cfg(feature = "unstable-handoff")]
+                    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
                     Peer::HandedOver { server: true } => return Err(unexpected_handshake()),
                 },
                 KEY_UPDATE => {
@@ -684,7 +684,7 @@ fn describe<Data>(conn: &rustls::unbuffered::UnbufferedConnectionCommon<Data>) -
     }
 }
 
-#[cfg(feature = "unstable-handoff")]
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 mod handoff {
     use std::io;
 
