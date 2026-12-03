@@ -227,6 +227,68 @@ impl User {
         }
     }
 
+    /// Appends the connection's state for another process (see
+    /// `crate::handoff`), with `received`, bytes that arrived after those
+    /// this connection holds and were not processed, as the ciphertext to
+    /// open next. `Err` with the reason when the connection cannot move now.
+    #[cfg(feature = "unstable-handoff")]
+    pub(crate) fn export(&self, received: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let Side::Records(records) = &self.side else {
+            return Err("the connection is not TLS 1.3 with its keys in the process");
+        };
+        if self.closed || self.peer_closed || self.failed.is_some() {
+            return Err("the connection is closing");
+        }
+        if !self.queued.is_empty() {
+            return Err("records wait to be sent");
+        }
+        if !records.can_hand_over() {
+            return Err("a post-handshake message is half received");
+        }
+        crate::handoff::header(out);
+        records.export(out);
+        let unopened = self.partial.len() + received.len();
+        out.extend_from_slice(&(unopened as u32).to_be_bytes());
+        out.extend_from_slice(&self.partial);
+        out.extend_from_slice(received);
+        Ok(())
+    }
+
+    /// The connection [`export`](Self::export) wrote, and the application
+    /// data of the whole records among the ciphertext it carried (appended
+    /// to `plain`).
+    #[cfg(feature = "unstable-handoff")]
+    pub(crate) fn import(state: &[u8], plain: &mut Vec<u8>) -> std::io::Result<Self> {
+        let mut r = crate::handoff::Reader::new(state)?;
+        let records = Records::import(&mut r)?;
+        let unopened = r.u32()? as usize;
+        let unopened = r.take(unopened)?;
+        if !r.rest().is_empty() {
+            return Err(crate::handoff::invalid("bytes after its end"));
+        }
+        let mut user = Self {
+            side: Side::Records(Box::new(records)),
+            records: false,
+            closed: false,
+            queued: Vec::new(),
+            partial: Vec::new(),
+            peer_closed: false,
+            failed: None,
+        };
+        if !unopened.is_empty() {
+            user.read_tls(unopened, plain).map_err(|e| {
+                crate::handoff::invalid(&format!(
+                    "its unopened records do not open: {}",
+                    match e {
+                        ReadError::Tls(e) => e.to_string(),
+                        _ => "too large".into(),
+                    }
+                ))
+            })?;
+        }
+        Ok(user)
+    }
+
     /// `true` if records wait to be sent.
     pub(crate) fn wants_write(&self) -> bool {
         !self.queued.is_empty()

@@ -49,9 +49,14 @@ use giong::time::{Alarm, Rang};
 
 use crate::server::Slot;
 
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+use crate::handoff;
+
 /// What a parked connection's task is rebuilt with: the stream and the
-/// slot, given to a new connection task of the accept loop's server.
-pub(crate) type Revive<S> = Box<dyn Fn(S, Slot)>;
+/// slot, given to a new connection task of the accept loop's server, with
+/// bytes received for it that the stream does not hold (a plain TCP
+/// connection handed over from another process; otherwise empty).
+pub(crate) type Revive<S> = Box<dyn Fn(S, Slot, Vec<u8>)>;
 
 /// A stream that can park: its receive is left armed in the driver with the
 /// parked entry's waker, and what it no longer needs while parked goes.
@@ -59,11 +64,52 @@ pub(crate) trait Parkable: 'static {
     /// Called as the stream parks, after its receive was polled with the
     /// entry's waker.
     fn parked(&self);
+
+    /// What the stream is in a hand-over (`crate::handoff::KIND_TCP`, `_TLS`).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    const KIND: u8;
+
+    /// Takes the connection out of this process (see `crate::handoff`).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn detach(self) -> impl Future<Output = Result<handoff::Outgoing, Self>>
+    where
+        Self: Sized;
+
+    /// Takes up a connection another process handed over, and the bytes
+    /// received for it that the stream does not hold.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn attach(fd: std::os::fd::OwnedFd, state: handoff::Secret) -> std::io::Result<(Self, Vec<u8>)>
+    where
+        Self: Sized;
 }
 
 impl Parkable for giong::net::TcpStream {
     fn parked(&self) {
         self.recv_idle();
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    const KIND: u8 = handoff::KIND_TCP;
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    async fn detach(self) -> Result<handoff::Outgoing, Self> {
+        match giong::net::TcpStream::detach(self).await {
+            Ok(d) => Ok(handoff::Outgoing {
+                fd: d.fd,
+                state: handoff::Secret(d.received),
+            }),
+            Err((stream, _)) => Err(stream),
+        }
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn attach(
+        fd: std::os::fd::OwnedFd,
+        mut state: handoff::Secret,
+    ) -> std::io::Result<(Self, Vec<u8>)> {
+        let stream = giong::net::TcpStream::from_std(std::net::TcpStream::from(fd));
+        let _ = stream.set_nodelay(true);
+        Ok((stream, std::mem::take(&mut state.0)))
     }
 }
 
@@ -71,6 +117,31 @@ impl Parkable for giong::net::TcpStream {
 impl Parkable for giong_tls::TlsStream {
     fn parked(&self) {
         self.tcp().recv_idle();
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    const KIND: u8 = handoff::KIND_TLS;
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    async fn detach(self) -> Result<handoff::Outgoing, Self> {
+        match giong_tls::TlsStream::detach(self).await {
+            Ok((fd, state)) => Ok(handoff::Outgoing {
+                fd,
+                state: handoff::Secret(state.as_bytes().to_vec()),
+            }),
+            Err((stream, _)) => Err(stream),
+        }
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn attach(
+        fd: std::os::fd::OwnedFd,
+        mut state: handoff::Secret,
+    ) -> std::io::Result<(Self, Vec<u8>)> {
+        let tcp = giong::net::TcpStream::from_std(std::net::TcpStream::from(fd));
+        let _ = tcp.set_nodelay(true);
+        let state = giong_tls::HandoffState::from_bytes(std::mem::take(&mut state.0));
+        Ok((giong_tls::TlsStream::attach(tcp, state)?, Vec::new()))
     }
 }
 
@@ -82,6 +153,11 @@ pub(crate) trait AnyParking {
     fn unreserve(&self, reserved: Reserved);
     fn wake_sweeper(&self);
     fn into_any(self: Rc<Self>) -> Rc<dyn Any>;
+    /// The accept loop hands its connections to a new process at shutdown
+    /// (or will try): a connection answers without `Connection: close`, and
+    /// once idle in a shutdown parks at once.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn hands_over(&self) -> bool;
 }
 
 /// What a waker reaches, whatever the stream.
@@ -120,6 +196,16 @@ pub(crate) struct Parking<S> {
     last_park: Cell<Option<Instant>>,
     /// When the allocator was last asked.
     released: Cell<Option<Instant>>,
+    /// `Server::handoff_path`: where connections go at shutdown.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    handoff: Option<std::path::PathBuf>,
+    /// The hand-over failed (or nothing took the connections): the
+    /// shutdown goes on as without one.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    handoff_failed: Cell<bool>,
+    /// The sweeper is handing connections over: every park wakes it.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    handing: Cell<bool>,
 }
 
 struct Inner<S> {
@@ -190,7 +276,13 @@ thread_local! {
 impl<S: Parkable> Parking<S> {
     /// A `Parking` for an accept loop, and its sweeper task (see the module
     /// documentation for why it starts now).
-    pub(crate) fn start(linger: Duration, revive: Revive<S>) -> Rc<Self> {
+    pub(crate) fn start(
+        linger: Duration,
+        revive: Revive<S>,
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))] handoff: Option<
+            std::path::PathBuf,
+        >,
+    ) -> Rc<Self> {
         let parking = Rc::new(Self {
             id: unused_id(),
             linger,
@@ -204,6 +296,12 @@ impl<S: Parkable> Parking<S> {
             first_unreleased: Cell::new(None),
             last_park: Cell::new(None),
             released: Cell::new(None),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            handoff,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            handoff_failed: Cell::new(false),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            handing: Cell::new(false),
         });
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
@@ -279,6 +377,7 @@ impl<S: Parkable> Parking<S> {
             .map_or(true, |armed| after(armed, deadline))
             || unreleased == 1
             || unreleased == RELEASE_MIN
+            || self.handing_now()
         {
             self.wake_sweeper();
         }
@@ -409,6 +508,38 @@ impl<S: Parkable> Parking<S> {
         next
     }
 
+    #[inline(always)]
+    fn handing_now(&self) -> bool {
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        return self.handing.get();
+        #[cfg(not(all(feature = "unstable-handoff", target_os = "linux")))]
+        false
+    }
+
+    /// Takes every parked connection out, woken or not (the hand-over).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn take_all(&self) -> Vec<(S, Slot)> {
+        let mut inner = self.inner.borrow_mut();
+        let mut out = Vec::with_capacity(inner.parked);
+        for idx in 0..inner.entries.len() {
+            if let Some(conn) = inner.entries[idx].conn.take() {
+                free(&mut inner, idx as u32);
+                out.push(conn);
+            }
+        }
+        inner.parked = 0;
+        inner.queue.clear();
+        drop(inner);
+        self.ready.borrow_mut().clear();
+        out
+    }
+
+    /// Serves a connection another process handed over, as a revived one.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub(crate) fn adopt(&self, stream: S, slot: Slot, received: Vec<u8>) {
+        (self.revive)(stream, slot, received);
+    }
+
     /// Drops every parked connection (the sweeper task is gone: the runtime
     /// is shutting down). This also ends the cycle between the parked
     /// slots and the accept loop's slots, which hold this.
@@ -439,6 +570,11 @@ impl<S: Parkable> AnyParking for Parking<S> {
 
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn hands_over(&self) -> bool {
+        self.handoff.is_some() && !self.handoff_failed.get()
     }
 }
 
@@ -506,61 +642,166 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
     let mut woken = Vec::new();
     async move {
         let parking = &*guard.0;
-        poll_fn(|cx| loop {
-            std::mem::swap(&mut woken, &mut *parking.ready.borrow_mut());
-            for (idx, generation) in woken.drain(..) {
-                if let Some((stream, slot)) = parking.take(idx, generation) {
-                    (parking.revive)(stream, slot);
+        loop {
+            let swept = poll_fn(|cx| loop {
+                std::mem::swap(&mut woken, &mut *parking.ready.borrow_mut());
+                for (idx, generation) in woken.drain(..) {
+                    if let Some((stream, slot)) = parking.take(idx, generation) {
+                        (parking.revive)(stream, slot, Vec::new());
+                    }
                 }
-            }
-            let now = giong::time::turn_clock();
-            let next = parking.expire(now, shut_at);
-            if !parking.ready.borrow().is_empty() {
-                continue;
-            }
-            if parking.inner.borrow().parked == 0
-                && (shut_at.is_some() || Rc::strong_count(&guard.0) == 1)
-            {
-                return Poll::Ready(());
-            }
-            let release_at = parking.release_at();
-            if release_at.is_some_and(|at| at <= now) {
-                parking.release(now);
-                // A new alarm, low in the timer wheel, which the burst grew.
-                alarm = Alarm::new();
-                continue;
-            }
-            let replace = match parking.sweeper.take() {
-                Some(w) if w.will_wake(cx.waker()) => w,
-                _ => cx.waker().clone(),
-            };
-            parking.sweeper.set(Some(replace));
-            let next = match (next, release_at) {
-                (Some(next), Some(at)) => Some(next.min(at)),
-                (next, at) => next.or(at),
-            };
-            let rang = match (next, shut_at) {
-                (None, Some(_)) => {
-                    parking.armed.set(None);
-                    return Poll::Pending;
+                let now = giong::time::turn_clock();
+                let next = parking.expire(now, shut_at);
+                if !parking.ready.borrow().is_empty() {
+                    continue;
                 }
-                // Not armed for a deadline, but for the shutdown.
-                (None, None) => alarm.poll_until(far_future(now), cx),
-                (Some(next), Some(_)) => alarm.poll_deadline(next, cx),
-                (Some(next), None) => alarm.poll_until(next, cx),
-            };
-            parking.armed.set(next.map(|at| parking.millis(at)));
-            match rang {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Rang::Deadline) => {}
-                Poll::Ready(Rang::Shutdown) => {
+                if parking.inner.borrow().parked == 0
+                    && (shut_at.is_some() || Rc::strong_count(&guard.0) == 1)
+                {
+                    return Poll::Ready(Swept::Done);
+                }
+                let release_at = parking.release_at();
+                if release_at.is_some_and(|at| at <= now) {
+                    parking.release(now);
+                    // A new alarm, low in the timer wheel, which the burst grew.
+                    alarm = Alarm::new();
+                    continue;
+                }
+                let replace = match parking.sweeper.take() {
+                    Some(w) if w.will_wake(cx.waker()) => w,
+                    _ => cx.waker().clone(),
+                };
+                parking.sweeper.set(Some(replace));
+                let next = match (next, release_at) {
+                    (Some(next), Some(at)) => Some(next.min(at)),
+                    (next, at) => next.or(at),
+                };
+                let rang = match (next, shut_at) {
+                    (None, Some(_)) => {
+                        parking.armed.set(None);
+                        return Poll::Pending;
+                    }
+                    // Not armed for a deadline, but for the shutdown.
+                    (None, None) => alarm.poll_until(far_future(now), cx),
+                    (Some(next), Some(_)) => alarm.poll_deadline(next, cx),
+                    (Some(next), None) => alarm.poll_until(next, cx),
+                };
+                parking.armed.set(next.map(|at| parking.millis(at)));
+                match rang {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Rang::Deadline) => {}
+                    Poll::Ready(Rang::Shutdown) => {
+                        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+                        if parking.hands_over() {
+                            return Poll::Ready(Swept::HandOver);
+                        }
+                        shut_at = Some(giong::time::turn_clock() + parking.linger);
+                    }
+                }
+            })
+            .await;
+            match swept {
+                Swept::Done => break,
+                #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+                Swept::HandOver => {
+                    if hand_over(&guard.0).await.is_ok() {
+                        break;
+                    }
+                    // As at a shutdown without a hand-over.
                     shut_at = Some(giong::time::turn_clock() + parking.linger);
                 }
             }
-        })
-        .await;
+        }
         // Ended with nothing parked.
         parking.sweeper.set(None);
+    }
+}
+
+/// How the sweeper's wait ended.
+enum Swept {
+    /// Nothing is parked, and nothing more will be.
+    Done,
+    /// The runtime shuts down and the connections go to a new process.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    HandOver,
+}
+
+/// Hands the parked connections, and those that park from now on, to the
+/// process at `Server::handoff_path` (see `crate::handoff`), until the
+/// accept loop has no connection left. `Err` if the hand-over cannot start
+/// or breaks: connections not handed over then end as at any shutdown.
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+async fn hand_over<S: Parkable>(rc: &Rc<Parking<S>>) -> std::io::Result<()> {
+    let parking = &**rc;
+    let path = parking
+        .handoff
+        .clone()
+        .expect("hands over only with a path");
+    parking.handing.set(true);
+    let res = hand_over_to(rc, &path).await;
+    parking.handing.set(false);
+    if let Err(e) = &res {
+        parking.handoff_failed.set(true);
+        eprintln!(
+            "giong-http: connections not handed over to {}: {e}; they close as at any shutdown",
+            path.display()
+        );
+    }
+    res
+}
+
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+async fn hand_over_to<S: Parkable>(
+    rc: &Rc<Parking<S>>,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    let parking = &**rc;
+    let stream = handoff::connect(path).await?;
+    loop {
+        let conns = parking.take_all();
+        if conns.is_empty() {
+            // Only this task holds the `Parking`: the accept loop and every
+            // connection of it are gone.
+            if Rc::strong_count(rc) == 1 {
+                return Ok(());
+            }
+            poll_fn(|cx| {
+                if parking.inner.borrow().parked > 0 || Rc::strong_count(rc) == 1 {
+                    return Poll::Ready(());
+                }
+                let replace = match parking.sweeper.take() {
+                    Some(w) if w.will_wake(cx.waker()) => w,
+                    _ => cx.waker().clone(),
+                };
+                parking.sweeper.set(Some(replace));
+                Poll::Pending
+            })
+            .await;
+            continue;
+        }
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(conns.len());
+        let mut dropped = 0u64;
+        for (stream, slot) in conns {
+            match stream.detach().await {
+                Ok(o) => out.push(o),
+                // Busy, closing, or not of a kind that moves: it ends here.
+                Err(stream) => {
+                    drop(stream);
+                    dropped += 1;
+                }
+            }
+            drop(slot);
+        }
+        for batch in out.chunks(handoff::BATCH) {
+            handoff::send_batch(&stream, S::KIND, batch).await?;
+        }
+        let ns = start.elapsed().as_nanos() as u64;
+        handoff::note(|s| {
+            s.sent += out.len() as u64;
+            s.dropped += dropped;
+            s.send_ns += ns;
+        });
     }
 }
 

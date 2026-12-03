@@ -99,6 +99,8 @@ mod fuzz_tests;
 mod h2;
 #[cfg(any(feature = "http3", test, fuzzing))]
 mod h3;
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+mod handoff;
 mod heap;
 #[cfg(any(test, fuzzing))]
 mod invariants;
@@ -115,6 +117,9 @@ mod server;
 mod trailers;
 
 pub use body::{BodySender, BodyStream, StreamBody};
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+#[doc(hidden)]
+pub use handoff::{handoff_stats, HandoffStats};
 pub use request::{Request, Version};
 pub use response::{reason_phrase, Body, FileBody, Response};
 pub use server::{Handler, Server, Transport};
