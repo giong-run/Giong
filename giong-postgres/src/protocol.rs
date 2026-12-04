@@ -469,7 +469,9 @@ pub(crate) fn parse_backend(tag: u8, body: &[u8]) -> Result<Backend<'_>, Error> 
         b't' => {
             let mut c = Cursor::new(body, "ParameterDescription");
             let n = c.i16()? as u16 as usize;
-            let mut types = Vec::with_capacity(n);
+            // The count is the server's: room for what the body can hold
+            // (four bytes a type), not for 65,535 types in a 6-byte message.
+            let mut types = Vec::with_capacity(n.min(body.len() / 4));
             for _ in 0..n {
                 types.push(Type::from_oid(c.i32()? as u32));
             }
