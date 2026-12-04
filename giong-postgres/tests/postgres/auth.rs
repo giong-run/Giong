@@ -292,6 +292,56 @@ fn a_clear_text_password_is_never_sent_unencrypted_over_the_network() {
 }
 
 #[test]
+fn an_md5_password_is_not_sent_unencrypted_over_the_network_unless_allowed() {
+    run(|_| async move {
+        let Some(ip) = non_loopback_address() else {
+            eprintln!("skipping: no non-loopback address");
+            return;
+        };
+        for allowed in [false, true] {
+            let listener = TcpListener::bind((ip, 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = giong::spawn(async move {
+                let conn = listener.accept().await.unwrap();
+                drop(conn.recv().await.unwrap()); // the startup message
+                                                  // AuthenticationMD5Password, salt "salt"
+                conn.write_all(&[b'R', 0, 0, 0, 12, 0, 0, 0, 5, b's', b'a', b'l', b't'][..])
+                    .await
+                    .0
+                    .unwrap();
+                conn.recv().await.unwrap()
+            });
+            let mut config = Config::new()
+                .host(&ip.to_string())
+                .port(addr.port())
+                .user("u")
+                .password("secret")
+                .tls(Tls::Disable);
+            if allowed {
+                config = config.require_auth(&[AuthMethod::Md5]);
+            }
+            let result = Client::connect(&config).await;
+            let next = server.await.unwrap();
+            if allowed {
+                // The answer went out; the fake server then hung up.
+                assert!(next.starts_with(b"p"), "{:?}", &next[..]);
+                assert!(result.is_err());
+            } else {
+                let e = result.unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Auth, "{e}");
+                assert!(e.to_string().contains("MD5 password"), "{e}");
+                assert!(e.to_string().contains("require_auth=md5"), "{e}");
+                assert!(
+                    next.is_empty(),
+                    "the client sent something after the request: {:?}",
+                    &next[..]
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn require_auth_refuses_any_other_method() {
     run(|s| async move {
         let scram_only = [AuthMethod::ScramSha256];

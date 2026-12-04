@@ -29,6 +29,8 @@ mod balance;
 pub(crate) mod dns;
 #[cfg(target_os = "linux")]
 mod fds;
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+mod handoff;
 // giong dev's socket hand-off: in debug builds, or with the `dev` feature.
 // Elsewhere a stub that refuses to run under giong dev.
 #[cfg(all(unix, any(debug_assertions, feature = "dev")))]
@@ -52,6 +54,8 @@ pub use addr::{lookup_host, ToSocketAddrs};
 pub use dns::{Resolver, ResolverConfig};
 #[cfg(target_os = "linux")]
 pub use fds::{PeerCred, MAX_FDS};
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+pub use handoff::Detached;
 pub(crate) use sendq::SendQueue;
 pub use splice::SpliceStream;
 pub use udp::{Datagram, UdpSocket};
@@ -2025,6 +2029,37 @@ impl TcpStream {
     #[doc(hidden)]
     pub fn recv_idle(&self) {
         self.inner.recv_idle();
+    }
+
+    /// Takes the connection out of this process's driver so that its
+    /// descriptor can be handed to another process (a new build of the
+    /// service, on deploy): the bytes the driver had already received for
+    /// it come with the descriptor, in order, so nothing that arrived is
+    /// lost and nothing is read twice. Fails, giving the stream back as it
+    /// was, while a send of it is in flight or once the peer has ended its
+    /// side.
+    ///
+    /// Not cancel safe: if the future is dropped, the connection is closed
+    /// (it was moved into the future).
+    ///
+    /// Hidden from the documentation and outside the semver promise: a
+    /// prototype for giong-http's connection hand-over (`unstable-handoff`).
+    #[doc(hidden)]
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub async fn detach(self) -> Result<Detached, (Self, io::Error)> {
+        #[cfg(feature = "unstable-grants")]
+        let peer = self.peer;
+        match self.inner.detach().await {
+            Ok(detached) => Ok(detached),
+            Err((inner, e)) => Err((
+                Self {
+                    inner,
+                    #[cfg(feature = "unstable-grants")]
+                    peer,
+                },
+                e,
+            )),
+        }
     }
 
     /// Says that a receive can come back short while more data is queued,

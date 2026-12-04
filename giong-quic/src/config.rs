@@ -141,6 +141,7 @@ impl TransportConfig {
             // As much in flight unacknowledged as the peer may have
             // unread, as with quinn-proto's `send_window`.
             send_buffer: self.connection_window.into(),
+            key_update_after: crate::drive::env_number("GIONG_QUIC_KEY_UPDATE_AFTER"),
             ..crate::native::conn::Config::default()
         }
     }
@@ -316,7 +317,14 @@ impl ServerConfig {
         if self.tls.alpn_protocols.is_empty() {
             return Err(no_alpn_server());
         }
-        let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(self.tls.clone())
+        use quinn_proto::crypto::rustls::QuicServerConfig;
+        let crypto = QuicServerConfig::try_from(self.tls.clone())
+            .or_else(|e| match initial_apart(self.tls.crypto_provider()) {
+                // Only other suites (such as ChaCha20 alone): Initial
+                // packets still take AES-128-GCM (RFC 9001, 5.2).
+                Some(suite) => QuicServerConfig::with_initial(self.tls.clone(), suite),
+                None => Err(e),
+            })
             .map_err(|e| {
                 error::config(
                     format!("the server's TLS configuration cannot carry QUIC: {e}"),
@@ -437,7 +445,12 @@ impl ClientConfig {
         if self.tls.alpn_protocols.is_empty() {
             return Err(no_alpn_client());
         }
-        let crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(self.tls.clone())
+        use quinn_proto::crypto::rustls::QuicClientConfig;
+        let crypto = QuicClientConfig::try_from(self.tls.clone())
+            .or_else(|e| match initial_apart(self.tls.crypto_provider()) {
+                Some(suite) => QuicClientConfig::with_initial(self.tls.clone(), suite),
+                None => Err(e),
+            })
             .map_err(|e| {
                 error::config(
                     format!("the client's TLS configuration cannot carry QUIC: {e}"),
@@ -449,6 +462,22 @@ impl ClientConfig {
         cfg.token_store(self.tokens.clone());
         Ok(cfg)
     }
+}
+
+/// The suite of Initial packets, AES-128-GCM, for a provider that has TLS
+/// 1.3 suites but not that one: QUIC protects Initial packets with it
+/// whatever the handshake then picks (RFC 9001, 5.2). None where the
+/// provider has it (nothing to add) or has no TLS 1.3 suite at all.
+fn initial_apart(provider: &rustls::crypto::CryptoProvider) -> Option<rustls::quic::Suite> {
+    let tls13 = || provider.cipher_suites.iter().filter_map(|s| s.tls13());
+    if tls13().next().is_none()
+        || tls13().any(|s| s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+    {
+        return None;
+    }
+    rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()?
+        .quic_suite()
 }
 
 fn no_alpn_server() -> io::Error {
