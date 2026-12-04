@@ -46,11 +46,19 @@ fn workers_of_a_shared_port_answer_senders_at_once() {
     const WORKERS: usize = 3;
     const SENDERS: usize = 3;
     const EXCHANGES: usize = 1500;
-    // A free port, which no other test of this file can take.
-    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // A port below the ephemeral range, free now, so that no client socket
+    // of another test takes it in the meantime (as `tests/udp_offload.rs`
+    // does, in another range). Free on the wildcard address too, whose
+    // socket could take the datagrams sent here.
+    let free = |p: u16| {
+        std::net::UdpSocket::bind(("0.0.0.0", p)).is_ok()
+            && std::net::UdpSocket::bind(("127.0.0.1", p)).is_ok()
+    };
+    let port = (10_000u16..20_000)
+        .map(|p| 10_000 + (p - 10_000 + (std::process::id() % 10_000) as u16) % 10_000)
+        .find(|&p| free(p))
+        .expect("a free port");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let workers: Arc<Vec<Worker>> = Arc::new((0..WORKERS).map(|_| Worker::default()).collect());
     let next = Arc::new(AtomicUsize::new(0));
     let bound = Arc::new(AtomicUsize::new(0));
