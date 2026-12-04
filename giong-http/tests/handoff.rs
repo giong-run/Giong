@@ -27,7 +27,19 @@ fn server(path: &Path) -> Server {
         .handoff_path(path.to_path_buf())
 }
 
-async fn answer(_: Request) -> Response {
+async fn answer(req: Request) -> Response {
+    #[cfg(feature = "websocket")]
+    if giong_http::websocket::is_upgrade(&req) {
+        let config = giong_http::websocket::Config::new();
+        return giong_http::websocket::upgrade(&req, &config, |ws| async move {
+            while let Ok(Some(msg)) = ws.recv().await {
+                if ws.send(msg).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let _ = req;
     Response::new(200).body(format!("pid {}", std::process::id()))
 }
 
@@ -327,6 +339,67 @@ fn a_new_process_of_another_executable_gets_nothing() {
         Some(giong::error::Code::HandoffRefused),
         "{stats:?}"
     );
+    stop(child);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+/// A WebSocket is not an idle HTTP/1.1 connection: it never parks, so it is
+/// never offered to the hand-over. At the shutdown it gets `1001` and
+/// closes (its client connects again, to the new process), and it does not
+/// hold the old process up; the idle connection beside it moves.
+#[cfg(feature = "websocket")]
+#[test]
+fn an_upgraded_websocket_closes_with_going_away_and_is_not_handed_over() {
+    let s = setup("websocket");
+    let addr = s.listener.local_addr().unwrap();
+    let (handle, old) = start_old(&s, false);
+    let connect = || {
+        let c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c
+    };
+    let mut idle = connect();
+    idle.write_all(GET).unwrap();
+    assert_eq!(
+        pid_of(&read_response(&mut idle).unwrap()),
+        std::process::id()
+    );
+    let mut ws = connect();
+    ws.write_all(
+        b"GET /ws HTTP/1.1\r\nhost: localhost\r\nupgrade: websocket\r\n\
+          connection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+          sec-websocket-version: 13\r\n\r\n",
+    )
+    .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(ws.read(&mut byte).unwrap(), 1);
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{head}");
+    // A masked text frame, "hi", echoed unmasked.
+    ws.write_all(&[0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2])
+        .unwrap();
+    let mut echoed = [0u8; 4];
+    ws.read_exact(&mut echoed).unwrap();
+    assert_eq!(echoed, [0x81, 2, b'h', b'i']);
+    let child = start_child(&s, false);
+    std::thread::sleep(PARK * 4);
+    handle.shutdown();
+    old.join().unwrap();
+    let mut close = [0u8; 4];
+    ws.read_exact(&mut close).unwrap();
+    assert_eq!(close[0], 0x88, "{close:?}");
+    assert_eq!(u16::from_be_bytes([close[2], close[3]]), 1001);
+    let mut rest = vec![0; close[1] as usize - 2];
+    ws.read_exact(&mut rest).unwrap();
+    let mut after = Vec::new();
+    assert_eq!(ws.read_to_end(&mut after).unwrap(), 0, "{after:?}");
+    idle.write_all(GET).unwrap();
+    assert_eq!(pid_of(&read_response(&mut idle).unwrap()), child.id());
     stop(child);
     let _ = std::fs::remove_dir_all(&s.dir);
 }

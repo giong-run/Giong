@@ -247,7 +247,7 @@ fn errno_name(e: i32) -> String {
     name.to_string()
 }
 
-fn kernel_release() -> String {
+pub(crate) fn kernel_release() -> String {
     // SAFETY: `uname` fills the struct, all-zero being a valid start.
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     // SAFETY: `u` is a valid, writable `utsname`.
@@ -258,6 +258,18 @@ fn kernel_release() -> String {
     unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// The running kernel's version, from its release: `7.1.8-arch1` is
+/// `(7, 1, 8)`; what cannot be read is 0.
+pub(crate) fn kernel_version() -> (u32, u32, u32) {
+    parse_version(&kernel_release())
+}
+
+fn parse_version(release: &str) -> (u32, u32, u32) {
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    (next(), next(), next())
 }
 
 fn line(layer: Layer, state: LayerState, detail: impl Into<String>) -> LayerReport {
@@ -598,6 +610,15 @@ fn open_filters(fd: RawFd, place: &str) -> LayerReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_are_read_from_releases() {
+        assert_eq!(parse_version("7.1.8-arch1-1"), (7, 1, 8));
+        assert_eq!(parse_version("7.0.0-1020-azure"), (7, 0, 0));
+        assert_eq!(parse_version("7.4-rc5"), (7, 4, 0));
+        assert_eq!(parse_version("6.18.44-fc-v1252"), (6, 18, 44));
+        assert_eq!(parse_version(""), (0, 0, 0));
+    }
 
     #[test]
     fn restrictions_fit_the_task_struct() {

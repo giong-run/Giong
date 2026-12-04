@@ -142,10 +142,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "giong-flate"
+version = "1.6.9"
+
+[[package]]
 name = "giong-http"
 version = "1.6.9"
 dependencies = [
  "giong",
+ "giong-flate",
  "giong-quic",
  "giong-tls",
  "libc",

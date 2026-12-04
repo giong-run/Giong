@@ -318,13 +318,14 @@ HTTPS and a database behind the handlers are measured with the [example REST API
 |---|---|
 | `serde` | `req.json::<T>()`, `req.query::<T>()` and `json(status, &value)`, through serde and serde_json |
 | `tls` | `Server::serve_tls`, through giong-http: HTTP/2 or HTTP/1.1, as ALPN picks |
+| `websocket` | `giong_web::websocket`, giong-http's WebSocket: a route answers with `websocket::upgrade(req.http(), &config, \|ws\| ...)` (see [its section](../giong-http/README.md#websocket)) |
 | `tracing` | `middleware::Trace`, through `tracing` 0.1 |
 
 Apps are served over HTTP/2 as well as HTTP/1.1, with nothing to change: giong-http turns each HTTP/2 stream into the request a handler already knows (see [its HTTP/2 section](../giong-http/README.md#http2)). Over TLS, ALPN picks the protocol; without TLS, a client that knows the server speaks HTTP/2 (prior knowledge) gets it on the same port.
 
 ## Not there yet
 
-Cookies and sessions, forms and multipart bodies, WebSockets, serving static files, and compressions other than gzip. The crate has had no independent security audit.
+Cookies and sessions, forms and multipart bodies, serving static files, and compressions other than gzip. The crate has had no independent security audit.
 
 ## Tests
 

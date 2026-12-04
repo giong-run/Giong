@@ -532,6 +532,17 @@ pub(crate) enum Io {
         from: *const PathChar,
         to: *const PathChar,
     },
+    /// An operation the sandbox's self-proof submits on the worker's ring
+    /// to check that the kernel refuses it (`sandbox::seal`), inline or,
+    /// with `in_worker`, on io_uring's kernel workers (`IOSQE_ASYNC`).
+    /// Nothing else submits it; the epoll driver answers `ENOSYS`.
+    #[cfg(target_os = "linux")]
+    Probe {
+        kind: ProbeKind,
+        path: *const PathChar,
+        flags: i32,
+        in_worker: bool,
+    },
     /// Runs `job` on a blocking thread: the file operations Windows has no
     /// overlapped form of (opens, metadata, renames, directory listings).
     /// The result is what [`BlockingJob::run`] returns.
@@ -546,6 +557,16 @@ pub(crate) enum Io {
         len: u32,
         offset: u64,
     },
+}
+
+/// What an [`Io::Probe`] tries.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeKind {
+    /// `openat(2)` of the path with the flags.
+    Open,
+    /// A new IPv4 stream socket.
+    Socket,
 }
 
 /// What an [`Io::Blocking`] runs. It lives in the operation's resources, so
@@ -568,6 +589,10 @@ impl Io {
     pub(crate) fn result_is_fd(&self) -> bool {
         #[cfg(unix)]
         if matches!(self, Io::OpenBeneath { .. }) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(self, Io::Probe { .. }) {
             return true;
         }
         matches!(self, Io::OpenAt { .. })
@@ -794,6 +819,13 @@ fn fd_num<T: Copy>(fd: T) -> i64 {
 #[cfg_attr(feature = "unstable-record", inline(always))]
 fn send_now(mut send: impl FnMut() -> isize) -> Option<i32> {
     if !budget::spend_budget() {
+        return None;
+    }
+    // The test hook's `EAGAIN` for UDP sends (`--cfg giong_inject_enobufs`,
+    // whose tests run on the readiness drivers: only UDP sends come here).
+    #[cfg(giong_inject_enobufs)]
+    if crate::inject_enobufs::datagram_send() {
+        budget::give_back_budget();
         return None;
     }
     loop {

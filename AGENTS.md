@@ -21,7 +21,7 @@ workspace, thirteen crates and three examples:
 | Path | Crate | What it is |
 |---|---|---|
 | `.` | `giong` | the runtime: executor, io_uring and epoll drivers, TCP/UDP/Unix sockets, files, timers, channels, child processes, pipes, signals |
-| `giong-http/` | `giong-http` | a strict HTTP/1.1 and HTTP/2 server library (bodies whole or streamed both ways; HTTP/2 through ALPN or prior knowledge, `src/h2/`), HTTPS behind the `tls` feature; an HTTP/1.1 and HTTP/2 client (proxies, gzip, streamed bodies; HTTP/2 in `src/client/h2.rs`) behind `client`; HTTP/3 for both behind `http3` (Rust 1.85; `unstable-http3` is its old name) |
+| `giong-http/` | `giong-http` | a strict HTTP/1.1 and HTTP/2 server library (bodies whole or streamed both ways; HTTP/2 through ALPN or prior knowledge, `src/h2/`), HTTPS behind the `tls` feature; an HTTP/1.1 and HTTP/2 client (proxies, gzip, streamed bodies; HTTP/2 in `src/client/h2.rs`) behind `client`; HTTP/3 for both behind `http3` (Rust 1.85; `unstable-http3` is its old name); WebSocket for both behind `websocket` (`src/websocket/`, `src/client/websocket.rs`; Autobahn in `autobahn/`) |
 | `giong-tls/` | `giong-tls` | TLS on rustls |
 | `giong-postgres/` | `giong-postgres` | a PostgreSQL client and per-worker pool |
 | `giong-mysql/` | `giong-mysql` | a MySQL and MariaDB client and per-worker pool |
@@ -63,7 +63,7 @@ Where the code is:
 | `src/net/fds.rs`, `src/net/activation.rs` | passing descriptors over Unix sockets (`SCM_RIGHTS`), Unix addresses and peer credentials; socket activation (`LISTEN_FDS`) |
 | `src/error.rs` | `Code`: every `GIONG-Exxxx` code, of every crate |
 | `src/notify.rs` | the cross-thread wake-up handshakes, model-checked with loom |
-| `src/sandbox.rs`, `src/sandbox/linux.rs` | `Builder::sandbox`: io_uring restrictions on each worker's ring, Linux 7.0's per-task restrictions and open filters, the check `giong::fs` makes before an operation by path, audit mode |
+| `src/sandbox.rs`, `src/sandbox/` | `Builder::sandbox`: io_uring restrictions on each worker's ring, Linux 7.0's per-task restrictions and open filters (`linux.rs`), the check `giong::fs` makes before an operation by path, audit mode; `sandbox::seal()`: Landlock (`landlock.rs`) and seccomp (`seccomp.rs`) on every thread, then the self-proof (`seal.rs`, which submits `Io::Probe` on each ring) |
 | `src/grant.rs` | capability grants (`unstable-grants`): `Grant`, the chain of grants a task runs under, the checks the network, `giong::fs` and `Command` make, secrets, the journal of refusals |
 | `src/observe.rs` | `Handle::pulse`, `snapshot`, profiles and `Source`s: what giong-mcp reads |
 | `src/observe/requests.rs` | request tracing: `RequestTrace`, `wait`, `set_route`, `take_requests` |
@@ -367,6 +367,13 @@ is loaded.
   changes the whole test binary, so such tests live in `tests/signal.rs`. Tests that need
   a child process with a particular environment re-run their own test binary with an
   environment variable set (see `tests/process.rs` and `tests/activation.rs`).
+- **`MSG_DONTWAIT` on a macOS send does not mean "do not wait for room".** Only the
+  socket's non-blocking mode does that. The flag only makes a send give up at once with
+  `EAGAIN` when another thread holds the socket's send-buffer lock, and kqueue never reports
+  the lock coming free. The workers' UDP sockets of a port are one socket on macOS, so a
+  send there passes `sys::SEND_DONTWAIT` (0 on macOS), never `MSG_DONTWAIT`, and a UDP
+  `EAGAIN` is retried on a timer (`driver/readiness/nobufs.rs`), not waited out on a
+  "writable" event, which a UDP socket with room never sends again.
 - **gVisor is not Linux.** Its network stack records `SO_REUSEPORT` when a socket binds
   (Linux reads it when the next socket binds), its `somaxconn` is 1024, and it has no
   `SO_COOKIE` and no io_uring giong can use. Socket code that relies on when Linux reads

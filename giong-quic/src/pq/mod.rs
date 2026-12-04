@@ -61,6 +61,7 @@ macro_rules! wide {
     };
 }
 
+pub(crate) mod ct;
 pub(crate) mod mldsa;
 pub(crate) mod mlkem;
 pub(crate) mod sha3;

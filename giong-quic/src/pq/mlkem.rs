@@ -581,6 +581,9 @@ impl DecapsKey {
     pub(crate) fn generate(mut seed: [u8; 64]) -> Box<Self> {
         let mut g = sha3_512(&[&seed[..32], &[K as u8]]);
         let rho: [u8; 32] = g[..32].try_into().expect("32 of 64 bytes");
+        // ρ is the last 32 bytes of the encapsulation key, sent to the
+        // peer: the matrix sampled from it may take its time.
+        super::ct::public(&rho);
         let mut sigma: [u8; 32] = g[32..].try_into().expect("32 of 64 bytes");
         // On the heap from the start: about 9 KiB, and a move would leave
         // a copy of the secret behind.
@@ -710,6 +713,16 @@ impl DecapsKey {
             hash: rest[..32].try_into().unwrap(),
             z: rest[32..].try_into().unwrap(),
         })
+    }
+}
+
+/// For the constant-time check (`ct.rs`): the secret half of the key
+/// marked secret, the rest (t̂, Â, the encapsulation key, its hash) public.
+#[cfg(test)]
+impl DecapsKey {
+    pub(crate) fn mark_secret_for_tests(&mut self) {
+        super::ct::valgrind::secret(&self.s);
+        super::ct::valgrind::secret(&self.z);
     }
 }
 

@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 giong = { path = "../.." }
-giong-http = { path = "..", features = ["client", "http3"] }
+giong-http = { path = "..", features = ["client", "http3", "websocket"] }
 # The h3_server and h3_client targets: QUIC over loopback.
 giong-quic = { path = "../../giong-quic", features = ["unstable-rustls"] }
 rcgen = "0.13"
@@ -109,6 +109,13 @@ bench = false
 [[bin]]
 name = "h3_client"
 path = "fuzz_targets/h3_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket"
+path = "fuzz_targets/websocket.rs"
 test = false
 doc = false
 bench = false

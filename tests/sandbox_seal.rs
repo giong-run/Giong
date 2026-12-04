@@ -1,0 +1,362 @@
+//! Sealing the sandbox (`giong::sandbox::seal`). A sealed process stays
+//! sealed, so every case runs in a copy of this test binary of its own: the
+//! parent test starts it with `GIONG_SEAL_CASE` naming the case, and the
+//! child runs only that case.
+//!
+//! Which layers apply depends on the kernel: seccomp on every kernel, the
+//! Landlock domain where Landlock has ABI 8 (one call for every thread). Each
+//! case checks what the kernel it runs on can do, as
+//! `giong::sandbox::report()` describes it; with
+//! `GIONG_TEST_EXPECT_SANDBOX=complete` a missing layer fails the case.
+
+#![cfg(target_os = "linux")]
+
+use std::process::Command;
+
+use giong::error::{self, Code};
+use giong::sandbox::{FileAccess, Layer, LayerState, Network, Report, Sandbox};
+
+const CASE: &str = "GIONG_SEAL_CASE";
+
+/// Runs `case` in a child process; returns its stderr. Fails the test if
+/// the child failed.
+fn run_case(case: &str, env: &[(&str, &str)]) -> String {
+    let exe = std::env::current_exe().unwrap();
+    // LeakSanitizer checks for leaks at exit by attaching to the process
+    // with ptrace, which a sealed process refuses (scripts/check.sh asan).
+    let asan = match std::env::var("ASAN_OPTIONS") {
+        Ok(o) => format!("{o} detect_leaks=0"),
+        Err(_) => "detect_leaks=0".to_string(),
+    };
+    let out = Command::new(exe)
+        .args(["--exact", "child", "--nocapture", "--test-threads=1"])
+        .env(CASE, case)
+        .env("ASAN_OPTIONS", asan)
+        .env_remove("GIONG_SANDBOX")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "case {case} failed:\n{stdout}\n{stderr}"
+    );
+    stderr
+}
+
+/// The child: runs the case its parent named.
+#[test]
+fn child() {
+    let Ok(case) = std::env::var(CASE) else {
+        return;
+    };
+    match case.as_str() {
+        "none" => case_none(),
+        "read_only_no_network" => case_read_only_no_network(),
+        "read_write" => case_read_write(),
+        "audit" => case_audit(),
+        "unsandboxed" => case_unsandboxed(),
+        "require" => case_require(),
+        other => panic!("unknown case {other}"),
+    }
+}
+
+fn expect_complete() -> bool {
+    std::env::var("GIONG_TEST_EXPECT_SANDBOX").as_deref() == Ok("complete")
+}
+
+fn state(report: &Report, layer: Layer) -> LayerState {
+    report
+        .layer(layer)
+        .unwrap_or_else(|| panic!("no {layer:?} line: {report:?}"))
+        .state
+}
+
+/// Checks the seal's lines: seccomp and the proof always, Landlock where
+/// the kernel has it (or must, under `GIONG_TEST_EXPECT_SANDBOX=complete`).
+/// Returns whether Landlock was applied.
+fn check_sealed(report: &Report) -> bool {
+    assert_eq!(
+        state(report, Layer::Seccomp),
+        LayerState::Applied,
+        "{report:?}"
+    );
+    let landlock = state(report, Layer::Landlock);
+    // Read-only access on a kernel without open filters (Linux 7.0) and
+    // without a Landlock domain for every thread (ABI 8) leaves the rings
+    // able to open for writing: the proof must find that door.
+    let ring_door = report.files == FileAccess::ReadOnly
+        && giong::driver_kind() == giong::DriverKind::IoUring
+        && state(report, Layer::OpenFilters) == LayerState::Unavailable
+        && landlock != LayerState::Applied;
+    let proof = report.layer(Layer::SelfProof).unwrap();
+    if ring_door {
+        assert_eq!(proof.state, LayerState::Unavailable, "{report:?}");
+        assert!(
+            proof
+                .detail
+                .contains("openat /dev/null for writing (succeeded)"),
+            "{report:?}"
+        );
+    } else {
+        assert_eq!(proof.state, LayerState::Applied, "{report:?}");
+    }
+    if expect_complete() {
+        assert_ne!(landlock, LayerState::Unavailable, "{report:?}");
+    } else if landlock == LayerState::Unavailable {
+        eprintln!("note: no Landlock domain on this kernel: {report:?}");
+    }
+    landlock == LayerState::Applied
+}
+
+/// On Linux 7.0 to 7.1.7 with per-task restrictions, the report names
+/// CVE-2026-80713 (restrictions dropped across execve), closed by the seal.
+fn check_advisories(report: &Report) {
+    // SAFETY: `uname` fills the struct, all-zero being a valid start, and
+    // NUL-terminates `release`.
+    let release = unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        assert_eq!(libc::uname(&mut u), 0);
+        std::ffi::CStr::from_ptr(u.release.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut v = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let v = (
+        v.next().unwrap_or(0),
+        v.next().unwrap_or(0),
+        v.next().unwrap_or(0),
+    );
+    let task = state(report, Layer::TaskRestrictions) == LayerState::Applied;
+    let cve = report.advisories.iter().find(|a| a.id == "CVE-2026-80713");
+    if task && ((7, 0, 0)..(7, 1, 8)).contains(&v) {
+        let cve = cve.unwrap_or_else(|| panic!("no advisory on {release}: {report:?}"));
+        assert!(cve.mitigated, "{cve:?}");
+    } else {
+        assert!(cve.is_none(), "{release}: {report:?}");
+    }
+}
+
+/// `err` is a refusal by a layer of the sandbox.
+fn refused(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+}
+
+/// Starting a program fails, from a worker and from a new thread.
+fn exec_is_refused() {
+    let e = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("true")
+        .output()
+        .unwrap_err();
+    assert!(refused(&e), "{e}");
+    let e = std::thread::spawn(|| Command::new("/bin/true").status().unwrap_err())
+        .join()
+        .unwrap();
+    assert!(refused(&e), "{e}");
+}
+
+/// A TCP connection made before the seal keeps working after it.
+async fn connected_pair() -> (giong::net::TcpStream, giong::net::TcpStream) {
+    let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = giong::net::TcpStream::connect(addr).await.unwrap();
+    let server = listener.accept().await.unwrap();
+    (client, server)
+}
+
+async fn round_trip(a: &giong::net::TcpStream, b: &giong::net::TcpStream) {
+    a.write_all(&b"ping"[..]).await.0.unwrap();
+    let mut got = Vec::new();
+    while got.len() < 4 {
+        let data = b.recv().await.unwrap();
+        assert!(!data.is_empty());
+        got.extend_from_slice(&data);
+    }
+    assert_eq!(got, b"ping");
+}
+
+fn case_none() {
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .block_on(async {
+            let (a, b) = connected_pair().await;
+            let report = giong::sandbox::seal().await.unwrap();
+            let landlock = check_sealed(&report);
+            assert_eq!(report.network, Network::Connect);
+            check_advisories(&report);
+            // Reports on every worker show the seal.
+            let handle = giong::handle();
+            for worker in 0..handle.workers() {
+                let other = handle
+                    .spawn_on(worker, || async { giong::sandbox::report().unwrap() })
+                    .await
+                    .unwrap();
+                assert_eq!(state(&other, Layer::Seccomp), LayerState::Applied);
+            }
+
+            exec_is_refused();
+            let e = std::fs::read("/proc/version").unwrap_err();
+            assert!(refused(&e), "{e}");
+            let e = std::fs::remove_file("/giong-seal-test-missing").unwrap_err();
+            assert!(refused(&e), "{e}");
+            if landlock {
+                // The runtime's own figures stay readable.
+                assert!(std::fs::read_to_string("/proc/self/status").is_ok());
+            }
+            // Raw and netlink sockets are refused; TCP is not.
+            // SAFETY: plain socket(2) calls; descriptors, if any, are closed.
+            unsafe {
+                let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0);
+                assert_eq!(fd, -1);
+                assert_eq!(*libc::__errno_location(), libc::EPERM);
+            }
+            round_trip(&a, &b).await;
+            let (c, d) = connected_pair().await;
+            round_trip(&d, &c).await;
+            // Names resolve with the configuration read before the seal.
+            let addrs = giong::net::lookup_host("localhost:80").await.unwrap();
+            assert!(addrs.into_iter().next().is_some());
+            // Sealing again proves again.
+            let again = giong::sandbox::seal().await.unwrap();
+            assert_eq!(state(&again, Layer::SelfProof), LayerState::Applied);
+        })
+        .unwrap();
+}
+
+fn case_read_only_no_network() {
+    let dir = std::env::temp_dir().join(format!("giong-seal-ro-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+    giong::Builder::new()
+        .sandbox(
+            Sandbox::best_effort()
+                .files(FileAccess::ReadOnly)
+                .network(Network::None),
+        )
+        .block_on(async {
+            let (a, b) = connected_pair().await;
+            let report = giong::sandbox::seal().await.unwrap();
+            check_sealed(&report);
+            assert_eq!(report.network, Network::None);
+            exec_is_refused();
+            assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"hello");
+            assert_eq!(giong::fs::read(dir.join("a.txt")).await.unwrap(), b"hello");
+            let e = std::fs::write(dir.join("a.txt"), b"no").unwrap_err();
+            assert!(refused(&e), "{e}");
+            let e = std::fs::remove_file(dir.join("a.txt")).unwrap_err();
+            assert!(refused(&e), "{e}");
+            // Connections made before the seal work; new ones cannot be made.
+            round_trip(&a, &b).await;
+            round_trip(&b, &a).await;
+            let e = giong::net::TcpListener::bind("127.0.0.1:0").unwrap_err();
+            assert!(refused(&e), "{e}");
+            let e = std::net::TcpStream::connect(a.local_addr().unwrap()).unwrap_err();
+            assert!(refused(&e), "{e}");
+        })
+        .unwrap();
+}
+
+fn case_read_write() {
+    let dir = std::env::temp_dir().join(format!("giong-seal-rw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort().files(FileAccess::ReadWrite))
+        .block_on(async {
+            let report = giong::sandbox::seal().await.unwrap();
+            check_sealed(&report);
+            exec_is_refused();
+            std::fs::write(dir.join("b.txt"), b"yes").unwrap();
+            giong::fs::write(dir.join("c.txt"), &b"yes"[..])
+                .await
+                .unwrap();
+            std::fs::remove_file(dir.join("b.txt")).unwrap();
+            let (a, b) = connected_pair().await;
+            round_trip(&a, &b).await;
+        })
+        .unwrap();
+}
+
+fn case_audit() {
+    giong::Builder::new()
+        .sandbox(Sandbox::audit())
+        .block_on(async {
+            let report = giong::sandbox::seal().await.unwrap();
+            assert_eq!(
+                state(&report, Layer::Seccomp),
+                LayerState::Audit,
+                "{report:?}"
+            );
+            assert_eq!(state(&report, Layer::Landlock), LayerState::Audit);
+            assert_eq!(state(&report, Layer::SelfProof), LayerState::Audit);
+            // Nothing is refused.
+            assert!(std::fs::read_to_string("/proc/self/status").is_ok());
+        })
+        .unwrap();
+}
+
+fn case_unsandboxed() {
+    giong::Builder::new()
+        .block_on(async {
+            let e = giong::sandbox::seal().await.unwrap_err();
+            assert_eq!(error::code(&e), Some(Code::SandboxNotConfigured), "{e}");
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        })
+        .unwrap();
+}
+
+fn case_require() {
+    let started = giong::Builder::new()
+        .sandbox(Sandbox::require())
+        .block_on(async { giong::sandbox::seal().await });
+    match started {
+        Ok(Ok(report)) => {
+            check_sealed(&report);
+            assert_eq!(state(&report, Layer::Landlock), LayerState::Applied);
+        }
+        // The runtime did not start, or sealing it lacked a layer.
+        Err(e) | Ok(Err(e)) => {
+            assert!(!expect_complete(), "{e}");
+            assert_eq!(error::code(&e), Some(Code::SandboxUnavailable), "{e}");
+            eprintln!("note: Sandbox::require cannot be sealed here: {e}");
+        }
+    }
+}
+
+#[test]
+fn sealing_refuses_exec_files_and_raw_sockets_and_proves_it() {
+    run_case("none", &[]);
+}
+
+#[test]
+fn sealing_with_no_network_keeps_connections_and_refuses_new_ones() {
+    run_case("read_only_no_network", &[]);
+}
+
+#[test]
+fn sealing_with_every_file_operation_still_refuses_exec() {
+    run_case("read_write", &[]);
+}
+
+#[test]
+fn sealing_on_the_epoll_driver_works_without_rings() {
+    run_case("none", &[("GIONG_DRIVER", "epoll")]);
+}
+
+#[test]
+fn sealing_in_audit_mode_refuses_nothing() {
+    run_case("audit", &[]);
+}
+
+#[test]
+fn sealing_without_a_sandbox_is_a_coded_error() {
+    run_case("unsandboxed", &[]);
+}
+
+#[test]
+fn sealing_a_required_sandbox_needs_every_layer() {
+    run_case("require", &[]);
+}

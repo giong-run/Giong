@@ -209,7 +209,7 @@ For each job, take the first that fits ([Choosing crates](../README.md#choosing-
    (`futures::join!`, `futures::select!`), Tokio's `sync` module.
 3. **A Tokio-ecosystem crate that takes a stream from you**, through
    `giong_compat::Compat::new(stream)`, only for a protocol giong has no crate for
-   (WebSocket with tokio-tungstenite, for one).
+   (WebSocket has one: giong-http's `websocket` feature).
 4. **Never a crate that needs the Tokio runtime** on a worker (sqlx, reqwest, tonic's
    transport, most cloud SDKs). If you must use one, run it on a Tokio runtime in a thread
    of its own and pass work to it over a channel.

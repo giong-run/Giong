@@ -1,0 +1,9 @@
+{
+  "outdir": "/autobahn/reports",
+  "servers": [
+    { "agent": "giong", "url": "ws://127.0.0.1:9001" }
+  ],
+  "cases": ["*"],
+  "exclude-cases": [],
+  "exclude-agent-cases": {}
+}
