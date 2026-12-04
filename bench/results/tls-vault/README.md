@@ -1,7 +1,7 @@
 # The TLS key vault: what it costs
 
 Change: `giong-tls/src/vault.rs` (new), `giong-tls/src/records.rs`
-(`changelog.d/tls-key-vault.md`). Off by default; `GIONG_TLS_VAULT=on` turns it on.
+(`changelog.d/tls-key-vault.md`). Off by default; `KeyVault::Preferred` or `GIONG_TLS_VAULT=on` (used here) turns it on.
 Measured on a 4-vCPU cloud VM (Intel Xeon, family 6 model 173, PKU and OSPKE on), Linux
 6.18.44, Rust 1.97.0, against the tree it is based on (29faab2, the server key schedule of
 #707).

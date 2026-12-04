@@ -669,6 +669,16 @@ codes! {
     /// as client certificates on an acceptor made from a rustls
     /// configuration.
     TlsConfig = 2013, InvalidInput, "TLS setting not possible here";
+    /// The TLS key vault was required (`KeyVault::Required`) and this
+    /// machine has no memory protection keys: the CPU lacks PKU (arm64,
+    /// x86 before Skylake-SP or Zen 3), the kernel or hypervisor does not
+    /// expose it, or it runs under Valgrind.
+    TlsKeyVaultUnavailable = 2014, Unsupported, "the TLS key vault is not available";
+    /// Under `KeyVault::Required`, a connection's TLS keys could not go into
+    /// the key vault: TLS 1.2, a FIPS cipher suite, a rustls configuration
+    /// without secret extraction, or no memory for the vault. The
+    /// connection was closed.
+    TlsKeyVaultRefused = 2015, Unsupported, "TLS keys cannot go into the key vault";
     /// The process that was to hold a private key apart from the server
     /// (`Certificates::from_pem_isolated`) did not start: it could not be
     /// run, the key file cannot be read or does not hold a usable key, or

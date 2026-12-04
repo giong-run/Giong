@@ -23,6 +23,7 @@ use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedS
 use rustls::{AlertDescription, HandshakeKind, ProtocolVersion};
 
 use crate::records::{self, Records};
+use crate::vault;
 
 /// The most a connection holds of records rustls has not used up yet: a
 /// handshake message of up to 64 KiB spread over records (what rustls'
@@ -87,6 +88,9 @@ pub(crate) struct User {
     /// [`records::takes`] it: rustls' configuration allows secret
     /// extraction and `GIONG_TLS_RECORDS` does not say `rustls`.
     records: bool,
+    /// [`Records`] keeps its keys in the key vault (see [`crate::KeyVault`]),
+    /// where the thread has one.
+    vault: bool,
     /// [`Records`]: `close_notify` has been queued.
     closed: bool,
     /// Records rustls has emitted that wait to be sent: handshake messages,
@@ -125,10 +129,12 @@ impl std::ops::DerefMut for Server {
 
 impl User {
     /// `records`: the connection may move to [`Records`] after its
-    /// handshake (see [`records::allowed`]).
+    /// handshake (see [`records::allowed`]). `vault`: its keys then go into
+    /// the key vault.
     pub(crate) fn server(
         conn: UnbufferedServerConnection,
         records: bool,
+        vault: bool,
     ) -> Result<Self, rustls::Error> {
         Self::new(
             Side::Server(Box::new(Server {
@@ -136,20 +142,23 @@ impl User {
                 traffic: None,
             })),
             records,
+            vault,
         )
     }
 
     pub(crate) fn client(
         conn: UnbufferedClientConnection,
         records: bool,
+        vault: bool,
     ) -> Result<Self, rustls::Error> {
-        Self::new(Side::Client(Box::new(conn)), records)
+        Self::new(Side::Client(Box::new(conn)), records, vault)
     }
 
-    fn new(side: Side, records: bool) -> Result<Self, rustls::Error> {
+    fn new(side: Side, records: bool, vault: bool) -> Result<Self, rustls::Error> {
         let mut user = Self {
             side,
             records,
+            vault,
             closed: false,
             queued: Vec::new(),
             partial: Vec::new(),
@@ -217,6 +226,44 @@ impl User {
         Some(group.name())
     }
 
+    /// Under [`KeyVault::Required`](crate::KeyVault::Required), after the
+    /// handshake: why this connection's keys are not, and will not be, in
+    /// the key vault behind a protection key, if they are not. A
+    /// connection still with rustls whose records take it at its next read
+    /// or write counts as in the vault: [`take_records`](Self::take_records)
+    /// puts its keys there or fails the stream.
+    pub(crate) fn vault_refusal(&self) -> Option<&'static str> {
+        if self.failed.is_some() {
+            return Some(
+                "the connection failed as its keys moved into the vault (no vault memory?)",
+            );
+        }
+        if let Side::Records(r) = &self.side {
+            return if r.in_vault() && vault::protected() {
+                None
+            } else {
+                Some("this thread has no protection key for the vault")
+            };
+        }
+        let common = self.common_state()?;
+        let version = common.protocol_version();
+        if version != Some(ProtocolVersion::TLSv1_3) {
+            return Some("the connection uses TLS 1.2, whose keys rustls keeps");
+        }
+        if !records::takes(version, common.negotiated_cipher_suite()) {
+            return Some("the cipher suite stays with rustls (FIPS)");
+        }
+        if !self.records {
+            return Some(
+                "rustls keeps this connection's keys (no secret extraction, or GIONG_TLS_RECORDS=rustls)",
+            );
+        }
+        if !(self.vault && vault::use_vault() && vault::protected()) {
+            return Some("this thread has no protection key for the vault");
+        }
+        None
+    }
+
     /// Moves a connection whose handshake is over from rustls to
     /// [`Records`], when it may and nothing is in the way: rustls holds no
     /// received bytes (`partial` is empty) and nothing has failed.
@@ -238,8 +285,8 @@ impl User {
             return;
         }
         let taken = match mem::replace(&mut self.side, Side::Moving) {
-            Side::Server(c) => Records::server(c.conn, c.traffic),
-            Side::Client(c) => Records::client(*c),
+            Side::Server(c) => Records::server(c.conn, c.traffic, self.vault),
+            Side::Client(c) => Records::client(*c, self.vault),
             other => {
                 self.side = other;
                 return;
@@ -303,6 +350,7 @@ impl User {
         let mut user = Self {
             side: Side::Records(Box::new(records)),
             records: false,
+            vault: false,
             closed: false,
             queued: Vec::new(),
             partial: Vec::new(),

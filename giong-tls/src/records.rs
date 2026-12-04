@@ -421,6 +421,15 @@ impl Schedule {
         })
     }
 
+    /// The two traffic secrets, read through `gate`.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn secrets<'a>(&'a self, gate: &'a Gate) -> &'a Traffic2 {
+        match &self.secrets {
+            TrafficSecrets::Inline(b) => b,
+            TrafficSecrets::Vault(s) => s.get(gate),
+        }
+    }
+
     /// Moves one direction to its next traffic secret and returns its key,
     /// whose records count from 0.
     fn next_key(&mut self, sending: bool, vaulted: bool, gate: &Gate) -> Result<Key, Error> {
@@ -634,13 +643,15 @@ impl Records {
     /// has checked [`takes`] and that rustls holds no received bytes.
     /// `traffic`: the secrets caught during its handshake (see
     /// [`capture`]), if any; without them rustls keeps the key schedule.
+    /// `vault`: the keys go into the thread's key vault, where it has one.
     pub(crate) fn server(
         conn: UnbufferedServerConnection,
         traffic: Option<capture::Traffic>,
+        vault: bool,
     ) -> Result<Self, Error> {
         let settled = describe(&conn);
         let (secrets, kernel) = conn.dangerous_into_kernel_connection()?;
-        let vaulted = vault::use_vault();
+        let vaulted = vault && vault::use_vault();
         let gate = Gate::open(vaulted);
         let schedule = traffic.and_then(|t| Schedule::server(&t, &secrets.tx.1, vaulted, &gate));
         let peer = match schedule {
@@ -655,10 +666,10 @@ impl Records {
     }
 
     /// [`server`](Self::server) for a client connection.
-    pub(crate) fn client(conn: UnbufferedClientConnection) -> Result<Self, Error> {
+    pub(crate) fn client(conn: UnbufferedClientConnection, vault: bool) -> Result<Self, Error> {
         let settled = describe(&conn);
         let (secrets, kernel) = conn.dangerous_into_kernel_connection()?;
-        let vaulted = vault::use_vault();
+        let vaulted = vault && vault::use_vault();
         let gate = Gate::open(vaulted);
         let records = Self::new(
             secrets,
@@ -693,6 +704,11 @@ impl Records {
             answered: false,
             vaulted,
         })
+    }
+
+    /// The keys are in the thread's key vault.
+    pub(crate) fn in_vault(&self) -> bool {
+        self.vaulted
     }
 
     pub(crate) fn is_server(&self) -> bool {
@@ -1141,15 +1157,20 @@ mod handoff {
     const NONE: u16 = u16::MAX;
 
     impl Key {
-        fn export(&self, out: &mut Vec<u8>) {
-            let secret = &self.secret.bytes[..usize::from(self.secret.len)];
-            out.push(self.secret.len);
-            out.extend_from_slice(secret);
-            out.extend_from_slice(&self.iv);
+        fn export(&self, gate: &Gate, out: &mut Vec<u8>) {
+            let bytes = self.material.get(gate);
+            out.push(bytes.secret.len);
+            out.extend_from_slice(bytes.secret.get());
+            out.extend_from_slice(&bytes.iv);
             out.extend_from_slice(&self.seq.to_be_bytes());
         }
 
-        fn import(r: &mut Reader<'_>, algorithm: &'static aead::Algorithm) -> io::Result<Self> {
+        fn import(
+            r: &mut Reader<'_>,
+            algorithm: &'static aead::Algorithm,
+            vaulted: bool,
+            gate: &Gate,
+        ) -> io::Result<Self> {
             let len = usize::from(r.u8()?);
             if len != algorithm.key_len() || len > 32 {
                 return Err(invalid("a key of the wrong length"));
@@ -1161,12 +1182,19 @@ mod handoff {
             secret.bytes[..len].copy_from_slice(r.take(len)?);
             let iv = r.take(aead::NONCE_LEN)?.try_into().expect("12");
             let seq = r.u64()?;
+            let bytes = KeyBytes { secret, iv };
+            let material = if vaulted {
+                Material::Vault(
+                    Slot::new(gate, bytes).map_err(|_| invalid("no vault memory for its keys"))?,
+                )
+            } else {
+                Material::Inline(bytes)
+            };
             Ok(Key {
                 // Built at the first record, as after an idle period.
                 sealing: None,
                 algorithm,
-                secret,
-                iv,
+                material,
                 seq,
             })
         }
@@ -1194,8 +1222,9 @@ mod handoff {
             out.push(u8::from(self.resumed));
             out.push(self.warnings_left);
             out.extend_from_slice(&self.record_limit.to_be_bytes());
-            self.rx.export(out);
-            self.tx.export(out);
+            let gate = Gate::open(self.vaulted);
+            self.rx.export(&gate, out);
+            self.tx.export(&gate, out);
             match &self.alpn {
                 Some(alpn) => {
                     out.extend_from_slice(&(alpn.len() as u16).to_be_bytes());
@@ -1217,16 +1246,26 @@ mod handoff {
             // the next process can follow a `KeyUpdate`. Zero: none.
             match &self.peer {
                 Peer::Server(schedule) => {
-                    out.push(schedule.rx.len);
-                    out.extend_from_slice(schedule.rx.get());
-                    out.extend_from_slice(schedule.tx.get());
+                    let both = schedule.secrets(&gate);
+                    out.push(both.rx.len);
+                    out.extend_from_slice(both.rx.get());
+                    out.extend_from_slice(both.tx.get());
                 }
                 _ => out.push(0),
             }
         }
 
-        /// The connection [`export`](Self::export) wrote.
+        /// The connection [`export`](Self::export) wrote. Its keys go into
+        /// the thread's key vault when `GIONG_TLS_VAULT=on`.
         pub(crate) fn import(r: &mut Reader<'_>) -> io::Result<Self> {
+            let vaulted = vault::env_on() && vault::use_vault();
+            let gate = Gate::open(vaulted);
+            let records = Self::import_keys(r, vaulted, &gate);
+            vault::scrub_stack();
+            records
+        }
+
+        fn import_keys(r: &mut Reader<'_>, vaulted: bool, gate: &Gate) -> io::Result<Self> {
             let server = match r.u8()? {
                 0 => true,
                 1 => false,
@@ -1241,8 +1280,8 @@ mod handoff {
             let resumed = r.u8()? != 0;
             let warnings_left = r.u8()?.min(WARNINGS);
             let record_limit = r.u64()?;
-            let rx = Key::import(r, algorithm)?;
-            let tx = Key::import(r, algorithm)?;
+            let rx = Key::import(r, algorithm, vaulted, gate)?;
+            let tx = Key::import(r, algorithm, vaulted, gate)?;
             let alpn = match r.u16()? {
                 NONE => None,
                 len => Some(Box::from(r.take(usize::from(len))?)),
@@ -1270,13 +1309,22 @@ mod handoff {
                     if !server || len != hash_len {
                         return Err(invalid("a key schedule that does not fit the connection"));
                     }
-                    let rx = Secret::new(r.take(len)?).expect("48 bytes at most");
-                    let tx = Secret::new(r.take(len)?).expect("48 bytes at most");
+                    let both = Traffic2 {
+                        rx: Secret::new(r.take(len)?).expect("48 bytes at most"),
+                        tx: Secret::new(r.take(len)?).expect("48 bytes at most"),
+                    };
+                    let secrets = if vaulted {
+                        TrafficSecrets::Vault(
+                            Slot::new(gate, both)
+                                .map_err(|_| invalid("no vault memory for its key schedule"))?,
+                        )
+                    } else {
+                        TrafficSecrets::Inline(both)
+                    };
                     Peer::Server(Schedule {
                         hkdf,
                         aead: algorithm,
-                        rx,
-                        tx,
+                        secrets,
                     })
                 }
             };
@@ -1294,6 +1342,7 @@ mod handoff {
                 // At most one more answer than the old process would have
                 // sent: a key update answered there is already on the wire.
                 answered: false,
+                vaulted,
             })
         }
     }
@@ -1344,10 +1393,10 @@ pub(crate) mod harness {
         ) -> Pair {
             let name = ServerName::try_from("localhost").expect("a name");
             let server = UnbufferedServerConnection::new(server_config)
-                .and_then(|c| User::server(c, server_records))
+                .and_then(|c| User::server(c, server_records, crate::vault::env_on()))
                 .expect("a server");
             let client = UnbufferedClientConnection::new(client_config, name)
-                .and_then(|c| User::client(c, client_records))
+                .and_then(|c| User::client(c, client_records, crate::vault::env_on()))
                 .expect("a client");
             let mut pair = Pair { client, server };
             for _ in 0..16 {
@@ -1781,12 +1830,14 @@ mod tests {
 
     /// A server handed over to another process keeps its own key schedule:
     /// both directions follow `KeyUpdate`s after the move. Before, a
-    /// handed-over connection ended at the first one.
+    /// handed-over connection ended at the first one. With the key vault
+    /// on, the keys leave one vault and go into the other.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     #[test]
     fn a_handed_over_server_follows_key_updates() {
         let cert = cert();
-        for suite in tls13() {
+        for (suite, vault) in tls13().into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            crate::vault::testing::force(vault);
             let (server, client) = configs(&cert, suite);
             let mut pair = Pair::with(server, client, false, true);
             let _ = pair.exchange();
@@ -1797,6 +1848,8 @@ mod tests {
             let mut r = crate::handoff::Reader::new(&state).unwrap();
             let moved = Records::import(&mut r).unwrap();
             assert!(matches!(moved.peer, Peer::Server(_)), "{suite:?}");
+            assert_eq!(moved.vaulted, vault, "{suite:?}");
+            assert_eq!(records.vaulted, vault, "{suite:?}");
             *records = moved;
             for round in 0..3 {
                 let mut wire = Vec::new();

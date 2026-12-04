@@ -118,6 +118,7 @@ pub use received::Received;
 /// A certificate in DER form, as [`TlsStream::peer_certificates`] returns
 /// it: from `rustls-pki-types` 1.x, which stays at 1.x whatever rustls does.
 pub use rustls_pki_types::CertificateDer;
+pub use vault::KeyVault;
 
 /// Entry points for the fuzz targets in `giong-tls/fuzz`. Only built by
 /// `cargo fuzz` (`--cfg fuzzing`); not part of the API.
@@ -160,6 +161,36 @@ use user::User;
 /// the rustls version giong-tls uses, which a minor release may raise.
 #[cfg(feature = "unstable-rustls")]
 pub use rustls;
+
+/// `mode`, if this machine can give it.
+fn vault_mode(mode: KeyVault) -> io::Result<KeyVault> {
+    if mode == KeyVault::Required && !vault::protection_keys() {
+        return Err(coded(
+            Code::TlsKeyVaultUnavailable,
+            "KeyVault::Required needs memory protection keys (PKU), which this machine does not have",
+            "use KeyVault::Preferred, which keeps keys in the vault with what the machine offers, \
+             or run on an x86-64 CPU with PKU (`grep -w ospke /proc/cpuinfo`).",
+        ));
+    }
+    Ok(mode)
+}
+
+/// `stream`, unless [`KeyVault::Required`] and its keys are not in the
+/// vault: the connection is then closed before any data.
+fn vault_checked(stream: TlsStream, mode: KeyVault) -> io::Result<TlsStream> {
+    if mode != KeyVault::Required {
+        return Ok(stream);
+    }
+    let Some(why) = stream.conn().vault_refusal() else {
+        return Ok(stream);
+    };
+    Err(coded(
+        Code::TlsKeyVaultRefused,
+        format!("KeyVault::Required: the connection's keys cannot go into the key vault: {why}"),
+        "allow TLS 1.3 only, give from_rustls a configuration with enable_secret_extraction, \
+         or use KeyVault::Preferred to let such connections keep their keys on the heap.",
+    ))
+}
 
 fn coded(
     code: Code,
@@ -507,6 +538,7 @@ pub struct TlsAcceptor {
     chacha: Option<Arc<ServerConfig>>,
     handshake_timeout: Duration,
     ktls: ktls::Plan,
+    vault: KeyVault,
     /// From [`with_certificates`](Self::with_certificates): what the
     /// configurations were built from, to build them again with client
     /// authentication. `None` for [`from_rustls`](Self::from_rustls).
@@ -537,6 +569,7 @@ impl TlsAcceptor {
             chacha: None,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             ktls: ktls::Plan::Off,
+            vault: KeyVault::Off,
             certificates: None,
         }
     }
@@ -715,6 +748,28 @@ impl TlsAcceptor {
         self.ktls.unavailable()
     }
 
+    /// Where connections keep their keys once the handshake is over: see
+    /// [`KeyVault`]. [`KeyVault::Off`] by default, which the environment
+    /// variable `GIONG_TLS_VAULT=on` turns into [`KeyVault::Preferred`].
+    ///
+    /// Fails with `GIONG-E2014` for [`KeyVault::Required`] on a machine
+    /// without memory protection keys.
+    ///
+    /// ```no_run
+    /// use giong_tls::{Certificates, KeyVault, TlsAcceptor};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let certs = Certificates::from_pem(&std::fs::read("cert.pem")?, &std::fs::read("key.pem")?)?;
+    /// let acceptor = TlsAcceptor::with_certificates(&certs)?.key_vault(KeyVault::Preferred)?;
+    /// # let _ = acceptor;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn key_vault(mut self, mode: KeyVault) -> io::Result<Self> {
+        self.vault = vault_mode(mode)?;
+        Ok(self)
+    }
+
     /// Performs the TLS handshake on an accepted connection.
     ///
     /// With kernel TLS (see [`ktls`](Self::ktls)), the keys go to the kernel
@@ -745,11 +800,12 @@ impl TlsAcceptor {
         let Some(_) = &self.chacha else {
             let records = records::allowed(self.config.enable_secret_extraction);
             let conn = UnbufferedServerConnection::new(self.config.clone())
-                .and_then(|c| User::server(c, records))
+                .and_then(|c| User::server(c, records, self.vault.wanted()))
                 .map_err(tls_error)?;
-            return TlsStream::new(tcp, conn)
+            let stream = TlsStream::new(tcp, conn)
                 .handshake(self.handshake_timeout, Duration::ZERO, None)
-                .await;
+                .await?;
+            return vault_checked(stream, self.vault);
         };
         // The configuration depends on the ClientHello: wait for its start,
         // within the handshake's time.
@@ -763,11 +819,12 @@ impl TlsAcceptor {
         }
         let records = records::allowed(self.config.enable_secret_extraction);
         let conn = UnbufferedServerConnection::new(self.config_for(&first))
-            .and_then(|c| User::server(c, records))
+            .and_then(|c| User::server(c, records, self.vault.wanted()))
             .map_err(tls_error)?;
-        TlsStream::new(tcp, conn)
+        let stream = TlsStream::new(tcp, conn)
             .handshake(self.handshake_timeout, started.elapsed(), Some(first))
-            .await
+            .await?;
+        vault_checked(stream, self.vault)
     }
 }
 
@@ -776,6 +833,7 @@ impl std::fmt::Debug for TlsAcceptor {
         f.debug_struct("TlsAcceptor")
             .field("handshake_timeout", &self.handshake_timeout)
             .field("ktls", &self.ktls)
+            .field("key_vault", &self.vault)
             .finish_non_exhaustive()
     }
 }
@@ -805,6 +863,7 @@ pub struct TlsConnector {
     config: Arc<ClientConfig>,
     handshake_timeout: Duration,
     ktls: ktls::Plan,
+    vault: KeyVault,
 }
 
 impl TlsConnector {
@@ -825,6 +884,7 @@ impl TlsConnector {
             config,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             ktls: ktls::Plan::Off,
+            vault: KeyVault::Off,
         }
     }
 
@@ -1008,6 +1068,14 @@ impl TlsConnector {
         self.ktls.unavailable()
     }
 
+    /// Where connections keep their keys once the handshake is over; see
+    /// [`TlsAcceptor::key_vault`]. A client's records derive their next
+    /// keys through rustls, which keeps those secrets on its heap.
+    pub fn key_vault(mut self, mode: KeyVault) -> io::Result<Self> {
+        self.vault = vault_mode(mode)?;
+        Ok(self)
+    }
+
     /// Performs the TLS handshake on a connection to `server_name`, which the
     /// server's certificate must be valid for. `server_name` is a DNS name,
     /// sent to the server through SNI, or an IP address (`[...]` brackets
@@ -1047,14 +1115,15 @@ impl TlsConnector {
         };
         let records = records::allowed(self.config.enable_secret_extraction);
         let conn = UnbufferedClientConnection::new(self.config.clone(), name)
-            .and_then(|c| User::client(c, records))
+            .and_then(|c| User::client(c, records, self.vault.wanted()))
             .map_err(tls_error)?;
         let stream = TlsStream::new(tcp, conn);
         #[cfg(feature = "unstable-grants")]
         stream.named.set(named);
-        stream
+        let stream = stream
             .handshake(self.handshake_timeout, Duration::ZERO, None)
-            .await
+            .await?;
+        vault_checked(stream, self.vault)
     }
 }
 
@@ -1093,6 +1162,7 @@ impl std::fmt::Debug for TlsConnector {
         f.debug_struct("TlsConnector")
             .field("handshake_timeout", &self.handshake_timeout)
             .field("ktls", &self.ktls)
+            .field("key_vault", &self.vault)
             .finish_non_exhaustive()
     }
 }
