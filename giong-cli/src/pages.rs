@@ -1174,6 +1174,42 @@ A path that does not exist beneath the root is `NotFound`, as anywhere else, not
 
 [All error codes](README.md)
 "#),
+    (600, r#"# GIONG-E0600: the sandbox's self-proof found an open door
+
+Raised by `giong::sandbox::seal()` in a runtime started with `Builder::sandbox(Sandbox::require())`. In code: `giong::error::Code::SandboxProofFailed`. The error's kind is `Other`.
+
+## What happened
+
+`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
+
+None of the attempts can do harm when it is not refused: they name paths that do not exist and `/dev/null`, and close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
+
+The usual cause is a kernel that lacks a layer the sandbox's settings rely on. For example, `FileAccess::ReadOnly` relies on io_uring's open filters (Linux 7.0) or on a Landlock domain for every thread (Landlock ABI 8, `LANDLOCK_RESTRICT_SELF_TSYNC`) to refuse an open for writing submitted to a worker's ring; a kernel with neither lets it through. `giong::sandbox::report()` says what each layer got.
+
+## How to fix it
+
+- Do not run the service on this machine as it is: return the error from `main`, so the process exits.
+- Run on a kernel that has every layer the sandbox needs: Linux 7.0 or newer with Landlock enabled (it is in the default `lsm=` list of Ubuntu's, Fedora's and Debian's kernels).
+- Or choose settings this kernel can enforce: `FileAccess::None` refuses opens on the rings themselves (io_uring restrictions, every kernel), where `ReadOnly` needs the filters.
+- `Sandbox::best_effort()` seals the same way and reports the open doors once on stderr and in `giong::sandbox::report()` instead of failing.
+
+[All error codes](README.md)
+"#),
+    (601, r#"# GIONG-E0601: there is no sandbox to seal
+
+Raised by `giong::sandbox::seal()`. In code: `giong::error::Code::SandboxNotConfigured`. The error's kind is `InvalidInput`.
+
+## What happened
+
+`seal()` applies the last layers of the runtime's sandbox and proves them, but the runtime it was called in has no sandbox: it was started without `Builder::sandbox`, and `GIONG_SANDBOX` was not set. Nothing was applied.
+
+## How to fix it
+
+- Give the runtime a sandbox: `Builder::new().sandbox(Sandbox::require().files(...).network(...))`, then call `seal()` once start-up is done (listeners bound, files and pools opened).
+- Or set `GIONG_SANDBOX` to `none`, `read-only` or `read-write` for a best-effort sandbox with that file access.
+
+[All error codes](README.md)
+"#),
     (700, r#"# GIONG-E0700: the durable journal could not be written or read
 
 Raised by giong-durable, writing or reading a workflow journal (its own file journal, SQLite or PostgreSQL). In code: `giong::error::Code::DurableJournal`.

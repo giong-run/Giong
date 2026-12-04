@@ -63,7 +63,7 @@ Where the code is:
 | `src/net/fds.rs`, `src/net/activation.rs` | passing descriptors over Unix sockets (`SCM_RIGHTS`), Unix addresses and peer credentials; socket activation (`LISTEN_FDS`) |
 | `src/error.rs` | `Code`: every `GIONG-Exxxx` code, of every crate |
 | `src/notify.rs` | the cross-thread wake-up handshakes, model-checked with loom |
-| `src/sandbox.rs`, `src/sandbox/linux.rs` | `Builder::sandbox`: io_uring restrictions on each worker's ring, Linux 7.0's per-task restrictions and open filters, the check `giong::fs` makes before an operation by path, audit mode |
+| `src/sandbox.rs`, `src/sandbox/` | `Builder::sandbox`: io_uring restrictions on each worker's ring, Linux 7.0's per-task restrictions and open filters (`linux.rs`), the check `giong::fs` makes before an operation by path, audit mode; `sandbox::seal()`: Landlock (`landlock.rs`) and seccomp (`seccomp.rs`) on every thread, then the self-proof (`seal.rs`, which submits `Io::Probe` on each ring) |
 | `src/grant.rs` | capability grants (`unstable-grants`): `Grant`, the chain of grants a task runs under, the checks the network, `giong::fs` and `Command` make, secrets, the journal of refusals |
 | `src/observe.rs` | `Handle::pulse`, `snapshot`, profiles and `Source`s: what giong-mcp reads |
 | `src/observe/requests.rs` | request tracing: `RequestTrace`, `wait`, `set_route`, `take_requests` |

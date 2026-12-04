@@ -428,6 +428,8 @@ pub(crate) fn io_kind(io: &Io) -> (u8, i64) {
         Io::Blocking { .. } => (21, -1),
         #[cfg(windows)]
         Io::SendFile { fd, .. } => (22, fd_num(fd)),
+        #[cfg(target_os = "linux")]
+        Io::Probe { .. } => (23, -1),
     }
 }
 

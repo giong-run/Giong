@@ -31,8 +31,8 @@ use std::time::Duration;
 use crate::sys::uring::{self, sqe_flags, Ring, Sqe};
 
 use super::{
-    Io, IoUringFeature, KernelWorkaround, MultiIo, MultiKind, MultiPoll, Park, ZeroCopyHold,
-    F_BUF_MORE, ZC_COPIED,
+    Io, IoUringFeature, KernelWorkaround, MultiIo, MultiKind, MultiPoll, Park, ProbeKind,
+    ZeroCopyHold, F_BUF_MORE, ZC_COPIED,
 };
 use crate::buf::{BufPool, Received, RecvBuf, RingId};
 use crate::error::{Code, Error};
@@ -861,6 +861,24 @@ fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
             offset,
         } => Sqe::write(fd, buf, len, offset),
         Io::OpenAt { path, flags, mode } => Sqe::openat(cwd, path, flags, mode),
+        Io::Probe {
+            kind,
+            path,
+            flags,
+            in_worker,
+        } => {
+            let sqe = match kind {
+                ProbeKind::Open => Sqe::openat(cwd, path, flags, 0),
+                ProbeKind::Socket => {
+                    Sqe::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                }
+            };
+            if in_worker {
+                sqe.flags(sqe_flags::ASYNC)
+            } else {
+                sqe
+            }
+        }
         // `sys::OpenHow` is the kernel's `open_how`: three `u64`s.
         Io::OpenBeneath { dir, path, how } => Sqe::openat2(dir, path, how.cast()),
         #[cfg(test)]

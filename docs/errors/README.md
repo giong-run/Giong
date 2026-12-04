@@ -67,6 +67,8 @@ when it is no longer raised.
 | [GIONG-E0058](E0058.md) | `HandoffState` | a connection's hand-over state is not usable |
 | [GIONG-E0080](E0080.md) | `BudgetFull` | the budget is at its limit |
 | [GIONG-E0081](E0081.md) | `BudgetTooSmall` | a reservation larger than the budget |
+| [GIONG-E0600](E0600.md) | `SandboxProofFailed` | the sandbox's self-proof found an open door |
+| [GIONG-E0601](E0601.md) | `SandboxNotConfigured` | there is no sandbox to seal |
 
 ## macOS
 
