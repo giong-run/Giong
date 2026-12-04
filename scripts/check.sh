@@ -253,15 +253,16 @@ run_miri() {
     cargo +nightly miri test --quiet --lib --features allocator-api -- arena::
     cargo +nightly miri test --quiet -p giong-postgres --lib --features allocator-api -- row::
     cargo +nightly miri test --quiet -p giong-mysql --lib --features allocator-api -- row::
-    # giong-tls' own ML-KEM-768 and SHA-3: the volatile writes that wipe
-    # secrets, and on x86-64 the code for AVX2. Miri answers
+    # giong-tls' own ML-KEM-768, ML-DSA verification and SHA-3: the
+    # volatile writes that wipe secrets, and on x86-64 the code for AVX2. Miri answers
     # `is_x86_feature_detected!` from the features the build switches on, so
     # that code only runs in the second pass.
-    local pq=(pq::sha3 pq::tests::wiping pq::mlkem::tests::both_codes pq::mlkem::tests::samples)
-    echo "== Miri: giong-tls (ML-KEM-768 and SHA-3)"
+    local pq=(pq::sha3 pq::tests::wiping pq::mlkem::tests::both_codes pq::mlkem::tests::samples
+        pq::mldsa::tests::the_inverse mldsa_referee::one_signature)
+    echo "== Miri: giong-tls (ML-KEM-768, ML-DSA and SHA-3)"
     cargo +nightly miri test --quiet -p giong-tls --lib -- "${pq[@]}"
     if [ "$(uname -m)" = x86_64 ]; then
-        echo "== Miri: giong-tls (ML-KEM-768 and SHA-3, the code for AVX2)"
+        echo "== Miri: giong-tls (ML-KEM-768, ML-DSA and SHA-3, the code for AVX2)"
         RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+avx2,+bmi1,+bmi2" \
             CARGO_TARGET_DIR="$CARGO_TARGET_DIR/avx2" \
             cargo +nightly miri test --quiet -p giong-tls --lib -- "${pq[@]}"
