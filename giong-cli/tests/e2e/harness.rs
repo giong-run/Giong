@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -272,12 +273,27 @@ fn run_with_timeout(
             let _ = w.write_all(&bytes);
         });
     }
+    // Each reader keeps what it has read so far where `join` can take it
+    // without waiting for the end of the stream: the pipe can stay open after
+    // giong exits when another process holds a copy of its write end. A child
+    // that a parallel test starts at the same moment can inherit one where
+    // std cannot create a pipe and mark it close-on-exec in one step (macOS
+    // has no pipe2), and keeps it for as long as it runs.
     let reader = |mut r: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = r.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&got);
+        let t = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => shared.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        (t, got)
     };
     let out_t = reader(Box::new(child.stdout.take().unwrap()));
     let err_t = reader(Box::new(child.stderr.take().unwrap()));
@@ -295,17 +311,21 @@ fn run_with_timeout(
     };
     let elapsed = start.elapsed();
     // After a kill, a grandchild (a fake tool that sleeps) may still hold the
-    // pipes; do not wait for it forever.
-    let join = |t: std::thread::JoinHandle<String>| -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    // pipes, and so may another test's child (see `reader`): do not wait for
+    // it forever. giong itself has exited by now, so everything it wrote is
+    // already in the pipe, and the reader takes it within the grace period.
+    let killed = status.is_none();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let join = |(t, got): (std::thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>)| -> String {
         while !t.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if t.is_finished() {
-            t.join().unwrap_or_default()
-        } else {
-            "<output still open after the kill>".into()
+        let open = !t.is_finished();
+        let mut text = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+        if open && killed {
+            text.push_str("<output still open after the kill>");
         }
+        text
     };
     Out {
         args: args.to_vec(),
@@ -445,4 +465,19 @@ pub fn toolchain(test: &str) -> bool {
         eprintln!("SKIP: {test} needs cargo and rustc, which are not on PATH");
     }
     has
+}
+
+/// A process that exits while another one still holds its stdout (here a
+/// background `sleep` it started) is read in full, without waiting for the
+/// pipe to close: what a parallel test's child does to giong's pipes on
+/// macOS.
+#[cfg(unix)]
+#[test]
+fn output_is_kept_when_another_process_holds_the_pipe() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "printf '{\"ok\":true}\\n'; sleep 30 &"]);
+    let out = run_with_timeout(cmd, None, Duration::from_secs(20), &[]);
+    assert_eq!(out.status.map(|s| s.success()), Some(true));
+    assert_eq!(out.stdout, "{\"ok\":true}\n");
+    assert!(out.elapsed < Duration::from_secs(10), "{:?}", out.elapsed);
 }
