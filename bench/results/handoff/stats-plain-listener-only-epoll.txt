@@ -1,0 +1,6 @@
+STATS pid=4477 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0 detach_ns=0 batches=0
+STATS pid=4485 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0 detach_ns=0 batches=0
+STATS pid=4489 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0 detach_ns=0 batches=0
+STATS pid=4494 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0 detach_ns=0 batches=0
+STATS pid=4501 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0 detach_ns=0 batches=0
+STATS pid=4506 sent=0 dropped=0 adopted=0 state_bytes=0 send_ns=0 adopt_ns=0 detach_ns=0 batches=0

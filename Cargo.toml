@@ -61,6 +61,10 @@ allocator-api = []
 # opens and starts processes. Not part of the 1.0 API: may change until it is
 # stabilised. Compiled out by default. docs/design/capability-grants.md.
 unstable-grants = []
+# Prototype: hand live connections to a new process on deploy
+# (`TcpStream::detach`, hidden). Linux only. Not part of the 1.0 API; off, none
+# of it is compiled.
+unstable-handoff = []
 
 [lints.rust]
 # Set by scripts/check.sh for ThreadSanitizer builds (see Driver::close_fd).

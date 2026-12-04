@@ -260,6 +260,24 @@ codes! {
     /// connection, where no grant in force lets it go (`giong::grant`,
     /// `unstable-grants`). The secret was not revealed.
     SecretDenied = 54, PermissionDenied, "the grant refused the secret";
+    /// The process at a server's hand-over path (giong-http
+    /// `Server::handoff_path`, `unstable-handoff`) may not take this
+    /// process's connections: it runs as another user, or another
+    /// executable than the allowed one. Nothing was sent; the connections
+    /// close as at any shutdown.
+    HandoffRefused = 55, PermissionDenied, "the hand-over receiver was refused";
+    /// A hand-over came in a format this build does not read (another
+    /// version, connections of another kind, or malformed). Nothing was
+    /// taken up.
+    HandoffFormat = 56, InvalidData, "the hand-over format is not understood";
+    /// The hand-over between two processes broke before every batch was
+    /// acknowledged. Connections not acknowledged were closed, never
+    /// served by both processes.
+    HandoffBroken = 57, BrokenPipe, "the hand-over broke half way";
+    /// A connection's hand-over state (giong-tls `TlsStream::attach`) is
+    /// cut short, of another version, or describes a connection that cannot
+    /// go on. The connection was closed.
+    HandoffState = 58, InvalidData, "a connection's hand-over state is not usable";
 
     // ------------------------------------------------------------ Windows
     /// `UnixListener::bind` on Windows found a file already at the path. A

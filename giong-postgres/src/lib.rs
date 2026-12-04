@@ -33,8 +33,8 @@
 //! * **A pool per worker** ([`Pool`]): no locks, no threads in between;
 //!   statements that stand alone share connections, transactions take one.
 //! * **TLS** through `giong-tls` (rustls), on by default for remote hosts and
-//!   always checking the certificate. **SCRAM-SHA-256** (and MD5, and clear
-//!   text only over TLS or to this machine).
+//!   always checking the certificate. **SCRAM-SHA-256** (and MD5 and clear
+//!   text only over TLS or to this machine, unless `require_auth` allows MD5).
 //! * **Errors that say what to do**, with the server's SQLSTATE code and
 //!   fields in [`DbError`].
 //! * **Limits everywhere**, all finite and documented on [`Config`]: connect

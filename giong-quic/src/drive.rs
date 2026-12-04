@@ -40,6 +40,8 @@ const RECV_BATCH: usize = 64;
 /// Room for one datagram the engine builds: more than the largest UDP
 /// payload it sends (`native::conn::Config::max_mtu`).
 const MAX_UDP: usize = 2048;
+/// Send buffers kept for reuse once their send is done; more are freed.
+const SPARE_MAX: usize = 64;
 
 pub(crate) struct Shared {
     sock: UdpSocket,
@@ -347,6 +349,7 @@ impl State {
                 }
                 Received::Answer(n) => {
                     let mut v = self.spare.pop().unwrap_or_default();
+                    v.clear();
                     v.extend_from_slice(&self.answer[..n]);
                     self.sends.push(Send {
                         data: v,
@@ -556,29 +559,29 @@ impl State {
     }
 
     /// The connection's datagrams, those of one size to one place batched
-    /// for a GSO send.
+    /// for a GSO send. Buffers come from `spare` and go back to it once
+    /// sent, their bytes left as they are: only what grows a buffer is
+    /// zeroed, and a datagram that starts a new batch is copied over
+    /// rather than split off into a buffer of its own.
     fn transmit(&mut self, i: usize, now: Instant, src: Option<IpAddr>) {
         let mut batch = self.spare.pop().unwrap_or_default();
-        batch.clear();
-        // The batch so far: its destination, ECN bits, datagram size and
-        // count; a shorter datagram ends it.
+        // The batch so far: its bytes, destination, ECN bits, datagram size
+        // and count; a shorter datagram ends it.
+        let mut used = 0;
         let mut head: Option<(SocketAddr, u8, usize)> = None;
         let mut count = 0;
         let mut ended = false;
         loop {
-            let at = batch.len();
-            batch.resize(at + MAX_UDP, 0);
-            let Some(t) = self.ep.poll_transmit(i, now, &mut batch[at..]) else {
-                batch.truncate(at);
+            let at = used;
+            if batch.len() < at + MAX_UDP {
+                batch.resize(at + MAX_UDP, 0);
+            }
+            let Some(t) = self.ep.poll_transmit(i, now, &mut batch[at..at + MAX_UDP]) else {
                 break;
             };
-            batch.truncate(at + t.len);
             let to = match t.to.or_else(|| self.ep.conn(i).remote_addr()) {
                 Some(to) => to,
-                None => {
-                    batch.truncate(at);
-                    continue;
-                }
+                None => continue,
             };
             let ecn = t.ecn.map_or(0, EcnCodepoint::bits);
             let fits = head.is_some_and(|(hto, hecn, size)| {
@@ -588,12 +591,16 @@ impl State {
                 let (_, _, size) = *head.get_or_insert((to, ecn, t.len));
                 count += 1;
                 ended = t.len < size;
+                used += t.len;
             } else {
-                // Starts a batch of its own.
-                let tail = batch.split_off(at);
+                // Starts a batch of its own, in another buffer.
+                let mut next = self.spare.pop().unwrap_or_default();
+                next.clear();
+                next.extend_from_slice(&batch[at..at + t.len]);
+                batch.truncate(at);
                 let (hto, hecn, size) = head.expect("not the first");
                 self.sends.push(Send {
-                    data: std::mem::replace(&mut batch, tail),
+                    data: std::mem::replace(&mut batch, next),
                     to: hto,
                     segment: if count > 1 { size } else { 0 },
                     ecn: hecn,
@@ -602,17 +609,28 @@ impl State {
                 head = Some((to, ecn, t.len));
                 count = 1;
                 ended = false;
+                used = t.len;
             }
         }
         match head {
-            Some((to, ecn, size)) => self.sends.push(Send {
-                data: batch,
-                to,
-                segment: if count > 1 { size } else { 0 },
-                ecn,
-                src,
-            }),
+            Some((to, ecn, size)) => {
+                batch.truncate(used);
+                self.sends.push(Send {
+                    data: batch,
+                    to,
+                    segment: if count > 1 { size } else { 0 },
+                    ecn,
+                    src,
+                });
+            }
             None => self.spare.push(batch),
+        }
+    }
+
+    /// A send's buffer back, for the next batch, unless enough are kept.
+    fn give_back(&mut self, v: Vec<u8>) {
+        if self.spare.len() < SPARE_MAX {
+            self.spare.push(v);
         }
     }
 }
@@ -794,7 +812,7 @@ async fn send(sh: Rc<Shared>, s: Send) {
     if let Some(src) = s.src {
         options = options.source(src);
     }
-    let (sent, mut v) = sh.sock.send_to_with(s.data, s.to, &options).await;
+    let (sent, v) = sh.sock.send_to_with(s.data, s.to, &options).await;
     if s.segment > 0 && s.segment < v.len() && crate::proto::gso_refused(&sent) {
         // As in `proto`: the route may refuse segmentation offload; if one
         // datagram alone goes, every send is one datagram from now on.
@@ -809,8 +827,16 @@ async fn send(sh: Rc<Shared>, s: Send) {
             }
         }
     }
-    v.clear();
-    sh.st.borrow_mut().spare.push(v);
+    sh.st.borrow_mut().give_back(v);
+}
+
+/// A number from the environment, for the settings the QUIC interop
+/// runner's test cases need and the API does not offer (see
+/// `giong-quic/interop`): `GIONG_QUIC_KEY_UPDATE_AFTER=<packets>` starts a
+/// key update after that many 1-RTT packets, `GIONG_QUIC_RETRY=always` has
+/// a server send every client a Retry first. The native engine only.
+pub(crate) fn env_number(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
 }
 
 pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Result<Rc<Shared>> {
@@ -843,6 +869,9 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         key.copy_from_slice(&c.token_key[..32]);
         config.token_key = Arc::new(TokenKey::new(&key));
         config.token_log = c.token_log.clone();
+    }
+    if std::env::var_os("GIONG_QUIC_RETRY").is_some_and(|v| v == "always") {
+        config.retry_above = 0;
     }
     let route = match server {
         Some(_) => Some(Member::join(sock.local_addr()?, worker)),

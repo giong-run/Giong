@@ -27,6 +27,10 @@ unstable-http3 = ["http3"]
 # capability grant's secret, revealed only to the origin it is bound to
 # (giong's `unstable-grants`). Off by default; unstable like giong's feature.
 unstable-grants = ["client", "giong/unstable-grants", "giong-tls/unstable-grants"]
+# Prototype: hand idle HTTP/1.1 connections (plain and TLS) to a new process on
+# deploy (`Server::handoff_path`, hidden). Linux only. Not part of the 1.0 API;
+# off, none of it is compiled.
+unstable-handoff = ["giong/unstable-handoff", "giong-tls?/unstable-handoff"]
 
 [dependencies]
 giong = { path = "..", version = "1.6.9" }
@@ -112,6 +116,10 @@ required-features = ["http3"]
 
 [[example]]
 name = "h3_get"
+required-features = ["http3", "client"]
+
+[[example]]
+name = "qns"
 required-features = ["http3", "client"]
 
 [lints.rust]
