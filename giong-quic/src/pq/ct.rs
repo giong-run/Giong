@@ -39,7 +39,7 @@ pub(crate) mod valgrind {
 
     /// Valgrind's answer to `request`, or `default` when the program does
     /// not run under Valgrind (the instructions then change nothing).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[inline(never)]
     fn request(default: usize, request: usize, arg1: usize, arg2: usize) -> usize {
         let args = [request, arg1, arg2, 0, 0, 0];
@@ -65,7 +65,7 @@ pub(crate) mod valgrind {
     }
 
     /// The same for 64-bit Arm (valgrind.h, arm64).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     #[inline(never)]
     fn request(default: usize, request: usize, arg1: usize, arg2: usize) -> usize {
         let args = [request, arg1, arg2, 0, 0, 0];
@@ -89,8 +89,9 @@ pub(crate) mod valgrind {
         result
     }
 
-    /// Elsewhere Valgrind is not asked; the checks are skipped.
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    /// Elsewhere, and under Miri (which runs no inline assembly), Valgrind
+    /// is not asked; the checks are skipped.
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     fn request(default: usize, _: usize, _: usize, _: usize) -> usize {
         default
     }
