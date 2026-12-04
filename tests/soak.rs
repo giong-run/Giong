@@ -1167,6 +1167,22 @@ fn runtime_life() {
 /// Winsock's "no buffer space" (#504): see [`connect_life`].
 const WSAENOBUFS: i32 = 10055;
 
+/// Shows one Winsock error before a test takes its count of handles.
+/// Windows reads the text of a system error from a message file, the `.mui`
+/// of the DLL that owns the message, the first time one is shown, and keeps
+/// that file open for the rest of the process. On windows-2022 and
+/// windows-2025, the first Winsock error shown opened
+/// `en-US\mswsock.dll.mui` and `en-US\KernelBase.dll.mui`. A connect
+/// tried again after `WSAENOBUFS` prints its error, so a life that met one
+/// ended a handle up ([#729](https://github.com/giong-run/Giong/issues/729)).
+/// Shown here first, before the count, the files are open already when a
+/// life shows one.
+fn load_error_messages() {
+    if cfg!(windows) {
+        let _ = std::io::Error::from_raw_os_error(WSAENOBUFS).to_string();
+    }
+}
+
 /// A connect of [`runtime_life`] to the workers' shared port. On Windows a
 /// loopback connect fails now and then with `WSAENOBUFS` (10055), the
 /// standard library's too: once in this test (#504), once in giong-cli's
@@ -1494,6 +1510,7 @@ fn soak() {
     // many handles left behind by the soak.
     #[cfg(windows)]
     quiet_fds();
+    load_error_messages();
     let fds_before = open_fds();
     let handles_before = open_handles();
     #[cfg(windows)]
@@ -1836,6 +1853,46 @@ fn run(workers: usize, secs: u64) -> Run {
 /// allows when tracing places their open inside ws2_32 or mswsock.
 const WINSOCK_EVENTS: usize = 2;
 
+/// Checks that after [`load_error_messages`], showing the Winsock errors a
+/// connect can meet opens no message file, so a life that prints one leaves
+/// the handle count where it was (#729). Called before handle tracing
+/// starts: with tracing on, a handle closed by another thread between the
+/// listing and the look at its path would raise an exception.
+#[cfg(windows)]
+fn assert_winsock_errors_open_no_file() {
+    let before = message_files();
+    // No buffer space, reset, refused, timed out, address in use.
+    for code in [WSAENOBUFS, 10054, 10061, 10060, 10048] {
+        let _ = std::io::Error::from_raw_os_error(code).to_string();
+    }
+    let after = message_files();
+    assert!(
+        after.is_subset(&before),
+        "message files opened by an error shown after the warm-up: {:?}",
+        after.difference(&before).collect::<Vec<_>>()
+    );
+}
+
+/// The message files (`.mui`) this process holds open, by path.
+#[cfg(windows)]
+fn message_files() -> std::collections::BTreeSet<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    open_handles()
+        .into_iter()
+        .filter(|(_, what)| what == "File (disk)")
+        .filter_map(|(handle, _)| {
+            let mut path = [0u16; 1024];
+            // SAFETY: a handle of this process (a disk file: a pipe could
+            // block the call) and a buffer of `path.len()` units.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(handle as _, path.as_mut_ptr(), path.len() as u32, 0)
+            } as usize;
+            let path = String::from_utf16_lossy(path.get(..len)?);
+            path.to_ascii_lowercase().ends_with(".mui").then_some(path)
+        })
+        .collect()
+}
+
 /// What a runtime opens once per process (Winsock's helpers, the shared
 /// address's thread) stays; what each runtime opens goes with it. Five
 /// lives of a runtime: after the first, the count stays where the first
@@ -1849,39 +1906,11 @@ const WINSOCK_EVENTS: usize = 2;
 /// and up to two new events whose open the trace places inside ws2_32 or
 /// mswsock are allowed, as in the soak. Anything else still fails, with
 /// where each new event was opened.
-#[cfg(windows)]
-#[test]
-fn diag_729_error_message_handles() {
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    let paths = |before: &BTreeMap<usize, String>| {
-        let mut out = Vec::new();
-        for (h, what) in open_handles() {
-            if before.get(&h) != Some(&what) && what.contains("disk") {
-                let mut buf = [0u16; 520];
-                // SAFETY: a handle of this process and a buffer of 520 units.
-                let len = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), 520, 0) };
-                out.push(format!("{h:#x} {}", String::from_utf16_lossy(&buf[..(len as usize).min(520)])));
-            }
-        }
-        out
-    };
-    let before = open_handles();
-    let n0 = open_fds();
-    let text = std::io::Error::from_raw_os_error(10055).to_string();
-    let n1 = open_fds();
-    let after_first = open_handles();
-    let new = new_handles(&before);
-    let files = paths(&before);
-    let again = std::io::Error::from_raw_os_error(10054).to_string();
-    let n2 = open_fds();
-    let new2 = new_handles(&after_first);
-    std::thread::sleep(Duration::from_secs(2));
-    let n3 = open_fds();
-    panic!("DIAG729 {n0} -> {n1} -> {n2} -> {n3} (2 s later); first format ({text:?}) opened {new}, disk files {files:?}; second ({again:?}) opened {new2}");
-}
-
 #[test]
 fn the_descriptor_count_is_flat_over_runtime_lives() {
+    load_error_messages();
+    #[cfg(windows)]
+    assert_winsock_errors_open_no_file();
     let before = open_fds();
     runtime_life();
     let first = settled_fds(open_fds());
