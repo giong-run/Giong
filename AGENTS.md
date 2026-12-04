@@ -367,6 +367,13 @@ is loaded.
   changes the whole test binary, so such tests live in `tests/signal.rs`. Tests that need
   a child process with a particular environment re-run their own test binary with an
   environment variable set (see `tests/process.rs` and `tests/activation.rs`).
+- **`MSG_DONTWAIT` on a macOS send does not mean "do not wait for room".** Only the
+  socket's non-blocking mode does that. The flag only makes a send give up at once with
+  `EAGAIN` when another thread holds the socket's send-buffer lock, and kqueue never reports
+  the lock coming free. The workers' UDP sockets of a port are one socket on macOS, so a
+  send there passes `sys::SEND_DONTWAIT` (0 on macOS), never `MSG_DONTWAIT`, and a UDP
+  `EAGAIN` is retried on a timer (`driver/readiness/nobufs.rs`), not waited out on a
+  "writable" event, which a UDP socket with room never sends again.
 - **gVisor is not Linux.** Its network stack records `SO_REUSEPORT` when a socket binds
   (Linux reads it when the next socket binds), its `somaxconn` is 1024, and it has no
   `SO_COOKIE` and no io_uring giong can use. Socket code that relies on when Linux reads

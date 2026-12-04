@@ -1,6 +1,8 @@
 //! Sends, connects and new sockets that get `ENOBUFS`, as on macOS when
 //! the system's network buffers run out: giong tries them again on a timer
-//! for up to 2 s, then fails with GIONG-E0028. The failures come from
+//! for up to 2 s, then fails with GIONG-E0028. UDP sends that get `EAGAIN`
+//! while the socket has room, as on macOS, with no "writable" event to
+//! wait for: tried again on the same timer until they go. The failures come from
 //! the test hook, so this file is built only with
 //! `--cfg giong_inject_enobufs`; on Linux it runs on the epoll driver (or on
 //! kqueue through libkqueue, with `GIONG_DRIVER=kqueue`).
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use giong::error::{self, Code};
 use giong::inject_enobufs as hook;
-use giong::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use giong::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
 use giong::time::{sleep, timeout};
 
 /// The hook's counters are process-wide: one test at a time.
@@ -392,5 +394,60 @@ fn a_connect_waits_two_seconds_in_all() {
             "{waited:?}"
         );
         drop(listener);
+    });
+}
+
+/// Two UDP sockets that have exchanged a datagram, and a pause in which the
+/// worker waited for events: the sender's registration is old, and any
+/// "writable" edge it had is spent, as for a server's socket on macOS.
+async fn udp_pair() -> (UdpSocket, UdpSocket, SocketAddr) {
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = b.local_addr().unwrap();
+    a.send_to(b"warm".to_vec(), to).await.0.unwrap();
+    assert_eq!(&*b.recv().await.unwrap(), b"warm");
+    sleep(Duration::from_millis(20)).await;
+    (a, b, to)
+}
+
+/// The reply of merge-group run 47300336575: a datagram refused with
+/// `EAGAIN` waited for a "writable" event that macOS never sends for a UDP
+/// socket with room, so the send never finished. It goes on the timer.
+#[test]
+fn a_udp_send_refused_with_eagain_goes_on_the_timer() {
+    let _h = hooked();
+    run(async {
+        let (a, b, to) = udp_pair().await;
+        hook::fail_datagram_sends(4);
+        let start = Instant::now();
+        let res = timeout(Duration::from_secs(2), a.send_to(b"hello".to_vec(), to)).await;
+        let waited = start.elapsed();
+        let (res, _) = res.expect("the send waited for a writable event that never comes");
+        assert_eq!(res.unwrap(), 5);
+        assert_eq!(hook::handed_out(), 4);
+        // The first try and the operation's own, then 1 + 2 ms (and a 4 ms
+        // step before the last), each at least three quarters of that.
+        assert!(waited >= Duration::from_millis(2), "{waited:?}");
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+        assert_eq!(&*b.recv().await.unwrap(), b"hello");
+    });
+}
+
+/// Unlike a stream's `ENOBUFS`, a datagram's `EAGAIN` has no time limit:
+/// the send waits for the kernel to take it, as on Linux, without spinning,
+/// and a timeout ends it with nothing sent.
+#[test]
+fn a_udp_send_refused_with_eagain_waits_past_two_seconds_without_spinning() {
+    let _h = hooked();
+    run(async {
+        let (a, b, to) = udp_pair().await;
+        hook::fail_datagram_sends(u32::MAX);
+        let res = timeout(Duration::from_millis(2300), a.send_to(b"lost".to_vec(), to)).await;
+        assert!(res.is_err(), "the send failed instead of waiting: {res:?}");
+        let tries = hook::handed_out();
+        assert!((50..=110).contains(&tries), "{tries} tries in 2.3 s");
+        hook::reset();
+        a.send_to(b"after".to_vec(), to).await.0.unwrap();
+        assert_eq!(&*b.recv().await.unwrap(), b"after");
     });
 }

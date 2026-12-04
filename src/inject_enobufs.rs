@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 static SENDS: AtomicU32 = AtomicU32::new(0);
+static DATAGRAM_SENDS: AtomicU32 = AtomicU32::new(0);
 static CONNECTS: AtomicU32 = AtomicU32::new(0);
 static LATE_CONNECTS: AtomicU32 = AtomicU32::new(0);
 static SOCKETS: AtomicU32 = AtomicU32::new(0);
@@ -15,6 +16,13 @@ static HANDED_OUT: AtomicU32 = AtomicU32::new(0);
 /// without reaching the kernel.
 pub fn fail_sends(n: u32) {
     SENDS.store(n, Relaxed);
+}
+
+/// The next `n` UDP sends fail with `EAGAIN` without reaching the kernel,
+/// while the socket has room: no "writable" event follows, as on macOS when
+/// it refuses a datagram it cannot pass on to the interface.
+pub fn fail_datagram_sends(n: u32) {
+    DATAGRAM_SENDS.store(n, Relaxed);
 }
 
 /// The next `n` calls to `connect(2)` fail with `ENOBUFS` without reaching
@@ -44,6 +52,7 @@ pub fn handed_out() -> u32 {
 /// No more failures, and the count back to zero.
 pub fn reset() {
     SENDS.store(0, Relaxed);
+    DATAGRAM_SENDS.store(0, Relaxed);
     CONNECTS.store(0, Relaxed);
     LATE_CONNECTS.store(0, Relaxed);
     SOCKETS.store(0, Relaxed);
@@ -62,6 +71,10 @@ fn take(counter: &AtomicU32) -> bool {
 
 pub(crate) fn send() -> bool {
     take(&SENDS)
+}
+
+pub(crate) fn datagram_send() -> bool {
+    take(&DATAGRAM_SENDS)
 }
 
 pub(crate) fn connect() -> bool {

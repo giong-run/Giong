@@ -16,7 +16,11 @@
 #     net::a_reader_that_keeps_up_gets_a_bulk_transfer_without_copies, and
 #     works_with_the_standard_library_on_the_other_side in tests/udp.rs and
 #     tests/unix.rs: a std socket on its own thread is the other side
-#   * udp::every_worker_can_bind_the_same_port, which runs three workers
+#   * udp::every_worker_can_bind_the_same_port and
+#     udp_shared_port::workers_of_a_shared_port_answer_senders_at_once, which
+#     run three workers
+#   * net::readers_that_stop_reading_hold_a_bounded_amount_of_memory: its
+#     128 peers are std sockets on threads of their own
 #   * task::a_read_waiting_at_the_deadline_is_cancelled_by_the_kernel and
 #     task::a_child_woken_from_another_thread_runs: a std thread is the peer
 #   * the tests in tests/dns.rs that ask the fake DNS server, which answers
@@ -58,6 +62,8 @@ SKIP+=" every_worker_can_bind_the_same_port"
 SKIP+=" a_reader_that_keeps_up_gets_a_bulk_transfer_without_copies"
 SKIP+=" a_read_waiting_at_the_deadline_is_cancelled_by_the_kernel"
 SKIP+=" a_child_woken_from_another_thread_runs"
+SKIP+=" workers_of_a_shared_port_answer_senders_at_once"
+SKIP+=" readers_that_stop_reading_hold_a_bounded_amount_of_memory"
 EPOLL="a_reply_to_a_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" a_reply_to_a_batched_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" connections_reset_before_they_are_accepted_do_not_end_the_accept_loop"

@@ -401,6 +401,27 @@ impl Drop for SignalGuard {
 /// `MSG_DONTWAIT`: this one call does not wait, whatever the socket's mode.
 pub(crate) const MSG_DONTWAIT: i32 = libc::MSG_DONTWAIT;
 
+/// The flag of a send that must not wait: `MSG_DONTWAIT`, except on macOS.
+///
+/// There the flag never kept a send from waiting for room in the socket's
+/// buffer: only the socket's non-blocking mode does (`SS_NBIO`), which every
+/// socket giong sends on has. What the flag does change is the wait for the
+/// send buffer's lock (`sblock` with `SBLOCKWAIT(flags)`), which a send
+/// holds while the protocol takes the data: with the flag, a send that finds
+/// it held fails at once with `EAGAIN`. The workers' UDP sockets of a port
+/// are duplicates of one socket on macOS (`net/share.rs`), so two workers
+/// that answer at the same moment met that lock, and the second got
+/// `EAGAIN` with room in the socket. Unlocking reports nothing to kqueue, so
+/// that send waited for a "writable" event that never came (a reply lost in
+/// `tests/udp_offload.rs`, merge-group run 47300336575). Without the flag
+/// the second send waits the moment the first one takes, as it would on
+/// Linux.
+#[cfg(target_os = "macos")]
+pub(crate) const SEND_DONTWAIT: i32 = 0;
+/// The flag of a send that must not wait.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const SEND_DONTWAIT: i32 = MSG_DONTWAIT;
+
 /// One piece of a vectored send or receive.
 pub(crate) type IoVec = libc::iovec;
 
@@ -490,7 +511,7 @@ pub(crate) fn msg_name_len(msg: &MsgHdr) -> usize {
 /// `buf` must be valid for `len` bytes.
 #[inline(always)]
 pub(crate) unsafe fn send_nowait(fd: RawSock, buf: *const u8, len: usize) -> isize {
-    libc::send(fd, buf.cast(), len, super::MSG_NOSIGNAL | MSG_DONTWAIT)
+    libc::send(fd, buf.cast(), len, super::MSG_NOSIGNAL | SEND_DONTWAIT)
 }
 
 /// `sendmsg(2)` that does not wait: the bytes sent, or -1 with `errno` set.
@@ -501,7 +522,7 @@ pub(crate) unsafe fn send_nowait(fd: RawSock, buf: *const u8, len: usize) -> isi
 #[cfg(feature = "unstable-udp-offload")]
 #[inline(always)]
 pub(crate) unsafe fn sendmsg_nowait(fd: RawSock, msg: *const super::MsgHdr) -> isize {
-    libc::sendmsg(fd, msg, super::MSG_NOSIGNAL | MSG_DONTWAIT)
+    libc::sendmsg(fd, msg, super::MSG_NOSIGNAL | SEND_DONTWAIT)
 }
 
 /// `sendto(2)` that does not wait: the bytes sent, or -1 with `errno` set.
@@ -521,7 +542,7 @@ pub(crate) unsafe fn send_to_nowait(
         fd,
         buf.cast(),
         len,
-        super::MSG_NOSIGNAL | MSG_DONTWAIT,
+        super::MSG_NOSIGNAL | SEND_DONTWAIT,
         addr,
         addr_len,
     )
