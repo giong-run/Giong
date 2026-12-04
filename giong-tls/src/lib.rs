@@ -8,6 +8,9 @@
 //! peer knows it: a key exchange that stays secret from an attacker who
 //! records the traffic today and has a quantum computer later. Peers that
 //! do not know it get X25519 as before, in the same round trips.
+//! Certificates signed with ML-DSA-44, -65 or -87 (FIPS 204, RFC 9881),
+//! which a private PKI can issue today, are verified like any other, and
+//! so are handshakes signed with an ML-DSA key.
 //!
 //! A server:
 //!
@@ -90,6 +93,8 @@ mod ktls;
 mod observed;
 // With the `post-quantum` feature aws-lc-rs brings the group; this one is
 // then built for the tests that pair the two.
+#[cfg(test)]
+mod mldsa_referee;
 #[cfg_attr(feature = "post-quantum", allow(dead_code))]
 mod pq;
 #[cfg(test)]
@@ -114,7 +119,7 @@ pub use rustls_pki_types::CertificateDer;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
-    pub use crate::pq::{check_key_shares, mlkem768};
+    pub use crate::pq::{check_key_shares, mldsa_verify, mlkem768};
     pub use crate::records::check_records;
 }
 
@@ -367,15 +372,16 @@ pub(crate) fn pem_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> 
 
 /// The cryptography every configuration giong-tls builds uses: *ring*, with
 /// this crate's X25519MLKEM768 (a post-quantum hybrid, [`pq`]) as the key
-/// exchange offered first; or aws-lc-rs with the `post-quantum` feature,
-/// which offers its own X25519MLKEM768 first.
+/// exchange offered first and its ML-DSA among the signatures accepted; or
+/// aws-lc-rs with the `post-quantum` feature, which offers its own
+/// X25519MLKEM768 first and verifies ML-DSA itself.
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(base_provider())
 }
 
 #[cfg(not(feature = "post-quantum"))]
 fn base_provider() -> rustls::crypto::CryptoProvider {
-    pq::offered_first(rustls::crypto::ring::default_provider())
+    pq::post_quantum(rustls::crypto::ring::default_provider())
 }
 
 #[cfg(feature = "post-quantum")]
