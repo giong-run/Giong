@@ -228,11 +228,29 @@ jobs:
       # for a day, so a job run again later finds none), this job builds the
       # test binaries itself, as scripts/shared-build.sh says in a warning.
       - name: "net: fetch the release build"
+        id: fetch
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
         with:
           name: release-build
           path: ${{ runner.temp }}
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          name: release-build
+          path: ${{ runner.temp }}
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
       # Ubuntu's Redis 7.0 and PgBouncer 1.22, from the cache of .deb files
       # (.github/actions/apt-install). The tests start their own servers; the
@@ -475,11 +493,29 @@ jobs:
       # for a day, so a job run again later finds none), this job builds the
       # test binaries itself, as scripts/shared-build.sh says in a warning.
       - name: "net: fetch the release build"
+        id: fetch
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
         with:
           name: release-build
           path: ${{ runner.temp }}
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          name: release-build
+          path: ${{ runner.temp }}
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
       # Ubuntu's Redis 7.0, as in the test job, and the kernel's tls module.
       - name: "net: install redis-server, load tls"
@@ -522,11 +558,29 @@ jobs:
       # for a day, so a job run again later finds none), this job builds the
       # test binaries itself, as scripts/shared-build.sh says in a warning.
       - name: "net: fetch the release build"
+        id: fetch
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
         with:
           name: release-build
           path: ${{ runner.temp }}
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          name: release-build
+          path: ${{ runner.temp }}
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
       - name: List the test binaries
         run: |
@@ -573,11 +627,29 @@ jobs:
         with:
           toolchain: ${{ env.RUST_STABLE }}
       - name: "net: fetch the release build"
+        id: fetch
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
         with:
           name: release-build
           path: ${{ runner.temp }}
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          name: release-build
+          path: ${{ runner.temp }}
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/gvisor.sh
 
@@ -599,11 +671,29 @@ jobs:
         with:
           toolchain: ${{ env.RUST_STABLE }}
       - name: "net: fetch the release build"
+        id: fetch
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
         with:
           name: release-build
           path: ${{ runner.temp }}
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          name: release-build
+          path: ${{ runner.temp }}
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
       # Built with the test binaries already (`cargo test` builds examples),
       # with the same features, so this finds it up to date.
@@ -778,11 +868,29 @@ jobs:
       # for a day, so a job run again later finds none), this job builds the
       # test binaries itself, as scripts/shared-build.sh says in a warning.
       - name: "net: fetch the release build"
+        id: fetch
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
         with:
           name: release-build
           path: ${{ runner.temp }}
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          name: release-build
+          path: ${{ runner.temp }}
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
       - name: "net: install QEMU and a static busybox"
         uses: ./.github/actions/apt-install
