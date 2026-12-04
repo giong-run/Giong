@@ -24,6 +24,7 @@ fn every_handle_giong_opens_on_windows_is_closed_again() {
 mod windows {
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use giong::net::{TcpListener, TcpStream, UdpSocket};
@@ -34,7 +35,40 @@ mod windows {
     /// is taken before the count.
     const ROUNDS: usize = 30;
 
+    /// The longest one step of [`check`] may take: a round, or the wait for
+    /// the count to settle (at most 60 s). An owner takes about 20 s in all
+    /// on the runners.
+    const STEP_LIMIT: Duration = Duration::from_secs(180);
+
+    /// The step [`check`] is at, and since when, for [`watch`].
+    static AT: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+    fn at(step: String) {
+        *AT.lock().unwrap_or_else(|e| e.into_inner()) = Some((step, Instant::now()));
+    }
+
+    /// Ends the process, naming the step, once a step has taken longer than
+    /// [`STEP_LIMIT`]. A run in a merge queue once hung here until the job's
+    /// 30 minutes ran out, and the cancelled job kept no log
+    /// ([#731](https://github.com/giong-run/Giong/issues/731)).
+    fn watch() {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let at = AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((step, since)) = at {
+                if since.elapsed() > STEP_LIMIT {
+                    eprintln!(
+                        "handles: still at `{step}` after {:?}: a hang (#731)",
+                        since.elapsed()
+                    );
+                    std::process::exit(101);
+                }
+            }
+        });
+    }
+
     pub(super) fn check_every_owner() {
+        watch();
         let dir = std::env::temp_dir().join(format!("giong-handles-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         check("a runtime of two workers", runtime);
@@ -53,6 +87,8 @@ mod windows {
         let files = dir.clone();
         check("a file sent on a stream", move || send_file(&files));
         check("a name resolved", resolve);
+        // A hang from here on is in the end of the test or of the process.
+        at("the end of the test".into());
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -79,12 +115,16 @@ mod windows {
     /// had ended by the time it was counted. A normal run never reaches that
     /// code. So it is one handle per process, not a leak of giong's.
     fn check(what: &str, mut round: impl FnMut()) {
+        at(format!("{what}: the first round"));
         round();
+        at(format!("{what}: settling before the rounds"));
         let before = settled(usize::MAX);
         let types_before = handle_types();
-        for _ in 0..ROUNDS {
+        for n in 1..=ROUNDS {
+            at(format!("{what}: round {n}"));
             round();
         }
+        at(format!("{what}: settling after {ROUNDS} rounds"));
         let after = settled(before);
         eprintln!("{what}: {before} handles before {ROUNDS} rounds, {after} after");
         if after <= before {
@@ -97,9 +137,11 @@ mod windows {
             "{what}: {after} handles open after {ROUNDS} rounds, {before} before; new: {}",
             listed(&new)
         );
-        for _ in 0..ROUNDS {
+        for n in 1..=ROUNDS {
+            at(format!("{what}: round {n} of the second {ROUNDS}"));
             round();
         }
+        at(format!("{what}: settling after {} rounds", 2 * ROUNDS));
         let again = settled(after);
         eprintln!(
             "{what}: one Event more ({}), then {again} handles after {ROUNDS} more rounds",
