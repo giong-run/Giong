@@ -216,6 +216,60 @@ fn a_wrong_server_name_fails_with_its_code() {
         .unwrap();
 }
 
+/// ChaCha20 alone, offered by both sides (the interop runner's `chacha20`
+/// case): Initial packets still take AES-128-GCM, which QUIC prescribes
+/// for them whatever the handshake picks, so such configurations are taken.
+#[test]
+fn chacha20_alone_on_both_sides() {
+    let chacha = || {
+        let mut p = rustls::crypto::ring::default_provider();
+        p.cipher_suites
+            .retain(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        Arc::new(p)
+    };
+    giong::Builder::new()
+        .block_on(async {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let der = cert.cert.der().clone();
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+            let mut tls = rustls::ServerConfig::builder_with_provider(chacha())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![der.clone()], key.into())
+                .unwrap();
+            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            giong::spawn(serve(server));
+
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(der).unwrap();
+            let mut tls = rustls::ClientConfig::builder_with_provider(chacha())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(tls).unwrap();
+            let conn = client.connect(addr, "localhost", &cfg).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"chacha").await.unwrap();
+            send.finish().unwrap();
+            let got = giong::time::timeout(Duration::from_secs(10), recv.read_to_end(64))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, b"ahcahc");
+        })
+        .unwrap();
+}
+
 #[test]
 fn a_config_without_alpn_is_refused() {
     let (mut tls, _) = server_tls();

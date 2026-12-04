@@ -230,6 +230,10 @@ enum Peer {
     ServerRustls(Box<KernelConnection<ServerConnectionData>>),
     /// A client: rustls also takes the server's session tickets.
     Client(Box<KernelConnection<ClientConnectionData>>),
+    /// Handed over from another process without a key schedule (rustls
+    /// kept it there, see `handoff`): the keys cannot change.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    HandedOver { server: bool },
 }
 
 impl Peer {
@@ -240,6 +244,13 @@ impl Peer {
             (Peer::ServerRustls(c), false) => c.update_rx_secret()?,
             (Peer::Client(c), true) => c.update_tx_secret()?,
             (Peer::Client(c), false) => c.update_rx_secret()?,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            (Peer::HandedOver { .. }, _) => {
+                return Err(Error::General(
+                    "the keys of a connection handed over from another process cannot change"
+                        .into(),
+                ))
+            }
         };
         Key::new(seq, &secrets)
     }
@@ -532,7 +543,12 @@ impl Records {
     }
 
     pub(crate) fn is_server(&self) -> bool {
-        matches!(self.peer, Peer::Server(_) | Peer::ServerRustls(_))
+        match self.peer {
+            Peer::Server(_) | Peer::ServerRustls(_) => true,
+            Peer::Client(_) => false,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            Peer::HandedOver { server } => server,
+        }
     }
 
     /// The connection is idle: the expanded keys go back (see [`Key`]).
@@ -754,6 +770,12 @@ impl Records {
                         .handle_new_session_ticket(body)
                         .map_err(|e| fail(AlertDescription::DecodeError, e))?,
                     Peer::Server(_) | Peer::ServerRustls(_) => return Err(unexpected_handshake()),
+                    // A ticket for a session this process cannot store: the
+                    // connection goes on, the ticket is dropped.
+                    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+                    Peer::HandedOver { server: false } => {}
+                    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+                    Peer::HandedOver { server: true } => return Err(unexpected_handshake()),
                 },
                 KEY_UPDATE => {
                     // The keys change after this message, so it has to end
@@ -906,6 +928,177 @@ fn describe<Data>(conn: &rustls::unbuffered::UnbufferedConnectionCommon<Data>) -
         peer_certificates: conn.peer_certificates().map(<[_]>::to_vec),
         resumed: conn.handshake_kind() == Some(HandshakeKind::Resumed),
         record_limit: limit,
+    }
+}
+
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+mod handoff {
+    use std::io;
+
+    use super::*;
+    use crate::handoff::{invalid, Reader};
+
+    /// Suite identifiers in the state.
+    const AES_128_GCM: u8 = 1;
+    const AES_256_GCM: u8 = 2;
+    const CHACHA20_POLY1305: u8 = 3;
+
+    /// No ALPN protocol, no peer certificates.
+    const NONE: u16 = u16::MAX;
+
+    impl Key {
+        fn export(&self, out: &mut Vec<u8>) {
+            let secret = &self.secret.bytes[..usize::from(self.secret.len)];
+            out.push(self.secret.len);
+            out.extend_from_slice(secret);
+            out.extend_from_slice(&self.iv);
+            out.extend_from_slice(&self.seq.to_be_bytes());
+        }
+
+        fn import(r: &mut Reader<'_>, algorithm: &'static aead::Algorithm) -> io::Result<Self> {
+            let len = usize::from(r.u8()?);
+            if len != algorithm.key_len() || len > 32 {
+                return Err(invalid("a key of the wrong length"));
+            }
+            let mut secret = Secret {
+                bytes: [0; 32],
+                len: len as u8,
+            };
+            secret.bytes[..len].copy_from_slice(r.take(len)?);
+            let iv = r.take(aead::NONCE_LEN)?.try_into().expect("12");
+            let seq = r.u64()?;
+            Ok(Key {
+                // Built at the first record, as after an idle period.
+                sealing: None,
+                algorithm,
+                secret,
+                iv,
+                seq,
+            })
+        }
+    }
+
+    impl Records {
+        /// Whether the connection can be handed over now: no
+        /// post-handshake message half received.
+        pub(crate) fn can_hand_over(&self) -> bool {
+            self.handshake.is_empty()
+        }
+
+        /// Appends the state another process needs to go on with the
+        /// connection (see `crate::handoff`).
+        pub(crate) fn export(&self, out: &mut Vec<u8>) {
+            let suite = if *self.rx.algorithm == aead::AES_128_GCM {
+                AES_128_GCM
+            } else if *self.rx.algorithm == aead::AES_256_GCM {
+                AES_256_GCM
+            } else {
+                CHACHA20_POLY1305
+            };
+            out.push(u8::from(!self.is_server()));
+            out.push(suite);
+            out.push(u8::from(self.resumed));
+            out.push(self.warnings_left);
+            out.extend_from_slice(&self.record_limit.to_be_bytes());
+            self.rx.export(out);
+            self.tx.export(out);
+            match &self.alpn {
+                Some(alpn) => {
+                    out.extend_from_slice(&(alpn.len() as u16).to_be_bytes());
+                    out.extend_from_slice(alpn);
+                }
+                None => out.extend_from_slice(&NONE.to_be_bytes()),
+            }
+            match &self.peer_certificates {
+                Some(certs) => {
+                    out.extend_from_slice(&(certs.len() as u16).to_be_bytes());
+                    for cert in certs {
+                        out.extend_from_slice(&(cert.len() as u32).to_be_bytes());
+                        out.extend_from_slice(cert);
+                    }
+                }
+                None => out.extend_from_slice(&NONE.to_be_bytes()),
+            }
+            // A server's own key schedule: the two traffic secrets, so that
+            // the next process can follow a `KeyUpdate`. Zero: none.
+            match &self.peer {
+                Peer::Server(schedule) => {
+                    out.push(schedule.rx.len);
+                    out.extend_from_slice(schedule.rx.get());
+                    out.extend_from_slice(schedule.tx.get());
+                }
+                _ => out.push(0),
+            }
+        }
+
+        /// The connection [`export`](Self::export) wrote.
+        pub(crate) fn import(r: &mut Reader<'_>) -> io::Result<Self> {
+            let server = match r.u8()? {
+                0 => true,
+                1 => false,
+                _ => return Err(invalid("an unknown side")),
+            };
+            let algorithm = match r.u8()? {
+                AES_128_GCM => &aead::AES_128_GCM,
+                AES_256_GCM => &aead::AES_256_GCM,
+                CHACHA20_POLY1305 => &aead::CHACHA20_POLY1305,
+                _ => return Err(invalid("an unknown cipher suite")),
+            };
+            let resumed = r.u8()? != 0;
+            let warnings_left = r.u8()?.min(WARNINGS);
+            let record_limit = r.u64()?;
+            let rx = Key::import(r, algorithm)?;
+            let tx = Key::import(r, algorithm)?;
+            let alpn = match r.u16()? {
+                NONE => None,
+                len => Some(Box::from(r.take(usize::from(len))?)),
+            };
+            let peer_certificates = match r.u16()? {
+                NONE => None,
+                n => {
+                    let mut certs = Vec::with_capacity(usize::from(n).min(16));
+                    for _ in 0..n {
+                        let len = r.u32()? as usize;
+                        certs.push(CertificateDer::from(r.take(len)?.to_vec()));
+                    }
+                    Some(certs)
+                }
+            };
+            let peer = match usize::from(r.u8()?) {
+                0 => Peer::HandedOver { server },
+                len => {
+                    let hkdf = if *algorithm == aead::AES_256_GCM {
+                        hkdf::HKDF_SHA384
+                    } else {
+                        hkdf::HKDF_SHA256
+                    };
+                    let hash_len = hkdf.hmac_algorithm().digest_algorithm().output_len();
+                    if !server || len != hash_len {
+                        return Err(invalid("a key schedule that does not fit the connection"));
+                    }
+                    let rx = Secret::new(r.take(len)?).expect("48 bytes at most");
+                    let tx = Secret::new(r.take(len)?).expect("48 bytes at most");
+                    Peer::Server(Schedule {
+                        hkdf,
+                        aead: algorithm,
+                        rx,
+                        tx,
+                    })
+                }
+            };
+            Ok(Records {
+                rx,
+                tx,
+                peer,
+                record_limit,
+                handshake: Vec::new(),
+                alpn,
+                peer_certificates,
+                resumed,
+                warnings_left,
+                key_updates_left: KEY_UPDATES,
+            })
+        }
     }
 }
 
@@ -1070,6 +1263,12 @@ pub fn check_records(
     let mut plain = Vec::new();
     let mut tainted = false;
     let mut failed = false;
+    // Key updates since the last record of data: past `KEY_UPDATES` in a
+    // row the server refuses them, as it should.
+    let mut updates_in_a_row = 0u32;
+    // Key updates the server sends back: the client reads no data from the
+    // server here, so past `KEY_UPDATES` of them it refuses the next.
+    let mut answered = 0u32;
     let mut bytes = input.iter().copied();
     let mut deliver = |pair: &mut Pair,
                        wire: &mut Vec<u8>,
@@ -1107,6 +1306,9 @@ pub fn check_records(
                 let data: Vec<u8> = (0..len).map(|i| (i * 31 + len) as u8).collect();
                 client.seal(&data, &mut wire).expect("sealed");
                 expected.extend_from_slice(&data);
+                if !data.is_empty() {
+                    updates_in_a_row = 0;
+                }
             }
             2 => {
                 let typ = bytes.next().unwrap_or(0);
@@ -1115,12 +1317,23 @@ pub fn check_records(
                 seal(client, typ, &payload, &mut wire);
                 if typ == APPLICATION_DATA {
                     expected.extend_from_slice(&payload);
+                    updates_in_a_row = 0;
                 } else {
                     tainted = true;
                 }
             }
-            3 => key_update(client, &mut wire),
-            4 => request_key_update(client, &mut wire),
+            3 | 4 => {
+                if op % 8 == 3 {
+                    key_update(client, &mut wire);
+                } else {
+                    request_key_update(client, &mut wire);
+                    answered += 1;
+                }
+                updates_in_a_row += 1;
+                if updates_in_a_row > u32::from(KEY_UPDATES) || answered > u32::from(KEY_UPDATES) {
+                    tainted = true;
+                }
+            }
             5 => {
                 // Data with padding after its content type.
                 let pad = usize::from(bytes.next().unwrap_or(0)) * 8;
@@ -1129,6 +1342,7 @@ pub fn check_records(
                 inner.resize(inner.len() + pad, 0);
                 seal_inner(client, &inner, &mut wire);
                 expected.extend_from_slice(b"padded");
+                updates_in_a_row = 0;
             }
             6 => {
                 // A flipped bit, or bytes no record has.
@@ -1353,6 +1567,40 @@ mod tests {
                     d,
                     "{suite:?} {round}"
                 );
+            }
+        }
+    }
+
+    /// A server handed over to another process keeps its own key schedule:
+    /// both directions follow `KeyUpdate`s after the move. Before, a
+    /// handed-over connection ended at the first one.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    #[test]
+    fn a_handed_over_server_follows_key_updates() {
+        let cert = cert();
+        for suite in tls13() {
+            let (server, client) = configs(&cert, suite);
+            let mut pair = Pair::with(server, client, false, true);
+            let _ = pair.exchange();
+            let records = pair.server.records_mut().unwrap();
+            let mut state = Vec::new();
+            crate::handoff::header(&mut state);
+            records.export(&mut state);
+            let mut r = crate::handoff::Reader::new(&state).unwrap();
+            let moved = Records::import(&mut r).unwrap();
+            assert!(matches!(moved.peer, Peer::Server(_)), "{suite:?}");
+            *records = moved;
+            for round in 0..3 {
+                let mut wire = Vec::new();
+                request_key_update(pair.server.records_mut().unwrap(), &mut wire);
+                let mut plain = Vec::new();
+                pair.client
+                    .read_tls(&wire, &mut plain)
+                    .ok()
+                    .expect("rustls took the key update");
+                let d = data(500 + round);
+                assert_eq!(send(&mut pair.client, &mut pair.server, &d), d, "{suite:?}");
+                assert_eq!(send(&mut pair.server, &mut pair.client, &d), d, "{suite:?}");
             }
         }
     }
