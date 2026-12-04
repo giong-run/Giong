@@ -616,13 +616,15 @@ impl Records {
     /// has checked [`takes`] and that rustls holds no received bytes.
     /// `traffic`: the secrets caught during its handshake (see
     /// [`capture`]), if any; without them rustls keeps the key schedule.
+    /// `vault`: the keys go into the thread's key vault, where it has one.
     pub(crate) fn server(
         conn: UnbufferedServerConnection,
         traffic: Option<capture::Traffic>,
+        vault: bool,
     ) -> Result<Self, Error> {
         let settled = describe(&conn);
         let (secrets, kernel) = conn.dangerous_into_kernel_connection()?;
-        let vaulted = vault::use_vault();
+        let vaulted = vault && vault::use_vault();
         let gate = Gate::open(vaulted);
         let schedule = traffic.and_then(|t| Schedule::server(&t, &secrets.tx.1, vaulted, &gate));
         let peer = match schedule {
@@ -637,10 +639,10 @@ impl Records {
     }
 
     /// [`server`](Self::server) for a client connection.
-    pub(crate) fn client(conn: UnbufferedClientConnection) -> Result<Self, Error> {
+    pub(crate) fn client(conn: UnbufferedClientConnection, vault: bool) -> Result<Self, Error> {
         let settled = describe(&conn);
         let (secrets, kernel) = conn.dangerous_into_kernel_connection()?;
-        let vaulted = vault::use_vault();
+        let vaulted = vault && vault::use_vault();
         let gate = Gate::open(vaulted);
         let records = Self::new(
             secrets,
@@ -674,6 +676,11 @@ impl Records {
             key_updates_left: KEY_UPDATES,
             vaulted,
         })
+    }
+
+    /// The keys are in the thread's key vault.
+    pub(crate) fn in_vault(&self) -> bool {
+        self.vaulted
     }
 
     pub(crate) fn is_server(&self) -> bool {
@@ -1136,10 +1143,10 @@ pub(crate) mod harness {
         ) -> Pair {
             let name = ServerName::try_from("localhost").expect("a name");
             let server = UnbufferedServerConnection::new(server_config)
-                .and_then(|c| User::server(c, server_records))
+                .and_then(|c| User::server(c, server_records, crate::vault::env_on()))
                 .expect("a server");
             let client = UnbufferedClientConnection::new(client_config, name)
-                .and_then(|c| User::client(c, client_records))
+                .and_then(|c| User::client(c, client_records, crate::vault::env_on()))
                 .expect("a client");
             let mut pair = Pair { client, server };
             for _ in 0..16 {

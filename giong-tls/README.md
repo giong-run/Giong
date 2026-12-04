@@ -109,7 +109,24 @@ Why: a record no longer goes through rustls' general state machine, and an idle 
 
 ## Key vault (off by default)
 
-`GIONG_TLS_VAULT=on` keeps the keys of the records above (the expanded AEAD keys, the key bytes and IVs, and a server's traffic secrets) where a memory-read bug cannot reach them. Each thread gets an arena of `memfd_secret` pages (out of the kernel's direct map, never swapped or in a core dump), tagged with a memory protection key of its own (Intel and AMD PKU) and sealed with `mseal`. The thread's PKRU register denies that key except inside a gate: one around each read's records and one around each write's. A buffer over-read or use-after-free anywhere else in the process, on any thread, faults with `SEGV_PKUERR` instead of reading a key; a test reads a key without the gate and checks for exactly that.
+`KeyVault` keeps the keys of the records above (the expanded AEAD keys, the key bytes and IVs, and a server's traffic secrets) where a memory-read bug cannot reach them. Each thread gets an arena of `memfd_secret` pages (out of the kernel's direct map, never swapped or in a core dump), tagged with a memory protection key of its own (Intel and AMD PKU) and sealed with `mseal`. The thread's PKRU register denies that key except inside a gate: one around each read's records and one around each write's. A buffer over-read or use-after-free anywhere else in the process, on any thread, faults with `SEGV_PKUERR` instead of reading a key; a test reads a key without the gate and checks for exactly that.
+
+```rust,no_run
+use giong_tls::{Certificates, KeyVault, TlsAcceptor};
+
+fn main() -> std::io::Result<()> {
+    let certs = Certificates::from_pem(&std::fs::read("cert.pem")?, &std::fs::read("key.pem")?)?;
+    let acceptor = TlsAcceptor::with_certificates(&certs)?.key_vault(KeyVault::Preferred)?;
+    // ... accept connections as above
+    Ok(())
+}
+```
+
+| Mode | What it does |
+|---|---|
+| `KeyVault::Off` | The default: the keys stay on the heap with the rest of the connection. `GIONG_TLS_VAULT=on` in the environment turns it into `Preferred`, without a rebuild. |
+| `KeyVault::Preferred` | The keys go into the vault with what the machine offers. A connection whose keys rustls keeps (TLS 1.2, a FIPS suite) keeps them on the heap. |
+| `KeyVault::Required` | The keys go into the vault behind a protection key, or the connection fails: `.key_vault()` fails with `GIONG-E2014` without PKU, and a handshake whose keys rustls keeps fails with `GIONG-E2015` before any data. Connections kernel TLS takes are not refused: their keys are in the kernel. |
 
 The cost is the gate: about 24 ns (two `WRPKRU`s), so about 48 ns per HTTPS request, 0.9% of a small keep-alive request's server CPU on our test VM and 0.2% of a 64 KiB response's. Off, the change costs 36 instructions per request and takes 8 bytes off each connection; on, a resting connection keeps 208 bytes in the vault ([`bench/results/tls-vault/`](../bench/results/tls-vault/README.md)). Without PKU (arm64, Valgrind) the vault is `memfd_secret` and sealing only; past `RLIMIT_MEMLOCK` it uses ordinary pages behind the protection key. It protects against reads, not against code an attacker runs, and not what rustls holds during the handshake or a client's next-key secrets.
 

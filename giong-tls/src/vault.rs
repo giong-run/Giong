@@ -34,7 +34,9 @@
 //! keeps them) or copies a cipher leaves in registers and on the stack
 //! while it runs. Building a key scrubs the stack it used.
 //!
-//! Off by default: `GIONG_TLS_VAULT=on` turns it on for the process.
+//! Off by default: [`KeyVault`] on an acceptor or connector turns it on,
+//! and `GIONG_TLS_VAULT=on` turns it on for every one left at
+//! [`KeyVault::Off`].
 //!
 //! [`Records`]: crate::records::Records
 
@@ -45,8 +47,69 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// Whether connections made from now on keep their keys in the vault.
-fn enabled() -> bool {
+/// Where the keys of a connection's TLS 1.3 records are kept once the
+/// handshake is over: with the rest of the connection, or in the key vault.
+///
+/// The key vault keeps them where a memory-read bug cannot reach them:
+/// per-thread pages from `memfd_secret` (out of the kernel's direct map,
+/// never swapped or in a core dump), tagged with a memory protection key of
+/// the thread's own (Intel and AMD PKU) and sealed with `mseal`. The thread
+/// may touch them only while it encrypts or decrypts records; a buffer
+/// over-read or a use-after-free anywhere else in the process faults
+/// (`SIGSEGV`) instead of reading a key. It costs about 24 ns per read and
+/// per write of records (two `WRPKRU` instructions), and a resting
+/// connection keeps about 200 bytes in the vault, memory that is locked
+/// (`RLIMIT_MEMLOCK`) and kept for reuse once freed. It does not stop code
+/// an attacker already runs, and covers what giong-tls holds after a TLS
+/// 1.3 handshake: not rustls' state during the handshake, nor a client's
+/// next keys, which rustls derives. The crate README has the measurements.
+///
+/// Set with [`TlsAcceptor::key_vault`](crate::TlsAcceptor::key_vault) and
+/// [`TlsConnector::key_vault`](crate::TlsConnector::key_vault).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyVault {
+    /// The keys stay with the rest of the connection, on the heap. The
+    /// default. The environment variable `GIONG_TLS_VAULT=on` makes this
+    /// [`Preferred`](Self::Preferred), so that operators can turn the vault
+    /// on without a rebuild.
+    #[default]
+    Off,
+    /// The keys go into the vault with what this machine offers: without
+    /// PKU (arm64, Valgrind) `memfd_secret` and sealing only; past
+    /// `RLIMIT_MEMLOCK`, ordinary pages behind the protection key. A
+    /// connection whose keys cannot go there (TLS 1.2, see
+    /// [`Required`](Self::Required)) keeps them on the heap.
+    Preferred,
+    /// The keys go into the vault behind a memory protection key, or the
+    /// connection fails: `key_vault` fails with `GIONG-E2014` on a machine
+    /// without PKU, and a handshake whose keys cannot go into the vault
+    /// (TLS 1.2, a FIPS cipher suite, a `from_rustls` configuration without
+    /// secret extraction) fails with `GIONG-E2015`. A connection kernel TLS
+    /// takes is not refused: its keys are in the kernel.
+    Required,
+}
+
+impl KeyVault {
+    /// Whether connections keep their keys in the vault, the environment
+    /// variable counted.
+    pub(crate) fn wanted(self) -> bool {
+        match self {
+            KeyVault::Off => env_on(),
+            _ => true,
+        }
+    }
+}
+
+/// Whether this machine can lock the vault behind a memory protection key:
+/// a key can be allocated and the CPU runs `WRPKRU`. Probed once.
+pub(crate) fn protection_keys() -> bool {
+    static PROBED: OnceLock<bool> = OnceLock::new();
+    *PROBED.get_or_init(sys::probe_pkey)
+}
+
+/// Whether `GIONG_TLS_VAULT=on` is set (read once per process).
+pub(crate) fn env_on() -> bool {
     #[cfg(test)]
     if let Some(forced) = testing::FORCED.with(Cell::get) {
         return forced;
@@ -80,26 +143,24 @@ struct GateState {
 
 const NO_KEY: u32 = u32::MAX;
 
-/// Whether a connection made now on this thread keeps its keys in the
-/// vault: the vault is on, and the thread has an arena (made here if it
-/// has none yet).
+/// Whether a connection made now on this thread can keep its keys in the
+/// vault: the thread has an arena (made here if it has none yet).
 pub(crate) fn use_vault() -> bool {
-    enabled()
-        && ARENA
-            .try_with(|a| {
-                let mut a = a.borrow_mut();
-                // A child made by fork() inherits the thread's arena but not
-                // its chunks (MADV_DONTFORK): it starts again.
-                if a.as_ref().is_some_and(|a| a.forked()) {
-                    std::mem::forget(a.take());
-                }
-                if a.is_none() {
-                    let arena = Arena::new();
-                    GATE.with(|g| g.pkey.set(arena.pkey.unwrap_or(NO_KEY)));
-                    *a = Some(Rc::new(arena));
-                }
-            })
-            .is_ok()
+    ARENA
+        .try_with(|a| {
+            let mut a = a.borrow_mut();
+            // A child made by fork() inherits the thread's arena but not
+            // its chunks (MADV_DONTFORK): it starts again.
+            if a.as_ref().is_some_and(|a| a.forked()) {
+                std::mem::forget(a.take());
+            }
+            if a.is_none() {
+                let arena = Arena::new();
+                GATE.with(|g| g.pkey.set(arena.pkey.unwrap_or(NO_KEY)));
+                *a = Some(Rc::new(arena));
+            }
+        })
+        .is_ok()
 }
 
 /// The thread's arena, if it has one and it is this process's.
@@ -276,7 +337,6 @@ impl Arena {
 }
 
 /// Whether the calling thread's vault slots carry a protection key.
-#[cfg(test)]
 pub(crate) fn protected() -> bool {
     GATE.with(|g| g.pkey.get()) != NO_KEY
 }
@@ -565,6 +625,30 @@ mod sys {
         }
         let n = NEXT_SHARED.fetch_add(1, Ordering::Relaxed);
         Some(pkeys[n % pkeys.len()])
+    }
+
+    /// Whether a protection key can be allocated and used here; the key
+    /// is given back (nothing carries it).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn probe_pkey() -> bool {
+        if !ospke() {
+            return false;
+        }
+        // SAFETY: pkey_alloc(0, 0) takes no pointers; pkey_free takes the
+        // key just allocated, which no page carries.
+        unsafe {
+            let key = libc::syscall(libc::SYS_pkey_alloc, 0, 0);
+            if key < 0 {
+                return false;
+            }
+            libc::syscall(libc::SYS_pkey_free, key);
+        }
+        true
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    pub(super) fn probe_pkey() -> bool {
+        false
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

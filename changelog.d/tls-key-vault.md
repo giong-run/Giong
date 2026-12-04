@@ -1,6 +1,8 @@
 ### Security
 
-- **giong-tls**: a key vault for TLS 1.3 records, off by default (`GIONG_TLS_VAULT=on`). The
+- **giong-tls**: a key vault for TLS 1.3 records, off by default: `TlsAcceptor::key_vault` and
+  `TlsConnector::key_vault` with `KeyVault::Preferred` or `KeyVault::Required` (`GIONG-E2014`
+  without PKU, `GIONG-E2015` for a connection whose keys rustls keeps), or `GIONG_TLS_VAULT=on`. The
   record keys (expanded AEAD keys, key bytes and IVs) and a server's traffic secrets move into
   memory that an ordinary read cannot reach: pages tagged with a memory protection key (Intel
   and AMD PKU) that the thread's PKRU register denies except while records are sealed or

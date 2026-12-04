@@ -212,6 +212,8 @@ when it is no longer raised.
 | [GIONG-E2011](E2011.md) | `KtlsKeyUpdate` | the kernel cannot change TLS keys |
 | [GIONG-E2012](E2012.md) | `TlsKeysExhausted` | TLS keys used up |
 | [GIONG-E2013](E2013.md) | `TlsConfig` | TLS setting not possible here |
+| [GIONG-E2014](E2014.md) | `TlsKeyVaultUnavailable` | the TLS key vault is not available |
+| [GIONG-E2015](E2015.md) | `TlsKeyVaultRefused` | TLS keys cannot go into the key vault |
 
 ## giong-postgres
 
