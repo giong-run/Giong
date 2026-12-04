@@ -1,0 +1,6 @@
+STATS pid=4513 sent=5000 dropped=0 adopted=0 state_bytes=510320 send_ns=41942648 adopt_ns=0 detach_ns=17936600 batches=40
+STATS pid=4522 sent=5000 dropped=0 adopted=5000 state_bytes=510320 send_ns=41611618 adopt_ns=11759214 detach_ns=13561215 batches=40
+STATS pid=4526 sent=5000 dropped=0 adopted=5000 state_bytes=510320 send_ns=47948897 adopt_ns=15379652 detach_ns=19048707 batches=40
+giong-http: connections not handed over to /tmp/giong-handoff-4510/handoff.sock: the hand-over path leads back to this process; they close as at any shutdown
+giong-http: connections not handed over to /tmp/giong-handoff-4510/handoff.sock: the hand-over path leads back to this process; they close as at any shutdown
+STATS pid=4530 sent=0 dropped=0 adopted=5000 state_bytes=0 send_ns=0 adopt_ns=13554117 detach_ns=0 batches=0
