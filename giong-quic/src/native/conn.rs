@@ -551,6 +551,8 @@ pub struct Connection {
     rx_ecn: Option<EcnCodepoint>,
     /// Whether the datagram being built is marked ECT(0).
     tx_ecn: bool,
+    /// Whether the datagram being built carries an ack-eliciting packet.
+    tx_eliciting: bool,
     /// Congestion events from CE marks.
     pub(crate) ce_events: u64,
 }
@@ -792,6 +794,7 @@ impl Connection {
             ecn: EcnValidation::new(config.ecn),
             rx_ecn: None,
             tx_ecn: false,
+            tx_eliciting: false,
             ce_events: 0,
             local_params,
             config,
@@ -2322,6 +2325,9 @@ impl Connection {
     /// data (RFC 9002, 6.2.4).
     fn on_pto(&mut self, space: SpaceId) {
         self.pto_count += 1;
+        // Probes and what follows go unmarked until a marked packet is
+        // answered: a path that drops marks must not hold the handshake.
+        self.ecn.on_pto();
         let i = sidx(space);
         self.probes[i] = 2;
         let tokens: Vec<u32> = self.spaces[i]
@@ -3026,9 +3032,10 @@ impl Connection {
             }
         }
         self.tx_ecn = false;
+        self.tx_eliciting = false;
         let n = self.transmit(now, out)?;
         let ecn = if self.tx_ecn {
-            self.ecn.on_datagram_marked();
+            self.ecn.on_datagram_marked(self.tx_eliciting);
             Some(EcnCodepoint::Ect0)
         } else {
             None
@@ -3147,9 +3154,11 @@ impl Connection {
             self.note_limited(now);
             return None;
         };
-        // Marked once confirmed only: by then every packet is 1-RTT, and a
-        // path that drops marked packets cannot stall the handshake.
-        self.tx_ecn = self.confirmed && self.ecn.may_mark();
+        // Marked from the first packet (RFC 9000, 13.4.2), so the peer's
+        // first ACKs already validate the path, whichever side then only
+        // acknowledges. A path that drops marked packets costs one PTO:
+        // testing stops on it (`on_pto`).
+        self.tx_ecn = self.ecn.may_mark();
         let mut len = 0;
         let mut initial_eliciting = false;
         let mut has_initial = false;
@@ -3612,6 +3621,7 @@ impl Connection {
         if self.tx_ecn {
             self.ecn.on_packet_marked(i);
         }
+        self.tx_eliciting |= eliciting;
         self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token, self.tx_ecn);
         self.stats.sent_packets += 1;
         if in_flight {
@@ -3985,7 +3995,7 @@ mod tests {
         )
         .unwrap();
         let mut buf = vec![0; 65536];
-        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let (n, ecn) = client.poll_transmit_ecn(now, &mut buf).unwrap();
         assert!(n >= MIN_INITIAL, "client Initial datagram of {n} bytes");
         let h = packet::parse(&buf[..n], 8).unwrap();
         let (dcid, scid) = (
@@ -3993,7 +4003,7 @@ mod tests {
             ConnectionId::new(h.scid).unwrap(),
         );
         let mut server = Connection::accept(sc, config, cid(2), dcid, scid, now).unwrap();
-        server.handle(now, &mut buf[..n]);
+        server.handle_ecn(now, &mut buf[..n], ecn);
         Pair {
             client,
             server,
@@ -4028,7 +4038,7 @@ mod tests {
         let mut retry = [0; 256];
         let r = packet::write_retry(&mut retry, h.scid, &cid(9), &odcid, &token).unwrap();
         client.handle(now, &mut retry[..r]);
-        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let (n, ecn) = client.poll_transmit_ecn(now, &mut buf).unwrap();
         let h = packet::parse(&buf[..n], 8).unwrap();
         assert_eq!(h.dcid, &cid(9)[..]);
         let original = key.validate_retry(h.token, &peer, 101, 10).unwrap();
@@ -4043,7 +4053,7 @@ mod tests {
             now,
         )
         .unwrap();
-        server.handle(now, &mut buf[..n]);
+        server.handle_ecn(now, &mut buf[..n], ecn);
         Pair {
             client,
             server,
@@ -4104,6 +4114,8 @@ mod tests {
         /// Delivered marked CE if it was sent ECT, as a congested router
         /// does.
         Ce,
+        /// Dropped if it was sent ECT, as a faulty middlebox does.
+        DropMarked,
     }
 
     impl Pair {
@@ -4142,6 +4154,8 @@ mod tests {
                             }
                             Fate::Mark(m) => m,
                             Fate::Ce => ecn.map(|_| EcnCodepoint::Ce),
+                            Fate::DropMarked if ecn.is_some() => continue,
+                            Fate::DropMarked => None,
                             Fate::Deliver | Fate::Hold => ecn,
                         };
                         to.handle_ecn(self.now, &mut buf[..n], ecn);
@@ -4546,6 +4560,112 @@ mod tests {
             ..Config::default()
         });
         p.run(|_, _| {});
+        assert!(!p.client.ecn_capable() && !p.server.ecn_capable());
+    }
+
+    #[test]
+    fn a_client_that_only_asks_validates_ecn_too() {
+        // A download: the client sends one small request, then ACKs only,
+        // which draw no ACK back. Marking only once the handshake was
+        // confirmed, it never saw an ACK of a marked packet, so the
+        // server never sent ECN counts (the interop runner's ecn case).
+        let mut p = pair(Config::default());
+        let mut id = None;
+        let mut got = 0;
+        p.run_lossy(
+            Duration::from_secs(60),
+            |_, _, _| Fate::Deliver,
+            |c, s| {
+                if id.is_none() && c.is_established() {
+                    let i = c.open(Dir::Bi).unwrap();
+                    c.write(i, Bytes::from_static(b"GET /"));
+                    c.finish(i);
+                    id = Some(i);
+                }
+                let Some(id) = id else {
+                    return false;
+                };
+                if s.accept_stream().is_some() {
+                    s.write(id, Bytes::from(vec![0; 100_000]));
+                    s.finish(id);
+                }
+                s.read(id, |_| {});
+                c.read(id, |b| got += b.len());
+                c.is_finished(id)
+            },
+        );
+        assert_eq!(got, 100_000);
+        assert!(p.client.ecn_capable(), "the server never counted marks");
+        assert!(p.server.ecn_capable());
+    }
+
+    #[test]
+    fn a_path_that_drops_marked_packets_costs_each_side_one_pto() {
+        // Each side marks until its first PTO: then testing stops and the
+        // probes go unmarked and get through. Nothing marked is answered,
+        // so neither side marks again.
+        let (sc, cc) = configs();
+        let start = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            start,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        // The first Initial, marked, is dropped; its probe is not.
+        let (_, ecn) = client.poll_transmit_ecn(start, &mut buf).unwrap();
+        assert_eq!(ecn, Some(EcnCodepoint::Ect0));
+        let now = client.next_timeout().unwrap();
+        client.on_timeout(now);
+        let (n, ecn) = client.poll_transmit_ecn(now, &mut buf).unwrap();
+        assert_eq!(ecn, None);
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let mut server =
+            Connection::accept(sc, Config::default(), cid(2), dcid, scid, now).unwrap();
+        server.handle_ecn(now, &mut buf[..n], ecn);
+        let mut p = Pair {
+            client,
+            server,
+            now,
+            sent: [2, 0],
+            largest: n,
+        };
+        let mut id = None;
+        let mut got = 0;
+        p.run_lossy(
+            Duration::from_secs(60),
+            |_, _, _| Fate::DropMarked,
+            |c, s| {
+                if id.is_none() && c.is_established() {
+                    let i = c.open(Dir::Bi).unwrap();
+                    c.write(i, Bytes::from_static(b"GET /"));
+                    c.finish(i);
+                    id = Some(i);
+                }
+                let Some(id) = id else {
+                    return false;
+                };
+                if s.accept_stream().is_some() {
+                    s.write(id, Bytes::from(vec![0; 100_000]));
+                    s.finish(id);
+                }
+                s.read(id, |_| {});
+                c.read(id, |b| got += b.len());
+                c.is_finished(id)
+            },
+        );
+        assert_eq!(got, 100_000);
+        let took = p.now - start;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(!p.client.ecn.may_mark() && !p.server.ecn.may_mark());
         assert!(!p.client.ecn_capable() && !p.server.ecn_capable());
     }
 

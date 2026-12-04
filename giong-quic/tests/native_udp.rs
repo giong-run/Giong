@@ -97,6 +97,7 @@ fn our_client_and_server_echo_over_udp() {
 
             let server = giong::spawn(async move {
                 let (first, peer) = server_sock.recv_from().await.unwrap();
+                let first_ecn = EcnCodepoint::from_bits(first.ecn());
                 let mut first = first.to_vec();
                 let h = packet::parse(&first, 8).unwrap();
                 let mut c = Connection::accept(
@@ -108,7 +109,7 @@ fn our_client_and_server_echo_over_udp() {
                     Instant::now(),
                 )
                 .unwrap();
-                c.handle_from(Instant::now(), peer, &mut first, None);
+                c.handle_from(Instant::now(), peer, &mut first, first_ecn);
                 let mut data = Vec::new();
                 let mut echoed = false;
                 let started = Instant::now();
