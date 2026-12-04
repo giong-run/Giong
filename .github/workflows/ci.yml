@@ -119,6 +119,8 @@ jobs:
       - run: python3 scripts/test_ci_gate.py
       # What a pull request and a merge group run (scripts/ci-scope.py, Workflow v2).
       - run: python3 scripts/test_ci_scope.py
+      # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
+      - run: python3 scripts/test_advisory_floors.py
       # The Verus proofs still describe the code (docs/verus.md): each mirrored
       # source file is token for token what its proof verifies, and each
       # function a model describes is unchanged. Python only; the proofs run in

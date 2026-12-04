@@ -9,6 +9,11 @@ name: Supply chain
 # deny.toml runs it too, so a dependency change that brings an advisory shows
 # on the pull request. The license, source and ban rules, which depend only
 # on the change, run in ci.yml's lint job.
+#
+# A second step checks the published crates' version requirements rather than
+# the lock (scripts/advisory-floors.py): a service resolves its own lockfile and
+# may get any release a requirement admits, so no requirement may admit a
+# release an advisory marks affected.
 
 on:
   schedule:
@@ -47,8 +52,15 @@ jobs:
         run: |
           set -o pipefail
           cargo deny --workspace --color never check advisories 2>&1 | tee deny.log
+      # Uses the advisory database cargo deny has just fetched, and crates.io's index.
+      - name: version requirements admit no affected release
+        id: floors
+        if: success() || steps.deny.outcome == 'failure'
+        run: |
+          set -o pipefail
+          python3 scripts/advisory-floors.py 2>&1 | tee floors.log
       - name: Open or update the supply-chain issue
-        if: failure() && steps.deny.outcome == 'failure' && github.event_name == 'schedule'
+        if: failure() && (steps.deny.outcome == 'failure' || steps.floors.outcome == 'failure') && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -64,6 +76,14 @@ jobs:
               echo '```'
               grep -E '^(error|warning)\[|ID:|Crate:|Version:|Title:|Solution:|├|└' deny.log | head -n 80
               echo '```'
+              if [ -s floors.log ] && ! tail -n 1 floors.log | grep -q '^advisory floors:'; then
+                  echo
+                  echo "Version requirements that admit an affected release (raise them in the Cargo.toml):"
+                  echo
+                  echo '```'
+                  head -n 40 floors.log
+                  echo '```'
+              fi
           } > body.md
           n=$(gh issue list --label supply-chain --state open --json number --jq '.[0].number')
           if [ -n "$n" ]; then
