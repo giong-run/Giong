@@ -50,22 +50,18 @@ jobs:
       - run: git worktree add ../main origin/main
       - run: cargo test -p giong --all-features --test udp --no-run
       - run: (cd ../main && cargo test -p giong --all-features --test udp --no-run)
-      - name: Rebind test alone, 300 runs, branch then main
+      - name: Variants, 40 runs each
         run: |
-          for dir in . ../main; do
-            fails=0
-            for i in $(seq 300); do
-              (cd $dir && cargo test -q -p giong --all-features --test udp -- --exact sockets_of_this_process_share_a_port_and_rebind_at_once >/tmp/o.txt 2>&1) || { fails=$((fails+1)); grep -m1 "round" /tmp/o.txt; }
-            done
-            echo "PROBE alone $dir: $fails of 300 failed"
-          done
-      - name: Whole udp binary, 40 runs, branch then main
-        if: ${{ !cancelled() }}
-        run: |
-          for dir in . ../main; do
+          git worktree add ../branch-oldtest HEAD
+          git show origin/main:tests/udp.rs > ../branch-oldtest/tests/udp.rs
+          git worktree add ../main-newtest origin/main
+          cp tests/udp.rs ../main-newtest/tests/udp.rs
+          for v in "A . --skip workers_of_a_shared_port_answer_senders_at_once" "B . sockets_of_this_process_share_a_port_and_rebind_at_once workers_of_a_shared_port_answer_senders_at_once" "C ../main-newtest" "D ../branch-oldtest" "E ../main-newtest sockets_of_this_process_share_a_port_and_rebind_at_once workers_of_a_shared_port_answer_senders_at_once"; do
+            set -- $v; name=$1; dir=$2; shift 2
+            (cd $dir && cargo test -q -p giong --all-features --test udp --no-run >/dev/null 2>&1)
             fails=0
             for i in $(seq 40); do
-              (cd $dir && cargo test -q -p giong --all-features --test udp -- --test-threads=4 >/tmp/o.txt 2>&1) || { fails=$((fails+1)); grep -E "^    [a-z_]+$|panicked" /tmp/o.txt | head -4; }
+              (cd $dir && cargo test -q -p giong --all-features --test udp -- --test-threads=4 "$@" >/tmp/o.txt 2>&1) || { fails=$((fails+1)); grep -E "panicked" /tmp/o.txt | head -2; }
             done
-            echo "PROBE whole $dir: $fails of 40 failed"
+            echo "PROBE $name ($dir $*): $fails of 40 failed"
           done
