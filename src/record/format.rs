@@ -459,6 +459,7 @@ pub(crate) fn kind_name(kind: u8) -> &'static str {
         "renameat",
         "blocking",
         "sendfile",
+        "sandbox-probe",
     ];
     NAMES.get(kind as usize).copied().unwrap_or("unknown")
 }

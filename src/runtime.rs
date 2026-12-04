@@ -2076,6 +2076,10 @@ impl Builder {
     /// [`Code::SandboxUnavailable`](crate::error::Code::SandboxUnavailable),
     /// on a kernel that lacks a layer it needs.
     ///
+    /// Once start-up is done, [`sandbox::seal`](crate::sandbox::seal) adds
+    /// the layers that also cover system calls (Landlock and seccomp, on
+    /// every thread) and proves them.
+    ///
     /// ```no_run
     /// use giong::sandbox::{FileAccess, Sandbox};
     ///

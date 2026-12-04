@@ -28,7 +28,8 @@
 //! thread pools start after. The kernel keeps these restrictions for the life
 //! of each thread: they outlive the runtime and cannot be lifted. Child
 //! processes inherit the per-task restrictions too, except across `execve`
-//! on Linux 7.0 and 7.1, which drop them (fixed in 7.2).
+//! on Linux 7.0 to 7.1.7, which drop them (CVE-2026-80713, fixed in 7.1.8
+//! and 7.2; a sealed process cannot `execve`).
 //!
 //! What the sandbox allows:
 //!
@@ -42,10 +43,31 @@
 //!   default. giong refuses the others itself, before the kernel is asked,
 //!   with [`Code::SandboxDenied`] and the rule that refused it.
 //!
-//! The sandbox restricts io_uring only, for now: system calls made directly
-//! (by `std::fs`, a C library, or the epoll driver's thread pool) are not
-//! limited by it. Seccomp, Landlock and dropping privileges are the next
-//! layers.
+//! Until it is sealed, the sandbox restricts io_uring only: system calls
+//! made directly (by `std::fs`, a C library, or the epoll driver's thread
+//! pool) are not limited by it. [`seal`], called once start-up is done
+//! (listeners bound, files and pools opened), adds the layers that cover
+//! them, on every thread of the process at once, then proves them:
+//!
+//! - [`Layer::Landlock`] (Landlock ABI 8): access by path follows
+//!   [`FileAccess`] wherever an operation runs, in a system call, inline in
+//!   io_uring or on io_uring's kernel workers; [`Network::None`] also
+//!   refuses binding and connecting TCP sockets;
+//! - [`Layer::Seccomp`]: the system calls through which a process reaches
+//!   past its rings are refused ("the ring is the only door"): running a
+//!   program, reading another process, new rings, mounts, namespaces,
+//!   modules and the rest of the kernel's administrative surface, operations
+//!   by path beyond [`FileAccess`], and new sockets beyond [`Network`];
+//! - [`Layer::SelfProof`]: [`seal`] then tries forbidden operations, by
+//!   system call and on every worker's ring, inline and on io_uring's
+//!   kernel workers, and fails with [`Code::SandboxProofFailed`] if any of
+//!   them is not refused, so that "configured" becomes "checked on this
+//!   machine".
+//!
+//! A sealed process cannot run another program, so [`seal`] also closes
+//! CVE-2026-80713 (Linux 7.0 to 7.1.7 drop per-task io_uring restrictions
+//! across `execve`); [`Report::advisories`] names the kernel bugs that
+//! concern a sandbox on the running kernel, and whether they are closed.
 //!
 //! Three modes say what happens when a layer cannot be applied:
 //! [`Sandbox::require`] fails start with [`Code::SandboxUnavailable`],
@@ -72,6 +94,7 @@
 //! `None`, and no operation pays for it.
 //!
 //! [`Code::SandboxDenied`]: crate::error::Code::SandboxDenied
+//! [`Code::SandboxProofFailed`]: crate::error::Code::SandboxProofFailed
 //! [`Code::SandboxUnavailable`]: crate::error::Code::SandboxUnavailable
 //! [`Runtime::run`]: crate::Runtime::run
 //! [`Builder::block_on`]: crate::Builder::block_on
@@ -86,7 +109,13 @@ use std::sync::Mutex;
 use crate::error::{Code, Error};
 
 #[cfg(target_os = "linux")]
+mod landlock;
+#[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+mod seal;
+#[cfg(target_os = "linux")]
+mod seccomp;
 
 /// What a runtime's sandbox allows, and what happens when the kernel lacks
 /// a layer. Given to [`Builder::sandbox`](crate::Builder::sandbox).
@@ -98,6 +127,7 @@ pub(crate) mod linux;
 pub struct Sandbox {
     mode: Mode,
     files: FileAccess,
+    network: Network,
 }
 
 /// What a [`Sandbox`] does when the kernel lacks a layer.
@@ -134,6 +164,29 @@ pub enum FileAccess {
     ReadWrite,
 }
 
+/// What a sealed process may still do on the network (see [`seal`]): the
+/// sockets it has before [`seal`] keep working either way, listeners keep
+/// accepting.
+///
+/// Before [`seal`] it changes nothing: io_uring's rings never create
+/// sockets under a sandbox, and giong's own sockets come from system calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Network {
+    /// New outgoing connections are allowed, on Unix, IPv4 and IPv6 sockets
+    /// of the stream, datagram and sequenced-packet types: database pools
+    /// can reconnect, HTTP clients can connect. Raw, packet and netlink
+    /// sockets are refused. The default.
+    #[default]
+    Connect,
+    /// No new socket after [`seal`]: no `socket`, `connect`, `bind` or
+    /// `listen` (`EPERM`), nor a TCP bind or connect through io_uring
+    /// (Landlock, `EACCES`). For a service whose connections all exist, or
+    /// arrive, by then. Datagrams sent from an existing UDP socket to a new
+    /// address are not refused.
+    None,
+}
+
 impl Sandbox {
     /// A sandbox that must be applied whole: the runtime fails to start, with
     /// [`Code::SandboxUnavailable`],
@@ -146,6 +199,7 @@ impl Sandbox {
         Self {
             mode: Mode::Require,
             files: FileAccess::None,
+            network: Network::Connect,
         }
     }
 
@@ -157,6 +211,7 @@ impl Sandbox {
         Self {
             mode: Mode::BestEffort,
             files: FileAccess::None,
+            network: Network::Connect,
         }
     }
 
@@ -169,6 +224,7 @@ impl Sandbox {
         Self {
             mode: Mode::Audit,
             files: FileAccess::None,
+            network: Network::Connect,
         }
     }
 
@@ -176,6 +232,18 @@ impl Sandbox {
     pub fn files(mut self, access: FileAccess) -> Self {
         self.files = access;
         self
+    }
+
+    /// Sets what a sealed process may still do on the network (see
+    /// [`Network`]); [`Network::Connect`] by default.
+    pub fn network(mut self, network: Network) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// What a sealed process may still do on the network.
+    pub fn network_access(&self) -> Network {
+        self.network
     }
 
     /// The mode this sandbox was built with.
@@ -202,6 +270,14 @@ pub enum Layer {
     /// Opens for writing are refused by classic BPF filters on `openat` and
     /// `openat2` (Linux 7.0's `IORING_REGISTER_BPF_FILTER`).
     OpenFilters,
+    /// Access by path and TCP ports follow the sandbox in a Landlock domain
+    /// on every thread ([`seal`]; Landlock ABI 8).
+    Landlock,
+    /// The system calls that reach past the rings are refused on every
+    /// thread ([`seal`]).
+    Seccomp,
+    /// [`seal`] tried forbidden operations and each was refused.
+    SelfProof,
 }
 
 /// How a [`Layer`] went.
@@ -239,8 +315,31 @@ pub struct Report {
     pub mode: Mode,
     /// The operations by path it allows.
     pub files: FileAccess,
-    /// Every layer, applied or not, in the order of [`Layer`].
+    /// Every layer, applied or not, in the order of [`Layer`]. The layers
+    /// of [`seal`] ([`Layer::Landlock`], [`Layer::Seccomp`],
+    /// [`Layer::SelfProof`]) appear once it has run.
     pub layers: Vec<LayerReport>,
+    /// What a sealed process may still do on the network.
+    pub network: Network,
+    /// The kernel bugs that concern this sandbox on the running kernel,
+    /// going by its version (a distribution kernel may carry a fix without
+    /// a new version), and whether a layer closes each.
+    pub advisories: Vec<Advisory>,
+}
+
+/// A kernel bug that concerns a sandbox on the running kernel: see
+/// [`Report::advisories`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Advisory {
+    /// The advisory, such as `"CVE-2026-80713"`.
+    pub id: &'static str,
+    /// What the bug lets a compromised process do here, in a sentence.
+    pub summary: &'static str,
+    /// `true` when a layer that is applied closes the hole.
+    pub mitigated: bool,
+    /// What closes it, or what would, in a sentence.
+    pub mitigation: &'static str,
 }
 
 impl Report {
@@ -265,7 +364,295 @@ impl Report {
 /// Outside a giong runtime, with
 /// [`Code::NotInRuntime`].
 pub fn report() -> Option<Report> {
-    crate::runtime::with_worker(|w| w.sandbox().map(|s| s.report.clone()))
+    let mut report = crate::runtime::with_worker(|w| w.sandbox().map(|s| s.report.clone()))?;
+    report.layers.extend(sealed_lines());
+    report.advisories = advisories(&report);
+    Some(report)
+}
+
+/// The report lines of [`seal`], once it has run: Landlock and seccomp,
+/// then the self-proof.
+static SEALED: Mutex<Vec<LayerReport>> = Mutex::new(Vec::new());
+
+fn sealed_lines() -> Vec<LayerReport> {
+    SEALED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Seals the current runtime's process: applies the sandbox's last layers
+/// to every thread at once, then proves them. Call it once start-up is done,
+/// when listeners are bound and the files and pools the service needs are
+/// open: from then on the process cannot run another program, read another
+/// process, create a ring, mount, load a module, or reach a path or open a
+/// socket beyond what [`Builder::sandbox`](crate::Builder::sandbox) allows
+/// ([`FileAccess`], [`Network`]).
+///
+/// Start every helper process the service needs before sealing: after it,
+/// nothing can run a program, so a child started later (a TLS key process
+/// for certificates kept out of the server, a `Command`) fails with `EPERM`.
+/// Children started before keep running.
+///
+/// The layers ([`Layer::Landlock`], [`Layer::Seccomp`]) are those of the
+/// [module documentation](self); like the others, they cannot be lifted.
+/// Then the self-proof ([`Layer::SelfProof`]) tries what they forbid: by
+/// system call (running a program, a new ring, reading the process's
+/// memory, new namespaces, an open and a removal beyond [`FileAccess`], a
+/// socket beyond [`Network`]) and on every worker's ring, inline and with
+/// `IOSQE_ASYNC` on io_uring's kernel workers (an open, a new socket). Each
+/// must fail with `EPERM` or `EACCES`. None of them can do harm when it is
+/// not refused: they name paths that do not exist and `/dev/null`.
+///
+/// With [`Sandbox::require`] it fails with [`Code::SandboxUnavailable`] when
+/// the kernel lacks a layer, and with [`Code::SandboxProofFailed`] when a
+/// forbidden operation was not refused: the service should not run, and the
+/// layers applied stay applied. With [`Sandbox::best_effort`] both are said
+/// once on stderr and in the report; with [`Sandbox::audit`] the seccomp
+/// filter logs to the kernel's audit log instead of refusing, and nothing is
+/// proved. Sealing again returns the report and proves again.
+///
+/// Returns the current worker's [`report`], with the new layers.
+///
+/// Cancel safe in that dropping the future leaves nothing half done that
+/// matters: the layers are applied at its first poll, whole or not at all,
+/// and stay; a dropped proof is simply not reported (the next call proves
+/// again).
+///
+/// ```no_run
+/// use giong::sandbox::{FileAccess, Network, Sandbox};
+///
+/// giong::Builder::new()
+///     .sandbox(Sandbox::require().files(FileAccess::ReadOnly).network(Network::None))
+///     .block_on(async {
+///         let listener = giong::net::TcpListener::bind("0.0.0.0:8080")?;
+///         // Start-up is done: from here on, the service cannot leave its
+///         // sandbox, and has checked it cannot.
+///         giong::sandbox::seal().await?;
+///         # let _ = listener;
+///         Ok::<(), std::io::Error>(())
+///     })??;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`Code::SandboxNotConfigured`] in a runtime without a sandbox;
+/// [`Code::SandboxUnavailable`] and [`Code::SandboxProofFailed`] as above.
+///
+/// # Panics
+///
+/// Outside a giong runtime, with [`Code::NotInRuntime`].
+///
+/// [`Code::SandboxNotConfigured`]: crate::error::Code::SandboxNotConfigured
+pub async fn seal() -> io::Result<Report> {
+    let Some(sandbox) = crate::runtime::with_worker(|w| w.sandbox().map(|s| s.sandbox)) else {
+        return Err(Error::new(
+            Code::SandboxNotConfigured,
+            "giong::sandbox::seal was called in a runtime that has no sandbox",
+            "give the runtime one with Builder::sandbox(Sandbox::require()...) (or set              GIONG_SANDBOX), then seal it once start-up is done",
+        )
+        .into());
+    };
+    if sandbox.network == Network::Connect {
+        warm_resolvers().await;
+    }
+    seal_layers(&sandbox);
+    let proof = prove(&sandbox).await;
+    {
+        let mut lines = SEALED.lock().unwrap_or_else(|e| e.into_inner());
+        lines.retain(|l| l.layer != Layer::SelfProof);
+        lines.push(proof.clone());
+    }
+    let report = report().expect("the runtime has a sandbox");
+    let missing: Vec<&LayerReport> = report
+        .layers
+        .iter()
+        .filter(|l| {
+            matches!(l.layer, Layer::Landlock | Layer::Seccomp)
+                && l.state == LayerState::Unavailable
+        })
+        .collect();
+    match sandbox.mode {
+        Mode::Require if !missing.is_empty() => return Err(unavailable(&missing)),
+        Mode::Require if proof.state == LayerState::Unavailable => {
+            return Err(proof_failed(&proof.detail))
+        }
+        Mode::BestEffort if !missing.is_empty() || proof.state == LayerState::Unavailable => {
+            let mut all = missing;
+            if proof.state == LayerState::Unavailable {
+                all.push(&proof);
+            }
+            eprintln!(
+                "giong: the sealed sandbox runs without {} (Sandbox::best_effort)",
+                all.iter()
+                    .map(|l| format!("{:?} ({})", l.layer, l.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        _ => {}
+    }
+    Ok(report)
+}
+
+/// Reads the system's name-resolution configuration on every worker while
+/// files can still be read: each worker keeps its own, and keeps using it
+/// when a sealed sandbox refuses to read it again.
+async fn warm_resolvers() {
+    let handle = crate::runtime::handle();
+    for worker in 0..handle.workers() {
+        let _ = handle
+            .spawn_on(worker, || async {
+                let _ = crate::net::dns::system_resolver().await;
+            })
+            .await;
+    }
+}
+
+/// Applies the process-wide layers once per process.
+fn seal_layers(sandbox: &Sandbox) {
+    let mut lines = SEALED.lock().unwrap_or_else(|e| e.into_inner());
+    if lines
+        .iter()
+        .any(|l| matches!(l.layer, Layer::Landlock | Layer::Seccomp))
+    {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    lines.extend(seal::apply(sandbox));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = sandbox;
+        for layer in [Layer::Landlock, Layer::Seccomp] {
+            lines.push(LayerReport {
+                layer,
+                state: LayerState::Unavailable,
+                detail: "Landlock and seccomp are Linux only".into(),
+            });
+        }
+    }
+}
+
+/// The self-proof: every forbidden operation, by system call here and on
+/// every worker's ring.
+async fn prove(sandbox: &Sandbox) -> LayerReport {
+    if sandbox.mode == Mode::Audit {
+        return audit_line(Layer::SelfProof);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut attempts = seal::try_calls(sandbox);
+        let handle = crate::runtime::handle();
+        let files = sandbox.files;
+        for worker in 0..handle.workers() {
+            let ring = handle.spawn_on(worker, move || async move {
+                seal::try_ring(files)
+                    .await
+                    .into_iter()
+                    .map(|a| (a.what, a.result))
+                    .collect::<Vec<_>>()
+            });
+            match ring.await {
+                Ok(tried) => attempts.extend(
+                    tried
+                        .into_iter()
+                        .map(|(what, result)| seal::Attempt { what, result }),
+                ),
+                Err(e) => attempts.push(seal::Attempt {
+                    what: format!("worker {worker}'s ring: the proof could not run there ({e})"),
+                    result: 0,
+                }),
+            }
+        }
+        let open: Vec<String> = attempts
+            .iter()
+            .filter(|a| !a.refused())
+            .map(|a| format!("{} ({})", a.what, outcome(a.result)))
+            .collect();
+        if open.is_empty() {
+            LayerReport {
+                layer: Layer::SelfProof,
+                state: LayerState::Applied,
+                detail: format!(
+                    "{} forbidden operations tried, each refused: {}",
+                    attempts.len(),
+                    attempts
+                        .iter()
+                        .map(|a| format!("{} ({})", a.what, outcome(a.result)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            }
+        } else {
+            LayerReport {
+                layer: Layer::SelfProof,
+                state: LayerState::Unavailable,
+                detail: format!(
+                    "{} of {} forbidden operations were not refused: {}",
+                    open.len(),
+                    attempts.len(),
+                    open.join("; ")
+                ),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    LayerReport {
+        layer: Layer::SelfProof,
+        state: LayerState::Unavailable,
+        detail: "nothing is sealed on this platform".into(),
+    }
+}
+
+/// An attempt's result in words: `EPERM`, or `succeeded`.
+#[cfg(target_os = "linux")]
+fn outcome(result: i32) -> String {
+    if result >= 0 {
+        return "succeeded".into();
+    }
+    match -result {
+        libc::EPERM => "EPERM".into(),
+        libc::EACCES => "EACCES".into(),
+        libc::ENOENT => "ENOENT: no layer refused it".into(),
+        e => format!("error {e}"),
+    }
+}
+
+fn proof_failed(detail: &str) -> io::Error {
+    Error::new(
+        Code::SandboxProofFailed,
+        format!("the sandbox was sealed, but the kernel let through what it forbids: {detail}"),
+        "do not run the service on this machine as it is: run it on a kernel that has every          layer (giong::sandbox::report() names what each worker got), or find what removes          the restriction here (a container runtime's seccomp profile, a kernel without          Landlock)",
+    )
+    .into()
+}
+
+/// The advisories of [`Report::advisories`] for `report` on this kernel.
+fn advisories(report: &Report) -> Vec<Advisory> {
+    #[cfg(target_os = "linux")]
+    {
+        let applied = |layer| {
+            report
+                .layer(layer)
+                .is_some_and(|l| l.state == LayerState::Applied)
+        };
+        let mut out = Vec::new();
+        let v = linux::kernel_version();
+        // CVE-2026-80713: "io_uring: preserve task restrictions across
+        // exec", affected from 7.0, fixed in 7.1.8 and 7.2.
+        if applied(Layer::TaskRestrictions) && ((7, 0, 0)..(7, 1, 8)).contains(&v) {
+            out.push(Advisory {
+                id: "CVE-2026-80713",
+                summary: "this kernel drops per-task io_uring restrictions across execve, so a                           program the process runs could create rings without them",
+                mitigated: applied(Layer::Seccomp),
+                mitigation: "giong::sandbox::seal() refuses execve and execveat; Linux 7.1.8                              and 7.2 fix the kernel",
+            });
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = report;
+        Vec::new()
+    }
 }
 
 /// The sandbox `GIONG_SANDBOX` asks for, for a runtime that has none of its
@@ -624,6 +1011,8 @@ pub(crate) fn finish(
         mode: sandbox.mode,
         files: sandbox.files,
         layers,
+        network: sandbox.network,
+        advisories: Vec::new(),
     };
     let missing: Vec<&LayerReport> = report
         .layers

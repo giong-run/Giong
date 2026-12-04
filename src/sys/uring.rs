@@ -78,6 +78,8 @@ pub(crate) mod op {
     pub(crate) const RENAMEAT: u8 = 35;
     pub(crate) const UNLINKAT: u8 = 36;
     pub(crate) const MKDIRAT: u8 = 37;
+    /// Never in a sandbox's rules: the self-proof checks that it is refused.
+    pub(crate) const SOCKET: u8 = 45;
     pub(crate) const SEND_ZC: u8 = 47;
     pub(crate) const SENDMSG_ZC: u8 = 48;
 }
@@ -517,6 +519,15 @@ impl Sqe {
             len: mem::size_of::<[u64; 3]>() as u32,
             off: how as u64,
             ..Self::new(op::OPENAT2, dir)
+        }
+    }
+
+    /// `IORING_OP_SOCKET`: a new socket of `domain`, `ty` and `protocol`.
+    pub(crate) fn socket(domain: i32, ty: i32, protocol: i32) -> Self {
+        Self {
+            off: ty as u64,
+            len: protocol as u32,
+            ..Self::new(op::SOCKET, domain)
         }
     }
 

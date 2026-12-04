@@ -391,6 +391,8 @@ unsafe fn run_blocking(io: Io) -> i32 {
             retry(|| libc::openat(libc::AT_FDCWD, path, flags, mode) as isize)
         }
         Io::OpenBeneath { dir, path, how } => retry(|| sys::open_beneath(dir, path, &*how)),
+        // Only a ring is probed (sandbox::seal).
+        Io::Probe { .. } => -libc::ENOSYS,
         // A close is never retried: after EINTR the descriptor is gone.
         Io::Close { fd } => match libc::close(fd) {
             0 => 0,
@@ -892,6 +894,7 @@ impl<P: Poller> Readiness<P> {
             }
             Io::OpenAt { .. }
             | Io::OpenBeneath { .. }
+            | Io::Probe { .. }
             | Io::Statx { .. }
             | Io::Fsync { .. }
             | Io::Fallocate { .. }
