@@ -390,6 +390,18 @@ codes! {
     /// opened.
     OutsideRoot = 205, PermissionDenied, "the path leads outside the root";
 
+    // ------------------------------------------------------ sandbox seal
+    /// [`giong::sandbox::seal`](crate::sandbox::seal) sealed the process,
+    /// then tried operations the sandbox forbids, and at least one was not
+    /// refused: the kernel or the platform does not enforce what the sandbox
+    /// says here. With [`Sandbox::require`](crate::sandbox::Sandbox::require)
+    /// the service should not run. The message names each operation that
+    /// got through and what it got; the layers applied stay applied.
+    SandboxProofFailed = 600, Other, "the sandbox's self-proof found an open door";
+    /// [`giong::sandbox::seal`](crate::sandbox::seal) was called in a
+    /// runtime that has no [`Sandbox`](crate::sandbox::Sandbox) to seal.
+    SandboxNotConfigured = 601, InvalidInput, "there is no sandbox to seal";
+
     // ----------------------------------------------------- giong-durable
     /// The durable journal could not be written or read.
     DurableJournal = 700, Other, "the durable journal could not be written or read";

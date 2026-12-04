@@ -11,9 +11,10 @@ use crate::error;
 
 /// The cryptography of every configuration giong-quic builds: *ring*, with
 /// this crate's X25519MLKEM768 (a post-quantum hybrid, [`crate::pq`]) as
-/// the key exchange offered first.
+/// the key exchange offered first, and its ML-DSA among the signatures
+/// accepted.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(crate::pq::offered_first(
+    Arc::new(crate::pq::post_quantum(
         rustls::crypto::ring::default_provider(),
     ))
 }

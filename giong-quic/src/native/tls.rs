@@ -416,7 +416,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn post_quantum_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(crate::pq::offered_first(
+        Arc::new(crate::pq::post_quantum(
             rustls::crypto::ring::default_provider(),
         ))
     }

@@ -1,0 +1,5 @@
+chain	client	client_to_server	server_to_client
+p256	giong	298	1366
+p256	aws-lc-rs	300	1364
+mldsa65	giong	298	14862
+mldsa65	aws-lc-rs	300	14862

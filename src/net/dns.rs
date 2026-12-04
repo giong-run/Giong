@@ -1383,7 +1383,17 @@ pub(crate) async fn system_resolver() -> io::Result<Resolver> {
     if let Some(resolver) = kept {
         return Ok(resolver);
     }
-    let resolver = Resolver::new(system_config(&stamps).await?);
+    let config = match system_config(&stamps).await {
+        Ok(config) => config,
+        // A sealed sandbox (`giong::sandbox::seal`) may refuse the read:
+        // the configuration read before it stays in use.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let kept = SYSTEM.with(|slot| slot.borrow().as_ref().map(|s| s.resolver.clone()));
+            return kept.ok_or(e);
+        }
+        Err(e) => return Err(e),
+    };
+    let resolver = Resolver::new(config);
     SYSTEM.with(|slot| {
         *slot.borrow_mut() = Some(SystemResolver {
             resolver: resolver.clone(),
