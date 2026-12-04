@@ -879,10 +879,19 @@ impl Worker {
         impl Drop for Teardown {
             fn drop(&mut self) {
                 self.0.teardown();
+                #[cfg(feature = "unstable-grants")]
+                crate::sandbox::effects::runtime_ended();
             }
         }
         let _teardown = Teardown(self.clone());
 
+        // In a learning run (`GIONG_EFFECTS_LEARN`) every task runs under the
+        // learning grant: tasks spawned from this one inherit it.
+        #[cfg(feature = "unstable-grants")]
+        let fut = crate::grant::InForce {
+            node: crate::sandbox::effects::learning_node(),
+            fut,
+        };
         // Declared after the guard, so the main future is dropped *before* the
         // teardown runs and its in-flight I/O is cancelled through the driver.
         let mut fut = pin!(fut);
@@ -2118,6 +2127,23 @@ impl Builder {
     /// direction's ports to giong's own check, since Landlock matches ports
     /// one by one. `run` rules stay giong's check: the seal refuses every
     /// `execve`.
+    ///
+    /// Until the seal, a manifest that grants a directory more than the
+    /// sandbox's `FileAccess` widens the start-up layers (the rings'
+    /// restrictions, the open filters) everywhere, and only giong's own check
+    /// keeps that access to the manifest's directories. That check is
+    /// lexical: a symbolic link beneath a granted directory gets past it.
+    /// Seal as soon as start-up is done; a runtime that ends unsealed says so
+    /// on stderr.
+    ///
+    /// To write the manifest, run the service (or its tests) with
+    /// `GIONG_EFFECTS_LEARN=<file>`: the run refuses nothing (the sandbox
+    /// is in audit mode) and adds each effect giong checks to `<file>` as a
+    /// manifest line when the runtime ends, for [`Grant::parse`] and for
+    /// `giong sandbox check <manifest> <file>`, which fails a CI run when
+    /// the service's effects drift from its manifest.
+    ///
+    /// [`Grant::parse`]: crate::grant::Grant::parse
     ///
     /// ```no_run
     /// use giong::grant::{Access, Grant};
