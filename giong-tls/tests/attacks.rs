@@ -245,7 +245,7 @@ fn a_client_hello_a_byte_a_record() {
     let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
     assert_eq!(answer, b"ok");
-    assert_eq!(target.outcomes(1)[0].0, true);
+    assert!(target.outcomes(1)[0].0, "the handshake failed");
     target
         .meter
         .heap_within(&m, 256 * KIB, "a ClientHello a byte a record");

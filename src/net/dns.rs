@@ -1114,7 +1114,12 @@ fn parse_response(buf: &[u8], id: u16, name: &str, qtype: u16) -> io::Result<Ans
     }
     pos += 4;
 
-    let mut records = Vec::with_capacity(ancount as usize);
+    // The count comes from the sender: room for as many records as the
+    // bytes left could hold (twelve bytes at least, a name pointer and the
+    // fixed fields), not for 65,535 claimed by a 30-byte datagram
+    // (hickory-proto's RUSTSEC-2026-0491).
+    let room = buf.len().saturating_sub(pos) / 12;
+    let mut records = Vec::with_capacity(usize::from(ancount).min(room));
     if !truncated {
         for _ in 0..ancount {
             let (owner, next) = read_name(buf, pos)?;
@@ -1170,6 +1175,10 @@ fn parse_response(buf: &[u8], id: u16, name: &str, qtype: u16) -> io::Result<Ans
         names.push(target);
     }
     let mut addrs = Vec::new();
+    // Duplicates go: by a scan of the few addresses of a normal answer, by a
+    // set past that, so that thousands of records cost linear time too.
+    let mut seen = std::collections::HashSet::new();
+    let many = records.len() > 16;
     for (owner, rtype, ttl, rdata, rdlen) in &records {
         if *rtype != qtype || !names.contains(owner) {
             continue;
@@ -1185,7 +1194,12 @@ fn parse_response(buf: &[u8], id: u16, name: &str, qtype: u16) -> io::Result<Ans
             _ => return Err(malformed()),
         };
         min_ttl = min_ttl.min(*ttl);
-        if !addrs.contains(&ip) {
+        let new = if many {
+            seen.insert(ip)
+        } else {
+            !addrs.contains(&ip)
+        };
+        if new {
             addrs.push(ip);
         }
     }
