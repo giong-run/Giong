@@ -513,7 +513,8 @@ For each job a service has, try these in order and take the first that fits:
 3. **A Tokio-ecosystem crate that takes a stream from you**, over
    [`giong_compat::Compat`](giong-compat/README.md): h2, tokio-rustls, tokio-tungstenite,
    hyper's `conn` API, tokio-util's codecs. This is the bridge for a protocol giong has no
-   crate for yet (WebSocket, for one), not a second way to do what a giong crate does.
+   crate for yet, not a second way to do what a giong crate does (WebSocket is giong-http's
+   `websocket` feature).
 4. **A crate that needs the Tokio runtime** (reqwest, sqlx, tonic's `transport`,
    redis-rs, most cloud SDKs) does not run on giong's workers: it panics with "there is no
    reactor running", or never finishes. Use the giong crate for the job if there is one;

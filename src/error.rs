@@ -511,6 +511,50 @@ codes! {
     /// connection without TLS; a TLS connection is closed before its
     /// handshake. Each worker says so on stderr, at most once a minute.
     HttpServerAddressLimit = 1124, ConnectionRefused, "connection refused: the client's address has too many connections open";
+    /// A request given to `giong_http::websocket::upgrade` is not a valid
+    /// WebSocket upgrade (RFC 6455, section 4.2.1): not a `GET` over
+    /// HTTP/1.1, no `Upgrade: websocket` or `Connection: Upgrade`, a
+    /// `Sec-WebSocket-Version` other than 13, a key that is not 16 bytes in
+    /// base64, or an `Origin` the endpoint does not allow. Answered with
+    /// `400`, `426` or `403`, this code in the body.
+    WebSocketHandshake = 1125, InvalidInput, "invalid WebSocket handshake";
+    /// The WebSocket peer broke RFC 6455: a reserved bit or opcode, a
+    /// client frame without a mask, a fragmented or oversized control
+    /// frame, frames out of order, or a bad close frame. giong sent close
+    /// code 1002 and the connection ended.
+    WebSocketProtocol = 1126, InvalidData, "WebSocket protocol error";
+    /// A WebSocket text message, or a close frame's reason, is not valid
+    /// UTF-8. giong sent close code 1007 and the connection ended.
+    WebSocketInvalidUtf8 = 1127, InvalidData, "WebSocket text is not valid UTF-8";
+    /// A WebSocket message is larger than `websocket::Config::max_message_size`
+    /// (after decompression). giong sent close code 1009 and the connection
+    /// ended.
+    WebSocketTooLarge = 1128, InvalidData, "WebSocket message too large";
+    /// A message was sent on a WebSocket that is closing or closed (a close
+    /// frame was sent or received, the connection failed, or its `on_open`
+    /// future returned).
+    WebSocketClosed = 1129, BrokenPipe, "WebSocket closed";
+    /// The WebSocket peer closed the connection without a close frame
+    /// (close code 1006 in RFC 6455's terms): a closed tab, a lost network,
+    /// a crashed client.
+    WebSocketAbnormalClose = 1130, UnexpectedEof, "WebSocket closed without a close frame";
+    /// The WebSocket peer sent nothing, not even an answer to a ping, for
+    /// `websocket::Config::idle_timeout`. giong sent close code 1001 and
+    /// the connection ended.
+    WebSocketTimeout = 1131, TimedOut, "WebSocket peer stopped answering";
+    /// A WebSocket message compressed with permessage-deflate is not valid
+    /// deflate data. giong sent close code 1007 and the connection ended.
+    WebSocketCompression = 1132, InvalidData, "cannot decompress WebSocket message";
+    /// `WebSocket::queue` refused a frame: the connection already has
+    /// `websocket::Config::max_queued_bytes` waiting for a peer that reads
+    /// slower than frames are queued for it.
+    WebSocketQueueFull = 1133, WouldBlock, "WebSocket send queue full";
+    /// `giong_http::client::Client::websocket` could not open the
+    /// WebSocket: the server answered with another status than `101`, or
+    /// with a `101` that does not complete the handshake (a wrong
+    /// `Sec-WebSocket-Accept`, a subprotocol or an extension that was not
+    /// offered).
+    WebSocketConnect = 1134, ConnectionRefused, "WebSocket upgrade refused";
 
     // --------------------------------------------------------- giong-web
     /// A route pattern given to the router is not valid. It panics with
