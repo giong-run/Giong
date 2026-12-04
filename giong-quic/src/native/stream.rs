@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::assemble::Assembler;
+use super::assemble::{Assembler, Refused};
 use super::frame::{code, MAX_STREAMS};
 use super::ranges::RangeSet;
 use super::varint;
@@ -312,9 +312,11 @@ impl Send {
         self.max_data.saturating_sub(self.buf.end())
     }
 
-    /// MAX_STREAM_DATA from the peer; only raises.
-    pub fn on_max_data(&mut self, max: u64) {
+    /// MAX_STREAM_DATA from the peer; only raises. Whether it did.
+    pub fn on_max_data(&mut self, max: u64) -> bool {
+        let raised = max > self.max_data;
         self.max_data = self.max_data.max(max);
+        raised
     }
 
     /// Whether the stream is done: everything and the FIN acknowledged, or
@@ -380,7 +382,12 @@ impl Recv {
         // The flow control check above already bounds the buffer.
         self.asm
             .insert(offset, data, u64::MAX)
-            .map_err(|_| err(code::FLOW_CONTROL_ERROR, "stream offset overflow"))?;
+            .map_err(|e| match e {
+                Refused::Exceeded => err(code::FLOW_CONTROL_ERROR, "stream offset overflow"),
+                // As quinn-proto: the peer did nothing a frame can name as
+                // wrong, but its pieces cannot be held.
+                Refused::Fragmented => err(code::INTERNAL_ERROR, "too many gaps in stream data"),
+            })?;
         Ok(self.highest().saturating_sub(before))
     }
 
@@ -482,8 +489,11 @@ impl ConnFlow {
         self.send_max.saturating_sub(self.sent)
     }
 
-    pub fn on_max_data(&mut self, max: u64) {
+    /// MAX_DATA from the peer; only raises. Whether it did.
+    pub fn on_max_data(&mut self, max: u64) -> bool {
+        let raised = max > self.send_max;
         self.send_max = self.send_max.max(max);
+        raised
     }
 
     /// A stream's highest offset grew by `n`.

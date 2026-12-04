@@ -152,7 +152,7 @@ impl SendQueue {
                     fd,
                     msgs.as_mut_ptr().add(at),
                     left as usize,
-                    crate::sys::MSG_NOSIGNAL | crate::sys::MSG_DONTWAIT,
+                    crate::sys::MSG_NOSIGNAL | crate::sys::SEND_DONTWAIT,
                 )
             };
             if res > 0 {

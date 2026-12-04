@@ -138,6 +138,11 @@ What is run, and how often, is listed in the README under
   and parsers, the database clients' read buffers), under AddressSanitizer and
   LeakSanitizer every night (every test of the workspace) and under ThreadSanitizer on
   every merge; Kani proves the core's buffer and operation lifetimes;
+- giong's own cryptography (the ML-KEM-768 and SHA-3 in `src/pq`) is checked for
+  constant time on every pull request, as compiled with the release profile: under
+  Valgrind's memcheck with its secrets marked undefined, no branch, conditional move or
+  memory address may depend on a secret, and no division instruction may appear
+  (`scripts/ct.sh`);
 - dependencies: `cargo deny` checks licenses and sources on every change and RustSec
   advisories every day (`deny.toml`, `.github/workflows/supply-chain.yml`);
 - releases: crates are published through crates.io Trusted Publishing from the release

@@ -260,6 +260,24 @@ codes! {
     /// connection, where no grant in force lets it go (`giong::grant`,
     /// `unstable-grants`). The secret was not revealed.
     SecretDenied = 54, PermissionDenied, "the grant refused the secret";
+    /// The process at a server's hand-over path (giong-http
+    /// `Server::handoff_path`, `unstable-handoff`) may not take this
+    /// process's connections: it runs as another user, or another
+    /// executable than the allowed one. Nothing was sent; the connections
+    /// close as at any shutdown.
+    HandoffRefused = 55, PermissionDenied, "the hand-over receiver was refused";
+    /// A hand-over came in a format this build does not read (another
+    /// version, connections of another kind, or malformed). Nothing was
+    /// taken up.
+    HandoffFormat = 56, InvalidData, "the hand-over format is not understood";
+    /// The hand-over between two processes broke before every batch was
+    /// acknowledged. Connections not acknowledged were closed, never
+    /// served by both processes.
+    HandoffBroken = 57, BrokenPipe, "the hand-over broke half way";
+    /// A connection's hand-over state (giong-tls `TlsStream::attach`) is
+    /// cut short, of another version, or describes a connection that cannot
+    /// go on. The connection was closed.
+    HandoffState = 58, InvalidData, "a connection's hand-over state is not usable";
 
     // ------------------------------------------------------------ Windows
     /// `UnixListener::bind` on Windows found a file already at the path. A
@@ -372,6 +390,18 @@ codes! {
     /// opened.
     OutsideRoot = 205, PermissionDenied, "the path leads outside the root";
 
+    // ------------------------------------------------------ sandbox seal
+    /// [`giong::sandbox::seal`](crate::sandbox::seal) sealed the process,
+    /// then tried operations the sandbox forbids, and at least one was not
+    /// refused: the kernel or the platform does not enforce what the sandbox
+    /// says here. With [`Sandbox::require`](crate::sandbox::Sandbox::require)
+    /// the service should not run. The message names each operation that
+    /// got through and what it got; the layers applied stay applied.
+    SandboxProofFailed = 600, Other, "the sandbox's self-proof found an open door";
+    /// [`giong::sandbox::seal`](crate::sandbox::seal) was called in a
+    /// runtime that has no [`Sandbox`](crate::sandbox::Sandbox) to seal.
+    SandboxNotConfigured = 601, InvalidInput, "there is no sandbox to seal";
+
     // ----------------------------------------------------- giong-durable
     /// The durable journal could not be written or read.
     DurableJournal = 700, Other, "the durable journal could not be written or read";
@@ -481,6 +511,50 @@ codes! {
     /// connection without TLS; a TLS connection is closed before its
     /// handshake. Each worker says so on stderr, at most once a minute.
     HttpServerAddressLimit = 1124, ConnectionRefused, "connection refused: the client's address has too many connections open";
+    /// A request given to `giong_http::websocket::upgrade` is not a valid
+    /// WebSocket upgrade (RFC 6455, section 4.2.1): not a `GET` over
+    /// HTTP/1.1, no `Upgrade: websocket` or `Connection: Upgrade`, a
+    /// `Sec-WebSocket-Version` other than 13, a key that is not 16 bytes in
+    /// base64, or an `Origin` the endpoint does not allow. Answered with
+    /// `400`, `426` or `403`, this code in the body.
+    WebSocketHandshake = 1125, InvalidInput, "invalid WebSocket handshake";
+    /// The WebSocket peer broke RFC 6455: a reserved bit or opcode, a
+    /// client frame without a mask, a fragmented or oversized control
+    /// frame, frames out of order, or a bad close frame. giong sent close
+    /// code 1002 and the connection ended.
+    WebSocketProtocol = 1126, InvalidData, "WebSocket protocol error";
+    /// A WebSocket text message, or a close frame's reason, is not valid
+    /// UTF-8. giong sent close code 1007 and the connection ended.
+    WebSocketInvalidUtf8 = 1127, InvalidData, "WebSocket text is not valid UTF-8";
+    /// A WebSocket message is larger than `websocket::Config::max_message_size`
+    /// (after decompression). giong sent close code 1009 and the connection
+    /// ended.
+    WebSocketTooLarge = 1128, InvalidData, "WebSocket message too large";
+    /// A message was sent on a WebSocket that is closing or closed (a close
+    /// frame was sent or received, the connection failed, or its `on_open`
+    /// future returned).
+    WebSocketClosed = 1129, BrokenPipe, "WebSocket closed";
+    /// The WebSocket peer closed the connection without a close frame
+    /// (close code 1006 in RFC 6455's terms): a closed tab, a lost network,
+    /// a crashed client.
+    WebSocketAbnormalClose = 1130, UnexpectedEof, "WebSocket closed without a close frame";
+    /// The WebSocket peer sent nothing, not even an answer to a ping, for
+    /// `websocket::Config::idle_timeout`. giong sent close code 1001 and
+    /// the connection ended.
+    WebSocketTimeout = 1131, TimedOut, "WebSocket peer stopped answering";
+    /// A WebSocket message compressed with permessage-deflate is not valid
+    /// deflate data. giong sent close code 1007 and the connection ended.
+    WebSocketCompression = 1132, InvalidData, "cannot decompress WebSocket message";
+    /// `WebSocket::queue` refused a frame: the connection already has
+    /// `websocket::Config::max_queued_bytes` waiting for a peer that reads
+    /// slower than frames are queued for it.
+    WebSocketQueueFull = 1133, WouldBlock, "WebSocket send queue full";
+    /// `giong_http::client::Client::websocket` could not open the
+    /// WebSocket: the server answered with another status than `101`, or
+    /// with a `101` that does not complete the handshake (a wrong
+    /// `Sec-WebSocket-Accept`, a subprotocol or an extension that was not
+    /// offered).
+    WebSocketConnect = 1134, ConnectionRefused, "WebSocket upgrade refused";
 
     // --------------------------------------------------------- giong-web
     /// A route pattern given to the router is not valid. It panics with
@@ -595,6 +669,15 @@ codes! {
     /// as client certificates on an acceptor made from a rustls
     /// configuration.
     TlsConfig = 2013, InvalidInput, "TLS setting not possible here";
+    /// The process that was to hold a private key apart from the server
+    /// (`Certificates::from_pem_isolated`) did not start: it could not be
+    /// run, the key file cannot be read or does not hold a usable key, or
+    /// the system cannot run it (it needs Linux).
+    KeyProcessStart = 2030, Other, "the key process did not start";
+    /// The process holding a private key apart from the server did not sign
+    /// for a handshake: it exited, was killed, or did not answer in time. The
+    /// handshake failed.
+    KeyProcessLost = 2031, BrokenPipe, "the key process stopped answering";
 
     // ---------------------------------------------------- giong-postgres
     /// The configuration or connection URL is not valid.

@@ -1,6 +1,6 @@
 # giong-http
 
-A small, strict HTTP/1.1 and HTTP/2 server, and an HTTP/1.1 and HTTP/2 client, for the [giong](../README.md) runtime.
+A small, strict HTTP/1.1 and HTTP/2 server, and an HTTP/1.1 and HTTP/2 client, with WebSocket for both, for the [giong](../README.md) runtime.
 
 ```rust,no_run
 use std::time::Duration;
@@ -164,7 +164,7 @@ What a handler sees:
 - The response is written as HEADERS and DATA frames. Its headers are sent in lowercase, without those HTTP/2 forbids (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`); a streamed body (`Body::channel`) goes out as DATA frames instead of chunks.
 - A stream the client resets (`RST_STREAM`) drops its handler at once, as a dropped future: whatever it was waiting on is cancelled. A handler that answers before the request body has all arrived has its response sent, then the rest of the body is refused with `RST_STREAM(NO_ERROR)`; the connection stays open.
 - Streamed request bodies (`Handler::stream_body`), `Expect: 100-continue` and trailers (`BodyStream::trailers`, `BodySender::send_trailers`) work as over HTTP/1.1, and a handler can read the request body while it writes the response's (full duplex). Graceful shutdown sends a GOAWAY, and the streams in progress finish within the grace period.
-- Not done: server push, and priorities (the server says so with `SETTINGS_NO_RFC7540_PRIORITIES` and serves streams in turn). Extended CONNECT (WebSockets over HTTP/2) is not supported.
+- Not done: server push, and priorities (the server says so with `SETTINGS_NO_RFC7540_PRIORITIES` and serves streams in turn). Extended CONNECT (WebSocket over HTTP/2, RFC 8441) is not supported yet; WebSocket runs over HTTP/1.1 (see [WebSocket](#websocket)).
 
 ### Limits
 
@@ -214,6 +214,28 @@ Memory per connection, measured with `bench/hold` over HTTP/2 with prior knowled
 | axum | 23.8 | 23.0 | 2.0 |
 
 An idle connection gives its buffers back, so what it keeps is its task, its HPACK tables and its state. An HTTP/2 connection goes on in a task of its own once its preface arrives (or TLS picks `h2`), so it does not also keep the task that read its first bytes, which is as large as an HTTP/1.1 connection's: 2.5 KiB of heap per idle HTTP/2 connection, 6.2 KiB over TLS, and 1.2 KiB per idle HTTP/1.1 one (`bench/instr`'s `idle-h2`, `idle-h2-tls` and `idle-http1`). Results are in `bench/results/h2/`.
+
+## Live connections on deploy
+
+With the `unstable-handoff` feature (Linux, off by default), `Server::handoff_path` hands the
+server's idle HTTP/1.1 connections, plain and TLS 1.3, to the next process of the service when
+it shuts down: the socket and, for TLS, about 100 bytes of record state. Keep-alive clients
+neither connect again nor repeat a TLS handshake. The listening socket is shared the usual way
+(systemd socket activation or a supervisor), and the receiver must run as the same user from
+the same executable, or the one `Server::handoff_allow_exe` names. On a rolling deploy with
+1,000 keep-alive clients at 4,000 requests/s, a new process every 4 s: 0 failed requests and 0
+new connections, against 3,100-5,000 failed requests and 4,400-6,100 new connections when only
+the listening socket is passed on. Design, threat model and limits:
+[docs/design/connection-handoff.md](../docs/design/connection-handoff.md); raw data in
+`bench/results/handoff/`.
+
+```rust,ignore
+// `listener` from giong::net::activated_sockets(); errors GIONG-E0055 to E0058.
+Server::new()
+    .handoff_path("/run/app/handoff.sock")
+    .serve(listener, handler)
+    .await;
+```
 
 ## HTTP/3
 
@@ -266,6 +288,66 @@ async fn serve() -> std::io::Result<()> {
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
 - **Not measured yet** end to end; the QUIC layer underneath is in
   [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#quic).
+
+## WebSocket
+
+The `websocket` feature adds WebSocket (RFC 6455) to the server and, with `client`, to the client, with permessage-deflate (RFC 7692) on [`giong-flate`](../giong-flate/README.md): no third-party crate.
+
+```toml
+giong-http = { version = "1.6.9", features = ["websocket"] }
+```
+
+```rust,ignore
+use giong_http::websocket::{self, Config};
+
+async fn handler(req: Request) -> Response {
+    match req.path() {
+        "/echo" => websocket::upgrade(&req, &Config::new(), |ws| async move {
+            while let Ok(Some(msg)) = ws.recv().await {
+                if ws.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        }),
+        _ => Response::new(404),
+    }
+}
+```
+
+- `upgrade` checks the handshake (`400`, `426` or `403` with `GIONG-E1125` when it is not one) and answers `101`; the connection then runs `on_open` in a task of its own, and keeps its place under `max_connections`. `is_upgrade(&req)` tells upgrade requests from plain ones on the same path.
+- Without being asked, giong answers pings, pings a peer quiet for half of `idle_timeout` (120 s) and closes it after all of it (`GIONG-E1131`), echoes the peer's close, fails a connection that breaks the protocol with the right close code (1002, 1007, 1009, with `GIONG-E1126` to `E1128`), and sends `1001` when the runtime shuts down. A handler that panics closes its connection with `1011`.
+- Browsers: by default only pages of the same host may open a WebSocket (cross-site WebSocket hijacking); `Config::allow_origin` lists others, `any_origin` allows all.
+- Limits: messages up to `max_message_size` (1 MiB; checked at each frame's head, after decompression too), and `max_queued_bytes` (1 MiB) waiting for a slow peer, past which `queue` refuses (`GIONG-E1133`).
+- Broadcast: `Frame::text(...)` encodes a message once, and `ws.queue(&frame)` on each connection sends those same bytes (a reference count each, no copy; frames from 16 KiB go out with zero-copy sends). `queue` never waits.
+- Batching: when a client sends several messages at once, the answers to all of them leave in one write.
+- Compression: `Compression::Off` (default), `Shared` (no window kept between messages, one compressor per worker, nothing per connection) or `Dedicated` (each side keeps its window: the best ratio, about 330 KiB per connection). Clients that ask for a smaller server window (`server_max_window_bits`) get it.
+- Client: `client.websocket("wss://host/path").config(...).connect().await` over plain TCP or TLS, with the same `WebSocket` type; refusals are `GIONG-E1134` with the server's status.
+- In giong-web, the `websocket` feature re-exports this module; a route answers with `websocket::upgrade(req.http(), ...)`.
+- Not yet: WebSocket over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220).
+
+### Checked
+
+- [Autobahn TestSuite](https://github.com/crossbario/autobahn-testsuite): every case passes, server and client, with compression `Dedicated` and `Shared` (517 cases each: 514 OK, 3 informational) and `Off` (301 cases, sections 12 and 13 being compression). `giong-http/autobahn/run.sh [mode]` and `run-client.sh [mode]` run it in Docker.
+- A fuzz target for the frame parser (`fuzz/fuzz_targets/websocket.rs`), and 3,000 random frame streams in the tests, fed whole and in random pieces, compressed and not.
+
+### Performance
+
+Against Bun (uWebSockets underneath), fastwebsockets (on hyper), tokio-tungstenite and Go's gorilla/websocket. All are driven by the same load generator, each server on one pinned core (giong with one worker, Tokio current-thread, `GOMAXPROCS=1`), on a 4-vCPU cloud VM; best of 3 rounds. To reproduce: `bench/websocket.sh`; raw data in `bench/results/websocket/`.
+
+| Case | giong | Best other |
+|---|---|---|
+| Echo, 100 connections × 16 messages of 1 KiB in flight | **883k msg/s** | Bun 731k (fastwebsockets 204k) |
+| Echo, 1 connection, 20 B to 16 KiB | 24k to 30k msg/s, p99 59 to 72 µs | the same within 5% (fastwebsockets, tungstenite, Bun) |
+| Echo, 100 connections, 20 B / 1 KiB / 16 KiB | 236k / 171k / 72k msg/s | Bun 258k, fastwebsockets 226k / 102k |
+| Broadcast to 10,000 subscribers, one message at a time | **206k deliveries/s**, p99 78 ms | Bun 203k, p99 76 ms |
+| Broadcast to 1,000 subscribers, one message at a time | 273k deliveries/s | Bun 328k |
+| Broadcast bursts (16 messages in flight) to 1,000 / 10,000 subscribers | 1.93M / 1.30M deliveries/s | Bun 3.46M / 2.52M (fastwebsockets 0.45M / 0.29M) |
+| Memory per idle connection (10,000 open) | 1.25 KB | Bun 0.99 KB, fastwebsockets 5.8 KB, gorilla 19.6 KB, tungstenite 133 KB |
+
+Losses, as measured:
+- Burst broadcast runs at about half of Bun's rate. Each subscriber that has frames waiting costs giong a writer task and a write submitted to the driver. Bun writes to each socket straight from the publishing call.
+- With 100 busy connections and one message each in flight, fastwebsockets is ahead by 1.3x to 1.4x. A `send` that is not batched waits for its write: one turn of the event loop.
+- An idle connection costs about 260 bytes more than Bun's. Most of that is the handler's own task, which giong-http cannot park the way it parks idle HTTP connections, because the handler owns it.
 
 ## Client
 

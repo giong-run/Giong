@@ -96,6 +96,8 @@ mod head;
 mod pool;
 mod proxy;
 mod url;
+#[cfg(feature = "websocket")]
+mod websocket;
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -121,6 +123,8 @@ use crate::Version;
 
 pub use self::error::{Error, ErrorKind};
 pub use self::proxy::Proxy;
+#[cfg(feature = "websocket")]
+pub use self::websocket::WebSocketBuilder;
 
 /// Checks for the randomised tests and the fuzz targets: they return
 /// whether the input was accepted, and panic if a property does not hold.

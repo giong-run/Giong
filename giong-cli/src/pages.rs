@@ -587,6 +587,99 @@ Secrets reach work only through a capability grant, bound to destinations: `Gran
 
 [All error codes](README.md)
 "#),
+    (55, r#"# GIONG-E0055: the hand-over receiver was refused
+
+Raised by a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux) at its shutdown, when it checks the process it would hand its connections to. In code: `giong::error::Code::HandoffRefused`. The error's kind is `PermissionDenied`. The server prints it on stderr and counts it in `giong_http::handoff_stats()`; the shutdown goes on.
+
+## What happened
+
+A connection's hand-over state carries its TLS traffic keys, so before sending anything the old process checks the process that bound the hand-over path, through the kernel's record of the connected socket (`SO_PEERCRED`, then a pidfd, so that a reused process id cannot pass). One check failed, and nothing was sent:
+
+- the process runs as another effective user than this one;
+- it runs another executable file than this one (compared by device and inode of `/proc/<pid>/exe`), and `Server::handoff_allow_exe` does not name its file;
+- it exited while it was being checked;
+- it could not be checked: the kernel is older than Linux 5.3, or a seccomp profile (or a tool such as valgrind) refuses `pidfd_open` or `pidfd_send_signal`. The message names the call and its error.
+
+On the receiving side, a process refuses a hand-over from another user with the same code.
+
+The connections close as at any shutdown, and their clients connect again to the new process.
+
+## How to fix it
+
+- If the deploy installs the new build at another path than the running one (a versioned directory, a new store path), name the new executable in the old process: `Server::new().handoff_path(path).handoff_allow_exe("/srv/app/current/app")`. The check compares the file the path leads to when the old process shuts down, so a symlink that the deploy switches before stopping the old process works.
+- Run both processes as the same user.
+- If the message names a system call, allow `pidfd_open`, `pidfd_send_signal` and `getsockopt` in the service's seccomp profile, or run on Linux 5.3 or later.
+- If neither applies, find what bound the hand-over path: keep it in a directory only the service's user can write (such as `$RUNTIME_DIRECTORY` under systemd).
+
+[All error codes](README.md)
+"#),
+    (56, r#"# GIONG-E0056: the hand-over format is not understood
+
+Raised by a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux) when it takes up connections an older process hands it. In code: `giong::error::Code::HandoffFormat`. The error's kind is `InvalidData`. The server prints it on stderr and counts it in `giong_http::handoff_stats()`.
+
+## What happened
+
+The older process sent a batch this build cannot read, and none of its connections were taken up:
+
+- it was written in another version of the hand-over format, by a giong-http release that writes another one;
+- its connections are of another kind than this accept loop serves: plain TCP to a `serve_tls` loop or TLS to a `serve` loop;
+- it was malformed: a header missing, a length past the end, fewer descriptors than connections, or a batch over 32 MiB.
+
+The old process gets no acknowledgement for the batch, and closes those connections (they are never served by both processes); their clients connect again.
+
+## How to fix it
+
+- Deploy builds whose giong-http writes the same hand-over format: the version is in the message. A deploy across a format change drops connections once, as a deploy without hand-over does.
+- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Use one hand-over path per kind of listener when a service serves both HTTP and HTTPS.
+- A malformed batch from a process of the same build is a bug in giong: report it with the message.
+
+[All error codes](README.md)
+"#),
+    (57, r#"# GIONG-E0057: the hand-over broke half way
+
+Raised by a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux), on either side of a hand-over. In code: `giong::error::Code::HandoffBroken`. The error's kind is `BrokenPipe`. The server prints it on stderr and counts it in `giong_http::handoff_stats()`; the shutdown goes on.
+
+## What happened
+
+The old process sends its connections in batches and waits for the new process to acknowledge each batch once its connections run there. Before every batch was acknowledged the hand-over stopped:
+
+- the new process closed the hand-over socket, exited or was killed;
+- it acknowledged another number of connections than the batch held;
+- on the receiving side, the old process closed the socket in the middle of a batch.
+
+Connections of a batch that was not acknowledged are closed by the old process; the new process may have taken some of them up, so a client of one of those connections may see it close. A connection is never served by both processes. Batches acknowledged before the break are served by the new process as usual.
+
+## How to fix it
+
+- Stop the old process only once the new one is ready: the new process binds the hand-over path when its server starts, and must keep running while the old one hands over (about 10 to 70 ms for 5,000 connections).
+- Look at the new process's stderr for why it closed the socket (another error code, or a crash).
+- If the runtime's shutdown grace (`Builder::shutdown_grace`) is shorter than the hand-over, raise it.
+
+[All error codes](README.md)
+"#),
+    (58, r#"# GIONG-E0058: a connection's hand-over state is not usable
+
+Raised by giong-tls `TlsStream::attach` when a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux) takes up a TLS connection from an older process. In code: `giong::error::Code::HandoffState`. The error's kind is `InvalidData`. The server counts it in `giong_http::handoff_stats()` and closes that connection; the others of the batch go on.
+
+## What happened
+
+The record state that came with the connection (its keys, sequence numbers, suite, and the bytes received and not read yet) could not be rebuilt:
+
+- it was cut short, or longer than it says;
+- it was written in another version of the state format;
+- it names a cipher suite or a side (client or server) this build does not have;
+- the bytes received with it do not open with its keys.
+
+The client of that connection sees it close and connects again.
+
+## How to fix it
+
+- Deploy builds of giong-tls that write the same state format: the version is in the message.
+- Build the old and the new process with the same TLS features (a suite one has and the other lacks cannot be rebuilt).
+- A state from a process of the same build that does not rebuild is a bug in giong: report it with the message.
+
+[All error codes](README.md)
+"#),
     (60, r#"# GIONG-E0060: a file is already at the Unix socket path
 
 Raised by `UnixListener::bind` on Windows. In code: `giong::error::Code::UnixSocketInUse`. The error kind is `AddrInUse`, and Winsock's `WSAEADDRINUSE` is the `source()`.
@@ -1078,6 +1171,42 @@ A path that does not exist beneath the root is `NotFound`, as anywhere else, not
 - If the path comes from a client (a URL, an upload's file name): this is the root doing its job. Answer `404 Not Found` (or `400`), and do not tell the client why.
 - If it is your own path: make it relative to the root, without `..`: `root.open("css/site.css")`, not `root.open("/srv/public/css/site.css")` or `root.open("../shared/logo.png")`.
 - To serve files from a directory that a link leads to, open a `Root` on that directory itself: `Root::new` follows links to reach the directory, and only what is beneath it is checked. A tree that needs links inside it (a release directory with `current -> releases/42`) can open its `Root` on the target.
+
+[All error codes](README.md)
+"#),
+    (600, r#"# GIONG-E0600: the sandbox's self-proof found an open door
+
+Raised by `giong::sandbox::seal()` in a runtime started with `Builder::sandbox(Sandbox::require())`. In code: `giong::error::Code::SandboxProofFailed`. The error's kind is `Other`.
+
+## What happened
+
+`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
+
+None of the attempts can do harm when it is not refused: they name paths that do not exist and `/dev/null`, and close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
+
+The usual cause is a kernel that lacks a layer the sandbox's settings rely on. For example, `FileAccess::ReadOnly` relies on io_uring's open filters (Linux 7.0) or on a Landlock domain for every thread (Landlock ABI 8, `LANDLOCK_RESTRICT_SELF_TSYNC`) to refuse an open for writing submitted to a worker's ring; a kernel with neither lets it through. `giong::sandbox::report()` says what each layer got.
+
+## How to fix it
+
+- Do not run the service on this machine as it is: return the error from `main`, so the process exits.
+- Run on a kernel that has every layer the sandbox needs: Linux 7.0 or newer with Landlock enabled (it is in the default `lsm=` list of Ubuntu's, Fedora's and Debian's kernels).
+- Or choose settings this kernel can enforce: `FileAccess::None` refuses opens on the rings themselves (io_uring restrictions, every kernel), where `ReadOnly` needs the filters.
+- `Sandbox::best_effort()` seals the same way and reports the open doors once on stderr and in `giong::sandbox::report()` instead of failing.
+
+[All error codes](README.md)
+"#),
+    (601, r#"# GIONG-E0601: there is no sandbox to seal
+
+Raised by `giong::sandbox::seal()`. In code: `giong::error::Code::SandboxNotConfigured`. The error's kind is `InvalidInput`.
+
+## What happened
+
+`seal()` applies the last layers of the runtime's sandbox and proves them, but the runtime it was called in has no sandbox: it was started without `Builder::sandbox`, and `GIONG_SANDBOX` was not set. Nothing was applied.
+
+## How to fix it
+
+- Give the runtime a sandbox: `Builder::new().sandbox(Sandbox::require().files(...).network(...))`, then call `seal()` once start-up is done (listeners bound, files and pools opened).
+- Or set `GIONG_SANDBOX` to `none`, `read-only` or `read-write` for a best-effort sandbox with that file access.
 
 [All error codes](README.md)
 "#),
@@ -1644,6 +1773,168 @@ Without the limit, one client can take every place under `max_connections`: a co
 
 [All error codes](README.md)
 "#),
+    (1125, r#"# GIONG-E1125: invalid WebSocket handshake
+
+Sent by giong-http's `websocket::upgrade` in the body of the answer to a request that asked for a WebSocket and cannot have one. In code: `giong::error::Code::WebSocketHandshake`.
+
+| Answer | Why |
+|---|---|
+| `400 Bad Request` | not a `GET`, not HTTP/1.1, a body, no `Upgrade: websocket` or `Connection: Upgrade`, or a `Sec-WebSocket-Key` that is not 16 bytes in base64 |
+| `426 Upgrade Required` (with `Sec-WebSocket-Version: 13`) | a `Sec-WebSocket-Version` other than 13 |
+| `403 Forbidden` | an `Origin` the endpoint does not allow |
+
+## What happened
+
+RFC 6455 (section 4.2.1) lists what an opening handshake must hold, and the request missed one of them. The `403` is giong's own rule: by default a WebSocket endpoint takes only browsers on a page of its own host (the `Origin`'s host and port are the request's `Host`), because a browser sends the user's cookies with a WebSocket request from any site, and a page on another site could otherwise talk to the endpoint as the user (cross-site WebSocket hijacking). Requests without an `Origin` (programs, not browsers) are allowed.
+
+## How to fix it
+
+- `403` and the page is yours, on another origin: list it with `websocket::Config::allow_origin("https://app.example.com")`. Use `any_origin()` only for an endpoint that does not rely on cookies or other ambient credentials.
+- `400` from a client of yours: send `GET` over HTTP/1.1 with `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13` and a fresh random 16-byte key in base64, as every WebSocket library does. A proxy in between must pass `Upgrade` and `Connection` on (nginx: `proxy_http_version 1.1` and `proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`).
+- `426`: the client speaks an old draft of the protocol; upgrade it.
+- Check `websocket::is_upgrade(&req)` first to serve ordinary requests on the same path.
+
+[All error codes](README.md)
+"#),
+    (1126, r#"# GIONG-E1126: WebSocket protocol error
+
+Returned by `WebSocket::recv` (giong-http). In code: `giong::error::Code::WebSocketProtocol`. giong sent close code 1002 and the connection ended; the message names the rule broken.
+
+## What happened
+
+The peer sent something RFC 6455 forbids: a reserved bit set without an extension that defines it, a reserved opcode, a frame from a client without a mask (or from a server with one), a control frame (close, ping, pong) that is fragmented or over 125 bytes, a continuation frame with no message to continue or a new message before the last one ended, a 64-bit length with its top bit set, or a close frame whose code may not be sent or whose payload is one byte.
+
+## How to fix it
+
+- If the peer is your own code writing frames by hand, compare what it sends with RFC 6455 section 5; using a WebSocket library is simpler.
+- If the peer is a library, a proxy between the two may be rewriting the stream: connect directly to check.
+- Nothing to fix on the server: a peer that breaks the protocol is closed, as the RFC asks.
+
+[All error codes](README.md)
+"#),
+    (1127, r#"# GIONG-E1127: WebSocket text is not valid UTF-8
+
+Returned by `WebSocket::recv` (giong-http). In code: `giong::error::Code::WebSocketInvalidUtf8`. giong sent close code 1007 and the connection ended.
+
+## What happened
+
+A text message, or the reason in a close frame, was not valid UTF-8. RFC 6455 requires both to be UTF-8 and a peer to fail the connection when they are not. giong checks text as it arrives, so a message is refused at the first frame that cannot become valid UTF-8, without waiting for the rest of it.
+
+## How to fix it
+
+- Send bytes that are not text as binary messages (`Message::Binary`, `ws.send(&bytes[..])`).
+- If the text comes from a file or a database, decode it to UTF-8 before sending it.
+
+[All error codes](README.md)
+"#),
+    (1128, r#"# GIONG-E1128: WebSocket message too large
+
+Returned by `WebSocket::recv` (giong-http). In code: `giong::error::Code::WebSocketTooLarge`. giong sent close code 1009 and the connection ended.
+
+## What happened
+
+A message was larger than `websocket::Config::max_message_size` (1 MiB by default), counting every frame of a fragmented message and, with permessage-deflate, its size once decompressed. giong refuses it as soon as a frame header shows it would pass the limit, before the bytes arrive, so a peer cannot make the server hold more than the limit.
+
+## How to fix it
+
+- If messages this large are expected, raise the limit: `Config::new().max_message_size(16 << 20)`. Each connection may then hold up to that much while a message arrives.
+- Otherwise the peer sends more than the protocol between the two allows: split large payloads into several messages, or send them over HTTP instead.
+
+[All error codes](README.md)
+"#),
+    (1129, r#"# GIONG-E1129: WebSocket closed
+
+Returned by `WebSocket::send`, `send_frame`, `queue` and `close` (giong-http). In code: `giong::error::Code::WebSocketClosed`.
+
+## What happened
+
+The connection cannot send anything more: a close frame was sent or received, the connection failed (a write error, or a task dropped in the middle of writing a frame), or the `on_open` future returned and the connection was closed. A clone of the `WebSocket` kept elsewhere, such as in a list of subscribers, sees this once its connection is gone.
+
+## How to fix it
+
+- Remove closed connections from shared lists: check `ws.is_closed()`, or drop the connection when `send` or `queue` fails.
+- Do not drop a `send` future part-way (for instance under a `timeout`): what was written of the frame is then unknown, and nothing more can follow it. Bound the queue with `max_queued_bytes` and use `queue` instead.
+
+[All error codes](README.md)
+"#),
+    (1130, r#"# GIONG-E1130: WebSocket closed without a close frame
+
+Returned by `WebSocket::recv` (giong-http). In code: `giong::error::Code::WebSocketAbnormalClose`. RFC 6455 calls this close code 1006; it is never sent on the wire.
+
+## What happened
+
+The peer's side of the connection ended without the closing handshake: the user closed a tab or lost the network, the client crashed, or a proxy or load balancer in between dropped the connection (often after its own idle timeout).
+
+## How to fix it
+
+- Usually nothing: treat it as the peer going away, and clean up as for a normal close.
+- If it happens to connections that should stay open, look at the proxies in between: their idle timeouts must be longer than the time between messages, or let giong's pings (sent after half of `Config::idle_timeout`) keep the connection busy.
+- If the client is yours, close with `ws.close(...)` (or the library's close) before exiting.
+
+[All error codes](README.md)
+"#),
+    (1131, r#"# GIONG-E1131: WebSocket peer stopped answering
+
+Returned by `WebSocket::recv` (giong-http). In code: `giong::error::Code::WebSocketTimeout`. giong sent close code 1001 and the connection ended.
+
+## What happened
+
+Nothing arrived from the peer for `websocket::Config::idle_timeout` (120 s by default). giong sends a ping after half of it; a peer that is still there answers with a pong automatically, so the timeout means the peer is gone, frozen or behind a network that lost the connection without telling either side.
+
+## How to fix it
+
+- Raise the timeout if peers legitimately go quiet for longer and cannot answer pings in time (`Config::new().idle_timeout(Duration::from_secs(600))`).
+- If the client is yours, make sure it answers pings (every WebSocket library does unless told not to) and that its event loop is not blocked.
+
+[All error codes](README.md)
+"#),
+    (1132, r#"# GIONG-E1132: cannot decompress WebSocket message
+
+Returned by `WebSocket::recv` (giong-http). In code: `giong::error::Code::WebSocketCompression`. giong sent close code 1007 and the connection ended.
+
+## What happened
+
+The peer agreed to permessage-deflate (RFC 7692) and sent a message marked compressed whose payload is not valid deflate data, or whose data refers back past what the agreed window holds.
+
+## How to fix it
+
+- If the client is yours, check its permessage-deflate settings: a client that keeps its compression window from one message to the next must not have agreed to `client_no_context_takeover` (which giong asks for with `Compression::Shared`).
+- To rule compression out, turn it off: `Config::new().compression(Compression::Off)` (the default).
+
+[All error codes](README.md)
+"#),
+    (1133, r#"# GIONG-E1133: WebSocket send queue full
+
+Returned by `WebSocket::queue` (giong-http). In code: `giong::error::Code::WebSocketQueueFull`. The frame was not queued; the connection stays open.
+
+## What happened
+
+The connection already had `websocket::Config::max_queued_bytes` (1 MiB by default) waiting to be written: its peer reads slower than frames are queued for it (a slow network, a busy or stalled client). `queue` never waits, so it refuses instead of letting one slow peer hold unbounded memory.
+
+## How to fix it
+
+- For broadcast data where the latest value is what matters, drop the frame for this peer; it catches up with the next ones.
+- For data every peer must get, close slow peers (`ws.close(CloseCode::TRY_AGAIN_LATER, "too slow")`) and let them reconnect and resynchronise, or use `send`, which waits for room.
+- Raise `max_queued_bytes` for bursts that are larger than the default but bounded.
+
+[All error codes](README.md)
+"#),
+    (1134, r#"# GIONG-E1134: WebSocket upgrade refused
+
+Returned by `Client::websocket(...).connect()` (giong-http's client). In code: `giong::error::Code::WebSocketConnect`. The error's kind is `ErrorKind::WebSocket`, and `status()` gives the server's status when there was one.
+
+## What happened
+
+The server did not open the WebSocket: it answered with another status than `101 Switching Protocols` (for instance `403` for an `Origin` it does not allow, `404` for a path with no WebSocket, `426` for a version it does not speak), or with a `101` that does not complete the handshake: no `Upgrade: websocket` or `Connection: Upgrade`, a `Sec-WebSocket-Accept` that does not match the key sent, or a subprotocol or extension that was not offered.
+
+## How to fix it
+
+- Check the URL (`ws://` or `wss://`, the path) and the status in the error.
+- `403` from a giong server: the server allows only its own origin; send no `Origin` header, or have the server list yours with `Config::allow_origin`.
+- A `101` that does not complete the handshake usually comes from a proxy or a server that does not speak RFC 6455; connect directly to check.
+
+[All error codes](README.md)
+"#),
     (1201, r#"# GIONG-E1201: invalid route pattern
 
 Raised by giong-web as a panic, when a route is added to a `Router` (`get`, `post`, `route`, `nest`...). The panic points at the line that added it. In code: `giong::error::Code::WebInvalidRoute`.
@@ -2204,6 +2495,45 @@ The acceptor was made with `TlsAcceptor::from_rustls`, from a rustls configurati
 
 - Make the acceptor with `TlsAcceptor::with_certificates`, then call `require_client_cert` or `request_client_cert`.
 - Or keep `from_rustls`, and set client authentication in the rustls configuration: `ServerConfig::builder().with_client_cert_verifier(...)`.
+
+[All error codes](README.md)
+"#),
+    (2030, r#"# GIONG-E2030: the key process did not start
+
+Raised by giong-tls, `Certificates::from_pem_isolated`, `Certificates::add_pem_isolated` and `Certificates::replace_pem_isolated`. In code: `giong::error::Code::KeyProcessStart`.
+
+## What happened
+
+These functions keep the private key out of the server: they start a small child process (the key process, `giong-tls-key-process` in `ps`) that reads the key file, locks itself down with a seccomp filter and only signs handshakes. It did not get that far. The message says which step failed:
+
+- the program could not run itself again: forking or executing `/proc/self/exe` was refused (a sandbox that forbids `execve`, or no `/proc`);
+- the key file could not be read by the key process, or holds no private key of a supported type (RSA, ECDSA, Ed25519);
+- the key process could not seal itself (a kernel without seccomp filters, `CONFIG_SECCOMP_FILTER`);
+- the system is not Linux, where the key process does not run yet.
+
+A key that reads fine but does not belong to the certificate fails with [GIONG-E2002](E2002.md) instead.
+
+## How to fix it
+
+- Read the key process's own message: it writes it to the server's standard error.
+- Check that the file exists and that the server's user may read it (`sudo -u <user> cat <file>`); it must be PEM (`-----BEGIN PRIVATE KEY-----`, or the RSA or EC forms).
+- Make the certificates before any sandbox that forbids running programs (giong's own seal, a container profile without `execve`), and keep `/proc` mounted.
+- On systems other than Linux, load the key with `Certificates::from_pem`.
+
+[All error codes](README.md)
+"#),
+    (2031, r#"# GIONG-E2031: the key process stopped answering
+
+Raised by giong-tls, during a full handshake on an acceptor whose certificates came from `Certificates::from_pem_isolated` (or `add_pem_isolated`, `replace_pem_isolated`). In code: `giong::error::Code::KeyProcessLost`.
+
+## What happened
+
+The private key lives in a separate process, which signs each full handshake for the server. For this handshake it did not: it had exited or been killed (the OOM killer, an operator, a seccomp kill if its filter missed a system call), or it did not answer within 2 seconds. The handshake failed; resumed handshakes, which sign nothing, still work. A channel that failed is closed, so a late answer cannot be taken for the next request's.
+
+## How to fix it
+
+- Look for the key process (`giong-tls-key-process`) in the system log: `dmesg` shows an OOM kill, or an `audit: type=1326` line naming the system call its seccomp filter refused. Report the latter as a giong-tls bug, with the line.
+- Start a new key process by loading the certificates again: `certs.replace_pem_isolated(&[(chain, key_file)])`. Every acceptor made from the set uses it from the next handshake on.
 
 [All error codes](README.md)
 "#),

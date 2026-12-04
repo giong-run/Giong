@@ -391,6 +391,9 @@ unsafe fn run_blocking(io: Io) -> i32 {
             retry(|| libc::openat(libc::AT_FDCWD, path, flags, mode) as isize)
         }
         Io::OpenBeneath { dir, path, how } => retry(|| sys::open_beneath(dir, path, &*how)),
+        // Only a ring is probed (sandbox::seal).
+        #[cfg(target_os = "linux")]
+        Io::Probe { .. } => -libc::ENOSYS,
         // A close is never retried: after EINTR the descriptor is gone.
         Io::Close { fd } => match libc::close(fd) {
             0 => 0,
@@ -711,7 +714,11 @@ impl<P: Poller> Readiness<P> {
         }
         #[cfg(giong_inject_enobufs)]
         if let Some(res) = nobufs::inject::refused(io, *connecting) {
-            return Attempt::Done(res);
+            // An `EAGAIN` takes the path of a real one, below.
+            return match is_would_block(res) {
+                true => Self::would_block(io, *connecting, fd, Dir::Write, res),
+                false => Attempt::Done(res),
+            };
         }
         // SAFETY: for every call below, the pointers come from `Op`
         // resources, valid while the operation exists; the descriptor is
@@ -766,11 +773,11 @@ impl<P: Poller> Readiness<P> {
                     flags,
                     ..
                 } => (
-                    retry(|| libc::send(fd, buf.cast(), len as usize, flags | libc::MSG_DONTWAIT)),
+                    retry(|| libc::send(fd, buf.cast(), len as usize, flags | sys::SEND_DONTWAIT)),
                     Dir::Write,
                 ),
                 Io::SendMsg { fd, msg, flags, .. } => (
-                    retry(|| libc::sendmsg(fd, msg, flags as i32 | libc::MSG_DONTWAIT)),
+                    retry(|| libc::sendmsg(fd, msg, flags as i32 | sys::SEND_DONTWAIT)),
                     Dir::Write,
                 ),
                 Io::SendTo {
@@ -785,7 +792,7 @@ impl<P: Poller> Readiness<P> {
                             fd,
                             buf.cast(),
                             len as usize,
-                            sys::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                            sys::MSG_NOSIGNAL | sys::SEND_DONTWAIT,
                             addr,
                             addr_len,
                         )
@@ -828,10 +835,26 @@ impl<P: Poller> Readiness<P> {
             }
         };
         if is_would_block(res) {
-            Attempt::Wait(fd, dir)
+            Self::would_block(io, *connecting, fd, dir, res)
         } else {
             Attempt::Done(res)
         }
+    }
+
+    /// What an attempt of `io` on `fd` that would block (`res`) comes to:
+    /// a wait for readiness in direction `dir`, except for a UDP send on
+    /// macOS, whose `EAGAIN` gets no "writable" event to wait for: it is
+    /// tried again on a timer instead (see `nobufs`).
+    #[cfg_attr(
+        not(any(target_os = "macos", giong_inject_enobufs)),
+        allow(unused_variables)
+    )]
+    fn would_block(io: &Io, connecting: bool, fd: RawFd, dir: Dir, res: i32) -> Attempt {
+        #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+        if nobufs::retries(io, connecting, res) {
+            return Attempt::Done(res);
+        }
+        Attempt::Wait(fd, dir)
     }
 
     // ------------------------------------------------------------- single-shot
@@ -865,7 +888,7 @@ impl<P: Poller> Readiness<P> {
                     connecting,
                 });
                 // The first step is always taken.
-                self.retries.schedule(key, waker);
+                self.retries.schedule(key, waker, nobufs::endless(res));
                 Start::Submitted(key)
             }
             Attempt::Done(res) => Start::Done(res, 0),
@@ -890,6 +913,8 @@ impl<P: Poller> Readiness<P> {
                 self.forget(fd);
                 true
             }
+            #[cfg(target_os = "linux")]
+            Io::Probe { .. } => true,
             Io::OpenAt { .. }
             | Io::OpenBeneath { .. }
             | Io::Statx { .. }
@@ -1008,7 +1033,9 @@ impl<P: Poller> Readiness<P> {
         res: i32,
         waker: &Waker,
     ) -> bool {
-        if nobufs::retries(io, connecting, res) && self.retries.schedule(key, waker) {
+        if nobufs::retries(io, connecting, res)
+            && self.retries.schedule(key, waker, nobufs::endless(res))
+        {
             return true;
         }
         self.retries.forget(key);

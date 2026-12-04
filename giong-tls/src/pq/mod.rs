@@ -8,18 +8,27 @@
 //! A peer that does not know it gets plain X25519 with no extra round
 //! trip: a client sends both key shares.
 //!
+//! Certificates and handshakes signed with ML-DSA ([`mldsa`]) are
+//! accepted too: a private PKI can issue them today, and a signature
+//! stays unforgeable by a quantum computer only if it is one.
+//!
 //! giong-tls and giong-quic each keep an identical copy of the files in
 //! `src/pq`; a change to one goes to both.
 
 use std::ptr;
 use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::OnceLock;
 
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, PublicKey, UnparsedPublicKey, X25519};
 use ring::rand::{SecureRandom, SystemRandom};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
 };
-use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
+use rustls::pki_types::{
+    alg_id, AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm,
+};
+use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion, SignatureScheme};
 
 /// Defines a function whose body is compiled twice on x86-64: as for any
 /// processor, and for those with AVX2 and BMI, which run that copy. The
@@ -52,6 +61,8 @@ macro_rules! wide {
     };
 }
 
+pub(crate) mod ct;
+pub(crate) mod mldsa;
 pub(crate) mod mlkem;
 pub(crate) mod sha3;
 
@@ -63,7 +74,10 @@ pub(crate) const CLIENT_SHARE: usize = mlkem::ENCAPS_KEY + X25519_LEN;
 /// A server's key share: the ML-KEM ciphertext, then the X25519 public key.
 pub(crate) const SERVER_SHARE: usize = mlkem::CIPHERTEXT + X25519_LEN;
 
-/// An integer type: any bytes, zeros included, are a value of it.
+/// An integer type: any bytes, zeros included, are a value of it. It has
+/// no padding and no invalid bit patterns, which is what lets `wipe` see a
+/// slice of it as a slice of `u64`: never implement it for anything but
+/// plain integers.
 pub(crate) trait Plain: Copy {}
 impl Plain for u8 {}
 impl Plain for i16 {}
@@ -126,20 +140,120 @@ pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
-/// `provider` with X25519MLKEM768 ahead of its other key exchange groups,
-/// on the client and the server.
+/// `provider` with the post-quantum algorithms of this module: it offers
+/// X25519MLKEM768 ahead of its other key exchange groups, and accepts
+/// ML-DSA signatures on certificates and handshakes, on the client and
+/// the server.
 ///
-/// The environment variable `GIONG_TLS_KX=classical` (read once per
-/// process) leaves the provider as it is, for a network path that drops a
-/// ClientHello of two packets: the key share is 1,216 bytes.
-pub(crate) fn offered_first(mut provider: CryptoProvider) -> CryptoProvider {
-    static CLASSICAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let classical = *CLASSICAL
-        .get_or_init(|| std::env::var_os("GIONG_TLS_KX").is_some_and(|v| v == "classical"));
-    if !classical {
+/// Each can be turned off by an environment variable, read once per
+/// process: `GIONG_TLS_KX=classical` leaves the key exchange groups as
+/// they are, for a network path that drops a ClientHello of two packets
+/// (the key share is 1,216 bytes); `GIONG_TLS_SIG=classical` leaves the
+/// signature algorithms as they are, should a fault be found in this
+/// crate's ML-DSA before an upgrade can be made.
+pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
+    if !classical(&KX_CLASSICAL, "GIONG_TLS_KX") {
         provider.kx_groups.insert(0, &X25519MLKEM768);
     }
+    if !classical(&SIG_CLASSICAL, "GIONG_TLS_SIG") {
+        provider.signature_verification_algorithms =
+            with_ml_dsa(provider.signature_verification_algorithms);
+    }
     provider
+}
+
+static KX_CLASSICAL: OnceLock<bool> = OnceLock::new();
+static SIG_CLASSICAL: OnceLock<bool> = OnceLock::new();
+
+/// Whether the environment variable `name` is `classical`, read once.
+fn classical(once: &OnceLock<bool>, name: &str) -> bool {
+    *once.get_or_init(|| std::env::var_os(name).is_some_and(|v| v == "classical"))
+}
+
+/// One parameter set of ML-DSA as rustls and webpki see a signature
+/// algorithm: the key and the signature carry the same identifier
+/// (RFC 9881), and TLS 1.3 signs with an empty context.
+#[derive(Debug)]
+pub(crate) struct MlDsa {
+    params: &'static mldsa::Params,
+    id: AlgorithmIdentifier,
+}
+
+impl SignatureVerificationAlgorithm for MlDsa {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        match mldsa::verify(self.params, public_key, message, &[], signature) {
+            true => Ok(()),
+            false => Err(InvalidSignature),
+        }
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        self.id
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        self.id
+    }
+}
+
+pub(crate) static ML_DSA_44: MlDsa = MlDsa {
+    params: &mldsa::ML_DSA_44,
+    id: alg_id::ML_DSA_44,
+};
+pub(crate) static ML_DSA_65: MlDsa = MlDsa {
+    params: &mldsa::ML_DSA_65,
+    id: alg_id::ML_DSA_65,
+};
+pub(crate) static ML_DSA_87: MlDsa = MlDsa {
+    params: &mldsa::ML_DSA_87,
+    id: alg_id::ML_DSA_87,
+};
+
+type Verifier = &'static dyn SignatureVerificationAlgorithm;
+
+/// The TLS 1.3 signature schemes of ML-DSA (draft-ietf-tls-mldsa), and
+/// the algorithm of each.
+static ML_DSA_SCHEMES: [(SignatureScheme, &[Verifier]); 3] = [
+    (SignatureScheme::ML_DSA_44, &[&ML_DSA_44]),
+    (SignatureScheme::ML_DSA_65, &[&ML_DSA_65]),
+    (SignatureScheme::ML_DSA_87, &[&ML_DSA_87]),
+];
+
+/// `algorithms` and ML-DSA after them, as aws-lc-rs' provider lists them:
+/// a client offers the ML-DSA schemes last, and the certificate decides
+/// which is used. The lists are built once, from the first algorithms
+/// passed (*ring*'s, which every caller passes); others are left as they
+/// are.
+fn with_ml_dsa(algorithms: WebPkiSupportedAlgorithms) -> WebPkiSupportedAlgorithms {
+    struct Lists {
+        from: &'static [Verifier],
+        all: Vec<Verifier>,
+        mapping: Vec<(SignatureScheme, &'static [Verifier])>,
+    }
+    static LISTS: OnceLock<Lists> = OnceLock::new();
+    let lists = LISTS.get_or_init(|| {
+        let mut all = algorithms.all.to_vec();
+        all.extend([&ML_DSA_44 as Verifier, &ML_DSA_65, &ML_DSA_87]);
+        let mut mapping = algorithms.mapping.to_vec();
+        mapping.extend(ML_DSA_SCHEMES);
+        Lists {
+            from: algorithms.all,
+            all,
+            mapping,
+        }
+    });
+    if !ptr::eq(algorithms.all, lists.from) {
+        return algorithms;
+    }
+    WebPkiSupportedAlgorithms {
+        all: &lists.all,
+        mapping: &lists.mapping,
+    }
 }
 
 /// X25519MLKEM768 on *ring*'s X25519 and this crate's ML-KEM-768.
@@ -407,6 +521,40 @@ pub mod mlkem768 {
     }
 }
 
+/// For the fuzz target that compares this ML-DSA verification with
+/// another implementation: ML-DSA.Verify for a parameter set by its
+/// number (44, 65 or 87).
+// As with `check_key_shares`, giong-quic's copy is not used.
+#[cfg(fuzzing)]
+#[allow(dead_code)]
+pub mod mldsa_verify {
+    use super::mldsa;
+
+    /// Whether `signature` signs `message` with `context` under
+    /// `public_key`, in parameter set `set`.
+    pub fn verify(
+        set: u16,
+        public_key: &[u8],
+        message: &[u8],
+        context: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        let params = match set {
+            44 => &mldsa::ML_DSA_44,
+            65 => &mldsa::ML_DSA_65,
+            87 => &mldsa::ML_DSA_87,
+            _ => panic!("no parameter set {set}"),
+        };
+        mldsa::verify(params, public_key, message, context, signature)
+    }
+
+    /// Runs `f` with the code for any processor, whatever this one has:
+    /// the target runs every input through both.
+    pub fn portable<R>(f: impl FnOnce() -> R) -> R {
+        super::portable(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,7 +666,7 @@ mod tests {
     #[test]
     fn the_copies_in_giong_tls_and_giong_quic_are_the_same() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        for file in ["mod.rs", "mlkem.rs", "sha3.rs"] {
+        for file in ["ct.rs", "mod.rs", "mlkem.rs", "sha3.rs"] {
             let copies: Vec<String> = ["giong-tls", "giong-quic"]
                 .iter()
                 .filter_map(|c| {

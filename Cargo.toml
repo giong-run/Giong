@@ -61,13 +61,17 @@ allocator-api = []
 # opens and starts processes. Not part of the 1.0 API: may change until it is
 # stabilised. Compiled out by default. docs/design/capability-grants.md.
 unstable-grants = []
+# Prototype: hand live connections to a new process on deploy
+# (`TcpStream::detach`, hidden). Linux only. Not part of the 1.0 API; off, none
+# of it is compiled.
+unstable-handoff = []
 
 [lints.rust]
 # Set by scripts/check.sh for ThreadSanitizer builds (see Driver::close_fd).
 # `loom` is set to model-check the wake-up handshakes in src/notify.rs.
 # `fuzzing` is set by cargo fuzz for the targets in fuzz/.
 # `kani` is set by the Kani model checker for the proofs (scripts/check.sh kani).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(giong_tsan)', 'cfg(giong_libkqueue)', 'cfg(giong_inject_enobufs)', 'cfg(loom)', 'cfg(fuzzing)', 'cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(giong_tsan)', 'cfg(giong_asan)', 'cfg(giong_libkqueue)', 'cfg(giong_inject_enobufs)', 'cfg(loom)', 'cfg(fuzzing)', 'cfg(kani)'] }
 
 [profile.release]
 opt-level = 3

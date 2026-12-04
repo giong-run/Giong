@@ -72,7 +72,8 @@ pub struct Config {
     /// from the peer, `None` (the default) for none.
     pub datagram_frame_size: Option<u64>,
     /// Bytes of datagrams kept for the application to read, and to send;
-    /// past it the oldest go.
+    /// past it the oldest go. Each datagram counts its length plus the
+    /// size of its place in the queue (32 bytes on 64-bit targets).
     pub datagram_buffer: usize,
     /// The peer's connection IDs we keep at once (active_connection_id_limit,
     /// at least 2).
@@ -304,6 +305,19 @@ struct StreamState {
     recv: Option<Recv>,
     /// The peer opened it in a 0-RTT packet.
     early: bool,
+    /// An [`Event::Readable`] / [`Event::Writable`] for it waits in the
+    /// queue: one is enough, however many frames came (a peer sending
+    /// empty STREAM or repeated MAX_STREAM_DATA frames would otherwise
+    /// grow the queue by an event a frame).
+    readable_queued: bool,
+    writable_queued: bool,
+}
+
+/// What a queued datagram counts against [`Config::datagram_buffer`]: its
+/// bytes and its place in the queue, so that empty datagrams are not free
+/// (RUSTSEC-2026-0342 in quinn-proto: a queue of them grew without bound).
+fn queued_size(d: &Bytes) -> usize {
+    d.len() + std::mem::size_of::<Bytes>()
 }
 
 /// An error that closes the connection with a transport error code.
@@ -848,13 +862,13 @@ impl Connection {
         if data.len() > max {
             return Err(DatagramError::TooLarge { max });
         }
-        self.datagrams_out_bytes += data.len();
+        self.datagrams_out_bytes += queued_size(&data);
         self.datagrams_out.push_back(data);
         while self.datagrams_out_bytes > self.config.datagram_buffer {
             let Some(d) = self.datagrams_out.pop_front() else {
                 break;
             };
-            self.datagrams_out_bytes -= d.len();
+            self.datagrams_out_bytes -= queued_size(&d);
             self.datagrams_dropped += 1;
         }
         Ok(())
@@ -863,7 +877,7 @@ impl Connection {
     /// The next datagram received, oldest first.
     pub fn recv_datagram(&mut self) -> Option<Bytes> {
         let d = self.datagrams_in.pop_front()?;
-        self.datagrams_in_bytes -= d.len();
+        self.datagrams_in_bytes -= queued_size(&d);
         Some(d)
     }
 
@@ -1068,7 +1082,45 @@ impl Connection {
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+        let e = self.events.pop_front()?;
+        match e {
+            Event::Readable(id) => {
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.readable_queued = false;
+                }
+            }
+            Event::Writable(id) => {
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.writable_queued = false;
+                }
+            }
+            _ => {}
+        }
+        Some(e)
+    }
+
+    /// Queues [`Event::Readable`] for `id` unless one waits already.
+    fn readable(&mut self, id: StreamId) {
+        match self.streams.get_mut(&id) {
+            Some(s) if s.readable_queued => {}
+            Some(s) => {
+                s.readable_queued = true;
+                self.events.push_back(Event::Readable(id));
+            }
+            None => self.events.push_back(Event::Readable(id)),
+        }
+    }
+
+    /// Queues [`Event::Writable`] for `id` unless one waits already.
+    fn writable(&mut self, id: StreamId) {
+        match self.streams.get_mut(&id) {
+            Some(s) if s.writable_queued => {}
+            Some(s) => {
+                s.writable_queued = true;
+                self.events.push_back(Event::Writable(id));
+            }
+            None => self.events.push_back(Event::Writable(id)),
+        }
     }
 
     pub fn alpn(&self) -> Option<&[u8]> {
@@ -1853,7 +1905,7 @@ impl Connection {
                     self.flow.on_consumed(n as u64);
                     self.maybe_drop_stream(id);
                 } else {
-                    self.events.push_back(Event::Readable(id));
+                    self.readable(id);
                 }
             }
             Frame::ResetStream {
@@ -1878,7 +1930,7 @@ impl Connection {
                 let first = recv.reset.is_none();
                 let grew = recv.on_reset(error, final_size)?;
                 self.flow.on_received(grew)?;
-                self.events.push_back(Event::Readable(id));
+                self.readable(id);
                 if first {
                     self.events.push_back(Event::StreamReset(id, error));
                 }
@@ -1905,8 +1957,11 @@ impl Connection {
                 self.maybe_drop_stream(id);
             }
             Frame::MaxData(max) => {
-                self.flow.on_max_data(max);
-                self.wake_writers();
+                // Only a raise wakes anyone: the same MAX_DATA again would
+                // otherwise cost a pass over every stream.
+                if self.flow.on_max_data(max) {
+                    self.wake_writers();
+                }
             }
             Frame::MaxStreamData { id, max } => {
                 let id = StreamId(id);
@@ -1914,9 +1969,10 @@ impl Connection {
                     return Ok(());
                 }
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
-                    send.on_max_data(max);
-                    self.queue_send(id);
-                    self.events.push_back(Event::Writable(id));
+                    if send.on_max_data(max) {
+                        self.queue_send(id);
+                        self.writable(id);
+                    }
                 }
             }
             Frame::MaxStreams { dir, max } => {
@@ -1934,7 +1990,13 @@ impl Connection {
                 frame::Dir::Bi => self.bidi.on_blocked(),
                 frame::Dir::Uni => self.uni.on_blocked(),
             },
-            Frame::DataBlocked(_) | Frame::StreamDataBlocked { .. } => {}
+            // Names a stream as STREAM does, so the same checks: past
+            // MAX_STREAMS, or our send-only stream, closes the connection
+            // (RFC 9000, 4.6 and 19.13).
+            Frame::StreamDataBlocked { id, .. } => {
+                self.recv_stream(StreamId(id), t)?;
+            }
+            Frame::DataBlocked(_) => {}
             Frame::NewConnectionId {
                 seq,
                 retire_prior_to,
@@ -2005,13 +2067,14 @@ impl Connection {
                 if self.datagrams_in.is_empty() {
                     self.events.push_back(Event::Datagrams);
                 }
-                self.datagrams_in_bytes += data.len();
-                self.datagrams_in.push_back(Bytes::copy_from_slice(data));
+                let data = Bytes::copy_from_slice(data);
+                self.datagrams_in_bytes += queued_size(&data);
+                self.datagrams_in.push_back(data);
                 while self.datagrams_in_bytes > self.config.datagram_buffer {
                     let Some(d) = self.datagrams_in.pop_front() else {
                         break;
                     };
-                    self.datagrams_in_bytes -= d.len();
+                    self.datagrams_in_bytes -= queued_size(&d);
                     self.datagrams_dropped += 1;
                 }
             }
@@ -2041,7 +2104,7 @@ impl Connection {
                     }
                     if send.reset.is_none() && send.is_done() {
                         // Whoever waits for the acknowledgement of it all.
-                        self.events.push_back(Event::Writable(id));
+                        self.writable(id);
                     }
                 }
                 if self.room_wanted && self.buffered < self.config.send_buffer {
@@ -2053,7 +2116,7 @@ impl Connection {
             Retx::ResetStream(id, ..) => {
                 if let Some(at) = self.resets_unacked.iter().position(|&x| x == id) {
                     self.resets_unacked.swap_remove(at);
-                    self.events.push_back(Event::Writable(id));
+                    self.writable(id);
                 }
             }
             Retx::NewToken(token) => self.new_tokens.retain(|t| *t != token),
@@ -2600,6 +2663,8 @@ impl Connection {
                     send: send_max.map(Send::new),
                     recv: Some(Recv::new(window)),
                     early: self.rx_zero_rtt,
+                    readable_queued: false,
+                    writable_queued: false,
                 },
             );
             self.accept_queue.push_back(sid);
@@ -2615,7 +2680,9 @@ impl Connection {
             .filter(|(_, s)| s.send.as_ref().is_some_and(|s| !s.fin && s.reset.is_none()))
             .map(|(id, _)| *id)
             .collect();
-        self.events.extend(ids.into_iter().map(Event::Writable));
+        for id in ids {
+            self.writable(id);
+        }
     }
 
     fn maybe_drop_stream(&mut self, id: StreamId) {
@@ -2664,6 +2731,8 @@ impl Connection {
                 send: Some(Send::new(send_max)),
                 recv,
                 early: false,
+                readable_queued: false,
+                writable_queued: false,
             },
         );
         Some(id)
@@ -3708,7 +3777,7 @@ impl Connection {
             };
             w += n;
             *eliciting = true;
-            self.datagrams_out_bytes -= d.len();
+            self.datagrams_out_bytes -= queued_size(d);
             self.datagrams_out.pop_front();
         }
         w
@@ -3879,6 +3948,8 @@ enum Turn {
 mod tests {
     use super::*;
     use crate::native::tls::tests::configs;
+
+    mod attacks;
 
     struct Pair {
         client: Connection,
@@ -4940,7 +5011,8 @@ mod tests {
     fn lost_datagrams_stay_lost_and_a_full_queue_drops_the_oldest() {
         let with = Config {
             datagram_frame_size: Some(65_535),
-            datagram_buffer: 10_000,
+            // Room for ten of 1,000 bytes, each with its place in the queue.
+            datagram_buffer: 10 * queued_size(&Bytes::from(vec![0; 1000])),
             ..Config::default()
         };
         let mut p = pair(with);

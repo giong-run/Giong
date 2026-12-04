@@ -647,6 +647,12 @@ pub struct Server {
     /// See [`park_idle_after`](Self::park_idle_after). Only the accept loop
     /// needs it: its connections find it in their slot's `Parking`.
     park_idle_after: Duration,
+    /// See [`handoff_path`](Self::handoff_path).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    handoff: Option<std::path::PathBuf>,
+    /// See [`handoff_allow_exe`](Self::handoff_allow_exe).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    handoff_exe: Option<std::path::PathBuf>,
 }
 
 impl Default for Server {
@@ -683,7 +689,88 @@ impl Server {
             max_connections_per_ip: 0,
             first_request_timeout: Duration::ZERO,
             park_idle_after: Duration::from_secs(1),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            handoff: None,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            handoff_exe: None,
         }
+    }
+
+    /// Hands live connections to the next process of the service on
+    /// deploy, so that its keep-alive clients neither connect again nor
+    /// repeat a TLS handshake (feature `unstable-handoff`, Linux; off
+    /// unless called).
+    ///
+    /// At start the server binds `path`, a Unix socket (bound beside it and
+    /// renamed over it, so the path always leads to a live process), and
+    /// takes up the connections an older process of the service hands it
+    /// there. At shutdown it hands its own idle HTTP/1.1 connections, plain
+    /// or TLS 1.3, to the process that bound `path` since: the socket and,
+    /// for TLS, the connection's record state (about 100 bytes). Requests
+    /// being answered finish first, their connections left open, and
+    /// follow. The receiver must run as the same user, from the same
+    /// executable file or the one [`handoff_allow_exe`](Self::handoff_allow_exe)
+    /// names (`GIONG-E0055` otherwise). With no newer process at `path`, the
+    /// server shuts down as without it.
+    ///
+    /// Needs:
+    ///
+    /// - the listening socket shared with the next process, as for any
+    ///   restart that drops nothing: systemd socket activation
+    ///   (`giong::net::activated_sockets`), or a supervisor that passes it;
+    /// - connection parking ([`park_idle_after`](Self::park_idle_after), on
+    ///   by default): only parked connections move;
+    /// - the old process stopped (`SIGTERM`) once the new one has started;
+    /// - `path` in a directory only the service's user can write, such as
+    ///   systemd's `$RUNTIME_DIRECTORY`.
+    ///
+    /// HTTP/2, kernel TLS and TLS 1.2 connections close as at any shutdown.
+    /// A connection handed over cannot change its TLS keys later: a
+    /// `KeyUpdate` from the client closes it, and the client connects
+    /// again. Failures are printed on stderr with their codes
+    /// (`GIONG-E0055` to `GIONG-E0058`) and counted in
+    /// [`handoff_stats`](crate::handoff_stats); connections not handed over
+    /// close, and are never served by both processes.
+    ///
+    /// ```no_run
+    /// # async fn run(listener: giong::net::TcpListener) {
+    /// use giong_http::{Request, Response, Server};
+    ///
+    /// async fn hello(_: Request) -> Response {
+    ///     Response::new(200).body("hello")
+    /// }
+    ///
+    /// // `listener` came from systemd (`giong::net::activated_sockets`).
+    /// Server::new()
+    ///     .handoff_path("/run/app/handoff.sock")
+    ///     .serve(listener, hello)
+    ///     .await;
+    /// # }
+    /// ```
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub fn handoff_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.handoff = Some(path.into());
+        self
+    }
+
+    /// The executable file a process at the
+    /// [`handoff_path`](Self::handoff_path) may run to take this process's
+    /// connections, when a deploy installs the new build at another path
+    /// than the running one's (a versioned directory, a new store path).
+    /// Without it, only a process of this process's own executable file
+    /// may (compared by device and inode). The file is looked at when the
+    /// hand-over starts, so a symlink the deploy switches to the new build
+    /// before stopping the old process names the new one.
+    ///
+    /// ```no_run
+    /// let server = giong_http::Server::new()
+    ///     .handoff_path("/run/app/handoff.sock")
+    ///     .handoff_allow_exe("/srv/app/current/app");
+    /// ```
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub fn handoff_allow_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.handoff_exe = Some(path.into());
+        self
     }
 
     /// How long a keep-alive connection may sit between requests before it is
@@ -1115,10 +1202,10 @@ impl Server {
         let accept = || listener.accept();
         let revive: Option<Revive<TcpStream>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
-            Box::new(move |stream: TcpStream, slot: Slot| {
+            Box::new(move |stream: TcpStream, slot: Slot, received: Vec<u8>| {
                 drop(giong::spawn(
                     Conn::new(stream, cfg.clone(), Some(slot))
-                        .revived()
+                        .revived(received)
                         .serve(handler.clone()),
                 ));
             }) as Revive<TcpStream>
@@ -1231,13 +1318,15 @@ impl Server {
         let accept = || listener.accept();
         let revive: Option<Revive<giong_tls::TlsStream>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
-            Box::new(move |stream: giong_tls::TlsStream, slot: Slot| {
-                drop(giong::spawn(
-                    Conn::new(stream, cfg.clone(), Some(slot))
-                        .revived()
-                        .serve(handler.clone()),
-                ));
-            }) as Revive<giong_tls::TlsStream>
+            Box::new(
+                move |stream: giong_tls::TlsStream, slot: Slot, received: Vec<u8>| {
+                    drop(giong::spawn(
+                        Conn::new(stream, cfg.clone(), Some(slot))
+                            .revived(received)
+                            .serve(handler.clone()),
+                    ));
+                },
+            ) as Revive<giong_tls::TlsStream>
         });
         self.accept_loop(
             accept,
@@ -1439,10 +1528,24 @@ impl Server {
             }
         };
         let mut slots = Slots::new(self.cfg.max_connections, max_per_ip);
-        slots.parking = revive.map(|revive| -> Rc<dyn AnyParking> {
-            Parking::start(self.cfg.shutdown_linger, revive)
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        let handoff = self.handoff.clone().map(|path| crate::handoff::Config {
+            path,
+            allow_exe: self.handoff_exe.clone(),
         });
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        let parking =
+            revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive, handoff.clone()));
+        #[cfg(not(all(feature = "unstable-handoff", target_os = "linux")))]
+        let parking = revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive));
+        slots.parking = parking
+            .clone()
+            .map(|parking| -> Rc<dyn AnyParking> { parking });
         let slots = Rc::new(slots);
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        if let (Some(cfg), Some(parking)) = (&handoff, parking) {
+            take_over(&cfg.path, &slots, parking);
+        }
         // The client's address, only for `max_connections_per_ip`.
         let ip_of = |stream: &S| {
             if max_per_ip == 0 {
@@ -1511,6 +1614,57 @@ impl Server {
             .first_request_by(first_deadline(self.first_request_timeout))
             .serve(handler)
     }
+}
+
+/// Takes up, until a shutdown, the connections older processes hand over at
+/// `path` (see `crate::handoff`): each gets a slot of this accept loop and
+/// is served as a connection revived from parking.
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc<Parking<P>>) {
+    let listener = match crate::handoff::listener(path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!(
+                "giong-http: cannot take connections over at {}: {e}",
+                path.display()
+            );
+            return;
+        }
+    };
+    // The task holds the slots only while a hand-over runs: otherwise the
+    // accept loop's `Parking` would never see its slots go.
+    let weak = Rc::downgrade(slots);
+    drop(giong::spawn(async move {
+        while let Some(Ok(stream)) = giong::until_shutdown(listener.accept()).await {
+            let (weak, parking) = (weak.clone(), parking.clone());
+            drop(giong::spawn(async move {
+                let adopt = |fd: std::os::fd::OwnedFd, state: crate::handoff::Secret| {
+                    let (weak, parking) = (weak.clone(), parking.clone());
+                    async move {
+                        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                        let Some(slots) = weak.upgrade() else {
+                            return;
+                        };
+                        let (stream, received) = match P::attach(fd, state) {
+                            Ok(attached) => attached,
+                            Err(e) => {
+                                // That connection closes; the others go on.
+                                crate::handoff::note_failure(&e);
+                                return;
+                            }
+                        };
+                        let mut slot = slots.take(false).await;
+                        slot.set_fd(raw);
+                        parking.adopt(stream, slot, received);
+                    }
+                };
+                if let Err(e) = crate::handoff::receive(stream, P::KIND, adopt).await {
+                    crate::handoff::note_failure(&e);
+                    eprintln!("giong-http: a hand-over from an older process failed: {e}");
+                }
+            }));
+        }
+    }));
 }
 
 /// The open connections of one accept loop, against its limit. Only the
@@ -2309,6 +2463,10 @@ enum End {
     Busy,
     /// Idle long enough to park (see `Waited::Park`).
     Park(Reserved),
+    /// The handler answered `101`: the connection becomes a WebSocket once
+    /// the head is sent.
+    #[cfg(feature = "websocket")]
+    Upgrade(Box<crate::websocket::Upgrade>),
 }
 
 /// How [`Conn::run`] ended, for what follows in the connection's task.
@@ -2319,6 +2477,10 @@ enum Ran {
     Http2(Vec<u8>),
     /// The connection parks, in the entry reserved for it.
     Park(Reserved),
+    /// The connection is a WebSocket: its upgrade, and what has been
+    /// received after the upgrade request.
+    #[cfg(feature = "websocket")]
+    Upgrade(Box<crate::websocket::Upgrade>, Vec<u8>),
 }
 
 /// The answer to a request refused because the worker holds as many
@@ -2679,18 +2841,43 @@ impl<T: Transport> Conn<T> {
                 Ran::Done => {}
                 Ran::Http2(input) => conn.hand_over_to_h2(handler, input),
                 Ran::Park(reserved) => conn.park(reserved),
+                #[cfg(feature = "websocket")]
+                Ran::Upgrade(upgrade, input) => {
+                    if let Some(serving) = conn.hand_over_to_websocket(*upgrade, input) {
+                        let _ = serving.await;
+                    }
+                }
             }
         }
     }
 
     /// A connection that parked, served again (see [`Parking`]): it has
     /// had its first request.
-    fn revived(mut self) -> Self {
+    /// `received`: bytes that arrived for it and that its stream does not
+    /// hold (a connection handed over from another process), read first.
+    fn revived(mut self, received: Vec<u8>) -> Self {
         self.first = false;
         if let Some(slot) = &self._slot {
             slot.allow_idle();
         }
+        if !received.is_empty() {
+            self.append(&received);
+        }
         self
+    }
+
+    /// Whether the connection's accept loop hands its connections to a new
+    /// process at this shutdown (see `crate::handoff`).
+    #[cold]
+    fn hands_over(&self) -> bool {
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        return self
+            ._slot
+            .as_ref()
+            .and_then(Slot::parking)
+            .is_some_and(|p| p.hands_over());
+        #[cfg(not(all(feature = "unstable-handoff", target_os = "linux")))]
+        false
     }
 
     /// Hands the socket and the slot to the slot's `Parking`; the task then
@@ -2734,6 +2921,35 @@ impl<T: Transport> Conn<T> {
         }
         // Not reached: a `Parking` holds the streams of its accept loop.
         parking.unreserve(reserved);
+    }
+
+    /// Goes on with a WebSocket in a task of its own, sized for it rather
+    /// than for HTTP/1.1. A connection of an accept loop keeps its slot in
+    /// that task, and this one ends; for any other (`serve_connection`),
+    /// the caller waits for the returned task, so that serving the
+    /// connection still ends when it closes.
+    #[cfg(feature = "websocket")]
+    #[cold]
+    #[inline(never)]
+    fn hand_over_to_websocket(
+        self,
+        upgrade: crate::websocket::Upgrade,
+        input: Vec<u8>,
+    ) -> Option<giong::JoinHandle<()>> {
+        let Conn {
+            stream,
+            peer,
+            _slot: slot,
+            ..
+        } = self;
+        let detached = slot.is_some();
+        let task = giong::spawn(crate::websocket::serve(stream, peer, upgrade, input, slot));
+        if detached {
+            drop(task);
+            None
+        } else {
+            Some(task)
+        }
     }
 
     /// Goes on with an accept loop's HTTP/2 connection in a task of its own
@@ -2874,7 +3090,14 @@ impl<T: Transport> Conn<T> {
                 }
                 // Decided after the handler ran: a shutdown may have begun
                 // meanwhile.
-                self.closing |= giong::is_shutting_down();
+                self.closing |= giong::is_shutting_down() && !self.hands_over();
+                #[cfg(feature = "websocket")]
+                if resp.status() == 101 {
+                    match self.take_upgrade(&mut resp, minor, body_read) {
+                        Ok(upgrade) => break End::Upgrade(upgrade),
+                        Err(refused) => resp = refused,
+                    }
+                }
                 let streams = resp.is_streaming() && resp.sends_body(head_only);
                 // Without chunked encoding (HTTP/1.0), a streamed body ends
                 // when the connection does.
@@ -2958,8 +3181,42 @@ impl<T: Transport> Conn<T> {
                 }
             }
             End::Park(reserved) => return Ran::Park(reserved),
+            #[cfg(feature = "websocket")]
+            End::Upgrade(upgrade) => {
+                if self.flush().await.is_err() {
+                    return Ran::Done;
+                }
+                let input = self.buf[self.pos..].to_vec();
+                self.release_read_buffer_all();
+                self.charge.shrink_to(0);
+                return Ran::Upgrade(upgrade, input);
+            }
         }
         Ran::Done
+    }
+
+    /// Takes the WebSocket upgrade out of a `101` and writes its head, or
+    /// returns what to answer instead: `503` once a shutdown has begun,
+    /// `500` if the `101` is not an upgrade's or cannot be one here
+    /// (HTTP/1.0, a body not read). Out of line: only upgrades pay for it.
+    #[cfg(feature = "websocket")]
+    #[cold]
+    #[inline(never)]
+    fn take_upgrade(
+        &mut self,
+        resp: &mut Response,
+        minor: u8,
+        body_read: bool,
+    ) -> Result<Box<crate::websocket::Upgrade>, Response> {
+        match resp.take_extension::<crate::websocket::Upgrade>() {
+            Some(_) if self.closing => Err(Response::new(503)),
+            Some(upgrade) if minor == 1 && body_read => {
+                self.reserve_out();
+                resp.write_upgrade_head(&mut self.out, &upgrade.accept);
+                Ok(upgrade)
+            }
+            _ => Err(panicked()),
+        }
     }
 
     /// Writes the answer to a request that is refused without its handler
@@ -3640,6 +3897,27 @@ impl<T: Transport> Conn<T> {
                         }
                         Poll::Ready(Rang::Deadline) => return Poll::Ready(Waited::TimedOut),
                         Poll::Ready(Rang::Shutdown) => {
+                            // Handing connections over: an idle one parks
+                            // now, to be handed over with the others.
+                            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+                            if linger.is_some()
+                                && mode == Idle::Park
+                                && slot
+                                    .as_ref()
+                                    .and_then(Slot::parking)
+                                    .is_some_and(|p| p.hands_over())
+                            {
+                                if let Some(waited) = went_idle(
+                                    &mut mode,
+                                    &mut deadline,
+                                    cfg,
+                                    stream,
+                                    slot,
+                                    recv.as_mut(),
+                                ) {
+                                    return Poll::Ready(waited);
+                                }
+                            }
                             mode = Idle::Wait;
                             shut = true;
                             if let Some(linger) = linger.take() {

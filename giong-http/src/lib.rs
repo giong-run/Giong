@@ -99,6 +99,8 @@ mod fuzz_tests;
 mod h2;
 #[cfg(any(feature = "http3", test, fuzzing))]
 mod h3;
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+mod handoff;
 mod heap;
 #[cfg(any(test, fuzzing))]
 mod invariants;
@@ -113,8 +115,12 @@ mod request;
 mod response;
 mod server;
 mod trailers;
+#[cfg(feature = "websocket")]
+pub mod websocket;
 
 pub use body::{BodySender, BodyStream, StreamBody};
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+pub use handoff::{handoff_stats, HandoffStats};
 pub use request::{Request, Version};
 pub use response::{reason_phrase, Body, FileBody, Response};
 pub use server::{Handler, Server, Transport};
@@ -149,4 +155,6 @@ pub mod fuzzing {
     };
     #[cfg(feature = "http3")]
     pub use crate::invariants::{check_h3_response, h3_connection, h3_input, H3Input, H3Request};
+    #[cfg(feature = "websocket")]
+    pub use crate::websocket::fuzzing::check_frames as check_websocket_frames;
 }

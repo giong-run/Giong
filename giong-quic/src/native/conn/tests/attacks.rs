@@ -1,0 +1,572 @@
+//! Known attacks on QUIC stacks, against the native engine: each published
+//! quinn-proto advisory of 2023-2026 (RUSTSEC-2023-0063, 2026-0037,
+//! 0185, 0338, 0339, 0341, 0342, 0523, 0524) and the frame floods any
+//! peer can send, with a bound on the heap the attacked connection holds
+//! and the time it spends. `docs/ATTACKS.md` lists them.
+//!
+//! The hostile peer's frames go straight into the server's frame
+//! handling, as if they came in authenticated packets (the AEAD is not
+//! what is tested): `inject`. Heap is counted per thread by this test
+//! binary's allocator ([`Counting`]), and every test runs on a thread of
+//! its own.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use super::*;
+use crate::native::varint;
+
+// ------------------------------------------------------------------ heap
+
+/// The system allocator, counting the bytes each thread holds.
+struct Counting;
+
+thread_local! {
+    static LIVE: Cell<i64> = const { Cell::new(0) };
+    static PEAK: Cell<i64> = const { Cell::new(0) };
+}
+
+fn note(delta: i64) {
+    let _ = LIVE.try_with(|live| {
+        let now = live.get() + delta;
+        live.set(now);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+    });
+}
+
+// SAFETY: every method passes the call on to `System` unchanged and only
+// counts what it did.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            note(layout.size() as i64);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            note(layout.size() as i64);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { System.dealloc(ptr, layout) };
+        note(-(layout.size() as i64));
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.realloc(ptr, layout, new) };
+        if !p.is_null() {
+            note(new as i64 - layout.size() as i64);
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// Where a measurement starts: the heap this thread holds now.
+struct Mark {
+    live: i64,
+    start: std::time::Instant,
+}
+
+fn mark() -> Mark {
+    let live = LIVE.with(Cell::get);
+    PEAK.with(|p| p.set(live));
+    Mark {
+        live,
+        start: std::time::Instant::now(),
+    }
+}
+
+impl Mark {
+    /// Asserts the thread held at most `bytes` more than at the mark, and
+    /// spent at most `optimised` (eight times that in a debug build).
+    fn within(&self, bytes: i64, optimised: Duration, what: &str) {
+        let peak = PEAK.with(Cell::get) - self.live;
+        let took = self.start.elapsed();
+        eprintln!("attack cost: {what}: heap {peak} B, time {took:?}");
+        assert!(peak <= bytes, "{what}: held {peak} bytes, bound {bytes}");
+        if cfg!(any(giong_tsan, giong_asan)) {
+            return;
+        }
+        let bound = if cfg!(debug_assertions) {
+            optimised * 8
+        } else {
+            optimised
+        };
+        assert!(took <= bound, "{what}: took {took:?}, bound {bound:?}");
+    }
+}
+
+const KIB: i64 = 1024;
+const MIB: i64 = 1024 * 1024;
+const MS: Duration = Duration::from_millis(1);
+
+// ------------------------------------------------------------- the peer
+
+fn v(out: &mut Vec<u8>, value: u64) {
+    let mut b = [0; 8];
+    let n = varint::encode(value, &mut b).expect("a varint");
+    out.extend_from_slice(&b[..n]);
+}
+
+/// A frame of type `ty` with varint fields `fields` and then `bytes`.
+fn fr(out: &mut Vec<u8>, ty: u64, fields: &[u64], bytes: &[u8]) {
+    v(out, ty);
+    for &f in fields {
+        v(out, f);
+    }
+    out.extend_from_slice(bytes);
+}
+
+/// A client-initiated bidirectional stream.
+fn client_bidi(index: u64) -> u64 {
+    index << 2
+}
+
+impl Pair {
+    fn established(config: Config) -> Pair {
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        assert!(p.client.is_established() && p.server.is_established());
+        p
+    }
+
+    /// `payload` as the frames of an authenticated 1-RTT packet from the
+    /// client, as `fuzz_frames` hands them in.
+    fn inject(&mut self, pn: u64, payload: &[u8]) {
+        let conn = &mut self.server;
+        if matches!(conn.state, State::Draining | State::Closed | State::Closing) {
+            return;
+        }
+        if let Err(e) = conn.handle_payload(self.now, SpaceId::Data, Kind::Short, pn, payload) {
+            conn.fail(e);
+        }
+    }
+
+    /// The transport error the server closed with, if it did.
+    fn server_closed_with(&self) -> Option<u64> {
+        self.server.close.as_ref().map(|(_, e)| e.code)
+    }
+}
+
+/// Packet numbers for injected packets, above anything the pair sent.
+const PN: u64 = 1 << 20;
+
+// -------------------------------------------------------------- attacks
+
+/// RUSTSEC-2026-0523 (quinn-proto, September 2026): a MAX_STREAM_DATA
+/// frame naming a peer stream far beyond MAX_STREAMS opened it and every
+/// stream below it, more than 2^40 of them. The same for every frame that
+/// names a stream: each must close the connection with STREAM_LIMIT_ERROR
+/// and open nothing.
+#[test]
+fn frames_naming_streams_beyond_the_limit_rustsec_2026_0523() {
+    let far = client_bidi(1 << 40);
+    type Build = fn(&mut Vec<u8>, u64);
+    let frames: [(&str, Build); 5] = [
+        ("MAX_STREAM_DATA", |o, id| fr(o, 0x11, &[id, 1000], &[])),
+        ("STOP_SENDING", |o, id| fr(o, 0x05, &[id, 0], &[])),
+        ("RESET_STREAM", |o, id| fr(o, 0x04, &[id, 0, 0], &[])),
+        ("STREAM_DATA_BLOCKED", |o, id| fr(o, 0x15, &[id, 0], &[])),
+        ("STREAM", |o, id| fr(o, 0x0a, &[id, 1], b"x")),
+    ];
+    for (name, build) in frames {
+        let mut p = Pair::established(Config::default());
+        let m = mark();
+        let mut payload = Vec::new();
+        build(&mut payload, far);
+        p.inject(PN, &payload);
+        assert_eq!(
+            p.server_closed_with(),
+            Some(code::STREAM_LIMIT_ERROR),
+            "{name}"
+        );
+        let mut accepted = 0;
+        while p.server.accept_stream().is_some() {
+            accepted += 1;
+        }
+        assert_eq!(accepted, 0, "{name}: streams opened");
+        m.within(64 * KIB, 10 * MS, name);
+    }
+}
+
+/// RUSTSEC-2026-0524 (quinn-proto, September 2026): a client kept a Retry
+/// token of any length and put it in every Initial; when the token left
+/// no room in a 1,200-byte datagram, building the packet panicked (debug)
+/// or asked for more than 10 GiB (release). Anyone who sees the client's
+/// first Initial can forge such a Retry. The client must close or go on,
+/// never panic, never send a datagram over its limit.
+#[test]
+fn a_long_retry_token_rustsec_2026_0524() {
+    for len in [1_000, 1_150, 1_200, 4_000, 60_000] {
+        let (_, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        let odcid = h.dcid.to_vec();
+        let scid = h.scid.to_vec();
+        let token = vec![0xab; len];
+        let mut retry = vec![0; len + 256];
+        let r = packet::write_retry(&mut retry, &scid, &cid(9), &odcid, &token).unwrap();
+        let m = mark();
+        client.handle(now, &mut retry[..r]);
+        let mut sent = 0;
+        while let Some(n) = client.poll_transmit(now, &mut buf) {
+            assert!(n <= 1452, "token of {len}: a datagram of {n} bytes");
+            sent += 1;
+            if sent > 10 {
+                break;
+            }
+        }
+        m.within(
+            64 * KIB + 2 * len as i64,
+            10 * MS,
+            &format!("Retry token of {len}"),
+        );
+    }
+}
+
+/// The same with an address-validation token from NEW_TOKEN, which also
+/// comes from the peer and is sent in the next connection's Initial.
+#[test]
+fn a_long_address_token() {
+    for len in [1_150, 4_000, 60_000] {
+        let (_, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        client.set_token(vec![0xcd; len]);
+        let mut buf = vec![0; 65536];
+        let mut sent = 0;
+        while let Some(n) = client.poll_transmit(now, &mut buf) {
+            assert!(n <= 1452, "token of {len}: a datagram of {n} bytes");
+            sent += 1;
+            if sent > 10 {
+                break;
+            }
+        }
+    }
+}
+
+/// RUSTSEC-2026-0185 and its bypass RUSTSEC-2026-0341 (quinn-proto, 2026):
+/// a peer sends small pieces of a stream with gaps between them and never
+/// the first byte, so nothing can be read or merged. Per piece the
+/// receiver kept bookkeeping much larger than the piece: quinn let ~125
+/// MB of flow-control credit pin ~3 GB. Here: 6-byte pieces, 1-byte gaps.
+/// One stream past the cap of gaps closes the connection; just under the
+/// cap on every stream the peer may open, and one byte at the far end of
+/// every stream's window, the connection holds little.
+#[test]
+fn gapped_stream_pieces_rustsec_2026_0185_0341() {
+    // About 1,450 bytes of frames a packet, as a real peer could send.
+    fn send(p: &mut Pair, pn: &mut u64, payload: &mut Vec<u8>, force: bool) {
+        if payload.len() > 1400 || (force && !payload.is_empty()) {
+            p.inject(*pn, payload);
+            *pn += 1;
+            payload.clear();
+        }
+    }
+    let gaps = crate::native::assemble::MAX_RANGES as u64;
+
+    // Past the cap on one stream.
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let (mut pn, mut payload) = (PN, Vec::new());
+    let mut pieces = 0;
+    let mut offset = 1;
+    while p.server_closed_with().is_none() && pieces < 10 * gaps {
+        fr(&mut payload, 0x0e, &[client_bidi(0), offset, 6], &[0x5a; 6]);
+        offset += 7;
+        pieces += 1;
+        send(&mut p, &mut pn, &mut payload, false);
+    }
+    send(&mut p, &mut pn, &mut payload, true);
+    eprintln!("gapped pieces: closed after {pieces}");
+    assert_eq!(p.server_closed_with(), Some(code::INTERNAL_ERROR));
+    assert!(pieces <= gaps + 300, "{pieces} pieces taken");
+    m.within(256 * KIB, 5 * MS, "gapped stream pieces, one stream");
+
+    // Just under the cap on all 100 streams.
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let (mut pn, mut payload) = (PN, Vec::new());
+    for s in 0..100 {
+        for i in 0..gaps - 1 {
+            fr(
+                &mut payload,
+                0x0e,
+                &[client_bidi(s), 1 + 7 * i, 6],
+                &[0x5a; 6],
+            );
+            send(&mut p, &mut pn, &mut payload, false);
+        }
+    }
+    send(&mut p, &mut pn, &mut payload, true);
+    assert_eq!(p.server_closed_with(), None);
+    // 100 x (7 KB of buffer + 1,023 ranges).
+    m.within(16 * MIB, 200 * MS, "gapped stream pieces, 100 streams");
+
+    // One byte at the end of each stream's window, until the connection's
+    // window (which counts the highest offset of each stream) runs out.
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let (mut pn, mut payload) = (PN, Vec::new());
+    let window = Config::default().stream_window;
+    for s in 0..100 {
+        fr(&mut payload, 0x0e, &[client_bidi(s), window - 1, 1], b"z");
+        send(&mut p, &mut pn, &mut payload, true);
+        if p.server_closed_with().is_some() {
+            break;
+        }
+    }
+    assert_eq!(p.server_closed_with(), Some(code::FLOW_CONTROL_ERROR));
+    // The gaps below those bytes take no room.
+    m.within(256 * KIB, 50 * MS, "far ends of stream windows");
+}
+
+/// RUSTSEC-2026-0338 (quinn-proto, September 2026): empty STREAM frames
+/// between overlapping pieces put an empty range in a set that assumed
+/// none, and a later frame panicked. Empty pieces at every offset, then
+/// overlapping ones, then a flood of empty frames.
+#[test]
+fn empty_stream_frames_rustsec_2026_0338() {
+    let mut p = Pair::established(Config::default());
+    let id = client_bidi(0);
+    let mut payload = Vec::new();
+    for (offset, len) in [
+        (5, 0),
+        (0, 3),
+        (3, 0),
+        (2, 4),
+        (6, 0),
+        (1, 8),
+        (9, 0),
+        (0, 12),
+    ] {
+        fr(
+            &mut payload,
+            0x0e,
+            &[id, offset, len],
+            &vec![b'y'; len as usize],
+        );
+    }
+    p.inject(PN, &payload);
+    assert_eq!(p.server_closed_with(), None);
+    let mut read = Vec::new();
+    p.server.read(StreamId(id), |b| read.extend_from_slice(b));
+    assert_eq!(read, b"yyyyyyyyyyyy");
+
+    let m = mark();
+    for pn in (PN + 1..).take(20_000) {
+        let mut payload = Vec::new();
+        for i in 0..200 {
+            fr(&mut payload, 0x0e, &[id, 12 + i, 0], &[]);
+        }
+        p.inject(pn, &payload);
+    }
+    m.within(64 * KIB, 2_000 * MS, "4 million empty STREAM frames");
+}
+
+/// RUSTSEC-2026-0342 (quinn-proto, August 2026): empty DATAGRAM frames
+/// cost nothing against the receive buffer's byte limit, so a queue of
+/// them grew without bound while the application did not read them.
+#[test]
+fn empty_datagram_frames_rustsec_2026_0342() {
+    let config = Config {
+        datagram_frame_size: Some(1200),
+        datagram_buffer: 64 * 1024,
+        ..Config::default()
+    };
+    let mut p = Pair::established(config);
+    let m = mark();
+    for pn in (PN..).take(10_000) {
+        let mut payload = Vec::new();
+        for _ in 0..1_000 {
+            // DATAGRAM without a length: the rest of the packet; with a
+            // length (0x31) of 0, nothing.
+            fr(&mut payload, 0x31, &[0], &[]);
+        }
+        p.inject(pn, &payload);
+    }
+    // Ten million empty datagrams queued would be 10 M x 32 bytes.
+    m.within(MIB, 3_000 * MS, "empty DATAGRAM frames");
+}
+
+/// RUSTSEC-2026-0339 (quinn-proto, August 2026): a NEW_CONNECTION_ID with
+/// a large retire_prior_to, then many with sequence numbers below it:
+/// each queued a RETIRE_CONNECTION_ID outside the limit, and a peer that
+/// withholds acknowledgements stalled the queue's drain.
+#[test]
+fn connection_ids_retired_again_and_again_rustsec_2026_0339() {
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let mut pn = PN;
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x18, &[1000, 999], &[]);
+    // Connection ID of length 8, then the reset token.
+    let mut tail = vec![8];
+    tail.extend_from_slice(&[0x11; 8]);
+    tail.extend_from_slice(&[0x22; 16]);
+    // The frame's fields after retire_prior_to are the length byte, the
+    // ID and the token: rebuilt by hand.
+    payload.clear();
+    v(&mut payload, 0x18);
+    v(&mut payload, 1000);
+    v(&mut payload, 999);
+    payload.extend_from_slice(&tail);
+    p.inject(pn, &payload);
+    pn += 1;
+    for seq in 0..100_000u64 {
+        let mut payload = Vec::new();
+        v(&mut payload, 0x18);
+        v(&mut payload, seq % 999);
+        v(&mut payload, 0);
+        let mut tail = vec![8];
+        tail.extend_from_slice(&(seq + 1).to_be_bytes());
+        tail.extend_from_slice(&[0x33; 16]);
+        payload.extend_from_slice(&tail);
+        p.inject(pn, &payload);
+        pn += 1;
+        if p.server_closed_with().is_some() {
+            break;
+        }
+    }
+    // Nothing is sent or acknowledged meanwhile: whatever the server
+    // queued is still queued.
+    m.within(256 * KIB, 1_000 * MS, "connection IDs retired again");
+}
+
+/// ACK frames with as many ranges as a packet holds, again and again
+/// (CPU per ACK must stay linear in its ranges), and an ACK of a packet
+/// never sent (the optimistic ACK of RFC 9000, 21.4): PROTOCOL_VIOLATION.
+#[test]
+fn ack_frames_full_of_ranges_and_optimistic_acks() {
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    for pn in (PN..).take(10_000) {
+        let mut payload = Vec::new();
+        // Largest 0 would leave no room for ranges; packets 0..: the
+        // server sent a few. ACK 1400 bytes of ranges below what it sent:
+        // gaps and lengths of 0 around the packets it did send.
+        let ranges = 600;
+        fr(&mut payload, 0x02, &[2 * ranges + 2, 0, ranges, 0], &[]);
+        for _ in 0..ranges {
+            v(&mut payload, 0);
+            v(&mut payload, 0);
+        }
+        p.inject(pn, &payload);
+        if p.server_closed_with().is_some() {
+            break;
+        }
+    }
+    let closed = p.server_closed_with();
+    m.within(256 * KIB, 1_000 * MS, "ACK ranges");
+    // Every one of those named packets the server never sent.
+    assert_eq!(closed, Some(code::PROTOCOL_VIOLATION));
+
+    let mut p = Pair::established(Config::default());
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x02, &[1 << 30, 0, 0, 0], &[]);
+    p.inject(PN, &payload);
+    assert_eq!(p.server_closed_with(), Some(code::PROTOCOL_VIOLATION));
+}
+
+/// RUSTSEC-2023-0063 (quinn-proto): a frame of an unknown type panicked a
+/// server. And RUSTSEC-2026-0037's class, malformed values: each closes
+/// with FRAME_ENCODING_ERROR or another transport error, never panics.
+#[test]
+fn unknown_and_malformed_frames_rustsec_2023_0063() {
+    let cases: [(&str, Vec<u8>); 6] = [
+        ("unknown type 0x21", vec![0x21]),
+        ("unknown type 0x40 0xff", vec![0x40, 0xff]),
+        ("truncated STREAM", vec![0x0f, 0x00]),
+        ("MAX_STREAMS above 2^60", {
+            let mut o = Vec::new();
+            fr(&mut o, 0x12, &[(1 << 60) + 1], &[]);
+            o
+        }),
+        ("NEW_TOKEN to a server", {
+            let mut o = Vec::new();
+            fr(&mut o, 0x07, &[4], b"abcd");
+            o
+        }),
+        ("HANDSHAKE_DONE from a client", vec![0x1e]),
+    ];
+    for (name, payload) in cases {
+        let mut p = Pair::established(Config::default());
+        p.inject(PN, &payload);
+        assert!(p.server_closed_with().is_some(), "{name}: not refused");
+    }
+}
+
+/// PATH_CHALLENGE floods: each asks for a PATH_RESPONSE; a peer that sends
+/// them by the hundred thousand and reads nothing must not make the server
+/// queue as many answers.
+#[test]
+fn path_challenge_floods() {
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    for (i, pn) in (0..10_000u64).zip(PN..) {
+        let mut payload = Vec::new();
+        for j in 0..100u64 {
+            v(&mut payload, 0x1a);
+            payload.extend_from_slice(&(i * 100 + j).to_be_bytes());
+        }
+        p.inject(pn, &payload);
+    }
+    m.within(64 * KIB, 1_000 * MS, "PATH_CHALLENGE flood");
+}
+
+/// CRYPTO data after the handshake at an offset far ahead (a buffer a peer
+/// may not grow past: CRYPTO_BUFFER_EXCEEDED), and small gapped CRYPTO
+/// pieces as in the stream case.
+#[test]
+fn crypto_frames_far_ahead_and_gapped() {
+    let mut p = Pair::established(Config::default());
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x06, &[1 << 40, 4], b"abcd");
+    p.inject(PN, &payload);
+    assert!(p.server_closed_with().is_some(), "CRYPTO at 2^40 accepted");
+
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let mut offset = 1;
+    for pn in (PN..).take(20_000) {
+        let mut payload = Vec::new();
+        for _ in 0..100 {
+            fr(&mut payload, 0x06, &[offset, 6], &[0; 6]);
+            offset += 7;
+        }
+        p.inject(pn, &payload);
+        if p.server_closed_with().is_some() {
+            break;
+        }
+    }
+    m.within(512 * KIB, 1_000 * MS, "gapped CRYPTO");
+}

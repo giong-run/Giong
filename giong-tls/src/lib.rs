@@ -8,6 +8,9 @@
 //! peer knows it: a key exchange that stays secret from an attacker who
 //! records the traffic today and has a quantum computer later. Peers that
 //! do not know it get X25519 as before, in the same round trips.
+//! Certificates signed with ML-DSA-44, -65 or -87 (FIPS 204, RFC 9881),
+//! which a private PKI can issue today, are verified like any other, and
+//! so are handshakes signed with an ML-DSA key.
 //!
 //! A server:
 //!
@@ -84,12 +87,17 @@
 #![warn(missing_docs)]
 
 mod certs;
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+mod handoff;
+mod key_process;
 #[cfg(target_os = "macos")]
 mod keychain;
 mod ktls;
 mod observed;
 // With the `post-quantum` feature aws-lc-rs brings the group; this one is
 // then built for the tests that pair the two.
+#[cfg(test)]
+mod mldsa_referee;
 #[cfg_attr(feature = "post-quantum", allow(dead_code))]
 mod pq;
 #[cfg(test)]
@@ -102,6 +110,8 @@ mod user;
 mod winstore;
 
 pub use certs::Certificates;
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+pub use handoff::HandoffState;
 pub use ktls::{ktls_stats, ktls_support, Ktls, KtlsStats, KtlsSupport};
 pub use received::Received;
 /// A certificate in DER form, as [`TlsStream::peer_certificates`] returns
@@ -114,7 +124,7 @@ pub use rustls_pki_types::CertificateDer;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
-    pub use crate::pq::{check_key_shares, mlkem768};
+    pub use crate::pq::{check_key_shares, mldsa_verify, mlkem768};
     pub use crate::records::check_records;
 }
 
@@ -245,6 +255,9 @@ fn tls_error(e: rustls::Error) -> io::Error {
             "check the name you connect to, the certificate's expiry and its chain; a \
              private authority has to be trusted with TlsConnector::with_root_pem.",
         ),
+        rustls::Error::General(ref text) if text.starts_with(key_process::MARK) => {
+            key_process::lost(&text[key_process::MARK.len()..])
+        }
         e => coded(
             Code::TlsProtocol,
             format!("TLS error: {e}"),
@@ -367,15 +380,16 @@ pub(crate) fn pem_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> 
 
 /// The cryptography every configuration giong-tls builds uses: *ring*, with
 /// this crate's X25519MLKEM768 (a post-quantum hybrid, [`pq`]) as the key
-/// exchange offered first; or aws-lc-rs with the `post-quantum` feature,
-/// which offers its own X25519MLKEM768 first.
+/// exchange offered first and its ML-DSA among the signatures accepted; or
+/// aws-lc-rs with the `post-quantum` feature, which offers its own
+/// X25519MLKEM768 first and verifies ML-DSA itself.
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(base_provider())
 }
 
 #[cfg(not(feature = "post-quantum"))]
 fn base_provider() -> rustls::crypto::CryptoProvider {
-    pq::offered_first(rustls::crypto::ring::default_provider())
+    pq::post_quantum(rustls::crypto::ring::default_provider())
 }
 
 #[cfg(feature = "post-quantum")]
@@ -1461,6 +1475,98 @@ impl TlsStream {
                 user.idle();
             }
         }
+    }
+
+    /// Takes the connection out of this process so that another process
+    /// can go on with it without a new handshake (see `handoff`): the TCP
+    /// connection's descriptor, and its record state (keys, IVs, sequence
+    /// numbers, the ciphertext received and not yet opened). Fails, giving
+    /// the stream back unchanged, unless the connection is TLS 1.3 with its
+    /// keys in the process, idle (nothing waiting to be sent or read) and
+    /// open.
+    ///
+    /// Not cancel safe: if the future is dropped, the connection is closed
+    /// (it was moved into the future).
+    ///
+    /// Hidden from the documentation and outside the semver promise: a
+    /// prototype for giong-http's connection hand-over (`unstable-handoff`).
+    #[doc(hidden)]
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    #[allow(clippy::result_large_err)] // the stream comes back whole on refusal
+    pub async fn detach(self) -> Result<(std::os::fd::OwnedFd, HandoffState), (Self, io::Error)> {
+        let refuse = |why: &str| io::Error::new(io::ErrorKind::WouldBlock, why.to_string());
+        let ready = self.sending.get()
+            || self.broken.get()
+            || self.eof.get()
+            || self.closed.get().is_some()
+            || !self.plain.borrow().is_empty()
+            || !self.unsent.borrow().is_empty();
+        if ready {
+            return Err((self, refuse("the connection is not idle")));
+        }
+        // The check without the bytes still to come from the driver.
+        let checked = match &*self.engine.borrow() {
+            Engine::User(user) => user.export(&[], &mut Vec::new()),
+            Engine::Kernel(_) => Err("kernel TLS connections are not handed over"),
+        };
+        if let Err(why) = checked {
+            return Err((self, refuse(why)));
+        }
+        let failed = self.failed.take();
+        if failed.is_some() {
+            self.failed.set(failed);
+            return Err((self, refuse("the connection failed")));
+        }
+        let TlsStream { tcp, engine, .. } = self;
+        let detached = match tcp.detach().await {
+            Ok(detached) => detached,
+            Err((tcp, e)) => {
+                let engine = engine.into_inner();
+                return Err((Self::with_engine(tcp, engine, Vec::new(), false), e));
+            }
+        };
+        let engine = engine.into_inner();
+        let Engine::User(user) = &engine else {
+            unreachable!("checked above");
+        };
+        let mut state = Vec::with_capacity(160 + detached.received.len());
+        let mut received = detached.received;
+        let res = user.export(&received, &mut state);
+        handoff::wipe(&mut received);
+        match res {
+            Ok(()) => Ok((detached.fd, HandoffState::from_bytes(state))),
+            // Not reached: nothing changed since the check.
+            Err(why) => {
+                handoff::wipe(&mut state);
+                Err((
+                    Self::with_engine(
+                        TcpStream::from_std(std::net::TcpStream::from(detached.fd)),
+                        engine,
+                        Vec::new(),
+                        false,
+                    ),
+                    refuse(why),
+                ))
+            }
+        }
+    }
+
+    /// Goes on with a connection another process took out with
+    /// [`detach`](Self::detach): `tcp` is its socket, `state` what `detach`
+    /// gave (zeroed when dropped, as here). No handshake: the next record
+    /// is encrypted with the keys the other process would have used.
+    ///
+    /// Hidden from the documentation and outside the semver promise
+    /// (`unstable-handoff`).
+    #[doc(hidden)]
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub fn attach(tcp: TcpStream, state: HandoffState) -> io::Result<Self> {
+        let mut plain = Vec::new();
+        let user = User::import(state.as_bytes(), &mut plain)?;
+        drop(state);
+        let stream = Self::with_engine(tcp, Engine::User(user), plain, false);
+        stream.established.set(true);
+        Ok(stream)
     }
 
     /// Waits until no other task is writing records.

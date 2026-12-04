@@ -462,6 +462,12 @@ pub(crate) fn shake128(parts: &[&[u8]]) -> Sponge {
     Sponge::of(SHAKE128_RATE, SHAKE, parts)
 }
 
+/// SHAKE256 of the parts, to squeeze as much as is needed: what ML-DSA
+/// draws its challenge from.
+pub(crate) fn shake256_reader(parts: &[&[u8]]) -> Sponge {
+    Sponge::of(SHAKE256_RATE, SHAKE, parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

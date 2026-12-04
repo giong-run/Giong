@@ -1,0 +1,23 @@
+[package]
+name = "websocket-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace, like the other benchmark crates.
+[workspace]
+
+[dependencies]
+giong = { path = "../.." }
+giong-http = { path = "../../giong-http", features = ["websocket"] }
+tokio = { version = "1.38", features = ["rt", "rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+fastwebsockets = { version = "0.10", features = ["upgrade"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+
+[profile.release]
+debug = 1

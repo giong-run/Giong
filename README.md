@@ -513,7 +513,8 @@ For each job a service has, try these in order and take the first that fits:
 3. **A Tokio-ecosystem crate that takes a stream from you**, over
    [`giong_compat::Compat`](giong-compat/README.md): h2, tokio-rustls, tokio-tungstenite,
    hyper's `conn` API, tokio-util's codecs. This is the bridge for a protocol giong has no
-   crate for yet (WebSocket, for one), not a second way to do what a giong crate does.
+   crate for yet, not a second way to do what a giong crate does (WebSocket is giong-http's
+   `websocket` feature).
 4. **A crate that needs the Tokio runtime** (reqwest, sqlx, tonic's `transport`,
    redis-rs, most cloud SDKs) does not run on giong's workers: it panics with "there is no
    reactor running", or never finishes. Use the giong crate for the job if there is one;
@@ -729,6 +730,13 @@ below; the other crates and the example API describe theirs in their READMEs.
 
 Also:
 
+- **Constant time** (`scripts/ct.sh`, every pull request): giong's own ML-KEM-768 and
+  SHA-3 (`src/pq` of giong-tls and giong-quic), built with the release profile, run under
+  Valgrind's memcheck with every secret marked undefined, so that a branch, a conditional
+  move or a memory address computed from a secret is reported and fails the run; two
+  planted bugs (a branch and a table lookup on a secret) must be reported in every run.
+  The compiled functions are also searched for division instructions, whose time depends
+  on their operands.
 - **ThreadSanitizer** (`scripts/check.sh tsan`, Rust nightly) over the workspace's tests,
   on both drivers: no data race. Two things are handled specially, both because of the tool:
   sanitizer builds close descriptors with `close(2)`, after handing queued operations to
