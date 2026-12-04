@@ -47,8 +47,8 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
       - run: sw_vers && uname -a && sysctl -n hw.ncpu
       - run: cargo test -p giong --test udp_eagain_probe --no-run
-      - name: Probe 1
-        run: cargo test -p giong --test udp_eagain_probe -- --ignored --nocapture --test-threads=1 probe_1 2>&1 | grep -E "PROBE|test result|panicked"
+      - name: Probe 3
+        run: cargo test -p giong --test udp_eagain_probe -- --ignored --nocapture --test-threads=1 probe_3 2>&1 | grep -E "PROBE|test result|panicked"
       - name: Probe 2
         if: ${{ !cancelled() }}
         timeout-minutes: 10

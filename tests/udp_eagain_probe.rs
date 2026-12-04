@@ -143,7 +143,7 @@ fn probe_1_flood_eagain() {
 #[ignore]
 fn probe_2_shared_port_echo_under_flood() {
     use giong::net::UdpSocket as GUdp;
-    for flooders in [0usize, 3] {
+    for flooders in [0usize, 0, 3] {
         let stop = Arc::new(AtomicBool::new(false));
         let mut helpers = Vec::new();
         for _ in 0..flooders {
@@ -189,31 +189,38 @@ fn probe_2_shared_port_echo_under_flood() {
         while bound.load(Ordering::SeqCst) < 3 {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let (mut ok, mut lost) = (0, 0);
-        let mut stuck = Vec::new();
         let start = Instant::now();
-        for i in 0..3000 {
-            client.send_to(b"x", addr).unwrap();
-            let mut buf = [0u8; 4];
-            match client.recv_from(&mut buf) {
-                Ok(_) => ok += 1,
-                Err(_) => {
-                    lost += 1;
-                    stuck.push((
-                        i,
-                        received.load(Ordering::SeqCst),
-                        replied.load(Ordering::SeqCst),
-                    ));
-                    if lost >= 3 {
-                        break;
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let (received, replied) = (received.clone(), replied.clone());
+            clients.push(std::thread::spawn(move || {
+                let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let (mut ok, mut lost) = (0, 0);
+                let mut stuck = Vec::new();
+                for i in 0..3000 {
+                    client.send_to(b"x", addr).unwrap();
+                    let mut buf = [0u8; 4];
+                    match client.recv_from(&mut buf) {
+                        Ok(_) => ok += 1,
+                        Err(_) => {
+                            lost += 1;
+                            stuck.push((i, received.load(Ordering::SeqCst), replied.load(Ordering::SeqCst)));
+                            if lost >= 2 {
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-            if start.elapsed() > Duration::from_secs(40) {
-                break;
-            }
+                (ok, lost, stuck)
+            }));
+        }
+        let (mut ok, mut lost, mut stuck) = (0, 0, Vec::new());
+        for c in clients {
+            let (o, l, s) = c.join().unwrap();
+            ok += o;
+            lost += l;
+            stuck.extend(s);
         }
         stop.store(true, Ordering::Relaxed);
         for h in helpers {
@@ -226,5 +233,71 @@ fn probe_2_shared_port_echo_under_flood() {
         );
         handle.shutdown();
         drop(server);
+    }
+}
+
+
+/// Several threads sending on duplicates of one UDP socket (as giong's
+/// workers do on macOS), with and without MSG_DONTWAIT.
+#[test]
+#[ignore]
+fn probe_3_shared_socket_send_lock() {
+    for flags in [libc::MSG_DONTWAIT, 0] {
+        for threads in [1usize, 3] {
+            let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to: socket2::SockAddr = sink.local_addr().unwrap().into();
+            let shared = UdpSocket::bind("127.0.0.1:0").unwrap();
+            shared.set_nonblocking(true).unwrap();
+            let again = Arc::new(AtomicUsize::new(0));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let edge = Arc::new(std::sync::Mutex::new(None::<String>));
+            let mut hs = Vec::new();
+            for _ in 0..threads {
+                let s = shared.try_clone().unwrap();
+                let (again, sent, edge, to) = (again.clone(), sent.clone(), edge.clone(), to.clone());
+                hs.push(std::thread::spawn(move || {
+                    let fd = s.as_raw_fd();
+                    let kq = kq_write(fd, true);
+                    let _ = kq_wait(kq, 0);
+                    let start = Instant::now();
+                    let buf = [0u8; 2];
+                    while start.elapsed() < Duration::from_secs(1) {
+                        let r = unsafe {
+                            libc::sendto(fd, buf.as_ptr().cast(), 2, flags, to.as_ptr().cast(), to.len())
+                        };
+                        if r >= 0 {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let e = std::io::Error::last_os_error().raw_os_error();
+                        if e == Some(libc::EAGAIN) {
+                            if again.fetch_add(1, Ordering::Relaxed) == 0 {
+                                let nw = nwrite(fd);
+                                let t = Instant::now();
+                                let ev = kq_wait(kq, 500);
+                                let mut g = edge.lock().unwrap();
+                                *g = Some(format!(
+                                    "first EAGAIN after {:?}: SO_NWRITE {nw}; EV_CLEAR write event within 500 ms: {ev:?} after {:.1} ms",
+                                    start.elapsed(), t.elapsed().as_secs_f64() * 1e3
+                                ));
+                            }
+                        } else {
+                            panic!("send error {e:?}");
+                        }
+                    }
+                    unsafe { libc::close(kq) };
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+            eprintln!(
+                "PROBE shared socket, flags {}, {threads} threads: {} sent, {} EAGAIN in 1 s; {}",
+                if flags == 0 { "0" } else { "MSG_DONTWAIT" },
+                sent.load(Ordering::Relaxed),
+                again.load(Ordering::Relaxed),
+                edge.lock().unwrap().clone().unwrap_or_default()
+            );
+        }
     }
 }
