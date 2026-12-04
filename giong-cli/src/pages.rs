@@ -587,6 +587,99 @@ Secrets reach work only through a capability grant, bound to destinations: `Gran
 
 [All error codes](README.md)
 "#),
+    (55, r#"# GIONG-E0055: the hand-over receiver was refused
+
+Raised by a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux) at its shutdown, when it checks the process it would hand its connections to. In code: `giong::error::Code::HandoffRefused`. The error's kind is `PermissionDenied`. The server prints it on stderr and counts it in `giong_http::handoff_stats()`; the shutdown goes on.
+
+## What happened
+
+A connection's hand-over state carries its TLS traffic keys, so before sending anything the old process checks the process that bound the hand-over path, through the kernel's record of the connected socket (`SO_PEERCRED`, then a pidfd, so that a reused process id cannot pass). One check failed, and nothing was sent:
+
+- the process runs as another effective user than this one;
+- it runs another executable file than this one (compared by device and inode of `/proc/<pid>/exe`), and `Server::handoff_allow_exe` does not name its file;
+- it exited while it was being checked;
+- it could not be checked: the kernel is older than Linux 5.3, or a seccomp profile (or a tool such as valgrind) refuses `pidfd_open` or `pidfd_send_signal`. The message names the call and its error.
+
+On the receiving side, a process refuses a hand-over from another user with the same code.
+
+The connections close as at any shutdown, and their clients connect again to the new process.
+
+## How to fix it
+
+- If the deploy installs the new build at another path than the running one (a versioned directory, a new store path), name the new executable in the old process: `Server::new().handoff_path(path).handoff_allow_exe("/srv/app/current/app")`. The check compares the file the path leads to when the old process shuts down, so a symlink that the deploy switches before stopping the old process works.
+- Run both processes as the same user.
+- If the message names a system call, allow `pidfd_open`, `pidfd_send_signal` and `getsockopt` in the service's seccomp profile, or run on Linux 5.3 or later.
+- If neither applies, find what bound the hand-over path: keep it in a directory only the service's user can write (such as `$RUNTIME_DIRECTORY` under systemd).
+
+[All error codes](README.md)
+"#),
+    (56, r#"# GIONG-E0056: the hand-over format is not understood
+
+Raised by a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux) when it takes up connections an older process hands it. In code: `giong::error::Code::HandoffFormat`. The error's kind is `InvalidData`. The server prints it on stderr and counts it in `giong_http::handoff_stats()`.
+
+## What happened
+
+The older process sent a batch this build cannot read, and none of its connections were taken up:
+
+- it was written in another version of the hand-over format, by a giong-http release that writes another one;
+- its connections are of another kind than this accept loop serves: plain TCP to a `serve_tls` loop or TLS to a `serve` loop;
+- it was malformed: a header missing, a length past the end, fewer descriptors than connections, or a batch over 32 MiB.
+
+The old process gets no acknowledgement for the batch, and closes those connections (they are never served by both processes); their clients connect again.
+
+## How to fix it
+
+- Deploy builds whose giong-http writes the same hand-over format: the version is in the message. A deploy across a format change drops connections once, as a deploy without hand-over does.
+- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Use one hand-over path per kind of listener when a service serves both HTTP and HTTPS.
+- A malformed batch from a process of the same build is a bug in giong: report it with the message.
+
+[All error codes](README.md)
+"#),
+    (57, r#"# GIONG-E0057: the hand-over broke half way
+
+Raised by a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux), on either side of a hand-over. In code: `giong::error::Code::HandoffBroken`. The error's kind is `BrokenPipe`. The server prints it on stderr and counts it in `giong_http::handoff_stats()`; the shutdown goes on.
+
+## What happened
+
+The old process sends its connections in batches and waits for the new process to acknowledge each batch once its connections run there. Before every batch was acknowledged the hand-over stopped:
+
+- the new process closed the hand-over socket, exited or was killed;
+- it acknowledged another number of connections than the batch held;
+- on the receiving side, the old process closed the socket in the middle of a batch.
+
+Connections of a batch that was not acknowledged are closed by the old process; the new process may have taken some of them up, so a client of one of those connections may see it close. A connection is never served by both processes. Batches acknowledged before the break are served by the new process as usual.
+
+## How to fix it
+
+- Stop the old process only once the new one is ready: the new process binds the hand-over path when its server starts, and must keep running while the old one hands over (about 10 to 70 ms for 5,000 connections).
+- Look at the new process's stderr for why it closed the socket (another error code, or a crash).
+- If the runtime's shutdown grace (`Builder::shutdown_grace`) is shorter than the hand-over, raise it.
+
+[All error codes](README.md)
+"#),
+    (58, r#"# GIONG-E0058: a connection's hand-over state is not usable
+
+Raised by giong-tls `TlsStream::attach` when a giong-http server with `Server::handoff_path` (feature `unstable-handoff`, Linux) takes up a TLS connection from an older process. In code: `giong::error::Code::HandoffState`. The error's kind is `InvalidData`. The server counts it in `giong_http::handoff_stats()` and closes that connection; the others of the batch go on.
+
+## What happened
+
+The record state that came with the connection (its keys, sequence numbers, suite, and the bytes received and not read yet) could not be rebuilt:
+
+- it was cut short, or longer than it says;
+- it was written in another version of the state format;
+- it names a cipher suite or a side (client or server) this build does not have;
+- the bytes received with it do not open with its keys.
+
+The client of that connection sees it close and connects again.
+
+## How to fix it
+
+- Deploy builds of giong-tls that write the same state format: the version is in the message.
+- Build the old and the new process with the same TLS features (a suite one has and the other lacks cannot be rebuilt).
+- A state from a process of the same build that does not rebuild is a bug in giong: report it with the message.
+
+[All error codes](README.md)
+"#),
     (60, r#"# GIONG-E0060: a file is already at the Unix socket path
 
 Raised by `UnixListener::bind` on Windows. In code: `giong::error::Code::UnixSocketInUse`. The error kind is `AddrInUse`, and Winsock's `WSAEADDRINUSE` is the `source()`.

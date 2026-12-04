@@ -1,0 +1,22 @@
+[package]
+name = "bench-handoff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A rolling deploy under load: does a client notice that its server process
+# was replaced? See README.md.
+
+[dependencies]
+giong = { path = "../..", features = ["unstable-handoff"] }
+giong-http = { path = "../../giong-http", features = ["tls", "unstable-handoff"] }
+giong-tls = { path = "../../giong-tls", features = ["unstable-handoff"] }
+libc = "0.2.172"
+rcgen = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[workspace]

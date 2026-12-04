@@ -297,6 +297,11 @@ impl Config {
     /// makes the server prove that it knows the password too. In a URL:
     /// `require_auth=scram-sha-256` (a comma-separated list, as in libpq,
     /// without libpq's `!` negations).
+    ///
+    /// Without `require_auth`, an MD5 password is refused over a connection
+    /// to another machine without TLS, as a clear-text one is: its answer
+    /// lets anyone who reads it guess the password offline. A list that
+    /// names [`AuthMethod::Md5`] allows it.
     pub fn require_auth(mut self, methods: &[AuthMethod]) -> Self {
         self.require_auth = Some(methods.to_vec());
         self

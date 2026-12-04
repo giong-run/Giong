@@ -61,10 +61,14 @@ when it is no longer raised.
 | [GIONG-E0052](E0052.md) | `SandboxConflict` | another sandbox is already applied |
 | [GIONG-E0053](E0053.md) | `GrantDenied` | the grant refused the effect |
 | [GIONG-E0054](E0054.md) | `SecretDenied` | the grant refused the secret |
-| [GIONG-E0600](E0600.md) | `SandboxProofFailed` | the sandbox's self-proof found an open door |
-| [GIONG-E0601](E0601.md) | `SandboxNotConfigured` | there is no sandbox to seal |
+| [GIONG-E0055](E0055.md) | `HandoffRefused` | the hand-over receiver was refused |
+| [GIONG-E0056](E0056.md) | `HandoffFormat` | the hand-over format is not understood |
+| [GIONG-E0057](E0057.md) | `HandoffBroken` | the hand-over broke half way |
+| [GIONG-E0058](E0058.md) | `HandoffState` | a connection's hand-over state is not usable |
 | [GIONG-E0080](E0080.md) | `BudgetFull` | the budget is at its limit |
 | [GIONG-E0081](E0081.md) | `BudgetTooSmall` | a reservation larger than the budget |
+| [GIONG-E0600](E0600.md) | `SandboxProofFailed` | the sandbox's self-proof found an open door |
+| [GIONG-E0601](E0601.md) | `SandboxNotConfigured` | there is no sandbox to seal |
 
 ## macOS
 
