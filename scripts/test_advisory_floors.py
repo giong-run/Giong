@@ -3,6 +3,7 @@
 and RustSec ranges (no network)."""
 import importlib.util
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -50,6 +51,34 @@ class Requirements(unittest.TestCase):
         key = lambda v: floors.key(floors.parse(v))
         self.assertLess(key("1.0.0-alpha.1"), key("1.0.0-alpha.8"))
         self.assertLess(key("1.0.0-alpha.8"), key("1.0.0"))
+
+
+class RaiseFloor(unittest.TestCase):
+    def raised(self, manifest, crate, req, to="0.17.14"):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "Cargo.toml"
+            path.write_text(manifest)
+            done = floors.raise_floor({"manifest": str(path), "crate": crate,
+                                       "req": req, "to": to})
+            return done, path.read_text()
+
+    def test_plain_and_table_forms(self):
+        self.assertEqual(self.raised('ring = "0.17"\n', "ring", "^0.17"),
+                         (True, 'ring = "0.17.14"\n'))
+        self.assertEqual(
+            self.raised('ring = { version = "0.17", default-features = false }\n',
+                        "ring", "^0.17"),
+            (True, 'ring = { version = "0.17.14", default-features = false }\n'))
+
+    def test_renamed_dependency(self):
+        self.assertEqual(
+            self.raised('tokio1 = { package = "tokio", version = "1.13" }\n', "tokio",
+                        "^1.13", "1.53.3"),
+            (True, 'tokio1 = { package = "tokio", version = "1.53.3" }\n'))
+
+    def test_leaves_other_crates_and_unknown_forms_alone(self):
+        text = 'ring-compat = "0.17"\n[dependencies.ring]\nversion = "0.17"\n'
+        self.assertEqual(self.raised(text, "ring", "^0.17"), (False, text))
 
 
 if __name__ == "__main__":

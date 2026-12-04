@@ -7,7 +7,9 @@
   giong-quic (RUSTSEC-2026-0007), `tokio` 1.53.3 for giong-compat's `tokio` feature
   (RUSTSEC-2021-0124, 2023-0001, 2023-0005, 2025-0023, 2026-0386). Cargo.lock is
   unchanged. `scripts/advisory-floors.py` checks every requirement of the published
-  crates against every release it admits, on each dependency change and every day.
+  crates against every release it admits, on each dependency change and every 15
+  minutes; when an advisory applies, the supply-chain workflow repairs the requirement or
+  the lock itself and opens the pull request, so a fix can ship within the hour.
 - **giong-tls**: a test pins that a giong server answers a ClientHello that lists
   X25519MLKEM768 first but carries only an X25519 key share with a HelloRetryRequest for
   X25519MLKEM768, so it cannot be steered to classical key exchange the way

@@ -12,11 +12,19 @@ and pre-releases left out, since cargo does not pick them), and every
 advisory of the RustSec database for that crate that is not withdrawn and not
 a mere notice (unmaintained ones are left to cargo deny).
 
-    python3 scripts/advisory-floors.py [--db DIR] [--offline-index DIR]
+    python3 scripts/advisory-floors.py [--db DIR] [--fix] [--summary FILE]
 
 --db: a checkout of github.com/rustsec/advisory-db (default: the one cargo deny
 fetched under ~/.cargo/advisory-dbs, else a fresh shallow clone in
 target/advisory-db). The releases come from crates.io's sparse index.
+
+--fix: also checks the crates.io packages in Cargo.lock, and repairs what it
+can: a requirement is raised to the floor this script names (in the Cargo.toml
+that states it), and a locked release an advisory marks affected is updated with
+`cargo update -p <crate>@<version>` (to the newest release its requirements
+allow). Then everything is checked again; the exit status is that of the second
+check. --summary writes what was found and fixed as JSON, for the supply-chain
+workflow's pull request (.github/workflows/supply-chain.yml).
 
 An advisory that cannot reach giong (the affected function is never called,
 and the requirement cannot be raised without cost to users) goes in
@@ -155,7 +163,16 @@ def advisories(db: Path, crate: str):
         title = next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")), "")
         versions = data.get("versions", {})
         safe = [requirement(r) for r in versions.get("patched", []) + versions.get("unaffected", [])]
-        yield adv.get("id", md.stem), title, safe
+        yield Advisory(adv.get("id", md.stem), title, safe, str(adv.get("date", "")))
+
+
+class Advisory(tuple):
+    """(id, title, safe ranges, publication date); unpacks as the first three."""
+
+    def __new__(cls, id_, title, safe, date):
+        self = super().__new__(cls, (id_, title, safe))
+        self.date = date
+        return self
 
 
 def index_path(name: str) -> str:
@@ -196,17 +213,16 @@ def allowed():
     return out
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--db")
-    args = ap.parse_args()
-    db = advisory_db(args.db)
+def check(db: Path, lock: bool):
+    """(problems as text, fixes as dicts, pairs checked, crates)."""
     meta = json.loads(subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--no-deps"],
         cwd=ROOT, check=True, capture_output=True, text=True).stdout)
 
     uses = {}  # crate -> list of (package, req)
+    manifests = {}  # package -> its Cargo.toml
     for pkg in meta["packages"]:
+        manifests[pkg["name"]] = pkg["manifest_path"]
         if pkg.get("publish") == []:
             continue
         for dep in pkg["dependencies"]:
@@ -216,6 +232,7 @@ def main() -> int:
             uses.setdefault(dep["name"], set()).add((pkg["name"], dep["req"]))
 
     allow = allowed()
+    fixes = []
     used_allow = set()
     problems = []
     checked = 0
@@ -229,7 +246,8 @@ def main() -> int:
         for pkg, req_text in sorted(uses[crate]):
             req = requirement(req_text)
             admitted = [(s, v) for s, v in cache[crate] if satisfies(v, req)]
-            for adv_id, title, safe in advs:
+            for adv in advs:
+                adv_id, title, safe = adv
                 checked += 1
                 bad = [s for s, v in admitted if not any(satisfies(v, r) for r in safe)]
                 if not bad:
@@ -244,6 +262,11 @@ def main() -> int:
                 last = next(i for i, (s, _) in enumerate(admitted) if s == bad[-1])
                 good = [s for s, v in admitted[last + 1:] if any(satisfies(v, r) for r in safe)]
                 fix = f"raise it to {good[0]}" if good else "no release it admits is fixed"
+                if good:
+                    fixes.append({"kind": "floor", "crate": crate, "package": pkg,
+                                  "manifest": manifests[pkg], "req": req_text,
+                                  "to": good[0], "advisory": adv_id, "title": title,
+                                  "date": adv.date})
                 problems.append(
                     f"{pkg}: {crate} = \"{req_text}\" admits {bad[0]}"
                     f"{' to ' + bad[-1] if len(bad) > 1 else ''}, affected by {adv_id} "
@@ -253,11 +276,100 @@ def main() -> int:
     for crate, adv_id in stale:
         problems.append(f"scripts/advisory-floors.allow: {crate} {adv_id} no longer applies; "
                         "remove the line")
+
+    if lock:
+        # What giong's own builds use. cargo deny reports these too; here they
+        # are found so that they can be updated.
+        locked = tomllib.loads((ROOT / "Cargo.lock").read_text())
+        deny = tomllib.loads((ROOT / "deny.toml").read_text())
+        ignored = {i if isinstance(i, str) else i.get("id")
+                   for i in deny.get("advisories", {}).get("ignore", [])}
+        for p in locked.get("package", []):
+            if "crates.io" not in (p.get("source") or ""):
+                continue
+            for adv in advisories(db, p["name"]):
+                adv_id, title, safe = adv
+                if (p["name"], adv_id) in allow or adv_id in ignored:
+                    continue
+                if not any(satisfies(parse(p["version"]), r) for r in safe):
+                    fixes.append({"kind": "lock", "crate": p["name"], "version": p["version"],
+                                  "advisory": adv_id, "title": title, "date": adv.date})
+                    problems.append(f"Cargo.lock: {p['name']} {p['version']} is affected by "
+                                    f"{adv_id} ({title}); cargo update -p "
+                                    f"{p['name']}@{p['version']}")
+    return problems, fixes, checked, len(uses)
+
+
+def raise_floor(fix) -> bool:
+    """Rewrites `crate = "req"` or `crate = { version = "req", .. }` (or a
+    renamed dependency's `package = "crate"` table) in the manifest."""
+    path = Path(fix["manifest"])
+    text = path.read_text()
+    written = fix["req"].removeprefix("^")
+    req = r'"\^?' + re.escape(written) + '"'
+    name = re.escape(fix["crate"])
+    patterns = [
+        re.compile(r'(?m)^(\s*' + name + r'\s*=\s*)' + req),
+        re.compile(r'(?m)^(\s*' + name + r'\s*=\s*\{[^}\n]*\bversion\s*=\s*)' + req),
+        re.compile(r'(?m)^(\s*[\w-]+\s*=\s*\{[^}\n]*\bpackage\s*=\s*"' + name
+                   + r'"[^}\n]*\bversion\s*=\s*)' + req),
+        re.compile(r'(?m)^(\s*[\w-]+\s*=\s*\{[^}\n]*\bversion\s*=\s*)' + req
+                   + r'(?=[^}\n]*\bpackage\s*=\s*"' + name + '")'),
+    ]
+    for pat in patterns:
+        new, n = pat.subn(lambda m: m.group(1) + '"' + fix["to"] + '"', text)
+        if n:
+            path.write_text(new)
+            return True
+    return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db")
+    ap.add_argument("--fix", action="store_true")
+    ap.add_argument("--summary")
+    args = ap.parse_args()
+    db = advisory_db(args.db)
+
+    problems, fixes, checked, crates = check(db, args.fix)
     print(f"advisory floors: {checked} requirement/advisory pairs checked "
-          f"({len(uses)} crates from crates.io, database {db})")
+          f"({crates} crates from crates.io, database {db})")
     for p in problems:
         print("  " + p)
-    return 1 if problems else 0
+    if not args.fix or not problems:
+        write_summary(args.summary, fixes, [], problems)
+        return 1 if problems else 0
+
+    done = []
+    for fix in fixes:
+        if fix["kind"] == "floor":
+            if raise_floor(fix):
+                done.append(fix)
+            else:
+                print(f"  could not rewrite {fix['crate']} = \"{fix['req']}\" in {fix['manifest']}")
+    for fix in fixes:
+        if fix["kind"] == "lock":
+            r = subprocess.run(["cargo", "update", "--quiet", "-p",
+                                f"{fix['crate']}@{fix['version']}"], cwd=ROOT)
+            if r.returncode == 0:
+                done.append(fix)
+    if any(f["kind"] == "floor" for f in done):
+        # A raised floor can move the lock too.
+        subprocess.run(["cargo", "update", "--quiet", "--workspace"], cwd=ROOT, check=True)
+
+    left, _, _, _ = check(db, True)
+    print(f"after --fix: {len(left)} problem(s) left")
+    for p in left:
+        print("  " + p)
+    write_summary(args.summary, fixes, done, left)
+    return 1 if left else 0
+
+
+def write_summary(path, found, fixed, left):
+    if path:
+        Path(path).write_text(json.dumps({"found": found, "fixed": fixed, "left": left},
+                                         indent=2) + "\n")
 
 
 if __name__ == "__main__":
