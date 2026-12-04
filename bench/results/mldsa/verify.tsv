@@ -1,0 +1,10 @@
+set	verifier	us_median	us_fastest	instructions
+ML-DSA-44	giong	34.5	33.4	501937
+ML-DSA-44	giong (no AVX2)	57.3	56.0	1181537
+ML-DSA-44	aws-lc-rs	23.8	22.9	343388
+ML-DSA-65	giong	54.5	53.4	810470
+ML-DSA-65	giong (no AVX2)	94.2	90.9	1937071
+ML-DSA-65	aws-lc-rs	39.8	38.5	566036
+ML-DSA-87	giong	86.0	83.9	1235821
+ML-DSA-87	giong (no AVX2)	157.8	152.2	3274907
+ML-DSA-87	aws-lc-rs	62.1	61.1	890424

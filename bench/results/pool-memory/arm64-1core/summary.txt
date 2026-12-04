@@ -1,0 +1,21 @@
+endpoint        server         req/s median       min       max   p50 ms   p99 ms
+json            giong-main           190972    189351    193429     0.13     0.26
+json            giong                190990    189991    193313     0.13     0.25
+json            tokio-raw            193121    192231    194346     0.13     0.25
+
+users           giong-main            83131     82762     83251     0.59     0.60
+users           giong                 82832     82627     82894     0.59     0.61
+users           tokio-raw             69242     69072     69520     0.75     0.76
+
+compute?n=25    giong-main             7782      7536      7809     6.41     8.30
+compute?n=25    giong                  7799      7714      7804     6.39     8.25
+compute?n=25    tokio-raw              7825      7820      7837     6.63     6.67
+
+pipelined-json  giong-main          1819798   1796110   1833838        -        -
+pipelined-json  giong               1826735   1812523   1830957        -        -
+pipelined-json  tokio-raw           1813808   1768281   1817294        -        -
+
+memory after load (RSS, MB, median):
+  giong-main       4.1
+  giong            3.6
+  tokio-raw        3.3
