@@ -52,6 +52,40 @@ const UD_CLOSE: u64 = u64::MAX - 2;
 /// counted in flight: the kernel keeps nothing of ours for it (it copies
 /// the timespec when it reads the SQE).
 const UD_LINK: u64 = u64::MAX - 3;
+/// Marks the `user_data` of an operation submitted with a linked timeout
+/// ([`Uring::submit_op_linked`]): `LINKED | generation << 32 | key`.
+///
+/// When a linked timeout fires, the kernel cancels its operation later, in
+/// task work, by `user_data` alone (`io_req_task_link_timeout` in Linux
+/// 6.18). Under `DEFER_TASKRUN` that task work can run after the operation
+/// has completed by itself, its completion was reaped, and its slab key went
+/// to a new operation: with plain keys as `user_data`, the stale cancel hit
+/// the new one, and a receive nobody cancelled failed with `ECANCELED`
+/// (#724). A linked operation's `user_data` is never a plain key and carries
+/// a generation of its own, so such a cancel finds nothing.
+const LINKED: u64 = 1 << 62;
+/// Bits of the generation in a [`LINKED`] `user_data`: bits 32 to 61, so
+/// that it stays clear of [`LINKED`] and of the `UD_*` values (bit 63).
+const LINK_GEN_MASK: u32 = (1 << 30) - 1;
+
+/// The `user_data` of a linked operation (see [`LINKED`]); `generation` is
+/// not zero.
+#[inline]
+fn linked_user_data(key: usize, generation: u32) -> u64 {
+    debug_assert!(key <= u32::MAX as usize && generation & !LINK_GEN_MASK == 0);
+    LINKED | u64::from(generation) << 32 | key as u64
+}
+
+/// The `user_data` the operation in slab slot `key` was submitted with:
+/// `generation` is that of a linked operation, zero for any other.
+#[inline]
+fn op_user_data(key: usize, generation: u32) -> u64 {
+    if generation == 0 {
+        key as u64
+    } else {
+        linked_user_data(key, generation)
+    }
+}
 
 /// Backpressure for multishot receive. Once a stream has this many
 /// completions its reader has not taken yet:
@@ -319,7 +353,10 @@ fn forget(m: &mut Multi, more: &mut MoreWaiters, key: usize, waker: &Waker) -> b
 }
 
 enum OpState {
-    Single(Lifecycle),
+    /// A single-shot operation, and the generation in its `user_data` when
+    /// it was submitted with a linked timeout (zero otherwise; see
+    /// [`LINKED`]).
+    Single(Lifecycle, u32),
     Multi(Multi),
 }
 
@@ -403,6 +440,8 @@ pub(crate) struct Uring {
     link_ts: Box<[uring::Timespec]>,
     /// The slot of `link_ts` the next linked timeout takes.
     link_next: usize,
+    /// The generation of the last linked operation (see [`LINKED`]).
+    link_gen: u32,
     /// [`IoUringFeature::LinkedDeadlines`] is in use.
     link_deadlines: bool,
     /// The kernel can take stream receives as bundles the way giong reads
@@ -698,7 +737,7 @@ impl SingleSlot for OpState {
     type Left = Box<dyn Any>;
     fn lifecycle(&mut self) -> Option<&mut Lifecycle> {
         match self {
-            OpState::Single(lc) => Some(lc),
+            OpState::Single(lc, _) => Some(lc),
             OpState::Multi(_) => None,
         }
     }
@@ -1260,6 +1299,7 @@ impl Uring {
             graveyard: Vec::new(),
             link_ts: Box::new([]),
             link_next: 0,
+            link_gen: 0,
             link_deadlines,
             bundles_supported,
             recv_bundles: false,
@@ -1306,7 +1346,7 @@ impl Uring {
     pub(crate) fn submit_op(&mut self, io: &Io, waker: &Waker) -> usize {
         let key = self
             .ops
-            .insert(OpState::Single(Lifecycle::Waiting(waker.clone())));
+            .insert(OpState::Single(Lifecycle::Waiting(waker.clone()), 0));
         let sqe = sqe_for(io, self.zero_copy_min.is_some());
         self.push(sqe.user_data(key as u64));
         key
@@ -1330,9 +1370,13 @@ impl Uring {
         if self.link_ts.is_empty() {
             self.link_ts = link_slots(self.ring.sq_capacity());
         }
-        let key = self
-            .ops
-            .insert(OpState::Single(Lifecycle::Waiting(waker.clone())));
+        // Never zero, which marks an operation without a linked timeout.
+        self.link_gen = (self.link_gen & LINK_GEN_MASK) % LINK_GEN_MASK + 1;
+        let generation = self.link_gen;
+        let key = self.ops.insert(OpState::Single(
+            Lifecycle::Waiting(waker.clone()),
+            generation,
+        ));
         let slot = self.link_next;
         self.link_next = (slot + 1) % self.link_ts.len();
         self.link_ts[slot] = uring::Timespec {
@@ -1342,7 +1386,7 @@ impl Uring {
         let ts_ptr: *const uring::Timespec = &self.link_ts[slot];
         let sqe = sqe_for(io, self.zero_copy_min.is_some())
             .flags(sqe_flags::IO_LINK)
-            .user_data(key as u64);
+            .user_data(linked_user_data(key, generation));
         let link = Sqe::link_timeout(ts_ptr, uring::TIMEOUT_ABS)
             .flags(sqe_flags::CQE_SKIP_SUCCESS)
             .user_data(UD_LINK);
@@ -1409,11 +1453,15 @@ impl Uring {
         closes_result: bool,
         finish: bool,
     ) {
+        let user_data = match self.ops.get(key) {
+            Some(OpState::Single(_, generation)) => op_user_data(key, *generation),
+            _ => key as u64,
+        };
         match cancel_single(&mut self.ops, key, data, closes_result, &mut self.graveyard) {
             // Left to run to the end (a close): its completion finds the
             // operation ignored and frees it.
             AfterCancel::Cancel if finish => {}
-            AfterCancel::Cancel => self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE)),
+            AfterCancel::Cancel => self.push(Sqe::async_cancel(user_data).user_data(UD_IGNORE)),
             AfterCancel::Close(fd) => self.close_fd(fd),
             AfterCancel::Nothing => {}
         }
@@ -2276,18 +2324,26 @@ impl Uring {
             UD_WAKE => self.wake_armed = false,
             UD_CLOSE => self.pending_closes -= 1,
             key => {
-                let key = key as usize;
+                // A linked operation's: the key is in the low 32 bits.
+                let linked = key & LINKED != 0;
+                let key = if linked {
+                    key as u32 as usize
+                } else {
+                    key as usize
+                };
                 // A descriptor an ignored open produced: nobody will take it.
                 let mut orphan_fd = None;
                 let remove = match self.ops.get_mut(key) {
                     None => false,
-                    Some(OpState::Single(lc)) => {
+                    Some(OpState::Single(lc, generation))
+                        if !linked || op_user_data(key, *generation) == user_data =>
+                    {
                         let remove;
                         (remove, orphan_fd) =
                             Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
                         remove
                     }
-                    Some(OpState::Multi(m)) => {
+                    Some(OpState::Multi(m)) if !linked => {
                         if !more {
                             m.armed = false;
                             if !m.multishot && m.kind == MultiKind::Recv && !m.shared {
@@ -2382,6 +2438,10 @@ impl Uring {
                             false
                         }
                     }
+                    // Not the operation this completion is for (see
+                    // `LINKED`); it never happens, a linked operation's slot
+                    // is freed only by its own completion.
+                    Some(_) => false,
                 };
                 if remove {
                     self.ops.remove(key);
@@ -2883,6 +2943,115 @@ mod tests {
                     };
                     let capacity = d.ring.sq_capacity();
                     assert_eq!(d.link_ts.len(), capacity / 2 + 1);
+                });
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
+    /// A deadline's linked timeout that fires after its operation finished
+    /// by itself cancels nothing else (#724). Under `DEFER_TASKRUN` the
+    /// kernel runs task work in batches (20 in Linux 6.18), and a fired link
+    /// timeout cancels its operation from task work, by `user_data`. Here the
+    /// linked receive completes in the first batch, its slot goes to a new
+    /// receive, and the timeout's task work runs after that: when the slot
+    /// key was the `user_data`, it cancelled the new receive, which then
+    /// failed with `ECANCELED` though nobody cancelled it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_late_link_timeout_cancels_nothing_that_took_its_slot() {
+        use crate::driver::{Driver, Io, Park};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                let linked = crate::runtime::driver_choice()
+                    .io_uring_features
+                    .contains(&crate::IoUringFeature::LinkedDeadlines);
+                if crate::runtime::driver_kind() != crate::DriverKind::IoUring || !linked {
+                    eprintln!("skipped: no io_uring with linked deadlines");
+                    return;
+                }
+                crate::runtime::with_worker(|w| {
+                    let mut driver = w.driver.borrow_mut();
+                    let Driver::Uring(d) = &mut *driver else {
+                        unreachable!()
+                    };
+                    let waker = Waker::noop();
+                    // More receives than an enter runs task work for (20,
+                    // or 40 when it also submits).
+                    const OTHERS: usize = 100;
+                    let (x, x_peer) = UnixStream::pair().unwrap();
+                    let (y, _y_peer) = UnixStream::pair().unwrap();
+                    let others: Vec<_> = (0..OTHERS).map(|_| UnixStream::pair().unwrap()).collect();
+                    // Boxed: the kernel may write to them until each receive
+                    // has completed (the last goes to the graveyard below).
+                    let mut bufs: Vec<Box<[u8; 16]>> =
+                        (0..OTHERS + 2).map(|_| Box::new([0; 16])).collect();
+                    let recv = |fd: &UnixStream, buf: &mut [u8; 16]| Io::Recv {
+                        fd: fd.as_raw_fd(),
+                        buf: buf.as_mut_ptr(),
+                        len: 16,
+                    };
+                    // The deadline: 20 ms from now, CLOCK_MONOTONIC.
+                    let mut now = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: a valid timespec to fill.
+                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+                    let ns = now.tv_nsec as u64 + 20_000_000;
+                    let deadline = (
+                        now.tv_sec as u64 + ns / 1_000_000_000,
+                        (ns % 1_000_000_000) as u32,
+                    );
+                    let linked = d.submit_op_linked(&recv(&x, &mut bufs[0]), waker, deadline);
+                    let keys: Vec<usize> = others
+                        .iter()
+                        .zip(bufs[2..].iter_mut())
+                        .map(|((a, _), buf)| d.submit_op(&recv(a, buf), waker))
+                        .collect();
+                    d.submit_queued();
+                    // The linked receive's data first, then the others'; the
+                    // deadline passes before any task work runs.
+                    (&x_peer).write_all(b"a").unwrap();
+                    for (_, b) in &others {
+                        (&*b).write_all(b"b").unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                    // One batch of task work: the linked receive is in it.
+                    d.park(Park::Poll);
+                    match d.poll_op(linked, waker, &mut None) {
+                        Poll::Ready((res, _)) => assert_eq!(res, 1),
+                        Poll::Pending => panic!("the linked receive did not complete first"),
+                    }
+                    // Its slot goes to a receive nobody cancels (no data).
+                    let reused = d.submit_op(&recv(&y, &mut bufs[1]), waker);
+                    assert_eq!(reused, linked, "the slab reuses the slot freed last");
+                    d.submit_queued();
+                    // The rest of the task work, the timeout's included.
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(2));
+                        d.park(Park::Poll);
+                    }
+                    if let Poll::Ready((res, _)) = d.poll_op(reused, waker, &mut None) {
+                        panic!("a receive nobody cancelled completed with {res}");
+                    }
+                    for key in keys {
+                        match d.poll_op(key, waker, &mut None) {
+                            Poll::Ready((res, _)) => assert_eq!(res, 1),
+                            Poll::Pending => panic!("a receive with data did not complete"),
+                        }
+                    }
+                    let buf = bufs.swap_remove(1);
+                    d.cancel_op(reused, Some(buf as Box<dyn Any>), false, false);
+                    drop(y);
                 });
             });
         match run {
