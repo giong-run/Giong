@@ -661,22 +661,34 @@ mod tests {
         assert!(X25519MLKEM768.ffdhe_group().is_none());
     }
 
-    /// giong-tls and giong-quic keep identical copies of these files.
+    /// giong-tls and giong-quic keep identical copies of every file of
+    /// src/pq, and neither has a file the other lacks.
     #[test]
     fn the_copies_in_giong_tls_and_giong_quic_are_the_same() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        for file in ["mod.rs", "mlkem.rs", "sha3.rs"] {
-            let copies: Vec<String> = ["giong-tls", "giong-quic"]
-                .iter()
-                .filter_map(|c| {
-                    std::fs::read_to_string(root.join(c).join("src/pq").join(file)).ok()
+        let files = |c: &str| -> Option<Vec<(String, String)>> {
+            let dir = root.join(c).join("src/pq");
+            let mut files = std::fs::read_dir(&dir)
+                .ok()?
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, std::fs::read_to_string(&path).unwrap())
                 })
-                .collect();
-            if copies.len() < 2 {
-                return; // a published crate, or a test binary run without the source tree
-            }
+                .collect::<Vec<_>>();
+            files.sort();
+            Some(files)
+        };
+        let (Some(tls), Some(quic)) = (files("giong-tls"), files("giong-quic")) else {
+            return; // a published crate, or a test binary run without the source tree
+        };
+        let names =
+            |files: &[(String, String)]| files.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&tls), names(&quic), "src/pq holds different files");
+        assert!(tls.iter().any(|f| f.0 == "mldsa.rs"));
+        for ((file, a), (_, b)) in tls.iter().zip(&quic) {
             assert!(
-                copies[0] == copies[1],
+                a == b,
                 "src/pq/{file} differs between giong-tls and giong-quic"
             );
         }
