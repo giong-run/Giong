@@ -294,8 +294,13 @@ fn ping_flood_from_a_client_that_does_not_read() {
 fn settings_entries_times_open_streams() {
     let target = Target::start(Server::new());
     let mut c = Conn::open(target.connect(), &[]);
+    // The acknowledgement goes first, on its own: building the 49 MB below
+    // can outlast the server's 10 s deadline for it in a slow build
+    // (ThreadSanitizer).
     let mut out = Vec::new();
     settings_ack(&mut out);
+    c.send(&out);
+    let mut out = Vec::new();
     for _ in 0..100 {
         let id = c.new_stream();
         headers(&mut out, id, &request("POST", "/echo"), false);
@@ -524,15 +529,25 @@ fn thousands_of_cookie_crumbs() {
         first = false;
     }
     let mark = target.meter.start();
-    let _ = c.flood(&out);
-    // The request is refused: 431, its stream reset, or the connection ended.
-    let frames = c.frames_until(|frames| {
-        frames
-            .iter()
-            .any(|f| matches!(f.kind, HEADERS | RST_STREAM | GOAWAY))
-    });
+    // The request is refused: 431, its stream reset, or the connection
+    // ended (which the flood itself may already have seen).
+    let ended = c.flood(&out);
+    let frames = match ended {
+        Some(_) => Vec::new(),
+        None => c.frames_until(|frames| {
+            frames
+                .iter()
+                .any(|f| matches!(f.kind, HEADERS | RST_STREAM | GOAWAY))
+        }),
+    };
     assert_eq!(target.started(), 0, "a handler saw 14,000 cookies");
-    assert!(!frames.is_empty(), "no answer at all");
+    // A server that closes while the flood is still arriving resets the
+    // connection, and a reset can discard its GOAWAY before the client
+    // reads it: a closed connection is an answer too.
+    assert!(
+        ended.is_some() || !frames.is_empty() || !matches!(c.end(WAIT), End::Open),
+        "no answer at all"
+    );
     target.meter.heap_within(&mark, MIB, "cookie crumbs");
     target.meter.cpu_within(&mark, 100 * MS, "cookie crumbs");
 }

@@ -9,7 +9,7 @@
 //! on whichever QUIC engine `GIONG_QUIC_ENGINE` picks.
 
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -462,7 +462,7 @@ fn control_stream_frames_out_of_place() {
 
 /// The slow reader of large responses over HTTP/3 (giong's #231 of
 /// November 2026: one connection made the server hold 959 MiB): stream
-/// windows of one byte, a hundred 1 MB responses asked for.
+/// windows of 64 bytes, a hundred 1 MB responses asked for.
 #[test]
 fn slow_read_of_large_responses() {
     let target = H3Target::start(Server::new());
@@ -470,25 +470,40 @@ fn slow_read_of_large_responses() {
     // Room for the server's control stream (its SETTINGS) and little more.
     transport.stream_receive_window(64u32.into());
     let mark = target.meter.start();
+    let seen = target.seen.clone();
+    let held_started = Arc::new(AtomicUsize::new(0));
+    let held = held_started.clone();
     target.attack(transport, |conn| async move {
         let _control = control(&conn).await;
         let request = headers_frame("GET", "/bytes?n=1000000");
-        let mut held = Vec::new();
+        let mut streams = Vec::new();
         for _ in 0..100 {
             let (mut send, recv) = conn.open_bi().await.unwrap();
             send.write_all(&request).await.unwrap();
             send.finish().unwrap();
-            held.push((send, recv));
+            streams.push((send, recv));
+        }
+        // Held for two seconds once the server serves them, however slow
+        // the machine is to get there.
+        let until = tokio::time::Instant::now() + Duration::from_secs(30);
+        while seen.started.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        drop(held);
+        held.store(seen.started.load(Ordering::SeqCst), Ordering::SeqCst);
+        drop(streams);
     });
     target.wait_handlers();
-    // Handlers beyond the budget wait for room, and are dropped when the
-    // client goes: some never start.
-    assert!(target.started() >= 16, "{} handlers", target.started());
-    // 100 MB asked for; the connection's budget for unsent responses is
-    // 16 MiB.
+    // While the client takes nothing, handlers beyond the connection's
+    // budget for unsent responses (1 MiB by default) wait for room: a few
+    // run, not a hundred. Once the client goes, waiting handlers are woken
+    // and dropped; how many start on the way depends on timing.
+    let held = held_started.load(Ordering::SeqCst);
+    assert!(
+        (1..50).contains(&held),
+        "{held} handlers ran while the client read nothing"
+    );
+    // 100 MB asked for.
     target
         .meter
         .heap_within(&mark, 24 * MIB, "h3 slow read of large responses");
