@@ -58,6 +58,8 @@ fn child() {
         "audit" => case_audit(),
         "unsandboxed" => case_unsandboxed(),
         "require" => case_require(),
+        #[cfg(feature = "unstable-grants")]
+        "manifest" => case_manifest(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -359,4 +361,123 @@ fn sealing_without_a_sandbox_is_a_coded_error() {
 #[test]
 fn sealing_a_required_sandbox_needs_every_layer() {
     run_case("require", &[]);
+}
+
+/// An effect manifest: outside its directories nothing by path (as
+/// `FileAccess::None`), a directory read only, one read and write, and one
+/// TCP port to listen on and connect to. Where Landlock covers every thread,
+/// the seal keeps each to what the manifest says, inline, on the rings and
+/// by system call; elsewhere the sandbox keeps `FileAccess::None` for the
+/// directories too.
+#[cfg(feature = "unstable-grants")]
+fn case_manifest() {
+    use giong::grant::{Access, Grant};
+    let base = std::env::temp_dir().join(format!("giong-manifest-{}", std::process::id()));
+    let (ro, rw) = (base.join("ro"), base.join("rw"));
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::create_dir_all(&rw).unwrap();
+    std::fs::write(ro.join("data.txt"), b"seed").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let manifest = Grant::builder("service")
+        .files(&ro, Access::ReadOnly)
+        .files(&rw, Access::ReadWrite)
+        .listen(&format!("127.0.0.1:{port}"))
+        .connect(&format!("127.0.0.1:{port}"))
+        .build()
+        .unwrap();
+    let (ro2, rw2) = (ro.clone(), rw.clone());
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .effects(manifest)
+        .block_on(async move {
+            let (ro, rw) = (ro2, rw2);
+            // Before the seal, giong's own check follows the manifest.
+            let before = giong::fs::read(ro.join("data.txt")).await;
+            let report = giong::sandbox::seal().await.unwrap();
+            assert_eq!(report.files, FileAccess::None, "{report:?}");
+            let landlock = state(&report, Layer::Landlock) == LayerState::Applied;
+            let proof = report.layer(Layer::SelfProof).unwrap();
+            if expect_complete() {
+                assert!(landlock, "{report:?}");
+            }
+            if !landlock {
+                // The sandbox keeps FileAccess::None for the directories,
+                // and nothing keeps the ports: the proof says so.
+                eprintln!("note: no Landlock domain on this kernel: {report:?}");
+                let e = std::fs::write(rw.join("std.txt"), b"x").unwrap_err();
+                assert!(refused(&e), "{e}");
+                assert_eq!(proof.state, LayerState::Unavailable, "{report:?}");
+                assert!(
+                    proof
+                        .detail
+                        .contains("a TCP port the manifest does not list"),
+                    "{report:?}"
+                );
+                return;
+            }
+            assert_eq!(before.unwrap(), b"seed");
+            assert_eq!(proof.state, LayerState::Applied, "{report:?}");
+            let landlock_line = &report.layer(Layer::Landlock).unwrap().detail;
+            assert!(landlock_line.contains("effect manifest"), "{report:?}");
+
+            // The read-only directory: reading, by system call and by giong.
+            assert_eq!(std::fs::read(ro.join("data.txt")).unwrap(), b"seed");
+            assert_eq!(giong::fs::read(ro.join("data.txt")).await.unwrap(), b"seed");
+            let e = std::fs::OpenOptions::new()
+                .write(true)
+                .open(ro.join("data.txt"))
+                .unwrap_err();
+            assert!(refused(&e), "{e}");
+            let e = giong::fs::write(ro.join("new.txt"), &b"x"[..])
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+
+            // The read-write directory: everything by path.
+            std::fs::write(rw.join("std.txt"), b"std").unwrap();
+            giong::fs::write(rw.join("giong.txt"), &b"giong"[..])
+                .await
+                .unwrap();
+            assert_eq!(giong::fs::read(rw.join("std.txt")).await.unwrap(), b"std");
+            std::fs::rename(rw.join("std.txt"), rw.join("moved.txt")).unwrap();
+            std::fs::remove_file(rw.join("moved.txt")).unwrap();
+            std::fs::remove_file(rw.join("giong.txt")).unwrap();
+
+            // Outside them: nothing (but /proc/self).
+            let e = std::fs::read("/proc/version").unwrap_err();
+            assert!(refused(&e), "{e}");
+            let e = std::fs::write(base_of(&rw).join("beside.txt"), b"x").unwrap_err();
+            assert!(refused(&e), "{e}");
+
+            // The listed port, and no other.
+            let listener = giong::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let client = giong::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let server = listener.accept().await.unwrap();
+            round_trip(&client, &server).await;
+            let other = if port == 65535 { port - 1 } else { port + 1 };
+            let e = std::net::TcpListener::bind(("127.0.0.1", other)).unwrap_err();
+            assert!(refused(&e), "{e}");
+            let e = std::net::TcpStream::connect(("127.0.0.1", other)).unwrap_err();
+            assert!(refused(&e), "{e}");
+
+            exec_is_refused();
+        })
+        .unwrap();
+}
+
+#[cfg(feature = "unstable-grants")]
+fn base_of(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.parent().unwrap().to_path_buf()
+}
+
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn sealing_an_effect_manifest_keeps_each_directory_and_port_to_its_rule() {
+    run_case("manifest", &[]);
 }

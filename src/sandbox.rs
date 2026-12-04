@@ -108,6 +108,8 @@ use std::sync::Mutex;
 
 use crate::error::{Code, Error};
 
+#[cfg(feature = "unstable-grants")]
+pub(crate) mod effects;
 #[cfg(target_os = "linux")]
 mod landlock;
 #[cfg(target_os = "linux")]
@@ -546,10 +548,10 @@ async fn prove(sandbox: &Sandbox) -> LayerReport {
     {
         let mut attempts = seal::try_calls(sandbox);
         let handle = crate::runtime::handle();
-        let files = sandbox.files;
+        let forbidden = seal::forbidden_dev_null(sandbox);
         for worker in 0..handle.workers() {
             let ring = handle.spawn_on(worker, move || async move {
-                seal::try_ring(files)
+                seal::try_ring(forbidden)
                     .await
                     .into_iter()
                     .map(|a| (a.what, a.result))
@@ -752,6 +754,30 @@ pub(crate) fn check(need: Need, what: &'static str, path: &CStr) -> io::Result<(
         crate::runtime::try_with_worker(|w| w.sandbox().map(|s| s.sandbox)).flatten()
     else {
         return Ok(());
+    };
+    #[cfg(feature = "unstable-grants")]
+    let sandbox = match effects::get() {
+        Some(e) => {
+            let access = match need {
+                Need::Read => crate::grant::Access::ReadOnly,
+                Need::Write => crate::grant::Access::ReadWrite,
+            };
+            #[cfg(unix)]
+            let p = {
+                use std::os::unix::ffi::OsStrExt;
+                std::path::Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()))
+            };
+            #[cfg(not(unix))]
+            let p = std::path::PathBuf::from(path.to_string_lossy().into_owned());
+            if e.grant.dir_allows(p.as_ref(), access) {
+                return Ok(());
+            }
+            Sandbox {
+                files: e.baseline,
+                ..sandbox
+            }
+        }
+        None => sandbox,
     };
     if need.allowed_by(sandbox.files) {
         return Ok(());
@@ -1014,7 +1040,7 @@ pub(crate) fn finish(
     }
     let report = Report {
         mode: sandbox.mode,
-        files: sandbox.files,
+        files: baseline(sandbox),
         layers,
         network: sandbox.network,
         advisories: Vec::new(),
@@ -1061,6 +1087,17 @@ fn say_missing_once(missing: &[&LayerReport]) {
          tells what each worker got)",
         list.join("; ")
     );
+}
+
+/// What the sandbox allows outside the effect manifest's directories: its
+/// own [`FileAccess`], before [`effects`] widened it for the
+/// start-up layers.
+pub(crate) fn baseline(sandbox: &Sandbox) -> FileAccess {
+    #[cfg(feature = "unstable-grants")]
+    if let Some(e) = effects::get() {
+        return e.baseline;
+    }
+    sandbox.files
 }
 
 /// The error of a [`Mode::Require`] sandbox missing `missing`.

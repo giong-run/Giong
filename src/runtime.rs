@@ -1705,6 +1705,8 @@ pub struct Builder {
     recv_bundles: bool,
     by_cpu_time: bool,
     sandbox: Option<crate::sandbox::Sandbox>,
+    #[cfg(feature = "unstable-grants")]
+    effects: Option<crate::grant::Grant>,
     #[cfg(feature = "unstable-record")]
     record: Option<RecordChoice>,
     /// Makes this worker panic before it reports that it started. A field
@@ -1744,6 +1746,8 @@ impl Builder {
             recv_bundles: false,
             by_cpu_time: false,
             sandbox: None,
+            #[cfg(feature = "unstable-grants")]
+            effects: None,
             #[cfg(feature = "unstable-record")]
             record: None,
             #[cfg(test)]
@@ -2096,6 +2100,77 @@ impl Builder {
         self
     }
 
+    /// Gives the process an effect manifest: `grant` names what the service
+    /// may touch (directories and what it may do in them, the ports it may
+    /// listen on and connect to), and [`sandbox::seal`](crate::sandbox::seal)
+    /// turns it into kernel rules for every thread. Landlock refuses
+    /// operations beneath any other path, and binding or connecting TCP
+    /// sockets to any other port. Before the seal, giong checks its own
+    /// operations by path against it. `unstable-grants`: not part of the 1.x
+    /// API until it is stabilised.
+    ///
+    /// The runtime needs a [`sandbox`](Self::sandbox): its
+    /// [`FileAccess`](crate::sandbox::FileAccess) is what stays allowed
+    /// outside the manifest's directories (`FileAccess::ReadOnly` with
+    /// `files("/srv/data", Access::ReadWrite)` reads anywhere and writes only
+    /// beneath `/srv/data`). One manifest per process, as the seal covers
+    /// the whole process. A rule with any port (`"host:*"`) leaves that
+    /// direction's ports to giong's own check, since Landlock matches ports
+    /// one by one. `run` rules stay giong's check: the seal refuses every
+    /// `execve`.
+    ///
+    /// ```no_run
+    /// use giong::grant::{Access, Grant};
+    /// use giong::sandbox::{FileAccess, Sandbox};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let manifest = Grant::builder("service")
+    ///     .files("/srv/data", Access::ReadWrite)
+    ///     .listen("0.0.0.0:8080")
+    ///     .connect("db.internal:5432")
+    ///     .build()?;
+    /// giong::Builder::new()
+    ///     .sandbox(Sandbox::require().files(FileAccess::ReadOnly))
+    ///     .effects(manifest)
+    ///     .block_on(async {
+    ///         // Bind listeners, open pools, then:
+    ///         giong::sandbox::seal().await?;
+    ///         Ok::<(), std::io::Error>(())
+    ///     })??;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "unstable-grants")]
+    pub fn effects(mut self, grant: crate::grant::Grant) -> Self {
+        self.effects = Some(grant);
+        self
+    }
+
+    /// The sandbox, from the builder or the environment, with the effect
+    /// manifest recorded and its directories let through the start-up
+    /// layers.
+    fn sandbox_with_effects(&self) -> io::Result<Option<crate::sandbox::Sandbox>> {
+        #[allow(unused_mut)]
+        let mut sandbox = match self.sandbox {
+            Some(s) => Some(s),
+            None => crate::sandbox::from_env()?,
+        };
+        #[cfg(feature = "unstable-grants")]
+        if let Some(grant) = &self.effects {
+            let Some(s) = sandbox.as_mut() else {
+                return Err(crate::error::Error::new(
+                    crate::error::Code::SandboxNotConfigured,
+                    "Builder::effects was given without a sandbox: the manifest is enforced by \
+                     the sandbox's layers",
+                    "give the runtime a sandbox too: Builder::sandbox(Sandbox::require()...)",
+                )
+                .into());
+            };
+            crate::sandbox::effects::install(grant, s)?;
+        }
+        Ok(sandbox)
+    }
+
     /// The lane settings, with the defaults filled in.
     /// Records what each worker sees into `dir`, one file per worker
     /// (`worker-<index>.giongrec`), for [`replay`](Self::replay): see
@@ -2219,10 +2294,7 @@ impl Builder {
             shutdown_grace: self.shutdown_grace,
             precise_timers: self.precise_timers,
             recv_bundles: self.recv_bundles,
-            sandbox: match self.sandbox {
-                Some(s) => Some(s),
-                None => crate::sandbox::from_env()?,
-            },
+            sandbox: self.sandbox_with_effects()?,
             #[cfg(feature = "unstable-record")]
             record,
         })

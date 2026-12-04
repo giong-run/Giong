@@ -308,6 +308,76 @@ impl Grant {
     }
 }
 
+/// What the kernel layers of [`sandbox::seal`](crate::sandbox::seal) can
+/// enforce of a grant used as the process's effect manifest
+/// ([`Builder::effects`](crate::Builder::effects)).
+#[cfg(target_os = "linux")]
+pub(crate) struct KernelRules {
+    /// Each granted directory (opened `O_PATH`) and what it allows.
+    pub(crate) dirs: Vec<(Arc<std::os::fd::OwnedFd>, Access, PathBuf)>,
+    /// The TCP ports listening may bind, or `None` when a rule allows any.
+    pub(crate) bind_ports: Option<Vec<u16>>,
+    /// The TCP ports connecting may reach, or `None` when a rule allows any
+    /// (Landlock matches a port, not "every port").
+    pub(crate) connect_ports: Option<Vec<u16>>,
+}
+
+impl Grant {
+    /// The rules the kernel can enforce at the seal.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kernel_rules(&self) -> KernelRules {
+        fn ports(list: impl Iterator<Item = Option<u16>>) -> Option<Vec<u16>> {
+            let mut out = Vec::new();
+            for p in list {
+                out.push(p?);
+            }
+            out.sort_unstable();
+            out.dedup();
+            Some(out)
+        }
+        let r = &self.rules;
+        KernelRules {
+            dirs: r
+                .files
+                .iter()
+                .map(|f| (f.fd.clone(), f.access, f.dir.clone()))
+                .collect(),
+            bind_ports: ports(r.listen.iter().map(|l| l.port)),
+            connect_ports: ports(
+                r.hosts
+                    .iter()
+                    .map(|h| h.port)
+                    .chain(r.nets.iter().map(|n| n.port))
+                    .chain(r.secrets.iter().flat_map(|s| s.to.iter().map(|h| h.port))),
+            ),
+        }
+    }
+
+    /// The widest access any directory of the grant allows.
+    pub(crate) fn widest_files(&self) -> Option<Access> {
+        self.rules.files.iter().map(|f| f.access).max()
+    }
+
+    /// `path` (made absolute against the current directory, `.` and `..`
+    /// removed by their names) is a granted directory or beneath one that
+    /// allows `access`. A lexical check, for giong's own refusals before the
+    /// seal; the kernel checks the real path after it.
+    pub(crate) fn dir_allows(&self, path: &Path, access: Access) -> bool {
+        let Ok(path) = normalize(path) else {
+            return false;
+        };
+        self.rules
+            .files
+            .iter()
+            .any(|f| f.access >= access && path.starts_with(&f.dir))
+    }
+
+    /// The same grant: built once, cloned since.
+    pub(crate) fn same(&self, other: &Grant) -> bool {
+        Arc::ptr_eq(&self.rules, &other.rules)
+    }
+}
+
 /// What a grant decided so far: see [`Grant::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]

@@ -31,9 +31,12 @@ const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
 
 const CREATE_RULESET_VERSION: u32 = 1;
 const RULE_PATH_BENEATH: u32 = 1;
+const RULE_NET_PORT: u32 = 2;
 const RESTRICT_SELF_TSYNC: u32 = 1 << 3;
 const RESTRICT_SELF_NO_NEW_PRIVS: u32 = 1 << 4;
 
+#[cfg(feature = "unstable-grants")]
+const FS_EXECUTE: u64 = 1 << 0;
 const FS_READ_FILE: u64 = 1 << 2;
 const FS_READ_DIR: u64 = 1 << 3;
 const FS_REFER: u64 = 1 << 13;
@@ -61,6 +64,23 @@ struct RulesetAttr {
 struct PathBeneath {
     allowed_access: u64,
     parent_fd: i32,
+}
+
+/// `struct landlock_net_port_attr` (packed in the kernel's header).
+#[repr(C, packed)]
+struct NetPort {
+    allowed_access: u64,
+    port: u64,
+}
+
+/// The effect manifest's rules for one ruleset: rights beneath each of its
+/// directories, and the TCP ports binding and connecting may use (`None`:
+/// that right is not handled).
+#[derive(Default)]
+pub(crate) struct Manifest<'a> {
+    pub(crate) dirs: Vec<(&'a OwnedFd, u64)>,
+    pub(crate) bind: Option<&'a [u16]>,
+    pub(crate) connect: Option<&'a [u16]>,
 }
 
 /// The Landlock ABI of the running kernel, or the error that says there is
@@ -146,10 +166,53 @@ pub(crate) fn plan(abi: u32, files: FileAccess, network: Network) -> Plan {
     }
 }
 
+/// The manifest's part of the ruleset of `plan` on ABI `abi`: each
+/// directory gets what its rule allows (reading, or every right but
+/// executing), when the ruleset handles files at all; the ports, when the
+/// sandbox allows sockets and the ABI has TCP rights. Widens `plan`'s
+/// handled network rights to the ports it lists.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn manifest<'a>(
+    abi: u32,
+    plan: &mut Plan,
+    network: Network,
+    rules: &'a crate::grant::KernelRules,
+) -> Manifest<'a> {
+    let mut m = Manifest::default();
+    if plan.handled_fs != 0 {
+        for (fd, access, _) in &rules.dirs {
+            let rights = match access {
+                crate::grant::Access::ReadOnly => FS_READ_FILE | FS_READ_DIR,
+                _ => fs_rights(abi) & !FS_EXECUTE,
+            } & plan.handled_fs;
+            if rights & !plan.root != 0 {
+                m.dirs.push((&**fd, rights));
+            }
+        }
+    }
+    if network == Network::Connect && abi >= 4 {
+        if let Some(p) = &rules.bind_ports {
+            plan.handled_net |= NET_BIND_TCP;
+            m.bind = Some(p);
+        }
+        if let Some(p) = &rules.connect_ports {
+            plan.handled_net |= NET_CONNECT_TCP;
+            m.connect = Some(p);
+        }
+    }
+    m
+}
+
 /// How applying went.
 pub(crate) enum Outcome {
     /// Applied to every thread; whether file rules are part of it.
-    Applied { abi: u32, files: bool, net: bool },
+    Applied {
+        abi: u32,
+        files: bool,
+        net: bool,
+        /// How many of the manifest's directories and ports are rules.
+        manifest: usize,
+    },
     /// Nothing to restrict for this sandbox.
     NotNeeded,
     /// The kernel cannot: why.
@@ -158,7 +221,11 @@ pub(crate) enum Outcome {
 
 /// Builds the ruleset for `files` and `network` and applies it to every
 /// thread of the process.
-pub(crate) fn apply(files: FileAccess, network: Network) -> Outcome {
+pub(crate) fn apply(
+    files: FileAccess,
+    network: Network,
+    #[cfg(feature = "unstable-grants")] rules: Option<&crate::grant::KernelRules>,
+) -> Outcome {
     let abi = match abi() {
         Ok(abi) => abi,
         Err(libc::ENOSYS) => {
@@ -171,7 +238,14 @@ pub(crate) fn apply(files: FileAccess, network: Network) -> Outcome {
         }
         Err(e) => return Outcome::Unavailable(format!("the kernel said error {e}")),
     };
-    let plan = plan(abi, files, network);
+    #[allow(unused_mut)]
+    let mut plan = plan(abi, files, network);
+    #[allow(unused_mut)]
+    let mut extra = Manifest::default();
+    #[cfg(feature = "unstable-grants")]
+    if let Some(rules) = rules {
+        extra = manifest(abi, &mut plan, network, rules);
+    }
     if plan.handled_fs == 0 && plan.handled_net == 0 {
         return Outcome::NotNeeded;
     }
@@ -181,17 +255,20 @@ pub(crate) fn apply(files: FileAccess, network: Network) -> Outcome {
              (LANDLOCK_RESTRICT_SELF_TSYNC, ABI {TSYNC_ABI})"
         ));
     }
-    match build_and_restrict(abi, &plan) {
+    match build_and_restrict(abi, &plan, &extra) {
         Ok(()) => Outcome::Applied {
             abi,
             files: plan.handled_fs != 0,
             net: plan.handled_net != 0,
+            manifest: extra.dirs.len()
+                + extra.bind.map_or(0, <[u16]>::len)
+                + extra.connect.map_or(0, <[u16]>::len),
         },
         Err(e) => Outcome::Unavailable(format!("applying the ruleset failed: {e}")),
     }
 }
 
-fn build_and_restrict(abi: u32, plan: &Plan) -> io::Result<()> {
+fn build_and_restrict(abi: u32, plan: &Plan, extra: &Manifest<'_>) -> io::Result<()> {
     let attr = RulesetAttr {
         handled_access_fs: plan.handled_fs,
         handled_access_net: plan.handled_net,
@@ -217,6 +294,14 @@ fn build_and_restrict(abi: u32, plan: &Plan) -> io::Result<()> {
     if plan.proc_self != 0 && plan.handled_fs != 0 {
         // A process without /proc mounted simply goes without.
         let _ = add_beneath(&ruleset, c"/proc/self", plan.proc_self);
+    }
+    for (dir, rights) in &extra.dirs {
+        add_rule_beneath(&ruleset, dir, *rights)?;
+    }
+    for (ports, right) in [(extra.bind, NET_BIND_TCP), (extra.connect, NET_CONNECT_TCP)] {
+        for &port in ports.unwrap_or_default() {
+            add_port(&ruleset, port, right)?;
+        }
     }
     let mut flags = RESTRICT_SELF_TSYNC;
     if abi >= 11 {
@@ -244,6 +329,11 @@ fn add_beneath(ruleset: &OwnedFd, path: &CStr, access: u64) -> io::Result<()> {
     }
     // SAFETY: the descriptor is new and ours.
     let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    add_rule_beneath(ruleset, &dir, access)
+}
+
+/// Allows `access` beneath the open directory `dir`.
+fn add_rule_beneath(ruleset: &OwnedFd, dir: &OwnedFd, access: u64) -> io::Result<()> {
     let attr = PathBeneath {
         allowed_access: access,
         parent_fd: dir.as_raw_fd(),
@@ -255,6 +345,28 @@ fn add_beneath(ruleset: &OwnedFd, path: &CStr, access: u64) -> io::Result<()> {
             ruleset.as_raw_fd(),
             RULE_PATH_BENEATH,
             &attr as *const PathBeneath,
+            0u32,
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Allows `access` (binding or connecting TCP) on `port`.
+fn add_port(ruleset: &OwnedFd, port: u16, access: u64) -> io::Result<()> {
+    let attr = NetPort {
+        allowed_access: access,
+        port: u64::from(port),
+    };
+    // SAFETY: `attr` is a valid rule of the type passed, alive for the call.
+    let r = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset.as_raw_fd(),
+            RULE_NET_PORT,
+            &attr as *const NetPort,
             0u32,
         )
     };
@@ -299,5 +411,66 @@ mod tests {
     fn the_rule_struct_is_packed_like_the_kernels() {
         assert_eq!(std::mem::size_of::<PathBeneath>(), 12);
         assert_eq!(std::mem::size_of::<RulesetAttr>(), 24);
+        assert_eq!(std::mem::size_of::<NetPort>(), 16);
+    }
+
+    #[cfg(feature = "unstable-grants")]
+    #[test]
+    fn a_manifest_adds_its_directories_and_listed_ports() {
+        use crate::grant::{Access, Grant};
+        let base = std::env::temp_dir().join(format!("giong-landlock-plan-{}", std::process::id()));
+        let (ro, rw) = (base.join("ro"), base.join("rw"));
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::create_dir_all(&rw).unwrap();
+        let grant = Grant::builder("t")
+            .files(&ro, Access::ReadOnly)
+            .files(&rw, Access::ReadWrite)
+            .listen("0.0.0.0:8080")
+            .connect("db.internal:5432")
+            .connect("10.0.0.7:443")
+            .build()
+            .unwrap();
+        let rules = grant.kernel_rules();
+
+        // Nothing outside: both directories are rules; every right but
+        // executing beneath the read-write one.
+        let mut p = plan(8, FileAccess::None, Network::Connect);
+        let m = manifest(8, &mut p, Network::Connect, &rules);
+        let rights: Vec<u64> = m.dirs.iter().map(|d| d.1).collect();
+        assert_eq!(
+            rights,
+            [FS_READ_FILE | FS_READ_DIR, fs_rights(8) & !FS_EXECUTE]
+        );
+        assert_eq!(m.bind, Some(&[8080][..]));
+        assert_eq!(m.connect, Some(&[443, 5432][..]));
+        assert_eq!(p.handled_net, NET_BIND_TCP | NET_CONNECT_TCP);
+
+        // Reading everywhere: the read-only directory adds nothing.
+        let mut p = plan(8, FileAccess::ReadOnly, Network::Connect);
+        assert_eq!(manifest(8, &mut p, Network::Connect, &rules).dirs.len(), 1);
+
+        // Every file operation: Landlock handles no file right to grant.
+        let mut p = plan(8, FileAccess::ReadWrite, Network::Connect);
+        assert!(manifest(8, &mut p, Network::Connect, &rules)
+            .dirs
+            .is_empty());
+
+        // No new socket at all: the ports stay refused whole.
+        let mut p = plan(8, FileAccess::None, Network::None);
+        let m = manifest(8, &mut p, Network::None, &rules);
+        assert_eq!((m.bind, m.connect), (None, None));
+
+        // A rule with any port leaves that direction to giong's check.
+        let any = Grant::builder("t")
+            .connect("api.example.com:*")
+            .build()
+            .unwrap();
+        let rules = any.kernel_rules();
+        let mut p = plan(8, FileAccess::None, Network::Connect);
+        let m = manifest(8, &mut p, Network::Connect, &rules);
+        assert_eq!(m.connect, None);
+        assert_eq!(m.bind, Some(&[][..]));
+        assert_eq!(p.handled_net, NET_BIND_TCP);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
