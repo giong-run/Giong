@@ -392,6 +392,7 @@ unsafe fn run_blocking(io: Io) -> i32 {
         }
         Io::OpenBeneath { dir, path, how } => retry(|| sys::open_beneath(dir, path, &*how)),
         // Only a ring is probed (sandbox::seal).
+        #[cfg(target_os = "linux")]
         Io::Probe { .. } => -libc::ENOSYS,
         // A close is never retried: after EINTR the descriptor is gone.
         Io::Close { fd } => match libc::close(fd) {
@@ -892,9 +893,10 @@ impl<P: Poller> Readiness<P> {
                 self.forget(fd);
                 true
             }
+            #[cfg(target_os = "linux")]
+            Io::Probe { .. } => true,
             Io::OpenAt { .. }
             | Io::OpenBeneath { .. }
-            | Io::Probe { .. }
             | Io::Statx { .. }
             | Io::Fsync { .. }
             | Io::Fallocate { .. }
