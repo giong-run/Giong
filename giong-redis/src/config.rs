@@ -648,7 +648,10 @@ mod tests {
         let c = Config::from_url("redis://:pw@cache.internal/?tls=disable").unwrap();
         assert!(c.tls_connector().unwrap().is_none());
         // or the code does.
-        let c = Config::new().host("10.0.0.7").password("pw").tls(Tls::Disable);
+        let c = Config::new()
+            .host("10.0.0.7")
+            .password("pw")
+            .tls(Tls::Disable);
         assert!(c.tls_connector().unwrap().is_none());
         // Without a password, or to this machine, nothing secret goes out.
         for url in [
