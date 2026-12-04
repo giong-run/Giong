@@ -830,6 +830,9 @@ mod handoff {
                 resumed,
                 warnings_left,
                 key_updates_left: KEY_UPDATES,
+                // At most one more answer than the old process would have
+                // sent: a key update answered there is already on the wire.
+                answered: false,
             })
         }
     }
