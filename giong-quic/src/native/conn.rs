@@ -1847,7 +1847,14 @@ impl Connection {
                 };
                 let grew = recv.on_data(s.offset, s.data, s.fin)?;
                 self.flow.on_received(grew)?;
-                self.events.push_back(Event::Readable(id));
+                if recv.stopped {
+                    // Nobody reads it: thrown away, the window kept open.
+                    let n = recv.read(|_| {});
+                    self.flow.on_consumed(n as u64);
+                    self.maybe_drop_stream(id);
+                } else {
+                    self.events.push_back(Event::Readable(id));
+                }
             }
             Frame::ResetStream {
                 id,
@@ -1875,6 +1882,7 @@ impl Connection {
                 if first {
                     self.events.push_back(Event::StreamReset(id, error));
                 }
+                self.maybe_drop_stream(id);
             }
             Frame::StopSending { id, error } => {
                 let id = StreamId(id);
@@ -1894,6 +1902,7 @@ impl Connection {
                         self.events.push_back(Event::StreamStopped(id, error));
                     }
                 }
+                self.maybe_drop_stream(id);
             }
             Frame::MaxData(max) => {
                 self.flow.on_max_data(max);
@@ -1921,9 +1930,11 @@ impl Connection {
                     self.events.push_back(Event::StreamsAvailable);
                 }
             }
-            Frame::DataBlocked(_)
-            | Frame::StreamDataBlocked { .. }
-            | Frame::StreamsBlocked { .. } => {}
+            Frame::StreamsBlocked { dir, .. } => match dir {
+                frame::Dir::Bi => self.bidi.on_blocked(),
+                frame::Dir::Uni => self.uni.on_blocked(),
+            },
+            Frame::DataBlocked(_) | Frame::StreamDataBlocked { .. } => {}
             Frame::NewConnectionId {
                 seq,
                 retire_prior_to,
@@ -2610,13 +2621,15 @@ impl Connection {
     fn maybe_drop_stream(&mut self, id: StreamId) {
         let done = self.streams.get(&id).is_some_and(|s| {
             !s.send.as_ref().is_some_and(|x| !x.is_done())
-                && !s
-                    .recv
-                    .as_ref()
-                    .is_some_and(|r| !r.is_finished() && r.reset.is_none())
+                && !s.recv.as_ref().is_some_and(|r| !r.is_done())
         });
         if done {
-            self.streams.remove(&id);
+            let gone = self.streams.remove(&id);
+            // What the application never read (reset or stopped) counts as
+            // read, or the connection's window would shrink for good.
+            if let Some(recv) = gone.and_then(|s| s.recv) {
+                self.flow.on_consumed(recv.unread());
+            }
             if id.initiator() != self.side {
                 match id.dir() {
                     Dir::Bi => self.bidi.on_remote_closed(),
@@ -3238,6 +3251,7 @@ impl Connection {
                 self.buffered -= unacked;
                 self.resets_due.push((id, error, size));
                 self.resets_unacked.push(id);
+                self.maybe_drop_stream(id);
                 true
             }
             _ => false,
@@ -3245,13 +3259,20 @@ impl Connection {
     }
 
     /// Asks the peer to stop sending on a stream (STOP_SENDING).
+    /// What came and was not read is thrown away, and so is what comes
+    /// after: the half is done once its final size is known.
     pub fn stop(&mut self, id: StreamId, error: u64) -> bool {
-        if self.streams.get(&id).is_some_and(|s| s.recv.is_some()) {
+        let Some(recv) = self.streams.get_mut(&id).and_then(|s| s.recv.as_mut()) else {
+            return false;
+        };
+        if !recv.stopped && !recv.is_done() {
+            recv.stopped = true;
+            let n = recv.read(|_| {});
+            self.flow.on_consumed(n as u64);
             self.stops_due.push((id, error));
-            true
-        } else {
-            false
         }
+        self.maybe_drop_stream(id);
+        true
     }
 
     fn send_close(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
@@ -5436,9 +5457,10 @@ mod tests {
         let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
         p.client.handle(p.now, &mut buf[..n]);
         assert!(p.client.poll_transmit(p.now, &mut buf).is_some());
-        // Read to its reset: the stream goes.
-        assert_eq!(p.client.recv_reset(id), Some(1));
-        p.client.read(id, |_| {});
+        // Both halves are over: the stream goes at once, its reset told in
+        // an event (which a driver keeps for a reader).
+        assert!(events(&mut p.client).contains(&Event::StreamReset(id, 1)));
+        assert!(!p.client.streams.contains_key(&id));
         assert_eq!(p.client.recv_reset(id), None);
         assert!(!p.client.send_done(id));
         // Lost; the PTO sends it again.
@@ -5618,6 +5640,60 @@ mod tests {
         assert_eq!(opened, 40, "MAX_STREAMS should have let all 40 open");
         assert!(p.client.streams.is_empty(), "{:?}", p.client.streams.keys());
         let _ = done;
+    }
+
+    #[test]
+    fn cancelled_requests_give_their_streams_and_credit_back() {
+        // A client opens all the streams it may, sends a request on each,
+        // then cancels them while the server is answering: with
+        // RESET_STREAM and STOP_SENDING, or STOP_SENDING alone. The
+        // server's handlers go away without reading (what dropping a
+        // stream's halves does). Each stream's credit, and the connection
+        // window its unread request took, must come back: once they did
+        // not, and the client could open no stream after the first 100.
+        let config = Config {
+            max_streams_bidi: 4,
+            conn_window: 64 * 1024,
+            stream_window: 64 * 1024,
+            ..Config::default()
+        };
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        for round in 0..20 {
+            let mut ids = Vec::new();
+            for i in 0..4 {
+                let id = p
+                    .client
+                    .open(Dir::Bi)
+                    .unwrap_or_else(|| panic!("round {round}, stream {i}: no stream credit"));
+                assert!(p.client.write(id, Bytes::from(vec![1; 10_000])));
+                assert!(p.client.finish(id));
+                ids.push(id);
+            }
+            p.run(|_, s| {
+                while let Some(id) = s.accept_stream() {
+                    s.write(id, Bytes::from_static(b"partial"));
+                }
+            });
+            for &id in &ids {
+                if round % 2 == 0 {
+                    p.client.reset(id, 0x10c);
+                }
+                p.client.stop(id, 0x10c);
+            }
+            p.run(|_, _| {});
+            for &id in &ids {
+                p.server.stop(id, 0);
+                p.server.reset(id, 0);
+            }
+            p.run(|_, _| {});
+            assert!(
+                p.server.streams.is_empty(),
+                "round {round}: server keeps {:?}",
+                p.server.streams.keys()
+            );
+        }
+        assert!(p.client.streams.is_empty(), "{:?}", p.client.streams.keys());
     }
 
     /// A second connection with the same configurations resumes the TLS
