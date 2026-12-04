@@ -784,6 +784,13 @@ mod linux {
                 libc::SYS_madvise,
                 libc::SYS_getrandom,
                 libc::SYS_clock_gettime,
+                // A sanitizer runtime's background thread (ThreadSanitizer's
+                // wakes every 100 ms) sleeps and reads the clock with raw
+                // system calls. Neither gives more than futex timeouts and
+                // clock_gettime already do.
+                libc::SYS_gettimeofday,
+                libc::SYS_nanosleep,
+                libc::SYS_clock_nanosleep,
                 libc::SYS_rt_sigreturn,
                 libc::SYS_rt_sigprocmask,
                 libc::SYS_sigaltstack,
