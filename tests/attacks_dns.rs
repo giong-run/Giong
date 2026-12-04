@@ -122,8 +122,14 @@ fn serve(udp_answer: Arc<Answer>, tcp_answer: Arc<Answer>) -> SocketAddr {
         let mut buf = [0u8; 512];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
             let q = parse_query(&buf[..n]);
-            for datagram in udp_answer(&q) {
-                let _ = udp.send_to(&datagram, from);
+            // Paced, so that the client's socket buffer never overflows: a
+            // datagram the kernel drops would be the test's doing, not the
+            // resolver's (the real answer comes last).
+            for (i, datagram) in udp_answer(&q).iter().enumerate() {
+                if i % 16 == 15 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _ = udp.send_to(datagram, from);
             }
         }
     });
