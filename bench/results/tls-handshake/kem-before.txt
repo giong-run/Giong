@@ -1,0 +1,26 @@
+ML-KEM-768 as it was before the code for AVX2 (giong-tls/src/pq of a6e39cfd), measured
+by this benchmark's `kem` loops on the machine and in the hour of the other files here.
+
+To reproduce: `git checkout a6e39cfd -- giong-tls/src/pq`, take the row of four states
+out of `kem` in bench/tls-handshake/src/main.rs (that code has none), then
+  taskset -c 2 bench/tls-handshake/target/release/bench-tls-handshake kem giong 3000
+  valgrind --tool=callgrind ... bench-tls-handshake kem-count giong 100   (and 300)
+
+Three runs, microseconds, median and fastest of 3,000 timings of 20 operations:
+
+operation	run	median us	fastest us
+key pair	1	24.20	23.08
+encapsulation	1	28.07	26.79
+decapsulation	1	18.98	17.95
+100 Keccak permutations	1	35.26	34.29
+key pair	2	23.66	22.76
+encapsulation	2	27.98	26.75
+decapsulation	2	19.14	17.87
+100 Keccak permutations	2	37.13	34.18
+key pair	3	23.62	22.82
+encapsulation	3	28.00	26.86
+decapsulation	3	18.83	17.93
+100 Keccak permutations	3	35.78	34.29
+
+Instructions (callgrind): 111,892,439 for 100 key exchanges, 334,272,515 for 300:
+1,111,900 per key exchange.

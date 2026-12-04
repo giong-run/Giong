@@ -1422,10 +1422,10 @@ impl<'a> Handshake<'a> {
         let step = match state {
             ConnectionState::EncodeTlsData(mut data) => {
                 let at = self.out.len();
-                self.out.resize(at + MAX_RECORD, 0);
+                // Asked with no room first: rustls then says how much
+                // the record needs and keeps it, and exactly that much
+                // is made instead of a whole record's worth of zeros.
                 let encoded = match data.encode(&mut self.out[at..]) {
-                    // A flight bigger than a record (a long certificate
-                    // chain): rustls says how much room it needs.
                     Err(EncodeError::InsufficientSize(s)) => {
                         self.out.resize(at + s.required_size, 0);
                         data.encode(&mut self.out[at..])
@@ -1531,6 +1531,7 @@ impl<'a> Handshake<'a> {
             peer_certificates: common.peer_certificates().map(<[_]>::to_vec),
             resumed: common.handshake_kind() == Some(HandshakeKind::Resumed),
         };
+        crate::observed::count(common.negotiated_key_exchange_group().map(|g| g.name()));
         let suite = common
             .negotiated_cipher_suite()
             .ok_or_else(|| unexpected("no cipher suite after the handshake"))?;

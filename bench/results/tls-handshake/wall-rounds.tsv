@@ -1,109 +1,127 @@
 stack	key exchange	driver	handshake	round	us per connection
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	1	452.4
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	1	292.4
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	1	412.8
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	1	278.7
-giong	X25519	io_uring	full	1	385.0
-giong	X25519	io_uring	resumed	1	211.3
-giong	X25519	epoll	full	1	342.8
-giong	X25519	epoll	resumed	1	175.7
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	1	488.8
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	1	249.9
-tokio-rustls (ring)	X25519	epoll	full	1	325.3
-tokio-rustls (ring)	X25519	epoll	resumed	1	206.8
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	2	431.9
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	2	252.5
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	2	386.2
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	2	252.2
-giong	X25519	io_uring	full	2	307.0
-giong	X25519	io_uring	resumed	2	174.5
-giong	X25519	epoll	full	2	309.8
-giong	X25519	epoll	resumed	2	175.3
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	2	462.3
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	2	282.5
-tokio-rustls (ring)	X25519	epoll	full	2	394.2
-tokio-rustls (ring)	X25519	epoll	resumed	2	245.7
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	3	437.3
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	3	303.4
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	3	471.3
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	3	292.1
-giong	X25519	io_uring	full	3	401.1
-giong	X25519	io_uring	resumed	3	221.0
-giong	X25519	epoll	full	3	355.6
-giong	X25519	epoll	resumed	3	190.1
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	3	426.0
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	3	281.9
-tokio-rustls (ring)	X25519	epoll	full	3	344.1
-tokio-rustls (ring)	X25519	epoll	resumed	3	254.6
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	4	384.7
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	4	256.9
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	4	423.9
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	4	265.6
-giong	X25519	io_uring	full	4	318.9
-giong	X25519	io_uring	resumed	4	175.3
-giong	X25519	epoll	full	4	338.5
-giong	X25519	epoll	resumed	4	214.7
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	4	413.9
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	4	267.6
-tokio-rustls (ring)	X25519	epoll	full	4	324.0
-tokio-rustls (ring)	X25519	epoll	resumed	4	201.1
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	5	397.4
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	5	265.5
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	5	383.3
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	5	277.5
-giong	X25519	io_uring	full	5	310.2
-giong	X25519	io_uring	resumed	5	174.5
-giong	X25519	epoll	full	5	325.3
-giong	X25519	epoll	resumed	5	207.4
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	5	425.9
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	5	295.8
-tokio-rustls (ring)	X25519	epoll	full	5	367.6
-tokio-rustls (ring)	X25519	epoll	resumed	5	226.0
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	6	427.9
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	6	290.8
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	6	463.0
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	6	313.2
-giong	X25519	io_uring	full	6	416.6
-giong	X25519	io_uring	resumed	6	245.5
-giong	X25519	epoll	full	6	419.7
-giong	X25519	epoll	resumed	6	194.6
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	6	392.1
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	6	303.5
-tokio-rustls (ring)	X25519	epoll	full	6	381.2
-tokio-rustls (ring)	X25519	epoll	resumed	6	230.1
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	7	404.2
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	7	296.1
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	7	448.1
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	7	327.9
-giong	X25519	io_uring	full	7	341.2
-giong	X25519	io_uring	resumed	7	222.7
-giong	X25519	epoll	full	7	362.3
-giong	X25519	epoll	resumed	7	219.5
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	7	467.1
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	7	274.8
-tokio-rustls (ring)	X25519	epoll	full	7	338.6
-tokio-rustls (ring)	X25519	epoll	resumed	7	209.0
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	8	415.1
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	8	259.3
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	8	393.4
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	8	281.7
-giong	X25519	io_uring	full	8	362.3
-giong	X25519	io_uring	resumed	8	257.0
-giong	X25519	epoll	full	8	373.1
-giong	X25519	epoll	resumed	8	218.1
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	8	594.9
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	8	263.8
-tokio-rustls (ring)	X25519	epoll	full	8	366.4
-tokio-rustls (ring)	X25519	epoll	resumed	8	277.4
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	9	400.4
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	9	293.6
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	9	499.9
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	9	306.6
-giong	X25519	io_uring	full	9	309.8
-giong	X25519	io_uring	resumed	9	171.7
-giong	X25519	epoll	full	9	310.0
-giong	X25519	epoll	resumed	9	174.8
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	9	381.3
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	9	351.3
-tokio-rustls (ring)	X25519	epoll	full	9	334.0
-tokio-rustls (ring)	X25519	epoll	resumed	9	215.1
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	1	483.9
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	1	330.0
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	1	543.7
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	1	294.6
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	1	503.5
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	1	340.4
+giong	X25519	io_uring	full	1	408.8
+giong	X25519	io_uring	resumed	1	277.0
+giong	X25519	epoll	full	1	477.6
+giong	X25519	epoll	resumed	1	246.6
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	1	607.5
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	1	359.1
+tokio-rustls (ring)	X25519	epoll	full	1	478.0
+tokio-rustls (ring)	X25519	epoll	resumed	1	282.8
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	2	482.8
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	2	297.0
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	2	480.2
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	2	311.6
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	2	535.5
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	2	343.7
+giong	X25519	io_uring	full	2	409.5
+giong	X25519	io_uring	resumed	2	228.2
+giong	X25519	epoll	full	2	408.3
+giong	X25519	epoll	resumed	2	240.5
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	2	593.4
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	2	424.2
+tokio-rustls (ring)	X25519	epoll	full	2	468.6
+tokio-rustls (ring)	X25519	epoll	resumed	2	272.4
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	3	531.3
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	3	331.4
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	3	515.6
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	3	310.3
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	3	484.0
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	3	374.3
+giong	X25519	io_uring	full	3	440.4
+giong	X25519	io_uring	resumed	3	249.5
+giong	X25519	epoll	full	3	422.2
+giong	X25519	epoll	resumed	3	234.3
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	3	535.5
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	3	345.6
+tokio-rustls (ring)	X25519	epoll	full	3	459.4
+tokio-rustls (ring)	X25519	epoll	resumed	3	290.7
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	4	480.2
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	4	295.0
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	4	643.1
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	4	302.4
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	4	483.7
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	4	318.0
+giong	X25519	io_uring	full	4	394.2
+giong	X25519	io_uring	resumed	4	245.6
+giong	X25519	epoll	full	4	617.3
+giong	X25519	epoll	resumed	4	319.8
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	4	677.0
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	4	436.0
+tokio-rustls (ring)	X25519	epoll	full	4	474.5
+tokio-rustls (ring)	X25519	epoll	resumed	4	306.1
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	5	465.5
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	5	367.9
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	5	500.2
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	5	357.9
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	5	555.8
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	5	382.6
+giong	X25519	io_uring	full	5	487.0
+giong	X25519	io_uring	resumed	5	261.5
+giong	X25519	epoll	full	5	401.1
+giong	X25519	epoll	resumed	5	236.3
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	5	484.9
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	5	344.3
+tokio-rustls (ring)	X25519	epoll	full	5	418.4
+tokio-rustls (ring)	X25519	epoll	resumed	5	281.3
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	6	479.4
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	6	297.0
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	6	481.0
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	6	288.6
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	6	502.0
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	6	354.0
+giong	X25519	io_uring	full	6	395.8
+giong	X25519	io_uring	resumed	6	227.8
+giong	X25519	epoll	full	6	388.7
+giong	X25519	epoll	resumed	6	231.2
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	6	491.3
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	6	312.0
+tokio-rustls (ring)	X25519	epoll	full	6	426.7
+tokio-rustls (ring)	X25519	epoll	resumed	6	266.5
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	7	449.8
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	7	295.3
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	7	512.8
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	7	303.9
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	7	588.6
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	7	320.7
+giong	X25519	io_uring	full	7	404.0
+giong	X25519	io_uring	resumed	7	235.7
+giong	X25519	epoll	full	7	390.5
+giong	X25519	epoll	resumed	7	239.7
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	7	498.5
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	7	328.8
+tokio-rustls (ring)	X25519	epoll	full	7	414.1
+tokio-rustls (ring)	X25519	epoll	resumed	7	269.6
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	8	517.9
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	8	314.1
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	8	521.8
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	8	286.5
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	8	481.3
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	8	313.0
+giong	X25519	io_uring	full	8	381.4
+giong	X25519	io_uring	resumed	8	219.7
+giong	X25519	epoll	full	8	391.0
+giong	X25519	epoll	resumed	8	244.4
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	8	477.1
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	8	332.3
+tokio-rustls (ring)	X25519	epoll	full	8	439.4
+tokio-rustls (ring)	X25519	epoll	resumed	8	317.6
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	9	489.8
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	9	348.5
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	9	494.6
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	9	331.6
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	9	480.9
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	9	306.4
+giong	X25519	io_uring	full	9	373.3
+giong	X25519	io_uring	resumed	9	214.8
+giong	X25519	epoll	full	9	378.3
+giong	X25519	epoll	resumed	9	222.8
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	9	554.3
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	9	344.5
+tokio-rustls (ring)	X25519	epoll	full	9	422.2
+tokio-rustls (ring)	X25519	epoll	resumed	9	258.5

@@ -1,0 +1,14 @@
+ML-KEM-768	operation	median us	fastest us
+giong	key pair	14.60	13.39
+giong	encapsulation	17.53	14.87
+giong	decapsulation	11.94	10.88
+giong	100 Keccak permutations	27.45	26.36
+giong	100 Keccak permutations of four states	52.97	50.64
+giong (no AVX2)	key pair	23.69	22.42
+giong (no AVX2)	encapsulation	28.40	25.45
+giong (no AVX2)	decapsulation	16.88	16.09
+giong (no AVX2)	100 Keccak permutations	41.86	35.55
+giong (no AVX2)	100 Keccak permutations of four states	142.43	138.89
+aws-lc-rs	key pair	12.69	12.05
+aws-lc-rs	encapsulation	13.28	12.99
+aws-lc-rs	decapsulation	16.14	15.31

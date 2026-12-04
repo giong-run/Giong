@@ -87,6 +87,7 @@ mod certs;
 #[cfg(target_os = "macos")]
 mod keychain;
 mod ktls;
+mod observed;
 // With the `post-quantum` feature aws-lc-rs brings the group; this one is
 // then built for the tests that pair the two.
 #[cfg_attr(feature = "post-quantum", allow(dead_code))]
