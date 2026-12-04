@@ -21,8 +21,20 @@
 //! `--cfg giong_pq_portable` runs its code for any processor on one that
 //! has AVX2.
 //!
+//! Throughput (bench/key-process.sh), a server and its load in two processes:
+//!
+//!   bench-tls-handshake serve <giong|giong-isolated> <cert.pem> <key.pem>
+//!   bench-tls-handshake load <port> <cert.pem> <seconds> <threads> <tasks>
+//!
+//! `serve` answers on one thread and prints its port; `load` runs `threads`
+//! threads of `tasks` tasks each, every task making new connections (full
+//! handshakes, one byte each way) one after the other, and prints the
+//! connections per second.
+//!
 //! Stacks: `giong` (giong-tls as it comes; `GIONG_TLS_KX=classical` gives
 //! the key exchange it had before, `GIONG_DRIVER` picks the driver),
+//! `giong-isolated` (the same, with the private key in a key process:
+//! `Certificates::from_pem_isolated`; bench/key-process.sh),
 //! `tokio-rustls` (rustls' defaults: aws-lc-rs, X25519MLKEM768 preferred)
 //! and `tokio-rustls-ring` (rustls on *ring*: X25519).
 
@@ -37,7 +49,13 @@ mod pq;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "bench-tls-handshake <giong|tokio-rustls|tokio-rustls-ring> <full|resumed> <n>";
+    match args.get(1).map(String::as_str) {
+        Some("serve") => return serve(&args[2..]),
+        Some("load") => return load(&args[2..]),
+        _ => {}
+    }
+    let usage = "bench-tls-handshake <giong|giong-isolated|tokio-rustls|tokio-rustls-ring> \
+                 <full|resumed> <n>";
     let [_, stack, mode, n] = &args[..] else {
         panic!("{usage}");
     };
@@ -52,10 +70,18 @@ fn main() {
     };
     let n: usize = n.parse().expect(usage);
     let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("a key");
-    let cert = key.cert.pem();
-    let key_pem = key.key_pair.serialize_pem();
+    // BENCH_CERT and BENCH_KEY: PEM files to use instead of a new ECDSA
+    // P-256 pair (giong stacks only), for RSA or Ed25519 certificates.
+    let (cert, key_pem) = match (std::env::var("BENCH_CERT"), std::env::var("BENCH_KEY")) {
+        (Ok(cert), Ok(key)) => (
+            std::fs::read_to_string(cert).expect("BENCH_CERT"),
+            std::fs::read_to_string(key).expect("BENCH_KEY"),
+        ),
+        _ => (key.cert.pem(), key.key_pair.serialize_pem()),
+    };
     match stack.as_str() {
-        "giong" => giong(&cert, &key_pem, resumed, n),
+        "giong" => giong(&cert, &key_pem, false, resumed, n),
+        "giong-isolated" => giong(&cert, &key_pem, true, resumed, n),
         "tokio-rustls" => tokio(
             rustls::crypto::aws_lc_rs::default_provider(),
             &key,
@@ -67,14 +93,25 @@ fn main() {
     }
 }
 
-fn giong(cert: &str, key: &str, resumed: bool, n: usize) {
+fn giong(cert: &str, key: &str, isolated: bool, resumed: bool, n: usize) {
     use giong::net::{TcpListener, TcpStream};
     use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
 
-    let certs = Certificates::from_pem(cert.as_bytes(), key.as_bytes()).expect("the certificate");
+    let key_file = std::env::temp_dir().join(format!("bench-key-{}.pem", std::process::id()));
+    let certs = if isolated {
+        std::fs::write(&key_file, key).expect("the key file");
+        let certs = Certificates::from_pem_isolated(cert.as_bytes(), &key_file);
+        let _ = std::fs::remove_file(&key_file);
+        certs
+    } else {
+        Certificates::from_pem(cert.as_bytes(), key.as_bytes())
+    }
+    .expect("the certificate");
     let acceptor = TlsAcceptor::with_certificates(&certs).expect("the certificate");
+    drop(certs);
     let cert = cert.to_string();
-    giong::block_on(async move {
+    let cpu_before = cpu_us(libc::RUSAGE_SELF);
+    let wall = giong::block_on(async move {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let addr = listener.local_addr().expect("an address");
         giong::spawn(async move {
@@ -113,17 +150,36 @@ fn giong(cert: &str, key: &str, resumed: bool, n: usize) {
             tls.shutdown().await.expect("close");
             while !tls.recv().await.expect("the server's close").is_empty() {}
         }
-        check(resumed, resumptions, n, start);
+        check(resumed, resumptions, n, start)
     });
+    // The acceptor, the last holder of the key, went with the runtime's
+    // tasks: a key process has exited and been waited for, so its CPU time
+    // is in RUSAGE_CHILDREN (with its start-up, a few milliseconds).
+    if std::env::var_os("BENCH_CPU").is_some() {
+        let cpu = cpu_us(libc::RUSAGE_SELF) - cpu_before + cpu_us(libc::RUSAGE_CHILDREN);
+        println!("{wall:.1} {:.1}", cpu / n as f64);
+    } else {
+        println!("{wall:.1}");
+    }
 }
 
-/// Checks that the connections were of the kind asked for, and prints the
+/// User and system CPU time of `who`, in microseconds.
+fn cpu_us(who: libc::c_int) -> f64 {
+    // SAFETY: zero is a valid rusage, which getrusage fills.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is valid for writing.
+    unsafe { libc::getrusage(who, &mut usage) };
+    let us = |t: libc::timeval| t.tv_sec as f64 * 1e6 + t.tv_usec as f64;
+    us(usage.ru_utime) + us(usage.ru_stime)
+}
+
+/// Checks that the connections were of the kind asked for, and returns the
 /// microseconds each took.
-fn check(resumed: bool, resumptions: usize, n: usize, start: Instant) {
+fn check(resumed: bool, resumptions: usize, n: usize, start: Instant) -> f64 {
     let each = start.elapsed().as_secs_f64() * 1e6 / n as f64;
     let expected = if resumed { n - 1 } else { 0 };
     assert_eq!(resumptions, expected, "resumed handshakes of {n}");
-    println!("{each:.1}");
+    each
 }
 
 fn tokio(
@@ -200,7 +256,7 @@ fn tokio(
             tls.shutdown().await.expect("close");
             while tls.read(&mut byte).await.is_ok_and(|n| n > 0) {}
         }
-        check(resumed, resumptions, n, start);
+        println!("{:.1}", check(resumed, resumptions, n, start));
     });
 }
 
@@ -227,7 +283,9 @@ fn kem(which: &str, count: bool, n: usize) {
                 let peer = EncapsulationKey::new(&ML_KEM_768, black_box(bytes.as_ref()))
                     .expect("a key of its own");
                 let (c, shared) = peer.encapsulate().expect("a ciphertext");
-                let back = key.decapsulate(black_box(c.as_ref()).into()).expect("a secret");
+                let back = key
+                    .decapsulate(black_box(c.as_ref()).into())
+                    .expect("a secret");
                 assert_eq!(back.as_ref(), shared.as_ref());
             }
         }
@@ -280,7 +338,10 @@ fn kem(which: &str, count: bool, n: usize) {
             });
             let (c, _) = public.encapsulate().expect("a ciphertext");
             timed("decapsulation", n, || {
-                black_box(key.decapsulate(black_box(c.as_ref()).into()).expect("a secret"));
+                black_box(
+                    key.decapsulate(black_box(c.as_ref()).into())
+                        .expect("a secret"),
+                );
             });
         }
         _ => panic!("kem <giong|aws-lc-rs> <rounds>"),
@@ -305,4 +366,103 @@ fn timed(name: &str, rounds: usize, mut f: impl FnMut()) {
         ns[rounds / 2] as f64 / 1e3,
         ns[0] as f64 / 1e3
     );
+}
+
+/// One thread serving full handshakes until killed.
+fn serve(args: &[String]) {
+    use giong::net::TcpListener;
+    use giong_tls::{Certificates, TlsAcceptor};
+
+    let [stack, cert, key] = args else {
+        panic!("bench-tls-handshake serve <giong|giong-isolated> <cert.pem> <key.pem>");
+    };
+    let chain = std::fs::read(cert).expect("the certificate");
+    let certs = match stack.as_str() {
+        "giong" => Certificates::from_pem(&chain, &std::fs::read(key).expect("the key")),
+        "giong-isolated" => Certificates::from_pem_isolated(&chain, key),
+        _ => panic!("stack: giong or giong-isolated"),
+    }
+    .expect("the certificate");
+    let acceptor = TlsAcceptor::with_certificates(&certs).expect("the certificate");
+    giong::block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        println!("{}", listener.local_addr().expect("an address").port());
+        use std::io::Write;
+        std::io::stdout().flush().expect("stdout");
+        while let Ok(tcp) = listener.accept().await {
+            tcp.set_nodelay(true).expect("TCP_NODELAY");
+            let acceptor = acceptor.clone();
+            giong::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                while let Ok(data) = tls.recv().await {
+                    if data.is_empty() || tls.write_all(data.to_vec()).await.0.is_err() {
+                        break;
+                    }
+                }
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+}
+
+/// Connections per second against `serve`.
+fn load(args: &[String]) {
+    use giong::net::TcpStream;
+    use giong_tls::TlsConnector;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let usage = "bench-tls-handshake load <port> <cert.pem> <seconds> <threads> <tasks>";
+    let [port, cert, seconds, threads, tasks] = args else {
+        panic!("{usage}");
+    };
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect(usage);
+    let cert = Arc::new(std::fs::read(cert).expect("the certificate"));
+    let seconds: f64 = seconds.parse().expect(usage);
+    let threads: usize = threads.parse().expect(usage);
+    let tasks: usize = tasks.parse().expect(usage);
+    let done = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let (cert, done, stop) = (cert.clone(), done.clone(), stop.clone());
+            std::thread::spawn(move || {
+                giong::block_on(async move {
+                    let mut all = Vec::new();
+                    for _ in 0..tasks {
+                        let (cert, done, stop) = (cert.clone(), done.clone(), stop.clone());
+                        all.push(giong::spawn(async move {
+                            while !stop.load(Ordering::Relaxed) {
+                                // A connector of its own: a full handshake.
+                                let connector = TlsConnector::with_root_pem(&cert).expect("root");
+                                let tcp = TcpStream::connect(addr).await.expect("connect");
+                                tcp.set_nodelay(true).expect("TCP_NODELAY");
+                                let tls = connector
+                                    .connect("localhost", tcp)
+                                    .await
+                                    .expect("handshake");
+                                tls.write_all(vec![b'x']).await.0.expect("send");
+                                assert_eq!(&tls.recv().await.expect("receive")[..], b"x");
+                                let _ = tls.shutdown().await;
+                                done.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }));
+                    }
+                    for task in all {
+                        let _ = task.await;
+                    }
+                })
+            })
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    let count = done.load(Ordering::Relaxed);
+    let elapsed = start.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Relaxed);
+    for handle in handles {
+        handle.join().expect("a load thread");
+    }
+    println!("{:.0}", count as f64 / elapsed);
 }

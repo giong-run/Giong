@@ -1,0 +1,15 @@
+key	pinning	mode	stack	wall_median_us	wall_fastest_us	cpu_median_us	wall_change	cpu_change
+ed25519	1 core	full	giong	347.3	343.6	346.6		
+ed25519	1 core	full	giong-isolated	357.5	353.8	359.0	+2.9%	+3.6%
+ed25519	all cores	full	giong	347.5	345.5	347.6		
+ed25519	all cores	full	giong-isolated	399.5	393.4	394.4	+15.0%	+13.5%
+p256	1 core	full	giong	378.2	375.3	378.1		
+p256	1 core	full	giong-isolated	389.3	385.7	390.5	+2.9%	+3.3%
+p256	all cores	full	giong	381.2	375.8	380.1		
+p256	all cores	full	giong-isolated	432.4	423.6	426.3	+13.4%	+12.2%
+p256	all cores	resumed	giong	247.9	245.9	247.7		
+p256	all cores	resumed	giong-isolated	247.3	246.1	249.7	-0.2%	+0.8%
+rsa2048	1 core	full	giong	797.1	793.4	796.5		
+rsa2048	1 core	full	giong-isolated	809.1	804.4	819.3	+1.5%	+2.9%
+rsa2048	all cores	full	giong	797.9	793.4	797.1		
+rsa2048	all cores	full	giong-isolated	863.1	848.6	863.8	+8.2%	+8.4%

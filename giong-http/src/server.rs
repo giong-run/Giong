@@ -2463,6 +2463,10 @@ enum End {
     Busy,
     /// Idle long enough to park (see `Waited::Park`).
     Park(Reserved),
+    /// The handler answered `101`: the connection becomes a WebSocket once
+    /// the head is sent.
+    #[cfg(feature = "websocket")]
+    Upgrade(Box<crate::websocket::Upgrade>),
 }
 
 /// How [`Conn::run`] ended, for what follows in the connection's task.
@@ -2473,6 +2477,10 @@ enum Ran {
     Http2(Vec<u8>),
     /// The connection parks, in the entry reserved for it.
     Park(Reserved),
+    /// The connection is a WebSocket: its upgrade, and what has been
+    /// received after the upgrade request.
+    #[cfg(feature = "websocket")]
+    Upgrade(Box<crate::websocket::Upgrade>, Vec<u8>),
 }
 
 /// The answer to a request refused because the worker holds as many
@@ -2833,6 +2841,12 @@ impl<T: Transport> Conn<T> {
                 Ran::Done => {}
                 Ran::Http2(input) => conn.hand_over_to_h2(handler, input),
                 Ran::Park(reserved) => conn.park(reserved),
+                #[cfg(feature = "websocket")]
+                Ran::Upgrade(upgrade, input) => {
+                    if let Some(serving) = conn.hand_over_to_websocket(*upgrade, input) {
+                        let _ = serving.await;
+                    }
+                }
             }
         }
     }
@@ -2907,6 +2921,35 @@ impl<T: Transport> Conn<T> {
         }
         // Not reached: a `Parking` holds the streams of its accept loop.
         parking.unreserve(reserved);
+    }
+
+    /// Goes on with a WebSocket in a task of its own, sized for it rather
+    /// than for HTTP/1.1. A connection of an accept loop keeps its slot in
+    /// that task, and this one ends; for any other (`serve_connection`),
+    /// the caller waits for the returned task, so that serving the
+    /// connection still ends when it closes.
+    #[cfg(feature = "websocket")]
+    #[cold]
+    #[inline(never)]
+    fn hand_over_to_websocket(
+        self,
+        upgrade: crate::websocket::Upgrade,
+        input: Vec<u8>,
+    ) -> Option<giong::JoinHandle<()>> {
+        let Conn {
+            stream,
+            peer,
+            _slot: slot,
+            ..
+        } = self;
+        let detached = slot.is_some();
+        let task = giong::spawn(crate::websocket::serve(stream, peer, upgrade, input, slot));
+        if detached {
+            drop(task);
+            None
+        } else {
+            Some(task)
+        }
     }
 
     /// Goes on with an accept loop's HTTP/2 connection in a task of its own
@@ -3048,6 +3091,13 @@ impl<T: Transport> Conn<T> {
                 // Decided after the handler ran: a shutdown may have begun
                 // meanwhile.
                 self.closing |= giong::is_shutting_down() && !self.hands_over();
+                #[cfg(feature = "websocket")]
+                if resp.status() == 101 {
+                    match self.take_upgrade(&mut resp, minor, body_read) {
+                        Ok(upgrade) => break End::Upgrade(upgrade),
+                        Err(refused) => resp = refused,
+                    }
+                }
                 let streams = resp.is_streaming() && resp.sends_body(head_only);
                 // Without chunked encoding (HTTP/1.0), a streamed body ends
                 // when the connection does.
@@ -3131,8 +3181,42 @@ impl<T: Transport> Conn<T> {
                 }
             }
             End::Park(reserved) => return Ran::Park(reserved),
+            #[cfg(feature = "websocket")]
+            End::Upgrade(upgrade) => {
+                if self.flush().await.is_err() {
+                    return Ran::Done;
+                }
+                let input = self.buf[self.pos..].to_vec();
+                self.release_read_buffer_all();
+                self.charge.shrink_to(0);
+                return Ran::Upgrade(upgrade, input);
+            }
         }
         Ran::Done
+    }
+
+    /// Takes the WebSocket upgrade out of a `101` and writes its head, or
+    /// returns what to answer instead: `503` once a shutdown has begun,
+    /// `500` if the `101` is not an upgrade's or cannot be one here
+    /// (HTTP/1.0, a body not read). Out of line: only upgrades pay for it.
+    #[cfg(feature = "websocket")]
+    #[cold]
+    #[inline(never)]
+    fn take_upgrade(
+        &mut self,
+        resp: &mut Response,
+        minor: u8,
+        body_read: bool,
+    ) -> Result<Box<crate::websocket::Upgrade>, Response> {
+        match resp.take_extension::<crate::websocket::Upgrade>() {
+            Some(_) if self.closing => Err(Response::new(503)),
+            Some(upgrade) if minor == 1 && body_read => {
+                self.reserve_out();
+                resp.write_upgrade_head(&mut self.out, &upgrade.accept);
+                Ok(upgrade)
+            }
+            _ => Err(panicked()),
+        }
     }
 
     /// Writes the answer to a request that is refused without its handler

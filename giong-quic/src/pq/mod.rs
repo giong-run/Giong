@@ -61,6 +61,7 @@ macro_rules! wide {
     };
 }
 
+pub(crate) mod ct;
 pub(crate) mod mldsa;
 pub(crate) mod mlkem;
 pub(crate) mod sha3;
@@ -665,7 +666,7 @@ mod tests {
     #[test]
     fn the_copies_in_giong_tls_and_giong_quic_are_the_same() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        for file in ["mod.rs", "mlkem.rs", "sha3.rs"] {
+        for file in ["ct.rs", "mod.rs", "mlkem.rs", "sha3.rs"] {
             let copies: Vec<String> = ["giong-tls", "giong-quic"]
                 .iter()
                 .filter_map(|c| {

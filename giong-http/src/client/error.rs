@@ -58,6 +58,11 @@ pub enum ErrorKind {
     /// Authentication Required`, `403`...) or did not answer as a proxy
     /// does. [`Error::status`] has its status, if it sent one.
     Proxy,
+    /// A WebSocket upgrade (`Client::websocket`) was refused: the server
+    /// answered with another status than `101` ([`Error::status`] has it)
+    /// or a `101` that does not complete the handshake.
+    #[cfg(feature = "websocket")]
+    WebSocket,
 }
 
 impl ErrorKind {
@@ -74,6 +79,8 @@ impl ErrorKind {
             ErrorKind::Status => Code::HttpClientStatus,
             ErrorKind::Decode => Code::HttpClientDecode,
             ErrorKind::Proxy => Code::HttpClientProxy,
+            #[cfg(feature = "websocket")]
+            ErrorKind::WebSocket => Code::WebSocketConnect,
         }
     }
 }
@@ -117,6 +124,18 @@ impl Error {
             source: None,
             advice: None,
         }))
+    }
+
+    /// The same error with the HTTP status that caused it.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn with_status(self, status: u16) -> Self {
+        match Arc::try_unwrap(self.0) {
+            Ok(mut inner) => {
+                inner.status = Some(status);
+                Self(Arc::new(inner))
+            }
+            Err(shared) => Self(shared),
+        }
     }
 
     pub(crate) fn request(message: impl Into<String>) -> Self {

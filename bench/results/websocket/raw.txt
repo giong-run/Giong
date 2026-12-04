@@ -1,0 +1,195 @@
+giong echo conns 1 size 20 pipeline 1 msgs/s 27860 p50 33 p99 69 p999 117
+giong echo conns 1 size 1024 pipeline 1 msgs/s 25326 p50 37 p99 76 p999 149
+giong echo conns 1 size 16384 pipeline 1 msgs/s 16307 p50 58 p99 121 p999 324
+giong echo conns 100 size 20 pipeline 1 msgs/s 211091 p50 459 p99 1007 p999 2380
+giong echo conns 100 size 1024 pipeline 1 msgs/s 163579 p50 543 p99 1720 p999 3252
+giong echo conns 100 size 16384 pipeline 1 msgs/s 63129 p50 1452 p99 2826 p999 6181
+giong echo conns 100 size 1024 pipeline 16 msgs/s 840885 p50 - p99 - p999 -
+giong broadcast subs 1000 size 20 window 1 msgs/s 262 deliveries/s 261896 p50 3493 p99 7534 p999 10803
+giong broadcast subs 1000 size 20 window 16 msgs/s 1934 deliveries/s 1933799 p50 - p99 - p999 -
+giong broadcast subs 10000 size 20 window 1 msgs/s 21 deliveries/s 205999 p50 45642 p99 77750 p999 82682
+giong broadcast subs 10000 size 20 window 16 msgs/s 130 deliveries/s 1297999 p50 - p99 - p999 -
+giong broadcast subs 1000 size 1024 window 16 msgs/s 1189 deliveries/s 1189100 p50 - p99 - p999 -
+giong idle conns 10000 rss_before_kb 3856 rss_after_kb 16076 bytes_per_conn 1251 idle conns 10000 alive 10000
+bun echo conns 1 size 20 pipeline 1 msgs/s 21320 p50 44 p99 94 p999 228
+bun echo conns 1 size 1024 pipeline 1 msgs/s 28209 p50 33 p99 70 p999 185
+bun echo conns 1 size 16384 pipeline 1 msgs/s 18868 p50 47 p99 136 p999 294
+bun echo conns 100 size 20 pipeline 1 msgs/s 154370 p50 553 p99 1717 p999 2722
+bun echo conns 100 size 1024 pipeline 1 msgs/s 177912 p50 481 p99 1813 p999 3674
+bun echo conns 100 size 16384 pipeline 1 msgs/s 53592 p50 1756 p99 3805 p999 5946
+bun echo conns 100 size 1024 pipeline 16 msgs/s 580089 p50 - p99 - p999 -
+bun broadcast subs 1000 size 20 window 1 msgs/s 238 deliveries/s 237795 p50 4044 p99 7402 p999 8592
+bun broadcast subs 1000 size 20 window 16 msgs/s 2767 deliveries/s 2766690 p50 - p99 - p999 -
+bun broadcast subs 10000 size 20 window 1 msgs/s 15 deliveries/s 146000 p50 64645 p99 91880 p999 94760
+bun broadcast subs 10000 size 20 window 16 msgs/s 222 deliveries/s 2223963 p50 - p99 - p999 -
+bun broadcast subs 1000 size 1024 window 16 msgs/s 2212 deliveries/s 2211996 p50 - p99 - p999 -
+bun idle conns 10000 rss_before_kb 24060 rss_after_kb 34152 bytes_per_conn 1033 idle conns 10000 alive 10000
+fastwebsockets echo conns 1 size 20 pipeline 1 msgs/s 27955 p50 33 p99 72 p999 109
+fastwebsockets echo conns 1 size 1024 pipeline 1 msgs/s 27922 p50 34 p99 69 p999 116
+fastwebsockets echo conns 1 size 16384 pipeline 1 msgs/s 25397 p50 37 p99 72 p999 109
+fastwebsockets echo conns 100 size 20 pipeline 1 msgs/s 247589 p50 357 p99 1279 p999 1817
+fastwebsockets echo conns 100 size 1024 pipeline 1 msgs/s 196508 p50 496 p99 1039 p999 2008
+fastwebsockets echo conns 100 size 16384 pipeline 1 msgs/s 92473 p50 939 p99 3030 p999 4214
+fastwebsockets echo conns 100 size 1024 pipeline 16 msgs/s 189423 p50 - p99 - p999 -
+fastwebsockets broadcast subs 1000 size 20 window 1 msgs/s 242 deliveries/s 242300 p50 3318 p99 11358 p999 25400
+fastwebsockets broadcast subs 1000 size 20 window 16 msgs/s 409 deliveries/s 409400 p50 - p99 - p999 -
+fastwebsockets broadcast subs 10000 size 20 window 1 msgs/s 17 deliveries/s 166000 p50 56846 p99 109845 p999 120697
+fastwebsockets broadcast subs 10000 size 20 window 16 msgs/s 25 deliveries/s 252993 p50 - p99 - p999 -
+fastwebsockets broadcast subs 1000 size 1024 window 16 msgs/s 400 deliveries/s 400099 p50 - p99 - p999 -
+fastwebsockets idle conns 10000 rss_before_kb 3208 rss_after_kb 59672 bytes_per_conn 5781 idle conns 10000 alive 10000
+tungstenite echo conns 1 size 20 pipeline 1 msgs/s 22092 p50 42 p99 91 p999 247
+tungstenite echo conns 1 size 1024 pipeline 1 msgs/s 26476 p50 35 p99 71 p999 117
+tungstenite echo conns 1 size 16384 pipeline 1 msgs/s 24653 p50 38 p99 73 p999 162
+tungstenite echo conns 100 size 20 pipeline 1 msgs/s 64022 p50 1397 p99 3331 p999 4579
+tungstenite echo conns 100 size 1024 pipeline 1 msgs/s 66591 p50 1437 p99 2974 p999 3835
+tungstenite echo conns 100 size 16384 pipeline 1 msgs/s 53079 p50 1687 p99 3830 p999 5200
+tungstenite echo conns 100 size 1024 pipeline 16 msgs/s 167874 p50 - p99 - p999 -
+tungstenite broadcast subs 1000 size 20 window 1 msgs/s 33 deliveries/s 33099 p50 29306 p99 47395 p999 105750
+tungstenite broadcast subs 1000 size 20 window 16 msgs/s 167 deliveries/s 166999 p50 - p99 - p999 -
+tungstenite broadcast subs 10000 size 20 window 1 msgs/s 3 deliveries/s 30000 p50 332651 p99 391601 p999 391601
+tungstenite broadcast subs 10000 size 20 window 16 msgs/s 12 deliveries/s 125000 p50 - p99 - p999 -
+tungstenite broadcast subs 1000 size 1024 window 16 msgs/s 131 deliveries/s 130800 p50 - p99 - p999 -
+tungstenite idle conns 10000 rss_before_kb 3160 rss_after_kb 1306904 bytes_per_conn 133503 idle conns 10000 alive 10000
+gorilla echo conns 1 size 20 pipeline 1 msgs/s 22180 p50 40 p99 91 p999 174
+gorilla echo conns 1 size 1024 pipeline 1 msgs/s 21482 p50 42 p99 93 p999 202
+gorilla echo conns 1 size 16384 pipeline 1 msgs/s 15569 p50 59 p99 142 p999 259
+gorilla echo conns 100 size 20 pipeline 1 msgs/s 137905 p50 609 p99 2699 p999 4486
+gorilla echo conns 100 size 1024 pipeline 1 msgs/s 104513 p50 786 p99 3737 p999 5454
+gorilla echo conns 100 size 16384 pipeline 1 msgs/s 18052 p50 3363 p99 75093 p999 126609
+gorilla echo conns 100 size 1024 pipeline 16 msgs/s 94882 p50 - p99 - p999 -
+gorilla broadcast subs 1000 size 20 window 1 msgs/s 165 deliveries/s 165100 p50 5932 p99 11175 p999 18642
+gorilla broadcast subs 1000 size 20 window 16 msgs/s 364 deliveries/s 363800 p50 - p99 - p999 -
+gorilla broadcast subs 10000 size 20 window 1 msgs/s 9 deliveries/s 89000 p50 107745 p99 224357 p999 224357
+gorilla broadcast subs 10000 size 20 window 16 msgs/s 19 deliveries/s 191000 p50 - p99 - p999 -
+gorilla broadcast subs 1000 size 1024 window 16 msgs/s 324 deliveries/s 323600 p50 - p99 - p999 -
+gorilla idle conns 10000 rss_before_kb 12556 rss_after_kb 207276 bytes_per_conn 19939 idle conns 10000 alive 10000
+giong echo conns 1 size 20 pipeline 1 msgs/s 28441 p50 33 p99 66 p999 111
+giong echo conns 1 size 1024 pipeline 1 msgs/s 29923 p50 31 p99 59 p999 83
+giong echo conns 1 size 16384 pipeline 1 msgs/s 24295 p50 39 p99 72 p999 113
+giong echo conns 100 size 20 pipeline 1 msgs/s 193103 p50 452 p99 1397 p999 2408
+giong echo conns 100 size 1024 pipeline 1 msgs/s 151634 p50 566 p99 1435 p999 3423
+giong echo conns 100 size 16384 pipeline 1 msgs/s 61974 p50 1497 p99 3025 p999 4998
+giong echo conns 100 size 1024 pipeline 16 msgs/s 882931 p50 - p99 - p999 -
+giong broadcast subs 1000 size 20 window 1 msgs/s 273 deliveries/s 272598 p50 3010 p99 7945 p999 10300
+giong broadcast subs 1000 size 20 window 16 msgs/s 1644 deliveries/s 1644092 p50 - p99 - p999 -
+giong broadcast subs 10000 size 20 window 1 msgs/s 15 deliveries/s 151951 p50 66209 p99 102853 p999 103234
+giong broadcast subs 10000 size 20 window 16 msgs/s 104 deliveries/s 1042999 p50 - p99 - p999 -
+giong broadcast subs 1000 size 1024 window 16 msgs/s 1160 deliveries/s 1159595 p50 - p99 - p999 -
+giong idle conns 10000 rss_before_kb 3864 rss_after_kb 16084 bytes_per_conn 1251 idle conns 10000 alive 10000
+bun echo conns 1 size 20 pipeline 1 msgs/s 27093 p50 35 p99 73 p999 115
+bun echo conns 1 size 1024 pipeline 1 msgs/s 27300 p50 34 p99 72 p999 207
+bun echo conns 1 size 16384 pipeline 1 msgs/s 21750 p50 42 p99 117 p999 190
+bun echo conns 100 size 20 pipeline 1 msgs/s 258396 p50 345 p99 805 p999 1238
+bun echo conns 100 size 1024 pipeline 1 msgs/s 179833 p50 487 p99 1582 p999 2506
+bun echo conns 100 size 16384 pipeline 1 msgs/s 60996 p50 1445 p99 3487 p999 7922
+bun echo conns 100 size 1024 pipeline 16 msgs/s 731390 p50 - p99 - p999 -
+bun broadcast subs 1000 size 20 window 1 msgs/s 328 deliveries/s 328399 p50 2611 p99 6997 p999 8500
+bun broadcast subs 1000 size 20 window 16 msgs/s 3464 deliveries/s 3463921 p50 - p99 - p999 -
+bun broadcast subs 10000 size 20 window 1 msgs/s 20 deliveries/s 202999 p50 45628 p99 75763 p999 80306
+bun broadcast subs 10000 size 20 window 16 msgs/s 246 deliveries/s 2464998 p50 - p99 - p999 -
+bun broadcast subs 1000 size 1024 window 16 msgs/s 2415 deliveries/s 2415498 p50 - p99 - p999 -
+bun idle conns 10000 rss_before_kb 24300 rss_after_kb 33996 bytes_per_conn 992 idle conns 10000 alive 10000
+fastwebsockets echo conns 1 size 20 pipeline 1 msgs/s 30074 p50 31 p99 61 p999 102
+fastwebsockets echo conns 1 size 1024 pipeline 1 msgs/s 29053 p50 32 p99 64 p999 101
+fastwebsockets echo conns 1 size 16384 pipeline 1 msgs/s 23561 p50 39 p99 84 p999 199
+fastwebsockets echo conns 100 size 20 pipeline 1 msgs/s 237097 p50 369 p99 1132 p999 2203
+fastwebsockets echo conns 100 size 1024 pipeline 1 msgs/s 225711 p50 402 p99 1143 p999 2084
+fastwebsockets echo conns 100 size 16384 pipeline 1 msgs/s 102136 p50 872 p99 2220 p999 5199
+fastwebsockets echo conns 100 size 1024 pipeline 16 msgs/s 204107 p50 - p99 - p999 -
+fastwebsockets broadcast subs 1000 size 20 window 1 msgs/s 260 deliveries/s 260400 p50 3281 p99 8091 p999 12680
+fastwebsockets broadcast subs 1000 size 20 window 16 msgs/s 451 deliveries/s 450599 p50 - p99 - p999 -
+fastwebsockets broadcast subs 10000 size 20 window 1 msgs/s 16 deliveries/s 160000 p50 60706 p99 124342 p999 145294
+fastwebsockets broadcast subs 10000 size 20 window 16 msgs/s 29 deliveries/s 290000 p50 - p99 - p999 -
+fastwebsockets broadcast subs 1000 size 1024 window 16 msgs/s 353 deliveries/s 353200 p50 - p99 - p999 -
+fastwebsockets idle conns 10000 rss_before_kb 3216 rss_after_kb 59680 bytes_per_conn 5781 idle conns 10000 alive 10000
+tungstenite echo conns 1 size 20 pipeline 1 msgs/s 25300 p50 37 p99 76 p999 115
+tungstenite echo conns 1 size 1024 pipeline 1 msgs/s 27681 p50 34 p99 68 p999 122
+tungstenite echo conns 1 size 16384 pipeline 1 msgs/s 23501 p50 40 p99 80 p999 129
+tungstenite echo conns 100 size 20 pipeline 1 msgs/s 60968 p50 1677 p99 3541 p999 5740
+tungstenite echo conns 100 size 1024 pipeline 1 msgs/s 69762 p50 1330 p99 3000 p999 4185
+tungstenite echo conns 100 size 16384 pipeline 1 msgs/s 50170 p50 1747 p99 3881 p999 8747
+tungstenite echo conns 100 size 1024 pipeline 16 msgs/s 128019 p50 - p99 - p999 -
+tungstenite broadcast subs 1000 size 20 window 1 msgs/s 33 deliveries/s 32700 p50 28877 p99 43082 p999 74547
+tungstenite broadcast subs 1000 size 20 window 16 msgs/s 183 deliveries/s 183300 p50 - p99 - p999 -
+tungstenite broadcast subs 10000 size 20 window 1 msgs/s 3 deliveries/s 28000 p50 346706 p99 431552 p999 431552
+tungstenite broadcast subs 10000 size 20 window 16 msgs/s 13 deliveries/s 126000 p50 - p99 - p999 -
+tungstenite broadcast subs 1000 size 1024 window 16 msgs/s 174 deliveries/s 174500 p50 - p99 - p999 -
+tungstenite idle conns 10000 rss_before_kb 3124 rss_after_kb 1306868 bytes_per_conn 133503 idle conns 10000 alive 10000
+gorilla echo conns 1 size 20 pipeline 1 msgs/s 22768 p50 42 p99 83 p999 154
+gorilla echo conns 1 size 1024 pipeline 1 msgs/s 19641 p50 46 p99 105 p999 203
+gorilla echo conns 1 size 16384 pipeline 1 msgs/s 14029 p50 63 p99 183 p999 430
+gorilla echo conns 100 size 20 pipeline 1 msgs/s 128372 p50 622 p99 3042 p999 4353
+gorilla echo conns 100 size 1024 pipeline 1 msgs/s 116622 p50 671 p99 3872 p999 5395
+gorilla echo conns 100 size 16384 pipeline 1 msgs/s 21132 p50 3083 p99 65480 p999 114922
+gorilla echo conns 100 size 1024 pipeline 16 msgs/s 94660 p50 - p99 - p999 -
+gorilla broadcast subs 1000 size 20 window 1 msgs/s 163 deliveries/s 162600 p50 5781 p99 15117 p999 32745
+gorilla broadcast subs 1000 size 20 window 16 msgs/s 272 deliveries/s 271700 p50 - p99 - p999 -
+gorilla broadcast subs 10000 size 20 window 1 msgs/s 10 deliveries/s 99000 p50 93547 p99 202618 p999 202618
+gorilla broadcast subs 10000 size 20 window 16 msgs/s 16 deliveries/s 161000 p50 - p99 - p999 -
+gorilla broadcast subs 1000 size 1024 window 16 msgs/s 295 deliveries/s 295200 p50 - p99 - p999 -
+gorilla idle conns 10000 rss_before_kb 12564 rss_after_kb 205772 bytes_per_conn 19784 idle conns 10000 alive 10000
+giong echo conns 1 size 20 pipeline 1 msgs/s 24461 p50 37 p99 83 p999 230
+giong echo conns 1 size 1024 pipeline 1 msgs/s 27049 p50 35 p99 70 p999 104
+giong echo conns 1 size 16384 pipeline 1 msgs/s 24116 p50 39 p99 76 p999 112
+giong echo conns 100 size 20 pipeline 1 msgs/s 235519 p50 382 p99 989 p999 1919
+giong echo conns 100 size 1024 pipeline 1 msgs/s 171439 p50 546 p99 1318 p999 3782
+giong echo conns 100 size 16384 pipeline 1 msgs/s 71746 p50 1151 p99 3510 p999 5219
+giong echo conns 100 size 1024 pipeline 16 msgs/s 765727 p50 - p99 - p999 -
+giong broadcast subs 1000 size 20 window 1 msgs/s 227 deliveries/s 226998 p50 3957 p99 8818 p999 9981
+giong broadcast subs 1000 size 20 window 16 msgs/s 1663 deliveries/s 1662999 p50 - p99 - p999 -
+giong broadcast subs 10000 size 20 window 1 msgs/s 17 deliveries/s 169000 p50 59987 p99 77122 p999 86073
+giong broadcast subs 10000 size 20 window 16 msgs/s 109 deliveries/s 1092997 p50 - p99 - p999 -
+giong broadcast subs 1000 size 1024 window 16 msgs/s 1320 deliveries/s 1320199 p50 - p99 - p999 -
+giong idle conns 10000 rss_before_kb 3912 rss_after_kb 16132 bytes_per_conn 1251 idle conns 10000 alive 10000
+bun echo conns 1 size 20 pipeline 1 msgs/s 28111 p50 33 p99 70 p999 159
+bun echo conns 1 size 1024 pipeline 1 msgs/s 26490 p50 35 p99 76 p999 247
+bun echo conns 1 size 16384 pipeline 1 msgs/s 19630 p50 43 p99 133 p999 272
+bun echo conns 100 size 20 pipeline 1 msgs/s 162452 p50 503 p99 1717 p999 3141
+bun echo conns 100 size 1024 pipeline 1 msgs/s 151958 p50 593 p99 1715 p999 3139
+bun echo conns 100 size 16384 pipeline 1 msgs/s 54184 p50 1665 p99 4342 p999 7333
+bun echo conns 100 size 1024 pipeline 16 msgs/s 632116 p50 - p99 - p999 -
+bun broadcast subs 1000 size 20 window 1 msgs/s 305 deliveries/s 305198 p50 2849 p99 7615 p999 8847
+bun broadcast subs 1000 size 20 window 16 msgs/s 2930 deliveries/s 2930497 p50 - p99 - p999 -
+bun broadcast subs 10000 size 20 window 1 msgs/s 19 deliveries/s 191000 p50 50440 p99 84704 p999 95788
+bun broadcast subs 10000 size 20 window 16 msgs/s 252 deliveries/s 2520997 p50 - p99 - p999 -
+bun broadcast subs 1000 size 1024 window 16 msgs/s 2092 deliveries/s 2092100 p50 - p99 - p999 -
+bun idle conns 10000 rss_before_kb 23860 rss_after_kb 34084 bytes_per_conn 1046 idle conns 10000 alive 10000
+fastwebsockets echo conns 1 size 20 pipeline 1 msgs/s 27675 p50 33 p99 74 p999 133
+fastwebsockets echo conns 1 size 1024 pipeline 1 msgs/s 26343 p50 35 p99 81 p999 131
+fastwebsockets echo conns 1 size 16384 pipeline 1 msgs/s 24396 p50 38 p99 86 p999 136
+fastwebsockets echo conns 100 size 20 pipeline 1 msgs/s 206112 p50 437 p99 1372 p999 2631
+fastwebsockets echo conns 100 size 1024 pipeline 1 msgs/s 212928 p50 417 p99 1168 p999 2414
+fastwebsockets echo conns 100 size 16384 pipeline 1 msgs/s 101552 p50 850 p99 2352 p999 3977
+fastwebsockets echo conns 100 size 1024 pipeline 16 msgs/s 182255 p50 - p99 - p999 -
+fastwebsockets broadcast subs 1000 size 20 window 1 msgs/s 284 deliveries/s 284299 p50 2973 p99 6924 p999 8093
+fastwebsockets broadcast subs 1000 size 20 window 16 msgs/s 392 deliveries/s 392398 p50 - p99 - p999 -
+fastwebsockets broadcast subs 10000 size 20 window 1 msgs/s 15 deliveries/s 151000 p50 58405 p99 114688 p999 164286
+fastwebsockets broadcast subs 10000 size 20 window 16 msgs/s 28 deliveries/s 281999 p50 - p99 - p999 -
+fastwebsockets broadcast subs 1000 size 1024 window 16 msgs/s 372 deliveries/s 372000 p50 - p99 - p999 -
+fastwebsockets idle conns 10000 rss_before_kb 3244 rss_after_kb 59708 bytes_per_conn 5781 idle conns 10000 alive 10000
+tungstenite echo conns 1 size 20 pipeline 1 msgs/s 29899 p50 31 p99 59 p999 92
+tungstenite echo conns 1 size 1024 pipeline 1 msgs/s 28740 p50 32 p99 63 p999 115
+tungstenite echo conns 1 size 16384 pipeline 1 msgs/s 22608 p50 40 p99 85 p999 165
+tungstenite echo conns 100 size 20 pipeline 1 msgs/s 66049 p50 1353 p99 3402 p999 6679
+tungstenite echo conns 100 size 1024 pipeline 1 msgs/s 79785 p50 1172 p99 3075 p999 7302
+tungstenite echo conns 100 size 16384 pipeline 1 msgs/s 61766 p50 1569 p99 2727 p999 3902
+tungstenite echo conns 100 size 1024 pipeline 16 msgs/s 168794 p50 - p99 - p999 -
+tungstenite broadcast subs 1000 size 20 window 1 msgs/s 34 deliveries/s 34400 p50 26926 p99 40859 p999 46689
+tungstenite broadcast subs 1000 size 20 window 16 msgs/s 182 deliveries/s 182500 p50 - p99 - p999 -
+tungstenite broadcast subs 10000 size 20 window 1 msgs/s 3 deliveries/s 33000 p50 289178 p99 393852 p999 393852
+tungstenite broadcast subs 10000 size 20 window 16 msgs/s 13 deliveries/s 130000 p50 - p99 - p999 -
+tungstenite broadcast subs 1000 size 1024 window 16 msgs/s 170 deliveries/s 169599 p50 - p99 - p999 -
+tungstenite idle conns 10000 rss_before_kb 3136 rss_after_kb 1306880 bytes_per_conn 133503 idle conns 10000 alive 10000
+gorilla echo conns 1 size 20 pipeline 1 msgs/s 20480 p50 43 p99 102 p999 262
+gorilla echo conns 1 size 1024 pipeline 1 msgs/s 21754 p50 44 p99 89 p999 171
+gorilla echo conns 1 size 16384 pipeline 1 msgs/s 13605 p50 64 p99 201 p999 503
+gorilla echo conns 100 size 20 pipeline 1 msgs/s 169916 p50 527 p99 2116 p999 4259
+gorilla echo conns 100 size 1024 pipeline 1 msgs/s 88039 p50 980 p99 4125 p999 6925
+gorilla echo conns 100 size 16384 pipeline 1 msgs/s 16806 p50 3912 p99 73812 p999 117738
+gorilla echo conns 100 size 1024 pipeline 16 msgs/s 96753 p50 - p99 - p999 -
+gorilla broadcast subs 1000 size 20 window 1 msgs/s 142 deliveries/s 141600 p50 6902 p99 11855 p999 32966
+gorilla broadcast subs 1000 size 20 window 16 msgs/s 347 deliveries/s 347200 p50 - p99 - p999 -
+gorilla broadcast subs 10000 size 20 window 1 msgs/s 9 deliveries/s 91000 p50 94176 p99 267323 p999 267323
+gorilla broadcast subs 10000 size 20 window 16 msgs/s 21 deliveries/s 212000 p50 - p99 - p999 -
+gorilla broadcast subs 1000 size 1024 window 16 msgs/s 337 deliveries/s 337400 p50 - p99 - p999 -
+gorilla idle conns 10000 rss_before_kb 12496 rss_after_kb 203604 bytes_per_conn 19569 idle conns 10000 alive 10000

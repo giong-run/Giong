@@ -80,7 +80,7 @@ kept the queue at two groups.
 | The run | What runs |
 |---|---|
 | Pull request, draft or ready, that changes no file a build or test reads (`site/`, `changelog.d/`, `bench/results/`, `docs/workflow/`, prose, `.github/known-flakes.txt`) | `lint` (fmt, clippy, docs, `release.py check`) and `msrv` |
-| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, h3-interop, musl, Docker, gVisor, Linux arm64 |
+| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1), `constant-time` (since v2.3); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, h3-interop, musl, Docker, gVisor, Linux arm64 |
 | ...that is ready for review and touches macOS or Windows code | also the macOS or Windows workflow, as in v1 |
 | Merge queue, group with code; a dispatch of CI; a push to `main` no queue run tested | every job with every repetition (five rounds, four fallback tiers, three TSan runs), macOS and Windows, as in v1; Linux arm64 since v2.2 |
 | Merge queue, group with only docs | `lint` and `msrv` |
@@ -196,6 +196,9 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v2.3** (2026-12-04): `constant-time` on every pull request with code: giong's own
+  ML-KEM-768 and SHA-3 under Valgrind's memcheck with their secrets marked undefined,
+  release profile (`scripts/ct.sh`, a few minutes).
 - **v2.2** (2026-12-03): `arm64` in the merge queue: the tests on io_uring and on epoll
   and ThreadSanitizer on Linux arm64 (`ubuntu-24.04-arm`).
 - **v2.1** (2026-11-28): `instr` runs on every pull request again (v2 measured: 3 of 7

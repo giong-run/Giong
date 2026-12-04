@@ -164,6 +164,16 @@ when it is no longer raised.
 | [GIONG-E1122](E1122.md) | `HttpInvalidTrailer` | invalid HTTP trailer field |
 | [GIONG-E1123](E1123.md) | `HttpServerOutOfFiles` | connection not accepted: the server is out of file descriptors |
 | [GIONG-E1124](E1124.md) | `HttpServerAddressLimit` | connection refused: the client's address has too many connections open |
+| [GIONG-E1125](E1125.md) | `WebSocketHandshake` | invalid WebSocket handshake |
+| [GIONG-E1126](E1126.md) | `WebSocketProtocol` | WebSocket protocol error |
+| [GIONG-E1127](E1127.md) | `WebSocketInvalidUtf8` | WebSocket text is not valid UTF-8 |
+| [GIONG-E1128](E1128.md) | `WebSocketTooLarge` | WebSocket message too large |
+| [GIONG-E1129](E1129.md) | `WebSocketClosed` | WebSocket closed |
+| [GIONG-E1130](E1130.md) | `WebSocketAbnormalClose` | WebSocket closed without a close frame |
+| [GIONG-E1131](E1131.md) | `WebSocketTimeout` | WebSocket peer stopped answering |
+| [GIONG-E1132](E1132.md) | `WebSocketCompression` | cannot decompress WebSocket message |
+| [GIONG-E1133](E1133.md) | `WebSocketQueueFull` | WebSocket send queue full |
+| [GIONG-E1134](E1134.md) | `WebSocketConnect` | WebSocket upgrade refused |
 
 ## giong-web
 
@@ -218,6 +228,8 @@ when it is no longer raised.
 | [GIONG-E2011](E2011.md) | `KtlsKeyUpdate` | the kernel cannot change TLS keys |
 | [GIONG-E2012](E2012.md) | `TlsKeysExhausted` | TLS keys used up |
 | [GIONG-E2013](E2013.md) | `TlsConfig` | TLS setting not possible here |
+| [GIONG-E2030](E2030.md) | `KeyProcessStart` | the key process did not start |
+| [GIONG-E2031](E2031.md) | `KeyProcessLost` | the key process stopped answering |
 
 ## giong-postgres
 

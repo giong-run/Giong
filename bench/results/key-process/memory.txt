@@ -1,0 +1,15 @@
+Key process memory and start-up (bench-tls-handshake serve giong-isolated, ECDSA P-256,
+release build of bench/tls-handshake, 4 vCPUs so 4 channel threads + the main thread):
+
+/proc/<key process>/smaps_rollup:
+Rss:                4040 kB
+Pss:                 733 kB
+Pss_Anon:            316 kB
+Pss_File:            417 kB
+Shared_Clean:       3724 kB   (the server's own program pages, shared)
+Private_Dirty:       316 kB
+/proc/<key process>/status: NoNewPrivs 1, Seccomp 2, Seccomp_filters 1, Threads 5
+
+Server start (Certificates + TlsAcceptor + bind, to the port printed), 3 runs each:
+from_pem           2-3 ms
+from_pem_isolated  4 ms   (+ about 2 ms: fork/exec of /proc/self/exe, key load, warm-up, seal)

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use rustls::quic::{self, DirectionalKeys, KeyChange, Keys, Secrets};
 
-use super::assemble::Assembler;
+use super::assemble::{Assembler, Refused};
 use super::frame::code;
 use super::params::{self, TransportParams};
 use super::ranges::RangeSet;
@@ -264,9 +264,13 @@ impl Handshake {
     pub fn on_crypto(&mut self, space: SpaceId, offset: u64, data: &[u8]) -> Result<(), Error> {
         let r = &mut self.recv[index(space)];
         let limit = r.read_offset() + CRYPTO_BUFFER;
-        r.insert(offset, data, limit).map_err(|_| Error {
+        r.insert(offset, data, limit).map_err(|e| Error {
             code: code::CRYPTO_BUFFER_EXCEEDED,
-            reason: "CRYPTO data too far ahead".into(),
+            reason: match e {
+                Refused::Exceeded => "CRYPTO data too far ahead",
+                Refused::Fragmented => "CRYPTO data in too many pieces",
+            }
+            .into(),
         })?;
         let mut result = Ok(());
         let mut refused = None;

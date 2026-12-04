@@ -62,4 +62,4 @@ name = "route"
 required-features = ["unstable-rustls"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(giong_pq_portable)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(giong_pq_portable)', 'cfg(giong_tsan)', 'cfg(giong_asan)'] }

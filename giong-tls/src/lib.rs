@@ -89,6 +89,7 @@
 mod certs;
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 mod handoff;
+mod key_process;
 #[cfg(target_os = "macos")]
 mod keychain;
 mod ktls;
@@ -254,6 +255,9 @@ fn tls_error(e: rustls::Error) -> io::Error {
             "check the name you connect to, the certificate's expiry and its chain; a \
              private authority has to be trusted with TlsConnector::with_root_pem.",
         ),
+        rustls::Error::General(ref text) if text.starts_with(key_process::MARK) => {
+            key_process::lost(&text[key_process::MARK.len()..])
+        }
         e => coded(
             Code::TlsProtocol,
             format!("TLS error: {e}"),

@@ -200,6 +200,9 @@ const DIST_SYM_HI: [u8; 256] = {
 pub struct Deflate {
     level: u8,
     p: Params,
+    /// The farthest back a match may reach: `WINDOW` unless the stream
+    /// was made for a smaller window.
+    window: usize,
     /// Input: up to `BUF` bytes; `pos` is the next to encode, the
     /// `WINDOW` bytes before it are history.
     buf: Vec<u8>,
@@ -246,6 +249,7 @@ impl Deflate {
         Self {
             level,
             p: LEVELS[usize::from(level)],
+            window: WINDOW,
             buf: Vec::new(),
             pos: 0,
             block_start: 0,
@@ -276,8 +280,27 @@ impl Deflate {
         }
     }
 
-    /// Back to the start of a new stream at the same level, keeping the
-    /// memory.
+    /// A compressor at `level` whose matches reach back at most
+    /// `1 << window_bits` bytes, for a peer that keeps a smaller window
+    /// (WebSocket's `server_max_window_bits`, zlib's `windowBits`).
+    /// `window_bits` is clamped to 8..=15; 15 is the same as
+    /// [`Deflate::new`].
+    ///
+    /// ```
+    /// let mut c = giong_flate::Deflate::with_window(6, 9);
+    /// let mut out = Vec::new();
+    /// let data = b"abc".repeat(1000);
+    /// c.compress(&data, true, &mut out);
+    /// assert_eq!(giong_flate::inflate(&out, 3000).unwrap(), data);
+    /// ```
+    pub fn with_window(level: u8, window_bits: u8) -> Self {
+        let mut d = Self::new(level);
+        d.window = 1 << window_bits.clamp(8, 15);
+        d
+    }
+
+    /// Back to the start of a new stream at the same level and window,
+    /// keeping the memory.
     pub fn reset(&mut self) {
         self.buf.clear();
         self.pos = 0;
@@ -325,6 +348,57 @@ impl Deflate {
         if last {
             self.finish(out);
         }
+    }
+
+    /// Encodes all the input given so far and ends it with an empty stored
+    /// block (zlib's `Z_SYNC_FLUSH`): the output then ends on a byte
+    /// boundary with `00 00 FF FF`, and a decoder given it produces every
+    /// byte compressed so far. The stream goes on, and later input may
+    /// still refer back to earlier input.
+    ///
+    /// permessage-deflate (WebSocket compression, RFC 7692) ends each
+    /// message this way and leaves the last four bytes off.
+    ///
+    /// ```
+    /// let mut c = giong_flate::Deflate::new(6);
+    /// let mut out = Vec::new();
+    /// c.compress(b"hello hello", false, &mut out);
+    /// c.flush(&mut out);
+    /// assert!(out.ends_with(&[0, 0, 0xff, 0xff]));
+    /// let mut d = giong_flate::Inflate::new();
+    /// let mut text = [0u8; 64];
+    /// let step = d.decompress(&out, &mut text).unwrap();
+    /// assert_eq!(&text[..step.written], b"hello hello");
+    /// ```
+    pub fn flush(&mut self, out: &mut Vec<u8>) {
+        assert!(
+            !self.done,
+            "Deflate::flush after the last piece: reset it first"
+        );
+        loop {
+            self.encode(true, out);
+            if self.pending {
+                // The lazy parser holds the symbol at `pos - 1` back.
+                if self.prev_len >= MIN_MATCH {
+                    let (plen, pdist) = (self.prev_len, self.prev_dist);
+                    self.matched(plen, pdist, out);
+                    let next = self.pos - 1 + plen;
+                    self.insert_upto(next);
+                    self.pos = next;
+                } else {
+                    let b = self.buf[self.pos - 1];
+                    self.literal(b, out);
+                }
+                self.pending = false;
+                self.prev_len = 0;
+            }
+            if self.pos >= self.buf.len() {
+                break;
+            }
+        }
+        self.flush_block(false, out);
+        let end = self.buf.len();
+        self.stored(end, end, false, out);
     }
 
     /// Drops the bytes before the window from the buffer, ending the
@@ -393,7 +467,7 @@ impl Deflate {
             self.p.chain
         };
         let nice = self.p.nice.min(max);
-        let low = at.saturating_sub(WINDOW);
+        let low = at.saturating_sub(self.window);
         let buf = &self.buf[..end];
         while cand != NIL && chain > 0 {
             let c = cand as usize - 1;
@@ -499,6 +573,7 @@ impl Deflate {
 
     fn encode_buckets(&mut self, stop: usize, len: usize, out: &mut Vec<u8>) {
         let mut at = self.pos;
+        let window = self.window;
         while at < stop {
             let from = at;
             let buf = &self.buf[..len];
@@ -524,12 +599,12 @@ impl Deflate {
                 // Positions are stored plus one, 0 for none.
                 let (mut best, mut dist) = (0, 0);
                 let d0 = (at + 1).wrapping_sub(c0 as usize);
-                if c0 != NIL && d0 <= WINDOW && load32(buf, at - d0) == cur {
+                if c0 != NIL && d0 <= window && load32(buf, at - d0) == cur {
                     best = 4 + match_len(buf, at - d0 + 4, at + 4, max - 4);
                     dist = d0;
                 }
                 let d1 = (at + 1).wrapping_sub(c1 as usize);
-                if best < max && c1 != NIL && d1 <= WINDOW && load32(buf, at - d1) == cur {
+                if best < max && c1 != NIL && d1 <= window && load32(buf, at - d1) == cur {
                     let l = 4 + match_len(buf, at - d1 + 4, at + 4, max - 4);
                     if l > best {
                         best = l;
