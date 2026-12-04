@@ -74,6 +74,11 @@ cost is above). Medians of 3 rounds, io_uring / epoll:
 | allocations per idle connection | 125.5 / 124.4 | 125.5 / 124.4 | 123.5 / 122.4 |
 | `http1` instructions (control) | 6,425.5 / 7,267.8 | 6,425.4 / 7,267.7 | |
 
+The `KeyVault` API on the acceptor and connector (a flag per connection, a check after
+each handshake) was measured again after it landed (`instr-api-off.csv`, vault off):
+`https` 23,649.2 / 24,584.8 instructions (+0.13% / +0.15% on base), heap per idle
+connection unchanged (919.6 / 976.3, 3,298.2 / 3,259.0).
+
 Off, the change costs 36 instructions per HTTPS request (both ends, four record calls:
 the checks for a vaulted connection) and takes 8 bytes off each connection (`Records`
 went from 352 to 344 bytes). On, an idle connection keeps 208 bytes in the vault (its two
