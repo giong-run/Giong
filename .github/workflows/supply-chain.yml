@@ -95,7 +95,7 @@ jobs:
           python3 scripts/advisory-floors.py --fix --summary "$RUNNER_TEMP/fix.json" 2>&1 \
               | tee floors.log || floors=fail
           deny=ok
-          cargo deny --workspace --color never check advisories --disable-fetch 2>&1 \
+          cargo deny --workspace --color never check advisories 2>&1 \
               | tee deny.log || deny=fail
           echo "left=$([ "$floors$deny" = okok ] && echo no || echo yes)" >> "$GITHUB_OUTPUT"
       - name: Open the pull request for what was fixed
