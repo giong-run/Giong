@@ -195,6 +195,11 @@ struct Counters {
     /// Connects that found no free local port (Windows, where the clients
     /// are paced so that this does not happen: must stay 0).
     ports_used_up: AtomicU64,
+    /// Connects that failed with `WSAENOBUFS` (10055, Windows only): the
+    /// loopback connect failure of #504 that is not running out of ports
+    /// (see [`connect_life`]). Tried again after 20 ms; counted and held to
+    /// a small share.
+    connects_nobufs: AtomicU64,
     /// Errors that none of the scenarios should produce.
     unexpected: AtomicU64,
     /// The longest a worker's 1 ms sleep overran, in microseconds: how long
@@ -421,6 +426,11 @@ async fn client(addr: SocketAddr, deadline: Instant, rng: Rng, counters: Arc<Cou
             Err(err) if cfg!(windows) && err.kind() == std::io::ErrorKind::AddrInUse => {
                 Counters::bump(&counters.ports_used_up);
                 sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(err) if cfg!(windows) && err.raw_os_error() == Some(WSAENOBUFS) => {
+                Counters::bump(&counters.connects_nobufs);
+                sleep(Duration::from_millis(20)).await;
                 continue;
             }
             Err(err) => {
@@ -1154,6 +1164,9 @@ fn runtime_life() {
     drop(holder);
 }
 
+/// Winsock's "no buffer space" (#504): see [`connect_life`].
+const WSAENOBUFS: i32 = 10055;
+
 /// A connect of [`runtime_life`] to the workers' shared port. On Windows a
 /// loopback connect fails now and then with `WSAENOBUFS` (10055), the
 /// standard library's too: once in this test (#504), once in giong-cli's
@@ -1165,7 +1178,6 @@ fn runtime_life() {
 /// accept loop's 500 ms wait covers; one that still fails says what the
 /// machine had.
 async fn connect_life(addr: SocketAddr) -> TcpStream {
-    const WSAENOBUFS: i32 = 10055;
     let mut tries = 0;
     loop {
         match TcpStream::connect(addr).await {
@@ -1510,6 +1522,14 @@ fn soak() {
         0,
         "connects found no free local port: the clients' pace is too fast"
     );
+    // WSAENOBUFS on a loopback connect (#504) came once in a run of a few
+    // hundred thousand connects; a hundred in a million would be something
+    // else running short.
+    let nobufs = c.connects_nobufs.load(Ordering::Relaxed);
+    assert!(
+        nobufs <= 1 + connections / 10_000,
+        "{nobufs} of {connections} connects failed with WSAENOBUFS"
+    );
     assert!(c.connections.load(Ordering::Relaxed) > 0);
     assert!(c.cancelled_recvs.load(Ordering::Relaxed) > 0);
     assert!(c.deadline_cuts.load(Ordering::Relaxed) > 0);
@@ -1784,7 +1804,7 @@ fn run(workers: usize, secs: u64) -> Run {
          stall), {} round trips under a deadline, {} messages received in pieces, {} datagrams, {} files, \
          {} cross-worker hops, {} splices ({} MiB, {} cut while waiting, at most {} \
          1 MiB pipe ends open), {} connects refused by the kernel, {} connects that \
-         found no free local port",
+         found no free local port, {} connects tried again after WSAENOBUFS",
         c.connections.load(Ordering::Relaxed),
         c.round_trips.load(Ordering::Relaxed),
         c.cancelled_recvs.load(Ordering::Relaxed),
@@ -1801,6 +1821,7 @@ fn run(workers: usize, secs: u64) -> Run {
         c.large_pipe_ends.load(Ordering::Relaxed),
         c.connects_refused.load(Ordering::Relaxed),
         c.ports_used_up.load(Ordering::Relaxed),
+        c.connects_nobufs.load(Ordering::Relaxed),
     );
     eprintln!(
         "soak: {}",
