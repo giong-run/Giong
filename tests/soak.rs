@@ -1849,6 +1849,37 @@ const WINSOCK_EVENTS: usize = 2;
 /// and up to two new events whose open the trace places inside ws2_32 or
 /// mswsock are allowed, as in the soak. Anything else still fails, with
 /// where each new event was opened.
+#[cfg(windows)]
+#[test]
+fn diag_729_error_message_handles() {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let paths = |before: &BTreeMap<usize, String>| {
+        let mut out = Vec::new();
+        for (h, what) in open_handles() {
+            if before.get(&h) != Some(&what) && what.contains("disk") {
+                let mut buf = [0u16; 520];
+                // SAFETY: a handle of this process and a buffer of 520 units.
+                let len = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), 520, 0) };
+                out.push(format!("{h:#x} {}", String::from_utf16_lossy(&buf[..(len as usize).min(520)])));
+            }
+        }
+        out
+    };
+    let before = open_handles();
+    let n0 = open_fds();
+    let text = std::io::Error::from_raw_os_error(10055).to_string();
+    let n1 = open_fds();
+    let after_first = open_handles();
+    let new = new_handles(&before);
+    let files = paths(&before);
+    let again = std::io::Error::from_raw_os_error(10054).to_string();
+    let n2 = open_fds();
+    let new2 = new_handles(&after_first);
+    std::thread::sleep(Duration::from_secs(2));
+    let n3 = open_fds();
+    panic!("DIAG729 {n0} -> {n1} -> {n2} -> {n3} (2 s later); first format ({text:?}) opened {new}, disk files {files:?}; second ({again:?}) opened {new2}");
+}
+
 #[test]
 fn the_descriptor_count_is_flat_over_runtime_lives() {
     let before = open_fds();
