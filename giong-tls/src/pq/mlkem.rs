@@ -14,7 +14,7 @@
 //! giong-tls and giong-quic each keep an identical copy of the files in
 //! `src/pq`; a change to one goes to both.
 
-use super::sha3::{sha3_256, sha3_512, shake128, shake256, SHAKE128_RATE};
+use super::sha3::{sha3_256, sha3_512, shake128, shake128x4, shake256, shake256x4, SHAKE128_RATE};
 use super::wipe;
 
 /// The coefficients of a polynomial.
@@ -129,6 +129,7 @@ fn canonical(a: i16) -> u16 {
     (r + ((r >> 15) & Q)) as u16
 }
 
+#[inline(always)]
 fn reduce_all(f: &mut Poly) {
     for c in f.iter_mut() {
         *c = reduce(*c);
@@ -142,7 +143,7 @@ const BARRETT_SHIFT: u32 = 24;
 /// Compress_d (FIPS 203, 4.7): `x` in `[0, q)` to `d` bits, the nearest
 /// multiple of q / 2^d. Division by q is a multiplication, never the
 /// processor's division, whose time depends on its operands.
-#[inline]
+#[inline(always)]
 fn compress(x: u16, d: u32) -> u16 {
     let q = Q as u32;
     let dividend = u32::from(x) << d;
@@ -157,7 +158,7 @@ fn compress(x: u16, d: u32) -> u16 {
 }
 
 /// Decompress_d (FIPS 203, 4.8): `d` bits back to `[0, q)`.
-#[inline]
+#[inline(always)]
 fn decompress(y: u16, d: u32) -> i16 {
     let dividend = u32::from(y) * Q as u32;
     let mut quotient = dividend >> d;
@@ -183,6 +184,7 @@ fn ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
     }
 }
 
+wide! {
 /// NTT (FIPS 203, algorithm 9), in place. Coefficients below q in
 /// absolute value on the way in; each of the seven layers lets them grow
 /// by q, which a 16-bit number holds (8q is 26,632), and the end reduces
@@ -197,6 +199,7 @@ fn ntt(f: &mut Poly) {
     ntt_layer::<4>(f, &mut k);
     ntt_layer::<2>(f, &mut k);
     reduce_all(f);
+}
 }
 
 /// One layer of the inverse NTT, with the roots taken backwards.
@@ -214,6 +217,7 @@ fn inverse_ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
     }
 }
 
+wide! {
 /// NTT⁻¹ (FIPS 203, algorithm 10), in place, of a product of the NTT
 /// domain: the 1/R the product carries is undone on the way. Any
 /// coefficients on the way in (they are reduced first); below q in
@@ -232,7 +236,9 @@ fn inverse_ntt(f: &mut Poly) {
         *c = montgomery(INVERSE_NTT_SCALE, *c);
     }
 }
+}
 
+wide! {
 /// Adds the product of two polynomials of the NTT domain to `acc`
 /// (MultiplyNTTs, FIPS 203, algorithm 11), divided by R. Both at most q
 /// in absolute value; every call lets `acc` grow by 2q, so three calls on
@@ -248,41 +254,56 @@ fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
         acc[1] += montgomery(a[0], b[1]) + montgomery(a[1], b[0]);
     }
 }
+}
 
+wide! {
 fn add_to(acc: &mut Poly, b: &Poly) {
     for (a, b) in acc.iter_mut().zip(b) {
         *a += *b;
     }
 }
+}
+
+/// Three bytes give two numbers.
+const PER_BLOCK: usize = SHAKE128_RATE / 3 * 2;
+/// Room for a whole block after the last coefficient but one: every number
+/// is written where the next coefficient goes, and stays there only when
+/// it is below q.
+type Taken = [i16; N - 1 + PER_BLOCK];
+
+wide! {
+/// Takes the coefficients a block of SHAKE128 output holds (SampleNTT,
+/// FIPS 203, algorithm 7): every 12 bits that are a number below q, after
+/// the `n` there are, which must be fewer than 256. Gives how many there
+/// are now.
+fn take(taken: &mut Taken, n: usize, block: &[u8; SHAKE128_RATE]) -> usize {
+    let mut n = n;
+    for (c, room) in block.chunks_exact(3).zip(0..) {
+        // `n` was below 256, and it grew by two at most for each of the
+        // three bytes before these.
+        debug_assert!(n < N + 2 * room);
+        let d1 = i16::from(c[0]) | (i16::from(c[1] & 0x0f) << 8);
+        let d2 = i16::from(c[1] >> 4) | (i16::from(c[2]) << 4);
+        taken[n] = d1;
+        n += usize::from(d1 < Q);
+        taken[n] = d2;
+        n += usize::from(d2 < Q);
+    }
+    n
+}
+}
 
 /// A polynomial of the NTT domain from the output of SHAKE128 over the
-/// seed and two indices (SampleNTT, FIPS 203, algorithm 7): every 12 bits
-/// of the output that are a number below q are a coefficient, until there
-/// are 256. The seed is public, so how long this takes may depend on what
-/// it reads.
+/// seed and two indices. The seed is public, so how long this takes may
+/// depend on what it reads.
 fn sample_uniform(rho: &[u8; 32], j: u8, i: u8) -> Poly {
-    /// Three bytes give two numbers.
-    const PER_BLOCK: usize = SHAKE128_RATE / 3 * 2;
     let mut xof = shake128(&[rho, &[j, i]]);
-    // Room for a whole block after the last coefficient but one: every
-    // number is written where the next coefficient goes, and stays there
-    // only when it is below q.
     let mut taken = [0i16; N - 1 + PER_BLOCK];
     let mut n = 0;
     let mut block = [0u8; SHAKE128_RATE];
     while n < N {
         xof.squeeze(&mut block);
-        for (c, room) in block.chunks_exact(3).zip(0..) {
-            // A block ago `n` was below 256, and it grew by two at most
-            // for each of the three bytes before these.
-            debug_assert!(n < N + 2 * room);
-            let d1 = i16::from(c[0]) | (i16::from(c[1] & 0x0f) << 8);
-            let d2 = i16::from(c[1] >> 4) | (i16::from(c[2]) << 4);
-            taken[n] = d1;
-            n += usize::from(d1 < Q);
-            taken[n] = d2;
-            n += usize::from(d2 < Q);
-        }
+        n = take(&mut taken, n, &block);
     }
     let mut out = ZERO;
     out.copy_from_slice(&taken[..N]);
@@ -292,31 +313,86 @@ fn sample_uniform(rho: &[u8; 32], j: u8, i: u8) -> Poly {
 /// The matrix Â of a seed: `a[i][j]` is its row `i`, column `j`.
 fn matrix(rho: &[u8; 32]) -> [Vector; K] {
     let mut a = [[ZERO; K]; K];
-    for (i, row) in a.iter_mut().enumerate() {
-        for (j, entry) in row.iter_mut().enumerate() {
-            *entry = sample_uniform(rho, j as u8, i as u8);
+    let mut entry = 0;
+    if super::has_wide() {
+        // Four entries at a time, on one permutation for the four.
+        while entry + 4 <= K * K {
+            let at = [0, 1, 2, 3].map(|k| [((entry + k) % K) as u8, ((entry + k) / K) as u8]);
+            let mut xof = shake128x4(rho, [&at[0], &at[1], &at[2], &at[3]]);
+            let mut taken = [[0i16; N - 1 + PER_BLOCK]; 4];
+            let mut n = [0; 4];
+            let mut blocks = [[0u8; SHAKE128_RATE]; 4];
+            loop {
+                xof.read(&mut blocks);
+                for k in 0..4 {
+                    if n[k] < N {
+                        n[k] = take(&mut taken[k], n[k], &blocks[k]);
+                    }
+                }
+                if n.iter().all(|&n| n >= N) {
+                    break;
+                }
+                xof.next();
+            }
+            for (k, taken) in taken.iter().enumerate() {
+                a[(entry + k) / K][(entry + k) % K].copy_from_slice(&taken[..N]);
+            }
+            entry += 4;
         }
+    }
+    for entry in entry..K * K {
+        a[entry / K][entry % K] = sample_uniform(rho, (entry % K) as u8, (entry / K) as u8);
     }
     a
 }
 
-/// A polynomial with small coefficients, from SHAKE256 over a secret seed
-/// and a counter (PRF and SamplePolyCBD with η = 2, FIPS 203, algorithm
-/// 8): each coefficient is two bits added minus two bits added.
-fn sample_small(seed: &[u8; 32], counter: u8) -> Poly {
-    let mut bytes: [u8; 128] = shake256(&[seed, &[counter]]);
-    let mut out = ZERO;
-    for (pair, byte) in out.chunks_exact_mut(2).zip(&bytes) {
+wide! {
+/// SamplePolyCBD with η = 2 (FIPS 203, algorithm 8): each coefficient is
+/// two bits added minus two bits added.
+fn small(bytes: &[u8], out: &mut Poly) {
+    for (pair, byte) in out.chunks_exact_mut(2).zip(bytes) {
         for (c, nibble) in pair.iter_mut().zip([byte & 0x0f, byte >> 4]) {
             let x = i16::from(nibble & 1) + i16::from((nibble >> 1) & 1);
             let y = i16::from((nibble >> 2) & 1) + i16::from(nibble >> 3);
             *c = x - y;
         }
     }
-    wipe(&mut bytes);
-    out
+}
 }
 
+/// Polynomials with small coefficients, from SHAKE256 over a secret seed
+/// and a counter (PRF, then SamplePolyCBD): `out[n]` is that of counter
+/// `n`.
+fn noise<const M: usize>(seed: &[u8; 32], mut out: [&mut Poly; M]) {
+    let mut at = 0;
+    if super::has_wide() {
+        // Four at a time, on one permutation for the four; the last four
+        // may run past `M`, and those are dropped.
+        while at < M {
+            let counters = [0, 1, 2, 3].map(|k| [(at + k) as u8]);
+            let xof = shake256x4(
+                seed,
+                [&counters[0], &counters[1], &counters[2], &counters[3]],
+            );
+            let mut blocks = [[0u8; 128]; 4];
+            xof.read(&mut blocks);
+            for (out, block) in out[at..].iter_mut().zip(&blocks) {
+                small(block, out);
+            }
+            for block in &mut blocks {
+                wipe(block);
+            }
+            at += 4;
+        }
+    }
+    for (at, out) in out.iter_mut().enumerate().skip(at) {
+        let mut bytes: [u8; 128] = shake256(&[seed, &[at as u8]]);
+        small(&bytes, out);
+        wipe(&mut bytes);
+    }
+}
+
+wide! {
 /// ByteEncode₁₂: 384 bytes for a polynomial.
 fn encode12(f: &Poly, out: &mut [u8]) {
     for (pair, bytes) in f.chunks_exact(2).zip(out.chunks_exact_mut(3)) {
@@ -326,7 +402,9 @@ fn encode12(f: &Poly, out: &mut [u8]) {
         bytes[2] = (b >> 4) as u8;
     }
 }
+}
 
+wide! {
 /// ByteDecode₁₂, of a key the peer sent: `None` when a coefficient is not
 /// below q (the modulus check of FIPS 203, section 7.2).
 fn decode12(bytes: &[u8]) -> Option<Poly> {
@@ -340,7 +418,9 @@ fn decode12(bytes: &[u8]) -> Option<Poly> {
     }
     Some(f)
 }
+}
 
+wide! {
 /// Compress₁₀ then ByteEncode₁₀: 320 bytes for a polynomial.
 fn compress10(f: &Poly, out: &mut [u8]) {
     for (four, bytes) in f.chunks_exact(4).zip(out.chunks_exact_mut(5)) {
@@ -357,7 +437,9 @@ fn compress10(f: &Poly, out: &mut [u8]) {
         bytes[4] = (c[3] >> 2) as u8;
     }
 }
+}
 
+wide! {
 /// ByteDecode₁₀ then Decompress₁₀.
 fn decompress10(bytes: &[u8]) -> Poly {
     let mut f = ZERO;
@@ -376,7 +458,9 @@ fn decompress10(bytes: &[u8]) -> Poly {
     }
     f
 }
+}
 
+wide! {
 /// Compress₄ then ByteEncode₄: 128 bytes for a polynomial.
 fn compress4(f: &Poly, out: &mut [u8]) {
     for (pair, byte) in f.chunks_exact(2).zip(out) {
@@ -384,7 +468,9 @@ fn compress4(f: &Poly, out: &mut [u8]) {
         *byte = compress(a, 4) as u8 | (compress(b, 4) << 4) as u8;
     }
 }
+}
 
+wide! {
 /// ByteDecode₄ then Decompress₄.
 fn decompress4(bytes: &[u8]) -> Poly {
     let mut f = ZERO;
@@ -394,7 +480,9 @@ fn decompress4(bytes: &[u8]) -> Poly {
     }
     f
 }
+}
 
+wide! {
 /// A 32-byte message as a polynomial: each bit is 0 or ⌈q/2⌋
 /// (ByteDecode₁ then Decompress₁). The bit picks the value through a mask,
 /// not a branch.
@@ -408,7 +496,9 @@ fn message_poly(m: &[u8; 32]) -> Poly {
     }
     f
 }
+}
 
+wide! {
 /// The message of a polynomial: one bit a coefficient, set when it is
 /// nearer to q/2 than to 0 (Compress₁ then ByteEncode₁).
 fn poly_message(f: &Poly) -> [u8; 32] {
@@ -420,6 +510,7 @@ fn poly_message(f: &Poly) -> [u8; 32] {
     }
     m
 }
+}
 
 fn wipe_vector(v: &mut Vector) {
     for p in v {
@@ -430,9 +521,13 @@ fn wipe_vector(v: &mut Vector) {
 /// K-PKE.Encrypt (FIPS 203, algorithm 14): the message `m` to the key
 /// `(t, a)` with the randomness `r`.
 fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPHERTEXT] {
-    let mut y = [ZERO; K];
-    for (i, y) in y.iter_mut().enumerate() {
-        *y = sample_small(r, i as u8);
+    let (mut y, mut e1, mut e2) = ([ZERO; K], [ZERO; K], ZERO);
+    {
+        // The counters of FIPS 203: y, then e₁, then e₂.
+        let ([y0, y1, y2], [e10, e11, e12]) = (&mut y, &mut e1);
+        noise(r, [y0, y1, y2, e10, e11, e12, &mut e2]);
+    }
+    for y in &mut y {
         ntt(y);
     }
     let mut c = [0u8; CIPHERTEXT];
@@ -443,10 +538,8 @@ fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPH
             add_product(&mut u, &a[j][i], &y[j]);
         }
         inverse_ntt(&mut u);
-        let mut e1 = sample_small(r, (K + i) as u8);
-        add_to(&mut u, &e1);
+        add_to(&mut u, &e1[i]);
         compress10(&u, &mut c[320 * i..320 * (i + 1)]);
-        wipe(&mut e1);
         wipe(&mut u);
     }
     // v = NTT⁻¹(t̂ᵀ ∘ ŷ) + e₂ + μ
@@ -455,11 +548,11 @@ fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPH
         add_product(&mut v, &t[i], &y[i]);
     }
     inverse_ntt(&mut v);
-    let mut e2 = sample_small(r, 2 * K as u8);
     add_to(&mut v, &e2);
     let mut mu = message_poly(m);
     add_to(&mut v, &mu);
     compress4(&v, &mut c[320 * K..]);
+    wipe_vector(&mut e1);
     wipe(&mut e2);
     wipe(&mut mu);
     wipe(&mut v);
@@ -499,8 +592,13 @@ impl DecapsKey {
             hash: [0; 32],
             z: seed[32..].try_into().expect("32 of 64 bytes"),
         });
-        for (i, s) in key.s.iter_mut().enumerate() {
-            *s = sample_small(&sigma, i as u8);
+        let mut e = [ZERO; K];
+        {
+            // The counters of FIPS 203: s, then e.
+            let ([s0, s1, s2], [e0, e1, e2]) = (&mut key.s, &mut e);
+            noise(&sigma, [s0, s1, s2, e0, e1, e2]);
+        }
+        for s in &mut key.s {
             ntt(s);
         }
         // t̂ = Â ∘ ŝ + ê
@@ -509,16 +607,15 @@ impl DecapsKey {
             for j in 0..K {
                 add_product(&mut t, &key.a[i][j], &key.s[j]);
             }
-            let mut e = sample_small(&sigma, (K + i) as u8);
-            ntt(&mut e);
-            for (t, e) in t.iter_mut().zip(&e) {
+            ntt(&mut e[i]);
+            for (t, e) in t.iter_mut().zip(&e[i]) {
                 // The products carry 1/R: times R, then the noise.
                 *t = canonical(montgomery(R_SQUARED, *t) + *e) as i16;
             }
-            wipe(&mut e);
             encode12(&t, &mut key.encaps_key[384 * i..384 * (i + 1)]);
             key.t[i] = t;
         }
+        wipe_vector(&mut e);
         key.encaps_key[384 * K..].copy_from_slice(&rho);
         key.hash = sha3_256(&[&key.encaps_key]);
         wipe(&mut seed);
@@ -885,6 +982,60 @@ mod tests {
             assert_ne!(got, shared, "byte {at}");
             let expected: [u8; 32] = shake256(&[&seed[32..], &bad]);
             assert_eq!(got, expected, "byte {at}");
+        }
+    }
+
+    /// The code for processors with AVX2 and the code for any processor
+    /// make the same keys, ciphertexts and secrets, rejections included.
+    /// (Where the processor has no AVX2 this compares one code with
+    /// itself; the vectors in `pq_referee` judge it there.)
+    #[test]
+    fn both_codes_give_the_same_bytes() {
+        for n in 0..if cfg!(miri) { 1 } else { 50 } {
+            let run = || {
+                let key = DecapsKey::generate(seed64(n));
+                let (c, shared) = encapsulate(key.encaps_key(), [n ^ 0x3c; 32]).unwrap();
+                let mut bad = c;
+                bad[usize::from(n) * 21] ^= 0x10;
+                let rejected = key.decapsulate(&bad);
+                assert_eq!(key.decapsulate(&c), shared);
+                (key.to_bytes(), c, shared, rejected)
+            };
+            assert!(run() == super::super::portable(run), "seed {n}");
+        }
+    }
+
+    /// The matrix sampled four entries at a time is the matrix sampled an
+    /// entry at a time, and so is the noise.
+    #[test]
+    fn samples_four_at_a_time_are_the_samples_one_at_a_time() {
+        for n in 0..if cfg!(miri) { 1 } else { 40 } {
+            let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(13) ^ n);
+            let a = matrix(&seed);
+            for (i, row) in a.iter().enumerate() {
+                for (j, entry) in row.iter().enumerate() {
+                    assert!(
+                        entry == &sample_uniform(&seed, j as u8, i as u8),
+                        "{n} {i} {j}"
+                    );
+                }
+            }
+            assert!(a == super::super::portable(|| matrix(&seed)));
+            let sample = || {
+                let mut out = [ZERO; 7];
+                let [a, b, c, d, e, f, g] = &mut out;
+                noise(&seed, [a, b, c, d, e, f, g]);
+                out
+            };
+            let (wide, any) = (sample(), super::super::portable(sample));
+            assert!(wide == any, "noise of {n}");
+            for (counter, poly) in any.iter().enumerate() {
+                let bytes: [u8; 128] = shake256(&[&seed, &[counter as u8]]);
+                let mut expected = ZERO;
+                small(&bytes, &mut expected);
+                assert!(poly == &expected);
+                assert!(poly.iter().all(|c| (-2..=2).contains(c)));
+            }
         }
     }
 

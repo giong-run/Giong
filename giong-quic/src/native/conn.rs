@@ -13,6 +13,7 @@
 //! stateless resets, path validation and migration.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
@@ -438,7 +439,9 @@ pub struct Connection {
     bidi: Limits,
     uni: Limits,
     flow: ConnFlow,
-    retx: HashMap<u32, Vec<Retx>>,
+    retx: HashMap<u32, Vec<Retx>, BuildHasherDefault<TokenHasher>>,
+    /// Emptied record lists, for the next packets.
+    retx_spare: Vec<Vec<Retx>>,
     next_token: u32,
     handshake_done_due: bool,
     /// Server: tokens to send in NEW_TOKEN frames, and those sent and not
@@ -547,6 +550,32 @@ fn sidx(s: SpaceId) -> usize {
 }
 
 const SPACES: [SpaceId; 3] = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
+
+/// Emptied record lists a connection keeps for its next packets: about a
+/// window's worth of packets in flight at a time.
+const RETX_SPARE: usize = 256;
+
+/// The hasher of packet tokens: a connection's own counter, never the
+/// peer's choice, so a multiply spreads them well enough (SipHash cost
+/// more than 1% of a bulk send).
+#[derive(Default)]
+struct TokenHasher(u64);
+
+impl Hasher for TokenHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0 = u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
 
 /// Our connection IDs the peer holds at most, whatever its limit.
 const MAX_LOCAL_CIDS: u64 = 8;
@@ -695,7 +724,8 @@ impl Connection {
             bidi: Limits::new(0, config.max_streams_bidi),
             uni: Limits::new(0, config.max_streams_uni),
             flow: ConnFlow::new(0, config.conn_window),
-            retx: HashMap::new(),
+            retx: HashMap::default(),
+            retx_spare: Vec::new(),
             next_token: 0,
             handshake_done_due: false,
             new_tokens_due: Vec::new(),
@@ -943,8 +973,11 @@ impl Connection {
             if sent.in_flight {
                 self.in_flight = self.in_flight.saturating_sub(u64::from(sent.size));
             }
-            for r in self.retx.remove(&sent.token).unwrap_or_default() {
-                self.on_lost(r);
+            if let Some(mut records) = self.retx.remove(&sent.token) {
+                for r in records.drain(..) {
+                    self.on_lost(r);
+                }
+                self.recycle(records);
             }
         }
         self.pto_count = 0;
@@ -1779,10 +1812,11 @@ impl Connection {
                         self.cc
                             .on_ack(now, p.time, u64::from(p.size), limited, &self.rtt);
                     }
-                    if let Some(records) = self.retx.remove(&p.token) {
-                        for r in records {
+                    if let Some(mut records) = self.retx.remove(&p.token) {
+                        for r in records.drain(..) {
                             self.on_acked(r);
                         }
+                        self.recycle(records);
                     }
                 }
                 // A client's PTO backoff survives an Initial ACK until it
@@ -2105,13 +2139,14 @@ impl Connection {
         let mut persistent = false;
         let max_ack_delay = self.peer_max_ack_delay();
         for p in &lost {
-            let records = self.retx.remove(&p.token).unwrap_or_default();
+            let mut records = self.retx.remove(&p.token).unwrap_or_default();
             // A lost MTU probe says the path is narrower, not congested
             // (RFC 9000, 14.4).
             let probe = records.iter().any(|r| matches!(r, Retx::MtuProbe(_)));
-            for r in records {
+            for r in records.drain(..) {
                 self.on_lost(r);
             }
+            self.recycle(records);
             if p.in_flight {
                 self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
             }
@@ -3023,18 +3058,20 @@ impl Connection {
                 self.paced_until = Some(t);
             }
         }
-        let wants: Vec<SpaceId> = SPACES
-            .into_iter()
-            .filter(|s| self.has_to_send(now, *s))
-            .collect();
-        let last = *wants.last()?;
+        let wants = SPACES.map(|s| self.has_to_send(now, s));
+        let Some(last) = SPACES.into_iter().rev().find(|s| wants[sidx(*s)]) else {
+            // Nothing may go: held back by the window or the pacer, or out
+            // of data. Either says whether the window may grow.
+            self.note_limited(now);
+            return None;
+        };
         // Marked once confirmed only: by then every packet is 1-RTT, and a
         // path that drops marked packets cannot stall the handshake.
         self.tx_ecn = self.confirmed && self.ecn.may_mark();
         let mut len = 0;
         let mut initial_eliciting = false;
         let mut has_initial = false;
-        for space in wants {
+        for space in SPACES.into_iter().filter(|s| wants[sidx(*s)]) {
             let pad_to = if space == last {
                 let pad = has_initial || space == SpaceId::Initial;
                 let pad = pad
@@ -3065,19 +3102,7 @@ impl Connection {
                 self.discard(SpaceId::Initial);
             }
         }
-        let paced = self.ack_only && self.paced_until.is_some();
-        let blocked = self.ack_only;
-        self.ack_only = false;
-        // Held back by the window or the pacer: using all it may. Free to
-        // send and out of data: application limited.
-        if blocked {
-            self.app_limited = false;
-        } else if !SPACES.into_iter().any(|s| self.has_to_send(now, s)) {
-            self.app_limited = true;
-        }
-        if paced && !SPACES.into_iter().any(|s| self.has_to_send(now, s)) {
-            self.paced_until = None;
-        }
+        self.note_limited(now);
         if len == 0 {
             return None;
         }
@@ -3122,6 +3147,32 @@ impl Connection {
         let (n, _) = built?;
         self.mtu.on_probe_sent(size);
         Some(n)
+    }
+
+    /// A packet's emptied record list back, for the next packets.
+    fn recycle(&mut self, mut records: Vec<Retx>) {
+        records.clear();
+        if records.capacity() > 0 && self.retx_spare.len() < RETX_SPARE {
+            self.retx_spare.push(records);
+        }
+    }
+
+    /// After a transmit: held back by the window or the pacer, the
+    /// sender uses all it may; free to send and out of data, it is
+    /// application limited, and its window does not grow (RFC 9002, 7.8).
+    fn note_limited(&mut self, now: Instant) {
+        let paced = self.ack_only && self.paced_until.is_some();
+        let blocked = self.ack_only;
+        self.ack_only = false;
+        let more = SPACES.into_iter().any(|s| self.has_to_send(now, s));
+        if blocked {
+            self.app_limited = false;
+        } else if !more {
+            self.app_limited = true;
+        }
+        if paced && !more {
+            self.paced_until = None;
+        }
     }
 
     fn has_to_send(&self, now: Instant, space: SpaceId) -> bool {
@@ -3315,7 +3366,7 @@ impl Connection {
         }
         let end = out.len() - tag;
         let mut w = header_len;
-        let mut records = Vec::new();
+        let mut records = self.retx_spare.pop().unwrap_or_default();
         let mut eliciting = false;
         let mut ack_sent = false;
 
@@ -3456,7 +3507,9 @@ impl Connection {
         packet::seal(&mut out[..total], pn_offset, pn, keys).ok()?;
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1);
-        if !records.is_empty() {
+        if records.is_empty() {
+            self.recycle(records);
+        } else {
             self.retx.insert(token, records);
         }
         // Packets to another address are outside the path's congestion
@@ -5278,8 +5331,11 @@ mod tests {
         let mut at_end: [Option<[usize; 3]>; 3] = [None; 3];
         p.run(|_, server| {
             while server.accept_stream().is_some() {}
+            // All read first: a round can carry much of a window.
             for (i, &id) in ids.iter().enumerate() {
                 server.read(id, |b| got[i] += b.len());
+            }
+            for i in 0..3 {
                 if got[i] == n && at_end[i].is_none() {
                     at_end[i] = Some(got);
                 }
@@ -5487,6 +5543,35 @@ mod tests {
             probes += 1;
         }
         assert_eq!(probes, 2);
+    }
+
+    #[test]
+    fn a_sender_held_by_the_window_grows_it() {
+        // The window full and nothing else due, a transmit sends nothing:
+        // the sender is held by the window, not application limited, so
+        // the acknowledgements that come back grow the window (it once
+        // stayed at the initial 12,000 bytes for a whole bulk transfer).
+        let mut p = pair(Config {
+            pacing: false,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from(vec![7; 4 << 20]));
+        let mut buf = vec![0; 2048];
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            p.server.handle(p.now, &mut buf[..n]);
+        }
+        assert!(!p.client.app_limited, "held by the window, not limited");
+        p.run(|_, s| {
+            s.read(id, |_| {});
+        });
+        let window = p.client.cc.window();
+        assert!(
+            window > 12_000 * 4,
+            "window {window} after 4 MiB: {:?}",
+            p.client.stats()
+        );
     }
 
     #[test]

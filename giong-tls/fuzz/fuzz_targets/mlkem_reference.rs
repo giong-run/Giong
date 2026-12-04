@@ -2,7 +2,9 @@
 //! verified one, byte for byte: the keys of a seed, the ciphertext and
 //! secret of a message, the secret of that ciphertext and of changed and
 //! arbitrary ones (which both answer with the same secret nobody else
-//! arrives at), and which encapsulation keys are refused.
+//! arrives at), and which encapsulation keys are refused. Every input goes
+//! through both of our codes: the one compiled for AVX2 and the one for
+//! any processor.
 #![no_main]
 
 use giong_tls::fuzzing::mlkem768 as ours;
@@ -13,6 +15,13 @@ const ENCAPS_KEY: usize = 1184;
 const CIPHERTEXT: usize = 1088;
 
 fuzz_target!(|data: &[u8]| {
+    // With the code this processor runs (AVX2 where it has it), then with
+    // the code for any processor.
+    compare(data);
+    ours::portable(|| compare(data));
+});
+
+fn compare(data: &[u8]) {
     // 64 bytes: the seed of a key pair. 32 bytes: a message. The rest:
     // changes to the ciphertext and to the key, and a ciphertext of its own.
     if data.len() < 96 {
@@ -73,4 +82,4 @@ fuzz_target!(|data: &[u8]| {
         }
         None => assert!(!theirs::validate_public_key(&their_key)),
     }
-});
+}
