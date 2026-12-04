@@ -28,7 +28,14 @@ use attack::{Counting, Meter, KIB, MIB};
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-const TIMEOUT: Duration = Duration::from_millis(300);
+/// The acceptor's handshake timeout. ThreadSanitizer makes every step
+/// several times slower, so there it is ten times as long: "closed at once,
+/// before the timeout" must still mean before it.
+const TIMEOUT: Duration = if cfg!(giong_tsan) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_millis(300)
+};
 
 /// A TLS server on a worker of its own, whose heap and CPU time `meter`
 /// counts; each handshake's outcome and how long it took go to `outcomes`.

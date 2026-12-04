@@ -5,6 +5,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+/// How long a test waits for the answer it expects before it fails.
+pub const WAIT: Duration = Duration::from_secs(30);
+
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 pub const DATA: u8 = 0;
@@ -284,21 +287,25 @@ impl Conn {
         }
     }
 
-    /// The frames that arrive within `within`, until the connection ends.
-    pub fn frames_for(&mut self, within: Duration) -> Vec<Frame> {
-        let deadline = Instant::now() + within;
+    /// The frames that arrive until `done` says they are what the test
+    /// waits for, the connection ends, or [`WAIT`] passes. A slow build
+    /// (ThreadSanitizer, a loaded runner) only takes longer; the test then
+    /// checks what came.
+    pub fn frames_until(&mut self, mut done: impl FnMut(&[Frame]) -> bool) -> Vec<Frame> {
+        let deadline = Instant::now() + WAIT;
         let mut frames = Vec::new();
-        loop {
+        while !done(&frames) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return frames;
+                break;
             }
             self.stream.set_read_timeout(Some(left)).unwrap();
             match self.read_frame() {
                 Some(frame) => frames.push(frame),
-                None => return frames,
+                None => break,
             }
         }
+        frames
     }
 
     pub fn new_stream(&mut self) -> u32 {

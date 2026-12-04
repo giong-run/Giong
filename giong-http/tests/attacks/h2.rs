@@ -182,15 +182,18 @@ fn hpack_bomb() {
     let mark = target.meter.start();
     // 2.8 MB, written while the server answers each bomb with a few bytes.
     c.send(&out);
-    let frames = c.frames_for(Duration::from_secs(2));
+    let refused = |frames: &[Frame]| {
+        frames
+            .iter()
+            .filter(|f| (f.kind == HEADERS || f.kind == RST_STREAM) && f.stream > 1)
+            .count()
+    };
+    let ended = |frames: &[Frame]| frames.iter().any(|f| f.kind == GOAWAY);
+    let frames = c.frames_until(|f| refused(f) >= 200 || ended(f));
     // The first request, whose fields fit, is answered; no handler sees a
     // bomb, and each bomb is refused (431, or its stream reset).
     assert!(target.started() <= 1, "{} handlers", target.started());
-    let refused = frames
-        .iter()
-        .filter(|f| (f.kind == HEADERS || f.kind == RST_STREAM) && f.stream > 1)
-        .count();
-    let ended = frames.iter().any(|f| f.kind == GOAWAY);
+    let (refused, ended) = (refused(&frames), ended(&frames));
     assert!(refused >= 200 || ended, "{refused} bombs refused of 200");
     target.meter.heap_within(&mark, MIB, "HPACK bomb");
     target.meter.cpu_within(&mark, 300 * MS, "HPACK bomb");
@@ -356,7 +359,11 @@ fn flow_control_windows_past_the_limit_nginx_cve_2026_123007() {
     let next = c.new_stream();
     headers(&mut out, next, &request("GET", "/"), true);
     c.send(&out);
-    let frames = c.frames_for(Duration::from_secs(3));
+    let reset = |f: &Frame| {
+        f.kind == RST_STREAM && f.stream == id && f.payload == FLOW_CONTROL_ERROR.to_be_bytes()
+    };
+    let answered = |f: &Frame| f.kind == HEADERS && f.stream == next;
+    let frames = c.frames_until(|frames| frames.iter().any(reset) && frames.iter().any(answered));
     assert!(
         frames.iter().any(|f| f.kind == RST_STREAM
             && f.stream == id
@@ -518,7 +525,12 @@ fn thousands_of_cookie_crumbs() {
     }
     let mark = target.meter.start();
     let _ = c.flood(&out);
-    let frames = c.frames_for(Duration::from_secs(2));
+    // The request is refused: 431, its stream reset, or the connection ended.
+    let frames = c.frames_until(|frames| {
+        frames
+            .iter()
+            .any(|f| matches!(f.kind, HEADERS | RST_STREAM | GOAWAY))
+    });
     assert_eq!(target.started(), 0, "a handler saw 14,000 cookies");
     assert!(!frames.is_empty(), "no answer at all");
     target.meter.heap_within(&mark, MIB, "cookie crumbs");
@@ -541,11 +553,9 @@ fn header_table_sizes_beyond_any_limit() {
         headers(&mut out, id, &request("GET", "/bytes?n=10"), true);
     }
     c.send(&out);
-    let frames = c.frames_for(Duration::from_secs(2));
-    assert!(
-        frames.iter().filter(|f| f.kind == HEADERS).count() >= 50,
-        "not every request was answered"
-    );
+    let answers = |frames: &[Frame]| frames.iter().filter(|f| f.kind == HEADERS).count();
+    let frames = c.frames_until(|frames| answers(frames) >= 50);
+    assert!(answers(&frames) >= 50, "not every request was answered");
     target.meter.heap_within(&mark, MIB, "huge header table");
 
     let mut c = Conn::open(target.connect(), &[]);
