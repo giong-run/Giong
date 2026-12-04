@@ -1,0 +1,82 @@
+name: QUIC interop
+
+# The QUIC interop runner (github.com/quic-interop/quic-interop-runner)
+# between giong (its own QUIC engine and the quinn-proto one) and other
+# implementations, both ways: giong-quic/interop/run.sh. Started by hand, or
+# by a pull request that changes the endpoint: it takes tens of minutes and
+# its peers' images change without us, so it is no required check. The
+# matrix and logs come back as an artifact.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "giong-quic/interop/**"
+      - "giong-http/examples/qns.rs"
+      - ".github/workflows/quic-interop.yml"
+  workflow_dispatch:
+    inputs:
+      peers:
+        description: The runner's names of the peers, comma-separated.
+        default: quinn,quiche,ngtcp2,msquic
+      tests:
+        description: The runner's test names, comma-separated, or onlyTests for all.
+        default: onlyTests
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quic-interop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_STABLE: "1.100.0"
+  CARGO_TERM_COLOR: always
+  # quic-interop-runner, pinned: its checks decide what passes.
+  RUNNER_COMMIT: 6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a
+
+jobs:
+  interop:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [native, quinn]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: quic-interop/quic-interop-runner
+          ref: ${{ env.RUNNER_COMMIT }}
+          path: quic-interop-runner
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      # The simulator's IPv6 networks need it.
+      - run: sudo modprobe ip6table_filter
+      - name: "net: install tshark"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: tshark
+      - name: "net: install the runner's Python packages"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/qir"
+          "$RUNNER_TEMP/qir/bin/pip" install -r quic-interop-runner/requirements.txt
+      - name: Run
+        env:
+          ENGINES: ${{ matrix.engine }}
+        run: |
+          export PATH="$RUNNER_TEMP/qir/bin:$PATH"
+          giong-quic/interop/run.sh quic-interop-runner \
+              "${{ inputs.peers || 'quinn,quiche,ngtcp2,msquic' }}" \
+              "${{ inputs.tests || 'onlyTests' }}" "interop-${{ matrix.engine }}" || true
+          test -f "interop-${{ matrix.engine }}/result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: quic-interop-${{ matrix.engine }}
+          path: interop-${{ matrix.engine }}
+          retention-days: 14
