@@ -121,8 +121,20 @@ fn leaf(pem: &[u8]) -> CertificateDer<'static> {
     CertificateDer::from_pem_slice(pem).unwrap()
 }
 
+/// A file of `tests/data/mldsa`, compiled in: CI runs some test binaries
+/// away from the source tree (in virtual machines, on other kernels).
 fn pem(name: &str) -> Vec<u8> {
-    std::fs::read(format!("tests/data/mldsa/{name}")).unwrap()
+    match name {
+        "root.pem" => include_bytes!("../tests/data/mldsa/root.pem").to_vec(),
+        "intermediate.pem" => include_bytes!("../tests/data/mldsa/intermediate.pem").to_vec(),
+        "server.pem" => include_bytes!("../tests/data/mldsa/server.pem").to_vec(),
+        "server.key" => include_bytes!("../tests/data/mldsa/server.key").to_vec(),
+        "client.pem" => include_bytes!("../tests/data/mldsa/client.pem").to_vec(),
+        "client.key" => include_bytes!("../tests/data/mldsa/client.key").to_vec(),
+        "message.bin" => include_bytes!("../tests/data/mldsa/message.bin").to_vec(),
+        "message.sig" => include_bytes!("../tests/data/mldsa/message.sig").to_vec(),
+        other => panic!("no test file {other}"),
+    }
 }
 
 fn cert(name: &str) -> CertificateDer<'static> {
@@ -405,7 +417,7 @@ fn openssl_3_5_interoperates() {
     use std::process::{Command, Stdio};
 
     let openssl = std::env::var("GIONG_OPENSSL").expect("GIONG_OPENSSL");
-    let dir = "tests/data/mldsa";
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mldsa");
 
     // OpenSSL serves; giong-tls connects.
     let port = 47_000 + (std::process::id() % 1000) as u16;
