@@ -248,6 +248,13 @@ pub(crate) struct Records {
     resumed: bool,
     warnings_left: u8,
     key_updates_left: u8,
+    /// A `KeyUpdate` answering the peer's request was queued, and no data
+    /// was sent since: further requests change nothing (RFC 8446, 4.6.3:
+    /// "an implementation which receives multiple KeyUpdates while it is
+    /// silent [responds] with a single update", as rustls does). Without
+    /// it, a peer that asks again and again and never reads would make
+    /// this side queue an answer per request.
+    answered: bool,
 }
 
 impl Records {
@@ -280,6 +287,7 @@ impl Records {
             resumed: settled.resumed,
             warnings_left: WARNINGS,
             key_updates_left: KEY_UPDATES,
+            answered: false,
         })
     }
 
@@ -558,9 +566,10 @@ impl Records {
             .next_secrets(false)
             .map_err(|e| fail(AlertDescription::InternalError, e))?;
         self.rx = Key::new(seq, &secrets).map_err(|e| fail(AlertDescription::InternalError, e))?;
-        if requested {
+        if requested && !self.answered {
             self.update_sending_key(queued)
                 .map_err(|e| fail(AlertDescription::InternalError, e))?;
+            self.answered = true;
         }
         Ok(())
     }
@@ -600,8 +609,11 @@ impl Records {
     fn seal_record(&mut self, typ: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         debug_assert!(payload.len() <= MAX_PLAINTEXT);
         // One record below the limit: the KeyUpdate needs the old key.
-        if typ == APPLICATION_DATA && self.tx.seq.saturating_add(1) >= self.record_limit {
-            self.update_sending_key(out)?;
+        if typ == APPLICATION_DATA {
+            if self.tx.seq.saturating_add(1) >= self.record_limit {
+                self.update_sending_key(out)?;
+            }
+            self.answered = false;
         }
         let len = payload.len() + 1 + TAG;
         let header = [APPLICATION_DATA, 3, 3, (len >> 8) as u8, len as u8];
@@ -924,6 +936,8 @@ mod tests {
     use super::harness::*;
     use super::*;
     use crate::user::User;
+
+    mod attacks;
 
     fn cert() -> (String, String) {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
