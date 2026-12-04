@@ -1,0 +1,65 @@
+# giong-proto: 1 targets: differential 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+view.rs                           718               244    66.02%         113                42    62.83%         591               197    66.67%           0                 0         -
+wire.rs                           282                 8    97.16%          30                 1    96.67%         210                 5    97.62%           0                 0         -
+error.rs                           74                67     9.46%          10                 8    20.00%          72                62    13.89%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            1074               319    70.30%         153                51    66.67%         873               264    69.76%           0                 0         -
+
+## Functions no target enters
+error.rs:
+  50: <giong_proto::error::ErrorKind>::number
+  64: <giong_proto::error::ErrorKind>::summary
+  77: <giong_proto::error::ErrorKind>::fix
+  142: <giong_proto::error::Error>::code
+  148: <giong_proto::error::Error>::offset
+  154: <giong_proto::error::Error>::field
+  160: <giong_proto::error::Error as core::fmt::Display>::fmt
+  179: <core::io::error::Error as core::convert::From<giong_proto::error::Error>>::from
+view.rs:
+  44: <&_ as giong_proto::view::Encode>::encoded_len
+  48: <&_ as giong_proto::view::Encode>::encode_raw
+  215: <giong_proto::view::Spans as core::fmt::Debug>::fmt
+  216: <giong_proto::view::Spans as core::fmt::Debug>::fmt::{closure#0}
+  271: <giong_proto::view::Enum<_> as core::convert::From<_>>::from
+  277: <giong_proto::view::Enum<_> as core::cmp::PartialEq<_>>::eq
+  283: <giong_proto::view::Enum<_> as core::fmt::Debug>::fmt
+  638: <giong_proto::view::Group<_> as giong_proto::view::Kind>::read
+  644: <giong_proto::view::Group<_> as giong_proto::view::Kind>::read_into
+  649: <giong_proto::view::Group<_> as giong_proto::view::Kind>::len
+  653: <giong_proto::view::Group<_> as giong_proto::view::Kind>::put
+  657: <giong_proto::view::Group<_> as giong_proto::view::Kind>::put_field
+  663: <giong_proto::view::Group<_> as giong_proto::view::Kind>::field_len
+  690: <giong_proto::view::Repeated<_> as core::clone::Clone>::clone
+  753: <giong_proto::view::Repeated<_>>::is_empty
+  771: <giong_proto::view::Repeated<_>>::first
+  776: <giong_proto::view::Repeated<_>>::to_vec
+  827: <giong_proto::view::Repeated<_> as core::fmt::Debug>::fmt
+  835: <&giong_proto::view::Repeated<_> as core::iter::traits::collect::IntoIterator>::into_iter
+  901: <giong_proto::view::RepeatedIter<_> as core::iter::traits::iterator::Iterator>::size_hint
+  926: <giong_proto::view::Lazy<_> as core::clone::Clone>::clone
+  949: <giong_proto::view::Lazy<_>>::read_group
+  958: <giong_proto::view::Lazy<_>>::is_some
+  978: <giong_proto::view::Lazy<_>>::clear
+  984: <giong_proto::view::Lazy<_> as core::fmt::Debug>::fmt
+  1008: <giong_proto::view::MapEntry<_, _> as core::clone::Clone>::clone
+  1064: <giong_proto::view::Map<_, _> as core::clone::Clone>::clone
+  1085: <giong_proto::view::Map<_, _>>::len
+  1090: <giong_proto::view::Map<_, _>>::is_empty
+  1095: <giong_proto::view::Map<_, _>>::iter
+  1096: <giong_proto::view::Map<_, _>>::iter::{closure#0}
+  1101: <giong_proto::view::Map<_, _>>::get
+  1131: <giong_proto::view::Map<_, _> as core::fmt::Debug>::fmt
+  1218: giong_proto::view::repeated_len::<_>
+  1224: giong_proto::view::repeated_len::<_>::{closure#0}
+  1230: giong_proto::view::repeated_len::<_>::{closure#1}
+  1237: giong_proto::view::put_repeated::<_>
+  1248: giong_proto::view::put_repeated::<_>::{closure#0}
+  1266: giong_proto::view::message_len::<_>
+  1272: giong_proto::view::put_message::<_>
+  1280: giong_proto::view::group_len::<_>
+  1286: giong_proto::view::put_group::<_>
+wire.rs:
+  381: giong_proto::wire::put_bytes

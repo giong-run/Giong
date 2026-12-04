@@ -1,0 +1,2418 @@
+# giong: 3 targets: dns_response resolv_conf udp_control 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+sandbox/linux.rs                  323               323     0.00%          27                27     0.00%         332               332     0.00%           0                 0         -
+runtime.rs                       1460              1460     0.00%         199               199     0.00%        1423              1423     0.00%           0                 0         -
+net/udp.rs                        447               382    14.54%          55                47    14.55%         365               320    12.33%           0                 0         -
+net/splice.rs                     243               243     0.00%          25                25     0.00%         189               189     0.00%           0                 0         -
+net/dns.rs                       1019               571    43.96%          98                71    27.55%         825               508    38.42%           0                 0         -
+net/fds.rs                        247               247     0.00%          22                22     0.00%         246               246     0.00%           0                 0         -
+net/addr.rs                       159               159     0.00%          22                22     0.00%         139               139     0.00%           0                 0         -
+net/sendq.rs                      168               168     0.00%          19                19     0.00%         156               156     0.00%           0                 0         -
+net/share.rs                      196               196     0.00%          16                16     0.00%         159               159     0.00%           0                 0         -
+net/unix.rs                       403               403     0.00%          90                90     0.00%         352               352     0.00%           0                 0         -
+net/inherit.rs                    239               239     0.00%          29                29     0.00%         214               214     0.00%           0                 0         -
+net/balance.rs                    290               290     0.00%          30                30     0.00%         231               231     0.00%           0                 0         -
+net/activation.rs                 159               159     0.00%          23                23     0.00%         147               147     0.00%           0                 0         -
+slab.rs                           191               191     0.00%          28                28     0.00%         183               183     0.00%           0                 0         -
+task/ready.rs                      59                59     0.00%          10                10     0.00%          57                57     0.00%           0                 0         -
+task/local.rs                      56                56     0.00%          15                15     0.00%          73                73     0.00%           0                 0         -
+task/group.rs                     101               101     0.00%          17                17     0.00%         100               100     0.00%           0                 0         -
+task/context.rs                   114               114     0.00%          27                27     0.00%         107               107     0.00%           0                 0         -
+task/error.rs                      26                26     0.00%           6                 6     0.00%          37                37     0.00%           0                 0         -
+task/scope.rs                     313               313     0.00%          41                41     0.00%         323               323     0.00%           0                 0         -
+task/deadline.rs                   28                28     0.00%           8                 8     0.00%          28                28     0.00%           0                 0         -
+process/pipe.rs                   208               208     0.00%          36                36     0.00%         188               188     0.00%           0                 0         -
+process/sys.rs                     46                46     0.00%           3                 3     0.00%          47                47     0.00%           0                 0         -
+driver/epoll.rs                   118               118     0.00%          12                12     0.00%         103               103     0.00%           0                 0         -
+driver/readiness.rs              1134              1134     0.00%         101               101     0.00%         971               971     0.00%           0                 0         -
+driver/budget.rs                   33                33     0.00%           8                 8     0.00%          30                30     0.00%           0                 0         -
+driver/mod.rs                     556               556     0.00%          85                85     0.00%         509               509     0.00%           0                 0         -
+driver/uring.rs                  1461              1461     0.00%         113               113     0.00%        1308              1308     0.00%           0                 0         -
+driver/blocking.rs                141               141     0.00%          19                19     0.00%         133               133     0.00%           0                 0         -
+signal.rs                         177               177     0.00%          26                26     0.00%         162               162     0.00%           0                 0         -
+fs.rs                             878               878     0.00%         140               140     0.00%         774               774     0.00%           0                 0         -
+process.rs                        292               292     0.00%          48                48     0.00%         281               281     0.00%           0                 0         -
+pool.rs                           214               214     0.00%          18                18     0.00%         205               205     0.00%           0                 0         -
+observe/panic_hook.rs              62                62     0.00%           8                 8     0.00%          64                64     0.00%           0                 0         -
+observe/requests.rs               514               514     0.00%          76                76     0.00%         459               459     0.00%           0                 0         -
+record_off.rs                       3                 3     0.00%           1                 1     0.00%           3                 3     0.00%           0                 0         -
+sync.rs                           101               101     0.00%          16                16     0.00%         106               106     0.00%           0                 0         -
+sys/socket.rs                     334               334     0.00%          58                58     0.00%         284               284     0.00%           0                 0         -
+sys/linux.rs                      367               367     0.00%          47                47     0.00%         309               309     0.00%           0                 0         -
+sys/unix.rs                       225               225     0.00%          28                28     0.00%         215               215     0.00%           0                 0         -
+sys/uring.rs                      395               395     0.00%          57                57     0.00%         433               433     0.00%           0                 0         -
+buf.rs                            494               494     0.00%          72                72     0.00%         444               444     0.00%           0                 0         -
+ipc.rs                            759               759     0.00%          78                78     0.00%         725               725     0.00%           0                 0         -
+kbox.rs                            24                24     0.00%           7                 7     0.00%          21                21     0.00%           0                 0         -
+lib.rs                              3                 0   100.00%           1                 0   100.00%           3                 0   100.00%           0                 0         -
+budget.rs                         538               538     0.00%          78                78     0.00%         516               516     0.00%           0                 0         -
+error.rs                          124               106    14.52%          20                16    20.00%         118                92    22.03%           0                 0         -
+net.rs                            953               953     0.00%         140               140     0.00%         901               901     0.00%           0                 0         -
+sync/bounded.rs                   230               230     0.00%          33                33     0.00%         231               231     0.00%           0                 0         -
+sync/oneshot.rs                   100               100     0.00%          16                16     0.00%         104               104     0.00%           0                 0         -
+sandbox.rs                        270               270     0.00%          43                43     0.00%         315               315     0.00%           0                 0         -
+ipc/ring.rs                       169               169     0.00%          16                16     0.00%         140               140     0.00%           0                 0         -
+observe.rs                        213               213     0.00%          33                33     0.00%         223               223     0.00%           0                 0         -
+lane.rs                           165               165     0.00%          25                25     0.00%         191               191     0.00%           0                 0         -
+op.rs                             153               153     0.00%          17                17     0.00%         137               137     0.00%           0                 0         -
+notify.rs                          62                62     0.00%          15                15     0.00%          53                53     0.00%           0                 0         -
+time.rs                           471               471     0.00%          64                64     0.00%         448               448     0.00%           0                 0         -
+taskbox.rs                        147               147     0.00%          25                25     0.00%         148               148     0.00%           0                 0         -
+executor.rs                       493               493     0.00%          75                75     0.00%         487               487     0.00%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                           18868             18334     2.83%        2465              2425     1.62%       17475             17084     2.24%           0                 0         -
+
+## Functions no target enters
+budget.rs:
+  149: <giong::budget::Limits as core::default::Default>::default
+  156: <giong::budget::Limits>::new
+  168: <giong::budget::Limits>::tasks
+  176: <giong::budget::Limits>::memory
+  185: <giong::budget::Limits>::io
+  193: <giong::budget::Limits>::compute
+  203: <giong::budget::Limits>::compute_weight
+  236: <giong::budget::Gate>::new
+  248: <giong::budget::Gate>::limit
+  253: <giong::budget::Gate>::take
+  278: <giong::budget::Gate>::try_take
+  283: <giong::budget::Gate>::force
+  288: <giong::budget::Gate>::give
+  299: <giong::budget::Gate>::grant
+  313: <giong::budget::Gate>::grant_locked
+  334: <giong::budget::Gate>::take_or_wait
+  362: <giong::budget::Gate>::poll_waiter
+  363: <giong::budget::Gate>::poll_waiter::{closure#0}
+  389: <giong::budget::Gate>::cancel
+  396: <giong::budget::Gate>::cancel::{closure#0}
+  413: <giong::budget::Gate>::set_limit
+  420: <giong::budget::Gate>::stats
+  499: <giong::budget::Budget as core::fmt::Debug>::fmt
+  516: <giong::budget::Budget>::new::<_>
+  533: <giong::budget::Budget>::name
+  538: <giong::budget::Budget>::limits
+  556: <giong::budget::Budget>::set_limits
+  571: <giong::budget::Budget>::stats
+  597: <giong::budget::Budget>::spawn::<_>
+  604: <giong::budget::Budget>::spawn::<_>::{closure#0}
+  624: <giong::budget::Budget>::try_spawn::<_>
+  649: <giong::budget::Budget>::reserve
+  673: <giong::budget::Budget>::try_reserve
+  694: <giong::budget::Budget>::spawn_compute::<_, _>
+  698: <giong::budget::Budget>::spawn_compute::<_, _>::{closure#0}
+  702: <giong::budget::Budget>::spawn_compute::<_, _>::{closure#0}::{closure#0}
+  717: <giong::budget::Budget>::try_spawn_compute::<_, _>
+  726: <giong::budget::Budget>::try_spawn_compute::<_, _>::{closure#0}
+  735: <giong::budget::Budget>::enter::<_>
+  742: <giong::budget::Budget>::check_fits
+  760: <giong::budget::Budget>::refuse
+  785: giong::budget::current
+  786: giong::budget::current::{closure#0}
+  790: giong::budget::current::{closure#1}
+  804: giong::budget::arc_of
+  825: <giong::budget::Reservation>::bytes
+  831: <giong::budget::Reservation>::release
+  839: <giong::budget::Reservation as core::ops::drop::Drop>::drop
+  845: <giong::budget::Reservation as core::fmt::Debug>::fmt
+  862: <giong::budget::TaskCharge>::new::<_>
+  866: <giong::budget::TaskCharge>::with_size
+  874: <giong::budget::TaskCharge>::inherit
+  883: <giong::budget::TaskCharge>::run::<core::task::poll::Poll<()>, <giong::executor::Charged as giong::executor::Runnable>::run::{closure#0}>
+  885: <giong::budget::TaskCharge>::run::<core::task::poll::Poll<()>, <giong::executor::Charged as giong::executor::Runnable>::run::{closure#0}>::{closure#0}
+  892: <giong::budget::TaskCharge as core::ops::drop::Drop>::drop
+  902: <giong::budget::ComputeCharge>::class
+  906: <giong::budget::ComputeCharge>::weight
+  911: <giong::budget::ComputeCharge>::owner
+  918: <giong::budget::ComputeCharge as core::ops::drop::Drop>::drop
+  925: giong::budget::charge_compute
+  926: giong::budget::charge_compute::{closure#0}
+  940: <giong::budget::IoCharge as core::ops::drop::Drop>::drop
+  950: giong::budget::take_io
+  961: giong::budget::take_io::{closure#0}
+  974: giong::budget::give_io
+  993: giong::budget::hold_io
+  1007: giong::budget::release_io
+  1018: giong::budget::spawn_charged::<_>
+  1027: giong::budget::spawn_charged::<_>::{closure#0}
+  1039: <giong::budget::InBudget<_> as core::fmt::Debug>::fmt
+  1050: <giong::budget::Restore as core::ops::drop::Drop>::drop
+  1052: <giong::budget::Restore as core::ops::drop::Drop>::drop::{closure#0}
+  1059: <giong::budget::InBudget<_> as core::future::future::Future>::poll
+  1069: <giong::budget::InBudget<_> as core::future::future::Future>::poll::{closure#0}
+  1087: <giong::budget::Acquire>::new
+  1100: <giong::budget::Acquire as core::future::future::Future>::poll
+  1121: <giong::budget::Acquire as core::ops::drop::Drop>::drop
+buf.rs:
+  39: <_ as giong::buf::IoBuf>::is_empty
+  71: <alloc::vec::Vec<u8> as giong::buf::IoBuf>::as_ptr
+  74: <alloc::vec::Vec<u8> as giong::buf::IoBuf>::len
+  82: <alloc::vec::Vec<u8> as giong::buf::IoBufMut>::as_mut_ptr
+  89: <alloc::vec::Vec<u8> as giong::buf::IoBufMut>::capacity
+  92: <alloc::vec::Vec<u8> as giong::buf::IoBufMut>::set_init
+  99: <alloc::string::String as giong::buf::IoBuf>::as_ptr
+  102: <alloc::string::String as giong::buf::IoBuf>::len
+  109: <alloc::boxed::Box<[u8]> as giong::buf::IoBuf>::as_ptr
+  112: <alloc::boxed::Box<[u8]> as giong::buf::IoBuf>::len
+  120: <alloc::rcs::rc::Rc<[u8]> as giong::buf::IoBuf>::as_ptr
+  123: <alloc::rcs::rc::Rc<[u8]> as giong::buf::IoBuf>::len
+  131: <alloc::rcs::arc::Arc<[u8]> as giong::buf::IoBuf>::as_ptr
+  134: <alloc::rcs::arc::Arc<[u8]> as giong::buf::IoBuf>::len
+  141: <&[u8] as giong::buf::IoBuf>::as_ptr
+  144: <&[u8] as giong::buf::IoBuf>::len
+  151: <&str as giong::buf::IoBuf>::as_ptr
+  154: <&str as giong::buf::IoBuf>::len
+  162: <alloc::borrow::Cow<[u8]> as giong::buf::IoBuf>::as_ptr
+  165: <alloc::borrow::Cow<[u8]> as giong::buf::IoBuf>::len
+  185: giong::buf::is_shared::<_>
+  198: giong::buf::sharing::<_>
+  223: <giong::buf::Mapping>::new
+  264: <giong::buf::Mapping as core::ops::drop::Drop>::drop
+  296: <giong::buf::RingId>::group
+  300: <giong::buf::RingId>::other
+  333: <giong::buf::Ring>::new
+  343: <giong::buf::Ring>::size
+  347: <giong::buf::Ring>::with_map
+  359: <giong::buf::Ring>::entries
+  445: <giong::buf::BufPool>::new
+  462: <giong::buf::BufPool>::new::{closure#0}
+  475: <giong::buf::BufPool>::with_memory
+  478: <giong::buf::BufPool>::with_memory::{closure#0}
+  497: <giong::buf::BufPool>::ring
+  501: <giong::buf::BufPool>::slot
+  507: <giong::buf::BufPool>::ring_addr
+  513: <giong::buf::BufPool>::set_registered
+  518: <giong::buf::BufPool>::is_registered
+  525: <giong::buf::BufPool>::max_target
+  535: <giong::buf::BufPool>::start
+  559: <giong::buf::BufPool>::refill
+  581: <giong::buf::BufPool>::ran_dry
+  585: <giong::buf::BufPool>::fill_to
+  601: <giong::buf::BufPool>::buf_len
+  605: <giong::buf::BufPool>::count
+  611: <giong::buf::BufPool>::free
+  612: <giong::buf::BufPool>::free::{closure#0}
+  618: <giong::buf::BufPool>::ensure_published
+  633: <giong::buf::BufPool>::no_spare
+  645: <giong::buf::BufPool>::received
+  691: <giong::buf::BufPool>::taken
+  699: <giong::buf::BufPool>::head_bid
+  735: <giong::buf::BufPool>::received_bundle::<<giong::driver::uring::Uring>::unbundle::{closure#0}>
+  787: <giong::buf::BufPool>::next_free
+  798: <giong::buf::BufPool>::take_next
+  808: <giong::buf::BufPool>::release
+  826: <giong::buf::BufPool>::recycle
+  846: <giong::buf::BufPool>::wait
+  848: <giong::buf::BufPool>::wait::{closure#0}
+  855: <giong::buf::BufPool>::push
+  878: <giong::buf::BufPool>::publish_tail
+  890: <giong::buf::BufPool>::copy_out
+  894: <giong::buf::BufPool>::slice
+  942: <giong::buf::RecvBuf>::pooled
+  948: <giong::buf::RecvBuf>::heap
+  954: <giong::buf::RecvBuf>::eof
+  965: <giong::buf::RecvBuf>::as_slice
+  976: <giong::buf::RecvBuf as core::ops::deref::Deref>::deref
+  982: <giong::buf::RecvBuf as core::convert::AsRef<[u8]>>::as_ref
+  988: <giong::buf::RecvBuf as core::fmt::Debug>::fmt
+  996: <giong::buf::RecvBuf as core::ops::drop::Drop>::drop
+driver/blocking.rs:
+  71: giong::driver::blocking::pool
+  74: giong::driver::blocking::pool::{closure#0}
+  87: giong::driver::blocking::spawn
+  107: giong::driver::blocking::spawn::{closure#0}
+  133: giong::driver::blocking::start
+  136: giong::driver::blocking::start::{closure#0}
+  141: giong::driver::blocking::work
+  155: giong::driver::blocking::work::{closure#0}
+  169: giong::driver::blocking::watch
+  188: giong::driver::blocking::watch::{closure#0}
+  209: <giong::driver::blocking::Completions>::new
+  218: <giong::driver::blocking::Completions>::fd
+  223: <giong::driver::blocking::Completions>::push
+  231: <giong::driver::blocking::Completions>::any
+  241: <giong::driver::blocking::Completions>::quiet
+  254: <giong::driver::blocking::Completions>::take
+  266: <giong::driver::blocking::Cancel>::new
+  270: <giong::driver::blocking::Cancel>::cancel
+  274: <giong::driver::blocking::Cancel>::is_cancelled
+driver/budget.rs:
+  24: giong::driver::budget::refill_budget
+  25: giong::driver::budget::refill_budget::{closure#0}
+  31: giong::driver::budget::spend_budget
+  32: giong::driver::budget::spend_budget::{closure#0}
+  44: giong::driver::budget::spent
+  65: giong::driver::budget::give_back_budget
+  66: giong::driver::budget::give_back_budget::{closure#0}
+  72: giong::driver::budget::spend_or_yield
+driver/epoll.rs:
+  30: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::new
+  44: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::waker
+  55: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::watch
+  67: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::register
+  88: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::rearm
+  100: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::unregister
+  106: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::wait
+  114: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::wait::{closure#0}
+  119: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::wait::{closure#1}
+  135: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::wait::{closure#2}
+  160: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::event
+  174: <giong::driver::epoll::Epoll as giong::driver::readiness::Poller>::stops_short
+driver/mod.rs:
+  83: <giong::driver::DriverKind>::name
+  94: <giong::driver::DriverKind as core::fmt::Display>::fmt
+  131: <giong::driver::KernelWorkaround>::name
+  138: <giong::driver::KernelWorkaround>::description
+  150: <giong::driver::KernelWorkaround as core::fmt::Display>::fmt
+  220: <giong::driver::IoUringFeature>::name
+  232: <giong::driver::IoUringFeature as core::fmt::Display>::fmt
+  241: giong::driver::feature_enabled
+  247: giong::driver::feature_enabled::{closure#0}
+  256: giong::driver::feature_forced_on
+  262: giong::driver::feature_forced_on::{closure#0}
+  275: giong::driver::zero_copy_min
+  278: giong::driver::zero_copy_min::{closure#0}
+  334: <giong::driver::DriverChoice as core::fmt::Display>::fmt
+  407: giong::driver::buffer_id
+  568: <giong::driver::Io>::result_is_fd
+  579: <giong::driver::Io>::finishes_when_dropped
+  594: <giong::driver::Io>::links_deadline
+  612: <giong::driver::Io>::restarts_when_cut
+  616: <giong::driver::Io>::waits_when_not_ready
+  629: <giong::driver::Io>::copying
+  665: giong::driver::event_loop_failed
+  795: giong::driver::send_now::<<giong::driver::Driver>::try_send_now::{closure#0}>
+  830: giong::driver::read_cached
+  850: giong::driver::read_cached_now
+  872: giong::driver::kind_from_env
+  898: giong::driver::io_uring_unusable
+  917: giong::driver::report_fallback
+  929: giong::driver::exists
+  942: giong::driver::check_exists
+  953: giong::driver::unsupported
+  995: <giong::driver::WakeHandle>::ring
+  1009: <giong::driver::WakeHandle>::seen
+  1026: <giong::driver::Driver>::new
+  1075: <giong::driver::Driver>::new::{closure#0}
+  1086: <giong::driver::Driver>::set_recv_bundles
+  1098: <giong::driver::Driver>::set_precise_timers
+  1111: <giong::driver::Driver>::waker
+  1115: <giong::driver::Driver>::kind
+  1144: <giong::driver::Driver>::start
+  1154: <giong::driver::Driver>::start_now
+  1175: <giong::driver::Driver>::poll_op
+  1188: <giong::driver::Driver>::poll_op_now
+  1206: <giong::driver::Driver>::cancel_op
+  1228: <giong::driver::Driver>::cancel_op_now
+  1238: <giong::driver::Driver>::new_multi
+  1246: <giong::driver::Driver>::new_multi_now
+  1270: <giong::driver::Driver>::try_send_to
+  1296: <giong::driver::Driver>::try_send_to_now
+  1307: <giong::driver::Driver>::try_send_to_now::{closure#0}
+  1319: <giong::driver::Driver>::try_send
+  1335: <giong::driver::Driver>::try_send_now
+  1340: <giong::driver::Driver>::try_send_now::{closure#0}
+  1346: <giong::driver::Driver>::sends_to
+  1354: <giong::driver::Driver>::arm_multi
+  1362: <giong::driver::Driver>::poll_multi
+  1370: <giong::driver::Driver>::poll_multi_now
+  1378: <giong::driver::Driver>::recv_stops_short
+  1389: <giong::driver::Driver>::shrink_multi
+  1418: <giong::driver::Driver>::recv_once
+  1437: <giong::driver::Driver>::recv_once_now
+  1449: <giong::driver::Driver>::restart_multi
+  1462: <giong::driver::Driver>::stop_bundle
+  1471: <giong::driver::Driver>::unread_multi
+  1499: <giong::driver::Driver>::leave_multi
+  1511: <giong::driver::Driver>::drop_multi
+  1521: <giong::driver::Driver>::evacuate
+  1534: <giong::driver::Driver>::keep_blocking
+  1543: <giong::driver::Driver>::release_fd
+  1550: <giong::driver::Driver>::close_fd
+  1565: <giong::driver::Driver>::close_sock
+  1575: <giong::driver::Driver>::has_queued_submissions
+  1580: <giong::driver::Driver>::submit_queued
+  1584: <giong::driver::Driver>::pool
+  1591: <giong::driver::Driver>::ensure_recv_buffer
+  1599: <giong::driver::Driver>::ensure_recv_buffer_now
+  1609: <giong::driver::Driver>::zero_copy_min
+  1618: <giong::driver::Driver>::has_completions
+  1624: <giong::driver::Driver>::park
+  1632: <giong::driver::Driver>::poll
+  1644: <giong::driver::Driver>::shutdown
+  1648: <giong::driver::Driver>::take_graveyard
+  1653: <giong::driver::Driver>::inflight
+  1658: <giong::driver::Driver>::tracked_ops
+  1665: <giong::driver::Driver>::recv_copied
+driver/readiness.rs:
+  74: <_ as giong::driver::readiness::Poller>::set_precise_timers
+  112: <_ as giong::driver::readiness::Poller>::stops_short
+  133: giong::driver::readiness::push_inline
+  159: <giong::driver::readiness::Readers>::is_empty
+  164: <giong::driver::readiness::Readers>::add
+  168: <giong::driver::readiness::Readers>::add::{closure#0}
+  177: <giong::driver::readiness::Readers>::only
+  189: <giong::driver::readiness::Readers>::wake
+  205: giong::driver::readiness::rearm::<giong::driver::epoll::Epoll>
+  218: giong::driver::readiness::leave_set::<giong::driver::epoll::Epoll>
+  317: giong::driver::readiness::retry::<<giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recv_tcp::{closure#0}>
+  330: giong::driver::readiness::is_would_block
+  343: <giong::driver::readiness::SendIo>::run
+  354: giong::driver::readiness::run_blocking
+  364: giong::driver::readiness::run_blocking::{closure#0}
+  366: giong::driver::readiness::run_blocking::{closure#1}
+  369: giong::driver::readiness::run_blocking::{closure#2}
+  381: giong::driver::readiness::run_blocking::{closure#3}
+  383: giong::driver::readiness::run_blocking::{closure#4}
+  385: giong::driver::readiness::run_blocking::{closure#5}
+  391: giong::driver::readiness::run_blocking::{closure#6}
+  393: giong::driver::readiness::run_blocking::{closure#7}
+  405: giong::driver::readiness::run_blocking::{closure#8}
+  406: giong::driver::readiness::run_blocking::{closure#9}
+  407: giong::driver::readiness::run_blocking::{closure#10}
+  409: giong::driver::readiness::run_blocking::{closure#11}
+  412: giong::driver::readiness::run_blocking::{closure#12}
+  415: giong::driver::readiness::run_blocking::{closure#13}
+  473: <giong::driver::readiness::Readiness<_>>::set_precise_timers
+  477: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::new
+  504: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::waker
+  508: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::pool
+  515: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::register
+  522: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::register::{closure#0}
+  542: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::set_slot
+  561: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::pollable_file
+  570: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::pollable_file::{closure#0}
+  585: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::keep_blocking
+  596: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::release_fd
+  606: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::forget
+  607: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::forget::{closure#0}
+  617: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::wait
+  631: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::wait::{closure#0}
+  646: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::wait_alone
+  661: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::close_fd
+  674: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::release
+  694: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt
+  758: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt::{closure#0}
+  769: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt::{closure#1}
+  773: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt::{closure#2}
+  783: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt::{closure#3}
+  796: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt::{closure#4}
+  820: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt::{closure#5}
+  824: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::attempt::{closure#6}
+  839: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::start
+  885: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::goes_to_thread
+  913: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::start_blocking
+  935: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::start_blocking::{closure#0}
+  946: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::poll_op
+  1018: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::cancel_op
+  1074: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::new_multi
+  1082: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::arm_multi
+  1094: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recv_stops_short
+  1104: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::poll_multi
+  1146: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recv_tcp
+  1157: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recv_tcp::{closure#0}
+  1180: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::poll_datagram
+  1217: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::received
+  1255: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::disarm
+  1261: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::accept
+  1262: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::accept::{closure#0}
+  1266: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recv_into_pool
+  1269: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recv_into_pool::{closure#0}
+  1283: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recvmsg_into_pool
+  1316: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recvmsg_into_pool::{closure#0}
+  1355: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recvmsg_into_pool::{closure#1}
+  1370: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recvmsg_into_pool::{closure#2}
+  1402: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recvmmsg_into_pool
+  1451: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::recvmmsg_into_pool::{closure#0}
+  1514: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::wake_readers
+  1526: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::set_batch
+  1550: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::note_datagrams
+  1566: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::leave_busy_sets
+  1569: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::leave_busy_sets::{closure#0}
+  1578: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::drop_multi
+  1581: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::drop_multi::{closure#0}
+  1595: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::has_completions
+  1606: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::park
+  1640: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::nothing_to_poll
+  1645: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::wait_events
+  1650: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::dispatch
+  1686: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::collect_blocking
+  1738: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::shutdown
+  1755: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::take_graveyard
+  1760: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::inflight
+  1764: <giong::driver::readiness::Readiness<giong::driver::epoll::Epoll>>::tracked_ops
+  1771: <giong::driver::readiness::Attempt>::or_wait
+  1785: giong::driver::readiness::connect_result
+  1815: giong::driver::readiness::pooled_flags
+  1821: giong::driver::readiness::set_nonblocking
+driver/uring.rs:
+  72: giong::driver::uring::recv_backlog_limit
+  103: <giong::driver::uring::Saturation as core::default::Default>::default
+  125: <giong::driver::uring::Saturation>::note
+  166: <giong::driver::uring::RecvMode>::from_env
+  190: <alloc::boxed::Box<dyn core::any::Any> as giong::driver::uring::Leftover>::from_hold
+  193: <alloc::boxed::Box<dyn core::any::Any> as giong::driver::uring::Leftover>::as_hold
+  270: giong::driver::uring::next_waiter
+  278: giong::driver::uring::pop_more
+  288: giong::driver::uring::wait_shared
+  294: giong::driver::uring::wait_shared::{closure#0}
+  303: giong::driver::uring::forget
+  304: giong::driver::uring::forget::{closure#0}
+  311: giong::driver::uring::forget::{closure#1}
+  427: giong::driver::uring::has_recv_bundles
+  429: giong::driver::uring::has_recv_bundles::{closure#0}
+  447: giong::driver::uring::first_tier
+  466: giong::driver::uring::defer_keeps_link_order
+  483: giong::driver::uring::link_slots
+  487: giong::driver::uring::build_ring
+  490: giong::driver::uring::build_ring::{closure#0}
+  496: giong::driver::uring::build_sandboxed_ring
+  500: giong::driver::uring::build_sandboxed_ring::{closure#0}
+  515: giong::driver::uring::explain_setup_error
+  563: giong::driver::uring::explain_out_of_memory
+  576: giong::driver::uring::locked_memory_limit
+  594: giong::driver::uring::may_lock_any_memory
+  597: giong::driver::uring::may_lock_any_memory::{closure#0}
+  598: giong::driver::uring::may_lock_any_memory::{closure#1}
+  600: giong::driver::uring::may_lock_any_memory::{closure#1}::{closure#0}
+  601: giong::driver::uring::may_lock_any_memory::{closure#1}::{closure#1}
+  602: giong::driver::uring::may_lock_any_memory::{closure#1}::{closure#2}
+  609: giong::driver::uring::locked_memory_error
+  633: giong::driver::uring::bytes
+  648: giong::driver::uring::build_ring_from
+  699: <giong::driver::uring::OpState as giong::driver::uring::SingleSlot>::lifecycle
+  717: giong::driver::uring::poll_single::<giong::driver::uring::OpState>
+  767: giong::driver::uring::cancel_single::<giong::driver::uring::OpState>
+  814: giong::driver::uring::sqe_for
+  908: giong::driver::uring::register_pbuf
+  936: giong::driver::uring::registers_with_reserved_bits
+  937: giong::driver::uring::registers_with_reserved_bits::{closure#0}
+  947: giong::driver::uring::registers_with_reserved_bits::{closure#0}::{closure#0}
+  959: giong::driver::uring::register_buf_ring
+  997: giong::driver::uring::register_packed_ring
+  1020: giong::driver::uring::has_zero_copy_send
+  1021: giong::driver::uring::has_zero_copy_send::{closure#0}
+  1065: giong::driver::uring::register_ring_fd
+  1086: giong::driver::uring::unregister_ring_fd
+  1105: giong::driver::uring::kernel_release
+  1119: giong::driver::uring::kernel_version
+  1120: giong::driver::uring::kernel_version::{closure#0}
+  1128: giong::driver::uring::buffer_ring_error
+  1130: giong::driver::uring::buffer_ring_error::{closure#0}
+  1155: <giong::driver::uring::Uring>::waker
+  1161: <giong::driver::uring::Uring>::new
+  1182: <giong::driver::uring::Uring>::new::{closure#0}
+  1209: <giong::driver::uring::Uring>::new::{closure#1}
+  1260: <giong::driver::uring::Uring>::push
+  1288: <giong::driver::uring::Uring>::submit_op
+  1303: <giong::driver::uring::Uring>::submit_op_linked
+  1345: <giong::driver::uring::Uring>::links_deadlines
+  1351: <giong::driver::uring::Uring>::make_room
+  1376: <giong::driver::uring::Uring>::poll_op
+  1387: <giong::driver::uring::Uring>::cancel_op
+  1410: <giong::driver::uring::Uring>::set_recv_bundles
+  1420: <giong::driver::uring::Uring>::new_multi
+  1438: <giong::driver::uring::Uring>::stream_ring
+  1451: <giong::driver::uring::Uring>::ensure_recv_buffer
+  1462: <giong::driver::uring::Uring>::arm_multi
+  1532: <giong::driver::uring::Uring>::shrink_multi
+  1540: <giong::driver::uring::Uring>::poll_multi
+  1576: <giong::driver::uring::Uring>::restart_multi
+  1594: <giong::driver::uring::Uring>::stop_bundle
+  1604: <giong::driver::uring::Uring>::unread_multi
+  1616: <giong::driver::uring::Uring>::poll_shared
+  1652: <giong::driver::uring::Uring>::leave_multi
+  1666: <giong::driver::uring::Uring>::drop_multi
+  1697: <giong::driver::uring::Uring>::release
+  1720: <giong::driver::uring::Uring>::evacuate
+  1770: <giong::driver::uring::Uring>::check_heap
+  1796: <giong::driver::uring::Uring>::close_fd
+  1820: <giong::driver::uring::Uring>::has_queued_submissions
+  1834: <giong::driver::uring::Uring>::submit_queued
+  1855: <giong::driver::uring::Uring>::sends_to
+  1859: <giong::driver::uring::Uring>::pool
+  1876: <giong::driver::uring::Uring>::has_completions
+  1892: <giong::driver::uring::Uring>::note_busy
+  1900: <giong::driver::uring::Uring>::note_busy_now
+  1961: <giong::driver::uring::Uring>::recv_once
+  1974: <giong::driver::uring::Uring>::settle_recv
+  1989: <giong::driver::uring::Uring>::arm_wake
+  2003: <giong::driver::uring::Uring>::poll_is_idle
+  2017: <giong::driver::uring::Uring>::park
+  2066: <giong::driver::uring::Uring>::enter
+  2123: <giong::driver::uring::Uring>::reap
+  2130: <giong::driver::uring::Uring>::reap_now
+  2170: <giong::driver::uring::Uring>::pause_now
+  2193: <giong::driver::uring::Uring>::unbundle
+  2211: <giong::driver::uring::Uring>::unbundle::{closure#0}
+  2212: <giong::driver::uring::Uring>::unbundle::{closure#0}::{closure#0}
+  2246: <giong::driver::uring::Uring>::dispatch
+  2381: <giong::driver::uring::Uring>::single_cqe::<alloc::boxed::Box<dyn core::any::Any>>
+  2409: <giong::driver::uring::Uring>::complete::<alloc::boxed::Box<dyn core::any::Any>>
+  2467: <giong::driver::uring::Uring>::shutdown
+  2505: <giong::driver::uring::Uring>::drain_multis
+  2522: <giong::driver::uring::Uring>::take_graveyard
+  2527: <giong::driver::uring::Uring>::inflight
+  2532: <giong::driver::uring::Uring>::tracked_ops
+  2537: <giong::driver::uring::Uring>::recv_copied
+  2542: <giong::driver::uring::Uring>::workarounds
+  2547: <giong::driver::uring::Uring>::features
+  2553: <giong::driver::uring::Uring>::zero_copy_min
+  2559: <giong::driver::uring::Uring as core::ops::drop::Drop>::drop
+error.rs:
+  74: <giong::error::Code>::number
+  79: <giong::error::Code>::from_number
+  87: <giong::error::Code>::summary
+  742: <giong::error::Code>::url
+  749: <giong::error::Code as core::fmt::Display>::fmt
+  790: <giong::error::Error>::with_source::<core::io::error::Error>
+  799: <giong::error::Error>::wrap::<_>
+  810: <giong::error::Error>::code
+  815: <giong::error::Error>::message
+  824: <giong::error::Error>::fix
+  830: <giong::error::Error>::get_ref
+  839: <giong::error::Error as core::fmt::Display>::fmt
+  852: <giong::error::Error as core::fmt::Debug>::fmt
+  871: <giong::error::Error as core::error::Error>::source
+  903: giong::error::code
+  910: giong::error::code::{closure#0}
+executor.rs:
+  61: <giong::executor::TaskRef as core::ops::drop::Drop>::drop
+  85: <giong::executor::TaskWaker>::main
+  94: <giong::executor::TaskWaker>::clear_queued
+  100: <giong::executor::TaskWaker>::id
+  107: <giong::executor::TaskWaker as alloc::task::Wake>::wake
+  111: <giong::executor::TaskWaker as alloc::task::Wake>::wake_by_ref
+  117: <giong::executor::TaskWaker as alloc::task::Wake>::wake_by_ref::{closure#0}
+  143: <giong::executor::JoinError>::is_panic
+  149: <giong::executor::JoinError>::is_cancelled
+  155: <giong::executor::JoinError>::is_deadline_exceeded
+  160: <giong::executor::JoinError>::try_into_panic
+  169: <giong::executor::JoinError as core::fmt::Debug>::fmt
+  179: <giong::executor::JoinError as core::fmt::Display>::fmt
+  197: <giong::executor::JoinState<()>>::complete
+  208: <giong::executor::JoinState<core::result::Result<(giong::ipc::Sender, giong::ipc::Receiver), core::io::error::Error>>>::is_finished
+  212: <giong::executor::JoinState<_>>::take
+  228: <giong::executor::JoinHandle<core::result::Result<(giong::ipc::Sender, giong::ipc::Receiver), core::io::error::Error>>>::state
+  234: <giong::executor::JoinHandle<core::result::Result<(giong::ipc::Sender, giong::ipc::Receiver), core::io::error::Error>>>::abort
+  238: <giong::executor::JoinHandle<core::result::Result<(giong::ipc::Sender, giong::ipc::Receiver), core::io::error::Error>>>::abort::{closure#0}
+  265: <giong::executor::JoinHandle<_>>::is_finished
+  273: <giong::executor::JoinHandle<_> as core::future::future::Future>::poll
+  291: <giong::executor::JoinHandle<_> as core::fmt::Debug>::fmt
+  318: <giong::executor::RemoteState<_>>::complete
+  337: <giong::executor::RemoteState<_>>::register
+  350: <giong::executor::RemoteGuard<_> as core::ops::drop::Drop>::drop
+  370: <giong::executor::RemoteJoinHandle<_>>::new::<_, _>
+  389: <giong::executor::RemoteJoinHandle<_>>::new::<_, _>::{closure#0}
+  397: <giong::executor::RemoteJoinHandle<_>>::new::<_, _>::{closure#0}::{closure#0}
+  411: <giong::executor::RemoteJoinHandle<_>>::abort
+  426: <giong::executor::RemoteJoinHandle<_>>::is_finished
+  434: <giong::executor::RemoteJoinHandle<_> as core::future::future::Future>::poll
+  449: <giong::executor::RemoteJoinHandle<_> as core::fmt::Debug>::fmt
+  473: <giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}> as giong::executor::Runnable>::run
+  482: <giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}> as giong::executor::Runnable>::run::{closure#0}
+  490: <giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}> as giong::executor::Runnable>::run::{closure#1}
+  496: <giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}> as giong::executor::Runnable>::cancel
+  513: <giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}> as giong::executor::Joinable<()>>::join_state
+  531: <giong::executor::RemoteTask<_>>::new
+  543: <giong::executor::RemoteTask<_> as core::future::future::Future>::poll
+  563: <giong::executor::RemoteTask<_> as core::future::future::Future>::poll::{closure#0}
+  570: <giong::executor::RemoteTask<_> as core::future::future::Future>::poll::{closure#1}
+  581: <giong::executor::RemoteTask<_> as core::ops::drop::Drop>::drop
+  594: giong::executor::panicked_in_drop::<()>
+  615: giong::executor::drop_quietly::<()>
+  616: giong::executor::drop_quietly::<()>::{closure#0}
+  627: <giong::executor::Charged as giong::executor::Runnable>::run
+  628: <giong::executor::Charged as giong::executor::Runnable>::run::{closure#0}
+  631: <giong::executor::Charged as giong::executor::Runnable>::cancel
+  640: giong::executor::inherit
+  650: giong::executor::charged
+  655: giong::executor::charged::{closure#0}
+  693: <giong::runtime::Worker>::spawn_local::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>
+  701: <giong::runtime::Worker>::spawn_local::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>::{closure#0}
+  724: <giong::runtime::Worker>::spawn_charged::<_>
+  733: <giong::runtime::Worker>::spawn_charged::<_>::{closure#0}
+  737: <giong::runtime::Worker>::spawn_wrapped::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}, <giong::runtime::Worker>::spawn_local<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>::{closure#0}>
+  743: <giong::runtime::Worker>::spawn_wrapped::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}, <giong::runtime::Worker>::spawn_local<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>::{closure#0}>::{closure#0}
+  765: <giong::runtime::Worker>::spawn_wrapped::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}, <giong::runtime::Worker>::spawn_local<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>::{closure#0}>::{closure#1}
+  768: <giong::runtime::Worker>::spawn_wrapped::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}, <giong::runtime::Worker>::spawn_local<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>::{closure#0}>::{closure#2}
+  789: <giong::runtime::Worker>::task_waker
+  809: <giong::runtime::Worker>::retire
+  830: <giong::runtime::Worker>::run_tasks
+  848: <giong::runtime::Worker>::set_tracing
+  859: <giong::runtime::Worker>::timing
+  877: <giong::runtime::Worker>::timed
+  890: <giong::runtime::Worker>::run_batch::<true: bool>
+  940: <giong::runtime::Worker>::run_batch::<true: bool>::{closure#0}
+  950: <giong::runtime::Worker>::run_batch::<true: bool>::{closure#1}
+  962: <giong::runtime::Worker>::task_locations
+  966: <giong::runtime::Worker>::task_locations::{closure#0}
+  971: <giong::runtime::Worker>::drop_all_tasks
+  993: giong::executor::spawn::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>
+  998: giong::executor::spawn::<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>::{closure#0}
+  1004: giong::executor::yield_now
+  1006: giong::executor::yield_now::{closure#0}::{closure#0}
+fs.rs:
+  63: giong::fs::os_err
+  69: giong::fs::c_path
+  72: giong::fs::c_path::{closure#0}
+  82: giong::fs::path_op
+  107: giong::fs::sandbox_check
+  254: giong::fs::open_need
+  278: <giong::fs::OpenOptions>::new
+  292: <giong::fs::OpenOptions>::read
+  298: <giong::fs::OpenOptions>::write
+  304: <giong::fs::OpenOptions>::append
+  310: <giong::fs::OpenOptions>::truncate
+  316: <giong::fs::OpenOptions>::create
+  322: <giong::fs::OpenOptions>::create_new
+  328: <giong::fs::OpenOptions>::mode
+  337: <giong::fs::OpenOptions>::custom_flags
+  342: <giong::fs::OpenOptions>::flags
+  401: <giong::fs::OpenOptions>::open::<_>::{closure#0}
+  417: <giong::fs::OpenOptions>::open_in::<_>::{closure#0}
+  429: <giong::fs::OpenOptions as core::default::Default>::default
+  439: giong::fs::invalid_options::<&str, &str>
+  446: giong::fs::check_offset
+  454: giong::fs::offset_out_of_range
+  486: <giong::fs::File>::open::<_>::{closure#0}
+  495: <giong::fs::File>::create::<_>::{closure#0}
+  505: <giong::fs::File>::options
+  510: <giong::fs::File>::from_std
+  514: <giong::fs::File>::from_fd
+  537: <giong::fs::File>::read_at::<_>::{closure#0}
+  572: <giong::fs::File>::write_at::<_>::{closure#0}
+  581: <giong::fs::File>::write_all_at::<_>::{closure#0}
+  599: <giong::fs::File>::write_from::<_>
+  604: <giong::fs::File>::write_from::<_>::{closure#0}
+  632: <giong::fs::File>::sync_all
+  640: <giong::fs::File>::sync_data
+  666: <giong::fs::File>::allocate
+  672: <giong::fs::File>::allocate::{closure#0}::{closure#0}
+  703: <giong::fs::File>::fsync
+  720: <giong::fs::File>::metadata
+  734: <giong::fs::File>::len
+  735: <giong::fs::File>::len::{closure#0}
+  749: <giong::fs::File>::is_empty
+  765: <giong::fs::File>::close
+  773: <giong::fs::File as std::os::fd::raw::AsRawFd>::as_raw_fd
+  779: <giong::fs::File as core::ops::drop::Drop>::drop
+  782: <giong::fs::File as core::ops::drop::Drop>::drop::{closure#0}
+  795: <giong::fs::File as core::fmt::Debug>::fmt
+  800: giong::fs::close
+  887: <giong::fs::Root>::new::<_>::{closure#0}
+  906: <giong::fs::Root>::open::<_>::{closure#0}
+  915: <giong::fs::Root>::create::<_>::{closure#0}
+  928: <giong::fs::Root>::read::<_>::{closure#0}
+  936: <giong::fs::Root>::metadata::<_>::{closure#0}
+  975: <giong::fs::Root>::open_root::<_>::{closure#0}
+  986: <giong::fs::Root>::path
+  992: <giong::fs::Root>::check
+  1006: <giong::fs::Root>::open_beneath
+  1046: <giong::fs::Root>::refused
+  1055: <giong::fs::Root>::outside
+  1069: <giong::fs::Root as core::fmt::Debug>::fmt
+  1087: <giong::fs::Metadata>::len
+  1092: <giong::fs::Metadata>::is_empty
+  1097: <giong::fs::Metadata>::is_file
+  1102: <giong::fs::Metadata>::is_dir
+  1107: <giong::fs::Metadata>::is_symlink
+  1112: <giong::fs::Metadata>::file_type
+  1117: <giong::fs::Metadata>::mode
+  1122: <giong::fs::Metadata>::modified
+  1127: giong::fs::statx
+  1163: giong::fs::metadata::<_>::{closure#0}
+  1171: giong::fs::symlink_metadata::<_>::{closure#0}
+  1184: giong::fs::read::<_>::{closure#0}
+  1189: giong::fs::read_all
+  1230: giong::fs::reserve
+  1232: giong::fs::reserve::{closure#0}
+  1236: giong::fs::file_too_large
+  1255: giong::fs::write::<_, _>::{closure#0}
+  1265: giong::fs::remove_file::<_>::{closure#0}
+  1277: giong::fs::remove_dir::<_>::{closure#0}
+  1290: giong::fs::create_dir::<_>::{closure#0}
+  1303: giong::fs::rename::<_, _>::{closure#0}
+  1330: <giong::fs::FileType>::is_file
+  1335: <giong::fs::FileType>::is_dir
+  1340: <giong::fs::FileType>::is_symlink
+  1345: <giong::fs::FileType>::mode
+  1350: <giong::fs::FileType>::from_dirent
+  1408: giong::fs::read_dir::<_>::{closure#0}
+  1448: <giong::fs::OffWorker>::new
+  1481: <giong::fs::ReadDir>::next_entry
+  1508: <giong::fs::ReadDir>::read_batch_off_worker
+  1510: <giong::fs::ReadDir>::read_batch_off_worker::{closure#0}::{closure#0}
+  1513: <giong::fs::ReadDir>::read_batch_off_worker::{closure#0}::{closure#0}::{closure#0}
+  1522: <giong::fs::ReadDir>::read_batch_off_worker::{closure#0}::{closure#1}
+  1536: <giong::fs::ReadDir>::parse
+  1540: <giong::fs::ReadDir>::parse::{closure#0}
+  1545: <giong::fs::ReadDir>::parse::{closure#1}
+  1547: <giong::fs::ReadDir>::parse::{closure#2}
+  1556: <giong::fs::ReadDir>::read_batch
+  1575: <giong::fs::ReadDir as core::fmt::Debug>::fmt
+  1592: <giong::fs::DirEntry>::file_name
+  1597: <giong::fs::DirEntry>::path
+  1602: <giong::fs::DirEntry>::ino
+  1611: <giong::fs::DirEntry>::file_type
+  1622: <giong::fs::DirEntry>::metadata
+ipc.rs:
+  104: <giong::ipc::Fd as core::ops::drop::Drop>::drop
+  106: <giong::ipc::Fd as core::ops::drop::Drop>::drop::{closure#0}
+  118: giong::ipc::last_os_error::<i32>
+  140: <giong::ipc::Shared as core::ops::drop::Drop>::drop
+  147: giong::ipc::check_capacity
+  159: giong::ipc::corrupt
+  168: giong::ipc::peer_gone
+  177: giong::ipc::handshake_failed
+  186: giong::ipc::map
+  205: giong::ipc::eventfd
+  211: giong::ipc::dup
+  219: giong::ipc::wake
+  228: giong::ipc::wake_if_sleeping
+  262: <giong::ipc::RingProbe>::dir
+  269: <giong::ipc::RingProbe as giong::runtime::SpinProbe>::ready
+  280: <giong::ipc::RingProbe as giong::runtime::SpinProbe>::arm
+  306: <giong::ipc::ProbeGuard as core::ops::drop::Drop>::drop
+  308: <giong::ipc::ProbeGuard as core::ops::drop::Drop>::drop::{closure#0}
+  325: <giong::ipc::Watch>::new
+  334: <giong::ipc::Watch>::poll
+  339: <giong::ipc::Watch>::poll::{closure#0}
+  366: giong::ipc::sleep
+  375: giong::ipc::sleep::{closure#0}::{closure#0}
+  420: <giong::ipc::Pending>::dir
+  426: <giong::ipc::Pending>::flush
+  445: <giong::ipc::Pending as giong::runtime::Publish>::publish
+  454: <giong::ipc::Sender>::max_message
+  477: <giong::ipc::Sender>::send
+  508: <giong::ipc::Sender>::send::{closure#0}::{closure#0}
+  542: <giong::ipc::Sender as core::ops::drop::Drop>::drop
+  554: <giong::ipc::Sender as core::fmt::Debug>::fmt
+  592: <giong::ipc::Receiver>::recv
+  630: <giong::ipc::Receiver>::recv_in_place
+  646: <giong::ipc::Receiver>::next_record
+  660: <giong::ipc::Receiver>::next_record::{closure#0}::{closure#0}
+  667: <giong::ipc::Receiver>::next_record::{closure#0}::{closure#1}
+  697: <giong::ipc::Receiver>::ring_moves_soon
+  716: <giong::ipc::Receiver>::spin_wait
+  740: <giong::ipc::Receiver>::spin_wait::{closure#0}::{closure#0}
+  742: <giong::ipc::Receiver>::spin_wait::{closure#0}::{closure#0}::{closure#0}
+  757: <giong::ipc::Receiver>::release
+  767: <giong::ipc::Receiver as core::ops::drop::Drop>::drop
+  778: <giong::ipc::Receiver as core::fmt::Debug>::fmt
+  806: <giong::ipc::Message as core::ops::deref::Deref>::deref
+  819: <giong::ipc::Message as core::ops::drop::Drop>::drop
+  827: <giong::ipc::Message as core::fmt::Debug>::fmt
+  832: giong::ipc::halves
+  889: giong::ipc::handshake_msg
+  906: giong::ipc::answer
+  919: giong::ipc::connect::<_>::{closure#0}
+  1042: <giong::ipc::IpcListener>::bind::<_>
+  1081: <giong::ipc::IpcListener>::accept
+  1085: <giong::ipc::IpcListener>::accept::{closure#0}::{closure#0}
+  1089: <giong::ipc::IpcListener>::accept::{closure#0}::{closure#0}::{closure#0}
+  1099: <giong::ipc::IpcListener>::accept::{closure#0}::{closure#0}::{closure#1}
+  1102: <giong::ipc::IpcListener>::accept::{closure#0}::{closure#0}::{closure#1}::{closure#0}
+  1116: <giong::ipc::IpcListener as core::ops::drop::Drop>::drop
+  1124: giong::ipc::silent_client
+  1138: giong::ipc::lost_handshake
+  1147: giong::ipc::handshake
+  1201: giong::ipc::handshake::{closure#0}::{closure#0}
+  1231: <giong::ipc::IpcListener as core::fmt::Debug>::fmt
+  1249: <giong::ipc::Received>::get
+  1254: <giong::ipc::Received>::take_fds
+  1283: <giong::ipc::Received as core::ops::drop::Drop>::drop
+  1288: giong::ipc::check_memfd
+  1308: giong::ipc::check_eventfd
+ipc/ring.rs:
+  91: giong::ipc::ring::mapping_len
+  97: giong::ipc::ring::max_message
+  101: giong::ipc::ring::padded
+  140: <giong::ipc::ring::Ring>::new
+  155: <giong::ipc::ring::Ring>::pos
+  159: <giong::ipc::ring::Ring>::dir_ptr
+  171: <giong::ipc::ring::Ring>::dir
+  178: <giong::ipc::ring::Ring>::checked_head
+  190: <giong::ipc::ring::Ring>::checked_tail
+  201: <giong::ipc::ring::Ring>::write_head
+  212: <giong::ipc::ring::Ring>::push
+  260: <giong::ipc::ring::Ring>::has_room
+  277: <giong::ipc::ring::Ring>::peek
+  325: <giong::ipc::ring::Ring>::release
+  333: <giong::ipc::ring::Ring>::tail_moved
+  339: <giong::ipc::ring::Ring>::has_data
+kbox.rs:
+  24: <giong::kbox::KernelBox<alloc::ffi::c_str::CString>>::new
+  28: <giong::kbox::KernelBox<alloc::ffi::c_str::CString>>::from_box
+  34: <giong::kbox::KernelBox<giong::net::udp::Message>>::as_ptr
+  39: <giong::kbox::KernelBox<giong::net::fds::IncomingParts>>::get
+  48: <giong::kbox::KernelBox<alloc::ffi::c_str::CString>>::path
+  54: <giong::kbox::KernelBox<alloc::ffi::c_str::CString>>::c_ptr
+  60: <giong::kbox::KernelBox<giong::net::udp::Message> as core::ops::drop::Drop>::drop
+lane.rs:
+  127: <giong::lane::Lanes>::new
+  151: <giong::lane::Lanes>::stop
+  158: <giong::lane::Lanes>::stats
+  165: <giong::lane::Lanes>::spawn_blocking::<_, _>
+  176: <giong::lane::Lanes>::spawn_compute::<_, _>
+  193: <giong::lane::Lanes>::spawn_compute_in::<_, _>
+  199: <giong::lane::Lanes>::spawn_compute_in::<_, _>::{closure#0}
+  208: <giong::lane::Lanes>::try_spawn_compute::<_, _>
+  220: <giong::lane::Lanes>::try_spawn_compute::<_, _>::{closure#0}
+  275: <giong::lane::Slot<_>>::complete
+  298: <giong::lane::Pending<_> as core::ops::drop::Drop>::drop
+  303: giong::lane::job::<_, _>
+  324: giong::lane::job::<_, _>::{closure#0}
+  365: <giong::lane::BlockingHandle<_>>::abort
+  378: <giong::lane::BlockingHandle<_>>::is_finished
+  386: <giong::lane::BlockingHandle<_> as core::future::future::Future>::poll
+  422: <giong::lane::BlockingHandle<_> as core::fmt::Debug>::fmt
+  431: giong::lane::lanes::<_, _>
+  432: giong::lane::lanes::<_, _>::{closure#0}
+  463: giong::lane::spawn_blocking::<_, _>
+  468: giong::lane::spawn_blocking::<_, _>::{closure#0}
+  500: giong::lane::spawn_compute::<_, _>
+  505: giong::lane::spawn_compute::<_, _>::{closure#0}
+  534: giong::lane::try_spawn_compute::<_, _>
+  539: giong::lane::try_spawn_compute::<_, _>::{closure#0}
+net.rs:
+  110: giong::net::os_err
+  118: giong::net::send_err
+  226: <giong::net::MultiSlot>::new
+  234: <giong::net::MultiSlot>::key
+  248: <giong::net::MultiSlot>::is_active
+  254: <giong::net::MultiSlot>::release
+  294: <giong::net::Waiting>::new
+  299: <giong::net::Waiting>::polled::<_>
+  312: <giong::net::Waiting as core::ops::drop::Drop>::drop
+  316: <giong::net::Waiting as core::ops::drop::Drop>::drop::{closure#0}
+  331: giong::net::close_socket
+  333: giong::net::close_socket::{closure#0}
+  364: <giong::net::ListenSocket>::new
+  382: <giong::net::ListenSocket>::inherited
+  388: <giong::net::ListenSocket>::socket
+  392: <giong::net::ListenSocket>::accept
+  393: <giong::net::ListenSocket>::accept::{closure#0}::{closure#0}
+  397: <giong::net::ListenSocket>::poll_accept
+  398: <giong::net::ListenSocket>::poll_accept::{closure#0}
+  464: <giong::net::ListenSocket as core::ops::drop::Drop>::drop
+  519: <giong::net::SendInFlight>::new
+  524: <giong::net::SendInFlight>::finish
+  530: <giong::net::SendInFlight as core::ops::drop::Drop>::drop
+  541: <giong::net::StreamSocket>::new
+  574: <giong::net::StreamSocket>::unix
+  597: <giong::net::StreamSocket>::end_was_missed
+  630: <giong::net::StreamSocket>::zero_copy_report
+  632: <giong::net::StreamSocket>::zero_copy_report::{closure#0}
+  633: <giong::net::StreamSocket>::zero_copy_report::{closure#1}
+  651: <giong::net::StreamSocket>::connect_new::<_>
+  654: <giong::net::StreamSocket>::connect_new::<_>::{closure#0}
+  688: <giong::net::StreamSocket>::connect
+  712: <giong::net::StreamSocket>::socket
+  720: <giong::net::StreamSocket>::shutdown
+  733: <giong::net::StreamSocket>::recv
+  734: <giong::net::StreamSocket>::recv::{closure#0}::{closure#0}
+  742: <giong::net::StreamSocket>::recv_stops_short
+  744: <giong::net::StreamSocket>::recv_stops_short::{closure#0}
+  755: <giong::net::StreamSocket>::recv_idle
+  756: <giong::net::StreamSocket>::recv_idle::{closure#0}
+  767: <giong::net::StreamSocket>::poll_recv
+  768: <giong::net::StreamSocket>::poll_recv::{closure#0}
+  814: <giong::net::StreamSocket>::read::<_>::{closure#0}
+  815: <giong::net::StreamSocket>::read::<_>::{closure#0}::{closure#0}
+  852: <giong::net::StreamSocket>::recv_into
+  856: <giong::net::StreamSocket>::recv_into::{closure#0}::{closure#0}
+  857: <giong::net::StreamSocket>::recv_into::{closure#0}::{closure#1}
+  899: <giong::net::StreamSocket>::poll_stop_recv
+  900: <giong::net::StreamSocket>::poll_stop_recv::{closure#0}
+  925: <giong::net::StreamSocket>::write::<_>
+  933: <giong::net::StreamSocket>::write_all::<_>
+  937: <giong::net::StreamSocket>::write_all::<_>::{closure#0}
+  953: <giong::net::StreamSocket>::write_vectored::<_>
+  961: <giong::net::StreamSocket>::write_all_vectored::<_>
+  965: <giong::net::StreamSocket>::write_all_vectored::<_>::{closure#0}
+  985: <giong::net::StreamSocket>::send_vectored_from::<_>
+  990: <giong::net::StreamSocket>::send_vectored_from::<_>::{closure#0}
+  992: <giong::net::StreamSocket>::send_vectored_from::<_>::{closure#0}::{closure#0}
+  1061: <giong::net::StreamSocket>::vectored_hold::<_>
+  1111: <giong::net::StreamSocket>::send_with_control::<_, _>
+  1115: <giong::net::StreamSocket>::send_with_control::<_, _>::{closure#0}
+  1154: <giong::net::StreamSocket>::send_file
+  1157: <giong::net::StreamSocket>::send_file::{closure#0}::{closure#0}
+  1321: <giong::net::StreamSocket>::set_nonblocking
+  1330: <giong::net::StreamSocket>::send_from::<_>
+  1335: <giong::net::StreamSocket>::send_from::<_>::{closure#0}
+  1386: <giong::net::StreamSocket>::send_now
+  1390: <giong::net::StreamSocket>::send_now::{closure#0}
+  1413: <giong::net::StreamSocket>::send_hold::<_>
+  1432: giong::net::pieces_from::<_>
+  1435: giong::net::pieces_from::<_>::{closure#0}
+  1449: <giong::net::StreamSocket as core::ops::drop::Drop>::drop
+  1459: giong::net::wait_for_pool
+  1550: <giong::net::TcpListener>::bind::<_>
+  1563: <giong::net::TcpListener>::bind_addr
+  1577: <giong::net::TcpListener>::bind_addr::{closure#0}
+  1581: <giong::net::TcpListener>::bind_addr::{closure#0}::{closure#0}
+  1684: <giong::net::TcpListener>::bind_balanced::<_>
+  1696: <giong::net::TcpListener>::from_std
+  1710: <giong::net::TcpListener>::local_addr
+  1722: <giong::net::TcpListener>::accept
+  1724: <giong::net::TcpListener>::accept::{closure#0}::{closure#0}
+  1725: <giong::net::TcpListener>::accept::{closure#0}::{closure#1}
+  1736: <giong::net::TcpListener>::poll_next
+  1746: <giong::net::TcpListener as core::ops::drop::Drop>::drop
+  1773: <giong::net::TcpListener as std::os::fd::raw::AsRawFd>::as_raw_fd
+  1783: <giong::net::TcpListener as std::os::fd::owned::AsFd>::as_fd
+  1798: <giong::net::TcpListener as core::fmt::Debug>::fmt
+  1807: giong::net::no_addresses
+  1816: giong::net::unexpected
+  1825: giong::net::inet_addr
+  1827: giong::net::inet_addr::{closure#0}
+  1873: <giong::net::Keepalive>::checked
+  1874: <giong::net::Keepalive>::checked::{closure#0}
+  1942: <giong::net::TcpStream>::connect::<_>::{closure#0}
+  1979: <giong::net::TcpStream>::connect_addr
+  1980: <giong::net::TcpStream>::connect_addr::{closure#0}::{closure#0}
+  1990: <giong::net::TcpStream>::from_std
+  2014: <giong::net::TcpStream>::recv
+  2026: <giong::net::TcpStream>::recv_idle
+  2040: <giong::net::TcpStream>::recv_stops_short
+  2055: <giong::net::TcpStream>::poll_recv
+  2072: <giong::net::TcpStream>::read::<_>::{closure#0}
+  2120: <giong::net::TcpStream>::recv_into
+  2128: <giong::net::TcpStream>::write::<_>::{closure#0}
+  2142: <giong::net::TcpStream>::write_all::<_>::{closure#0}
+  2150: <giong::net::TcpStream>::write_vectored::<_>::{closure#0}
+  2166: <giong::net::TcpStream>::write_all_vectored::<_>::{closure#0}
+  2189: <giong::net::TcpStream>::send_with_control::<_, _>
+  2193: <giong::net::TcpStream>::send_with_control::<_, _>::{closure#0}
+  2242: <giong::net::TcpStream>::send_file
+  2300: <giong::net::TcpStream>::splice_to::<_>::{closure#0}
+  2307: <giong::net::TcpStream>::shutdown
+  2312: <giong::net::TcpStream>::set_nodelay
+  2343: <giong::net::TcpStream>::set_keepalive
+  2367: <giong::net::TcpStream>::set_user_timeout
+  2389: <giong::net::TcpStream>::peer_addr
+  2394: <giong::net::TcpStream>::local_addr
+  2401: <giong::net::TcpStream as std::os::fd::raw::AsRawFd>::as_raw_fd
+  2408: <giong::net::TcpStream as std::os::fd::owned::AsFd>::as_fd
+  2428: <giong::net::TcpStream as core::fmt::Debug>::fmt
+net/activation.rs:
+  65: giong::net::activation::activated_sockets
+  77: giong::net::activation::activated_sockets::{closure#0}
+  78: giong::net::activation::activated_sockets::{closure#1}
+  81: giong::net::activation::activated_sockets::{closure#2}
+  87: giong::net::activation::activated_sockets::{closure#3}
+  101: giong::net::activation::activated_sockets::{closure#4}
+  115: giong::net::activation::int_option
+  135: <giong::net::activation::Kind>::of
+  143: <giong::net::activation::Kind>::describe
+  165: <giong::net::activation::ActivatedSocket>::name
+  171: <giong::net::activation::ActivatedSocket>::copy_if::<<giong::net::activation::ActivatedSocket>::unix_listener::{closure#0}>
+  182: <giong::net::activation::ActivatedSocket>::copy_if::<<giong::net::activation::ActivatedSocket>::unix_listener::{closure#0}>::{closure#0}
+  203: <giong::net::activation::ActivatedSocket>::tcp_listener
+  204: <giong::net::activation::ActivatedSocket>::tcp_listener::{closure#0}
+  214: <giong::net::activation::ActivatedSocket>::unix_listener
+  215: <giong::net::activation::ActivatedSocket>::unix_listener::{closure#0}
+  225: <giong::net::activation::ActivatedSocket>::udp_socket
+  226: <giong::net::activation::ActivatedSocket>::udp_socket::{closure#0}
+  234: <giong::net::activation::ActivatedSocket>::unix_datagram
+  235: <giong::net::activation::ActivatedSocket>::unix_datagram::{closure#0}
+  245: <giong::net::activation::ActivatedSocket>::into_owned_fd
+  251: <giong::net::activation::ActivatedSocket as std::os::fd::owned::AsFd>::as_fd
+  257: <giong::net::activation::ActivatedSocket as std::os::fd::raw::AsRawFd>::as_raw_fd
+net/addr.rs:
+  56: <(core::net::ip_addr::Ipv6Addr, u16) as giong::net::addr::sealed::Sealed>::target
+  73: giong::net::addr::host_port
+  76: giong::net::addr::host_port::{closure#0}
+  86: <(&str, u16) as giong::net::addr::sealed::Sealed>::target
+  93: <(alloc::string::String, u16) as giong::net::addr::sealed::Sealed>::target
+  100: <str as giong::net::addr::sealed::Sealed>::target
+  104: <str as giong::net::addr::sealed::Sealed>::target::{closure#0}
+  132: <str as giong::net::addr::sealed::Sealed>::target::{closure#1}
+  139: <alloc::string::String as giong::net::addr::sealed::Sealed>::target
+  146: <[core::net::socket_addr::SocketAddr] as giong::net::addr::sealed::Sealed>::target
+  153: <alloc::vec::Vec<core::net::socket_addr::SocketAddr> as giong::net::addr::sealed::Sealed>::target
+  160: <[core::net::socket_addr::SocketAddr; _] as giong::net::addr::sealed::Sealed>::target
+  167: <&_ as giong::net::addr::sealed::Sealed>::target
+  174: giong::net::addr::resolved::<_>
+  203: giong::net::addr::lookup_host::<_>::{closure#0}
+  217: giong::net::addr::lookup_host::<_>::{closure#0}::{closure#0}
+  279: giong::net::addr::interleave
+  281: giong::net::addr::interleave::{closure#0}
+  296: giong::net::addr::connect_first::<_, _, _>
+  300: giong::net::addr::connect_first::<_, _, _>::{closure#0}
+  309: giong::net::addr::connect_first::<_, _, _>::{closure#0}::{closure#0}
+net/balance.rs:
+  156: <giong::net::balance::Busy>::new
+  163: <giong::net::balance::Busy>::new::{closure#0}
+  175: <giong::net::balance::Busy>::refresh
+  192: <giong::net::balance::Busy>::sample
+  254: <giong::net::balance::Busy>::expected
+  297: <giong::net::balance::Member>::join
+  298: <giong::net::balance::Member>::join::{closure#0}
+  301: <giong::net::balance::Member>::join::{closure#1}
+  305: <giong::net::balance::Member>::join::{closure#2}
+  311: <giong::net::balance::Member>::join::{closure#3}
+  341: <giong::net::balance::Member>::poll_accept::<_>
+  381: <giong::net::balance::Member>::busier_than_another
+  385: <giong::net::balance::Member>::busier_than_another::{closure#0}
+  395: <giong::net::balance::Member>::busier_than_another::{closure#1}
+  396: <giong::net::balance::Member>::busier_than_another::{closure#2}
+  402: <giong::net::balance::Member>::busier_than_another::{closure#3}
+  408: <giong::net::balance::Member>::busier_than_another::{closure#4}
+  409: <giong::net::balance::Member>::busier_than_another::{closure#5}
+  410: <giong::net::balance::Member>::busier_than_another::{closure#6}
+  416: <giong::net::balance::Member>::busier_than_another::{closure#7}
+  418: <giong::net::balance::Member>::busier_than_another::{closure#8}
+  423: <giong::net::balance::Member>::busier_than_another::{closure#9}
+  434: <giong::net::balance::Member>::least_by_counts::<<giong::net::balance::Member>::busier_than_another::{closure#9}>
+  444: <giong::net::balance::Member>::least_by_counts::<_>::{closure#0}
+  445: <giong::net::balance::Member>::least_by_counts::<_>::{closure#1}
+  446: <giong::net::balance::Member>::least_by_counts::<_>::{closure#2}
+  459: <giong::net::balance::Group>::hand_over
+  479: <giong::net::balance::Group>::hand_to_another
+  483: <giong::net::balance::Group>::hand_to_another::{closure#0}
+  499: <giong::net::balance::Member as core::ops::drop::Drop>::drop
+net/dns.rs:
+  101: <giong::net::dns::ResolverConfig>::system
+  188: <giong::net::dns::ResolverConfig>::nameservers::<_>
+  194: <giong::net::dns::ResolverConfig>::timeout
+  200: <giong::net::dns::ResolverConfig>::attempts
+  206: <giong::net::dns::ResolverConfig>::nameserver_addrs
+  211: <giong::net::dns::ResolverConfig>::search_domains
+  234: <giong::net::dns::ResolverConfig>::hosts_lookup
+  238: <giong::net::dns::ResolverConfig>::hosts_lookup::{closure#0}
+  239: <giong::net::dns::ResolverConfig>::hosts_lookup::{closure#1}
+  253: giong::net::dns::localhost
+  262: giong::net::dns::is_loopback
+  266: giong::net::dns::is_loopback::{closure#0}
+  327: giong::net::dns::read_optional::<&str>
+  394: <giong::net::dns::Resolver as core::fmt::Debug>::fmt
+  404: <giong::net::dns::Resolver>::new
+  417: <giong::net::dns::Resolver>::config
+  430: <giong::net::dns::Resolver>::lookup_ip
+  439: <giong::net::dns::Resolver>::lookup_ip::{closure#0}::{closure#0}
+  504: <giong::net::dns::Resolver>::resolve
+  523: <giong::net::dns::Resolver>::resolve::{closure#0}::{closure#0}
+  538: <giong::net::dns::Resolver>::cached
+  550: <giong::net::dns::Resolver>::known_missing
+  562: <giong::net::dns::Resolver>::store_missing
+  565: <giong::net::dns::Resolver>::store_missing::{closure#0}
+  574: <giong::net::dns::Resolver>::store_missing::{closure#1}
+  582: <giong::net::dns::Resolver>::store
+  590: <giong::net::dns::Resolver>::store::{closure#0}
+  599: <giong::net::dns::Resolver>::query
+  650: <giong::net::dns::Flight>::land
+  658: <giong::net::dns::Flight as core::ops::drop::Drop>::drop
+  667: giong::net::dns::copy_result
+  677: giong::net::dns::copy_error
+  678: giong::net::dns::copy_error::copy_source
+  721: giong::net::dns::ask_both
+  722: giong::net::dns::ask_both::{closure#0}::{closure#0}::{closure#0}
+  737: giong::net::dns::ask_both::{closure#0}::{closure#0}
+  751: giong::net::dns::ask_both::{closure#0}::{closure#1}
+  803: giong::net::dns::ask_both::{closure#0}::{closure#2}
+  808: giong::net::dns::rcode_name
+  820: giong::net::dns::exchange
+  852: giong::net::dns::query_socket
+  872: giong::net::dns::exchange_tcp
+  878: giong::net::dns::exchange_tcp::{closure#0}
+  910: giong::net::dns::first_with_grace::<_, _>
+  917: giong::net::dns::first_with_grace::<_, _>::{closure#0}
+  918: giong::net::dns::first_with_grace::{closure#0}::has_addrs
+  925: giong::net::dns::first_with_grace::<_, _>::{closure#0}::{closure#0}
+  952: giong::net::dns::random_id
+  958: giong::net::dns::random_id::{closure#0}
+  965: giong::net::dns::validate_name
+  969: giong::net::dns::validate_name::{closure#0}
+  974: giong::net::dns::validate_name::{closure#0}::{closure#0}
+  1274: giong::net::dns::file_stamps
+  1275: giong::net::dns::file_stamps::{closure#0}
+  1290: giong::net::dns::read_stamps
+  1305: giong::net::dns::system_config
+  1368: giong::net::dns::system_resolver
+  1370: giong::net::dns::system_resolver::{closure#0}::{closure#0}
+  1373: giong::net::dns::system_resolver::{closure#0}::{closure#0}::{closure#0}
+  1374: giong::net::dns::system_resolver::{closure#0}::{closure#0}::{closure#1}
+  1382: giong::net::dns::system_resolver::{closure#0}::{closure#1}
+  1401: giong::net::dns::system_resolver::{closure#0}::{closure#2}
+net/fds.rs:
+  40: giong::net::fds::space_for
+  46: giong::net::fds::control_buffer
+  51: giong::net::fds::truncated
+  72: giong::net::fds::send::<_>
+  77: giong::net::fds::send::<_>::{closure#0}
+  187: <giong::net::fds::Incoming>::new
+  223: <giong::net::fds::Incoming>::take_fds
+  263: <giong::net::fds::Incoming>::flags
+  268: <giong::net::fds::Incoming>::addr
+  276: <giong::net::fds::Incoming as core::ops::drop::Drop>::drop
+  293: giong::net::fds::recv::<_>
+  298: giong::net::fds::recv::<_>::{closure#0}
+  323: giong::net::fds::recv::<_>::{closure#0}::{closure#0}
+  338: giong::net::fds::unnamed
+  341: giong::net::fds::unnamed::UNNAMED::__rust_std_internal_init_fn::{closure#0}
+  346: giong::net::fds::unnamed::{closure#0}
+  350: giong::net::fds::unix_addr
+  361: giong::net::fds::unix_addr::{closure#0}
+  364: giong::net::fds::unix_addr::{closure#1}
+  365: giong::net::fds::unix_addr::{closure#2}
+  372: giong::net::fds::sock_addr
+  404: giong::net::fds::peer_cred
+net/inherit.rs:
+  69: giong::net::inherit::take
+  73: giong::net::inherit::take::{closure#0}
+  79: giong::net::inherit::take::{closure#0}::{closure#0}
+  105: giong::net::inherit::take::{closure#1}
+  113: giong::net::inherit::take::{closure#2}
+  122: giong::net::inherit::take::{closure#3}
+  127: giong::net::inherit::take::{closure#4}
+  131: giong::net::inherit::take::{closure#5}
+  144: giong::net::inherit::started_by_giong_dev
+  147: giong::net::inherit::started_by_giong_dev::{closure#0}
+  160: giong::net::inherit::poll_accept
+  208: giong::net::inherit::wait_for_stop
+  210: giong::net::inherit::wait_for_stop::{closure#0}
+  226: giong::net::inherit::stopped
+  228: giong::net::inherit::stopped::{closure#0}
+  249: giong::net::inherit::listen_for_stop
+  253: giong::net::inherit::listen_for_stop::{closure#0}
+  259: giong::net::inherit::listen_for_stop::{closure#0}::{closure#0}
+  275: giong::net::inherit::parse
+  277: giong::net::inherit::parse::{closure#0}
+  283: giong::net::inherit::parse::{closure#1}
+  287: giong::net::inherit::parse::{closure#2}
+  291: giong::net::inherit::parse::{closure#3}
+  295: giong::net::inherit::parse::{closure#4}
+  301: giong::net::inherit::set_cloexec
+  316: giong::net::inherit::signal_ready
+  320: giong::net::inherit::send_byte
+  325: giong::net::inherit::send_byte::{closure#0}
+  361: giong::net::inherit::stop_with_parent
+net/sendq.rs:
+  70: <giong::net::sendq::SendQueue>::new
+  81: <giong::net::sendq::SendQueue>::due
+  89: <giong::net::sendq::SendQueue>::holds
+  92: <giong::net::sendq::SendQueue>::holds::{closure#0}
+  96: <giong::net::sendq::SendQueue>::flush
+  101: <giong::net::sendq::SendQueue>::flush::{closure#0}
+  105: <giong::net::sendq::SendQueue>::flush::{closure#1}
+  121: <giong::net::sendq::SendQueue>::send_run
+  124: <giong::net::sendq::SendQueue>::send_run::{closure#0}
+  230: <giong::net::sendq::SendQueue>::finish
+  244: <giong::net::sendq::Guard as core::ops::drop::Drop>::drop
+  246: <giong::net::sendq::Guard as core::ops::drop::Drop>::drop::{closure#0}
+  249: <giong::net::sendq::Guard as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}
+  261: giong::net::sendq::wanted
+  289: giong::net::sendq::send
+  294: giong::net::sendq::send::{closure#0}
+  296: giong::net::sendq::send::{closure#0}::{closure#0}
+  297: giong::net::sendq::send::{closure#0}::{closure#0}::{closure#0}
+net/share.rs:
+  89: giong::net::share::ports
+  124: <giong::net::share::Held>::release
+  160: <giong::net::share::Held>::release::{closure#0}
+  175: <giong::net::share::Held>::release_lent
+  206: giong::net::share::bind::<<giong::net::TcpListener>::bind_addr::{closure#0}::{closure#0}>
+  230: giong::net::share::bind_with::<<giong::net::TcpListener>::bind_addr::{closure#0}::{closure#0}>
+  237: giong::net::share::bind_with::<<giong::net::TcpListener>::bind_addr::{closure#0}::{closure#0}>::{closure#0}
+  286: giong::net::share::bind_with::<<giong::net::TcpListener>::bind_addr::{closure#0}::{closure#0}>::{closure#1}
+  353: giong::net::share::set_reuse_port
+  381: giong::net::share::bind_first::<giong::net::share::bind_with<<giong::net::TcpListener>::bind_addr::{closure#0}::{closure#0}>::{closure#0}>
+  430: giong::net::share::new_socket
+  447: giong::net::share::late_reuse_port_joins
+  454: giong::net::share::late_reuse_port_joins::{closure#0}
+  464: giong::net::share::try_late_reuse_port
+  497: giong::net::share::check_bound
+  501: giong::net::share::check_bound::{closure#0}
+net/splice.rs:
+  75: <giong::net::TcpStream as giong::net::splice::sealed::Sealed>::stream
+  83: <giong::net::unix::UnixStream as giong::net::splice::sealed::Sealed>::stream
+  90: <giong::net::StreamSocket>::splice_to
+  107: <giong::net::StreamSocket>::splice_drain
+  109: <giong::net::StreamSocket>::splice_drain::{closure#0}::{closure#0}
+  110: <giong::net::StreamSocket>::splice_drain::{closure#0}::{closure#1}
+  123: <giong::net::StreamSocket>::splice_drain::{closure#0}::{closure#2}
+  144: <giong::net::StreamSocket>::splice_rest
+  193: <giong::net::StreamSocket>::copy_rest
+  250: giong::net::splice::large_pipes_max
+  252: giong::net::splice::large_pipes_max::{closure#0}
+  266: <giong::net::splice::Pipe>::take
+  267: <giong::net::splice::Pipe>::take::{closure#0}
+  271: <giong::net::splice::Pipe>::take::{closure#0}::{closure#0}
+  297: <giong::net::splice::Pipe>::enlarge
+  319: <giong::net::splice::Pipe>::keep
+  320: <giong::net::splice::Pipe>::keep::{closure#0}
+  331: <giong::net::splice::Pipe as core::ops::drop::Drop>::drop
+  350: giong::net::splice::splice
+  367: giong::net::splice::ready
+net/udp.rs:
+  170: <giong::net::udp::Message>::new
+  341: giong::net::udp::parse_addr
+  391: <giong::net::udp::Datagram>::parse
+  392: <giong::net::udp::Datagram>::parse::{closure#0}
+  396: <giong::net::udp::Datagram>::parse::{closure#1}
+  445: <giong::net::udp::Datagram>::as_slice
+  488: <giong::net::udp::Datagram>::is_truncated
+  495: <giong::net::udp::Datagram as core::ops::deref::Deref>::deref
+  501: <giong::net::udp::Datagram as core::convert::AsRef<[u8]>>::as_ref
+  507: <giong::net::udp::Datagram as core::fmt::Debug>::fmt
+  548: giong::net::udp::sent_result
+  599: <giong::net::udp::UdpSocket>::bind::<_>
+  615: <giong::net::udp::UdpSocket>::bind_addr
+  621: <giong::net::udp::UdpSocket>::bind_addr::{closure#0}
+  622: <giong::net::udp::UdpSocket>::bind_addr::{closure#0}::{closure#0}
+  665: <giong::net::udp::UdpSocket>::from_std
+  670: <giong::net::udp::UdpSocket>::from_socket
+  706: <giong::net::udp::UdpSocket>::connect::<_>
+  737: <giong::net::udp::UdpSocket>::recv_from
+  739: <giong::net::udp::UdpSocket>::recv_from::{closure#0}::{closure#0}
+  750: <giong::net::udp::UdpSocket>::recv
+  754: <giong::net::udp::UdpSocket>::poll_recv_from
+  771: <giong::net::udp::UdpSocket>::poll_recv_from::{closure#0}
+  841: <giong::net::udp::UdpSocket>::read_from::<_>::{closure#0}
+  852: <giong::net::udp::UdpSocket>::read_from::<_>::{closure#0}::{closure#0}
+  918: <giong::net::udp::UdpSocket>::read::<_>::{closure#0}
+  928: <giong::net::udp::UdpSocket>::send_to::<_>::{closure#0}
+  938: <giong::net::udp::UdpSocket>::send_to::<_>::{closure#0}::{closure#0}
+  944: <giong::net::udp::UdpSocket>::send_to::<_>::{closure#0}::{closure#1}::{closure#0}
+  1012: <giong::net::udp::UdpSocket>::send::<_>::{closure#0}
+  1014: <giong::net::udp::UdpSocket>::send::<_>::{closure#0}::{closure#0}
+  1020: <giong::net::udp::UdpSocket>::send::<_>::{closure#0}::{closure#1}::{closure#0}
+  1062: <giong::net::udp::UdpSocket>::local_addr
+  1067: <giong::net::udp::UdpSocket>::peer_addr
+  1624: <giong::net::udp::UdpSocket>::set_broadcast
+  1856: <giong::net::udp::UdpSocket as std::os::fd::raw::AsRawFd>::as_raw_fd
+  1863: <giong::net::udp::UdpSocket as std::os::fd::owned::AsFd>::as_fd
+  1876: <giong::net::udp::UdpSocket as core::ops::drop::Drop>::drop
+  1885: <giong::net::udp::UdpSocket as core::fmt::Debug>::fmt
+net/unix.rs:
+  58: giong::net::unix::with_std::<std::os::unix::net::addr::SocketAddr, <std::os::unix::net::stream::UnixStream>::peer_addr>
+  66: giong::net::unix::local_addr
+  71: giong::net::unix::peer_addr
+  76: giong::net::unix::new_socket
+  121: giong::net::unix::socket_addr
+  127: giong::net::unix::bind_socket
+  154: <giong::net::unix::UnixListener>::bind::<_>
+  166: <giong::net::unix::UnixListener>::bind_addr
+  180: <giong::net::unix::UnixListener>::from_std
+  189: <giong::net::unix::UnixListener>::local_addr
+  196: <giong::net::unix::UnixListener>::accept
+  204: <giong::net::unix::UnixListener as std::os::fd::raw::AsRawFd>::as_raw_fd
+  211: <giong::net::unix::UnixListener as std::os::fd::owned::AsFd>::as_fd
+  224: <giong::net::unix::UnixListener as core::fmt::Debug>::fmt
+  253: <giong::net::unix::UnixStream>::stream_socket
+  257: <giong::net::unix::UnixStream>::wrap
+  271: <giong::net::unix::UnixStream>::connect::<_>::{closure#0}
+  284: <giong::net::unix::UnixStream>::connect_addr
+  299: <giong::net::unix::UnixStream>::pair
+  313: <giong::net::unix::UnixStream>::from_std
+  332: <giong::net::unix::UnixStream>::recv
+  333: <giong::net::unix::UnixStream>::recv::{closure#0}::{closure#0}
+  338: <giong::net::unix::UnixStream>::poll_recv
+  371: <giong::net::unix::UnixStream>::send_with_fds::<_>
+  375: <giong::net::unix::UnixStream>::send_with_fds::<_>::{closure#0}
+  394: <giong::net::unix::UnixStream>::recv_with_fds::<_>
+  397: <giong::net::unix::UnixStream>::recv_with_fds::<_>::{closure#0}
+  398: <giong::net::unix::UnixStream>::recv_with_fds::<_>::{closure#0}::{closure#0}
+  409: <giong::net::unix::UnixStream>::recv_with_fds::<_>::{closure#0}::{closure#1}
+  416: <giong::net::unix::UnixStream>::peer_cred
+  427: <giong::net::unix::UnixStream>::read::<_>::{closure#0}
+  475: <giong::net::unix::UnixStream>::recv_into
+  491: <giong::net::unix::UnixStream>::splice_to::<_>::{closure#0}
+  507: <giong::net::unix::UnixStream>::write::<_>::{closure#0}
+  515: <giong::net::unix::UnixStream>::write_all::<_>::{closure#0}
+  524: <giong::net::unix::UnixStream>::write_vectored::<_>::{closure#0}
+  533: <giong::net::unix::UnixStream>::write_all_vectored::<_>::{closure#0}
+  540: <giong::net::unix::UnixStream>::shutdown
+  545: <giong::net::unix::UnixStream>::peer_addr
+  550: <giong::net::unix::UnixStream>::local_addr
+  557: <giong::net::unix::UnixStream as std::os::fd::raw::AsRawFd>::as_raw_fd
+  564: <giong::net::unix::UnixStream as std::os::fd::owned::AsFd>::as_fd
+  577: <giong::net::unix::UnixStream as core::fmt::Debug>::fmt
+  612: <giong::net::unix::UnixDatagram>::wrap
+  620: <giong::net::unix::UnixDatagram>::new_socket
+  626: <giong::net::unix::UnixDatagram>::bind::<_>
+  636: <giong::net::unix::UnixDatagram>::bind_addr
+  646: <giong::net::unix::UnixDatagram>::unbound
+  651: <giong::net::unix::UnixDatagram>::pair
+  657: <giong::net::unix::UnixDatagram>::from_std
+  664: <giong::net::unix::UnixDatagram>::connect::<_>
+  671: <giong::net::unix::UnixDatagram>::connect_addr
+  681: <giong::net::unix::UnixDatagram>::send::<_>::{closure#0}
+  701: <giong::net::unix::UnixDatagram>::send_to::<_, _>
+  705: <giong::net::unix::UnixDatagram>::send_to::<_, _>::{closure#0}
+  720: <giong::net::unix::UnixDatagram>::send_to_addr::<_>
+  724: <giong::net::unix::UnixDatagram>::send_to_addr::<_>::{closure#0}
+  740: <giong::net::unix::UnixDatagram>::recv::<_>::{closure#0}
+  762: <giong::net::unix::UnixDatagram>::recv_from::<_>::{closure#0}
+  765: <giong::net::unix::UnixDatagram>::recv_from::<_>::{closure#0}::{closure#0}
+  776: <giong::net::unix::UnixDatagram>::send_with_fds::<_>
+  780: <giong::net::unix::UnixDatagram>::send_with_fds::<_>::{closure#0}
+  790: <giong::net::unix::UnixDatagram>::send_to_with_fds::<_, _>
+  795: <giong::net::unix::UnixDatagram>::send_to_with_fds::<_, _>::{closure#0}
+  812: <giong::net::unix::UnixDatagram>::recv_with_fds::<_>
+  815: <giong::net::unix::UnixDatagram>::recv_with_fds::<_>::{closure#0}
+  817: <giong::net::unix::UnixDatagram>::recv_with_fds::<_>::{closure#0}::{closure#0}
+  822: <giong::net::unix::UnixDatagram>::peer_cred
+  827: <giong::net::unix::UnixDatagram>::local_addr
+  832: <giong::net::unix::UnixDatagram>::peer_addr
+  837: <giong::net::unix::UnixDatagram>::shutdown
+  843: giong::net::unix::with_std_datagram::<std::os::unix::net::addr::SocketAddr, <std::os::unix::net::datagram::UnixDatagram>::peer_addr>
+  857: <giong::net::unix::UnixDatagram as core::ops::drop::Drop>::drop
+  864: <giong::net::unix::UnixDatagram as std::os::fd::raw::AsRawFd>::as_raw_fd
+  871: <giong::net::unix::UnixDatagram as std::os::fd::owned::AsFd>::as_fd
+  878: <giong::net::unix::UnixDatagram as core::fmt::Debug>::fmt
+notify.rs:
+  27: <giong::notify::RunFlag>::new
+  33: <giong::notify::RunFlag>::reset
+  39: <giong::notify::RunFlag>::try_enqueue
+  54: <giong::notify::RunFlag>::begin_poll
+  86: <giong::notify::Doorbell>::new
+  96: <giong::notify::Doorbell>::ring
+  105: <giong::notify::Doorbell>::take
+  112: <giong::notify::Doorbell>::peek
+  118: <giong::notify::Doorbell>::prepare_park
+  125: <giong::notify::Doorbell>::unpark
+  131: <giong::notify::Doorbell>::looks_asleep
+  147: <giong::notify::JobCount>::new
+  153: <giong::notify::JobCount>::added
+  159: <giong::notify::JobCount>::taken
+  165: <giong::notify::JobCount>::any
+observe.rs:
+  122: giong::observe::clock_ns
+  271: <giong::observe::Counters>::new
+  286: <giong::observe::Counters>::set_driver
+  296: <giong::observe::Counters>::driver
+  308: <giong::observe::Counters>::bump
+  315: <giong::observe::Counters>::tick
+  320: <giong::observe::Counters>::spawned
+  339: <giong::observe::Counters>::sleeping
+  367: <giong::observe::Counters>::woke
+  383: <giong::observe::Counters>::idle_ns
+  409: <giong::observe::Counters>::spun
+  419: <giong::observe::Counters>::spin_ns
+  424: <giong::observe::Counters>::polls
+  433: <giong::observe::Counters>::settled
+  464: <giong::observe::Counters>::polling
+  473: <giong::observe::Counters>::between_polls
+  479: <giong::observe::Counters>::read
+  632: <giong::observe::Local>::register
+  635: <giong::observe::Local>::register::{closure#0}
+  642: <giong::observe::Local>::record
+  657: <giong::observe::Local as core::fmt::Debug>::fmt
+  675: giong::observe::snapshot
+  676: giong::observe::snapshot::{closure#0}
+  685: giong::observe::snapshot::{closure#0}::{closure#0}
+  687: giong::observe::snapshot::{closure#0}::{closure#0}::{closure#0}
+  688: giong::observe::snapshot::{closure#0}::{closure#0}::{closure#1}
+  692: giong::observe::snapshot::{closure#0}::{closure#1}
+  699: giong::observe::snapshot::{closure#0}::{closure#2}
+  746: giong::observe::register
+  747: giong::observe::register::{closure#0}
+  757: giong::observe::take_profile
+  758: giong::observe::take_profile::{closure#0}
+  762: giong::observe::take_profile::{closure#0}::{closure#0}
+observe/panic_hook.rs:
+  52: giong::observe::panic_hook::install_panic_hook
+  54: giong::observe::panic_hook::install_panic_hook::{closure#0}
+  56: giong::observe::panic_hook::install_panic_hook::{closure#0}::{closure#0}
+  64: giong::observe::panic_hook::install_panic_hook::{closure#0}::{closure#0}::{closure#0}
+  68: giong::observe::panic_hook::install_panic_hook::{closure#0}::{closure#0}::{closure#1}
+  108: giong::observe::panic_hook::reporter
+  110: giong::observe::panic_hook::reporter::{closure#0}
+  114: giong::observe::panic_hook::reporter::{closure#0}::{closure#0}
+observe/requests.rs:
+  49: giong::observe::requests::set_on
+  50: giong::observe::requests::set_on::{closure#0}
+  54: giong::observe::requests::clear_entered
+  55: giong::observe::requests::clear_entered::{closure#0}
+  60: giong::observe::requests::take_entered
+  61: giong::observe::requests::take_entered::{closure#0}
+  63: giong::observe::requests::take_entered::{closure#1}
+  92: <giong::observe::requests::Route>::from_static
+  98: <giong::observe::requests::Route>::new
+  103: <giong::observe::requests::Route>::as_str
+  112: <giong::observe::requests::Route as core::fmt::Debug>::fmt
+  118: <giong::observe::requests::Route as core::fmt::Display>::fmt
+  124: <giong::observe::requests::Route as core::cmp::PartialEq>::eq
+  132: <giong::observe::requests::Route as core::hash::Hash>::hash::<std::hash::random::DefaultHasher>
+  138: <giong::observe::requests::Route as core::borrow::Borrow<str>>::borrow
+  158: <giong::observe::requests::Wait>::index
+  187: <giong::observe::requests::WaitTimer>::end
+  192: <giong::observe::requests::WaitTimer as core::ops::drop::Drop>::drop
+  201: giong::observe::requests::charge
+  204: giong::observe::requests::charge::{closure#0}
+  215: <giong::observe::requests::WaitTimer as core::fmt::Debug>::fmt
+  246: giong::observe::requests::wait
+  247: giong::observe::requests::wait::{closure#0}
+  249: giong::observe::requests::wait::{closure#1}
+  254: giong::observe::requests::start_wait
+  267: giong::observe::requests::set_route
+  268: giong::observe::requests::set_route::{closure#0}
+  272: giong::observe::requests::with_current::<(), giong::observe::requests::set_route::{closure#0}>
+  296: <giong::observe::requests::WaitStats>::add
+  343: <giong::observe::requests::RequestTrace>::is_on
+  352: <giong::observe::requests::RequestTrace>::start
+  360: <giong::observe::requests::RequestTrace>::begin
+  364: <giong::observe::requests::RequestTrace>::begin::{closure#0}
+  373: <giong::observe::requests::RequestTrace>::begin::{closure#1}
+  401: <giong::observe::requests::RequestTrace>::started
+  406: <giong::observe::requests::RequestTrace>::set_route
+  412: <giong::observe::requests::RequestTrace>::poll::<_, _>
+  415: <<giong::observe::requests::RequestTrace>::poll::Restore as core::ops::drop::Drop>::drop
+  416: <<giong::observe::requests::RequestTrace>::poll::Restore as core::ops::drop::Drop>::drop::{closure#0}
+  421: <giong::observe::requests::RequestTrace>::poll::<_, _>::{closure#0}
+  435: <giong::observe::requests::RequestTrace>::poll::<_, _>::{closure#1}
+  440: <giong::observe::requests::RequestTrace>::poll::<_, _>::{closure#1}::{closure#0}
+  451: <giong::observe::requests::RequestTrace>::responded
+  458: <giong::observe::requests::RequestTrace>::finish
+  463: <giong::observe::requests::RequestTrace>::record
+  465: <giong::observe::requests::RequestTrace>::record::{closure#0}
+  476: <giong::observe::requests::RequestTrace as core::ops::drop::Drop>::drop
+  484: <giong::observe::requests::RequestTrace as core::fmt::Debug>::fmt
+  510: giong::observe::requests::bucket_of
+  525: giong::observe::requests::bucket_top
+  564: <giong::observe::requests::RouteStats>::new
+  575: <giong::observe::requests::RouteStats>::add
+  580: <giong::observe::requests::RouteStats>::add::{closure#0}
+  595: <giong::observe::requests::RouteStats>::add::{closure#1}
+  596: <giong::observe::requests::RouteStats>::add::{closure#2}
+  604: <giong::observe::requests::RouteStats>::merge
+  615: <giong::observe::requests::RouteStats>::merge::{closure#0}
+  619: <giong::observe::requests::RouteStats>::bucket_at
+  635: <giong::observe::requests::RouteStats>::quantile
+  646: <giong::observe::requests::RouteStats>::breakdown
+  674: <giong::observe::requests::RouteStats as core::fmt::Debug>::fmt
+  816: <giong::observe::requests::Requests>::add
+  826: <giong::observe::requests::Requests>::add::{closure#0}
+  858: <giong::observe::requests::Requests>::add::{closure#1}
+  864: <giong::observe::requests::Requests>::blocked
+  880: <giong::observe::requests::Requests>::blocked::{closure#0}
+  892: <giong::observe::requests::Requests>::long_poll
+  915: <giong::observe::requests::Requests>::take
+  923: <giong::observe::requests::Requests>::take::{closure#0}
+  926: <giong::observe::requests::Requests>::take::{closure#0}::{closure#0}
+  927: <giong::observe::requests::Requests>::take::{closure#0}::{closure#0}::{closure#0}
+  933: <giong::observe::requests::Requests>::take::{closure#1}
+  943: <giong::observe::requests::Requests as core::fmt::Debug>::fmt
+  958: giong::observe::requests::take_requests
+  959: giong::observe::requests::take_requests::{closure#0}
+op.rs:
+  54: <giong::op::Op<()>>::new
+  73: <giong::op::Op<_>>::with_hold
+  85: <giong::op::Op<()> as core::future::future::Future>::poll
+  87: <giong::op::Op<()> as core::future::future::Future>::poll::{closure#0}
+  137: <giong::op::Op<()> as core::future::future::Future>::poll::{closure#0}::{closure#0}
+  146: <giong::op::Op<()> as core::future::future::Future>::poll::{closure#0}::{closure#1}
+  159: <giong::op::Op<()> as core::future::future::Future>::poll::{closure#0}::{closure#2}
+  181: <giong::op::Op<()> as core::ops::drop::Drop>::drop
+  187: <giong::op::Op<()> as core::ops::drop::Drop>::drop::{closure#0}
+  188: <giong::op::Op<()> as core::ops::drop::Drop>::drop::{closure#1}
+  189: <giong::op::Op<()> as core::ops::drop::Drop>::drop::{closure#2}
+  190: <giong::op::Op<()> as core::ops::drop::Drop>::drop::{closure#3}
+  204: <giong::op::Op<()> as core::ops::drop::Drop>::drop::{closure#3}::{closure#0}
+  248: giong::op::start_charged
+  273: giong::op::op_key
+  282: giong::op::too_many_ops
+  288: giong::op::wrong_worker
+pool.rs:
+  91: <giong::pool::Queue>::push
+  103: <giong::pool::Queue>::push::{closure#0}
+  117: <giong::pool::Queue>::pop
+  136: <giong::pool::Queue>::charge
+  165: <giong::pool::Queue>::sweep
+  167: <giong::pool::Queue>::sweep::{closure#0}
+  170: <giong::pool::Queue>::sweep::{closure#0}::{closure#0}
+  175: <giong::pool::Queue>::take_all
+  223: <giong::pool::Pool>::new
+  242: <giong::pool::Pool>::spawn
+  248: <giong::pool::Pool>::spawn_in
+  261: <giong::pool::Pool>::spawn_if::<<giong::pool::Pool>::spawn::{closure#0}>
+  269: <giong::pool::Pool>::queue::<<giong::pool::Pool>::spawn_in::{closure#0}>
+  302: <giong::pool::Pool>::queue::<<giong::pool::Pool>::spawn_in::{closure#0}>::{closure#0}
+  316: <giong::pool::Pool>::work
+  359: <giong::pool::Pool>::work::{closure#0}
+  372: <giong::pool::Pool>::stop
+  382: <giong::pool::Pool>::stats
+process.rs:
+  92: <giong::process::Command>::new::<_>
+  97: <giong::process::Command>::arg::<_>
+  103: <giong::process::Command>::args::<_, _>
+  113: <giong::process::Command>::env::<_, _>
+  119: <giong::process::Command>::envs::<_, _, _>
+  130: <giong::process::Command>::env_remove::<_>
+  137: <giong::process::Command>::env_clear
+  143: <giong::process::Command>::current_dir::<_>
+  152: <giong::process::Command>::stdin::<_>
+  160: <giong::process::Command>::stdout::<_>
+  168: <giong::process::Command>::stderr::<_>
+  177: <giong::process::Command>::kill_on_drop
+  183: <giong::process::Command>::as_std
+  192: <giong::process::Command>::as_std_mut
+  206: <giong::process::Command>::spawn
+  212: <giong::process::Command>::spawn::{closure#1}
+  230: <giong::process::Command>::spawn::{closure#2}
+  234: <giong::process::Command>::spawn::{closure#3}
+  238: <giong::process::Command>::spawn::{closure#4}
+  258: <giong::process::Command>::status
+  272: <giong::process::Command>::output
+  287: <giong::process::Command as core::convert::From<std::process::Command>>::from
+  299: <giong::process::Command as core::fmt::Debug>::fmt
+  329: <giong::process::Child>::id
+  333: <giong::process::Child>::reaped
+  341: <giong::process::Child>::lost
+  352: <giong::process::Child>::try_wait
+  376: <giong::process::Child>::wait
+  394: <giong::process::Child>::wait_with_output
+  419: <giong::process::Child>::signal
+  432: <giong::process::Child>::kill
+  438: <giong::process::Child as core::ops::drop::Drop>::drop
+  449: <giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}
+  450: <giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}
+  469: <giong::process::Child as core::fmt::Debug>::fmt
+  478: giong::process::readable
+  488: giong::process::close
+  489: giong::process::close::{closure#0}
+  500: giong::process::read_all
+  508: giong::process::join3::<_, _, _>
+  512: giong::process::join3::<_, _, _>::{closure#0}
+  515: giong::process::join3::<_, _, _>::{closure#0}::{closure#0}
+process/pipe.rs:
+  29: <giong::process::pipe::End>::new
+  37: <giong::process::pipe::End>::prepare
+  39: <giong::process::pipe::End>::prepare::{closure#0}
+  45: <giong::process::pipe::End>::ready
+  60: <giong::process::pipe::End>::read::<_>::{closure#0}
+  90: <giong::process::pipe::End>::write_from::<_>::{closure#0}
+  117: <giong::process::pipe::End>::write_all::<_>::{closure#0}
+  133: <giong::process::pipe::End>::into_owned
+  136: <giong::process::pipe::End>::into_owned::{closure#0}
+  147: <giong::process::pipe::End as core::ops::drop::Drop>::drop
+  149: <giong::process::pipe::End as core::ops::drop::Drop>::drop::{closure#0}
+  175: <giong::process::pipe::PipeReader>::from_owned_fd
+  187: <giong::process::pipe::PipeReader>::read::<_>::{closure#0}
+  196: <giong::process::pipe::PipeReader>::read_to_end
+  217: <giong::process::pipe::PipeReader>::into_owned_fd
+  234: <giong::process::pipe::PipeWriter>::from_owned_fd
+  245: <giong::process::pipe::PipeWriter>::write::<_>::{closure#0}
+  253: <giong::process::pipe::PipeWriter>::write_all::<_>::{closure#0}
+  259: <giong::process::pipe::PipeWriter>::into_owned_fd
+  267: <giong::process::pipe::PipeWriter as std::os::fd::raw::AsRawFd>::as_raw_fd
+  273: <giong::process::pipe::PipeWriter as std::os::fd::owned::AsFd>::as_fd
+  280: <std::process::Stdio as core::convert::From<giong::process::pipe::PipeWriter>>::from
+  286: <giong::process::pipe::PipeWriter as core::fmt::Debug>::fmt
+  301: giong::process::pipe::pipe
+  314: giong::process::pipe::standard
+  337: giong::process::pipe::stdin
+  349: giong::process::pipe::stdout
+  356: giong::process::pipe::stderr
+process/sys.rs:
+  18: giong::process::sys::pidfd_open
+  30: giong::process::sys::pidfd_send_signal
+  48: giong::process::sys::try_reap
+record_off.rs:
+  8: giong::record::now
+runtime.rs:
+  34: giong::runtime::lock::<()>
+  35: giong::runtime::lock::<()>::{closure#0}
+  78: <giong::runtime::Load>::new
+  124: <giong::runtime::WorkerShared>::new
+  142: <giong::runtime::WorkerShared>::inject
+  160: <giong::runtime::WorkerShared>::close
+  207: <giong::runtime::RuntimeShared>::new
+  209: <giong::runtime::RuntimeShared>::new::{closure#0}
+  232: <giong::runtime::RuntimeShared>::least_loaded
+  238: <giong::runtime::RuntimeShared>::least_loaded_of::<<giong::net::balance::Member>::busier_than_another::{closure#9}>
+  245: <giong::runtime::RuntimeShared>::least_loaded_of::<<giong::net::balance::Member>::busier_than_another::{closure#9}>::{closure#0}
+  246: <giong::runtime::RuntimeShared>::least_loaded_of::<<giong::net::balance::Member>::busier_than_another::{closure#9}>::{closure#1}
+  253: <giong::runtime::RuntimeShared>::least_loaded_of::<<giong::net::balance::Member>::busier_than_another::{closure#9}>::{closure#2}
+  262: <giong::runtime::RuntimeShared>::workers
+  267: <giong::runtime::RuntimeShared>::profiling
+  272: <giong::runtime::RuntimeShared>::measuring
+  276: <giong::runtime::RuntimeShared>::set_measuring
+  285: <giong::runtime::RuntimeShared>::score
+  296: <giong::runtime::RuntimeShared>::work
+  306: <giong::runtime::RuntimeShared>::counts_of
+  316: <giong::runtime::RuntimeShared>::polls_of
+  326: <giong::runtime::RuntimeShared>::busy_ns_of
+  362: <giong::runtime::RuntimeShared>::sending
+  371: <giong::runtime::RuntimeShared>::received
+  382: <giong::runtime::RuntimeShared>::count_local
+  394: <giong::runtime::RuntimeShared>::push_job
+  418: <giong::runtime::RuntimeShared>::take_job
+  434: <giong::runtime::RuntimeShared>::stop
+  452: <giong::runtime::RuntimeShared>::shutdown
+  519: <giong::runtime::Deferred>::is_empty
+  651: giong::runtime::current_uid
+  652: giong::runtime::current_uid::{closure#0}
+  656: giong::runtime::try_with_worker::<(), <giong::budget::Restore as core::ops::drop::Drop>::drop::{closure#0}>
+  658: giong::runtime::try_with_worker::<(), <giong::budget::Restore as core::ops::drop::Drop>::drop::{closure#0}>::{closure#0}
+  665: giong::runtime::with_worker::<(), <giong::process::pipe::End>::prepare::{closure#0}>
+  677: giong::runtime::bury
+  687: giong::runtime::bury_now
+  693: giong::runtime::not_in_runtime
+  723: <giong::runtime::Worker>::new
+  849: <giong::runtime::Worker>::sandbox
+  855: <giong::runtime::Worker>::run::<_>
+  857: <giong::runtime::Worker>::run::<_>::{closure#0}
+  875: <giong::runtime::Worker>::run::<_>::{closure#1}
+  880: <<giong::runtime::Worker>::run::Teardown as core::ops::drop::Drop>::drop
+  895: <giong::runtime::Worker>::run::<_>::{closure#2}
+  913: <giong::runtime::Worker>::drain
+  927: <giong::runtime::Worker>::drain::{closure#0}
+  935: <giong::runtime::Worker>::drain::{closure#1}
+  943: <giong::runtime::Worker>::flush_sends
+  963: <giong::runtime::Worker>::wake_shutdown_waiters
+  979: <giong::runtime::Worker>::drive
+  1004: <giong::runtime::Worker>::drive::{closure#0}
+  1141: <giong::runtime::Worker>::note_probes
+  1150: <giong::runtime::Worker>::before_park
+  1178: <giong::runtime::Worker>::trim_tables
+  1213: <giong::runtime::Worker>::spins
+  1220: <giong::runtime::Worker>::add_probe
+  1231: <giong::runtime::Worker>::remove_probe
+  1233: <giong::runtime::Worker>::remove_probe::{closure#0}
+  1244: <giong::runtime::Worker>::defer_publish
+  1252: <giong::runtime::Worker>::publish_now
+  1258: <giong::runtime::Worker>::publish_deferred
+  1270: <giong::runtime::Worker>::fire_probes
+  1302: <giong::runtime::Worker>::defer_close
+  1316: <giong::runtime::Worker>::defer_close_sock
+  1329: <giong::runtime::Worker>::defer_drop_multi
+  1337: <giong::runtime::Worker>::defer_cancel
+  1352: <giong::runtime::Worker>::main_location
+  1356: <giong::runtime::Worker>::driver_kind
+  1360: <giong::runtime::Worker>::is_draining
+  1365: <giong::runtime::Worker>::io_and_timers
+  1369: <giong::runtime::Worker>::io_and_timers::{closure#0}
+  1378: <giong::runtime::Worker>::close_deferred
+  1385: <giong::runtime::Worker>::close_deferred_now
+  1420: <giong::runtime::Worker>::publish_load
+  1430: <giong::runtime::Worker>::spin_for_work
+  1469: <giong::runtime::Worker>::spin_for_work::{closure#0}
+  1475: <giong::runtime::Worker>::take_balanced_job
+  1485: <giong::runtime::Worker>::drain_injected
+  1516: <giong::runtime::Worker>::clock
+  1533: <giong::runtime::Worker>::instant_at
+  1561: <giong::runtime::Worker>::clock_ns
+  1574: <giong::runtime::Worker>::shutting_down
+  1587: <giong::runtime::Worker>::refresh_clock
+  1603: <giong::runtime::Worker>::fire_timers
+  1616: <giong::runtime::Worker>::fire_timers_at
+  1626: <giong::runtime::Worker>::fire_timers_now
+  1633: <giong::runtime::Worker>::teardown
+  1665: <giong::runtime::Worker>::teardown::{closure#0}
+  1666: <giong::runtime::Worker>::teardown::{closure#1}
+  1718: <giong::runtime::Builder as core::default::Default>::default
+  1728: <giong::runtime::Builder>::new
+  1764: <giong::runtime::Builder>::workers
+  1793: <giong::runtime::Builder>::driver
+  1817: <giong::runtime::Builder>::pin_cores
+  1823: <giong::runtime::Builder>::ring_entries
+  1853: <giong::runtime::Builder>::recv_buffers
+  1871: <giong::runtime::Builder>::spin_before_park
+  1890: <giong::runtime::Builder>::precise_timers
+  1919: <giong::runtime::Builder>::recv_bundles
+  1947: <giong::runtime::Builder>::balance_by_cpu_time
+  1960: <giong::runtime::Builder>::shutdown_on_signals
+  1982: <giong::runtime::Builder>::raise_open_files_limit
+  2020: <giong::runtime::Builder>::shutdown_grace
+  2033: <giong::runtime::Builder>::max_blocking_threads
+  2047: <giong::runtime::Builder>::compute_threads
+  2058: <giong::runtime::Builder>::compute_backlog
+  2090: <giong::runtime::Builder>::sandbox
+  2165: <giong::runtime::Builder>::lane_config
+  2168: <giong::runtime::Builder>::lane_config::{closure#0}
+  2180: <giong::runtime::Builder>::config
+  2228: <giong::runtime::Builder>::build
+  2235: <giong::runtime::Builder>::build::{closure#0}
+  2252: <giong::runtime::Builder>::block_on::<_>
+  2292: giong::runtime::block_on::<_>
+  2317: <giong::runtime::Runtime as core::ops::drop::Drop>::drop
+  2326: <giong::runtime::Stop as core::ops::drop::Drop>::drop
+  2338: <giong::runtime::Gate>::open
+  2343: <giong::runtime::Gate>::wait
+  2349: <giong::runtime::Gate>::wait::{closure#0}
+  2356: <giong::runtime::Runtime>::handle
+  2373: <giong::runtime::Runtime>::run::<_, _>
+  2385: <giong::runtime::Runtime>::run::<_, _>::{closure#0}
+  2387: <giong::runtime::Runtime>::run::<_, _>::{closure#1}
+  2401: <giong::runtime::Runtime>::run::<_, _>::{closure#2}
+  2428: <giong::runtime::Runtime>::run::<_, _>::{closure#3}
+  2431: <giong::runtime::Runtime>::run::<_, _>::{closure#4}
+  2456: <<giong::runtime::Runtime>::run::{closure#4}::StopOnPanic as core::ops::drop::Drop>::drop
+  2464: <giong::runtime::Runtime>::run::<_, _>::{closure#4}::{closure#0}
+  2507: <giong::runtime::Runtime>::run::<_, _>::{closure#5}
+  2541: giong::runtime::raise_open_files_limit
+  2543: giong::runtime::raise_open_files_limit::{closure#0}
+  2557: giong::runtime::raise_open_files_limit::{closure#0}::{closure#0}
+  2598: giong::runtime::release_free_memory
+  2599: giong::runtime::release_free_memory::{closure#0}
+  2602: giong::runtime::release_free_memory::{closure#0}::{closure#0}
+  2628: giong::runtime::trim_heap
+  2669: giong::runtime::out_of_threads
+  2681: giong::runtime::thread_limit_error
+  2683: giong::runtime::thread_limit_error::{closure#0}
+  2706: giong::runtime::thread_limit
+  2709: giong::runtime::thread_limit::{closure#0}
+  2724: giong::runtime::watch_signals
+  2725: giong::runtime::watch_signals::{closure#0}::{closure#0}
+  2759: <giong::runtime::Handle>::workers
+  2765: <giong::runtime::Handle>::shutdown
+  2770: <giong::runtime::Handle>::is_shutdown
+  2776: <giong::runtime::Handle>::spawn_blocking::<_, _>
+  2786: <giong::runtime::Handle>::spawn_compute::<_, _>
+  2800: <giong::runtime::Handle>::try_spawn_compute::<_, _>
+  2810: <giong::runtime::Handle>::lane_stats
+  2852: <giong::runtime::Handle>::spawn_on::<_, _>
+  2919: <giong::runtime::Handle>::spawn_balanced::<_, _>
+  2945: <giong::runtime::Handle>::least_loaded_worker
+  2956: <giong::runtime::Handle>::driver_choice
+  2982: <giong::runtime::Handle>::pulse
+  3037: <giong::runtime::Handle>::set_profiling
+  3043: <giong::runtime::Handle>::is_profiling
+  3063: <giong::runtime::Handle>::set_request_tracing
+  3069: <giong::runtime::Handle>::is_request_tracing
+  3074: <giong::runtime::Handle>::local_index
+  3075: <giong::runtime::Handle>::local_index::{closure#0}
+  3080: <giong::runtime::Handle as core::fmt::Debug>::fmt
+  3092: giong::runtime::handle
+  3093: giong::runtime::handle::{closure#0}
+  3101: giong::runtime::worker_id
+  3102: giong::runtime::worker_id::{closure#0}
+  3111: giong::runtime::driver_kind
+  3112: giong::runtime::driver_kind::{closure#0}
+  3129: giong::runtime::driver_choice
+  3130: giong::runtime::driver_choice::{closure#0}
+  3141: giong::runtime::try_worker_id
+  3142: giong::runtime::try_worker_id::{closure#0}
+  3157: <giong::runtime::ShutdownSignal>::unregister
+  3159: <giong::runtime::ShutdownSignal>::unregister::{closure#0}
+  3167: <giong::runtime::ShutdownSignal>::unregister::{closure#0}::{closure#0}
+  3180: <giong::runtime::ShutdownSignal as core::future::future::Future>::poll
+  3185: <giong::runtime::ShutdownSignal as core::future::future::Future>::poll::{closure#0}
+  3212: <giong::runtime::ShutdownSignal as core::ops::drop::Drop>::drop
+  3225: giong::runtime::shutdown_signal
+  3240: giong::runtime::is_shutting_down
+  3241: giong::runtime::is_shutting_down::{closure#0}
+  3258: giong::runtime::until_shutdown::<_>
+  3278: <giong::runtime::UntilShutdown<_> as core::future::future::Future>::poll
+  3294: <giong::runtime::UntilShutdown<_> as core::fmt::Debug>::fmt
+  3342: giong::runtime::worker_stats
+  3343: giong::runtime::worker_stats::{closure#0}
+  3361: giong::runtime::parallelism
+  3362: giong::runtime::parallelism::{closure#0}
+  3368: giong::runtime::default_workers
+  3380: giong::runtime::pin_by_default
+  3381: giong::runtime::pin_by_default::{closure#0}
+  3385: giong::runtime::allowed_cpus
+  3389: giong::runtime::pin_to_cpu
+  3448: giong::runtime::spawn_helper::<giong::driver::blocking::start::{closure#0}, ()>
+  3458: giong::runtime::spawn_helper::<giong::driver::blocking::start::{closure#0}, ()>::{closure#0}
+  3484: giong::runtime::unpinned::<core::result::Result<std::process::Child, core::io::error::Error>, <giong::process::Command>::spawn::{closure#1}>
+  3488: <giong::runtime::unpinned::Back as core::ops::drop::Drop>::drop
+sandbox.rs:
+  145: <giong::sandbox::Sandbox>::require
+  156: <giong::sandbox::Sandbox>::best_effort
+  168: <giong::sandbox::Sandbox>::audit
+  176: <giong::sandbox::Sandbox>::files
+  182: <giong::sandbox::Sandbox>::mode
+  187: <giong::sandbox::Sandbox>::file_access
+  248: <giong::sandbox::Report>::layer
+  249: <giong::sandbox::Report>::layer::{closure#0}
+  253: <giong::sandbox::Report>::is_complete
+  256: <giong::sandbox::Report>::is_complete::{closure#0}
+  267: giong::sandbox::report
+  268: giong::sandbox::report::{closure#0}
+  274: giong::sandbox::from_env
+  314: <giong::sandbox::Need>::of_open
+  322: <giong::sandbox::Need>::allowed_by
+  335: giong::sandbox::write_open_flags
+  358: giong::sandbox::check
+  360: giong::sandbox::check::{closure#0}
+  389: giong::sandbox::needed_access
+  396: giong::sandbox::describe
+  412: giong::sandbox::audit_log
+  414: giong::sandbox::audit_log::{closure#0}
+  440: giong::sandbox::json_string
+  460: giong::sandbox::encode
+  468: giong::sandbox::decode
+  485: giong::sandbox::apply_thread
+  515: giong::sandbox::apply_thread_here
+  539: giong::sandbox::cover_thread
+  551: giong::sandbox::audit_line
+  560: giong::sandbox::no_ring
+  587: giong::sandbox::finish
+  601: giong::sandbox::finish::{closure#0}
+  605: giong::sandbox::finish::{closure#1}
+  609: giong::sandbox::finish::{closure#2}
+  631: giong::sandbox::finish::{closure#3}
+  647: giong::sandbox::rank
+  656: giong::sandbox::say_missing_once
+  663: giong::sandbox::say_missing_once::{closure#0}
+  673: giong::sandbox::unavailable
+  676: giong::sandbox::unavailable::{closure#0}
+  691: giong::sandbox::conflict
+sandbox/linux.rs:
+  106: giong::sandbox::linux::descriptor_ops
+  129: giong::sandbox::linux::read_path_ops
+  134: giong::sandbox::linux::write_path_ops
+  139: giong::sandbox::linux::allowed_ops
+  155: giong::sandbox::linux::allowed_sqe_flags
+  167: giong::sandbox::linux::probe_ops
+  172: giong::sandbox::linux::probe_ops::{closure#0}
+  184: giong::sandbox::linux::restrictions
+  190: giong::sandbox::linux::restrictions::{closure#0}
+  196: giong::sandbox::linux::restrictions::{closure#1}
+  200: giong::sandbox::linux::restrictions::{closure#2}
+  206: giong::sandbox::linux::restrictions::{closure#3}
+  213: giong::sandbox::linux::sqe_ops
+  215: giong::sandbox::linux::sqe_ops::{closure#0}
+  220: giong::sandbox::linux::register
+  234: giong::sandbox::linux::errno_name
+  250: giong::sandbox::linux::kernel_release
+  263: giong::sandbox::linux::line::<&str>
+  277: giong::sandbox::linux::restrict_ring
+  338: giong::sandbox::linux::task_support
+  355: giong::sandbox::linux::scratch_ring_ops
+  384: giong::sandbox::linux::apply_thread
+  385: giong::sandbox::linux::apply_thread::{closure#0}
+  445: giong::sandbox::linux::restrict_task
+  542: giong::sandbox::linux::read_only_open_program
+  543: giong::sandbox::linux::read_only_open_program::{closure#0}
+  555: giong::sandbox::linux::open_filters
+signal.rs:
+  88: <giong::signal::SignalKind>::from_raw
+  93: <giong::signal::SignalKind>::as_raw
+  121: giong::signal::registry
+  124: giong::signal::registry::{closure#0}
+  131: giong::signal::handled
+  134: giong::signal::handled::{closure#0}
+  135: giong::signal::handled::{closure#1}
+  139: giong::signal::on_signal
+  145: giong::signal::on_signal::{closure#0}
+  165: giong::signal::start_thread
+  167: giong::signal::start_thread::{closure#0}
+  181: giong::signal::start_thread::{closure#0}::{closure#0}
+  202: giong::signal::dispatch
+  216: giong::signal::dispatch::{closure#0}
+  217: giong::signal::dispatch::{closure#1}
+  225: giong::signal::not_allowed
+  236: giong::signal::install
+  268: giong::signal::listen
+  320: <giong::signal::Signals>::recv
+  321: <giong::signal::Signals>::recv::{closure#0}::{closure#0}
+  325: <giong::signal::Signals>::poll_recv
+  344: <giong::signal::Signals>::kind
+  350: <giong::signal::Signals as core::ops::drop::Drop>::drop
+  351: <giong::signal::Signals as core::ops::drop::Drop>::drop::{closure#0}
+  356: <giong::signal::Signals as core::fmt::Debug>::fmt
+slab.rs:
+  43: <giong::slab::Slab<core::task::wake::Waker>>::new
+  64: <giong::slab::Slab<giong::executor::TaskSlot>>::watch_growth
+  68: <giong::slab::Slab<core::task::wake::Waker>>::insert
+  80: <giong::slab::Slab<giong::executor::TaskSlot>>::insert_inline
+  91: <giong::slab::Slab<core::task::wake::Waker>>::fill
+  113: <giong::slab::Slab<core::task::wake::Waker>>::make_room
+  134: <giong::slab::Slab<core::task::wake::Waker>>::link_vacant
+  152: <giong::slab::Slab<core::task::wake::Waker>>::grew
+  171: <giong::slab::Slab<giong::executor::TaskSlot>>::trim_due
+  177: <giong::slab::Slab<giong::executor::TaskSlot>>::trim_armed
+  184: <giong::slab::Slab<giong::executor::TaskSlot>>::hurry_trim
+  203: <giong::slab::Slab<giong::executor::TaskSlot>>::trim
+  225: <giong::slab::Slab<giong::executor::TaskSlot>>::compact
+  229: <giong::slab::Slab<giong::executor::TaskSlot>>::compact::{closure#0}
+  230: <giong::slab::Slab<giong::executor::TaskSlot>>::compact::{closure#1}
+  247: <giong::slab::Slab<giong::executor::TaskSlot>>::slots
+  251: <giong::slab::Slab<core::task::wake::Waker>>::remove
+  266: <giong::slab::Slab<giong::driver::readiness::EOp>>::get
+  273: <giong::slab::Slab<core::task::wake::Waker>>::get_mut
+  280: <giong::slab::Slab<giong::driver::readiness::EOp>>::len
+  284: <giong::slab::Slab<giong::executor::TaskSlot>>::iter
+  285: <giong::slab::Slab<giong::executor::TaskSlot>>::iter::{closure#0}
+  291: <giong::slab::Slab<giong::driver::readiness::EOp>>::iter_mut
+  292: <giong::slab::Slab<giong::driver::readiness::EOp>>::iter_mut::{closure#0}
+  300: <giong::slab::Slab<giong::driver::uring::OpState>>::iter_keyed_mut
+  304: <giong::slab::Slab<giong::driver::uring::OpState>>::iter_keyed_mut::{closure#0}
+  311: <giong::slab::Slab<core::task::wake::Waker>>::take_all
+  321: <giong::slab::Slab<core::task::wake::Waker>>::take_all::{closure#0}
+sync.rs:
+  42: <giong::sync::mpsc::Shared<_>>::lock
+  43: <giong::sync::mpsc::Shared<_>>::lock::{closure#0}
+  50: giong::sync::mpsc::unbounded::<_>
+  90: <giong::sync::mpsc::SendError<_> as core::fmt::Debug>::fmt
+  96: <giong::sync::mpsc::SendError<_> as core::fmt::Display>::fmt
+  115: <giong::sync::mpsc::TryRecvError as core::fmt::Display>::fmt
+  127: <giong::sync::mpsc::UnboundedSender<_>>::send
+  145: <giong::sync::mpsc::UnboundedSender<_> as core::clone::Clone>::clone
+  154: <giong::sync::mpsc::UnboundedSender<_> as core::ops::drop::Drop>::drop
+  184: <giong::sync::mpsc::UnboundedReceiver<_>>::recv
+  185: <giong::sync::mpsc::UnboundedReceiver<_>>::recv::{closure#0}::{closure#0}
+  186: <giong::sync::mpsc::UnboundedReceiver<_>>::recv::{closure#0}::{closure#0}::{closure#0}
+  216: <giong::sync::mpsc::UnboundedReceiver<_>>::try_recv
+  217: <giong::sync::mpsc::UnboundedReceiver<_>>::try_recv::{closure#0}
+  232: <giong::sync::mpsc::UnboundedReceiver<_> as core::ops::drop::Drop>::drop
+sync/bounded.rs:
+  31: <giong::sync::bounded::State<_>>::room
+  38: <giong::sync::bounded::State<_>>::grant
+  45: <giong::sync::bounded::State<_>>::grant_waiting
+  61: <giong::sync::bounded::Shared<_>>::lock
+  62: <giong::sync::bounded::Shared<_>>::lock::{closure#0}
+  67: giong::sync::bounded::wake_all
+  74: giong::sync::bounded::wake_each
+  109: giong::sync::bounded::bounded::<_>
+  154: <giong::sync::bounded::TrySendError<_>>::into_inner
+  162: <giong::sync::bounded::TrySendError<_> as core::fmt::Debug>::fmt
+  171: <giong::sync::bounded::TrySendError<_> as core::fmt::Display>::fmt
+  189: <giong::sync::bounded::Waiting<_> as core::ops::drop::Drop>::drop
+  196: <giong::sync::bounded::Waiting<_> as core::ops::drop::Drop>::drop::{closure#0}
+  199: <giong::sync::bounded::Waiting<_> as core::ops::drop::Drop>::drop::{closure#1}
+  219: <giong::sync::bounded::Sender<_>>::send
+  225: <giong::sync::bounded::Sender<_>>::send::{closure#0}::{closure#0}
+  234: <giong::sync::bounded::Sender<_>>::send::{closure#0}::{closure#0}::{closure#0}
+  256: <giong::sync::bounded::Sender<_>>::send::{closure#0}::{closure#0}::{closure#1}
+  280: <giong::sync::bounded::Sender<_>>::try_send
+  299: <giong::sync::bounded::Sender<_>>::is_closed
+  304: <giong::sync::bounded::Sender<_>>::capacity
+  310: <giong::sync::bounded::Sender<_> as core::clone::Clone>::clone
+  319: <giong::sync::bounded::Sender<_> as core::ops::drop::Drop>::drop
+  349: <giong::sync::bounded::Receiver<_>>::recv
+  351: <giong::sync::bounded::Receiver<_>>::recv::{closure#0}::{closure#0}
+  381: <giong::sync::bounded::Receiver<_>>::try_recv
+  399: <giong::sync::bounded::Receiver<_>>::len
+  404: <giong::sync::bounded::Receiver<_>>::is_empty
+  410: <giong::sync::bounded::Receiver<_> as core::ops::drop::Drop>::drop
+  427: <giong::sync::bounded::Sender<_> as core::fmt::Debug>::fmt
+  435: <giong::sync::bounded::Receiver<_> as core::fmt::Debug>::fmt
+sync/oneshot.rs:
+  36: <giong::sync::oneshot::Shared<core::result::Result<alloc::vec::Vec<core::net::ip_addr::IpAddr>, core::io::error::Error>>>::lock
+  37: <giong::sync::oneshot::Shared<core::result::Result<alloc::vec::Vec<core::net::ip_addr::IpAddr>, core::io::error::Error>>>::lock::{closure#0}
+  42: giong::sync::oneshot::channel::<_>
+  73: <giong::sync::oneshot::RecvError as core::fmt::Display>::fmt
+  91: <giong::sync::oneshot::TryRecvError as core::fmt::Display>::fmt
+  104: <giong::sync::oneshot::Sender<_>>::send
+  122: <giong::sync::oneshot::Sender<_>>::is_closed
+  130: <giong::sync::oneshot::Sender<_>>::closed
+  131: <giong::sync::oneshot::Sender<_>>::closed::{closure#0}::{closure#0}
+  147: <giong::sync::oneshot::Sender<core::result::Result<alloc::vec::Vec<core::net::ip_addr::IpAddr>, core::io::error::Error>> as core::ops::drop::Drop>::drop
+  162: <giong::sync::oneshot::Receiver<_>>::try_recv
+  178: <giong::sync::oneshot::Receiver<_> as core::future::future::Future>::poll
+  195: <giong::sync::oneshot::Receiver<_> as core::ops::drop::Drop>::drop
+  211: <giong::sync::oneshot::Sender<_> as core::fmt::Debug>::fmt
+  219: <giong::sync::oneshot::Receiver<_> as core::fmt::Debug>::fmt
+sys/linux.rs:
+  26: giong::sys::linux::stat_fields
+  40: giong::sys::linux::stat_at
+  61: giong::sys::linux::open_how
+  84: giong::sys::linux::open_beneath
+  119: giong::sys::linux::open_walk
+  120: giong::sys::linux::open_walk::fail
+  129: giong::sys::linux::open_walk::{closure#0}
+  130: giong::sys::linux::open_walk::{closure#1}
+  139: giong::sys::linux::open_walk::{closure#2}
+  148: giong::sys::linux::open_walk::{closure#3}
+  162: giong::sys::linux::open_walk::{closure#4}
+  190: giong::sys::linux::link_or_errno
+  205: <giong::sys::unix::Bell>::new
+  212: <giong::sys::unix::Bell>::new_worker
+  222: giong::sys::linux::eventfd
+  262: giong::sys::linux::ring
+  269: giong::sys::linux::drain
+  277: giong::sys::linux::errno_location
+  283: giong::sys::linux::allowed_cpus
+  304: giong::sys::linux::allowed_cpus::{closure#0}
+  309: giong::sys::linux::allowed_cpus::{closure#1}
+  322: giong::sys::linux::pin_to_cpu
+  328: giong::sys::linux::set_cpus
+  348: giong::sys::linux::random_bytes
+  356: giong::sys::linux::accept
+  367: giong::sys::linux::pread
+  376: giong::sys::linux::pwrite
+  381: giong::sys::linux::fd_mode
+  389: giong::sys::linux::fsync
+  401: giong::sys::linux::fallocate
+  409: giong::sys::linux::sendfile
+  421: giong::sys::linux::splice_pipe
+  433: giong::sys::linux::set_pipe_size
+  441: giong::sys::linux::pipe_user_pages_soft
+  453: giong::sys::linux::splice_nowait
+  472: giong::sys::linux::read_dir_batch
+  493: giong::sys::linux::on_local_fs
+  504: giong::sys::linux::is_local_fs_magic
+  566: giong::sys::linux::recvmmsg
+  586: giong::sys::linux::take_recv_error
+  596: giong::sys::linux::pread_cached
+  608: giong::sys::linux::sendmmsg
+  622: giong::sys::linux::lower_thread_priority
+  628: giong::sys::linux::thread_nice
+  643: giong::sys::linux::set_thread_nice
+  655: giong::sys::linux::cloexec_pipe
+  666: giong::sys::linux::signal_range
+sys/socket.rs:
+  54: <giong::sys::socket::Domain>::for_address
+  104: <giong::sys::socket::SockAddr>::empty
+  113: <giong::sys::socket::SockAddr>::as_ptr
+  117: <giong::sys::socket::SockAddr>::as_mut_ptr
+  122: <giong::sys::socket::SockAddr>::len
+  126: <giong::sys::socket::SockAddr>::family
+  131: <giong::sys::socket::SockAddr>::as_socket
+  159: <giong::sys::socket::SockAddr>::unix::<&std::ffi::os_str::OsStr>
+  206: <giong::sys::socket::SockAddr as core::fmt::Debug>::fmt
+  219: <giong::sys::socket::SockAddr as core::convert::From<core::net::socket_addr::SocketAddr>>::from
+  272: giong::sys::socket::in_addr_bits
+  276: giong::sys::socket::set_in_addr_bits
+  280: giong::sys::socket::in6_addr_bytes
+  284: giong::sys::socket::set_in6_addr_bytes
+  288: giong::sys::socket::in6_scope_id
+  292: giong::sys::socket::set_in6_scope_id
+  328: giong::sys::socket::check
+  367: <giong::sys::socket::Socket>::raw
+  377: <giong::sys::socket::Socket>::new
+  378: <giong::sys::socket::Socket>::new::{closure#0}
+  424: <giong::sys::socket::Socket>::pair
+  429: <giong::sys::socket::Socket>::pair::{closure#0}
+  453: <giong::sys::socket::Socket>::bind
+  459: <giong::sys::socket::Socket>::listen
+  465: <giong::sys::socket::Socket>::connect
+  471: <giong::sys::socket::Socket>::local_addr
+  479: <giong::sys::socket::Socket>::peer_addr
+  487: <giong::sys::socket::Socket>::shutdown
+  505: <giong::sys::socket::Socket>::set_nonblocking
+  521: <giong::sys::socket::Socket>::try_clone
+  528: <giong::sys::socket::Socket>::type
+  534: <giong::sys::socket::Socket>::is_listener
+  536: <giong::sys::socket::Socket>::is_listener::{closure#0}
+  599: <giong::sys::socket::Socket>::get_int
+  615: <giong::sys::socket::Socket>::set_int
+  630: <giong::sys::socket::Socket>::set_reuse_address
+  636: <giong::sys::socket::Socket>::set_reuse_port
+  666: <giong::sys::socket::Socket>::set_keepalive_off
+  673: <giong::sys::socket::Socket>::set_tcp_keepalive
+  721: <giong::sys::socket::Socket>::set_tcp_user_timeout
+  726: <giong::sys::socket::Socket>::set_broadcast
+  735: <giong::sys::socket::Socket>::set_send_buffer_size
+  744: <giong::sys::socket::Socket>::send_buffer_size
+  745: <giong::sys::socket::Socket>::send_buffer_size::{closure#0}
+  750: <giong::sys::socket::Socket>::set_recv_buffer_size
+  756: <giong::sys::socket::Socket>::recv_buffer_size
+  757: <giong::sys::socket::Socket>::recv_buffer_size::{closure#0}
+  761: <giong::sys::socket::Socket>::set_tcp_nodelay
+  817: <giong::sys::socket::Socket as std::os::fd::raw::AsRawFd>::as_raw_fd
+  824: <giong::sys::socket::Socket as std::os::fd::owned::AsFd>::as_fd
+  831: <giong::sys::socket::Socket as std::os::fd::raw::FromRawFd>::from_raw_fd
+  841: <giong::sys::socket::Socket as std::os::fd::raw::IntoRawFd>::into_raw_fd
+  848: <std::os::fd::owned::OwnedFd as core::convert::From<giong::sys::socket::Socket>>::from
+  855: <giong::sys::socket::Socket as core::convert::From<std::os::fd::owned::OwnedFd>>::from
+  888: <giong::sys::socket::Socket as core::convert::From<std::net::udp::UdpSocket>>::from
+  910: <std::net::udp::UdpSocket as core::convert::From<giong::sys::socket::Socket>>::from
+  979: <giong::sys::socket::SockRef as core::ops::deref::Deref>::deref
+  986: <giong::sys::socket::SockRef as core::convert::From<&std::os::fd::owned::BorrowedFd>>::from
+sys/unix.rs:
+  42: giong::sys::unix::neg_errno
+  74: <giong::sys::unix::Bell>::read_fd
+  80: <giong::sys::unix::Bell>::write_fd
+  89: <giong::sys::unix::Bell>::ring
+  94: <giong::sys::unix::Bell>::drain
+  100: <giong::sys::unix::Bell>::leak
+  124: giong::sys::unix::map_pool
+  148: giong::sys::unix::unmap_pool
+  154: giong::sys::unix::page_size
+  185: giong::sys::unix::monotonic_ns
+  193: giong::sys::unix::instant_ns
+  205: giong::sys::unix::clock_ns
+  218: giong::sys::unix::on_signal
+  232: giong::sys::unix::on_shutdown_signal
+  301: <giong::sys::unix::SignalGuard>::install
+  379: <giong::sys::unix::SignalGuard>::fd
+  385: <giong::sys::unix::SignalGuard as core::ops::drop::Drop>::drop
+  419: giong::sys::unix::io_vec
+  428: giong::sys::unix::io_vec_parts
+  434: giong::sys::unix::io_vec_set_base
+  440: giong::sys::unix::recv_header
+  453: giong::sys::unix::msg_set_iov
+  464: giong::sys::unix::msg_set_control
+  475: giong::sys::unix::msg_set_name
+  482: giong::sys::unix::msg_name_len
+  492: giong::sys::unix::send_nowait
+  513: giong::sys::unix::send_to_nowait
+  533: giong::sys::unix::send_waits
+sys/uring.rs:
+  169: <giong::sys::uring::Params>::flags
+  174: <giong::sys::uring::Params>::features
+  214: giong::sys::uring::buffer_select
+  225: giong::sys::uring::more
+  275: <giong::sys::uring::Sqe>::new
+  285: <giong::sys::uring::Sqe>::user_data
+  292: <giong::sys::uring::Sqe>::flags
+  306: <giong::sys::uring::Sqe>::read
+  317: <giong::sys::uring::Sqe>::write
+  328: <giong::sys::uring::Sqe>::fsync
+  337: <giong::sys::uring::Sqe>::poll_add
+  350: <giong::sys::uring::Sqe>::connect
+  360: <giong::sys::uring::Sqe>::recv
+  371: <giong::sys::uring::Sqe>::recv_select
+  382: <giong::sys::uring::Sqe>::recv_multi
+  394: <giong::sys::uring::Sqe>::recv_multi_bundle
+  404: <giong::sys::uring::Sqe>::recvmsg_multi
+  417: <giong::sys::uring::Sqe>::send
+  429: <giong::sys::uring::Sqe>::dest
+  438: <giong::sys::uring::Sqe>::send_zc
+  454: <giong::sys::uring::Sqe>::sendmsg
+  465: <giong::sys::uring::Sqe>::sendmsg_zc
+  480: <giong::sys::uring::Sqe>::recvmsg
+  492: <giong::sys::uring::Sqe>::accept_multi
+  502: <giong::sys::uring::Sqe>::openat
+  514: <giong::sys::uring::Sqe>::openat2
+  525: <giong::sys::uring::Sqe>::close
+  531: <giong::sys::uring::Sqe>::statx
+  549: <giong::sys::uring::Sqe>::fallocate
+  559: <giong::sys::uring::Sqe>::unlinkat
+  569: <giong::sys::uring::Sqe>::mkdirat
+  579: <giong::sys::uring::Sqe>::renameat
+  595: <giong::sys::uring::Sqe>::link_timeout
+  607: <giong::sys::uring::Sqe>::async_cancel
+  624: <giong::sys::uring::Region>::map
+  647: <giong::sys::uring::Region>::at::<u32>
+  656: <giong::sys::uring::Region as core::ops::drop::Drop>::drop
+  699: <giong::sys::uring::Ring>::new
+  721: <giong::sys::uring::Ring>::map
+  772: <giong::sys::uring::Ring>::params
+  780: <giong::sys::uring::Ring>::sq_head
+  787: <giong::sys::uring::Ring>::sq_capacity
+  793: <giong::sys::uring::Ring>::sq_len
+  798: <giong::sys::uring::Ring>::sq_is_empty
+  810: <giong::sys::uring::Ring>::push
+  828: <giong::sys::uring::Ring>::sq_flags
+  836: <giong::sys::uring::Ring>::taskrun
+  843: <giong::sys::uring::Ring>::cq_overflow
+  851: <giong::sys::uring::Ring>::cq_tail
+  857: <giong::sys::uring::Ring>::cq_is_empty
+  864: <giong::sys::uring::Ring>::drain_cq
+  915: <giong::sys::uring::Ring>::register
+  936: <giong::sys::uring::Ring>::supports
+  971: <giong::sys::uring::Ring>::supports::{closure#0}
+  976: <giong::sys::uring::Ring>::supports::{closure#0}::{closure#0}
+  983: <giong::sys::uring::Ring>::cancel_all_sync
+  1003: <giong::sys::uring::Ring as std::os::fd::raw::AsRawFd>::as_raw_fd
+task/context.rs:
+  33: <giong::task::context::DeadlineAt>::new
+  50: <giong::task::context::DeadlineAt>::min
+  63: giong::task::context::clock_base
+  78: giong::task::context::clock_base::{closure#0}
+  113: giong::task::context::kernel_deadline
+  114: giong::task::context::kernel_deadline::{closure#0}
+  126: giong::task::context::restart_after_cut
+  134: giong::task::context::current_deadline
+  135: giong::task::context::current_deadline::{closure#0}
+  145: <giong::task::context::Restore as core::ops::drop::Drop>::drop
+  146: <giong::task::context::Restore as core::ops::drop::Drop>::drop::{closure#0}
+  153: giong::task::context::save
+  155: giong::task::context::save::{closure#0}
+  162: giong::task::context::enter_deadline
+  164: giong::task::context::enter_deadline::{closure#0}
+  169: giong::task::context::with_frame::<_, _>
+  179: giong::task::context::with_frame::<_, _>::{closure#0}
+  186: giong::task::context::find_local::<_, _>
+  187: giong::task::context::find_local::<_, _>::{closure#0}
+  196: giong::task::context::find_local::<_, _>::{closure#1}
+  216: <giong::task::context::Snapshot>::capture
+  218: <giong::task::context::Snapshot>::capture::{closure#0}
+  219: <giong::task::context::Snapshot>::capture::{closure#1}
+  221: <giong::task::context::Snapshot>::capture::{closure#1}::{closure#0}
+  230: <giong::task::context::Snapshot>::capture::{closure#2}
+  241: <giong::task::context::Snapshot>::enter::<_, _>
+task/deadline.rs:
+  15: giong::task::deadline::deadline
+  16: giong::task::deadline::deadline::{closure#0}
+  21: giong::task::deadline::remaining
+  22: giong::task::deadline::remaining::{closure#0}
+  27: giong::task::deadline::after
+  30: giong::task::deadline::after::{closure#0}
+  36: giong::task::deadline::poll_timer
+  47: giong::task::deadline::poll_timer::{closure#0}
+task/error.rs:
+  32: <giong::task::error::Cancelled>::deadline
+  38: <giong::task::error::Cancelled>::requested
+  45: <giong::task::error::Cancelled>::reason
+  50: <giong::task::error::Cancelled>::is_deadline_exceeded
+  56: <giong::task::error::Cancelled as core::fmt::Display>::fmt
+  67: <core::io::error::Error as core::convert::From<giong::task::error::Cancelled>>::from
+task/group.rs:
+  58: <giong::task::group::TaskGroup<_>>::new
+  72: <giong::task::group::TaskGroup<_>>::spawn::<_>
+  78: <giong::task::group::TaskGroup<_>>::spawn::<_>::{closure#0}
+  96: <giong::task::group::TaskGroup<_>>::join_next
+  97: <giong::task::group::TaskGroup<_>>::join_next::{closure#0}::{closure#0}
+  101: <giong::task::group::TaskGroup<_>>::poll_join_next
+  138: <giong::task::group::TaskGroup<_>>::abort_all
+  145: <giong::task::group::TaskGroup<_>>::shutdown
+  153: <giong::task::group::TaskGroup<_>>::len
+  158: <giong::task::group::TaskGroup<_>>::is_empty
+  164: <giong::task::group::TaskGroup<_> as core::default::Default>::default
+  170: <giong::task::group::TaskGroup<_> as core::ops::drop::Drop>::drop
+  176: <giong::task::group::TaskGroup<_> as core::fmt::Debug>::fmt
+  196: <giong::task::group::Captured<_> as core::future::future::Future>::poll
+  208: <giong::task::group::Captured<_> as core::future::future::Future>::poll::{closure#0}
+  213: <giong::task::group::Captured<_> as core::future::future::Future>::poll::{closure#1}
+task/local.rs:
+  57: <giong::task::local::LocalKey<_>>::new
+  64: <giong::task::local::LocalKey<_>>::id
+  70: <giong::task::local::LocalKey<_>>::scope::<_>
+  79: <giong::task::local::LocalKey<_>>::sync_scope::<_, _>
+  91: <giong::task::local::LocalKey<_>>::try_with::<_, _>
+  92: <giong::task::local::LocalKey<_>>::try_with::<_, _>::{closure#0}
+  93: <giong::task::local::LocalKey<_>>::try_with::<_, _>::{closure#0}::{closure#0}
+  109: <giong::task::local::LocalKey<_>>::with::<_, _>
+  117: <giong::task::local::LocalKey<_>>::try_get
+  130: <giong::task::local::LocalKey<_>>::get
+  139: <giong::task::local::LocalKey<_> as core::fmt::Debug>::fmt
+  148: giong::task::local::not_set
+  169: <giong::task::local::LocalScope<_, _> as core::future::future::Future>::poll
+  179: <giong::task::local::LocalScope<_, _> as core::future::future::Future>::poll::{closure#0}
+  184: <giong::task::local::LocalScope<_, _> as core::fmt::Debug>::fmt
+task/ready.rs:
+  26: <giong::task::ready::Ready>::set_parent
+  35: <giong::task::ready::Ready>::push
+  47: <giong::task::ready::Ready>::wake_parent
+  55: <giong::task::ready::Ready>::take
+  60: <giong::task::ready::Ready>::clear
+  76: <giong::task::ready::MemberWaker>::new
+  89: <giong::task::ready::MemberWaker>::idle
+  100: <giong::task::ready::MemberWaker>::clear
+  106: <giong::task::ready::MemberWaker as alloc::task::Wake>::wake
+  110: <giong::task::ready::MemberWaker as alloc::task::Wake>::wake_by_ref
+task/scope.rs:
+  114: <giong::task::scope::Flags>::cancel
+  119: <giong::task::scope::Flags>::stopped
+  125: <giong::task::scope::Shared<_>>::fail
+  135: <giong::task::scope::Shared<_>>::stopped
+  147: <giong::task::scope::Scope>::new
+  153: <giong::task::scope::Scope>::with_deadline
+  159: <giong::task::scope::Scope>::with_timeout
+  172: <giong::task::scope::Scope>::typed
+  193: <giong::task::scope::Scope<_>>::shared
+  194: <giong::task::scope::Scope<_>>::shared::{closure#0}
+  207: <giong::task::scope::Scope<_>>::stopped
+  208: <giong::task::scope::Scope<_>>::stopped::{closure#0}
+  213: <giong::task::scope::Scope<_>>::spawn::<_, _>
+  225: <giong::task::scope::Scope<_>>::spawn::<_, _>::{closure#0}
+  243: <giong::task::scope::Scope<_>>::cancel
+  249: <giong::task::scope::Scope<_>>::cancel_handle
+  257: <giong::task::scope::Scope<_>>::is_cancelled
+  268: <giong::task::scope::Scope<_>>::run::<_, _>
+  291: <giong::task::scope::Scope<_>>::drop_children
+  303: <giong::task::scope::Scope<_> as core::default::Default>::default
+  309: <giong::task::scope::Scope<_> as core::fmt::Debug>::fmt
+  327: <giong::task::scope::CancelHandle>::cancel
+  332: <giong::task::scope::CancelHandle>::is_cancelled
+  338: <giong::task::scope::CancelHandle as core::fmt::Debug>::fmt
+  353: <giong::task::scope::Slot<_>>::set
+  373: <giong::task::scope::ScopeHandle<_>>::is_finished
+  381: <giong::task::scope::ScopeHandle<_> as core::future::future::Future>::poll
+  399: <giong::task::scope::ScopeHandle<_> as core::fmt::Debug>::fmt
+  433: <giong::task::scope::Run<_, _, _>>::finish
+  454: <giong::task::scope::Run<_, _, _> as core::future::future::Future>::poll
+  481: <giong::task::scope::Run<_, _, _> as core::future::future::Future>::poll::{closure#0}
+  482: <giong::task::scope::Run<_, _, _> as core::future::future::Future>::poll::{closure#0}::{closure#0}
+  514: <giong::task::scope::Run<_, _, _> as core::future::future::Future>::poll::{closure#1}
+  557: <giong::task::scope::Run<_, _, _> as core::future::future::Future>::poll::{closure#2}
+  573: <giong::task::scope::Run<_, _, _> as core::future::future::Future>::poll::{closure#3}
+  595: <giong::task::scope::Run<_, _, _>>::poll_body
+  611: <giong::task::scope::Run<_, _, _>>::poll_body::{closure#0}
+  633: giong::task::scope::shared_ready::<_>
+  638: <giong::task::scope::Run<_, _, _> as core::ops::drop::Drop>::drop
+  648: <giong::task::scope::Run<_, _, _> as core::fmt::Debug>::fmt
+  657: giong::task::scope::already_running
+taskbox.rs:
+  50: <giong::taskbox::Cache as core::ops::drop::Drop>::drop
+  70: giong::taskbox::with_cache::<(), giong::taskbox::release::{closure#0}>
+  72: giong::taskbox::with_cache::<(), giong::taskbox::release::{closure#0}>::{closure#0}
+  90: giong::taskbox::take
+  91: giong::taskbox::take::{closure#0}
+  95: giong::taskbox::take::{closure#0}::{closure#0}
+  96: giong::taskbox::take::{closure#0}::{closure#1}
+  112: giong::taskbox::allocate
+  114: giong::taskbox::allocate::{closure#0}
+  122: giong::taskbox::give
+  123: giong::taskbox::give::{closure#0}
+  127: giong::taskbox::give::{closure#0}::{closure#0}
+  148: giong::taskbox::give_slowly
+  149: giong::taskbox::give_slowly::{closure#0}
+  153: giong::taskbox::give_slowly::{closure#0}::{closure#0}
+  188: giong::taskbox::release
+  189: giong::taskbox::release::{closure#0}
+  226: <giong::taskbox::TaskBox<giong::executor::Charged>>::new
+  236: <giong::taskbox::TaskBox<giong::executor::Charged>>::with::<<giong::taskbox::TaskBox<giong::executor::Charged>>::new::{closure#0}>
+  264: <giong::taskbox::TaskBox<giong::executor::Charged>>::unsize::<dyn giong::executor::Runnable, giong::executor::charged::{closure#0}>
+  284: <giong::taskbox::TaskBox<giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>>>::shared
+  293: <giong::taskbox::TaskBox<giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>> as core::clone::Clone>::clone
+  310: <giong::taskbox::TaskBox<dyn giong::executor::Runnable> as core::ops::deref::Deref>::deref
+  317: <giong::taskbox::TaskBox<giong::executor::LocalTask<<giong::process::Child as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}>> as core::ops::drop::Drop>::drop
+  341: <giong::taskbox::Release as core::ops::drop::Drop>::drop
+time.rs:
+  93: giong::time::tick_of
+  132: giong::time::level_for
+  139: <giong::time::Timers>::new
+  144: <giong::time::Timers>::starting_at
+  163: <giong::time::Timers>::epoch
+  168: <giong::time::Timers>::nanos
+  176: <giong::time::Timers>::place
+  186: <giong::time::Timers>::insert
+  191: <giong::time::Timers>::insert_entry
+  217: <giong::time::Timers>::retarget
+  243: <giong::time::Timers>::alarm_wakers
+  246: <giong::time::Timers>::alarm_wakers::{closure#0}
+  247: <giong::time::Timers>::alarm_wakers::{closure#1}
+  252: <giong::time::Timers>::update
+  264: <giong::time::Timers>::remove
+  270: <giong::time::Timers>::remove::{closure#0}
+  274: <giong::time::Timers>::link
+  318: <giong::time::Timers>::unlink
+  348: <giong::time::Timers>::next_expiration
+  386: <giong::time::Timers>::trim
+  394: <giong::time::Timers>::hurry_trim
+  403: <giong::time::Timers>::watch_growth
+  412: <giong::time::Timers>::next_deadline
+  414: <giong::time::Timers>::next_deadline::{closure#0}
+  419: <giong::time::Timers>::next_deadline_ns
+  420: <giong::time::Timers>::next_deadline_ns::{closure#0}
+  426: <giong::time::Timers>::next_at
+  446: <giong::time::Timers>::expired_ns
+  451: <giong::time::Timers>::expired_at
+  515: <giong::time::Timers>::clear
+  528: <giong::time::Timers>::clear::{closure#0}
+  532: <giong::time::Timers>::len
+  560: <giong::time::Sleep>::deadline
+  565: <giong::time::Sleep>::reset
+  570: <giong::time::Sleep>::unregister
+  572: <giong::time::Sleep>::unregister::{closure#0}
+  577: <giong::time::Sleep>::unregister::{closure#0}::{closure#0}
+  590: <giong::time::Sleep as core::future::future::Future>::poll
+  599: <giong::time::Sleep as core::future::future::Future>::poll::{closure#0}
+  622: <giong::time::Sleep as core::future::future::Future>::poll::{closure#1}
+  637: <giong::time::Sleep as core::ops::drop::Drop>::drop
+  643: <giong::time::Sleep as core::fmt::Debug>::fmt
+  656: giong::time::sleep
+  661: giong::time::sleep::{closure#0}
+  666: giong::time::sleep_until
+  680: giong::time::turn_clock
+  681: giong::time::turn_clock::{closure#0}
+  717: <giong::time::Alarm as core::default::Default>::default
+  724: <giong::time::Alarm>::new
+  743: <giong::time::Alarm>::poll_until
+  749: <giong::time::Alarm>::poll_deadline
+  754: <giong::time::Alarm>::poll
+  755: <giong::time::Alarm>::poll::{closure#0}
+  786: <giong::time::Alarm as core::ops::drop::Drop>::drop
+  792: <giong::time::Alarm as core::ops::drop::Drop>::drop::{closure#0}
+  797: <giong::time::Alarm as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}
+  807: <giong::time::Alarm as core::fmt::Debug>::fmt
+  819: <giong::time::Elapsed as core::fmt::Display>::fmt
+  829: <core::io::error::Error as core::convert::From<giong::time::Elapsed>>::from
+  842: giong::time::timeout::<_>
+  863: <giong::time::Timeout<_>>::deadline
+  871: <giong::time::Timeout<_> as core::future::future::Future>::poll
+  880: <giong::time::Timeout<_> as core::future::future::Future>::poll::{closure#0}
+  885: <giong::time::Timeout<_> as core::fmt::Debug>::fmt

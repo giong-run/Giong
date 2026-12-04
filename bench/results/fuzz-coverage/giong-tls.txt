@@ -1,0 +1,337 @@
+# giong-tls: 4 targets: key_shares ktls_records mlkem_reference records 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+pq/sha3.rs                        384                17    95.57%          28                 1    96.43%         248                11    95.56%           0                 0         -
+pq/mod.rs                         256                26    89.84%          35                 4    88.57%         201                16    92.04%           0                 0         -
+pq/mlkem.rs                       669                45    93.27%          43                 6    86.05%         403                31    92.31%           0                 0         -
+certs.rs                           88                60    31.82%          19                14    26.32%          77                53    31.17%           0                 0         -
+user.rs                           508               294    42.13%          41                19    53.66%         455               259    43.08%           0                 0         -
+records.rs                        647                97    85.01%          52                14    73.08%         570                77    86.49%           0                 0         -
+lib.rs                           1161              1089     6.20%         148               136     8.11%        1099              1008     8.28%           0                 0         -
+observed.rs                        33                15    54.55%           6                 3    50.00%          30                15    50.00%           0                 0         -
+received.rs                        40                40     0.00%          12                12     0.00%          38                38     0.00%           0                 0         -
+sys.rs                             14                14     0.00%           1                 1     0.00%           8                 8     0.00%           0                 0         -
+ktls.rs                          1485              1291    13.06%         133               125     6.02%        1374              1243     9.53%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            5285              2988    43.46%         518               335    35.33%        4503              2759    38.73%           0                 0         -
+
+## Functions no target enters
+certs.rs:
+  61: <giong_tls::certs::Certificates>::add_pem
+  63: <giong_tls::certs::Certificates>::add_pem::{closure#0}
+  73: <giong_tls::certs::Certificates>::replace_pem
+  81: <giong_tls::certs::Certificates>::replace_pem::{closure#0}
+  83: <giong_tls::certs::Certificates>::replace_pem::{closure#1}
+  88: <giong_tls::certs::Certificates>::len
+  93: <giong_tls::certs::Certificates>::is_empty
+  98: <giong_tls::certs::Certificates>::current::{closure#0}
+  107: <giong_tls::certs::Certificates as core::fmt::Debug>::fmt
+  126: <giong_tls::certs::Resolver as core::fmt::Debug>::fmt
+  146: giong_tls::certs::for_name
+  149: giong_tls::certs::for_name::{closure#0}
+  152: giong_tls::certs::for_name::{closure#0}::{closure#0}
+  153: giong_tls::certs::for_name::{closure#0}::{closure#1}
+ktls.rs:
+  162: <giong_tls::ktls::Version>::wire
+  169: <giong_tls::ktls::Version>::name
+  192: <giong_tls::ktls::Cipher>::of_suite
+  212: <giong_tls::ktls::Cipher>::index
+  216: <giong_tls::ktls::Cipher>::name
+  285: <giong_tls::ktls::CryptoInfo>::new
+  292: <giong_tls::ktls::CryptoInfo>::new::{closure#0}
+  357: <giong_tls::ktls::CryptoInfo>::dummy
+  359: <giong_tls::ktls::CryptoInfo>::dummy::{closure#0}
+  386: <giong_tls::ktls::CryptoInfo>::bytes_mut
+  400: <giong_tls::ktls::CryptoInfo>::rec_seq
+  410: <giong_tls::ktls::CryptoInfo>::install
+  418: <giong_tls::ktls::CryptoInfo as core::ops::drop::Drop>::drop
+  447: giong_tls::ktls::tls12_gcm_explicit_iv
+  459: giong_tls::ktls::setsockopt
+  480: giong_tls::ktls::attach_ulp
+  487: giong_tls::ktls::installed
+  504: giong_tls::ktls::sent_records
+  520: giong_tls::ktls::resume_receiving
+  526: giong_tls::ktls::record_type_cmsg
+  553: giong_tls::ktls::send_record_now
+  599: giong_tls::ktls::recv_record
+  686: giong_tls::ktls::unexpected
+  695: giong_tls::ktls::ktls_unavailable
+  704: giong_tls::ktls::ktls_setup
+  734: <giong_tls::ktls::KtlsSupport>::is_available
+  739: <giong_tls::ktls::KtlsSupport>::unavailable_reason
+  758: <giong_tls::ktls::KtlsSupport>::key_update
+  762: <giong_tls::ktls::KtlsSupport>::has
+  768: <giong_tls::ktls::KtlsSupport as core::fmt::Display>::fmt
+  801: giong_tls::ktls::ktls_support
+  817: giong_tls::ktls::probe
+  828: giong_tls::ktls::probe::{closure#0}
+  838: giong_tls::ktls::probe::{closure#1}
+  845: giong_tls::ktls::probe::{closure#2}
+  853: giong_tls::ktls::probe::{closure#3}
+  881: giong_tls::ktls::probe::{closure#4}
+  892: giong_tls::ktls::kernel_release
+  906: giong_tls::ktls::major_minor
+  907: giong_tls::ktls::major_minor::{closure#0}
+  914: giong_tls::ktls::kernel_known_bad
+  950: giong_tls::ktls::ktls_stats
+  976: <giong_tls::ktls::Plan>::new
+  998: <giong_tls::ktls::Plan>::unavailable
+  1006: <giong_tls::ktls::Plan>::tries
+  1012: <giong_tls::ktls::Plan>::stayed
+  1021: giong_tls::ktls::eligible
+  1077: <rustls::server::server_conn::UnbufferedServerConnection as giong_tls::ktls::Unbuffered>::common
+  1080: <rustls::server::server_conn::UnbufferedServerConnection as giong_tls::ktls::Unbuffered>::process
+  1086: <rustls::server::server_conn::UnbufferedServerConnection as giong_tls::ktls::Unbuffered>::into_kernel
+  1094: <rustls::client::client_conn::UnbufferedClientConnection as giong_tls::ktls::Unbuffered>::common
+  1097: <rustls::client::client_conn::UnbufferedClientConnection as giong_tls::ktls::Unbuffered>::process
+  1103: <rustls::client::client_conn::UnbufferedClientConnection as giong_tls::ktls::Unbuffered>::into_kernel
+  1116: <giong_tls::ktls::Side>::update_secret
+  1169: giong_tls::ktls::records_for
+  1183: <giong_tls::ktls::Window as giong::buf::IoBuf>::as_ptr
+  1186: <giong_tls::ktls::Window as giong::buf::IoBuf>::len
+  1193: <giong_tls::ktls::Window as giong::buf::IoBufMut>::as_mut_ptr
+  1196: <giong_tls::ktls::Window as giong::buf::IoBufMut>::capacity
+  1199: <giong_tls::ktls::Window as giong::buf::IoBufMut>::set_init
+  1206: <giong_tls::ktls::Window>::new
+  1233: giong_tls::ktls::handshake
+  1237: giong_tls::ktls::handshake::{closure#0}
+  1253: giong_tls::ktls::handshake::{closure#0}::{closure#0}
+  1306: giong_tls::ktls::recv_was_used
+  1308: giong_tls::ktls::recv_was_used::{closure#0}::{closure#0}
+  1351: <giong_tls::ktls::Handshake>::new
+  1373: <giong_tls::ktls::Handshake>::read_limit
+  1383: <giong_tls::ktls::Handshake>::run::<_>::{closure#0}
+  1418: <giong_tls::ktls::Handshake>::step::<_>
+  1483: <giong_tls::ktls::Handshake>::send
+  1494: <giong_tls::ktls::Handshake>::read
+  1513: <giong_tls::ktls::Handshake>::send_alert::<_>::{closure#0}
+  1527: <giong_tls::ktls::Handshake>::into_kernel::<_>
+  1534: <giong_tls::ktls::Handshake>::into_kernel::<_>::{closure#0}
+  1537: <giong_tls::ktls::Handshake>::into_kernel::<_>::{closure#1}
+  1539: <giong_tls::ktls::Handshake>::into_kernel::<_>::{closure#2}
+  1543: <giong_tls::ktls::Handshake>::into_kernel::<_>::{closure#3}
+  1550: <giong_tls::ktls::Handshake>::into_kernel::<_>::{closure#4}
+  1553: <giong_tls::ktls::Handshake>::into_kernel::<_>::{closure#5}
+  1797: giong_tls::ktls::kernel_error
+  1833: giong_tls::ktls::peer_misbehaved
+  1847: <giong_tls::TlsStream>::kernel_recv
+  1923: <giong_tls::TlsStream>::kernel_recv::{closure#0}::{closure#0}
+  1924: <giong_tls::TlsStream>::kernel_recv::{closure#0}::{closure#1}
+  1936: <giong_tls::TlsStream>::kernel_mut
+  1937: <giong_tls::TlsStream>::kernel_mut::{closure#0}
+  1948: <giong_tls::TlsStream>::resume_receiving
+  1960: <giong_tls::TlsStream>::resume_receiving::{closure#0}
+  1977: <giong_tls::TlsStream>::interleaved
+  1992: <giong_tls::TlsStream>::control_record
+  2019: <giong_tls::TlsStream>::alert
+  2058: <giong_tls::TlsStream>::handshake_record
+  2103: <giong_tls::TlsStream>::post_handshake
+  2157: <giong_tls::TlsStream>::refuse_renegotiation
+  2171: <giong_tls::TlsStream>::peer_key_update
+  2198: <giong_tls::TlsStream>::peer_key_update::{closure#0}
+  2201: <giong_tls::TlsStream>::peer_key_update::{closure#0}::{closure#0}
+  2219: <giong_tls::TlsStream>::update_sending_keys
+  2245: <giong_tls::TlsStream>::pay_key_update_now
+  2262: <giong_tls::TlsStream>::next_sending_key
+  2270: <giong_tls::TlsStream>::next_sending_key::{closure#0}
+  2273: <giong_tls::TlsStream>::next_sending_key::{closure#0}::{closure#0}
+  2297: <giong_tls::TlsStream>::send_alert_now
+  2313: <giong_tls::TlsStream>::kernel_write_all::<_>
+  2317: <giong_tls::TlsStream>::kernel_write_all::<_>::{closure#0}
+  2339: <giong_tls::TlsStream>::kernel_write_all_vectored::<_>
+  2343: <giong_tls::TlsStream>::kernel_write_all_vectored::<_>::{closure#0}
+  2363: <giong_tls::TlsStream>::kernel_send_file
+  2368: <giong_tls::TlsStream>::kernel_send_file::{closure#0}
+  2401: <giong_tls::TlsStream>::before_kernel_send
+  2435: <giong_tls::TlsStream>::at_record_limit
+  2453: <giong_tls::TlsStream>::kernel_shutdown
+  2479: giong_tls::ktls::confidentiality_limit
+lib.rs:
+  163: giong_tls::file_too_short
+  178: giong_tls::bad_certificate_data::<&str>
+  188: giong_tls::bad_key::<rustls_pki_types[a170c98d74f047a]::pem::Error>
+  198: giong_tls::mismatched_key
+  209: giong_tls::read_error
+  227: giong_tls::tls_error
+  260: giong_tls::handshake_timed_out
+  269: giong_tls::handshake_eof
+  312: giong_tls::flush_room
+  321: giong_tls::sending_closed
+  339: giong_tls::broken
+  353: giong_tls::no_buffers
+  425: giong_tls::prefers_chacha
+  566: <giong_tls::TlsAcceptor>::require_client_cert
+  576: <giong_tls::TlsAcceptor>::request_client_cert
+  580: <giong_tls::TlsAcceptor>::client_auth
+  617: <giong_tls::TlsAcceptor>::config_for
+  625: <giong_tls::TlsAcceptor>::change_config::<<giong_tls::TlsAcceptor>::ktls::{closure#0}>
+  639: <giong_tls::TlsAcceptor>::alpn
+  640: <giong_tls::TlsAcceptor>::alpn::{closure#0}
+  641: <giong_tls::TlsAcceptor>::alpn::{closure#1}
+  647: <giong_tls::TlsAcceptor>::handshake_timeout
+  678: <giong_tls::TlsAcceptor>::ktls
+  684: <giong_tls::TlsAcceptor>::ktls::{closure#0}
+  693: <giong_tls::TlsAcceptor>::ktls_unavailable
+  705: <giong_tls::TlsAcceptor>::accept
+  727: <giong_tls::TlsAcceptor>::accept::{closure#0}::{closure#0}
+  745: <giong_tls::TlsAcceptor>::accept::{closure#0}::{closure#1}
+  754: <giong_tls::TlsAcceptor as core::fmt::Debug>::fmt
+  855: <giong_tls::TlsConnector>::with_root_pem_any_name
+  914: <giong_tls::TlsConnector>::with_system_roots
+  937: <giong_tls::TlsConnector>::alpn
+  939: <giong_tls::TlsConnector>::alpn::{closure#0}
+  945: <giong_tls::TlsConnector>::client_auth
+  957: <giong_tls::TlsConnector>::handshake_timeout
+  975: <giong_tls::TlsConnector>::ktls
+  986: <giong_tls::TlsConnector>::ktls_unavailable
+  1001: <giong_tls::TlsConnector>::connect
+  1029: <giong_tls::TlsConnector>::connect::{closure#0}::{closure#0}
+  1071: <giong_tls::TlsConnector as core::fmt::Debug>::fmt
+  1085: <giong_tls::AnyName as core::fmt::Debug>::fmt
+  1091: <giong_tls::AnyName as rustls::verify::ServerCertVerifier>::verify_server_cert
+  1114: <giong_tls::AnyName as rustls::verify::ServerCertVerifier>::verify_tls12_signature
+  1123: <giong_tls::AnyName as rustls::verify::ServerCertVerifier>::verify_tls13_signature
+  1132: <giong_tls::AnyName as rustls::verify::ServerCertVerifier>::supported_verify_schemes
+  1138: giong_tls::parse_server_name
+  1141: giong_tls::parse_server_name::{closure#0}
+  1142: giong_tls::parse_server_name::{closure#1}
+  1146: giong_tls::parse_server_name::{closure#2}
+  1161: <giong_tls::ClientCert as rustls::client::client_conn::ResolvesClientCert>::resolve
+  1165: <giong_tls::ClientCert as rustls::client::client_conn::ResolvesClientCert>::has_certs
+  1197: giong_tls::system_roots
+  1231: giong_tls::read_roots
+  1240: giong_tls::read_roots::{closure#0}
+  1256: giong_tls::read_roots::{closure#1}
+  1282: <giong_tls::Roots>::new
+  1291: <giong_tls::Roots>::add::<core::iter::adapters::filter_map::FilterMap<rustls_pki_types[a170c98d74f047a]::pem::SliceIter<rustls_pki_types[a170c98d74f047a]::CertificateDer>, <core::result::Result<rustls_pki_types[a170c98d74f047a]::CertificateDer, rustls_pki_types[a170c98d74f047a]::pem::Error>>::ok>>
+  1299: <giong_tls::Roots>::add_file
+  1300: <giong_tls::Roots>::add_file::{closure#0}
+  1309: <giong_tls::Roots>::add_dir
+  1313: <giong_tls::Roots>::add_dir::{closure#0}
+  1315: <giong_tls::Roots>::add_dir::{closure#1}
+  1389: <giong_tls::Sending>::done
+  1395: <giong_tls::Sending as core::ops::drop::Drop>::drop
+  1405: <giong_tls::TlsStream>::new
+  1412: <giong_tls::TlsStream>::kernel
+  1416: <giong_tls::TlsStream>::with_engine
+  1437: <giong_tls::TlsStream>::conn
+  1438: <giong_tls::TlsStream>::conn::{closure#0}
+  1447: <giong_tls::TlsStream>::is_ktls
+  1458: <giong_tls::TlsStream>::idle
+  1467: <giong_tls::TlsStream>::wait_for_sender
+  1468: <giong_tls::TlsStream>::wait_for_sender::{closure#0}::{closure#0}
+  1474: <giong_tls::TlsStream>::wait_for_sender::{closure#0}::{closure#0}::{closure#0}
+  1484: <giong_tls::TlsStream>::lock_send
+  1498: <giong_tls::TlsStream>::handshake
+  1503: <giong_tls::TlsStream>::handshake::{closure#0}
+  1504: <giong_tls::TlsStream>::handshake::{closure#0}::{closure#0}
+  1533: <giong_tls::TlsStream>::wake_waiters
+  1553: <giong_tls::TlsStream>::hold_output
+  1569: <giong_tls::TlsStream>::take_wire
+  1570: <giong_tls::TlsStream>::take_wire::{closure#0}
+  1583: <giong_tls::TlsStream>::keep_wire
+  1591: <giong_tls::TlsStream>::keep_wire::{closure#0}
+  1602: <giong_tls::TlsStream>::cannot_send
+  1612: <giong_tls::TlsStream>::flush_tls
+  1637: <giong_tls::TlsStream>::send_queued
+  1649: <giong_tls::TlsStream>::wants_send
+  1664: <giong_tls::TlsStream>::flush_now
+  1712: <giong_tls::TlsStream>::send_wire
+  1713: <giong_tls::TlsStream>::send_wire::{closure#0}
+  1736: <giong_tls::TlsStream>::send_plain
+  1742: <giong_tls::TlsStream>::send_plain::{closure#0}
+  1793: <giong_tls::TlsStream>::write_in_process
+  1797: <giong_tls::TlsStream>::write_in_process::{closure#0}
+  1829: <giong_tls::TlsStream>::pump
+  1833: <giong_tls::TlsStream>::pump::{closure#0}::{closure#0}
+  1856: <giong_tls::TlsStream>::absorb
+  1874: <giong_tls::TlsStream>::decrypt
+  1896: <giong_tls::TlsStream>::pump_established
+  1901: <giong_tls::TlsStream>::pump_established::{closure#0}::{closure#0}
+  1932: <giong_tls::TlsStream>::flush_for_recv
+  1958: <giong_tls::TlsStream>::recv
+  1965: <giong_tls::TlsStream>::user_recv
+  2009: <giong_tls::TlsStream>::write_all::<_>
+  2012: <giong_tls::TlsStream>::write_all::<_>::{closure#0}
+  2031: <giong_tls::TlsStream>::write_all_vectored::<_>
+  2034: <giong_tls::TlsStream>::write_all_vectored::<_>::{closure#0}
+  2060: <giong_tls::TlsStream>::send_file
+  2063: <giong_tls::TlsStream>::send_file::{closure#0}::{closure#0}
+  2086: <giong_tls::TlsStream>::send_file_in_process
+  2092: <giong_tls::TlsStream>::send_file_in_process::{closure#0}
+  2118: <giong_tls::TlsStream>::send_closing
+  2163: <giong_tls::TlsStream>::shutdown
+  2187: <giong_tls::TlsStream>::peer_gone
+  2199: <giong_tls::TlsStream>::received_close_notify
+  2204: <giong_tls::TlsStream>::alpn_protocol
+  2215: <giong_tls::TlsStream>::peer_certificates
+  2224: <giong_tls::TlsStream>::resumed
+  2237: <giong_tls::TlsStream>::tcp
+  2243: <giong_tls::TlsStream as core::fmt::Debug>::fmt
+observed.rs:
+  31: <giong_tls::observed::KeyExchanges as giong::observe::Source>::kind
+  35: <giong_tls::observed::KeyExchanges as giong::observe::Source>::name
+  39: <giong_tls::observed::KeyExchanges as giong::observe::Source>::stats
+pq/mlkem.rs:
+  56: giong_tls::pq::mlkem::root
+  72: giong_tls::pq::mlkem::reversed7
+  699: <giong_tls::pq::mlkem::DecapsKey>::from_bytes
+  703: <giong_tls::pq::mlkem::DecapsKey>::from_bytes::{closure#0}
+  706: <giong_tls::pq::mlkem::DecapsKey>::from_bytes::{closure#1}
+  707: <giong_tls::pq::mlkem::DecapsKey>::from_bytes::{closure#2}
+pq/mod.rs:
+  255: <giong_tls::pq::Active as rustls::crypto::ActiveKeyExchange>::complete::{closure#0}
+  267: <giong_tls::pq::Active as rustls::crypto::ActiveKeyExchange>::complete_hybrid_component
+  381: <giong_tls::pq::mlkem768::Key>::encaps_key
+pq/sha3.rs:
+  271: giong_tls::pq::sha3::permute4::{closure#0}
+received.rs:
+  20: <giong_tls::received::Received>::into_vec
+  28: <giong_tls::received::Received as core::ops::deref::Deref>::deref
+  34: <giong_tls::received::Received as core::convert::AsRef<[u8]>>::as_ref
+  40: <alloc::vec::Vec<u8> as core::convert::From<giong_tls::received::Received>>::from
+  46: <giong_tls::received::Received as core::cmp::PartialEq<[u8]>>::eq
+  52: <giong_tls::received::Received as core::cmp::PartialEq<[u8; _]>>::eq
+  58: <giong_tls::received::Received as core::cmp::PartialEq<&[u8; _]>>::eq
+  64: <giong_tls::received::Received as core::cmp::PartialEq<&[u8]>>::eq
+  70: <giong_tls::received::Received as core::cmp::PartialEq<alloc::vec::Vec<u8>>>::eq
+  76: <giong_tls::received::Received as core::fmt::Debug>::fmt
+  87: <giong_tls::received::Received as giong::buf::IoBuf>::as_ptr
+  91: <giong_tls::received::Received as giong::buf::IoBuf>::len
+records.rs:
+  70: giong_tls::records::allowed
+  74: giong_tls::records::allowed::{closure#0}
+  158: <giong_tls::records::Key>::new::{closure#0}
+  183: <giong_tls::records::Key>::build::{closure#0}
+  294: <giong_tls::records::Records>::is_server
+  304: <giong_tls::records::Records>::alpn_protocol
+  308: <giong_tls::records::Records>::peer_certificates
+  312: <giong_tls::records::Records>::handshake_kind
+  405: <giong_tls::records::Records>::open_record::{closure#0}
+  515: <giong_tls::records::Records>::handshake_record::{closure#0}
+  567: <giong_tls::records::Records>::peer_key_update::{closure#0}
+  568: <giong_tls::records::Records>::peer_key_update::{closure#1}
+  571: <giong_tls::records::Records>::peer_key_update::{closure#2}
+sys.rs:
+  44: giong_tls::sys::send_now
+user.rs:
+  146: <giong_tls::user::User>::is_server
+  158: <giong_tls::user::User>::protocol_version
+  165: <giong_tls::user::User>::alpn_protocol
+  172: <giong_tls::user::User>::peer_certificates
+  179: <giong_tls::user::User>::handshake_kind
+  231: <giong_tls::user::User>::idle
+  238: <giong_tls::user::User>::wants_write
+  326: <giong_tls::user::User>::read_rustls::{closure#0}
+  390: <giong_tls::user::User>::collect_alert
+  456: <giong_tls::user::User>::encrypt
+  497: <giong_tls::user::User>::encrypt_with
+  538: <giong_tls::user::User>::send_close_notify
+  579: <giong_tls::user::User>::peer_closed
+  669: giong_tls::user::alert_step::<rustls::server::server_conn::ServerConnectionData>
+  675: giong_tls::user::alert_step::<rustls::server::server_conn::ServerConnectionData>::{closure#0}
+  693: giong_tls::user::write_step::<rustls::server::server_conn::ServerConnectionData>
+  707: giong_tls::user::write_step::<rustls::server::server_conn::ServerConnectionData>::{closure#0}
+  765: giong_tls::user::close_step::<rustls::server::server_conn::ServerConnectionData>
+  773: giong_tls::user::close_step::<rustls::server::server_conn::ServerConnectionData>::{closure#0}

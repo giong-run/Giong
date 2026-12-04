@@ -103,6 +103,7 @@ jobs:
           { "crate": "giong", "dir": ".", "target": "resolv_conf" }
           { "crate": "giong", "dir": ".", "target": "udp_control" }
           { "crate": "giong-http", "target": "head" }
+          { "crate": "giong-http", "target": "head_httparse" }
           { "crate": "giong-http", "target": "chunked" }
           { "crate": "giong-http", "target": "connection" }
           { "crate": "giong-http", "target": "response_head" }
@@ -110,6 +111,7 @@ jobs:
           { "crate": "giong-http", "target": "url" }
           { "crate": "giong-http", "target": "inflate" }
           { "crate": "giong-http", "target": "hpack" }
+          { "crate": "giong-http", "target": "hpack_loona" }
           { "crate": "giong-http", "target": "h2" }
           { "crate": "giong-http", "target": "h2_client" }
           { "crate": "giong-http", "target": "h3" }
@@ -124,6 +126,7 @@ jobs:
           { "crate": "giong-mysql", "target": "rows" }
           { "crate": "giong-mysql", "target": "url" }
           { "crate": "giong-mysql", "target": "session" }
+          { "crate": "giong-mysql", "target": "public_key" }
           { "crate": "giong-redis", "target": "connection" }
           { "crate": "giong-redis", "target": "replies" }
           { "crate": "giong-redis", "target": "url" }
@@ -140,8 +143,11 @@ jobs:
           { "crate": "giong-quic", "target": "frame" }
           { "crate": "giong-quic", "target": "params" }
           { "crate": "giong-quic", "target": "conn" }
+          { "crate": "giong-quic", "target": "endpoint" }
+          { "crate": "giong-quic", "target": "header_quinn" }
           { "crate": "giong-json", "target": "parse" }
           { "crate": "giong-json", "target": "serde" }
+          { "crate": "giong-json", "target": "typed" }
           { "crate": "giong-proto", "target": "differential" }
           { "crate": "giong-grpc", "target": "framing" }
           { "crate": "giong-flate", "target": "decode" }

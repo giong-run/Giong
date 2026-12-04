@@ -1,0 +1,632 @@
+# giong-quic: 6 targets: conn endpoint frame header_quinn packet params 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+pq/sha3.rs                        384               384     0.00%          28                28     0.00%         248               248     0.00%           0                 0         -
+pq/mod.rs                         256               256     0.00%          35                35     0.00%         201               201     0.00%           0                 0         -
+pq/mlkem.rs                       669               669     0.00%          43                43     0.00%         403               403     0.00%           0                 0         -
+proto.rs                         1258              1258     0.00%         116               116     0.00%        1107              1107     0.00%           0                 0         -
+engine.rs                         209               209     0.00%          38                38     0.00%         116               116     0.00%           0                 0         -
+drive.rs                         1183              1183     0.00%         106               106     0.00%        1052              1052     0.00%           0                 0         -
+lib.rs                            252               252     0.00%          52                52     0.00%         213               213     0.00%           0                 0         -
+error.rs                           55                55     0.00%           8                 8     0.00%          61                61     0.00%           0                 0         -
+route.rs                          158               158     0.00%          27                27     0.00%         156               156     0.00%           0                 0         -
+native/ranges.rs                  104                11    89.42%          23                 3    86.96%          85                11    87.06%           0                 0         -
+native/mtu.rs                      51                 0   100.00%           8                 0   100.00%          49                 0   100.00%           0                 0         -
+native/packet.rs                  433                47    89.15%          26                 1    96.15%         355                20    94.37%           0                 0         -
+native/cid.rs                      75                22    70.67%          10                 2    80.00%          51                12    76.47%           0                 0         -
+native/endpoint.rs                435                50    88.51%          34                 3    91.18%         402                44    89.05%           0                 0         -
+native/hello.rs                    78                 1    98.72%           7                 0   100.00%          52                 1    98.08%           0                 0         -
+native/conn.rs                   2888               497    82.79%         214                40    81.31%        2601               444    82.93%           0                 0         -
+native/assemble.rs                138                25    81.88%          16                 5    68.75%         114                19    83.33%           0                 0         -
+native/varint.rs                   35                 3    91.43%           3                 0   100.00%          24                 1    95.83%           0                 0         -
+native/recovery.rs                372               114    69.35%          48                15    68.75%         356               104    70.79%           0                 0         -
+native/space.rs                   228                 9    96.05%          33                 2    93.94%         232                 8    96.55%           0                 0         -
+native/token.rs                   211               116    45.02%          25                15    40.00%         207               104    49.76%           0                 0         -
+native/frame.rs                   578                11    98.10%          38                 1    97.37%         455                 6    98.68%           0                 0         -
+native/stream.rs                  356                75    78.93%          60                13    78.33%         324                62    80.86%           0                 0         -
+native/tls.rs                     253                64    74.70%          29                 8    72.41%         234                61    73.93%           0                 0         -
+native/params.rs                  484                15    96.90%          33                 2    93.94%         337                14    95.85%           0                 0         -
+config.rs                         262               262     0.00%          40                40     0.00%         280               280     0.00%           0                 0         -
+crypto.rs                          84                84     0.00%          16                16     0.00%          92                92     0.00%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                           11489              5830    49.26%        1116               619    44.53%        9807              4840    50.65%           0                 0         -
+
+## Functions no target enters
+config.rs:
+  15: giong_quic::config::provider
+  21: giong_quic::config::alpn_list
+  22: giong_quic::config::alpn_list::{closure#0}
+  27: giong_quic::config::pem_certs
+  30: giong_quic::config::pem_certs::{closure#0}
+  62: <giong_quic::config::TransportConfig as core::default::Default>::default
+  76: <giong_quic::config::TransportConfig>::max_streams
+  84: <giong_quic::config::TransportConfig>::windows
+  91: <giong_quic::config::TransportConfig>::idle_timeout
+  97: <giong_quic::config::TransportConfig>::keep_alive
+  102: <giong_quic::config::TransportConfig>::to_proto
+  104: <giong_quic::config::TransportConfig>::to_proto::{closure#0}
+  132: <giong_quic::config::TransportConfig>::to_native
+  185: <giong_quic::config::ServerConfig>::with_single_cert
+  191: <giong_quic::config::ServerConfig>::with_single_cert::{closure#0}
+  192: <giong_quic::config::ServerConfig>::with_single_cert::{closure#1}
+  205: <giong_quic::config::ServerConfig>::from_pem
+  207: <giong_quic::config::ServerConfig>::from_pem::{closure#0}
+  224: <giong_quic::config::ServerConfig>::new
+  233: <giong_quic::config::ServerConfig>::build
+  238: <giong_quic::config::ServerConfig>::build::{closure#0}
+  239: <giong_quic::config::ServerConfig>::build::{closure#1}
+  262: <giong_quic::config::ServerConfig>::alpn
+  270: <giong_quic::config::ServerConfig>::transport
+  292: <giong_quic::config::ServerConfig>::early_data
+  309: <giong_quic::config::ServerConfig>::stateless_reset_key
+  314: <giong_quic::config::ServerConfig>::to_proto
+  319: <giong_quic::config::ServerConfig>::to_proto::{closure#0}
+  357: <giong_quic::config::ClientConfig>::with_roots::<alloc::vec::Vec<rustls_pki_types::CertificateDer>>
+  370: <giong_quic::config::ClientConfig>::with_roots::<alloc::vec::Vec<rustls_pki_types::CertificateDer>>::{closure#0}
+  379: <giong_quic::config::ClientConfig>::with_root_pem
+  390: <giong_quic::config::ClientConfig>::new
+  399: <giong_quic::config::ClientConfig>::build
+  410: <giong_quic::config::ClientConfig>::alpn
+  418: <giong_quic::config::ClientConfig>::transport
+  428: <giong_quic::config::ClientConfig>::early_data
+  435: <giong_quic::config::ClientConfig>::to_proto
+  440: <giong_quic::config::ClientConfig>::to_proto::{closure#0}
+  453: giong_quic::config::no_alpn_server
+  460: giong_quic::config::no_alpn_client
+crypto.rs:
+  29: <giong_quic::crypto::ServerCrypto<quinn_proto::crypto::rustls::QuicServerConfig> as quinn_proto::crypto::ServerConfig>::initial_keys
+  37: <giong_quic::crypto::ServerCrypto<quinn_proto::crypto::rustls::QuicServerConfig> as quinn_proto::crypto::ServerConfig>::retry_tag
+  41: <giong_quic::crypto::ServerCrypto<quinn_proto::crypto::rustls::QuicServerConfig> as quinn_proto::crypto::ServerConfig>::start_session
+  67: <giong_quic::crypto::Checked>::check
+  103: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::initial_keys
+  107: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::handshake_data
+  111: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::peer_identity
+  115: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::early_crypto
+  119: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::early_data_accepted
+  123: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::is_handshaking
+  127: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::read_handshake
+  134: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::transport_parameters
+  138: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::write_handshake
+  142: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::next_1rtt_keys
+  146: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::is_valid_retry
+  150: <giong_quic::crypto::Checked as quinn_proto::crypto::Session>::export_keying_material
+drive.rs:
+  108: <giong_quic::drive::Conn>::new
+  133: <giong_quic::drive::Conn>::stale
+  139: <giong_quic::drive::Conn>::lose
+  156: <giong_quic::drive::Conn>::lost_error
+  159: <giong_quic::drive::Conn>::lost_error::{closure#0}
+  165: <giong_quic::drive::Conn>::entry
+  180: giong_quic::drive::describe
+  219: giong_quic::drive::transport_code
+  246: giong_quic::drive::add_waker
+  247: giong_quic::drive::add_waker::{closure#0}
+  252: giong_quic::drive::wake_all
+  294: <giong_quic::drive::State>::conn
+  300: <giong_quic::drive::State>::mark
+  315: <giong_quic::drive::State>::put
+  323: <giong_quic::drive::State>::handle
+  366: <giong_quic::drive::State>::process
+  381: <giong_quic::drive::State>::process::{closure#0}
+  395: <giong_quic::drive::State>::arm
+  402: <giong_quic::drive::State>::arm::{closure#0}
+  412: <giong_quic::drive::State>::arm::{closure#1}
+  417: <giong_quic::drive::State>::hand_over
+  433: <giong_quic::drive::State>::process_one
+  473: <giong_quic::drive::State>::process_one::{closure#0}
+  478: <giong_quic::drive::State>::process_one::{closure#1}
+  545: <giong_quic::drive::State>::process_one::{closure#2}
+  560: <giong_quic::drive::State>::transmit
+  576: <giong_quic::drive::State>::transmit::{closure#0}
+  584: <giong_quic::drive::State>::transmit::{closure#1}
+  627: giong_quic::drive::drive
+  653: giong_quic::drive::drive::{closure#0}::{closure#0}
+  660: giong_quic::drive::drive::{closure#0}::{closure#1}
+  716: giong_quic::drive::drive::{closure#0}::{closure#2}
+  738: giong_quic::drive::here
+  756: giong_quic::drive::deliver
+  792: giong_quic::drive::send
+  816: giong_quic::drive::bind
+  837: giong_quic::drive::bind::{closure#0}
+  839: giong_quic::drive::bind::{closure#1}
+  862: giong_quic::drive::bind::{closure#2}
+  888: <giong_quic::drive::Slice as giong_quic::drive::Source>::done
+  892: <giong_quic::drive::Slice as giong_quic::drive::Source>::take
+  901: <bytes::bytes::Bytes as giong_quic::drive::Source>::done
+  905: <bytes::bytes::Bytes as giong_quic::drive::Source>::take
+  912: <giong_quic::drive::Shared>::local_addr
+  916: <giong_quic::drive::Shared>::close
+  936: <giong_quic::drive::Shared>::accept
+  937: <giong_quic::drive::Shared>::accept::{closure#0}::{closure#0}
+  957: <giong_quic::drive::Shared>::connect
+  963: <giong_quic::drive::Shared>::connect::{closure#0}
+  968: <giong_quic::drive::Shared>::connect::{closure#0}::{closure#0}
+  980: <giong_quic::drive::Shared>::connect::{closure#0}::{closure#1}
+  998: <<giong_quic::drive::Shared>::connect::{closure#0}::Attempt as core::ops::drop::Drop>::drop
+  1005: <giong_quic::drive::Shared>::connect::{closure#0}::{closure#2}
+  1022: <giong_quic::drive::Shared>::connections
+  1026: <giong_quic::drive::Shared>::remote_addr
+  1032: <giong_quic::drive::Shared>::remote_addr::{closure#0}
+  1035: <giong_quic::drive::Shared>::stats
+  1052: <giong_quic::drive::Shared>::handshake
+  1053: <giong_quic::drive::Shared>::handshake::{closure#0}::{closure#0}
+  1074: <giong_quic::drive::Shared>::stream
+  1075: <giong_quic::drive::Shared>::stream::{closure#0}::{closure#0}
+  1089: <giong_quic::drive::Shared>::stream::{closure#0}::{closure#0}::{closure#0}
+  1095: <giong_quic::drive::Shared>::stream::{closure#0}::{closure#0}::{closure#1}
+  1121: <giong_quic::drive::Shared>::read
+  1123: <giong_quic::drive::Shared>::read::{closure#0}::{closure#0}
+  1137: <giong_quic::drive::Shared>::read::{closure#0}::{closure#0}::{closure#0}
+  1138: <giong_quic::drive::Shared>::read::{closure#0}::{closure#0}::{closure#1}
+  1153: <giong_quic::drive::Shared>::write
+  1157: <giong_quic::drive::Shared>::write_chunk
+  1162: <giong_quic::drive::Shared>::write_chunk::{closure#0}
+  1166: <giong_quic::drive::Shared>::write_from::<_>::{closure#0}
+  1168: <giong_quic::drive::Shared>::write_from::<_>::{closure#0}::{closure#0}
+  1178: <giong_quic::drive::Shared>::write_from::<_>::{closure#0}::{closure#0}::{closure#0}
+  1179: <giong_quic::drive::Shared>::write_from::<_>::{closure#0}::{closure#0}::{closure#1}
+  1229: <giong_quic::drive::Shared>::stopped
+  1231: <giong_quic::drive::Shared>::stopped::{closure#0}::{closure#0}
+  1239: <giong_quic::drive::Shared>::stopped::{closure#0}::{closure#0}::{closure#0}
+  1240: <giong_quic::drive::Shared>::stopped::{closure#0}::{closure#0}::{closure#1}
+  1258: <giong_quic::drive::Shared>::acknowledged
+  1263: <giong_quic::drive::Shared>::acknowledged::{closure#0}
+  1265: <giong_quic::drive::Shared>::acknowledged::{closure#0}::{closure#0}
+  1273: <giong_quic::drive::Shared>::acknowledged::{closure#0}::{closure#0}::{closure#0}
+  1274: <giong_quic::drive::Shared>::acknowledged::{closure#0}::{closure#0}::{closure#1}
+  1290: <giong_quic::drive::Shared>::finish
+  1301: <giong_quic::drive::Shared>::finish::{closure#0}
+  1302: <giong_quic::drive::Shared>::finish::{closure#1}
+  1316: <giong_quic::drive::Shared>::set_priority
+  1323: <giong_quic::drive::Shared>::set_priority_of
+  1329: <giong_quic::drive::Shared>::sent
+  1331: <giong_quic::drive::Shared>::flushed
+  1332: <giong_quic::drive::Shared>::flushed::{closure#0}::{closure#0}
+  1346: <giong_quic::drive::Shared>::reset
+  1354: <giong_quic::drive::Shared>::stop
+  1362: <giong_quic::drive::Shared>::close_conn
+  1376: <giong_quic::drive::Shared>::release
+  1386: <giong_quic::drive::Shared>::forget_stream
+engine.rs:
+  47: giong_quic::engine::native
+  48: giong_quic::engine::native::{closure#0}
+  63: <giong_quic::engine::Engine>::server
+  76: <giong_quic::engine::Engine>::client
+  84: <giong_quic::engine::Engine>::local_addr
+  88: <giong_quic::engine::Engine>::close
+  92: <giong_quic::engine::Engine>::accept
+  96: <giong_quic::engine::Engine>::connect
+  102: <giong_quic::engine::Engine>::connect::{closure#0}
+  110: <giong_quic::engine::Engine>::connections
+  114: <giong_quic::engine::Engine>::remote_addr
+  118: <giong_quic::engine::Engine>::stats
+  122: <giong_quic::engine::Engine>::handshake
+  126: <giong_quic::engine::Engine>::stream
+  140: <giong_quic::engine::Engine>::read
+  144: <giong_quic::engine::Engine>::write
+  148: <giong_quic::engine::Engine>::write_chunk
+  152: <giong_quic::engine::Engine>::stopped
+  156: <giong_quic::engine::Engine>::acknowledged
+  160: <giong_quic::engine::Engine>::finish
+  164: <giong_quic::engine::Engine>::set_priority
+  168: <giong_quic::engine::Engine>::set_priority_of
+  172: <giong_quic::engine::Engine>::sent
+  176: <giong_quic::engine::Engine>::flushed
+  180: <giong_quic::engine::Engine>::reset
+  184: <giong_quic::engine::Engine>::stop
+  188: <giong_quic::engine::Engine>::close_conn
+  192: <giong_quic::engine::Engine>::release
+  196: <giong_quic::engine::Engine>::forget_stream
+error.rs:
+  8: giong_quic::error::raise
+  12: giong_quic::error::config::<&str, &str>
+  16: giong_quic::error::connect::<_>
+  34: giong_quic::error::lost
+  43: giong_quic::error::lost_because::<&str>
+  61: giong_quic::error::reset
+  71: giong_quic::error::early_rejected
+  85: giong_quic::error::reset_code
+lib.rs:
+  79: <giong_quic::Endpoint>::server
+  86: <giong_quic::Endpoint>::client
+  99: <giong_quic::Endpoint>::accept
+  112: <giong_quic::Endpoint>::connect
+  117: <giong_quic::Endpoint>::connect::{closure#0}
+  139: <giong_quic::Endpoint>::connect_early
+  144: <giong_quic::Endpoint>::connect_early::{closure#0}
+  153: <giong_quic::Endpoint>::connections
+  157: <giong_quic::Endpoint>::local_addr
+  163: <giong_quic::Endpoint as core::ops::drop::Drop>::drop
+  179: <giong_quic::Connection>::accept_bi
+  188: <giong_quic::Connection>::open_bi
+  196: <giong_quic::Connection>::accept_uni
+  210: <giong_quic::Connection>::open_uni
+  221: <giong_quic::Connection>::pair
+  247: <giong_quic::Connection>::handshake
+  251: <giong_quic::Connection>::remote_addr
+  258: <giong_quic::Connection>::stats
+  268: <giong_quic::Connection>::set_priority
+  279: <giong_quic::Connection>::flushed
+  284: <giong_quic::Connection>::close
+  290: <giong_quic::Connection as core::ops::drop::Drop>::drop
+  332: giong_quic::reset_code
+  352: <giong_quic::SendStream>::id
+  361: <giong_quic::SendStream>::is_early
+  367: <giong_quic::SendStream>::reset
+  381: <giong_quic::SendStream>::set_priority
+  389: <giong_quic::SendStream>::write_all
+  403: <giong_quic::SendStream>::write_chunk
+  415: <giong_quic::SendStream>::stopped
+  428: <giong_quic::SendStream>::acknowledged
+  433: <giong_quic::SendStream>::finish
+  443: <giong_quic::SendStream as core::ops::drop::Drop>::drop
+  464: <giong_quic::RecvStream>::id
+  471: <giong_quic::RecvStream>::is_early
+  477: <giong_quic::RecvStream>::stop
+  487: <giong_quic::RecvStream>::read
+  498: <giong_quic::RecvStream>::read_to_end
+  516: <giong_quic::RecvStream as core::ops::drop::Drop>::drop
+native/assemble.rs:
+  89: <giong_quic::native::assemble::Assembler>::buffered
+  168: <giong_quic::native::assemble::Assembler>::insert::{closure#5}
+  169: <giong_quic::native::assemble::Assembler>::insert::{closure#6}
+  204: <giong_quic::native::assemble::Assembler>::read_vec
+  206: <giong_quic::native::assemble::Assembler>::read_vec::{closure#0}
+native/cid.rs:
+  44: giong_quic::native::cid::long_dcid
+  107: <giong_quic::native::cid::ConnectionId as core::fmt::Debug>::fmt
+native/conn.rs:
+  856: <giong_quic::native::conn::Connection>::has_0rtt
+  862: <giong_quic::native::conn::Connection>::accepted_0rtt
+  1012: <giong_quic::native::conn::Connection>::set_token
+  1021: <giong_quic::native::conn::Connection>::address_validated
+  1041: <giong_quic::native::conn::Connection>::is_closed
+  1093: <giong_quic::native::conn::Connection>::alpn
+  1100: <giong_quic::native::conn::Connection>::handle
+  1300: <giong_quic::native::conn::Connection>::ecn_capable
+  1422: <giong_quic::native::conn::Connection>::on_new_cid::{closure#0}
+  1505: <giong_quic::native::conn::Connection>::on_retire_cid::{closure#1}
+  2119: <giong_quic::native::conn::Connection>::on_lost::{closure#1}
+  2589: <giong_quic::native::conn::Connection>::open_remote::{closure#0}
+  2628: <giong_quic::native::conn::Connection>::wake_writers
+  2632: <giong_quic::native::conn::Connection>::wake_writers::{closure#0}
+  2633: <giong_quic::native::conn::Connection>::wake_writers::{closure#1}
+  2646: <giong_quic::native::conn::Connection>::maybe_drop_stream::{closure#0}::{closure#1}
+  2717: <giong_quic::native::conn::Connection>::write_room
+  2722: <giong_quic::native::conn::Connection>::want_room
+  2729: <giong_quic::native::conn::Connection>::read_chunk
+  2733: <giong_quic::native::conn::Connection>::read_chunk::{closure#0}
+  2746: <giong_quic::native::conn::Connection>::recv_reset
+  2752: <giong_quic::native::conn::Connection>::stop_requested
+  2758: <giong_quic::native::conn::Connection>::send_done
+  2762: <giong_quic::native::conn::Connection>::send_done::{closure#0}
+  2763: <giong_quic::native::conn::Connection>::send_done::{closure#1}
+  2770: <giong_quic::native::conn::Connection>::flushed
+  2775: <giong_quic::native::conn::Connection>::flushed::{closure#0}
+  2776: <giong_quic::native::conn::Connection>::flushed::{closure#1}
+  2780: <giong_quic::native::conn::Connection>::opened_early
+  2781: <giong_quic::native::conn::Connection>::opened_early::{closure#0}
+  2788: <giong_quic::native::conn::Connection>::stream_credit
+  2790: <giong_quic::native::conn::Connection>::stream_credit::{closure#0}
+  2911: <giong_quic::native::conn::Connection>::on_timeout::{closure#2}
+  2962: <giong_quic::native::conn::Connection>::stats
+  3145: <giong_quic::native::conn::Connection>::transmit::{closure#3}
+  3548: <giong_quic::native::conn::Connection>::build_packet::{closure#1}
+  3625: <giong_quic::native::conn::Connection>::write_control::{closure#1}
+  3723: <giong_quic::native::conn::Connection>::set_priority
+  3724: <giong_quic::native::conn::Connection>::set_priority::{closure#0}
+native/endpoint.rs:
+  388: <giong_quic::native::endpoint::Endpoint>::first_initial::{closure#0}
+  585: <giong_quic::native::endpoint::Endpoint>::unaccepted
+  630: <giong_quic::native::endpoint::Endpoint>::slots
+native/frame.rs:
+  732: <giong_quic::native::frame::Frame>::is_empty
+native/packet.rs:
+  222: giong_quic::native::packet::open
+native/params.rs:
+  169: <giong_quic::native::params::Malformed>::as_str
+  191: <giong_quic::native::params::Error>::code
+native/ranges.rs:
+  35: <giong_quic::native::ranges::RangeSet>::min
+  36: <giong_quic::native::ranges::RangeSet>::min::{closure#0}
+  101: <giong_quic::native::ranges::RangeSet>::keep_highest
+native/recovery.rs:
+  116: <giong_quic::native::recovery::NewReno>::new
+  128: <giong_quic::native::recovery::NewReno>::window
+  132: <giong_quic::native::recovery::NewReno>::in_slow_start
+  136: <giong_quic::native::recovery::NewReno>::minimum
+  140: <giong_quic::native::recovery::NewReno>::in_recovery
+  141: <giong_quic::native::recovery::NewReno>::in_recovery::{closure#0}
+  147: <giong_quic::native::recovery::NewReno>::on_ack
+  165: <giong_quic::native::recovery::NewReno>::on_congestion
+  176: <giong_quic::native::recovery::NewReno>::on_persistent_congestion
+  241: <giong_quic::native::recovery::Cubic>::w_cubic
+  255: <giong_quic::native::recovery::Cubic>::on_ack::{closure#0}
+  452: <giong_quic::native::recovery::Pacer as core::default::Default>::default
+  512: <giong_quic::native::recovery::EcnCodepoint>::bits
+  577: <giong_quic::native::recovery::EcnValidation>::is_capable
+  581: <giong_quic::native::recovery::EcnValidation>::is_failed
+native/space.rs:
+  395: <giong_quic::native::space::Space>::oldest_eliciting
+  396: <giong_quic::native::space::Space>::oldest_eliciting::{closure#0}
+native/stream.rs:
+  196: <giong_quic::native::stream::SendBuf>::all_acked
+  242: <giong_quic::native::stream::SendQueue>::push_front
+  253: <giong_quic::native::stream::SendQueue>::level::{closure#1}
+  257: <giong_quic::native::stream::SendQueue>::level::{closure#2}
+  266: <giong_quic::native::stream::SendQueue>::remove
+  267: <giong_quic::native::stream::SendQueue>::remove::{closure#0}
+  268: <giong_quic::native::stream::SendQueue>::remove::{closure#1}
+  272: <giong_quic::native::stream::SendQueue>::is_empty
+  273: <giong_quic::native::stream::SendQueue>::is_empty::{closure#0}
+  276: <giong_quic::native::stream::SendQueue>::clear
+  381: <giong_quic::native::stream::Recv>::on_data::{closure#0}
+  558: <giong_quic::native::stream::Limits>::on_remote_closed
+  570: giong_quic::native::stream::clamp
+native/tls.rs:
+  52: <giong_quic::native::tls::Event as core::fmt::Debug>::fmt
+  227: <giong_quic::native::tls::Handshake>::client::{closure#0}
+  242: <giong_quic::native::tls::Handshake>::server::{closure#0}
+  268: <giong_quic::native::tls::Handshake>::on_crypto::{closure#0}
+  348: <giong_quic::native::tls::Handshake>::is_complete
+  352: <giong_quic::native::tls::Handshake>::is_server
+  365: <giong_quic::native::tls::Handshake>::peer_params::{closure#0}
+  371: <giong_quic::native::tls::Handshake>::alpn
+native/token.rs:
+  38: <giong_quic::native::token::TokenKey as core::fmt::Debug>::fmt
+  137: <giong_quic::native::token::TokenKey>::validate_address
+  146: <giong_quic::native::token::TokenKey>::validate_address::{closure#0}
+  152: <giong_quic::native::token::TokenKey>::open_address
+  225: <giong_quic::native::token::TokenLog as core::fmt::Debug>::fmt
+  267: <giong_quic::native::token::TokenLog>::take
+  271: <giong_quic::native::token::TokenLog>::first_use
+  272: <giong_quic::native::token::TokenLog>::first_use::{closure#0}
+  297: <giong_quic::native::token::Log>::places
+  307: <giong_quic::native::token::Log>::holds
+  311: <giong_quic::native::token::Log>::holds::{closure#0}
+  314: <giong_quic::native::token::Log>::put
+  328: <giong_quic::native::token::Log>::turn
+  348: <giong_quic::native::token::ResetKey as core::fmt::Debug>::fmt
+pq/mlkem.rs:
+  56: giong_quic::pq::mlkem::root
+  72: giong_quic::pq::mlkem::reversed7
+  102: giong_quic::pq::mlkem::high
+  111: giong_quic::pq::mlkem::montgomery
+  119: giong_quic::pq::mlkem::reduce
+  126: giong_quic::pq::mlkem::canonical
+  133: giong_quic::pq::mlkem::reduce_all
+  147: giong_quic::pq::mlkem::compress
+  162: giong_quic::pq::mlkem::decompress
+  174: giong_quic::pq::mlkem::ntt_layer::<8: usize>
+  192: giong_quic::pq::mlkem::ntt::any
+  207: giong_quic::pq::mlkem::inverse_ntt_layer::<8: usize>
+  225: giong_quic::pq::mlkem::inverse_ntt::any
+  246: giong_quic::pq::mlkem::add_product::any
+  260: giong_quic::pq::mlkem::add_to::any
+  279: giong_quic::pq::mlkem::take::any
+  299: giong_quic::pq::mlkem::sample_uniform
+  314: giong_quic::pq::mlkem::matrix
+  320: giong_quic::pq::mlkem::matrix::{closure#0}
+  332: giong_quic::pq::mlkem::matrix::{closure#1}
+  352: giong_quic::pq::mlkem::small::any
+  366: giong_quic::pq::mlkem::noise::<7: usize>
+  372: giong_quic::pq::mlkem::noise::<7: usize>::{closure#0}
+  397: giong_quic::pq::mlkem::encode12::any
+  410: giong_quic::pq::mlkem::decode12::any
+  425: giong_quic::pq::mlkem::compress10::any
+  444: giong_quic::pq::mlkem::decompress10::any
+  465: giong_quic::pq::mlkem::compress4::any
+  475: giong_quic::pq::mlkem::decompress4::any
+  489: giong_quic::pq::mlkem::message_poly::any
+  504: giong_quic::pq::mlkem::poly_message::any
+  515: giong_quic::pq::mlkem::wipe_vector
+  523: giong_quic::pq::mlkem::encrypt
+  581: <giong_quic::pq::mlkem::DecapsKey>::generate
+  628: <giong_quic::pq::mlkem::DecapsKey>::encaps_key
+  635: <giong_quic::pq::mlkem::DecapsKey>::decapsulate
+  688: <giong_quic::pq::mlkem::DecapsKey>::to_bytes
+  699: <giong_quic::pq::mlkem::DecapsKey>::from_bytes
+  703: <giong_quic::pq::mlkem::DecapsKey>::from_bytes::{closure#0}
+  706: <giong_quic::pq::mlkem::DecapsKey>::from_bytes::{closure#1}
+  707: <giong_quic::pq::mlkem::DecapsKey>::from_bytes::{closure#2}
+  717: <giong_quic::pq::mlkem::DecapsKey as core::ops::drop::Drop>::drop
+  727: giong_quic::pq::mlkem::encapsulate
+pq/mod.rs:
+  35: giong_quic::pq::mlkem::compress4
+  41: giong_quic::pq::mlkem::compress4::wide
+  77: giong_quic::pq::wipe::<u64>
+  97: giong_quic::pq::has_wide
+  122: giong_quic::pq::portable::<_, _>
+  123: giong_quic::pq::portable::<_, _>::{closure#0}
+  125: giong_quic::pq::portable::<_, _>::{closure#1}
+  135: giong_quic::pq::offered_first
+  138: giong_quic::pq::offered_first::{closure#0}
+  151: giong_quic::pq::random::<64: usize>
+  159: giong_quic::pq::x25519_key
+  170: giong_quic::pq::x25519_agree
+  171: giong_quic::pq::x25519_agree::{closure#0}
+  179: giong_quic::pq::invalid_share
+  184: giong_quic::pq::joined
+  197: <giong_quic::pq::Hybrid as rustls::crypto::SupportedKxGroup>::start
+  212: <giong_quic::pq::Hybrid as rustls::crypto::SupportedKxGroup>::start_and_complete
+  231: <giong_quic::pq::Hybrid as rustls::crypto::SupportedKxGroup>::name
+  236: <giong_quic::pq::Hybrid as rustls::crypto::SupportedKxGroup>::usable_for_version
+  250: <giong_quic::pq::Active as rustls::crypto::ActiveKeyExchange>::complete
+  255: <giong_quic::pq::Active as rustls::crypto::ActiveKeyExchange>::complete::{closure#0}
+  263: <giong_quic::pq::Active as rustls::crypto::ActiveKeyExchange>::hybrid_component
+  267: <giong_quic::pq::Active as rustls::crypto::ActiveKeyExchange>::complete_hybrid_component
+  274: <giong_quic::pq::Active as rustls::crypto::ActiveKeyExchange>::pub_key
+  278: <giong_quic::pq::Active as rustls::crypto::ActiveKeyExchange>::group
+  294: giong_quic::pq::check_key_shares
+  295: giong_quic::pq::check_key_shares::{closure#0}
+  303: giong_quic::pq::check_key_shares::{closure#1}
+  375: giong_quic::pq::mlkem768::generate
+  381: <giong_quic::pq::mlkem768::Key>::encaps_key
+  387: <giong_quic::pq::mlkem768::Key>::to_bytes
+  392: <giong_quic::pq::mlkem768::Key>::decapsulate
+  399: giong_quic::pq::mlkem768::portable::<_, _>
+  405: giong_quic::pq::mlkem768::encapsulate
+pq/sha3.rs:
+  51: <u64 as giong_quic::pq::sha3::Lane>::turn
+  55: <u64 as giong_quic::pq::sha3::Lane>::iota
+  64: giong_quic::pq::sha3::keccak::<u64>
+  168: giong_quic::pq::sha3::permute::any
+  196: <giong_quic::pq::sha3::avx2::Y4 as core::ops::bit::BitXor>::bitxor
+  205: <giong_quic::pq::sha3::avx2::Y4 as core::ops::bit::BitAnd>::bitand
+  214: <giong_quic::pq::sha3::avx2::Y4 as core::ops::bit::Not>::not
+  222: <giong_quic::pq::sha3::avx2::Y4 as giong_quic::pq::sha3::Lane>::turn
+  232: <giong_quic::pq::sha3::avx2::Y4 as giong_quic::pq::sha3::Lane>::iota
+  244: giong_quic::pq::sha3::avx2::permute4
+  263: giong_quic::pq::sha3::permute4
+  271: giong_quic::pq::sha3::permute4::{closure#0}
+  299: <giong_quic::pq::sha3::Sponge>::new
+  307: <giong_quic::pq::sha3::Sponge>::absorb
+  328: <giong_quic::pq::sha3::Sponge>::finish
+  337: <giong_quic::pq::sha3::Sponge>::squeeze
+  357: <giong_quic::pq::sha3::Sponge>::of
+  368: <giong_quic::pq::sha3::Sponge as core::ops::drop::Drop>::drop
+  374: giong_quic::pq::sha3::sha3_256
+  381: giong_quic::pq::sha3::sha3_512
+  388: giong_quic::pq::sha3::shake256::<128: usize>
+  405: <giong_quic::pq::sha3::Sponge4>::shake
+  427: <giong_quic::pq::sha3::Sponge4>::read::<168: usize>
+  437: <giong_quic::pq::sha3::Sponge4>::next
+  443: <giong_quic::pq::sha3::Sponge4 as core::ops::drop::Drop>::drop
+  451: giong_quic::pq::sha3::shake128x4
+  456: giong_quic::pq::sha3::shake256x4
+  461: giong_quic::pq::sha3::shake128
+proto.rs:
+  122: giong_quic::proto::qid
+  129: <giong_quic::proto::Conn>::is_flushed
+  134: <giong_quic::proto::Conn>::stale
+  140: <giong_quic::proto::Conn>::take_early
+  207: <giong_quic::proto::Conn>::lose
+  228: giong_quic::proto::hand_over
+  253: giong_quic::proto::add_waker
+  254: giong_quic::proto::add_waker::{closure#0}
+  259: giong_quic::proto::wake_all
+  266: <giong_quic::proto::State>::conn
+  272: <giong_quic::proto::State>::mark
+  288: <giong_quic::proto::State>::insert
+  297: <giong_quic::proto::State>::insert::{closure#0}
+  336: <giong_quic::proto::State>::out
+  348: <giong_quic::proto::State>::handle
+  366: <giong_quic::proto::State>::handle::{closure#0}
+  377: <giong_quic::proto::State>::handle_one
+  410: <giong_quic::proto::State>::handle_one::{closure#0}
+  413: <giong_quic::proto::State>::handle_one::{closure#0}::{closure#0}
+  436: <giong_quic::proto::State>::handle_one::{closure#1}
+  454: <giong_quic::proto::State>::process
+  474: <giong_quic::proto::State>::process::{closure#0}
+  476: <giong_quic::proto::State>::process::{closure#1}
+  498: <giong_quic::proto::State>::arm
+  507: <giong_quic::proto::State>::arm::{closure#0}
+  517: <giong_quic::proto::State>::arm::{closure#1}
+  522: <giong_quic::proto::State>::process_one
+  539: <giong_quic::proto::State>::process_one::{closure#0}
+  606: <giong_quic::proto::State>::process_one::{closure#1}
+  615: <giong_quic::proto::State>::process_one::{closure#2}
+  636: <giong_quic::proto::State>::process_one::{closure#3}
+  655: <giong_quic::proto::State>::process_one::{closure#4}
+  684: giong_quic::proto::drive
+  723: giong_quic::proto::drive::{closure#0}::{closure#0}
+  730: giong_quic::proto::drive::{closure#0}::{closure#1}
+  793: giong_quic::proto::drive::{closure#0}::{closure#2}
+  817: giong_quic::proto::send
+  848: giong_quic::proto::deliver
+  894: giong_quic::proto::bind
+  937: giong_quic::proto::bind::{closure#0}
+  986: <giong_quic::proto::Slice as giong_quic::proto::Source>::done
+  990: <giong_quic::proto::Slice as giong_quic::proto::Source>::write_to
+  997: <bytes::bytes::Bytes as giong_quic::proto::Source>::done
+  1001: <bytes::bytes::Bytes as giong_quic::proto::Source>::write_to
+  1008: <giong_quic::proto::Shared>::local_addr
+  1012: <giong_quic::proto::Shared>::close
+  1035: <giong_quic::proto::Shared>::accept
+  1036: <giong_quic::proto::Shared>::accept::{closure#0}::{closure#0}
+  1054: <giong_quic::proto::Shared>::connect
+  1060: <giong_quic::proto::Shared>::connect::{closure#0}
+  1065: <giong_quic::proto::Shared>::connect::{closure#0}::{closure#0}
+  1079: <<giong_quic::proto::Shared>::connect::{closure#0}::Attempt as core::ops::drop::Drop>::drop
+  1086: <giong_quic::proto::Shared>::connect::{closure#0}::{closure#1}
+  1108: <giong_quic::proto::Shared>::connections
+  1112: <giong_quic::proto::Shared>::remote_addr
+  1116: <giong_quic::proto::Shared>::stats
+  1136: <giong_quic::proto::Shared>::handshake
+  1137: <giong_quic::proto::Shared>::handshake::{closure#0}::{closure#0}
+  1157: <giong_quic::proto::Shared>::stream
+  1158: <giong_quic::proto::Shared>::stream::{closure#0}::{closure#0}
+  1209: <giong_quic::proto::Shared>::read
+  1211: <giong_quic::proto::Shared>::read::{closure#0}::{closure#0}
+  1244: <giong_quic::proto::Shared>::write
+  1250: <giong_quic::proto::Shared>::write_chunk
+  1255: <giong_quic::proto::Shared>::write_chunk::{closure#0}
+  1259: <giong_quic::proto::Shared>::write_from::<_>::{closure#0}
+  1261: <giong_quic::proto::Shared>::write_from::<_>::{closure#0}::{closure#0}
+  1300: <giong_quic::proto::Shared>::stopped
+  1301: <giong_quic::proto::Shared>::stopped::{closure#0}::{closure#0}
+  1328: <giong_quic::proto::Shared>::acknowledged
+  1333: <giong_quic::proto::Shared>::acknowledged::{closure#0}
+  1334: <giong_quic::proto::Shared>::acknowledged::{closure#0}::{closure#0}
+  1362: <giong_quic::proto::Shared>::finish
+  1370: <giong_quic::proto::Shared>::finish::{closure#0}
+  1377: <giong_quic::proto::Shared>::set_priority
+  1388: <giong_quic::proto::Shared>::set_priority_of
+  1405: <giong_quic::proto::Shared>::sent
+  1413: <giong_quic::proto::Shared>::flushed
+  1414: <giong_quic::proto::Shared>::flushed::{closure#0}::{closure#0}
+  1427: <giong_quic::proto::Shared>::reset
+  1436: <giong_quic::proto::Shared>::stop
+  1445: <giong_quic::proto::Shared>::close_conn
+  1457: <giong_quic::proto::Shared>::release
+  1471: <giong_quic::proto::Shared>::forget_stream
+  1507: <giong_quic::proto::Closable>::factory
+  1517: <giong_quic::proto::Closable>::building_for::<(), <giong_quic::proto::State>::process::{closure#1}>
+  1518: <giong_quic::proto::Closable>::building_for::<(), <giong_quic::proto::State>::process::{closure#1}>::{closure#0}
+  1520: <giong_quic::proto::Closable>::building_for::<(), <giong_quic::proto::State>::process::{closure#1}>::{closure#1}
+  1526: <giong_quic::proto::Closable as quinn_proto::congestion::ControllerFactory>::build
+  1534: <giong_quic::proto::Closable as quinn_proto::congestion::ControllerFactory>::build::{closure#0}
+  1535: <giong_quic::proto::Closable as quinn_proto::congestion::ControllerFactory>::build::{closure#1}
+  1549: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::on_sent
+  1553: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::on_ack
+  1564: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::on_end_acks
+  1575: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::on_congestion_event
+  1586: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::on_mtu_update
+  1590: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::window
+  1598: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::metrics
+  1602: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::clone_box
+  1609: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::initial_window
+  1613: <giong_quic::proto::ClosableController as quinn_proto::congestion::Controller>::into_any
+  1621: giong_quic::proto::gso_refused
+  1627: giong_quic::proto::gso_refused::{closure#0}
+  1634: giong_quic::proto::handshake_end
+  1635: giong_quic::proto::handshake_end::varint
+  1652: giong_quic::proto::handshake_end::{closure#0}
+route.rs:
+  52: giong_quic::route::owner_of_all
+  54: giong_quic::route::owner_of_all::{closure#0}
+  55: giong_quic::route::owner_of_all::{closure#1}
+  88: <giong_quic::route::Inbox>::recv
+  93: <giong_quic::route::Inbox>::try_recv
+  94: <giong_quic::route::Inbox>::try_recv::{closure#0}
+  97: <giong_quic::route::Inbox>::took
+  103: giong_quic::route::groups
+  130: <giong_quic::route::Member>::join
+  138: <giong_quic::route::Member>::join::{closure#0}
+  158: <giong_quic::route::Member>::worker
+  168: <giong_quic::route::Member>::forward
+  210: <giong_quic::route::Member>::refresh
+  213: <giong_quic::route::Member>::refresh::{closure#0}
+  218: <giong_quic::route::Member>::refresh::{closure#1}
+  219: <giong_quic::route::Member>::refresh::{closure#2}
+  244: <giong_quic::route::Member>::long_owner
+  248: <giong_quic::route::Member>::long_owner::{closure#0}
+  255: <giong_quic::route::Member>::long_owner::{closure#1}
+  266: <giong_quic::route::Member as core::ops::drop::Drop>::drop
+  267: <giong_quic::route::Member as core::ops::drop::Drop>::drop::{closure#0}
+  270: <giong_quic::route::Member as core::ops::drop::Drop>::drop::{closure#1}
+  289: <giong_quic::route::WorkerCids as quinn_proto::cid_generator::ConnectionIdGenerator>::generate_cid
+  304: <giong_quic::route::WorkerCids as quinn_proto::cid_generator::ConnectionIdGenerator>::validate
+  312: <giong_quic::route::WorkerCids as quinn_proto::cid_generator::ConnectionIdGenerator>::cid_len
+  316: <giong_quic::route::WorkerCids as quinn_proto::cid_generator::ConnectionIdGenerator>::cid_lifetime

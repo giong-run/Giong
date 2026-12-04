@@ -1,0 +1,745 @@
+# giong-http: 15 targets: chunked connection h2 h2_client h3 h3_client h3_server head head_httparse hpack hpack_loona inflate response_body response_head url 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+park.rs                           375               375     0.00%          50                50     0.00%         318               318     0.00%           0                 0         -
+body.rs                           350               132    62.29%          56                20    64.29%         370               142    61.62%           0                 0         -
+invariants.rs                    1060                20    98.11%          49                 4    91.84%         761                16    97.90%           0                 0         -
+trailers.rs                        88                65    26.14%          18                14    22.22%          89                69    22.47%           0                 0         -
+priority.rs                        22                22     0.00%           5                 5     0.00%          18                18     0.00%           0                 0         -
+server.rs                        2067              1109    46.35%         244               128    47.54%        1805               962    46.70%           0                 0         -
+date.rs                            87                 1    98.85%           5                 0   100.00%          45                 0   100.00%           0                 0         -
+h2/server.rs                     2184               475    78.25%         150                35    76.67%        1900               406    78.63%           0                 0         -
+h2/hpack/huffman.rs               149                 1    99.33%           7                 0   100.00%         111                 1    99.10%           0                 0         -
+h2/hpack/mod.rs                   583                53    90.91%          43                 7    83.72%         469                46    90.19%           0                 0         -
+h2/wake.rs                         65                 3    95.38%           9                 1    88.89%          62                 3    95.16%           0                 0         -
+h2/frame.rs                       176                28    84.09%          16                 0   100.00%         123                24    80.49%           0                 0         -
+h2/request.rs                     310                32    89.68%          21                 2    90.48%         287                30    89.55%           0                 0         -
+lib.rs                              5                 0   100.00%           1                 0   100.00%           3                 0   100.00%           0                 0         -
+heap.rs                            98                14    85.71%          19                 2    89.47%          91                11    87.91%           0                 0         -
+budget.rs                         101                31    69.31%          21                 5    76.19%          94                30    68.09%           0                 0         -
+memory.rs                         214                35    83.64%          27                 3    88.89%         165                18    89.09%           0                 0         -
+response.rs                       371               201    45.82%          58                31    46.55%         348               199    42.82%           0                 0         -
+chunked.rs                        136                 5    96.32%          10                 0   100.00%         103                 5    95.15%           0                 0         -
+client/url.rs                     338                22    93.49%          32                 2    93.75%         295                11    96.27%           0                 0         -
+client/pool.rs                    203               203     0.00%          33                33     0.00%         192               192     0.00%           0                 0         -
+client/decode.rs                  206                17    91.75%          14                 1    92.86%         177                14    92.09%           0                 0         -
+client/mod.rs                    1947              1281    34.21%         215               135    37.21%        1841              1202    34.71%           0                 0         -
+client/error.rs                   122                77    36.89%          19                13    31.58%         117                76    35.04%           0                 0         -
+client/h3.rs                      887               319    64.04%          91                29    68.13%         814               293    64.00%           0                 0         -
+client/conn.rs                    845               341    59.64%          75                37    50.67%         726               322    55.65%           0                 0         -
+client/h3_hostile.rs              344                36    89.53%          24                 3    87.50%         246                24    90.24%           0                 0         -
+client/h2.rs                     2095               490    76.61%         117                45    61.54%        1795               487    72.87%           0                 0         -
+client/proxy.rs                   385               385     0.00%          47                47     0.00%         289               289     0.00%           0                 0         -
+client/head.rs                    175                10    94.29%          11                 1    90.91%         146                 6    95.89%           0                 0         -
+client/alt_svc.rs                 121                 1    99.17%          15                 0   100.00%          88                 1    98.86%           0                 0         -
+h3/qpack.rs                       855                39    95.44%          50                 4    92.00%         582                27    95.36%           0                 0         -
+h3/server.rs                     1322               467    64.67%         115                35    69.57%        1016               340    66.54%           0                 0         -
+h3/qpack_conn.rs                  145               145     0.00%          15                15     0.00%         136               136     0.00%           0                 0         -
+h3/frame.rs                       186                 6    96.77%          16                 0   100.00%         153                 5    96.73%           0                 0         -
+parse.rs                          460                14    96.96%          41                 0   100.00%         328                 3    99.09%           0                 0         -
+request.rs                        140                73    47.86%          25                10    60.00%         122                64    47.54%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                           19217              6528    66.03%        1764               717    59.35%       16225              5790    64.31%           0                 0         -
+
+## Functions no target enters
+body.rs:
+  62: <giong_http::body::MinRate>::left
+  98: <giong_http::body::RateClock>::start
+  105: <giong_http::body::RateClock>::got
+  113: <giong_http::body::RateClock>::too_slow
+  116: <giong_http::body::RateClock>::too_slow::{closure#0}
+  203: <giong_http::body::Pipe>::new
+  403: <giong_http::body::BodyStream>::read_to_end
+  437: <giong_http::body::BodyStream>::trailers
+  447: <giong_http::body::BodyStream as core::fmt::Debug>::fmt
+  521: <giong_http::body::StreamBody>::take_small
+  523: <giong_http::body::StreamBody>::take_small::{closure#0}
+  551: <giong_http::body::StreamBody as core::fmt::Debug>::fmt
+  630: <giong_http::body::BodySender>::send_trailers
+  634: <giong_http::body::BodySender>::send_trailers::{closure#0}
+  639: <giong_http::body::BodySender>::is_closed
+  657: <giong_http::body::BodySender>::closed
+  658: <giong_http::body::BodySender>::closed::{closure#0}::{closure#0}
+  687: <giong_http::body::BodySender as core::fmt::Debug>::fmt
+budget.rs:
+  98: <giong_http::budget::Charge>::split_off
+  146: giong_http::budget::auto_limit::{closure#0}::{closure#0}
+  170: giong_http::budget::note_refused
+  171: giong_http::budget::note_refused::{closure#0}
+  174: giong_http::budget::note_refused::{closure#0}::{closure#0}
+client/conn.rs:
+  52: <giong_http::client::conn::Stream>::recv::{closure#0}
+  55: <giong_http::client::conn::Stream>::recv::{closure#0}::{closure#0}
+  59: <giong_http::client::conn::Stream>::write_all::{closure#0}
+  64: <giong_http::client::conn::Stream>::write_all_back::{closure#0}
+  72: <giong_http::client::conn::Stream>::close
+  79: <giong_http::client::conn::Stream>::tcp
+  89: <giong_http::client::conn::Stream>::ended_cleanly
+  138: <giong_http::client::conn::Conn as giong_http::client::conn::Source>::recv::{closure#0}
+  142: <giong_http::client::conn::Conn as giong_http::client::conn::Source>::ended_cleanly
+  199: <giong_http::client::conn::Conn>::open
+  203: <giong_http::client::conn::Conn>::open::{closure#0}
+  206: <giong_http::client::conn::Conn>::open::{closure#0}::{closure#0}
+  210: <giong_http::client::conn::Conn>::open::{closure#0}::{closure#0}::{closure#0}
+  221: <giong_http::client::conn::Conn>::open::{closure#0}::{closure#0}::{closure#1}
+  240: <giong_http::client::conn::Conn>::open::{closure#0}::{closure#0}::{closure#2}
+  276: <giong_http::client::conn::Conn>::is_h2
+  284: <giong_http::client::conn::Conn>::into_stream
+  290: <giong_http::client::conn::Conn>::rest
+  301: <giong_http::client::conn::Conn>::is_spoiled
+  305: <giong_http::client::conn::Conn>::is_spoiled::{closure#0}
+  325: <giong_http::client::conn::Conn>::send
+  332: <giong_http::client::conn::Conn>::send::{closure#0}
+  361: <giong_http::client::conn::Conn>::send_streamed
+  369: <giong_http::client::conn::Conn>::send_streamed::{closure#0}
+  557: <giong_http::client::conn::Noop as alloc::task::Wake>::wake
+  571: giong_http::client::conn::tunnel
+  576: giong_http::client::conn::tunnel::{closure#0}
+  591: giong_http::client::conn::tunnel::{closure#0}::{closure#0}
+  609: giong_http::client::conn::tunnel::{closure#0}::{closure#1}
+  625: giong_http::client::conn::tunnel::{closure#0}::{closure#2}
+  666: <giong_http::client::conn::Body>::trailers
+  1209: giong_http::client::conn::peer_closed_or_sent
+client/decode.rs:
+  27: <giong_http::client::decode::Encoding>::parse
+client/error.rs:
+  102: <giong_http::client::error::Error>::from_status::<alloc::string::String>
+  112: <giong_http::client::error::Error>::proxy::<alloc::string::String>
+  122: <giong_http::client::error::Error>::request::<&str>
+  127: <giong_http::client::error::Error>::advise::<alloc::string::String>
+  131: <giong_http::client::error::Error>::advise::<alloc::string::String>::{closure#0}
+  137: <giong_http::client::error::Error>::advise::<alloc::string::String>::{closure#0}::{closure#0}
+  158: <giong_http::client::error::Error>::status
+  165: <giong_http::client::error::Error>::is_transient
+  172: <giong_http::client::error::Error>::is_transient::{closure#0}
+  192: <giong_http::client::error::Error as core::fmt::Debug>::fmt
+  201: <giong_http::client::error::Error as core::error::Error>::source
+  202: <giong_http::client::error::Error as core::error::Error>::source::{closure#0}
+  207: <core::io::error::Error as core::convert::From<giong_http::client::error::Error>>::from
+client/h2.rs:
+  138: <giong_http::client::h2::Inner>::notify
+  144: <giong_http::client::h2::Connection as core::ops::drop::Drop>::drop
+  159: <giong_http::client::h2::Connection>::start
+  173: <giong_http::client::h2::Connection>::has_room
+  179: <giong_http::client::h2::Connection>::is_usable
+  186: <giong_http::client::h2::Connection>::unusable_because
+  188: <giong_http::client::h2::Connection>::unusable_because::{closure#0}
+  190: <giong_http::client::h2::Connection>::unusable_because::{closure#0}::{closure#0}
+  196: <giong_http::client::h2::Connection>::opened
+  201: <giong_http::client::h2::Connection>::streams
+  207: <giong_http::client::h2::Connection>::ping
+  219: <giong_http::client::h2::Connection>::retire
+  227: <giong_http::client::h2::Connection>::send
+  259: <giong_http::client::h2::Ping>::poll_acked
+  269: <giong_http::client::h2::Ping>::poll_acked::{closure#0}
+  283: <giong_http::client::h2::Ping as core::ops::drop::Drop>::drop
+  319: <giong_http::client::h2::Stream>::response::{closure#0}
+  322: <giong_http::client::h2::Stream>::response::{closure#0}::{closure#0}
+  354: <giong_http::client::h2::Stream>::head
+  362: <giong_http::client::h2::Stream>::take_fields
+  365: <giong_http::client::h2::Stream>::take_fields::{closure#0}
+  371: <giong_http::client::h2::Stream>::body_length
+  386: <giong_http::client::h2::Stream>::read
+  390: <giong_http::client::h2::Stream>::read::{closure#0}
+  397: <giong_http::client::h2::Stream>::read::{closure#0}::{closure#0}
+  442: <giong_http::client::h2::Stream>::is_done
+  449: <giong_http::client::h2::Stream>::is_done::{closure#0}
+  454: <giong_http::client::h2::Stream>::trailers
+  461: <giong_http::client::h2::Stream>::unused_source
+  471: <giong_http::client::h2::Stream>::is_finished
+  476: <giong_http::client::h2::Stream>::cancel
+  482: <giong_http::client::h2::Stream>::finish
+  494: <giong_http::client::h2::Stream as core::ops::drop::Drop>::drop
+  622: <giong_http::client::h2::IdHash as core::hash::Hasher>::write
+  744: <giong_http::client::h2::State>::is_idle
+  863: <giong_http::client::h2::State>::pull
+  1544: <giong_http::client::h2::State>::on_rst::{closure#0}
+  1845: giong_http::client::h2::drive
+  1875: giong_http::client::h2::drive::{closure#0}::{closure#0}
+  1892: giong_http::client::h2::drive::{closure#0}::{closure#1}
+  1897: giong_http::client::h2::drive::{closure#0}::{closure#2}
+  1898: giong_http::client::h2::drive::{closure#0}::{closure#3}
+  1965: giong_http::client::h2::drive::{closure#0}::{closure#4}
+client/h3.rs:
+  134: <giong_http::client::h3::Connection>::start::{closure#0}::{closure#0}
+  139: <giong_http::client::h3::Connection>::start::{closure#0}::{closure#1}
+  164: <giong_http::client::h3::Connection>::handshake::{closure#0}
+  202: <giong_http::client::h3::Connection>::send_streamed
+  206: <giong_http::client::h3::Connection>::send_streamed::{closure#0}
+  211: <giong_http::client::h3::Connection>::send_streamed::{closure#0}::{closure#0}
+  235: <giong_http::client::h3::Connection>::send_streamed::{closure#0}::{closure#1}
+  236: <giong_http::client::h3::Connection>::send_streamed::{closure#0}::{closure#1}::{closure#0}
+  279: <giong_http::client::h3::Connection>::open::{closure#0}::{closure#0}
+  348: <giong_http::client::h3::BodySource>::new
+  356: <giong_http::client::h3::BodySource>::unused
+  374: <giong_http::client::h3::Abandon>::now
+  398: giong_http::client::h3::pump::{closure#0}
+  406: giong_http::client::h3::pump::{closure#0}::{closure#0}
+  433: giong_http::client::h3::pump::{closure#0}::{closure#1}
+  438: giong_http::client::h3::pump::{closure#0}::{closure#2}
+  486: giong_http::client::h3::write_trailers
+  492: giong_http::client::h3::write_trailers::{closure#0}
+  532: giong_http::client::h3::settle
+  537: giong_http::client::h3::settle::{closure#0}
+  744: <giong_http::client::h3::Stream>::failed::{closure#0}
+  747: <giong_http::client::h3::Stream>::failed::{closure#1}
+  909: <giong_http::client::h3::Stream>::trailers
+  1005: <giong_http::client::h3::Stream>::was_early
+  1009: <giong_http::client::h3::Stream>::is_done
+  1111: giong_http::client::h3::server_stream::{closure#0}::{closure#0}
+  1202: giong_http::client::h3::control_stream::{closure#0}::{closure#0}
+client/h3_hostile.rs:
+  43: <giong_http::client::h3_hostile::Seeded as giong_http::client::h3_hostile::Source>::below
+  50: <giong_http::client::h3_hostile::Seeded as giong_http::client::h3_hostile::Source>::fork
+client/head.rs:
+  194: giong_http::client::head::checked_field::{closure#1}
+client/mod.rs:
+  325: <giong_http::client::Http3 as core::fmt::Debug>::fmt
+  371: <giong_http::client::ClientBuilder>::idle_timeout
+  378: <giong_http::client::ClientBuilder>::max_connections_per_host
+  385: <giong_http::client::ClientBuilder>::max_response_size
+  392: <giong_http::client::ClientBuilder>::max_head_size
+  399: <giong_http::client::ClientBuilder>::redirects
+  406: <giong_http::client::ClientBuilder>::user_agent
+  415: <giong_http::client::ClientBuilder>::tls
+  425: <giong_http::client::ClientBuilder>::http2
+  434: <giong_http::client::ClientBuilder>::http2_prior_knowledge
+  453: <giong_http::client::ClientBuilder>::http3
+  514: <giong_http::client::ClientBuilder>::qpack_table_size
+  526: <giong_http::client::ClientBuilder>::decompress
+  535: <giong_http::client::ClientBuilder>::proxy
+  661: <giong_http::client::Lease>::conn
+  668: <giong_http::client::Lease>::give_back
+  677: <giong_http::client::Lease as core::ops::drop::Drop>::drop
+  691: <giong_http::client::Opening as core::ops::drop::Drop>::drop
+  711: <giong_http::client::Client as core::default::Default>::default
+  718: <giong_http::client::Client>::new
+  733: <giong_http::client::Client>::post
+  738: <giong_http::client::Client>::put
+  743: <giong_http::client::Client>::patch
+  748: <giong_http::client::Client>::delete
+  753: <giong_http::client::Client>::head
+  772: <giong_http::client::Client>::request::{closure#0}
+  786: <giong_http::client::Client>::connections
+  839: <giong_http::client::Client>::preconnect
+  843: <giong_http::client::Client>::preconnect::{closure#0}::{closure#0}
+  939: <giong_http::client::Client>::ping_idle_http2
+  952: <giong_http::client::Client>::ping_idle_http2::{closure#0}::{closure#0}
+  955: <giong_http::client::Client>::ping_idle_http2::{closure#0}::{closure#0}::{closure#0}
+  958: <giong_http::client::Client>::ping_idle_http2::{closure#0}::{closure#1}
+  1036: <giong_http::client::Client>::tls
+  1044: <giong_http::client::Client>::tls::{closure#0}
+  1047: <giong_http::client::Client>::tls::{closure#0}::{closure#0}
+  1048: <giong_http::client::Client>::tls::{closure#0}::{closure#1}
+  1072: <giong_http::client::Client>::host
+  1100: <giong_http::client::Client>::sweep
+  1112: <giong_http::client::Client>::sweep::{closure#0}
+  1121: <giong_http::client::Client>::sweep::{closure#1}
+  1127: <giong_http::client::Client>::checkout
+  1132: <giong_http::client::Client>::checkout::{closure#0}
+  1182: <giong_http::client::Client>::start_h2
+  1186: <giong_http::client::Client>::start_h2::{closure#0}
+  1226: <giong_http::client::Client>::execute::{closure#0}::{closure#0}
+  1247: <giong_http::client::Client>::execute::{closure#0}::{closure#1}
+  1292: <giong_http::client::Client>::execute::{closure#0}::{closure#2}
+  1398: <giong_http::client::Client>::execute::{closure#0}::{closure#3}
+  1399: <giong_http::client::Client>::execute::{closure#0}::{closure#5}
+  1503: <giong_http::client::Client>::execute_h3::{closure#0}::{closure#0}
+  1521: <giong_http::client::Client>::execute_h3::{closure#0}::{closure#3}
+  1702: <giong_http::client::Client>::h3_open::{closure#0}::{closure#0}
+  1789: <giong_http::client::Client>::h3_alternative
+  1797: <giong_http::client::Client>::h3_alternative::{closure#0}
+  1909: <giong_http::client::Client>::run::{closure#0}::{closure#0}
+  1931: <giong_http::client::Client>::run::{closure#0}::{closure#1}
+  1936: <giong_http::client::Client>::run::{closure#0}::{closure#2}
+  1938: <giong_http::client::Client>::run::{closure#0}::{closure#2}::{closure#0}
+  2063: <giong_http::client::Body>::trailers
+  2107: <giong_http::client::Body>::read::{closure#0}::{closure#0}
+  2114: <giong_http::client::Body>::is_done
+  2151: <giong_http::client::Pending>::new::{closure#0}
+  2171: <giong_http::client::Pending>::url
+  2186: <giong_http::client::Pending>::conn
+  2187: <giong_http::client::Pending>::conn::{closure#0}
+  2191: <giong_http::client::Pending>::finished
+  2201: <giong_http::client::Pending>::close
+  2214: <giong_http::client::Pending>::header
+  2216: <giong_http::client::Pending>::header::{closure#0}
+  2223: <giong_http::client::Pending>::read_whole::{closure#0}::{closure#0}
+  2254: <giong_http::client::Pending>::read_whole::{closure#0}::{closure#3}
+  2276: <giong_http::client::Pending>::read_whole::{closure#0}::{closure#4}
+  2281: <giong_http::client::Pending>::read_whole::{closure#0}::{closure#5}
+  2309: giong_http::client::header_in::{closure#1}
+  2312: giong_http::client::decode_error
+  2325: giong_http::client::not_sent_again
+  2359: giong_http::client::h2_fields::{closure#1}
+  2396: giong_http::client::h2_error
+  2428: <giong_http::client::Client as core::fmt::Debug>::fmt
+  2529: giong_http::client::encode_request
+  2545: giong_http::client::encode_request::{closure#0}
+  2555: giong_http::client::encode_request::{closure#1}
+  2625: <giong_http::client::RequestBuilder>::header::<_>
+  2634: <giong_http::client::RequestBuilder>::header::<_>::{closure#0}
+  2687: <giong_http::client::RequestBuilder>::body::<_>
+  2749: <giong_http::client::RequestBuilder>::streamed_body
+  2764: <giong_http::client::RequestBuilder>::json::<_>
+  2768: <giong_http::client::RequestBuilder>::json::<_>::{closure#0}
+  2778: <giong_http::client::RequestBuilder>::timeout
+  2838: <giong_http::client::RequestBuilder>::send_streaming
+  2898: <giong_http::client::RequestBody>::send::<_>::{closure#0}
+  2899: <giong_http::client::RequestBody>::send::<_>::{closure#0}::{closure#0}
+  2909: <giong_http::client::RequestBody>::send_trailers
+  2912: <giong_http::client::RequestBody>::send_trailers::{closure#0}
+  2919: <giong_http::client::RequestBody>::abort
+  2924: <giong_http::client::RequestBody>::is_closed
+  2930: <giong_http::client::RequestBody as core::fmt::Debug>::fmt
+  2937: giong_http::client::body_closed
+  2947: giong_http::client::timed_out
+  2959: <giong_http::client::RequestBuilder as core::fmt::Debug>::fmt
+  2996: <giong_http::client::Response>::is_success
+  3003: <giong_http::client::Response>::error_for_status
+  3045: <giong_http::client::Response>::text
+  3046: <giong_http::client::Response>::text::{closure#0}
+  3058: <giong_http::client::Response>::into_body
+  3063: <giong_http::client::Response>::url
+  3069: <giong_http::client::Response as core::fmt::Debug>::fmt
+  3119: <giong_http::client::StreamingResponse>::pending
+  3124: <giong_http::client::StreamingResponse>::status
+  3129: <giong_http::client::StreamingResponse>::version
+  3134: <giong_http::client::StreamingResponse>::is_success
+  3141: <giong_http::client::StreamingResponse>::error_for_status
+  3160: <giong_http::client::StreamingResponse>::header
+  3165: <giong_http::client::StreamingResponse>::headers
+  3168: <giong_http::client::StreamingResponse>::headers::{closure#0}
+  3175: <giong_http::client::StreamingResponse>::url
+  3190: <giong_http::client::StreamingResponse>::trailers
+  3204: <giong_http::client::StreamingResponse>::chunk
+  3248: giong_http::client::close
+  3255: giong_http::client::next_piece
+  3256: giong_http::client::next_piece::{closure#0}::{closure#0}
+  3273: giong_http::client::next_piece::{closure#0}::{closure#1}
+  3278: giong_http::client::next_piece::{closure#0}::{closure#2}
+  3290: <giong_http::client::StreamingResponse as core::fmt::Debug>::fmt
+client/pool.rs:
+  80: <giong_http::client::pool::HostPool>::counts
+  81: <giong_http::client::pool::HostPool>::counts::{closure#0}
+  87: <giong_http::client::pool::HostPool>::expects_h2
+  92: <giong_http::client::pool::HostPool>::next_waiter
+  103: giong_http::client::pool::grant
+  117: giong_http::client::pool::acquire
+  124: giong_http::client::pool::acquire::{closure#0}
+  157: giong_http::client::pool::acquire::{closure#0}::{closure#0}
+  178: giong_http::client::pool::put_back
+  186: giong_http::client::pool::put_back::{closure#0}
+  195: giong_http::client::pool::sweep
+  198: giong_http::client::pool::sweep::{closure#0}
+  211: giong_http::client::pool::free
+  224: giong_http::client::pool::h2_with_room
+  227: giong_http::client::pool::h2_with_room::{closure#0}
+  228: giong_http::client::pool::h2_with_room::{closure#1}
+  229: giong_http::client::pool::h2_with_room::{closure#2}
+  234: giong_http::client::pool::has_usable_h2
+  235: giong_http::client::pool::has_usable_h2::{closure#0}
+  240: giong_http::client::pool::idle_h2
+  244: giong_http::client::pool::idle_h2::{closure#0}
+  245: giong_http::client::pool::idle_h2::{closure#1}
+  250: giong_http::client::pool::next_h2_id
+  258: giong_http::client::pool::add_h2
+  269: giong_http::client::pool::opened_h1
+  279: giong_http::client::pool::retry_all
+  292: giong_http::client::pool::h2_stream_closed
+  294: giong_http::client::pool::h2_stream_closed::{closure#0}
+  305: giong_http::client::pool::h2_closed
+  308: giong_http::client::pool::h2_closed::{closure#0}
+  324: <giong_http::client::pool::InLine as core::ops::drop::Drop>::drop
+  335: <giong_http::client::pool::InLine as core::ops::drop::Drop>::drop::{closure#0}
+  345: giong_http::client::pool::idle_for
+client/proxy.rs:
+  56: <giong_http::client::proxy::Server as core::fmt::Debug>::fmt
+  66: <giong_http::client::proxy::Server as core::fmt::Display>::fmt
+  87: <giong_http::client::proxy::Route>::absolute_form
+  88: <giong_http::client::proxy::Route>::absolute_form::{closure#0}
+  109: <giong_http::client::proxy::Proxy>::all
+  121: <giong_http::client::proxy::Proxy>::http
+  130: <giong_http::client::proxy::Proxy>::https
+  145: <giong_http::client::proxy::Proxy>::no_proxy
+  168: <giong_http::client::proxy::Proxy>::from_env
+  169: <giong_http::client::proxy::Proxy>::from_env::{closure#0}
+  174: <giong_http::client::proxy::Proxy>::route
+  186: <giong_http::client::proxy::Proxy>::merge
+  196: <giong_http::client::proxy::Proxy>::bypass
+  198: <giong_http::client::proxy::Proxy>::bypass::{closure#0}
+  208: <giong_http::client::proxy::Proxy>::bypass::{closure#0}::{closure#0}
+  214: <giong_http::client::proxy::Proxy as core::fmt::Debug>::fmt
+  224: giong_http::client::proxy::from_lookup::<<giong_http::client::proxy::Proxy>::from_env::{closure#0}>
+  225: giong_http::client::proxy::from_lookup::<<giong_http::client::proxy::Proxy>::from_env::{closure#0}>::{closure#0}
+  230: giong_http::client::proxy::from_lookup::<<giong_http::client::proxy::Proxy>::from_env::{closure#0}>::{closure#0}::{closure#0}
+  236: giong_http::client::proxy::from_lookup::<<giong_http::client::proxy::Proxy>::from_env::{closure#0}>::{closure#1}
+  239: giong_http::client::proxy::from_lookup::<<giong_http::client::proxy::Proxy>::from_env::{closure#0}>::{closure#1}::{closure#0}
+  245: giong_http::client::proxy::from_lookup::<<giong_http::client::proxy::Proxy>::from_env::{closure#0}>::{closure#2}
+  256: giong_http::client::proxy::from_lookup::<<giong_http::client::proxy::Proxy>::from_env::{closure#0}>::{closure#3}
+  264: giong_http::client::proxy::message
+  272: giong_http::client::proxy::parse_server
+  273: giong_http::client::proxy::parse_server::{closure#0}
+  307: giong_http::client::proxy::parse_server::{closure#1}
+  312: giong_http::client::proxy::parse_server::{closure#2}
+  314: giong_http::client::proxy::parse_server::{closure#3}
+  332: giong_http::client::proxy::redact
+  333: giong_http::client::proxy::redact::{closure#0}
+  336: giong_http::client::proxy::redact::{closure#1}
+  347: giong_http::client::proxy::parse_rule
+  348: giong_http::client::proxy::parse_rule::{closure#0}
+  356: giong_http::client::proxy::parse_rule::{closure#1}
+  359: giong_http::client::proxy::parse_rule::{closure#3}
+  370: giong_http::client::proxy::parse_rule::{closure#4}
+  371: giong_http::client::proxy::parse_rule::{closure#5}
+  373: giong_http::client::proxy::parse_rule::{closure#6}
+  384: giong_http::client::proxy::parse_rule::{closure#7}
+  395: giong_http::client::proxy::parse_rule::{closure#8}
+  401: giong_http::client::proxy::parse_rule::{closure#9}
+  410: giong_http::client::proxy::in_net
+  424: giong_http::client::proxy::percent_decode
+  432: giong_http::client::proxy::percent_decode::{closure#0}
+  445: giong_http::client::proxy::base64
+client/url.rs:
+  175: <alloc::vec::Vec<u8> as giong_http::client::url::Text>::put
+  202: <giong_http::client::url::Origin as core::fmt::Display>::fmt
+h2/hpack/mod.rs:
+  120: <giong_http::h2::hpack::Known>::new
+  137: giong_http::h2::hpack::const_eq
+  163: <giong_http::h2::hpack::Error as core::fmt::Display>::fmt
+  246: <giong_http::h2::hpack::Table>::heap_bytes
+  248: <giong_http::h2::hpack::Table>::heap_bytes::{closure#0}
+  529: <giong_http::h2::hpack::Decoder>::heap_bytes
+  670: <giong_http::h2::hpack::Encoder>::heap_bytes
+h2/request.rs:
+  319: <giong_http::h2::request::Builder>::finish::{closure#0}
+  426: <giong_http::h2::request::TrailerBlock>::new
+h2/server.rs:
+  293: <giong_http::h2::server::Send>::short
+  575: <giong_http::h2::server::Session>::starts_waiting
+  620: <giong_http::h2::server::Session>::handler_panicked
+  633: <giong_http::h2::server::Session>::finished
+  637: <giong_http::h2::server::Session>::failed
+  658: <giong_http::h2::server::Session>::open_streams
+  1032: <giong_http::h2::server::Session>::check_block_size
+  1566: <giong_http::h2::server::Session>::refuse
+  2047: <giong_http::h2::server::Session>::fill::{closure#0}
+  2196: <giong_http::h2::server::Session>::on_timer::{closure#0}
+  2230: <giong_http::h2::server::Session>::on_timer::{closure#3}
+  2256: <giong_http::h2::server::Session>::heap_bytes
+  2307: giong_http::h2::server::poll_file
+  2319: giong_http::h2::server::poll_file::{closure#0}
+  2324: giong_http::h2::server::poll_file::{closure#0}::{closure#0}
+  2401: <giong_http::h2::server::Traces>::is_some
+  2406: <giong_http::h2::server::Traces>::with::<(), giong_http::h2::server::poll_traced<core::result::Result<core::task::poll::Poll<giong_http::response::Response>, ()>, giong_http::h2::server::poll_handler<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>::{closure#1}>::{closure#0}>
+  2411: <giong_http::h2::server::Traces>::with::<(), giong_http::h2::server::poll_traced<core::result::Result<core::task::poll::Poll<giong_http::response::Response>, ()>, giong_http::h2::server::poll_handler<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>::{closure#1}>::{closure#0}>::{closure#0}
+  2424: <giong_http::h2::server::Traces>::take
+  2425: <giong_http::h2::server::Traces>::take::{closure#0}
+  2437: <giong_http::h2::server::Traces>::clear::{closure#0}
+  2467: giong_http::h2::server::poll_traced::<core::result::Result<core::task::poll::Poll<giong_http::response::Response>, ()>, giong_http::h2::server::poll_handler<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>::{closure#1}>
+  2471: giong_http::h2::server::poll_traced::<core::result::Result<core::task::poll::Poll<giong_http::response::Response>, ()>, giong_http::h2::server::poll_handler<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>::{closure#1}>::{closure#0}
+  2481: giong_http::h2::server::start_trace
+  2488: giong_http::h2::server::start_trace::{closure#0}
+  2504: giong_http::h2::server::start_trace::{closure#1}
+  2515: giong_http::h2::server::drop_trace
+  2522: giong_http::h2::server::trace_answered
+  2558: giong_http::h2::server::poll_handler::<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>::{closure#1}::{closure#0}
+  2621: giong_http::h2::server::serve::<giong_http::invariants::h2_connection::Memory, giong_http::invariants::h2_connection::Fuzzed>::{closure#0}::{closure#0}
+  2633: giong_http::h2::server::serve::<giong_http::invariants::h2_connection::Memory, giong_http::invariants::h2_connection::Fuzzed>::{closure#0}::{closure#1}
+  2854: giong_http::h2::server::serve::<giong_http::invariants::h2_connection::Memory, giong_http::invariants::h2_connection::Fuzzed>::{closure#0}::{closure#6}
+  2859: giong_http::h2::server::serve::<giong_http::invariants::h2_connection::Memory, giong_http::invariants::h2_connection::Fuzzed>::{closure#0}::{closure#7}
+  2887: giong_http::h2::server::rest_at::<_>::{closure#0}
+h2/wake.rs:
+  26: <giong_http::h2::wake::Ready>::lock::{closure#0}
+h3/qpack.rs:
+  508: <giong_http::h3::qpack::Table>::inserted
+  708: <giong_http::h3::qpack::Table>::increment
+  720: <giong_http::h3::qpack::Table>::acknowledge
+  731: giong_http::h3::qpack::cancel_stream
+h3/qpack_conn.rs:
+  44: giong_http::h3::qpack_conn::failed
+  50: <giong_http::h3::qpack_conn::Decoder>::new
+  62: <giong_http::h3::qpack_conn::Decoder>::unread
+  72: <giong_http::h3::qpack_conn::Decoder>::said
+  81: <giong_http::h3::qpack_conn::Decoder>::encoder_stream
+  104: <giong_http::h3::qpack_conn::Decoder>::decode::<giong_http::h3::server::read_head::{closure#0}::{closure#0}>
+  109: <giong_http::h3::qpack_conn::Decoder>::decode::<giong_http::h3::server::read_head::{closure#0}::{closure#0}>::{closure#0}
+  124: <giong_http::h3::qpack_conn::Decoder>::decode::<giong_http::h3::server::read_head::{closure#0}::{closure#0}>::{closure#0}::{closure#0}
+  129: <giong_http::h3::qpack_conn::Decoder>::decode::<giong_http::h3::server::read_head::{closure#0}::{closure#0}>::{closure#0}::{closure#0}::{closure#0}
+  155: <giong_http::h3::qpack_conn::Decoder>::cancel
+  164: <giong_http::h3::qpack_conn::Decoder>::end
+  175: <giong_http::h3::qpack_conn::Decoder>::write::{closure#0}
+  179: <giong_http::h3::qpack_conn::Decoder>::write::{closure#0}::{closure#0}
+  224: <giong_http::h3::qpack_conn::Waiting as core::ops::drop::Drop>::drop
+h3/server.rs:
+  144: <giong_http::h3::server::Conn>::update_priority
+  147: <giong_http::h3::server::Conn>::update_priority::{closure#0}
+  163: <giong_http::h3::server::Conn>::prioritize::{closure#0}
+  193: <giong_http::h3::server::Conn>::handlers_wait::{closure#0}
+  207: <giong_http::h3::server::Conn>::leave
+  210: <giong_http::h3::server::Conn>::leave::{closure#0}
+  237: <giong_http::h3::server::Held>::new
+  292: <giong_http::h3::server::Reader>::new
+  433: giong_http::h3::server::race::<core::future::poll_fn::PollFn<giong_http::h3::server::serve<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#4}>, <giong_quic[95c178652262026]::Connection>::accept_bi::{closure#0}>::{closure#0}
+  435: giong_http::h3::server::race::<core::future::poll_fn::PollFn<giong_http::h3::server::serve<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#4}>, <giong_quic[95c178652262026]::Connection>::accept_bi::{closure#0}>::{closure#0}::{closure#0}
+  461: giong_http::h3::server::serve::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#0}
+  466: giong_http::h3::server::serve::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#1}
+  468: giong_http::h3::server::serve::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#1}::{closure#0}
+  552: giong_http::h3::server::serve::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#4}
+  581: giong_http::h3::server::goaway::{closure#0}
+  640: giong_http::h3::server::peer_stream::{closure#0}::{closure#1}
+  664: giong_http::h3::server::closed_critical
+  722: giong_http::h3::server::control_stream::{closure#0}::{closure#0}
+  729: giong_http::h3::server::control_stream::{closure#0}::{closure#1}
+  749: giong_http::h3::server::control_stream::{closure#0}::{closure#2}
+  769: giong_http::h3::server::control_stream::{closure#0}::{closure#3}
+  864: giong_http::h3::server::body_piece
+  990: <giong_http::h3::server::EndQpack as core::ops::drop::Drop>::drop
+  1025: <giong_http::h3::server::Call<<giong_http::invariants::h3_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>>::poll::{closure#0}
+  1197: giong_http::h3::server::exchange::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#5}::{closure#0}
+  1255: giong_http::h3::server::exchange::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#5}::{closure#3}
+  1444: giong_http::h3::server::write_trailers
+heap.rs:
+  38: <giong_http::heap::Cache as core::ops::drop::Drop>::drop
+  92: giong_http::heap::allocate::{closure#0}
+invariants.rs:
+  88: giong_http::invariants::check_head::{closure#1}
+memory.rs:
+  98: giong_http::memory::cgroup_in::{closure#1}
+  134: giong_http::memory::auto_reserve::{closure#0}::{closure#0}
+park.rs:
+  65: <giong[e9bdca415726368]::net::TcpStream as giong_http::park::Parkable>::parked
+  148: <giong_http::park::Inner<giong[e9bdca415726368]::net::TcpStream> as core::default::Default>::default
+  193: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::start
+  208: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::start::{closure#0}
+  210: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::start::{closure#0}::{closure#0}
+  220: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::reserve
+  243: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::unreserve
+  250: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::park
+  279: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::park::{closure#0}
+  293: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::millis
+  306: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::release_at
+  332: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::release
+  340: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::woken
+  349: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::wake_sweeper
+  357: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::take
+  360: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::take::{closure#0}
+  372: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::expire
+  374: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::expire::{closure#0}
+  415: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::clear
+  421: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream>>::clear::{closure#0}
+  428: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as giong_http::park::AnyParking>::reserve
+  432: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as giong_http::park::AnyParking>::unreserve
+  436: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as giong_http::park::AnyParking>::wake_sweeper
+  440: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as giong_http::park::AnyParking>::into_any
+  446: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as giong_http::park::WakeEntry>::generation
+  448: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as giong_http::park::WakeEntry>::generation::{closure#0}
+  451: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as giong_http::park::WakeEntry>::woken
+  457: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as core::ops::drop::Drop>::drop
+  459: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as core::ops::drop::Drop>::drop::{closure#0}
+  461: <giong_http::park::Parking<giong[e9bdca415726368]::net::TcpStream> as core::ops::drop::Drop>::drop::{closure#0}::{closure#0}
+  470: giong_http::park::unused_id
+  471: giong_http::park::unused_id::{closure#0}
+  473: giong_http::park::unused_id::{closure#0}::{closure#0}
+  476: giong_http::park::unused_id::{closure#0}::{closure#1}
+  483: giong_http::park::free::<giong[e9bdca415726368]::net::TcpStream>
+  493: giong_http::park::sweep::<giong[e9bdca415726368]::net::TcpStream>
+  498: <giong_http::park::sweep::Clear<giong[e9bdca415726368]::net::TcpStream> as core::ops::drop::Drop>::drop
+  507: giong_http::park::sweep::<giong[e9bdca415726368]::net::TcpStream>::{closure#0}
+  510: giong_http::park::sweep::<giong[e9bdca415726368]::net::TcpStream>::{closure#0}::{closure#0}
+  527: giong_http::park::sweep::<giong[e9bdca415726368]::net::TcpStream>::{closure#0}::{closure#0}::{closure#0}
+  552: giong_http::park::sweep::<giong[e9bdca415726368]::net::TcpStream>::{closure#0}::{closure#0}::{closure#1}
+  573: giong_http::park::after
+  579: giong_http::park::far_future
+  591: giong_http::park::entry_waker
+  600: giong_http::park::clone_raw
+  604: giong_http::park::drop_raw
+  606: giong_http::park::wake_raw
+  612: giong_http::park::wake_raw::{closure#0}
+  616: giong_http::park::wake_raw::{closure#0}::{closure#0}
+  617: giong_http::park::wake_raw::{closure#0}::{closure#1}
+priority.rs:
+  15: giong_http::priority::urgency
+  17: giong_http::priority::urgency::{closure#0}
+  19: giong_http::priority::urgency::{closure#1}
+  32: giong_http::priority::update
+  40: giong_http::priority::quic_priority
+request.rs:
+  40: <giong_http::request::Version>::as_str
+  51: <giong_http::request::Version as core::fmt::Display>::fmt
+  103: <giong_http::request::Request>::from_bytes
+  135: <giong_http::request::Request>::with_peer_addr
+  201: <giong_http::request::Request>::query
+  205: <giong_http::request::Request>::query::{closure#0}
+  206: <giong_http::request::Request>::query::{closure#1}
+  244: <giong_http::request::Request>::peer_addr
+  259: <giong_http::request::Request>::is_early_data
+  286: <giong_http::request::Request as core::fmt::Debug>::fmt
+response.rs:
+  45: <giong_http::response::FileBody>::file
+  50: <giong_http::response::FileBody>::offset
+  55: <giong_http::response::FileBody>::len
+  60: <giong_http::response::FileBody>::is_empty
+  135: <giong_http::response::Body>::file::<_>
+  145: <giong_http::response::Body>::file_range::<_>
+  206: <giong_http::response::Body as core::convert::From<&[u8]>>::from
+  212: <giong_http::response::Body as core::convert::From<alloc::string::String>>::from
+  245: giong_http::response::invalid
+  255: <giong_http::response::Extensions as core::fmt::Debug>::fmt
+  292: <giong_http::response::Response>::try_new
+  324: <giong_http::response::Response>::json::<_>
+  344: <giong_http::response::Response>::header::<&str>
+  383: <giong_http::response::Response>::try_header::<_>
+  398: <giong_http::response::Response>::try_header::<_>::{closure#0}
+  417: <giong_http::response::Response>::push_header
+  419: <giong_http::response::Response>::push_header::{closure#0}
+  443: <giong_http::response::Response>::headers_mut
+  468: <giong_http::response::Response>::headers
+  473: <giong_http::response::Response>::headers::{closure#0}
+  497: <giong_http::response::Response>::get_header
+  499: <giong_http::response::Response>::get_header::{closure#0}
+  504: <giong_http::response::Response>::remove_header
+  524: <giong_http::response::Response>::body_bytes
+  531: <giong_http::response::Response>::is_streaming
+  537: <giong_http::response::Response>::body_is_file
+  551: <giong_http::response::Response>::with_extension::<_>
+  553: <giong_http::response::Response>::with_extension::<_>::{closure#0}
+  562: <giong_http::response::Response>::extension::<_>
+  563: <giong_http::response::Response>::extension::<_>::{closure#0}
+  654: giong_http::response::reason_phrase
+server.rs:
+  93: giong_http::server::handed_back
+  104: giong_http::server::clear_handed_back
+  139: giong_http::server::poll_traced::<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>
+  145: giong_http::server::poll_traced::<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>::{closure#0}::{closure#0}
+  146: giong_http::server::poll_traced::<<giong_http::invariants::h2_connection::Fuzzed as giong_http::server::Handler>::call::{closure#0}>::{closure#1}
+  158: giong_http::server::panicked
+  232: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::idle
+  244: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all_with_body
+  249: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all_with_body::{closure#0}
+  268: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all_with_file
+  275: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all_with_file::{closure#0}
+  280: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all_with_file::{closure#0}::{closure#0}
+  301: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::recv_into
+  302: <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::recv_into::{closure#0}
+  324: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::recv
+  328: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::write_all
+  332: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::recv_into
+  336: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::write_all_with_body
+  342: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::write_all_with_file
+  348: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::write_all_with_file::{closure#0}
+  356: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::close_write
+  360: <giong[e9bdca415726368]::net::TcpStream as giong_http::server::Transport>::peer_addr
+  368: <giong[e9bdca415726368]::net::unix::UnixStream as giong_http::server::Transport>::recv
+  372: <giong[e9bdca415726368]::net::unix::UnixStream as giong_http::server::Transport>::write_all
+  376: <giong[e9bdca415726368]::net::unix::UnixStream as giong_http::server::Transport>::recv_into
+  380: <giong[e9bdca415726368]::net::unix::UnixStream as giong_http::server::Transport>::write_all_with_body
+  386: <giong[e9bdca415726368]::net::unix::UnixStream as giong_http::server::Transport>::close_write
+  484: <_ as giong_http::server::Handler>::stream_body
+  494: <alloc::rcs::rc::Rc<_> as giong_http::server::Handler>::call
+  498: <alloc::rcs::rc::Rc<_> as giong_http::server::Handler>::stream_body
+  508: <_ as giong_http::server::Handler>::call
+  592: <giong_http::server::BufferedLimit>::bytes
+  599: <giong_http::server::BufferedLimit as core::fmt::Debug>::fmt
+  653: <giong_http::server::Server as core::default::Default>::default
+  716: <giong_http::server::Server>::park_idle_after
+  793: <giong_http::server::Server>::max_buffered_request_bytes
+  822: <giong_http::server::Server>::min_body_rate
+  841: <giong_http::server::Server>::shutdown_linger
+  883: <giong_http::server::Server>::max_connections
+  925: <giong_http::server::Server>::max_connections_per_ip
+  960: <giong_http::server::Server>::first_request_timeout
+  1000: <giong_http::server::Server>::min_free_memory
+  1020: <giong_http::server::Server>::http2
+  1034: <giong_http::server::Server>::http2_prior_knowledge
+  1098: <giong_http::server::Server>::serve::<_>::{closure#0}
+  1115: <giong_http::server::Server>::serve::<_>::{closure#0}::{closure#0}
+  1116: <giong_http::server::Server>::serve::<_>::{closure#0}::{closure#1}
+  1118: <giong_http::server::Server>::serve::<_>::{closure#0}::{closure#1}::{closure#0}
+  1130: <giong_http::server::Server>::serve::<_>::{closure#0}::{closure#2}
+  1159: <giong_http::server::Server>::serve_unix::<_>::{closure#0}
+  1163: <giong_http::server::Server>::serve_unix::<_>::{closure#0}::{closure#0}
+  1168: <giong_http::server::Server>::serve_unix::<_>::{closure#0}::{closure#2}
+  1317: <giong_http::server::Server>::qpack_table_size
+  1375: <giong_http::server::Server>::serve_h3::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#0}::{closure#0}::{closure#0}
+  1393: <giong_http::server::Server>::serve_h3::<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#4}
+  1442: <giong_http::server::Server>::accept_loop::<giong_quic[95c178652262026]::Connection, <giong_http::server::Server>::serve_h3<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#0}::{closure#0}, giong[e9bdca415726368]::net::TcpStream, <giong_http::server::Server>::serve_h3<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#0}, <giong_http::server::Server>::serve_h3<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#1}, <giong_http::server::Server>::serve_h3<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#2}, <giong_http::server::Server>::serve_h3<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#3}, <giong_http::server::Server>::serve_h3<giong_http::invariants::h3_connection::Fuzzed>::{closure#0}::{closure#4}>::{closure#0}::{closure#1}
+  1572: giong_http::server::ip_key
+  1613: <giong_http::server::Slots>::new::{closure#0}
+  1626: <giong_http::server::Slots>::address_full
+  1632: <giong_http::server::Slots>::address_full::{closure#0}
+  1667: <giong_http::server::Slots>::evict_one
+  1679: <giong_http::server::Slots>::evict_one::{closure#0}
+  1777: <giong_http::server::Slot>::stay_idle
+  1791: <giong_http::server::Slot>::set_idle
+  1822: <giong_http::server::Slots as core::ops::drop::Drop>::drop
+  1834: <giong_http::server::Slot>::parking
+  1841: <giong_http::server::Slot>::allow_idle
+  1915: giong_http::server::has_input
+  1932: giong_http::server::fd_of::<_>
+  2062: giong_http::server::refuse::<_>
+  2063: giong_http::server::refuse::<_>::{closure#0}
+  2073: giong_http::server::refuse::<_>::{closure#1}
+  2076: <giong_http::server::refuse::{closure#1}::Done as core::ops::drop::Drop>::drop
+  2077: <giong_http::server::refuse::{closure#1}::Done as core::ops::drop::Drop>::drop::{closure#0}
+  2081: giong_http::server::refuse::<_>::{closure#1}::{closure#0}
+  2102: giong_http::server::note_refused_connection
+  2103: giong_http::server::note_refused_connection::{closure#0}
+  2106: giong_http::server::note_refused_connection::{closure#0}::{closure#0}
+  2123: giong_http::server::note_refused_address
+  2124: giong_http::server::note_refused_address::{closure#0}
+  2127: giong_http::server::note_refused_address::{closure#0}::{closure#0}
+  2133: giong_http::server::note_refused_address::{closure#0}::{closure#1}
+  2144: giong_http::server::tcp_peer_ip
+  2145: giong_http::server::tcp_peer_ip::{closure#0}
+  2162: giong_http::server::note_out_of_files
+  2163: giong_http::server::note_out_of_files::{closure#0}
+  2166: giong_http::server::note_out_of_files::{closure#0}::{closure#0}
+  2172: giong_http::server::note_out_of_files::{closure#0}::{closure#1}
+  2206: giong_http::server::serve_h2::<giong_http::invariants::h2_connection::Memory, giong_http::invariants::h2_connection::Fuzzed, <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::hand_over_to_h2<giong_http::invariants::h2_connection::Fuzzed>::{closure#0}>
+  2214: giong_http::server::serve_h2::<giong_http::invariants::h2_connection::Memory, giong_http::invariants::h2_connection::Fuzzed, <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::hand_over_to_h2<giong_http::invariants::h2_connection::Fuzzed>::{closure#0}>::{closure#0}
+  2264: giong_http::server::went_idle::<giong_http::invariants::h2_connection::Memory, <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::recv::{closure#0}>
+  2326: giong_http::server::busy
+  2355: giong_http::server::copy_file::<<giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all_with_file::{closure#0}::{closure#0}, <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all::{closure#0}>
+  2359: giong_http::server::copy_file::<<giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all_with_file::{closure#0}::{closure#0}, <giong_http::invariants::h2_connection::Memory as giong_http::server::Transport>::write_all::{closure#0}>::{closure#0}
+  2397: giong_http::server::into_head
+  2487: giong_http::server::new_traces
+  2489: giong_http::server::new_traces::{closure#0}
+  2508: giong_http::server::with_traces::<(), <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_written_slow::{closure#0}>
+  2510: giong_http::server::with_traces::<(), <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_written_slow::{closure#0}>::{closure#0}
+  2524: giong_http::server::free_traces
+  2526: giong_http::server::free_traces::{closure#0}
+  2591: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_arrival
+  2592: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_arrival::{closure#0}
+  2600: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_arrival::{closure#1}
+  2614: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_handler::{closure#0}
+  2622: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_back
+  2624: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_back::{closure#0}
+  2633: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_answered
+  2636: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_answered::{closure#0}
+  2655: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_written_slow
+  2657: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::trace_written_slow::{closure#0}
+  2688: <giong_http::server::Conn<_>>::revived
+  2700: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::park
+  2745: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::hand_over_to_h2::<giong_http::invariants::h2_connection::Fuzzed>
+  3105: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::pump_chunked::{closure#0}::{closure#0}
+  3414: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::recv_body_into
+  3425: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::recv_body_into::{closure#0}::{closure#0}
+  3780: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::flush::{closure#0}::{closure#0}
+  3790: <giong_http::server::Conn<giong_http::invariants::h2_connection::Memory>>::flush::{closure#0}::{closure#1}
+trailers.rs:
+  80: <giong_http::trailers::Trailers>::field::<_>
+  100: <giong_http::trailers::Trailers>::field::<_>::{closure#0}
+  118: <giong_http::trailers::Trailers>::get
+  121: <giong_http::trailers::Trailers>::get::{closure#0}
+  122: <giong_http::trailers::Trailers>::get::{closure#1}
+  126: <giong_http::trailers::Trailers>::get_str
+  127: <giong_http::trailers::Trailers>::get_str::{closure#0}
+  131: <giong_http::trailers::Trailers>::iter
+  132: <giong_http::trailers::Trailers>::iter::{closure#0}
+  136: <giong_http::trailers::Trailers>::len
+  168: <giong_http::trailers::Trailers>::write_lines
+  179: <giong_http::trailers::Trailers as core::fmt::Debug>::fmt
+  184: <giong_http::trailers::Trailers as core::fmt::Debug>::fmt::{closure#0}
+  190: giong_http::trailers::invalid

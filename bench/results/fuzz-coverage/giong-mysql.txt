@@ -1,0 +1,296 @@
+# giong-mysql: 6 targets: framing payload public_key rows session url 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+connect.rs                        787               675    14.23%          77                62    19.48%         694               594    14.41%           0                 0         -
+pool.rs                           576               576     0.00%          74                74     0.00%         550               550     0.00%           0                 0         -
+auth.rs                           398                47    88.19%          38                 4    89.47%         308                40    87.01%           0                 0         -
+text.rs                            37                 5    86.49%           4                 1    75.00%          30                 5    83.33%           0                 0         -
+client.rs                        1320               440    66.67%         136                49    63.97%        1199               423    64.72%           0                 0         -
+fuzzing.rs                        376                 7    98.14%          36                 0   100.00%         267                 7    97.38%           0                 0         -
+types.rs                          483               113    76.60%          61                13    78.69%         371                81    78.17%           0                 0         -
+protocol.rs                       408                81    80.15%          41                 5    87.80%         290                56    80.69%           0                 0         -
+error.rs                          172               115    33.14%          29                17    41.38%         168               105    37.50%           0                 0         -
+store.rs                           10                 0   100.00%           3                 0   100.00%          10                 0   100.00%           0                 0         -
+row.rs                            256                55    78.52%          38                15    60.53%         236                50    78.81%           0                 0         -
+config.rs                         520               260    50.00%          64                31    51.56%         468               233    50.21%           0                 0         -
+secret.rs                          38                 3    92.11%          10                 1    90.00%          34                 3    91.18%           0                 0         -
+session.rs                        191               125    34.55%          17                 8    52.94%         136                80    41.18%           0                 0         -
+tls.rs                              7                 7     0.00%           2                 2     0.00%           8                 8     0.00%           0                 0         -
+sql_hash.rs                        37                 0   100.00%           7                 0   100.00%          28                 0   100.00%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            5616              2509    55.32%         637               282    55.73%        4797              2235    53.41%           0                 0         -
+
+## Functions no target enters
+auth.rs:
+  13: giong_mysql::auth::caching_sha2
+  28: giong_mysql::auth::native
+  103: <giong_mysql::auth::RsaPublicKey>::from_pem::{closure#3}
+  164: <giong_mysql::auth::RsaPublicKey>::encrypt_oaep_sha1::{closure#0}
+client.rs:
+  216: giong_mysql::client::jittered
+  244: <giong_mysql::client::Turn>::take
+  253: <giong_mysql::client::Turn>::take::{closure#0}::{closure#0}
+  255: <giong_mysql::client::Turn>::take::{closure#0}::{closure#0}::{closure#0}
+  264: <giong_mysql::client::Turn>::take::{closure#0}::{closure#0}::{closure#1}
+  275: <giong_mysql::client::Turn>::wake_next
+  295: <giong_mysql::client::TurnWait as core::ops::drop::Drop>::drop
+  303: <giong_mysql::client::TurnWait as core::ops::drop::Drop>::drop::{closure#0}
+  314: <giong_mysql::client::TurnHeld as core::ops::drop::Drop>::drop
+  400: <giong_mysql::client::Wakers>::register::{closure#0}
+  550: <giong_mysql::client::Client>::connect
+  696: <giong_mysql::client::Client>::query_one
+  867: <giong_mysql::client::Client>::cancel_token
+  879: <giong_mysql::client::Client>::begin_lease
+  887: <giong_mysql::client::Client>::end_lease
+  892: <giong_mysql::client::Client>::end_lease::{closure#0}
+  896: <giong_mysql::client::Client>::server_version
+  902: <giong_mysql::client::Client>::connection_id
+  914: <giong_mysql::client::Client>::rest
+  925: <giong_mysql::client::Client>::waiting_for
+  929: <giong_mysql::client::Client>::waiting_for::{closure#0}
+  935: <giong_mysql::client::Client>::in_transaction
+  952: <giong_mysql::client::Client>::needs_reset
+  962: <giong_mysql::client::Client>::queue_reset
+  967: <giong_mysql::client::Client>::count_into
+  981: <giong_mysql::client::Client>::wake_when_idle
+  983: <giong_mysql::client::Client>::wake_when_idle::{closure#0}
+  1058: giong_mysql::client::encode_execute::{closure#0}
+  1083: <giong_mysql::client::Client as core::fmt::Debug>::fmt
+  1119: <giong_mysql::client::Conn>::queue_reset_slots::{closure#1}
+  1245: <giong_mysql::client::Conn>::is_cached
+  1255: <giong_mysql::client::Conn>::statement_at_limit
+  1259: <giong_mysql::client::Conn>::statement_at_limit::{closure#0}
+  1276: <giong_mysql::client::Conn>::statement_at_limit::{closure#0}::{closure#0}
+  1308: <giong_mysql::client::Conn>::close_unused
+  1313: <giong_mysql::client::Conn>::close_unused::{closure#0}
+  1567: <giong_mysql::client::Conn>::handle::{closure#2}
+  1648: <giong_mysql::client::Conn>::handle::{closure#3}
+  1882: <giong_mysql::client::Conn>::settle_cache::{closure#0}
+  2033: <giong_mysql::client::Transaction as core::fmt::Debug>::fmt
+  2081: <giong_mysql::client::Lease>::start_cancel
+  2096: <giong_mysql::client::Lease>::finish_cancel
+  2102: <giong_mysql::client::Lease>::end
+  2118: <giong_mysql::client::CancelToken>::cancel
+  2143: <giong_mysql::client::CancelToken as core::fmt::Debug>::fmt
+config.rs:
+  49: <giong_mysql::config::Tls>::verify_ca
+  79: <giong_mysql::config::Password as core::ops::deref::Deref>::deref
+  149: <giong_mysql::config::Config as core::default::Default>::default
+  164: <giong_mysql::config::Config>::describe
+  211: <giong_mysql::config::Config>::host::{closure#0}
+  219: <giong_mysql::config::Config>::port
+  234: <giong_mysql::config::Config>::password
+  253: <giong_mysql::config::Config>::database
+  260: <giong_mysql::config::Config>::application_name
+  285: <giong_mysql::config::Config>::session_variable
+  292: <giong_mysql::config::Config>::tls
+  301: <giong_mysql::config::Config>::server_public_key
+  308: <giong_mysql::config::Config>::connect_timeout
+  335: <giong_mysql::config::Config>::statement_timeout
+  410: <giong_mysql::config::Config>::target
+  419: <giong_mysql::config::Config>::is_local
+  424: <giong_mysql::config::Config>::is_local::{closure#0}
+  428: <giong_mysql::config::Config>::is_local::{closure#0}::{closure#0}
+  436: <giong_mysql::config::Config>::tls_connector
+  444: <giong_mysql::config::Config>::tls_connector::{closure#0}
+  472: <giong_mysql::config::Config>::session_sql
+  491: <giong_mysql::config::Config>::session_sql::{closure#0}
+  553: <giong_mysql::config::Config as core::str::traits::FromStr>::from_str
+  563: giong_mysql::config::one_expression
+  758: giong_mysql::config::parse::{closure#6}
+  786: giong_mysql::config::parse::{closure#9}
+  796: giong_mysql::config::parse::{closure#9}::{closure#0}
+  802: giong_mysql::config::parse::{closure#10}::{closure#0}
+  811: giong_mysql::config::parse::{closure#10}::{closure#1}
+  814: giong_mysql::config::parse::{closure#10}::{closure#2}
+connect.rs:
+  33: <giong_mysql::connect::Server>::from_version
+  41: <giong_mysql::connect::Server>::from_version::{closure#0}
+  42: <giong_mysql::connect::Server>::from_version::{closure#1}
+  63: <giong_mysql::connect::Server>::handshake_collation
+  74: <giong_mysql::connect::Server>::facts_sql
+  139: <giong_mysql::connect::Stream>::recv::{closure#0}::{closure#0}
+  199: <giong_mysql::connect::Stream>::idle
+  207: <giong_mysql::connect::Stream>::is_secure
+  241: <giong_mysql::connect::Tail as giong::buf::IoBuf>::as_ptr
+  244: <giong_mysql::connect::Tail as giong::buf::IoBuf>::len
+  253: <giong_mysql::connect::Tail as giong::buf::IoBufMut>::as_mut_ptr
+  257: <giong_mysql::connect::Tail as giong::buf::IoBufMut>::capacity
+  260: <giong_mysql::connect::Tail as giong::buf::IoBufMut>::set_init
+  309: <giong_mysql::connect::ReadBuf>::lend
+  323: <giong_mysql::connect::ReadBuf>::filled
+  351: <giong_mysql::connect::ReadBuf>::is_empty
+  469: giong_mysql::connect::connect_error::<_>
+  479: giong_mysql::connect::tune
+  504: <giong_mysql::connect::Setup>::read
+  524: <giong_mysql::connect::Setup>::read::{closure#0}::{closure#0}
+  536: <giong_mysql::connect::Setup>::check_seq
+  549: <giong_mysql::connect::Setup>::text_row
+  598: <giong_mysql::connect::Setup>::text_row::{closure#0}::{closure#0}
+  602: <giong_mysql::connect::Setup>::send::<_>::{closure#0}
+  608: <giong_mysql::connect::Setup>::write
+  610: <giong_mysql::connect::Setup>::write::{closure#0}::{closure#0}
+  615: <giong_mysql::connect::Setup>::send_secret
+  617: <giong_mysql::connect::Setup>::send_secret::{closure#0}::{closure#0}
+  620: <giong_mysql::connect::Setup>::send_secret::{closure#0}::{closure#1}
+  627: giong_mysql::connect::startup_error
+  652: giong_mysql::connect::open
+  655: giong_mysql::connect::open::{closure#0}
+  658: giong_mysql::connect::open::{closure#0}::{closure#0}
+  671: giong_mysql::connect::open::{closure#0}::{closure#1}
+  672: giong_mysql::connect::open::{closure#0}::{closure#2}
+  674: giong_mysql::connect::open::{closure#0}::{closure#3}
+  675: giong_mysql::connect::open::{closure#0}::{closure#4}
+  742: giong_mysql::connect::open::{closure#0}::{closure#5}
+  750: giong_mysql::connect::nul_terminated
+  757: giong_mysql::connect::first_response
+  799: giong_mysql::connect::authenticate
+  805: giong_mysql::connect::authenticate::{closure#0}
+  806: giong_mysql::connect::authenticate::{closure#0}::{closure#0}
+  887: giong_mysql::connect::authenticate::{closure#0}::{closure#1}
+  910: giong_mysql::connect::authenticate::{closure#0}::{closure#2}
+  913: giong_mysql::connect::authenticate::{closure#0}::{closure#3}
+  932: giong_mysql::connect::authenticate::{closure#0}::{closure#4}
+  953: giong_mysql::connect::startup
+  986: giong_mysql::connect::startup::{closure#0}::{closure#0}
+  990: giong_mysql::connect::startup::{closure#0}::{closure#1}
+  1018: giong_mysql::connect::connect
+  1041: giong_mysql::connect::kill_query
+  1042: giong_mysql::connect::kill_query::{closure#0}::{closure#0}
+  1093: giong_mysql::connect::kill_query::{closure#0}::{closure#1}
+error.rs:
+  76: <giong_mysql::error::ErrorKind>::giong_code
+  103: <giong_mysql::error::Error>::io::<&str>
+  121: <giong_mysql::error::Error>::with_db::<alloc::string::String>
+  169: <giong_mysql::error::Error>::context::{closure#0}
+  174: <giong_mysql::error::Error>::kind
+  181: <giong_mysql::error::Error>::giong_code
+  187: <giong_mysql::error::Error>::db
+  211: <giong_mysql::error::Error>::is_transient
+  232: <giong_mysql::error::Error>::what
+  249: <giong_mysql::error::Error as core::fmt::Display>::fmt
+  258: <giong_mysql::error::Error as core::fmt::Debug>::fmt
+  267: <giong_mysql::error::Error as core::error::Error>::source
+  270: <giong_mysql::error::Error as core::error::Error>::source::{closure#0}
+  276: <core::io::error::Error as core::convert::From<giong_mysql::error::Error>>::from
+  320: <giong_mysql::error::DbError>::sqlstate
+  325: <giong_mysql::error::DbError>::message
+  331: <giong_mysql::error::DbError as core::fmt::Display>::fmt
+pool.rs:
+  131: <giong_mysql::pool::Inner as core::ops::drop::Drop>::drop
+  153: <giong_mysql::pool::Observed as giong::observe::Source>::kind
+  157: <giong_mysql::pool::Observed as giong::observe::Source>::name
+  161: <giong_mysql::pool::Observed as giong::observe::Source>::stats
+  163: <giong_mysql::pool::Observed as giong::observe::Source>::stats::{closure#0}
+  182: giong_mysql::pool::stats_of
+  191: giong_mysql::pool::stats_of::{closure#0}
+  253: <giong_mysql::pool::Member>::is_free
+  262: giong_mysql::pool::connect_backoff
+  276: <giong_mysql::pool::State>::open
+  282: <giong_mysql::pool::State>::room
+  288: <giong_mysql::pool::State>::rebalance
+  302: <giong_mysql::pool::State>::rebalance::{closure#0}
+  317: <giong_mysql::pool::State>::rest
+  330: <giong_mysql::pool::State>::sweep
+  333: <giong_mysql::pool::State>::sweep::{closure#0}
+  350: giong_mysql::pool::idle
+  399: <giong_mysql::pool::Connecting as core::ops::drop::Drop>::drop
+  409: <giong_mysql::pool::Waiting as core::ops::drop::Drop>::drop
+  423: <giong_mysql::pool::Ticket>::leave
+  425: <giong_mysql::pool::Ticket>::leave::{closure#0}
+  432: <giong_mysql::pool::Ticket as core::ops::drop::Drop>::drop
+  460: <giong_mysql::pool::Pool>::new
+  497: <giong_mysql::pool::Pool>::wait_timeout
+  511: <giong_mysql::pool::Pool>::idle_timeout
+  526: <giong_mysql::pool::Pool>::max_lifetime
+  531: <giong_mysql::pool::Pool>::settings
+  533: <giong_mysql::pool::Pool>::settings::{closure#0}
+  544: <giong_mysql::pool::Pool>::query
+  571: <giong_mysql::pool::Pool>::query_one
+  581: <giong_mysql::pool::Pool>::query_opt
+  591: <giong_mysql::pool::Pool>::execute
+  601: <giong_mysql::pool::Pool>::insert
+  618: <giong_mysql::pool::Pool>::batch_execute
+  649: <giong_mysql::pool::Pool>::get
+  655: <giong_mysql::pool::Pool>::get::{closure#0}::{closure#0}
+  669: <giong_mysql::pool::Pool>::get::{closure#0}::{closure#0}::{closure#0}
+  718: <giong_mysql::pool::Pool>::stats
+  724: <giong_mysql::pool::Pool>::expiry
+  736: <giong_mysql::pool::Pool>::expiry::{closure#0}
+  740: <giong_mysql::pool::Pool>::start_reaper
+  759: <giong_mysql::pool::Pool>::shared
+  761: <giong_mysql::pool::Pool>::shared::{closure#0}::{closure#0}
+  766: <giong_mysql::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#0}
+  771: <giong_mysql::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#1}
+  772: <giong_mysql::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#2}
+  773: <giong_mysql::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#3}
+  787: <giong_mysql::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#4}
+  788: <giong_mysql::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#5}
+  823: <giong_mysql::pool::Pool>::notify
+  832: <giong_mysql::pool::Pool>::acquire::<_, _>
+  835: <giong_mysql::pool::Pool>::acquire::<_, _>::{closure#0}
+  896: <giong_mysql::pool::Pool>::acquire::<_, _>::{closure#0}::{closure#0}
+  938: giong_mysql::pool::reap
+  941: giong_mysql::pool::reap::{closure#0}::{closure#0}
+  989: <giong_mysql::pool::Lent as core::ops::deref::Deref>::deref
+  995: <giong_mysql::pool::Lent as core::ops::drop::Drop>::drop
+  1003: giong_mysql::pool::refuse_on_shared
+  1050: <giong_mysql::pool::Pool as core::fmt::Debug>::fmt
+  1072: <giong_mysql::pool::PooledClient>::transaction
+  1080: <giong_mysql::pool::PooledClient as core::ops::deref::Deref>::deref
+  1086: <giong_mysql::pool::PooledClient as core::ops::deref::DerefMut>::deref_mut
+  1092: <giong_mysql::pool::PooledClient as core::ops::drop::Drop>::drop
+  1127: <giong_mysql::pool::PooledClient as core::fmt::Debug>::fmt
+protocol.rs:
+  255: <giong_mysql::protocol::Reader>::lenenc_bytes::{closure#0}
+  337: giong_mysql::protocol::ssl_request
+  338: giong_mysql::protocol::ssl_request::{closure#0}
+  358: giong_mysql::protocol::handshake_response
+  359: giong_mysql::protocol::handshake_response::{closure#0}
+row.rs:
+  33: <giong_mysql::row::Column>::is
+  182: <giong_mysql::row::RowsBuilder>::push::{closure#0}
+  187: <giong_mysql::row::RowsBuilder>::push::{closure#1}
+  278: <usize as giong_mysql::row::RowIndex>::describe
+  284: <&str as giong_mysql::row::RowIndex>::position
+  285: <&str as giong_mysql::row::RowIndex>::position::{closure#0}
+  288: <&str as giong_mysql::row::RowIndex>::describe
+  318: <giong_mysql::row::Row>::get::<u64, usize>::{closure#0}
+  319: <giong_mysql::row::Row>::get::<u64, usize>::{closure#0}::{closure#0}
+  340: <giong_mysql::row::Row>::is_null::<_>
+  341: <giong_mysql::row::Row>::is_null::<_>::{closure#0}
+  345: <giong_mysql::row::Row>::columns
+  350: <giong_mysql::row::Row>::len
+  355: <giong_mysql::row::Row>::is_empty
+  364: <giong_mysql::row::Ignored as giong_mysql::types::FromSql>::from_sql
+secret.rs:
+  102: <giong_mysql::secret::Wiped<_> as core::fmt::Debug>::fmt
+session.rs:
+  42: <giong_mysql::session::Words>::of::{closure#0}
+  98: <giong_mysql::session::Words>::any
+  101: <giong_mysql::session::Words>::any::{closure#0}
+  105: giong_mysql::session::line_end
+  158: <giong_mysql::session::Marks>::of::{closure#0}
+  162: <giong_mysql::session::Marks>::of::{closure#0}::{closure#0}
+  208: giong_mysql::session::changes_in
+  230: giong_mysql::session::changes_in::{closure#0}
+text.rs:
+  38: giong_mysql::text::a::{closure#0}
+tls.rs:
+  19: giong_mysql::tls::chain_only
+  20: giong_mysql::tls::chain_only::{closure#0}
+types.rs:
+  152: <giong_mysql::types::ColumnType as core::fmt::Debug>::fmt
+  174: <giong_mysql::types::Encoded>::unsigned
+  230: <bool as giong_mysql::types::ToSql>::to_sql
+  244: <alloc::string::String as giong_mysql::types::ToSql>::to_sql
+  250: <[u8] as giong_mysql::types::ToSql>::to_sql
+  257: <alloc::vec::Vec<u8> as giong_mysql::types::ToSql>::to_sql
+  263: <[u8; _] as giong_mysql::types::ToSql>::to_sql
+  269: <std::time::SystemTime as giong_mysql::types::ToSql>::to_sql
+  304: <core::option::Option<_> as giong_mysql::types::ToSql>::to_sql
+  319: <alloc::boxed::Box<_> as giong_mysql::types::ToSql>::to_sql
+  376: giong_mysql::types::fixed::<8: usize>::{closure#0}
+  548: <alloc::vec::Vec<u8> as giong_mysql::types::FromSql>::from_sql
+  698: giong_mysql::types::civil_from_days
