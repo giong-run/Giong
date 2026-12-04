@@ -203,7 +203,7 @@ jobs:
       # The prebuilt cargo-fuzz is a musl binary and builds for its own target by
       # default, where the sanitizers cannot link: every cargo fuzz command
       # below names the glibc target.
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-fuzz
       - name: Restore the corpus
