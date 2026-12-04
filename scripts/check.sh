@@ -184,7 +184,9 @@ run_asan() {
         exit 2
     fi
     echo "== AddressSanitizer + LeakSanitizer (symbolizer: $symbolizer)"
-    RUSTFLAGS="-Zsanitizer=address" \
+    # `--cfg giong_asan`: the attack suites skip their CPU bounds (ASan makes
+    # every access several times slower).
+    RUSTFLAGS="-Zsanitizer=address --cfg giong_asan" \
     ASAN_SYMBOLIZER_PATH="$symbolizer" \
     ASAN_OPTIONS="allocator_may_return_null=1 detect_leaks=1" \
     LSAN_OPTIONS="suppressions=$PWD/scripts/lsan.supp print_suppressions=0" \

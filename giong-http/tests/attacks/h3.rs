@@ -1,0 +1,520 @@
+//! HTTP/3 attacks on `Server::serve_h3` (RFC 9114, RFC 9204): rapid reset
+//! and MadeYouReset carried over to QUIC streams, QPACK bombs and floods of
+//! encoder instructions, floods of unidirectional streams, of frames of
+//! unknown types and of empty DATA frames, and the slow reader of large
+//! responses (giong's own #231).
+//!
+//! The attacker is quinn on Tokio in the test's thread, writing HTTP/3 by
+//! hand on raw QUIC streams; the server is giong on a worker of its own,
+//! on whichever QUIC engine `GIONG_QUIC_ENGINE` picks.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use giong_http::Server;
+
+use crate::attack::{Meter, MIB};
+use crate::{App, Seen};
+
+const MS: Duration = Duration::from_millis(1);
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn tls() -> (rustls::ServerConfig, rustls::ClientConfig) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = cert.cert.der().clone();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let mut server = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .unwrap();
+    server.alpn_protocols = vec![b"h3".to_vec()];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der).unwrap();
+    let mut client = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client.alpn_protocols = vec![b"h3".to_vec()];
+    (server, client)
+}
+
+/// `serve_h3` on a worker of its own, attached to `meter`.
+struct H3Target {
+    addr: SocketAddr,
+    seen: Arc<Seen>,
+    meter: Arc<Meter>,
+    client_tls: rustls::ClientConfig,
+    handle: giong::Handle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl H3Target {
+    fn start(server: Server) -> Self {
+        crate::quiet_panics::quiet_expected_panics();
+        let (server_tls, client_tls) = tls();
+        let seen = Arc::new(Seen::default());
+        let meter = Meter::new();
+        let rt = giong::Builder::new()
+            .workers(1)
+            .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+            .shutdown_grace(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let handle = rt.handle();
+        let (tx, rx) = mpsc::channel();
+        let (app, worker_meter) = (App(seen.clone()), meter.clone());
+        let thread = std::thread::spawn(move || {
+            rt.run(move |_| {
+                let (tx, server, app, meter, tls) = (
+                    tx.clone(),
+                    server.clone(),
+                    app.clone(),
+                    worker_meter.clone(),
+                    server_tls.clone(),
+                );
+                async move {
+                    let _attached = meter.attach();
+                    let endpoint = giong_quic::Endpoint::server(
+                        "127.0.0.1:0".parse().unwrap(),
+                        giong_quic::ServerConfig::new(tls).unwrap(),
+                    )
+                    .unwrap();
+                    tx.send(endpoint.local_addr().unwrap()).unwrap();
+                    server.serve_h3(endpoint, app).await;
+                }
+            })
+            .unwrap();
+        });
+        Self {
+            addr: rx.recv().unwrap(),
+            seen,
+            meter,
+            client_tls,
+            handle,
+            thread: Some(thread),
+        }
+    }
+
+    fn started(&self) -> usize {
+        self.seen.started.load(Ordering::SeqCst)
+    }
+
+    /// Runs `attack` on a quinn connection to the server, on Tokio.
+    fn attack<F, Fut>(&self, transport: quinn::TransportConfig, attack: F)
+    where
+        F: FnOnce(quinn::Connection) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(self.client_tls.clone()).unwrap();
+        let addr = self.addr;
+        rt.block_on(async move {
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+            config.transport_config(Arc::new(transport));
+            endpoint.set_default_client_config(config);
+            let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+            attack(conn.clone()).await;
+            conn.close(0u32.into(), b"");
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+        });
+    }
+}
+
+impl Drop for H3Target {
+    fn drop(&mut self) {
+        self.handle.shutdown();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+// ----------------------------------------------------------- HTTP/3 by hand
+
+fn varint(out: &mut Vec<u8>, v: u64) {
+    match v {
+        0..=63 => out.push(v as u8),
+        64..=16_383 => out.extend_from_slice(&(v as u16 | 0x4000).to_be_bytes()),
+        16_384..=1_073_741_823 => out.extend_from_slice(&(v as u32 | 0x8000_0000).to_be_bytes()),
+        _ => out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes()),
+    }
+}
+
+fn h3_frame(out: &mut Vec<u8>, kind: u64, payload: &[u8]) {
+    varint(out, kind);
+    varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+/// A QPACK prefixed integer (RFC 7541, section 5.1).
+fn qint(out: &mut Vec<u8>, first: u8, n: u32, mut value: usize) {
+    let max = (1usize << n) - 1;
+    if value < max {
+        out.push(first | value as u8);
+        return;
+    }
+    out.push(first | max as u8);
+    value -= max;
+    while value >= 128 {
+        out.push((value % 128) as u8 | 0x80);
+        value /= 128;
+    }
+    out.push(value as u8);
+}
+
+/// A field line with a literal name and value (RFC 9204, section 4.5.6).
+fn qliteral(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    qint(out, 0x20, 3, name.len());
+    out.extend_from_slice(name);
+    qint(out, 0, 7, value.len());
+    out.extend_from_slice(value);
+}
+
+/// The field section of `method path`, without the dynamic table.
+fn request_section(method: &str, path: &str) -> Vec<u8> {
+    let mut s = vec![0, 0];
+    qliteral(&mut s, b":method", method.as_bytes());
+    qliteral(&mut s, b":scheme", b"https");
+    qliteral(&mut s, b":path", path.as_bytes());
+    qliteral(&mut s, b":authority", b"localhost");
+    s
+}
+
+fn headers_frame(method: &str, path: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    h3_frame(&mut out, 0x01, &request_section(method, path));
+    out
+}
+
+/// A client control stream with an empty SETTINGS frame.
+async fn control(conn: &quinn::Connection) -> quinn::SendStream {
+    let mut s = conn.open_uni().await.unwrap();
+    let mut out = vec![0x00];
+    h3_frame(&mut out, 0x04, &[]);
+    s.write_all(&out).await.unwrap();
+    s
+}
+
+/// Waits for the connection to close, for `within` at most: the
+/// application error code it closed with, if any.
+async fn closed_with(conn: &quinn::Connection, within: Duration) -> Option<u64> {
+    match tokio::time::timeout(within, conn.closed()).await {
+        Ok(quinn::ConnectionError::ApplicationClosed(close)) => Some(close.error_code.into_inner()),
+        Ok(other) => panic!("closed with {other}"),
+        Err(_) => None,
+    }
+}
+
+const H3_EXCESSIVE_LOAD: u64 = 0x0107;
+const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+
+// ---------------------------------------------------------------- attacks
+
+/// Rapid reset over HTTP/3: requests are sent whole, left until their
+/// handlers run, then cancelled (STOP_SENDING and RESET_STREAM, RFC 9114
+/// section 4.1.1), round after round.
+/// (A stream reset in the same packet as its HEADERS never reaches a
+/// handler: QUIC drops its data.) QUIC's stream credit bounds the streams
+/// open at a time; the server must drop each handler as its stream goes,
+/// and never run more than its stream limit at once.
+#[test]
+fn rapid_reset_over_quic_streams() {
+    let target = H3Target::start(Server::new());
+    let seen = target.seen.clone();
+    let mark = target.meter.start();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let request = headers_frame("GET", "/wait");
+        for round in 1..=50 {
+            let mut open = Vec::new();
+            for i in 0..100 {
+                let (mut send, recv) = conn
+                    .open_bi()
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}, stream {i}: {e}"));
+                let _ = send.write_all(&request).await;
+                let _ = send.finish();
+                open.push((send, recv));
+            }
+            let until = tokio::time::Instant::now() + Duration::from_secs(10);
+            while seen.started.load(Ordering::SeqCst) < round * 100
+                && tokio::time::Instant::now() < until
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            for (mut send, mut recv) in open {
+                let _ = send.reset(0x010c_u32.into());
+                let _ = recv.stop(0x010c_u32.into());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    target.wait_handlers();
+    let most = target.seen.most_running.load(Ordering::SeqCst);
+    assert_eq!(target.started(), 5_000);
+    assert!(most <= 100, "{most} handlers at once");
+    target.meter.heap_within(&mark, 4 * MIB, "h3 rapid reset");
+    // 5,000 streams: about a millisecond's work for a hundred of them.
+    target.meter.cpu_within(&mark, 2_000 * MS, "h3 rapid reset");
+}
+
+/// MadeYouReset over HTTP/3: malformed requests the server must reset
+/// (a field section QPACK cannot decode, DATA before HEADERS on a request
+/// stream), opened one after another.
+#[test]
+fn made_you_reset_over_quic_streams() {
+    let target = H3Target::start(Server::new());
+    let mark = target.meter.start();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let mut broken = Vec::new();
+        // A field section that names an entry of an empty dynamic table.
+        h3_frame(&mut broken, 0x01, &[0x02, 0x00, 0x80]);
+        for _ in 0..3_000 {
+            let Ok((mut send, recv)) = conn.open_bi().await else {
+                break;
+            };
+            let _ = send.write_all(&broken).await;
+            let _ = send.finish();
+            drop(recv);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    assert_eq!(target.started(), 0);
+    target.meter.heap_within(&mark, 4 * MIB, "h3 MadeYouReset");
+    target
+        .meter
+        .cpu_within(&mark, 2_000 * MS, "h3 MadeYouReset");
+}
+
+/// A QPACK bomb: one 4 KB entry in the dynamic table the server offers
+/// (`qpack_table_size`), then field sections that name it thousands of
+/// times. Bound by `max_head_size` decoded.
+#[test]
+fn qpack_bomb() {
+    let target = H3Target::start(Server::new().qpack_table_size(4096));
+    let mark = target.meter.start();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let mut encoder = conn.open_uni().await.unwrap();
+        let mut out = vec![0x02];
+        // Set Dynamic Table Capacity 4096, then insert x-bomb: 4000 bytes.
+        qint(&mut out, 0x20, 5, 4096);
+        qint(&mut out, 0x40, 5, 6);
+        out.extend_from_slice(b"x-bomb");
+        qint(&mut out, 0, 7, 4000);
+        out.extend_from_slice(&[b'b'; 4000]);
+        encoder.write_all(&out).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..50 {
+            // Required Insert Count 1 (encoded 2 with 128 entries at most),
+            // base 1, then 7,000 references to the entry.
+            let mut section = vec![0x02, 0x00];
+            section.extend_from_slice(&request_section("GET", "/")[2..]);
+            section.extend(std::iter::repeat_n(0x80, 7_000));
+            let mut frame = Vec::new();
+            h3_frame(&mut frame, 0x01, &section);
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            tasks.push(tokio::spawn(async move {
+                let _ = send.write_all(&frame).await;
+                let _ = send.finish();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1 << 20)).await;
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        drop(encoder);
+    });
+    assert_eq!(target.started(), 0, "a handler saw a bomb");
+    target.meter.heap_within(&mark, 2 * MIB, "QPACK bomb");
+    target.meter.cpu_within(&mark, 300 * MS, "QPACK bomb");
+}
+
+/// A flood of QPACK encoder instructions: entries inserted and duplicated
+/// as fast as the stream carries them, far more than the table holds.
+#[test]
+fn qpack_encoder_instruction_flood() {
+    let target = H3Target::start(Server::new().qpack_table_size(4096));
+    let mark = target.meter.start();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let mut encoder = conn.open_uni().await.unwrap();
+        let mut out = vec![0x02];
+        qint(&mut out, 0x20, 5, 4096);
+        for i in 0..200_000 {
+            if i % 2 == 0 {
+                qint(&mut out, 0x40, 5, 1);
+                out.push(b'a');
+                qint(&mut out, 0, 7, 100);
+                out.extend_from_slice(&[b'v'; 100]);
+            } else {
+                // Duplicate the newest entry.
+                qint(&mut out, 0x00, 5, 0);
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(20), encoder.write_all(&out)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    target
+        .meter
+        .heap_within(&mark, 2 * MIB, "QPACK instruction flood");
+    target
+        .meter
+        .cpu_within(&mark, 500 * MS, "QPACK instruction flood");
+}
+
+/// Unidirectional streams of types nobody knows (RFC 9114, section 6.2.3:
+/// to be ignored), opened by the thousand.
+#[test]
+fn unknown_unidirectional_streams_by_the_thousand() {
+    let target = H3Target::start(Server::new());
+    let mark = target.meter.start();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        for i in 0..3_000u64 {
+            let Ok(mut s) = conn.open_uni().await else {
+                break;
+            };
+            let mut out = Vec::new();
+            varint(&mut out, 0x1f * i + 0x21);
+            out.extend_from_slice(&[0; 512]);
+            let _ = s.write_all(&out).await;
+            let _ = s.finish();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    target
+        .meter
+        .heap_within(&mark, 4 * MIB, "unknown uni streams");
+    target
+        .meter
+        .cpu_within(&mark, 1_000 * MS, "unknown uni streams");
+}
+
+/// Frames of reserved types (to be ignored) and empty DATA frames, by the
+/// hundred thousand, on a request stream and on the control stream: the
+/// HTTP/3 form of CVE-2019-9518 and RUSTSEC-2026-0258.
+#[test]
+fn frames_that_do_no_work() {
+    let target = H3Target::start(Server::new());
+    let mark = target.meter.start();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let mut control = control(&conn).await;
+        // On a request stream: empty DATA frames after the HEADERS.
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut out = headers_frame("POST", "/echo");
+        for _ in 0..200_000 {
+            h3_frame(&mut out, 0x00, &[]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), send.write_all(&out)).await;
+        let read = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1 << 20)).await;
+        assert!(
+            !matches!(read, Ok(Ok(_))),
+            "a stream of 200,000 empty DATA frames was answered"
+        );
+        // On the control stream: reserved frame types.
+        let mut out = Vec::new();
+        for i in 0..200_000u64 {
+            h3_frame(&mut out, 0x1f * (i % 1000) + 0x21, &[]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), control.write_all(&out)).await;
+        let code = closed_with(&conn, Duration::from_secs(5)).await;
+        assert_eq!(code, Some(H3_EXCESSIVE_LOAD), "the control stream flood");
+    });
+    target
+        .meter
+        .heap_within(&mark, 2 * MIB, "frames that do no work");
+    target
+        .meter
+        .cpu_within(&mark, 500 * MS, "frames that do no work");
+}
+
+/// A second SETTINGS frame on the control stream, and a DATA frame there:
+/// connection errors, not ignored.
+#[test]
+fn control_stream_frames_out_of_place() {
+    let target = H3Target::start(Server::new());
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let mut control = control(&conn).await;
+        let mut out = Vec::new();
+        h3_frame(&mut out, 0x04, &[]);
+        control.write_all(&out).await.unwrap();
+        let code = closed_with(&conn, Duration::from_secs(5)).await;
+        assert_eq!(code, Some(H3_FRAME_UNEXPECTED), "a second SETTINGS");
+    });
+}
+
+/// The slow reader of large responses over HTTP/3 (giong's #231 of
+/// November 2026: one connection made the server hold 959 MiB): stream
+/// windows of 64 bytes, a hundred 1 MB responses asked for.
+#[test]
+fn slow_read_of_large_responses() {
+    let target = H3Target::start(Server::new());
+    let mut transport = quinn::TransportConfig::default();
+    // Room for the server's control stream (its SETTINGS) and little more.
+    transport.stream_receive_window(64u32.into());
+    let mark = target.meter.start();
+    let seen = target.seen.clone();
+    let held_started = Arc::new(AtomicUsize::new(0));
+    let held = held_started.clone();
+    target.attack(transport, |conn| async move {
+        let _control = control(&conn).await;
+        let request = headers_frame("GET", "/bytes?n=1000000");
+        let mut streams = Vec::new();
+        for _ in 0..100 {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            send.write_all(&request).await.unwrap();
+            send.finish().unwrap();
+            streams.push((send, recv));
+        }
+        // Held for two seconds once the server serves them, however slow
+        // the machine is to get there.
+        let until = tokio::time::Instant::now() + Duration::from_secs(30);
+        while seen.started.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        held.store(seen.started.load(Ordering::SeqCst), Ordering::SeqCst);
+        drop(streams);
+    });
+    target.wait_handlers();
+    // While the client takes nothing, handlers beyond the connection's
+    // budget for unsent responses (1 MiB by default) wait for room: a few
+    // run, not a hundred. Once the client goes, waiting handlers are woken
+    // and dropped; how many start on the way depends on timing.
+    let held = held_started.load(Ordering::SeqCst);
+    assert!(
+        (1..50).contains(&held),
+        "{held} handlers ran while the client read nothing"
+    );
+    // 100 MB asked for.
+    target
+        .meter
+        .heap_within(&mark, 24 * MIB, "h3 slow read of large responses");
+}
+
+impl H3Target {
+    fn wait_handlers(&self) {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while self.seen.running.load(Ordering::SeqCst) > 0 {
+            assert!(std::time::Instant::now() < until, "handlers still running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

@@ -1,0 +1,593 @@
+//! HTTP/2 attacks on `Server` (RFC 9113): the denial-of-service classes of
+//! 2019 (CVE-2019-9511 to 9518), rapid reset (CVE-2023-44487), CONTINUATION
+//! floods (VU#421644, 2024), MadeYouReset (CVE-2025-8671), empty DATA
+//! frames (RUSTSEC-2026-0258), flow-control windows pushed past their
+//! limit (nginx CVE-2026-123007) and HPACK bombs.
+
+use std::time::Duration;
+
+use giong_http::Server;
+
+use crate::attack::{KIB, MIB};
+use crate::h2wire::*;
+use crate::Target;
+
+const MS: Duration = Duration::from_millis(1);
+
+/// Opens `n` streams that wait (`/wait`) and resets each at once: the
+/// rapid reset of CVE-2023-44487 (RUSTSEC-2023-0034 in h2). A server
+/// that keeps working on cancelled streams, or keeps accepting them, does
+/// unbounded work for the client.
+#[test]
+fn rapid_reset_cve_2023_44487() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    for _ in 0..100_000 {
+        let id = c.new_stream();
+        headers(&mut out, id, &request("GET", "/wait"), true);
+        rst(&mut out, id, CANCEL);
+    }
+    let mark = target.meter.start();
+    let end = c
+        .flood(&out)
+        .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+    assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1116", "rapid reset");
+    target.wait_idle();
+    assert!(
+        target.started() <= 300,
+        "{} handlers started",
+        target.started()
+    );
+    target.meter.heap_within(&mark, 2 * MIB, "rapid reset");
+    target.meter.cpu_within(&mark, 300 * MS, "rapid reset");
+}
+
+/// MadeYouReset (CVE-2025-8671): the client never sends RST_STREAM, but
+/// makes the server reset each stream it opens by breaking a rule of the
+/// stream, which skips a reset budget that counts only the client's
+/// resets. Three ways: a WINDOW_UPDATE of 0, DATA after the stream's end,
+/// and a stream that depends on itself.
+#[test]
+fn made_you_reset_cve_2025_8671() {
+    type Breaker = fn(&mut Vec<u8>, u32);
+    let ways: [(&str, Breaker); 3] = [
+        ("WINDOW_UPDATE of 0", |out, id| window_update(out, id, 0)),
+        ("DATA after END_STREAM", |out, id| {
+            frame(out, DATA, 0, id, b"x");
+        }),
+        ("PRIORITY on itself", |out, id| {
+            let mut payload = id.to_be_bytes().to_vec();
+            payload.push(16);
+            frame(out, PRIORITY, 0, id, &payload);
+        }),
+    ];
+    for (name, breaker) in ways {
+        let target = Target::start(Server::new());
+        let mut c = Conn::open(target.connect(), &[]);
+        let mut out = Vec::new();
+        settings_ack(&mut out);
+        for _ in 0..50_000 {
+            let id = c.new_stream();
+            headers(&mut out, id, &request("GET", "/wait"), true);
+            breaker(&mut out, id);
+        }
+        let mark = target.meter.start();
+        let end = c
+            .flood(&out)
+            .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+        assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1116", name);
+        target.wait_idle();
+        assert!(
+            target.started() <= 300,
+            "{name}: {} handlers",
+            target.started()
+        );
+        target.meter.heap_within(&mark, 2 * MIB, name);
+        target.meter.cpu_within(&mark, 300 * MS, name);
+    }
+}
+
+/// A header block that never ends: HEADERS without END_HEADERS, then
+/// CONTINUATION frames full of bytes (CVE-2024-27316 in Apache httpd,
+/// CVE-2024-27983 in Node.js, CVE-2024-28182 in nghttp2, and the h2
+/// crate's RUSTSEC-2024-0332). A server that buffers the block until it
+/// ends holds whatever the client sends.
+#[test]
+fn continuation_flood_of_bytes_cve_2024_27316() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let id = c.new_stream();
+    frame(&mut out, HEADERS, 0, id, &request("GET", "/"));
+    let mut filler = Vec::new();
+    while filler.len() + 120 < 16 * 1024 {
+        literal(&mut filler, b"x-filler", &[b'a'; 100]);
+    }
+    for _ in 0..4_000 {
+        frame(&mut out, CONTINUATION, 0, id, &filler);
+    }
+    let mark = target.meter.start();
+    let end = c
+        .flood(&out)
+        .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+    assert_goaway(
+        &end,
+        ENHANCE_YOUR_CALM,
+        "GIONG-E1118",
+        "CONTINUATION of bytes",
+    );
+    assert_eq!(target.started(), 0);
+    target
+        .meter
+        .heap_within(&mark, MIB, "CONTINUATION of bytes");
+    target
+        .meter
+        .cpu_within(&mark, 100 * MS, "CONTINUATION of bytes");
+}
+
+/// The same with empty CONTINUATION frames, which never grow the block:
+/// only a limit on frames that do no work ends it (CVE-2024-27919 in
+/// Envoy, CVE-2024-2758 in Tempesta).
+#[test]
+fn continuation_flood_of_empty_frames_vu_421644() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let id = c.new_stream();
+    frame(&mut out, HEADERS, 0, id, &request("GET", "/"));
+    for _ in 0..1_000_000 {
+        frame(&mut out, CONTINUATION, 0, id, &[]);
+    }
+    let mark = target.meter.start();
+    let end = c
+        .flood(&out)
+        .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+    assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", "empty CONTINUATION");
+    assert_eq!(target.started(), 0);
+    target.meter.heap_within(&mark, MIB, "empty CONTINUATION");
+    target
+        .meter
+        .cpu_within(&mark, 100 * MS, "empty CONTINUATION");
+}
+
+/// An HPACK bomb (CVE-2016-6581, and the decompression-bomb class of
+/// HPACK and QPACK): one large field enters the dynamic table, then a
+/// small header block names it thousands of times, each reference two
+/// bytes on the wire and 4 KB once decoded. The decoded fields are bound
+/// by `max_head_size`, not by the size of the block.
+#[test]
+fn hpack_bomb() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    // The table's default size is 4,096 bytes: an entry of 32 + 6 + 4,000.
+    let id = c.new_stream();
+    let mut block = request("GET", "/");
+    literal_indexed(&mut block, b"x-bomb", &[b'b'; 4000]);
+    headers(&mut out, id, &block, true);
+    for _ in 0..200 {
+        let id = c.new_stream();
+        let mut block = request("GET", "/");
+        for _ in 0..7_000 {
+            indexed(&mut block, 62);
+        }
+        // 7,000 references of 2 bytes: one 14 KB frame, 28 MB of fields.
+        headers(&mut out, id, &block, true);
+    }
+    let mark = target.meter.start();
+    // 2.8 MB, written while the server answers each bomb with a few bytes.
+    c.send(&out);
+    let refused = |frames: &[Frame]| {
+        frames
+            .iter()
+            .filter(|f| (f.kind == HEADERS || f.kind == RST_STREAM) && f.stream > 1)
+            .count()
+    };
+    let ended = |frames: &[Frame]| frames.iter().any(|f| f.kind == GOAWAY);
+    let frames = c.frames_until(|f| refused(f) >= 200 || ended(f));
+    // The first request, whose fields fit, is answered; no handler sees a
+    // bomb, and each bomb is refused (431, or its stream reset).
+    assert!(target.started() <= 1, "{} handlers", target.started());
+    let (refused, ended) = (refused(&frames), ended(&frames));
+    assert!(refused >= 200 || ended, "{refused} bombs refused of 200");
+    target.meter.heap_within(&mark, MIB, "HPACK bomb");
+    target.meter.cpu_within(&mark, 300 * MS, "HPACK bomb");
+}
+
+/// Empty DATA frames, which carry nothing and cost nothing under flow
+/// control (CVE-2019-9518, and the h2 crate's RUSTSEC-2026-0258 of August
+/// 2026, where they were queued without limit).
+#[test]
+fn empty_data_frames_rustsec_2026_0258() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let id = c.new_stream();
+    headers(&mut out, id, &request("POST", "/echo"), false);
+    for _ in 0..1_000_000 {
+        frame(&mut out, DATA, 0, id, &[]);
+    }
+    let mark = target.meter.start();
+    let end = c
+        .flood(&out)
+        .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+    assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", "empty DATA");
+    target.meter.heap_within(&mark, MIB, "empty DATA");
+    target.meter.cpu_within(&mark, 100 * MS, "empty DATA");
+}
+
+/// Floods of frames that each ask for little or no work: PING
+/// (CVE-2019-9512), SETTINGS (CVE-2019-9515), PRIORITY (CVE-2019-9513),
+/// WINDOW_UPDATE with nothing to send, RST_STREAM for closed streams and
+/// frames of unknown types. The server answers PING and SETTINGS, so a
+/// client that does not read would make it queue answers.
+#[test]
+fn control_frame_floods_cve_2019_9512_9513_9515() {
+    type Writer = fn(&mut Vec<u8>);
+    let floods: [(&str, Writer); 6] = [
+        ("PING", ping),
+        ("SETTINGS", |out| settings(out, &[])),
+        ("PRIORITY", |out| {
+            frame(out, PRIORITY, 0, 1001, &[0, 0, 0, 3, 16])
+        }),
+        ("WINDOW_UPDATE", |out| window_update(out, 0, 1)),
+        ("RST_STREAM on closed stream", |out| rst(out, 1, CANCEL)),
+        ("unknown type", |out| frame(out, 0xfa, 0, 0, b"unknown")),
+    ];
+    for (name, write) in floods {
+        let target = Target::start(Server::new());
+        let mut c = Conn::open(target.connect(), &[]);
+        let mut out = Vec::new();
+        settings_ack(&mut out);
+        if name.starts_with("RST") {
+            headers(&mut out, 1, &request("GET", "/"), true);
+        }
+        for _ in 0..1_000_000 {
+            write(&mut out);
+        }
+        let mark = target.meter.start();
+        let end = c
+            .flood(&out)
+            .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+        assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", name);
+        target.meter.heap_within(&mark, MIB, name);
+        target.meter.cpu_within(&mark, 100 * MS, name);
+    }
+}
+
+/// The same PING flood from a client that never reads: what the server
+/// writes back piles up in its own buffer unless something stops it
+/// (CVE-2019-9512's queue of PING acknowledgements).
+#[test]
+fn ping_flood_from_a_client_that_does_not_read() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    for _ in 0..1_000_000 {
+        ping(&mut out);
+    }
+    let mark = target.meter.start();
+    // Written without reading, until the server stops taking it.
+    c.stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let _ = c.send(&out);
+    let end = c.end(Duration::from_secs(10));
+    assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", "unread PING flood");
+    target.meter.heap_within(&mark, MIB, "unread PING flood");
+    target
+        .meter
+        .cpu_within(&mark, 100 * MS, "unread PING flood");
+}
+
+/// SETTINGS frames full of INITIAL_WINDOW_SIZE entries (2,730 fit in one
+/// frame) while many streams are open: a server that moves every stream
+/// window for every entry does streams x entries of work per frame.
+#[test]
+fn settings_entries_times_open_streams() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    // The acknowledgement goes first, on its own: building the 49 MB below
+    // can outlast the server's 10 s deadline for it in a slow build
+    // (ThreadSanitizer).
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    c.send(&out);
+    let mut out = Vec::new();
+    for _ in 0..100 {
+        let id = c.new_stream();
+        headers(&mut out, id, &request("POST", "/echo"), false);
+    }
+    let pairs: Vec<(u16, u32)> = (0..2730)
+        .map(|i| (INITIAL_WINDOW_SIZE, if i % 2 == 0 { 1 } else { 65_535 }))
+        .collect();
+    for _ in 0..3_000 {
+        settings(&mut out, &pairs);
+    }
+    let mark = target.meter.start();
+    let end = c
+        .flood(&out)
+        .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+    assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", "SETTINGS entries");
+    target.meter.heap_within(&mark, 2 * MIB, "SETTINGS entries");
+    target.meter.cpu_within(&mark, 300 * MS, "SETTINGS entries");
+}
+
+/// Flow-control windows pushed past 2^31-1 (RFC 9113, section 6.9.1),
+/// the class of nginx's CVE-2026-123007 (November 2026: a flood of
+/// WINDOW_UPDATE frames grew nginx's send window past its limit, and a
+/// later subtraction underflowed into a heap overflow). Each way must end
+/// in FLOW_CONTROL_ERROR, never in a window that wraps.
+#[test]
+fn flow_control_windows_past_the_limit_nginx_cve_2026_123007() {
+    // The connection window: one increment of 2^31-1 on top of 65,535.
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    window_update(&mut out, 0, 0x7fff_ffff);
+    c.send(&out);
+    let end = c.end(Duration::from_secs(10));
+    assert_goaway(&end, FLOW_CONTROL_ERROR, "GIONG-E1115", "connection window");
+
+    // The connection window again, by many small increments as in a
+    // flood: the sum passes the limit long before the flood budget ends.
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    for _ in 0..600 {
+        window_update(&mut out, 0, 1 << 22);
+    }
+    c.send(&out);
+    let end = c.end(Duration::from_secs(10));
+    assert_goaway(
+        &end,
+        FLOW_CONTROL_ERROR,
+        "GIONG-E1115",
+        "connection window, flood",
+    );
+
+    // A stream window: a stream error, after which the connection serves on.
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let id = c.new_stream();
+    headers(&mut out, id, &request("GET", "/wait"), true);
+    window_update(&mut out, id, 0x7fff_ffff);
+    let next = c.new_stream();
+    headers(&mut out, next, &request("GET", "/"), true);
+    c.send(&out);
+    let reset = |f: &Frame| {
+        f.kind == RST_STREAM && f.stream == id && f.payload == FLOW_CONTROL_ERROR.to_be_bytes()
+    };
+    let answered = |f: &Frame| f.kind == HEADERS && f.stream == next;
+    let frames = c.frames_until(|frames| frames.iter().any(reset) && frames.iter().any(answered));
+    assert!(
+        frames.iter().any(|f| f.kind == RST_STREAM
+            && f.stream == id
+            && f.payload == FLOW_CONTROL_ERROR.to_be_bytes()),
+        "no FLOW_CONTROL_ERROR reset: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|f| f.kind == HEADERS && f.stream == next),
+        "the next stream was not answered"
+    );
+
+    // SETTINGS_INITIAL_WINDOW_SIZE above 2^31-1.
+    let mut c = Conn::open(target.connect(), &[(INITIAL_WINDOW_SIZE, 0x8000_0000)]);
+    let end = c.end(Duration::from_secs(10));
+    assert_goaway(&end, FLOW_CONTROL_ERROR, "GIONG-E1115", "initial window");
+
+    // A stream window grown by WINDOW_UPDATE, then by a new initial window:
+    // each step alone is within the limit, both together are not.
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let id = c.new_stream();
+    headers(&mut out, id, &request("GET", "/wait"), true);
+    window_update(&mut out, id, 0x7fff_0000);
+    settings(&mut out, &[(INITIAL_WINDOW_SIZE, 0x7fff_ffff)]);
+    c.send(&out);
+    let end = c.end(Duration::from_secs(10));
+    assert_goaway(
+        &end,
+        FLOW_CONTROL_ERROR,
+        "GIONG-E1115",
+        "window update then settings",
+    );
+}
+
+/// A window made negative by a smaller SETTINGS_INITIAL_WINDOW_SIZE while
+/// a response is half sent (legal: RFC 9113, section 6.9.2), then opened
+/// wide: the response must come out whole and exact, the arithmetic
+/// neither wrapping nor losing bytes.
+#[test]
+fn a_negative_window_opened_wide_sends_the_response_exactly() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let id = c.new_stream();
+    headers(&mut out, id, &request("GET", "/bytes?n=200000"), true);
+    c.send(&out);
+    // Read until the first window (65,535 bytes) is used up.
+    let mut body = 0;
+    while body < 65_535 {
+        let f = c.read_frame().expect("the response");
+        if f.kind == DATA && f.stream == id {
+            body += f.payload.len();
+        }
+    }
+    let mut out = Vec::new();
+    settings(&mut out, &[(INITIAL_WINDOW_SIZE, 0)]);
+    window_update(&mut out, id, 0x7fff_ffff);
+    window_update(&mut out, 0, 0x7fff_0000);
+    c.send(&out);
+    let mut ended = false;
+    while !ended {
+        let f = c.read_frame().expect("the rest of the response");
+        if f.kind == DATA && f.stream == id {
+            body += f.payload.len();
+            ended = f.flags & END_STREAM != 0;
+        }
+        assert!(
+            !(f.kind == GOAWAY || f.kind == RST_STREAM),
+            "the server gave up: {f:?}"
+        );
+    }
+    assert_eq!(body, 200_000);
+}
+
+/// A client that asks for large responses and never opens its windows
+/// (CVE-2019-9511 "data dribble" and CVE-2019-9517 "internal data
+/// buffering"): the answers the server holds are bounded by its budget
+/// for unsent responses, not by what was asked.
+#[test]
+fn slow_read_of_large_responses_cve_2019_9511_9517() {
+    let target = Target::start(Server::new());
+    let mut conns = Vec::new();
+    let mark = target.meter.start();
+    for _ in 0..4 {
+        let mut c = Conn::open(target.connect(), &[(INITIAL_WINDOW_SIZE, 1)]);
+        let mut out = Vec::new();
+        settings_ack(&mut out);
+        for _ in 0..100 {
+            let id = c.new_stream();
+            headers(&mut out, id, &request("GET", "/bytes?n=1000000"), true);
+        }
+        c.send(&out);
+        conns.push(c);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    // 4 connections x 100 streams x 1 MB asked for: 400 MB. Each
+    // connection's budget is 16 MiB.
+    target
+        .meter
+        .heap_within(&mark, 4 * 20 * MIB, "slow read of large responses");
+    target.meter.cpu_within(&mark, 2_000 * MS, "slow read");
+    drop(conns);
+}
+
+/// Streams beyond SETTINGS_MAX_CONCURRENT_STREAMS once the client has
+/// acknowledged it: refused, and never more handlers at once than the
+/// limit.
+#[test]
+fn streams_beyond_the_concurrency_limit() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    for _ in 0..10_000 {
+        let id = c.new_stream();
+        headers(&mut out, id, &request("GET", "/wait"), true);
+    }
+    let mark = target.meter.start();
+    let _ = c.flood(&out);
+    let _ = c.end(Duration::from_secs(2));
+    let most = target
+        .seen
+        .most_running
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(most <= 100, "{most} handlers at once");
+    target
+        .meter
+        .heap_within(&mark, 4 * MIB, "streams over the limit");
+    target
+        .meter
+        .cpu_within(&mark, 300 * MS, "streams over the limit");
+}
+
+/// Thousands of small fields in one request (cookie crumbs, RFC 9113
+/// section 8.2.3 lets a client split `cookie` into many): bound by
+/// `max_head_size` decoded, whatever HPACK made of them on the wire.
+#[test]
+fn thousands_of_cookie_crumbs() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    // `cookie` enters the dynamic table once; then each crumb is one byte.
+    let id = c.new_stream();
+    let mut block = request("GET", "/");
+    literal_indexed(&mut block, b"cookie", b"a=b");
+    for _ in 0..14_000 {
+        indexed(&mut block, 62);
+    }
+    let mut first = true;
+    for piece in block.chunks(16 * 1024 - 9) {
+        let kind = if first { HEADERS } else { CONTINUATION };
+        let last = piece.as_ptr_range().end == block.as_ptr_range().end;
+        let flags = if last { END_HEADERS } else { 0 } | if first { END_STREAM } else { 0 };
+        frame(&mut out, kind, flags, id, piece);
+        first = false;
+    }
+    let mark = target.meter.start();
+    // The request is refused: 431, its stream reset, or the connection
+    // ended (which the flood itself may already have seen).
+    let ended = c.flood(&out);
+    let frames = match ended {
+        Some(_) => Vec::new(),
+        None => c.frames_until(|frames| {
+            frames
+                .iter()
+                .any(|f| matches!(f.kind, HEADERS | RST_STREAM | GOAWAY))
+        }),
+    };
+    assert_eq!(target.started(), 0, "a handler saw 14,000 cookies");
+    // A server that closes while the flood is still arriving resets the
+    // connection, and a reset can discard its GOAWAY before the client
+    // reads it: a closed connection is an answer too.
+    assert!(
+        ended.is_some() || !frames.is_empty() || !matches!(c.end(WAIT), End::Open),
+        "no answer at all"
+    );
+    target.meter.heap_within(&mark, MIB, "cookie crumbs");
+    target.meter.cpu_within(&mark, 100 * MS, "cookie crumbs");
+}
+
+/// A client that announces a huge SETTINGS_HEADER_TABLE_SIZE (2^32-1):
+/// the server's encoder must not grow its table to it, and a header
+/// block that raises the server's own table past what it announced is a
+/// COMPRESSION_ERROR (RFC 7541, section 6.3).
+#[test]
+fn header_table_sizes_beyond_any_limit() {
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[(1, u32::MAX)]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let mark = target.meter.start();
+    for _ in 0..50 {
+        let id = c.new_stream();
+        headers(&mut out, id, &request("GET", "/bytes?n=10"), true);
+    }
+    c.send(&out);
+    let answers = |frames: &[Frame]| frames.iter().filter(|f| f.kind == HEADERS).count();
+    let frames = c.frames_until(|frames| answers(frames) >= 50);
+    assert!(answers(&frames) >= 50, "not every request was answered");
+    target.meter.heap_within(&mark, MIB, "huge header table");
+
+    let mut c = Conn::open(target.connect(), &[]);
+    let mut out = Vec::new();
+    settings_ack(&mut out);
+    let mut block = Vec::new();
+    // A dynamic table size update to 1 MiB, past the 4,096 announced.
+    integer(&mut block, 0x20, 5, 1 << 20);
+    block.extend_from_slice(&request("GET", "/"));
+    headers(&mut out, 1, &block, true);
+    c.send(&out);
+    let end = c.end(Duration::from_secs(10));
+    assert_goaway(
+        &end,
+        COMPRESSION_ERROR,
+        "",
+        "table size update past the limit",
+    );
+    let _ = KIB;
+}
