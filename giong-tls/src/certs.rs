@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -84,6 +85,81 @@ impl Certificates {
         Ok(())
     }
 
+    /// One certificate chain in PEM form, the server's own certificate
+    /// first, whose private key stays in a separate process: the server never
+    /// reads the key.
+    ///
+    /// A small child process (the *key process*, `giong-tls-key-process`
+    /// in `ps`) reads `key_file`, checks the key, locks itself down with a
+    /// seccomp filter and from then on only signs handshakes for the server.
+    /// A bug that lets an attacker read the server's memory, or run code in
+    /// it, cannot take the key away; at most it can ask for signatures while
+    /// it lasts. Only full handshakes sign: resumed ones cost nothing more.
+    ///
+    /// The child is this program started again (`/proc/self/exe`), so make
+    /// the certificates before a sandbox that forbids running programs. The
+    /// server's user can still read `key_file` from disk: deny it to the
+    /// server after start-up (a Landlock or container policy, or a key file
+    /// readable only by a user the server then stops being) to keep the key
+    /// out of reach entirely. The key process exits when the last
+    /// certificate set using it is dropped, and with the server.
+    ///
+    /// Linux only for now; elsewhere it fails with
+    /// [`KeyProcessStart`](giong::error::Code::KeyProcessStart), as it does
+    /// when the key cannot be read or does not belong to the certificate.
+    ///
+    /// ```no_run
+    /// use giong_tls::{Certificates, TlsAcceptor};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let certs = Certificates::from_pem_isolated(&std::fs::read("api.pem")?, "/etc/api/key.pem")?;
+    /// let acceptor = TlsAcceptor::with_certificates(&certs)?;
+    /// # let _ = acceptor;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn from_pem_isolated(cert_chain: &[u8], key_file: impl AsRef<Path>) -> io::Result<Self> {
+        let key = certified_isolated(cert_chain, key_file.as_ref())?;
+        Ok(Self {
+            set: Arc::new(RwLock::new(Arc::from(vec![key]))),
+        })
+    }
+
+    /// Adds another chain whose private key stays in a key process of its
+    /// own, as with [`from_pem_isolated`](Self::from_pem_isolated).
+    pub fn add_pem_isolated(
+        &self,
+        cert_chain: &[u8],
+        key_file: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        let key = certified_isolated(cert_chain, key_file.as_ref())?;
+        let mut set = self.set.write().unwrap_or_else(|e| e.into_inner());
+        let mut keys = set.to_vec();
+        keys.push(key);
+        *set = Arc::from(keys);
+        Ok(())
+    }
+
+    /// Replaces the whole set with `chains`, each a certificate chain in PEM
+    /// form and the path of its private key file, read by a new key process
+    /// of its own, as with [`from_pem_isolated`](Self::from_pem_isolated).
+    /// Every chain is checked and every key process started first: on an
+    /// error nothing changes. The old key processes exit once the
+    /// handshakes still using them are done.
+    pub fn replace_pem_isolated(&self, chains: &[(&[u8], &Path)]) -> io::Result<()> {
+        if chains.is_empty() {
+            return Err(bad_certificate_data(
+                "replace_pem_isolated was given no certificate; a server needs at least one",
+            ));
+        }
+        let keys = chains
+            .iter()
+            .map(|(chain, key_file)| certified_isolated(chain, key_file))
+            .collect::<io::Result<Vec<_>>>()?;
+        *self.set.write().unwrap_or_else(|e| e.into_inner()) = Arc::from(keys);
+        Ok(())
+    }
+
     /// How many chains the set holds.
     pub fn len(&self) -> usize {
         self.current().len()
@@ -117,6 +193,17 @@ fn certified(cert_chain: &[u8], private_key: &[u8]) -> io::Result<Arc<CertifiedK
     let key = PrivateKeyDer::from_pem_slice(private_key).map_err(bad_key)?;
     let key = CertifiedKey::from_der(certs, key, &provider()).map_err(mismatched_key)?;
     Ok(Arc::new(key))
+}
+
+fn certified_isolated(cert_chain: &[u8], key_file: &Path) -> io::Result<Arc<CertifiedKey>> {
+    let certs: Vec<CertificateDer<'static>> = pem_certs(cert_chain)?;
+    let key = CertifiedKey::new(certs, crate::key_process::spawn(key_file)?);
+    match key.keys_match() {
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {
+            Ok(Arc::new(key))
+        }
+        Err(e) => Err(mismatched_key(e)),
+    }
 }
 
 /// Picks the certificate for a ClientHello.

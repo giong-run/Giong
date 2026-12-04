@@ -228,6 +228,8 @@ when it is no longer raised.
 | [GIONG-E2011](E2011.md) | `KtlsKeyUpdate` | the kernel cannot change TLS keys |
 | [GIONG-E2012](E2012.md) | `TlsKeysExhausted` | TLS keys used up |
 | [GIONG-E2013](E2013.md) | `TlsConfig` | TLS setting not possible here |
+| [GIONG-E2030](E2030.md) | `KeyProcessStart` | the key process did not start |
+| [GIONG-E2031](E2031.md) | `KeyProcessLost` | the key process stopped answering |
 
 ## giong-postgres
 

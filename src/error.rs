@@ -669,6 +669,15 @@ codes! {
     /// as client certificates on an acceptor made from a rustls
     /// configuration.
     TlsConfig = 2013, InvalidInput, "TLS setting not possible here";
+    /// The process that was to hold a private key apart from the server
+    /// (`Certificates::from_pem_isolated`) did not start: it could not be
+    /// run, the key file cannot be read or does not hold a usable key, or
+    /// the system cannot run it (it needs Linux).
+    KeyProcessStart = 2030, Other, "the key process did not start";
+    /// The process holding a private key apart from the server did not sign
+    /// for a handshake: it exited, was killed, or did not answer in time. The
+    /// handshake failed.
+    KeyProcessLost = 2031, BrokenPipe, "the key process stopped answering";
 
     // ---------------------------------------------------- giong-postgres
     /// The configuration or connection URL is not valid.

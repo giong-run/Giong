@@ -388,6 +388,15 @@ is loaded.
   examples give a child `scope.cancel_handle()` or open a `Scope` inside the child.
 - **Benchmarks are not tests.** Do not run `bench/*.sh` to check a change unless the task
   is about performance: they take long and need a quiet machine.
+- **giong-tls's key process runs before `main`, sealed.** `Certificates::from_pem_isolated`
+  re-executes `/proc/self/exe`; a `.init_array` function in `giong-tls/src/key_process.rs`
+  serves as the key process when `GIONG_TLS_KEY_PROCESS` is set and stdin is a
+  `SOCK_SEQPACKET` socket. Before `main`, std has not ignored `SIGPIPE`: send with
+  `MSG_NOSIGNAL`. After the seal, any system call missing from its seccomp list kills the
+  process (`dmesg` shows `audit: type=1326 ... syscall=N`): std's debug builds call
+  `fcntl(F_GETFD)` before closing a descriptor, and aws-lc-rs calls `fstat` on a thread's
+  first signature (hence the warm-up signature in every thread before the seal). Run
+  `tests/key_process.rs` with and without `--all-features` after touching it.
 
 ## Where the project is going
 

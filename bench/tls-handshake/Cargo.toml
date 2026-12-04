@@ -8,6 +8,8 @@ publish = false
 giong = { path = "../.." }
 giong-tls = { path = "../../giong-tls" }
 rcgen = "0.13"
+# getrusage, for the CPU time of a key process (BENCH_CPU).
+libc = "0.2"
 # The reference: tokio-rustls with rustls as it comes (aws-lc-rs, the
 # post-quantum group preferred), and with *ring* (X25519 only).
 tokio = { version = "1", features = ["rt", "net", "io-util"] }
