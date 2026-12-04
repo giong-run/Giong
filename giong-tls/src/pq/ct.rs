@@ -1,0 +1,265 @@
+//! Checks that ML-KEM-768 and SHA-3, as compiled, never branch on a secret
+//! and never use one to choose a memory address: the two ways a secret
+//! reaches the time an operation takes on today's processors.
+//!
+//! The method is ctgrind's (Adam Langley, 2010), the one BoringSSL runs:
+//! under Valgrind's memcheck the secret inputs are marked *undefined*, as
+//! if never written. Memcheck follows undefinedness through every
+//! instruction of the compiled program and reports a conditional jump or
+//! move, or an address, computed from an undefined value. Arithmetic on a
+//! secret is allowed; deciding on one is not. A result that is public by
+//! design (a ciphertext, the shared secret handed to the caller) is marked
+//! defined again before the test looks at it, and inside the code only
+//! [`public`] does that, at the places a comment there justifies.
+//!
+//! What it does not see: an instruction whose time depends on its operands
+//! (a division: `scripts/ct.sh` looks for those in the compiled functions),
+//! and anything in *ring* (X25519, the AEAD), which is checked upstream.
+//!
+//! The tests do nothing useful outside Valgrind and say so; run them with
+//! `scripts/ct.sh`, which builds them with the release profile (what users
+//! run) and fails on any report. Two planted bugs, a branch and a table
+//! lookup on a secret, prove each run can see what it looks for.
+//!
+//! giong-tls and giong-quic each keep an identical copy of this file.
+
+/// Valgrind's client requests (valgrind.h, memcheck.h).
+#[cfg(test)]
+pub(crate) mod valgrind {
+    const RUNNING_ON_VALGRIND: usize = 0x1001;
+    const COUNT_ERRORS: usize = 0x1201;
+    /// `VG_USERREQ_TOOL_BASE('M', 'C')`, memcheck's first request.
+    const MEMCHECK: usize = (b'M' as usize) << 24 | (b'C' as usize) << 16;
+    const MAKE_MEM_UNDEFINED: usize = MEMCHECK + 1;
+    const MAKE_MEM_DEFINED: usize = MEMCHECK + 2;
+
+    /// Valgrind's answer to `request`, or `default` when the program does
+    /// not run under Valgrind (the instructions then change nothing).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn request(default: usize, request: usize, arg1: usize, arg2: usize) -> usize {
+        let args = [request, arg1, arg2, 0, 0, 0];
+        let result;
+        // SAFETY: the sequence Valgrind recognises (valgrind.h, amd64):
+        // four rotations of rdi by 128 bits in all, which leave it as it
+        // was, then `xchg rbx, rbx`, which changes nothing. Valgrind reads
+        // the six words at rax and puts its answer in rdx.
+        unsafe {
+            core::arch::asm!(
+                "rol rdi, 3",
+                "rol rdi, 13",
+                "rol rdi, 61",
+                "rol rdi, 51",
+                "xchg rbx, rbx",
+                inout("rdx") default => result,
+                in("rax") args.as_ptr(),
+                inout("rdi") 0usize => _,
+                options(nostack),
+            );
+        }
+        result
+    }
+
+    /// The same for 64-bit Arm (valgrind.h, arm64).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn request(default: usize, request: usize, arg1: usize, arg2: usize) -> usize {
+        let args = [request, arg1, arg2, 0, 0, 0];
+        let result;
+        // SAFETY: rotations of x12 by 128 bits in all and `orr x10, x10,
+        // x10` change nothing; Valgrind reads the six words at x4 and puts
+        // its answer in x3.
+        unsafe {
+            core::arch::asm!(
+                "ror x12, x12, #3",
+                "ror x12, x12, #13",
+                "ror x12, x12, #51",
+                "ror x12, x12, #61",
+                "orr x10, x10, x10",
+                inout("x3") default => result,
+                in("x4") args.as_ptr(),
+                inout("x12") 0usize => _,
+                options(nostack),
+            );
+        }
+        result
+    }
+
+    /// Elsewhere Valgrind is not asked; the checks are skipped.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn request(default: usize, _: usize, _: usize, _: usize) -> usize {
+        default
+    }
+
+    pub(crate) fn running() -> bool {
+        request(0, RUNNING_ON_VALGRIND, 0, 0) != 0
+    }
+
+    /// The errors memcheck has reported so far.
+    pub(crate) fn errors() -> usize {
+        request(0, COUNT_ERRORS, 0, 0)
+    }
+
+    pub(crate) fn secret<T: ?Sized>(value: &T) {
+        let len = core::mem::size_of_val(value);
+        request(
+            0,
+            MAKE_MEM_UNDEFINED,
+            value as *const T as *const u8 as usize,
+            len,
+        );
+    }
+
+    pub(crate) fn public<T: ?Sized>(value: &T) {
+        let len = core::mem::size_of_val(value);
+        request(
+            0,
+            MAKE_MEM_DEFINED,
+            value as *const T as *const u8 as usize,
+            len,
+        );
+    }
+}
+
+/// Marks `value` as public for the check: computed from a secret, but
+/// published by the algorithm (and so free to decide on). Does nothing
+/// outside the tests.
+#[inline(always)]
+pub(crate) fn public<T: ?Sized>(value: &T) {
+    #[cfg(test)]
+    valgrind::public(value);
+    #[cfg(not(test))]
+    let _ = value;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valgrind;
+    use crate::pq::mlkem::{self, DecapsKey};
+    use crate::pq::sha3;
+
+    /// Runs `f` and gives the reports memcheck made meanwhile, or `None`
+    /// when the test runs outside Valgrind.
+    fn reports(f: impl FnOnce()) -> Option<usize> {
+        if !valgrind::running() {
+            eprintln!("not under Valgrind: nothing checked (run scripts/ct.sh)");
+            return None;
+        }
+        let before = valgrind::errors();
+        f();
+        Some(valgrind::errors() - before)
+    }
+
+    fn seed(n: u8) -> [u8; 64] {
+        std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(n))
+    }
+
+    /// Something the compiler cannot turn into arithmetic: a call it must
+    /// not make unless the branch is taken.
+    #[inline(never)]
+    fn count_a_taken_branch() {
+        static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_planted_branch_on_a_secret_is_reported() {
+        let found = reports(|| {
+            let secret = std::hint::black_box([0x5bu8; 4]);
+            valgrind::secret(&secret);
+            for &b in &secret {
+                if b & 1 == 1 {
+                    count_a_taken_branch();
+                }
+            }
+        });
+        if let Some(found) = found {
+            assert!(found > 0, "memcheck did not see a branch on a secret");
+        }
+    }
+
+    #[test]
+    fn a_planted_table_lookup_by_a_secret_is_reported() {
+        let found = reports(|| {
+            let table: [u8; 256] = std::array::from_fn(|i| i as u8 ^ 0x3c);
+            let secret = std::hint::black_box([7u8; 4]);
+            valgrind::secret(&secret);
+            let mut sum = 0u8;
+            for &b in &secret {
+                sum = sum.wrapping_add(std::hint::black_box(&table)[usize::from(b)]);
+            }
+            // The sum is secret too: looking at it would be a third report.
+            valgrind::public(&sum);
+            std::hint::black_box(sum);
+        });
+        if let Some(found) = found {
+            assert!(found > 0, "memcheck did not see a lookup by a secret");
+        }
+    }
+
+    #[test]
+    fn key_generation_decides_nothing_on_the_seed() {
+        let found = reports(|| {
+            let seed = seed(1);
+            valgrind::secret(&seed);
+            let key = DecapsKey::generate(seed);
+            // The encapsulation key is what the peer is sent.
+            valgrind::public(key.encaps_key());
+            assert_eq!(key.encaps_key().len(), mlkem::ENCAPS_KEY);
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+    }
+
+    #[test]
+    fn encapsulation_decides_nothing_on_its_randomness() {
+        let key = DecapsKey::generate(seed(2));
+        let found = reports(|| {
+            let m = std::hint::black_box([0xa5u8; 32]);
+            valgrind::secret(&m);
+            let (c, k) = mlkem::encapsulate(key.encaps_key(), m).expect("a key of our own");
+            valgrind::public(&c);
+            valgrind::public(&k);
+            assert_eq!(key.decapsulate(&c), k);
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+    }
+
+    #[test]
+    fn decapsulation_decides_nothing_on_the_key_whatever_the_ciphertext() {
+        let mut key = DecapsKey::generate(seed(3));
+        let (c, k) = mlkem::encapsulate(key.encaps_key(), [9; 32]).expect("a key of our own");
+        let mut changed = c;
+        changed[17] ^= 1;
+        let mut tail = c;
+        tail[mlkem::CIPHERTEXT - 1] ^= 0x80;
+        let found = reports(|| {
+            key.mark_secret_for_tests();
+            for (ciphertext, accepted) in [(c, true), (changed, false), (tail, false)] {
+                let shared = key.decapsulate(&ciphertext);
+                // The caller gets the secret; whether it is the agreed one
+                // or the rejection's must not show in the time taken.
+                valgrind::public(&shared);
+                assert_eq!(shared == k, accepted);
+            }
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+    }
+
+    #[test]
+    fn sha3_decides_nothing_on_what_it_hashes() {
+        let found = reports(|| {
+            let message: [u8; 300] = std::array::from_fn(|i| (i * 7) as u8);
+            valgrind::secret(&message);
+            let mut a = sha3::sha3_256(&[&message]);
+            let mut b = sha3::sha3_512(&[&message[..5], &message[5..]]);
+            let mut c: [u8; 64] = sha3::shake256(&[&message]);
+            let mut d = [0u8; 400];
+            sha3::shake128(&[&message]).squeeze(&mut d);
+            for out in [&mut a[..], &mut b[..], &mut c[..], &mut d[..]] {
+                valgrind::public(out);
+                assert!(out.iter().any(|&x| x != 0));
+            }
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+    }
+}

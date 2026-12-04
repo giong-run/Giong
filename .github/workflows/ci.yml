@@ -871,6 +871,28 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  # giong's own cryptography (ML-KEM-768 and SHA-3, src/pq of giong-tls and giong-quic)
+  # as the compiler built it with the release profile: under Valgrind's memcheck, with
+  # the secrets marked undefined, no branch, conditional move or address may depend on
+  # one, and no division instruction may appear (scripts/ct.sh, src/pq/ct.rs). On every
+  # pull request: a compiler or code change that adds a secret-dependent branch should
+  # learn it before the merge queue, and the job takes a few minutes.
+  constant-time:
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - name: "net: install valgrind"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: valgrind
+      - run: scripts/ct.sh
+
   # Proofs with the Kani model checker for the unsafe core: the slab, the
   # receive buffer pool against a model of the kernel's buffer rings,
   # KernelBox, and the lifetime of an io_uring operation across cancel and
@@ -1035,7 +1057,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [io_uring, epoll, tsan io_uring, tsan epoll]
+        check: [io_uring, epoll, tsan io_uring, tsan epoll, constant-time]
     env:
       ROUNDS: 2
       GIONG_TEST_EXPECT_DRIVER: io_uring
@@ -1052,11 +1074,18 @@ jobs:
       # image's own PostgreSQL 16 and MySQL 8.0 (the arm64 image ships them
       # too), the kernel's tls module.
       - name: "net: install redis-server and pgbouncer, load tls"
+        if: matrix.check != 'constant-time'
         uses: ./.github/actions/apt-install
         with:
           packages: redis-server pgbouncer
           stop-services: redis-server pgbouncer
           modules: tls
+      # scripts/ct.sh on arm64: NEON code and Arm's conditional instructions.
+      - name: "net: install valgrind"
+        if: matrix.check == 'constant-time'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: valgrind
       # ThreadSanitizer cannot map its shadow memory with more address-space
       # randomisation (28 bits is this image's default; set it in case that changes).
       - if: startsWith(matrix.check, 'tsan')
@@ -1072,6 +1101,7 @@ jobs:
               epoll) scripts/check.sh epoll ;;
               "tsan io_uring") ROUNDS=1 scripts/check.sh tsan ;;
               "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 scripts/check.sh tsan ;;
+              constant-time) scripts/ct.sh ;;
           esac
 
   # The macOS and Windows workflows, run from here outside pull requests (the
@@ -1101,7 +1131,7 @@ jobs:
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, kani, verus, sim, quic, musl, arm64, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -31,6 +31,8 @@
 #   giong-http/src/h2/frame.rs, the pinned files of verify/pins.txt)
 #                             scripts/verus.py drift (also --quick), then
 #                             scripts/verus.py all (scripts/verus.py install)
+#   giong's own cryptography (src/pq of giong-tls or giong-quic, scripts/ct.sh)
+#                             scripts/ct.sh: no decision on a secret in the compiled code
 #   code that parses bytes from the network
 #                             every fuzz target of that crate for FUZZ_SECS (30) seconds
 #   a Cargo.toml, Cargo.lock or deny.toml
@@ -136,6 +138,7 @@ SEMVER=0               # a published crate's library code changed
 TSAN=0                 # ThreadSanitizer applies
 LOOM=0                 # the loom models apply
 VERUS=0                # a Verus proof, or what one proves (docs/verus.md)
+CT=0                   # giong's own cryptography (src/pq): scripts/ct.sh
 DEPS=0                 # dependencies or the supply-chain policy changed
 SOAK=()                # files on a soak path (docs/RELEASING.md, "How long to soak")
 CHANGELOG_ENTRY=0
@@ -187,6 +190,9 @@ for f in "${FILES[@]}"; do
     esac
     if [ -f verify/pins.txt ] && grep -q " $f " verify/pins.txt; then VERUS=1; fi
     case "$f" in
+        giong-tls/src/pq/*|giong-quic/src/pq/*|scripts/ct.sh) CT=1 ;;
+    esac
+    case "$f" in
         src/net/dns.rs|src/net/dns/*|fuzz/*) FUZZ[.]=1 ;;
         giong-http/src/*|giong-http/fuzz/*) FUZZ[giong-http]=1 ;;
         giong-tls/src/ktls*|giong-tls/fuzz/*) FUZZ[giong-tls]=1 ;;
@@ -223,6 +229,7 @@ GATE=()
 [ "$TSAN" = 1 ] && GATE+=("ThreadSanitizer, one round (scripts/check.sh tsan)")
 [ "$LOOM" = 1 ] && GATE+=("loom (scripts/check.sh loom)")
 [ "$VERUS" = 1 ] && GATE+=("Verus proofs and planted bugs (scripts/verus.py all)")
+[ "$CT" = 1 ] && GATE+=("constant-time check of src/pq (scripts/ct.sh)")
 [ "$DEPS" = 1 ] && GATE+=("supply chain (cargo deny --workspace check)")
 for d in "${!FUZZ[@]}"; do GATE+=("fuzz ${d/#./giong}: every target, ${FUZZ_SECS}s each"); done
 if [ ${#GATE[@]} -gt 0 ]; then
@@ -318,6 +325,9 @@ if [ "$MODE" = gate ]; then
     fi
     if [ "$VERUS" = 1 ] && need "test -x target/verus/verus-x86-linux/verus || test -x \"\${VERUS:-}\"" "Verus (pinned in scripts/verus.py)"; then
         step "verus" python3 scripts/verus.py all
+    fi
+    if [ "$CT" = 1 ] && need "valgrind --version && objdump --version" "valgrind and objdump"; then
+        step "constant time (scripts/ct.sh)" scripts/ct.sh
     fi
     if [ "$SEMVER" = 1 ] && need "cargo semver-checks --version" "cargo-semver-checks"; then
         step "semver" scripts/semver.sh

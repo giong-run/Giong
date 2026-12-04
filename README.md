@@ -729,6 +729,13 @@ below; the other crates and the example API describe theirs in their READMEs.
 
 Also:
 
+- **Constant time** (`scripts/ct.sh`, every pull request): giong's own ML-KEM-768 and
+  SHA-3 (`src/pq` of giong-tls and giong-quic), built with the release profile, run under
+  Valgrind's memcheck with every secret marked undefined, so that a branch, a conditional
+  move or a memory address computed from a secret is reported and fails the run; two
+  planted bugs (a branch and a table lookup on a secret) must be reported in every run.
+  The compiled functions are also searched for division instructions, whose time depends
+  on their operands.
 - **ThreadSanitizer** (`scripts/check.sh tsan`, Rust nightly) over the workspace's tests,
   on both drivers: no data race. Two things are handled specially, both because of the tool:
   sanitizer builds close descriptors with `close(2)`, after handing queued operations to
