@@ -8,13 +8,32 @@
 //!
 //! Prints the microseconds a connection took.
 //!
+//!   bench-tls-handshake kem <giong|aws-lc-rs> <rounds>
+//!   bench-tls-handshake kem-count <giong|aws-lc-rs> <key exchanges>
+//!
+//! ML-KEM-768 alone, as one key exchange uses it: a key pair, an
+//! encapsulation to it, the decapsulation. `kem` prints the median and
+//! the fastest of `rounds` timings of each (20 operations a timing), in
+//! microseconds, and for giong those of a hundred Keccak permutations, of
+//! one state and of four at once; `kem-count` only runs them, for callgrind. `giong` is the
+//! text of giong-tls/src/pq compiled into this program, so that its
+//! functions can be called one at a time; a build with
+//! `--cfg giong_pq_portable` runs its code for any processor on one that
+//! has AVX2.
+//!
 //! Stacks: `giong` (giong-tls as it comes; `GIONG_TLS_KX=classical` gives
 //! the key exchange it had before, `GIONG_DRIVER` picks the driver),
 //! `tokio-rustls` (rustls' defaults: aws-lc-rs, X25519MLKEM768 preferred)
 //! and `tokio-rustls-ring` (rustls on *ring*: X25519).
 
+use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// giong-tls' post-quantum key exchange, the same files.
+#[allow(dead_code, unused_imports)]
+#[path = "../../../giong-tls/src/pq/mod.rs"]
+mod pq;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -22,6 +41,10 @@ fn main() {
     let [_, stack, mode, n] = &args[..] else {
         panic!("{usage}");
     };
+    if stack == "kem" || stack == "kem-count" {
+        let n: usize = n.parse().expect(usage);
+        return kem(mode, stack == "kem-count", n);
+    }
     let resumed = match mode.as_str() {
         "full" => false,
         "resumed" => true,
@@ -179,4 +202,107 @@ fn tokio(
         }
         check(resumed, resumptions, n, start);
     });
+}
+
+/// ML-KEM-768 alone: see the top of the file.
+fn kem(which: &str, count: bool, n: usize) {
+    use aws_lc_rs::kem::{DecapsulationKey, EncapsulationKey, ML_KEM_768};
+    use pq::mlkem;
+
+    let seed = |i: usize| -> [u8; 64] { std::array::from_fn(|at| (at * 7 + i) as u8) };
+    match (which, count) {
+        ("giong", true) => {
+            for i in 0..n {
+                let key = mlkem::DecapsKey::generate(black_box(seed(i)));
+                let (c, shared) = mlkem::encapsulate(black_box(key.encaps_key()), [i as u8; 32])
+                    .expect("a key of our own");
+                assert_eq!(key.decapsulate(black_box(&c)), shared);
+            }
+        }
+        ("aws-lc-rs", true) => {
+            for _ in 0..n {
+                let key = DecapsulationKey::generate(&ML_KEM_768).expect("a key");
+                let public = key.encapsulation_key().expect("its public half");
+                let bytes = public.key_bytes().expect("its bytes");
+                let peer = EncapsulationKey::new(&ML_KEM_768, black_box(bytes.as_ref()))
+                    .expect("a key of its own");
+                let (c, shared) = peer.encapsulate().expect("a ciphertext");
+                let back = key.decapsulate(black_box(c.as_ref()).into()).expect("a secret");
+                assert_eq!(back.as_ref(), shared.as_ref());
+            }
+        }
+        ("giong", false) => {
+            let mut i = 0;
+            timed("key pair", n, || {
+                i += 1;
+                black_box(mlkem::DecapsKey::generate(black_box(seed(i))));
+            });
+            let key = mlkem::DecapsKey::generate(seed(0));
+            let public = *key.encaps_key();
+            timed("encapsulation", n, || {
+                black_box(mlkem::encapsulate(black_box(&public), black_box([9; 32])));
+            });
+            let (c, _) = mlkem::encapsulate(&public, [9; 32]).expect("a key of our own");
+            timed("decapsulation", n, || {
+                black_box(key.decapsulate(black_box(&c)));
+            });
+            // A hundred blocks of SHAKE128 are a hundred permutations.
+            let mut blocks = vec![0u8; 100 * 168];
+            timed("100 Keccak permutations", n / 10, || {
+                pq::sha3::shake128(&[black_box(&[1, 2, 3])]).squeeze(black_box(&mut blocks));
+            });
+            let tails = [[0u8, 0], [1, 0], [2, 0], [0, 1]];
+            timed("100 Keccak permutations of four states", n / 10, || {
+                let tails = black_box([&tails[0][..], &tails[1], &tails[2], &tails[3]]);
+                let mut four = pq::sha3::shake128x4(black_box(&[7; 32]), tails);
+                for _ in 1..100 {
+                    four.next();
+                }
+                let mut out = [[0u8; 168]; 4];
+                four.read(&mut out);
+                black_box(out);
+            });
+        }
+        ("aws-lc-rs", false) => {
+            timed("key pair", n, || {
+                // With its encapsulation key made, as a key share needs it.
+                let key = DecapsulationKey::generate(&ML_KEM_768).expect("a key");
+                black_box(key.encapsulation_key().expect("its public half"));
+            });
+            let key = DecapsulationKey::generate(&ML_KEM_768).expect("a key");
+            let public = key.encapsulation_key().expect("its public half");
+            let bytes = public.key_bytes().expect("its bytes");
+            timed("encapsulation", n, || {
+                // From the bytes a peer sent, as giong's takes them.
+                let peer = EncapsulationKey::new(&ML_KEM_768, black_box(bytes.as_ref()))
+                    .expect("a key of its own");
+                black_box(peer.encapsulate().expect("a ciphertext"));
+            });
+            let (c, _) = public.encapsulate().expect("a ciphertext");
+            timed("decapsulation", n, || {
+                black_box(key.decapsulate(black_box(c.as_ref()).into()).expect("a secret"));
+            });
+        }
+        _ => panic!("kem <giong|aws-lc-rs> <rounds>"),
+    }
+}
+
+/// Prints the median and the fastest of `rounds` timings of 20 runs of
+/// `f`, in microseconds a run.
+fn timed(name: &str, rounds: usize, mut f: impl FnMut()) {
+    let mut ns: Vec<u128> = (0..rounds)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..20 {
+                f();
+            }
+            start.elapsed().as_nanos() / 20
+        })
+        .collect();
+    ns.sort_unstable();
+    println!(
+        "{name}\t{:.2}\t{:.2}",
+        ns[rounds / 2] as f64 / 1e3,
+        ns[0] as f64 / 1e3
+    );
 }

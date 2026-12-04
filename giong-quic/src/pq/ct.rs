@@ -12,6 +12,10 @@
 //! defined again before the test looks at it, and inside the code only
 //! [`public`] does that, at the places a comment there justifies.
 //!
+//! Each check runs both copies of the code: the one compiled for AVX2
+//! (which Valgrind runs where the processor has it) and the one for any
+//! processor.
+//!
 //! What it does not see: an instruction whose time depends on its operands
 //! (a division: `scripts/ct.sh` looks for those in the compiled functions),
 //! and anything in *ring* (X25519, the AEAD), which is checked upstream.
@@ -138,15 +142,17 @@ mod tests {
     use crate::pq::mlkem::{self, DecapsKey};
     use crate::pq::sha3;
 
-    /// Runs `f` and gives the reports memcheck made meanwhile, or `None`
-    /// when the test runs outside Valgrind.
-    fn reports(f: impl FnOnce()) -> Option<usize> {
+    /// Runs `f` twice, with the AVX2 code where this processor runs it and
+    /// with the code for any processor, and gives the reports memcheck made
+    /// meanwhile, or `None` when the test runs outside Valgrind.
+    fn reports(mut f: impl FnMut()) -> Option<usize> {
         if !valgrind::running() {
             eprintln!("not under Valgrind: nothing checked (run scripts/ct.sh)");
             return None;
         }
         let before = valgrind::errors();
         f();
+        crate::pq::portable(&mut f);
         Some(valgrind::errors() - before)
     }
 

@@ -19,6 +19,9 @@
 #       giong-epoll   giong with the offloads on the epoll driver.
 #       giong-quic    the giong-quic crate (what users run): one task per
 #                     connection and per stream, write_all from a slice.
+#       giong-native  the same server on giong's own QUIC engine instead of
+#                     quinn-proto (unstable-native-quic,
+#                     GIONG_QUIC_ENGINE=native).
 #       quinn-copy    quinn writing with write_all from a slice too, so the
 #                     copy into quinn-proto matches giong-quic's (quinn's
 #                     default here is the zero-copy write_chunk).
@@ -65,6 +68,7 @@ server_cmd() {
     giong) echo "$BIN/server-proto-giong --offload 1" ;;
     giong-epoll) echo "$BIN/server-proto-giong --offload 1 --epoll 1" ;;
     giong-quic) echo "$BIN/server-giong-quic" ;;
+    giong-native) echo "env GIONG_QUIC_ENGINE=native $BIN/server-giong-quic" ;;
     quinn-copy) echo "$BIN/server-quinn --copy 1" ;;
   esac
 }
@@ -79,7 +83,7 @@ workload_args() {
   echo "# $(date -u +%FT%TZ) $(uname -r) $(nproc) cpus; $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
   echo "# rustc $(rustc --version | cut -d' ' -f2); rounds=$ROUNDS secs=$SECS warmup=$WARMUP server_cpu=$SERVER_CPU client_cpus=$CLIENT_CPUS"
 } > "$OUT/env.txt"
-[ -f "$CSV" ] || echo "round,workload,server,req_s,gbit_s,p50_us,p99_us,srv_cpu_pct,srv_us_per_req,srv_ns_per_kib,cli_cpu_pct,errors" > "$CSV"
+[ -f "$CSV" ] || echo "round,workload,server,req_s,gbit_s,p50_us,p99_us,p999_us,max_us,mean_us,srv_cpu_pct,srv_us_per_req,srv_ns_per_kib,cli_cpu_pct,errors,cli_lost_packets,cli_congestion_events,cli_max_rtt_us,srv_dgrams_per_req,srv_acks_per_req" > "$CSV"
 
 for round in $(seq 1 "$ROUNDS"); do
   for w in $WORKLOADS; do
