@@ -534,6 +534,9 @@ pub struct Connection {
     pto_count: u32,
     /// Ack-eliciting probe packets owed per space after a PTO.
     probes: [u8; 3],
+    /// Handshake retransmissions left that go before the PTO, on a sign
+    /// that the peer lost our CRYPTO data (RFC 9002, 6.2.3).
+    speedups: u8,
     /// When the last packet was sent (the client's anti-deadlock timer).
     last_sent: Instant,
     /// Packets declared lost so far.
@@ -564,6 +567,10 @@ fn sidx(s: SpaceId) -> usize {
         SpaceId::Data => 2,
     }
 }
+
+/// Handshake retransmissions per connection that go before their PTO
+/// ([`Connection::speed_up`]).
+const HANDSHAKE_SPEEDUPS: u8 = 2;
 
 const SPACES: [SpaceId; 3] = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
 
@@ -785,6 +792,7 @@ impl Connection {
             in_flight: 0,
             pto_count: 0,
             probes: [0; 3],
+            speedups: HANDSHAKE_SPEEDUPS,
             last_sent: now,
             lost_packets: 0,
             ack_only: false,
@@ -1645,7 +1653,16 @@ impl Connection {
         } else {
             let Some(keys) = &self.keys[i] else {
                 // Keys not there yet (a reordered Handshake packet) or
-                // gone.
+                // gone. A client with no Handshake keys yet that gets one
+                // lost the server's Initial (RFC 9002, 6.2.3): its Initial
+                // probe, with the ACK the server needs to send it again,
+                // goes now rather than at the PTO.
+                if self.side == Initiator::Client
+                    && !self.discarded[i]
+                    && self.keys[sidx(SpaceId::Handshake)].is_none()
+                {
+                    self.speed_up(SpaceId::Initial);
+                }
                 return Ok(());
             };
             (keys.remote.header.as_ref(), keys.remote.packet.as_ref())
@@ -1882,6 +1899,13 @@ impl Connection {
                 self.detect_lost(now, space);
             }
             Frame::Crypto { offset, data } => {
+                // CRYPTO data we had already: the peer sent it again, so it
+                // probably lacks ours (RFC 9002, 6.2.3).
+                if space != SpaceId::Data
+                    && offset + data.len() as u64 <= self.hs.crypto_received(space)
+                {
+                    self.speed_up(space);
+                }
                 self.hs.on_crypto(space, offset, data)?;
                 self.handshake_progress(now)?;
             }
@@ -2320,6 +2344,32 @@ impl Connection {
         best.map(|(t, s)| (t, s, false))
     }
 
+    /// Sends `space`'s unacknowledged CRYPTO data again now, in a probe,
+    /// a few times per connection only: an endpoint that always answered
+    /// what it cannot use would keep a loop of packets going.
+    fn speed_up(&mut self, space: SpaceId) {
+        if self.speedups == 0 || self.confirmed {
+            return;
+        }
+        let i = sidx(space);
+        let unacked: Vec<Retx> = self.spaces[i]
+            .sent()
+            .filter(|p| p.ack_eliciting)
+            .filter_map(|p| self.retx.get(&p.token))
+            .flatten()
+            .filter(|r| matches!(r, Retx::Crypto(..)))
+            .cloned()
+            .collect();
+        if unacked.is_empty() {
+            return;
+        }
+        self.speedups -= 1;
+        self.probes[i] = self.probes[i].max(1);
+        for r in unacked {
+            self.on_lost(r);
+        }
+    }
+
     /// A PTO fired in `space`: up to two ack-eliciting probes, carrying the
     /// data of the oldest packets in flight again when there is no new
     /// data (RFC 9002, 6.2.4).
@@ -2333,19 +2383,39 @@ impl Connection {
         let tokens: Vec<u32> = self.spaces[i]
             .sent()
             .filter(|p| p.ack_eliciting)
-            .take(2)
             .map(|p| p.token)
             .collect();
+        // The data of the two oldest packets that still carry some goes
+        // again, taken out of them (RFC 9002, 6.2.4): left in, the same
+        // packets would be picked at every PTO, and what came after them,
+        // a response say, never.
+        let mut taken = 0;
         for token in tokens {
-            if let Some(records) = self.retx.get(&token).cloned() {
-                for r in records {
-                    // Not a token: the peer would have it twice if the
-                    // packet was only late. It goes again once lost.
-                    if !matches!(r, Retx::MtuProbe(_) | Retx::NewToken(_)) {
-                        self.on_lost(r);
-                    }
+            if taken == 2 {
+                break;
+            }
+            let Some(records) = self.retx.get_mut(&token) else {
+                continue;
+            };
+            // Not a token: the peer would have it twice if the packet was
+            // only late. It goes again once lost. Nor an MTU probe.
+            let stays = |r: &Retx| matches!(r, Retx::MtuProbe(_) | Retx::NewToken(_));
+            if records.iter().all(stays) {
+                continue;
+            }
+            let mut again = self.retx_spare.pop().unwrap_or_default();
+            again.extend(records.iter().filter(|r| !stays(r)).cloned());
+            records.retain(stays);
+            if records.is_empty() {
+                if let Some(empty) = self.retx.remove(&token) {
+                    self.recycle(empty);
                 }
             }
+            for r in again.drain(..) {
+                self.on_lost(r);
+            }
+            self.recycle(again);
+            taken += 1;
         }
     }
 
@@ -4597,6 +4667,68 @@ mod tests {
         assert_eq!(got, 100_000);
         assert!(p.client.ecn_capable(), "the server never counted marks");
         assert!(p.server.ecn_capable());
+    }
+
+    #[test]
+    fn requests_get_through_thirty_percent_loss() {
+        // The interop runner's handshakeloss case: connections that each
+        // fetch a small file through 30% loss both ways, here 2000 of them
+        // on seeded loss with the interop endpoint's 60 s idle timeout.
+        // Three stalled for good before handshake retransmissions went
+        // ahead of the PTO and a PTO stopped resending the same old
+        // packets (seeds 742, 1294 and 1576).
+        let config = Config {
+            idle_timeout: Duration::from_secs(60),
+            ..Config::default()
+        };
+        let mut times = Vec::new();
+        for seed in 0..2000u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut p = pair(config.clone());
+            let start = p.now;
+            let mut id = None;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.run_lossy(
+                    Duration::from_secs(300),
+                    |_, _, _| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        if x % 100 < 30 {
+                            Fate::Drop
+                        } else {
+                            Fate::Deliver
+                        }
+                    },
+                    |c, s| {
+                        if id.is_none() && c.is_established() {
+                            let i = c.open(Dir::Bi).unwrap();
+                            c.write(i, Bytes::from_static(b"GET /"));
+                            c.finish(i);
+                            id = Some(i);
+                        }
+                        let Some(id) = id else {
+                            return false;
+                        };
+                        if s.accept_stream().is_some() {
+                            s.write(id, Bytes::from(vec![0; 1000]));
+                            s.finish(id);
+                        }
+                        s.read(id, |_| {});
+                        c.read(id, |_| {});
+                        c.is_finished(id)
+                    },
+                );
+                p.now - start
+            }));
+            match r {
+                Ok(t) => times.push(t),
+                Err(_) => panic!("seed {seed}: the request never got through"),
+            }
+        }
+        times.sort();
+        // Measured: p50 27 ms, p99 8 s of virtual time (15.4 s before).
+        assert!(times[times.len() * 99 / 100] < Duration::from_secs(10));
     }
 
     #[test]
