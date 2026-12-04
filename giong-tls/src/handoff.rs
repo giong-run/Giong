@@ -8,15 +8,17 @@
 //! post-handshake message half received. What moves is what the records
 //! need: the two directions' AEAD keys, IVs and sequence numbers, the
 //! suite's record limit, ALPN, the peer's certificates, whether the session
-//! was resumed, and the ciphertext received but not yet opened.
+//! was resumed, the ciphertext received but not yet opened, and a server's
+//! own key schedule: its two application traffic secrets, from which a
+//! `KeyUpdate` derives the next keys.
 //!
-//! What does not move is rustls' key schedule (its `KernelConnection`):
-//! rustls gives the traffic secrets out only as keys and IVs, and the next
-//! secret of a `KeyUpdate` is derived from the secret, not from the key. A
-//! connection handed over therefore cannot change its keys: a `KeyUpdate`
-//! from the peer, or this side reaching the suite's record limit (2^24.5
-//! records for AES-GCM), ends it with an alert, and the client connects
-//! again. Browsers do not send `KeyUpdate` on HTTP connections in practice.
+//! A server keeps its own key schedule when giong-tls caught its traffic
+//! secrets during the handshake (configurations giong-tls makes). One whose
+//! schedule rustls kept (its `KernelConnection`, which gives the secrets
+//! out only as keys and IVs), and a client, move without one and cannot
+//! change their keys: a `KeyUpdate` from the peer, or this side reaching
+//! the suite's record limit (2^24.5 records for AES-GCM), ends the
+//! connection with an alert, and the client connects again.
 //!
 //! The state holds secrets. [`HandoffState`] zeroes its bytes when dropped;
 //! the caller sends it only to a process it has checked (giong-http checks

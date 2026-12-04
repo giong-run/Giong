@@ -130,7 +130,10 @@ the others are from 0.4's run on the same kind of VM.
   [`bench/results/tls-idle/`](../bench/results/tls-idle/README.md)). On `main` after
   1.6.9 (not released yet), an idle HTTPS/1.1 connection parks out of its task with its
   record keys given back: 1.6 KiB of heap, and 8,000 of them take 19.3 MiB instead of 27.5
-  ([`bench/results/tls-park/`](../bench/results/tls-park/README.md)).
+  ([`bench/results/tls-park/`](../bench/results/tls-park/README.md)). A TLS server then
+  also keeps its own TLS 1.3 key schedule instead of rustls' connection state: 0.9 KiB of
+  heap, and 8,000 idle connections take 14.1 MiB
+  ([`bench/results/tls-schedule/`](../bench/results/tls-schedule/README.md)).
 - **A connection's future keeps across an `.await` only what waiting for the next request
   needs** (1.5.2). rustc gives every local that lives across more than one `.await` its own
   room in every state of the future, waiting included, so the request being answered, the

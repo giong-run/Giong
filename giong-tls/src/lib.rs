@@ -487,6 +487,7 @@ fn server_configs(
     // Connections hand their keys to giong-tls' own records after the
     // handshake (see `records`), or to the kernel.
     config.enable_secret_extraction = true;
+    records::capture::Catcher::install(&mut config);
     let chacha = config.clone();
     config.ignore_client_order = true;
     Ok((config, chacha))
@@ -524,7 +525,12 @@ impl TlsAcceptor {
         Self::with_config(config)
     }
 
-    fn with_config(config: Arc<ServerConfig>) -> Self {
+    fn with_config(mut config: Arc<ServerConfig>) -> Self {
+        // Records keep the key schedule themselves when they catch the
+        // traffic secrets (see `records::capture`).
+        if records::allowed(config.enable_secret_extraction) {
+            records::capture::Catcher::install(Arc::make_mut(&mut config));
+        }
         Self {
             config,
             chacha: None,
