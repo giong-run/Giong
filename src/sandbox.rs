@@ -389,7 +389,12 @@ fn sealed_lines() -> Vec<LayerReport> {
 /// Start every helper process the service needs before sealing: after it,
 /// nothing can run a program, so a child started later (a TLS key process
 /// for certificates kept out of the server, a `Command`) fails with `EPERM`.
-/// Children started before keep running.
+/// Children started before keep running. The same holds for rings: the
+/// workers' rings are made at start-up, but anything that would make one
+/// later (a second runtime, a worker started after the seal) fails. A
+/// process under LeakSanitizer cannot check for leaks at exit once sealed,
+/// because LeakSanitizer attaches to the process with `ptrace`; run sealed
+/// processes with `ASAN_OPTIONS=detect_leaks=0`.
 ///
 /// The layers ([`Layer::Landlock`], [`Layer::Seccomp`]) are those of the
 /// [module documentation](self); like the others, they cannot be lifted.

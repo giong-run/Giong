@@ -22,9 +22,16 @@ const CASE: &str = "GIONG_SEAL_CASE";
 /// the child failed.
 fn run_case(case: &str, env: &[(&str, &str)]) -> String {
     let exe = std::env::current_exe().unwrap();
+    // LeakSanitizer checks for leaks at exit by attaching to the process
+    // with ptrace, which a sealed process refuses (scripts/check.sh asan).
+    let asan = match std::env::var("ASAN_OPTIONS") {
+        Ok(o) => format!("{o} detect_leaks=0"),
+        Err(_) => "detect_leaks=0".to_string(),
+    };
     let out = Command::new(exe)
         .args(["--exact", "child", "--nocapture", "--test-threads=1"])
         .env(CASE, case)
+        .env("ASAN_OPTIONS", asan)
         .env_remove("GIONG_SANDBOX")
         .envs(env.iter().copied())
         .output()
