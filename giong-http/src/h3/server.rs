@@ -1110,8 +1110,7 @@ async fn exchange<H: Handler>(
         if content_length.is_some_and(|cl| cl != 0) {
             return Err(Stop::Stream(Code::MessageError));
         }
-        let mut call = Call::new(conn, handler.call(req));
-        let response = poll_fn(|cx| call.poll(cx)).await;
+        let response = answer(conn, send, handler.call(req)).await?;
         return respond(conn, send, response, head_only).await;
     }
 
@@ -1168,8 +1167,7 @@ async fn exchange<H: Handler>(
         let start = req.head.len;
         req.body = BodyBytes::InBuffer(start..req.buf.len());
         req.charge = charge;
-        let mut call = Call::new(conn, handler.call(req));
-        let response = poll_fn(|cx| call.poll(cx)).await;
+        let response = answer(conn, send, handler.call(req)).await?;
         return respond(conn, send, response, head_only).await;
     };
 
@@ -1267,19 +1265,27 @@ async fn exchange<H: Handler>(
         let response = loop {
             // `100 Continue` goes out when the handler first asks for the
             // body, as over HTTP/1.1.
-            let step = poll_fn(|cx| {
-                if let Poll::Ready(response) = call.poll(cx) {
-                    return Poll::Ready(Some(response));
-                }
-                if !continued && pipe.poll_asked(cx.waker()) {
-                    return Poll::Ready(None);
-                }
-                Poll::Pending
-            })
-            .await;
+            let step = {
+                let mut stopped = pin!(send.stopped());
+                poll_fn(|cx| {
+                    if let Poll::Ready(response) = call.poll(cx) {
+                        return Poll::Ready(Some(Some(response)));
+                    }
+                    if !continued && pipe.poll_asked(cx.waker()) {
+                        return Poll::Ready(Some(None));
+                    }
+                    // The client cancelled the request (see `answer`).
+                    if stopped.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
             match step {
-                Some(response) => break response,
-                None => {
+                Some(Some(response)) => break response,
+                None => return Err(Stop::Gone),
+                Some(None) => {
                     continued = true;
                     interim(conn, send, 100).await?;
                 }
@@ -1305,6 +1311,33 @@ async fn exchange<H: Handler>(
     // body is not read. The first end of a pipe is the one that counts.
     pipe.finish(Err(Failure::Abandoned));
     result
+}
+
+/// Runs a handler until it answers, or until the client cancels the
+/// request by asking the server to stop sending (`STOP_SENDING`, RFC 9114
+/// section 4.1.1): then the handler is dropped at once, as over HTTP/2,
+/// so that a client cancelling requests as fast as it sends them (the
+/// rapid reset of CVE-2023-44487, carried over to HTTP/3) leaves no work
+/// running behind it, and its stream credit comes back.
+async fn answer<F: Future<Output = Response>>(
+    conn: &Conn,
+    send: &mut SendStream,
+    future: F,
+) -> Result<Response, Stop> {
+    let mut call = Call::new(conn, future);
+    let mut stopped = pin!(send.stopped());
+    poll_fn(|cx| {
+        if let Poll::Ready(response) = call.poll(cx) {
+            return Poll::Ready(Ok(response));
+        }
+        // Looked at only while the handler waits: one that answers at once
+        // costs nothing more. The connection's end counts as a stop.
+        match stopped.as_mut().poll(cx) {
+            Poll::Ready(_) => Poll::Ready(Err(Stop::Gone)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Hands `data` to QUIC, each piece of it under the write timeout: a
