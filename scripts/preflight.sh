@@ -37,7 +37,9 @@
 #                             every fuzz target of that crate for FUZZ_SECS (30) seconds
 #   a Cargo.toml, Cargo.lock or deny.toml
 #                             cargo deny --workspace check: no RustSec advisory or yanked
-#                             crate, permissive licenses, crates.io only (deny.toml)
+#                             crate, permissive licenses, crates.io only (deny.toml);
+#                             scripts/advisory-floors.py: no version requirement admits
+#                             a release an advisory marks affected
 # A missing tool fails the gate with the command that installs it; nothing is skipped
 # quietly. CI runs the fast set on a pull request and every job, repeated, in the merge
 # queue (kernels, fallback tiers, Miri, Kani, instr, the server versions, macOS, Windows;
@@ -322,6 +324,7 @@ if [ "$MODE" = gate ]; then
     fi
     if [ "$DEPS" = 1 ] && need "cargo deny --version" "cargo-deny"; then
         step "supply chain (cargo deny)" cargo deny --workspace check
+        step "advisory floors" python3 scripts/advisory-floors.py
     fi
     if [ "$VERUS" = 1 ] && need "test -x target/verus/verus-x86-linux/verus || test -x \"\${VERUS:-}\"" "Verus (pinned in scripts/verus.py)"; then
         step "verus" python3 scripts/verus.py all

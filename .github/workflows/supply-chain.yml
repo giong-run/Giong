@@ -2,17 +2,25 @@ name: Supply chain
 
 # RustSec advisories against the workspace's Cargo.lock (deny.toml,
 # `cargo deny --workspace check advisories`): a vulnerable, unsound or yanked
-# crate in what giong's crates build with. Advisories appear at any time, so
-# this runs every day on main and opens (or adds to) the issue labelled
-# `supply-chain` when one applies; the fix is usually `cargo update -p <crate>`
-# in a pull request. A pull request that changes a Cargo.toml, Cargo.lock or
+# crate in what giong's crates build with. Advisories appear at any time, and
+# an exploit for a published fix now follows within hours, so this runs every
+# 15 minutes on main. When one applies, the `fix` job repairs what it can
+# (`scripts/advisory-floors.py --fix`: `cargo update -p <crate>` for the lock,
+# a raised requirement for a floor) and opens a pull request for it, with CI
+# started (`scripts/advisory-pr.py`); what it cannot repair opens the issue
+# labelled `supply-chain`, once per set of findings. A pull request that changes a Cargo.toml, Cargo.lock or
 # deny.toml runs it too, so a dependency change that brings an advisory shows
 # on the pull request. The license, source and ban rules, which depend only
 # on the change, run in ci.yml's lint job.
+#
+# A second step checks the published crates' version requirements rather than
+# the lock (scripts/advisory-floors.py): a service resolves its own lockfile and
+# may get any release a requirement admits, so no requirement may admit a
+# release an advisory marks affected.
 
 on:
   schedule:
-    - cron: "41 4 * * *"
+    - cron: "7,22,37,52 * * * *"
   pull_request:
     paths:
       - "Cargo.lock"
@@ -26,7 +34,8 @@ permissions:
 
 concurrency:
   group: supply-chain-${{ github.ref }}
-  cancel-in-progress: true
+  # A scheduled run that is opening a pull request must not be cut off by the next.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   advisories:
@@ -34,7 +43,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      issues: write   # the `supply-chain` issue, on the daily run only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,28 +55,95 @@ jobs:
         run: |
           set -o pipefail
           cargo deny --workspace --color never check advisories 2>&1 | tee deny.log
-      - name: Open or update the supply-chain issue
-        if: failure() && steps.deny.outcome == 'failure' && github.event_name == 'schedule'
+      # Uses the advisory database cargo deny has just fetched, and crates.io's index.
+      - name: version requirements admit no affected release
+        id: floors
+        if: success() || steps.deny.outcome == 'failure'
+        run: |
+          set -o pipefail
+          python3 scripts/advisory-floors.py 2>&1 | tee floors.log
+
+  # Runs only when the check above failed on main (schedule or by hand). It holds
+  # a token that can push, so it runs no code from a dependency: cargo metadata,
+  # cargo update and cargo deny read manifests and the index, and build nothing
+  # (no build script runs). The checkout keeps its credentials for the push.
+  fix:
+    needs: advisories
+    if: always() && needs.advisories.result == 'failure' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write       # push advisory/<ids>
+      pull-requests: write  # open the pull request
+      issues: write         # the `supply-chain` issue, for what cannot be fixed
+      actions: write        # start CI on the branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-deny@0.22.1
+      - name: Commit as github-actions
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Repair (advisory-floors.py --fix), then check the lock again
+        id: repair
+        run: |
+          set -o pipefail
+          cargo deny --workspace --color never fetch
+          floors=ok
+          python3 scripts/advisory-floors.py --fix --summary "$RUNNER_TEMP/fix.json" 2>&1 \
+              | tee floors.log || floors=fail
+          deny=ok
+          cargo deny --workspace --color never check advisories 2>&1 \
+              | tee deny.log || deny=fail
+          echo "left=$([ "$floors$deny" = okok ] && echo no || echo yes)" >> "$GITHUB_OUTPUT"
+      - name: Open the pull request for what was fixed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/advisory-pr.py "$RUNNER_TEMP/fix.json" --dispatch-ci
+      - name: Open or update the supply-chain issue for what is left
+        if: steps.repair.outputs.left == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh label create supply-chain --color B60205 \
               --description "A RustSec advisory applies to the workspace" 2>/dev/null || true
+          # The findings without counts or times, so that a run every 15 minutes
+          # writes again only when they change.
+          findings=$( { grep -E '^(error|warning)\[|ID:|Crate:|Version:' deny.log || true
+                        grep -E '^  ' floors.log || true; } | sort -u )
+          mark="<!-- findings $(printf '%s' "$findings" | sha256sum | cut -c1-16) -->"
+          n=$(gh issue list --label supply-chain --state open --json number --jq '.[0].number')
+          if [ -n "$n" ] && gh issue view "$n" --json body,comments \
+                  --jq '[.body] + [.comments[].body] | .[]' | grep -qF "$mark"; then
+              echo "issue #$n already holds these findings"
+              exit 0
+          fi
           {
-              echo "The daily supply-chain check found an advisory for a crate in Cargo.lock: $RUN"
+              echo "$mark"
+              echo "The supply-chain check found an advisory it could not fix by itself: $RUN"
               echo
-              echo "Fix: \`cargo update -p <crate>\` (or a newer version requirement) in a pull request,"
-              echo "or, if the advisory cannot apply to giong, an \`ignore\` entry in deny.toml with the reason."
+              echo "Fix: a newer version requirement or \`cargo update -p <crate>\` in a pull request,"
+              echo "or, if the advisory cannot apply to giong, an \`ignore\` entry in deny.toml"
+              echo "(or a line in scripts/advisory-floors.allow) with the reason."
               echo
               echo '```'
               grep -E '^(error|warning)\[|ID:|Crate:|Version:|Title:|Solution:|├|└' deny.log | head -n 80
               echo '```'
+              if grep -q '^  ' floors.log; then
+                  echo
+                  echo "Version requirements and locked releases left affected:"
+                  echo
+                  echo '```'
+                  head -n 40 floors.log
+                  echo '```'
+              fi
           } > body.md
-          n=$(gh issue list --label supply-chain --state open --json number --jq '.[0].number')
           if [ -n "$n" ]; then
               gh issue comment "$n" --body-file body.md
           else
-              gh issue create --title "Supply chain: a RustSec advisory applies to Cargo.lock" \
+              gh issue create --title "Supply chain: a RustSec advisory applies to giong" \
                   --label supply-chain --body-file body.md
           fi

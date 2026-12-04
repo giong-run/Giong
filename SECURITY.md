@@ -144,7 +144,12 @@ What is run, and how often, is listed in the README under
   memory address may depend on a secret, and no division instruction may appear
   (`scripts/ct.sh`);
 - dependencies: `cargo deny` checks licenses and sources on every change and RustSec
-  advisories every day (`deny.toml`, `.github/workflows/supply-chain.yml`);
+  advisories every 15 minutes (`deny.toml`, `.github/workflows/supply-chain.yml`), and no
+  version requirement of a published crate may admit a release an advisory marks affected
+  (`scripts/advisory-floors.py`), since a service resolves its own lockfile. When a new
+  advisory applies, the workflow updates the lock or raises the requirement itself and
+  opens the pull request with CI started (`scripts/advisory-pr.py`), so the fix can merge
+  and ship as a patch release within the hour; what it cannot fix opens an issue;
 - releases: crates are published through crates.io Trusted Publishing from the release
   workflow, whose actions are pinned by commit hash. Each release archive, and the `giong`
   binary in it, has a `.sha256`, a signed build provenance attestation and a CycloneDX
