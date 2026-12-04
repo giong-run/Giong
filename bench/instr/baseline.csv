@@ -273,6 +273,12 @@
 # VM: heap -664.0 bytes per connection on both rows and drivers; resident set
 # idle-https -645.2 (io_uring) and -567.3 (epoll), idle-h2-tls -647.2 and
 # -698.4. Instructions and allocations unchanged.
+# The io_uring udp-echo, tcp-echo, http1 and redis-get instruction rows: the
+# ring of whole receive buffers counts the buffers readers hold against its
+# target and the packed ring starts with 4 buffers (changelog.d/
+# perf-recv-pool-memory.md, bench/results/pool-memory/), measured on main
+# d5cdd1f and on the change, 3 rounds on a 4-vCPU cloud VM: +10.0, -5.9,
+# -8.1 and -8.0; every other row within 0.1%.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1011.4,1
 io_uring,spawn,allocations,0.000,1
@@ -284,13 +290,13 @@ io_uring,channel,instructions,1375.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
-io_uring,tcp-echo,instructions,3203.0,1
+io_uring,tcp-echo,instructions,3197.1,1
 io_uring,tcp-echo,allocations,1.000,1
-io_uring,udp-echo,instructions,3720.4,1
+io_uring,udp-echo,instructions,3730.4,1
 io_uring,udp-echo,allocations,1.000,1
 io_uring,file-read,instructions,190.2,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6413.8,1
+io_uring,http1,instructions,6405.7,1
 io_uring,http1,allocations,0.000,1
 io_uring,http1-browser,instructions,13958.0,1
 io_uring,http1-browser,allocations,0.000,1
@@ -304,7 +310,7 @@ io_uring,https,instructions,23573.3,1
 io_uring,https,allocations,8.035,1
 io_uring,web,instructions,8917.2,1
 io_uring,web,allocations,2.000,1
-io_uring,redis-get,instructions,7176.7,1
+io_uring,redis-get,instructions,7168.7,1
 io_uring,redis-get,allocations,2.000,1
 io_uring,postgres-query,instructions,9333.6,1
 io_uring,postgres-query,allocations,14.000,1

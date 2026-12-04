@@ -325,6 +325,10 @@ struct Ring {
     target: Cell<usize>,
     /// A receive found the ring empty since the last refill.
     ran_dry: Cell<bool>,
+    /// Buffers the kernel took out of the ring of whole buffers that user
+    /// space still holds: taken, not yet recycled (see [`BufPool::goal`]).
+    /// Always 0 for the packed ring and with the epoll driver.
+    out: Cell<usize>,
     /// The io_uring driver registered the ring with the kernel.
     registered: Cell<bool>,
 }
@@ -352,6 +356,7 @@ impl Ring {
             published: Cell::new(0),
             target: Cell::new(0),
             ran_dry: Cell::new(false),
+            out: Cell::new(0),
             registered: Cell::new(false),
         }
     }
@@ -426,10 +431,16 @@ pub(crate) struct BufPool {
     waiters: RefCell<Vec<Waker>>,
 }
 
-/// Buffers an io_uring worker keeps in a ring at first. The number doubles,
-/// up to the pool's size, whenever a batch of completions takes most of them
-/// or the kernel finds the ring empty.
-const FIRST_TARGET: usize = 16;
+/// Buffers an io_uring worker keeps in each ring at first, by [`RingId`].
+/// The number doubles, up to the pool's size, whenever a batch of
+/// completions takes most of them or the kernel finds the ring empty.
+///
+/// The packed ring starts smaller: it hands out a buffer piece by piece and
+/// lets go of it only once it is full, so a batch seldom takes more than one,
+/// and the kernel writes every buffer it is lent to the end before it moves
+/// on. Sixteen of them made 256 KiB of a worker resident that four do the
+/// work of (bench/results/pool-memory).
+const FIRST_TARGET: [usize; 2] = [16, 4];
 
 /// What [`BufPool::received`] makes of a receive completion.
 pub(crate) enum Received {
@@ -545,17 +556,40 @@ impl BufPool {
                 .target
                 .set(other.target.get().min((self.count as usize / 2).max(1)));
         }
-        let target = FIRST_TARGET.min(self.max_target(id));
+        let target = FIRST_TARGET[id as usize].min(self.max_target(id));
         ring.target.set(target);
         self.fill_to(id, target);
     }
 
-    /// Tops each ring up to its target from the spare buffers once it is
-    /// half empty. The io_uring driver calls it after every batch of
-    /// completions, before the kernel can take more. If the kernel found a
-    /// ring empty during the batch, or the batch took three quarters of it,
-    /// its target doubles first (once per batch, however many receives ran
-    /// dry).
+    /// How many buffers to keep in ring `id` now: its target, less the
+    /// buffers taken from the ring of whole buffers that readers still hold,
+    /// but never below a quarter of the target.
+    ///
+    /// The kernel takes a ring's entries in order and every buffer given
+    /// back goes to the end, so all the buffers that pass through a ring
+    /// become resident: as many as it holds plus those its readers hold. A
+    /// worker whose single-shot receives each take a whole buffer
+    /// (`Driver::recv_once`) holds one per busy stream, and kept `target`
+    /// more in the ring besides: 104 pages for 50 streams where 64 do
+    /// (bench/results/pool-memory). Counting the held ones against the
+    /// target keeps the ring and its readers within it together. The quarter
+    /// left when readers hold most is room for the next batch; if that runs
+    /// out, the target doubles as before. The packed ring hands out pieces
+    /// and lets go of a buffer only when it is full, so few of its buffers
+    /// are held and its target counts only what is in it.
+    #[inline]
+    fn goal(&self, id: RingId) -> usize {
+        let ring = self.ring(id);
+        let target = ring.target.get();
+        target.saturating_sub(ring.out.get()).max(target / 4)
+    }
+
+    /// Tops each ring up to its [`goal`](Self::goal) from the spare buffers
+    /// once it is half empty. The io_uring driver calls it after every batch
+    /// of completions, before the kernel can take more. If the kernel found
+    /// a ring empty during the batch, or the batch took three quarters of
+    /// it, its target doubles first (once per batch, however many receives
+    /// ran dry).
     pub(crate) fn refill(&self) {
         for id in [RingId::Whole, RingId::Packed] {
             let ring = self.ring(id);
@@ -565,14 +599,20 @@ impl BufPool {
             }
             let ran_dry = ring.ran_dry.replace(false);
             let published = ring.published.get();
-            if ran_dry || published * 4 < target {
-                ring.target.set((target * 2).min(self.max_target(id)));
-            } else if published * 2 >= target {
-                // Plenty left: the buffers this batch took go straight back
-                // into the ring when their readers drop them.
+            // Plenty left (the goal is at most the target): the buffers this
+            // batch took go straight back into the ring when their readers
+            // drop them.
+            if !ran_dry && published * 2 >= target {
                 continue;
             }
-            self.fill_to(id, ring.target.get());
+            let mut goal = self.goal(id);
+            if ran_dry || published * 4 < goal {
+                ring.target.set((target * 2).min(self.max_target(id)));
+                goal = self.goal(id);
+            } else if published * 2 >= goal {
+                continue;
+            }
+            self.fill_to(id, goal);
         }
     }
 
@@ -692,6 +732,8 @@ impl BufPool {
         let ring = self.ring(id);
         ring.published.set(ring.published.get().saturating_sub(1));
         ring.head.set(ring.head.get().wrapping_add(1));
+        ring.out
+            .set(ring.out.get() + usize::from(id == RingId::Whole));
         slot.lent_to.set(None);
     }
 
@@ -821,19 +863,33 @@ impl BufPool {
     }
 
     /// A buffer is free: back to the ring it came from if that one is below
-    /// its target, else to the spare buffers. Wakes tasks starved for
-    /// buffers.
+    /// its [`goal`](Self::goal), else to the spare buffers. Wakes tasks
+    /// starved for buffers.
     fn recycle(&self, bid: u16) {
         let slot = self.slot(bid);
         slot.filled.set(0);
         let home = slot.home.get();
         let ring = self.ring(home);
-        if ring.published.get() < ring.target.get() {
-            self.push(home, bid);
-            self.publish_tail(home);
-        } else {
-            self.spare.borrow_mut().push(bid);
+        // A ring with no target lends no buffers: the epoll driver's, which
+        // takes them from the spare ones.
+        let target = ring.target.get();
+        if target != 0 {
+            // Back in the ring while it and the readers of its buffers hold
+            // less than the target; `refill` keeps the quarter of `goal`.
+            let out = ring.out.get().saturating_sub(1);
+            ring.out.set(out);
+            if ring.published.get() + out < target {
+                self.push(home, bid);
+                self.publish_tail(home);
+                self.wake_waiters();
+                return;
+            }
         }
+        self.spare.borrow_mut().push(bid);
+        self.wake_waiters();
+    }
+
+    fn wake_waiters(&self) {
         if !self.waiters.borrow().is_empty() {
             let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
             for waker in waiters {
@@ -1192,24 +1248,71 @@ mod tests {
     }
 
     #[test]
+    fn whole_buffers_readers_hold_count_against_the_target() {
+        let pool = pool(64, 64);
+        assert!(pool.ensure_published(Some(RingId::Whole)));
+        let ring = pool.ring(RingId::Whole);
+        assert_eq!(ring.published.get(), 16);
+        // A batch takes twelve, and their readers keep them for now.
+        for bid in 0..12 {
+            data(pool.received(RingId::Whole, bid, 5, false));
+        }
+        pool.refill();
+        // Four left in the ring and twelve held: the target, so no spare
+        // buffer is lent (it would make one more buffer resident).
+        assert_eq!(ring.published.get(), 4);
+        assert_eq!(ring.target.get(), 16);
+        // The held ones go back into the ring as they are dropped.
+        for bid in 0..12 {
+            pool.release(bid);
+        }
+        assert_eq!(ring.published.get(), 16);
+        assert_eq!(pool.free(), 64);
+        // Readers hold more and more of them (the ring hands them out in
+        // the order they came back): at least a quarter of the target stays
+        // in the ring for the next batch, here one buffer more than the
+        // target in all.
+        let mut order = (12..16).chain(0..12);
+        for batch in [8, 6, 1] {
+            for bid in order.by_ref().take(batch) {
+                data(pool.received(RingId::Whole, bid, 5, false));
+            }
+            pool.refill();
+        }
+        assert_eq!(ring.published.get(), 4);
+        assert_eq!(ring.out.get(), 15);
+        assert_eq!(ring.target.get(), 16);
+        // A batch that takes three quarters of what is left doubles the
+        // target as before.
+        for bid in order.chain(16..19) {
+            data(pool.received(RingId::Whole, bid, 5, false));
+        }
+        pool.refill();
+        assert_eq!(ring.target.get(), 32);
+        assert_eq!(ring.published.get(), 13);
+    }
+
+    #[test]
     fn two_rings_share_the_pool() {
-        let pool = pool(8, 64);
+        let pool = pool(4, 64);
         assert!(pool.ensure_published(Some(RingId::Packed)));
-        // The packed ring took all eight (its first target is 16).
+        // The packed ring took all four (its first target).
         assert!(pool.no_spare());
         // The whole-buffer ring starts: the packed one is cut to half the
         // pool, and gives back buffers as they come free.
         assert!(!pool.ensure_published(Some(RingId::Whole)));
-        for bid in 0..4 {
+        for bid in 0..2 {
             let piece = data(pool.received(RingId::Packed, bid, 64, false));
             pool.release(piece.0);
         }
         assert!(pool.ensure_published(Some(RingId::Whole)));
         pool.refill();
-        assert_eq!(pool.free(), 8);
-        // Each ring now holds at most half.
-        assert_eq!(pool.rings[RingId::Packed as usize].published.get(), 4);
-        assert_eq!(pool.rings[RingId::Whole as usize].published.get(), 4);
+        assert_eq!(pool.free(), 4);
+        // Each ring now holds at most half; the whole one took a spare
+        // buffer for the receive and keeps the other until it runs low.
+        assert_eq!(pool.rings[RingId::Packed as usize].published.get(), 2);
+        assert_eq!(pool.rings[RingId::Whole as usize].published.get(), 1);
+        assert_eq!(pool.ring(RingId::Whole).target.get(), 2);
     }
 
     #[test]
@@ -1382,11 +1485,20 @@ mod proofs {
                 pool.slots[bid as usize].home.set(home);
                 match kani::any::<u8>() {
                     0 => pool.spare.borrow_mut().push(bid),
-                    1 if uring => pool.push(RingId::Whole, bid),
-                    2 if packed => pool.push(RingId::Packed, bid),
+                    // A ring lends buffers only once it has a target, which
+                    // never goes back to 0.
+                    1 if uring && pool.ring(RingId::Whole).target.get() != 0 => {
+                        pool.push(RingId::Whole, bid)
+                    }
+                    2 if packed && pool.ring(RingId::Packed).target.get() != 0 => {
+                        pool.push(RingId::Packed, bid)
+                    }
                     _ => {
                         let pieces: u32 = kani::any();
                         kani::assume(pieces >= 1 && pieces as usize <= BUF_LEN);
+                        // With io_uring, user space holds only buffers the
+                        // kernel took from their home ring, so it lent them.
+                        kani::assume(!uring || pool.ring(home).target.get() != 0);
                         held_only[bid as usize] = pieces;
                     }
                 }
@@ -1398,6 +1510,13 @@ mod proofs {
             for bid in 0..COUNT {
                 let pieces = held_only[bid as usize];
                 sim.pool.slots[bid as usize].pieces.set(pieces);
+                // With io_uring a buffer is held out of every ring only if
+                // the kernel took it out of its home ring.
+                let home = sim.pool.slots[bid as usize].home.get();
+                if uring && pieces > 0 && home == RingId::Whole {
+                    let ring = sim.pool.ring(home);
+                    ring.out.set(ring.out.get() + 1);
+                }
                 if pieces == 1 {
                     let len: u32 = kani::any();
                     kani::assume(len >= 1 && len as usize <= BUF_LEN);
@@ -1545,6 +1664,10 @@ mod proofs {
                 let window = ring.tail.get().wrapping_sub(heads[r]);
                 assert!(window <= self.count, "a ring holds more entries than slots");
                 assert!(window as usize == ring.published.get());
+                assert!(
+                    window == 0 || ring.target.get() != 0,
+                    "a ring lends with no target"
+                );
                 windows[r] = window;
             }
             let mut in_spare = [0usize; COUNT as usize];
@@ -1582,6 +1705,7 @@ mod proofs {
                 }
             }
             let mut held = [0usize; COUNT as usize];
+            let mut out = [0usize; 2];
             let mut i = 0;
             while i < pieces.len() {
                 if let Some((b, _, _)) = pieces[i] {
@@ -1619,8 +1743,20 @@ mod proofs {
                     }
                 }
                 assert!(in_spare[bid] + rings + held[bid] > 0, "a buffer was lost");
+                if rings == 0 && held[bid] > 0 {
+                    out[slot.home.get() as usize] += 1;
+                    let lent = self.ring(slot.home.get()).target.get() != 0;
+                    let uring = self.ring(RingId::Whole).registered.get();
+                    assert!(!uring || lent, "a held buffer's home ring never lent it");
+                }
                 bid += 1;
             }
+            // `out` counts what the kernel took from the ring of whole
+            // buffers and readers hold. The epoll driver takes from the
+            // spare buffers: none.
+            let uring = self.ring(RingId::Whole).registered.get();
+            assert!(self.ring(RingId::Whole).out.get() == if uring { out[0] } else { 0 });
+            assert!(self.ring(RingId::Packed).out.get() == 0);
             assert!(self.free() == spare.len() + windows[0] as usize + windows[1] as usize);
         }
     }
