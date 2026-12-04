@@ -333,6 +333,14 @@ impl Handshake {
         self.send[index(space)].has_data()
     }
 
+    /// The group the handshake agreed its keys with, once it has.
+    #[cfg(test)]
+    pub(crate) fn key_exchange(&self) -> Option<rustls::NamedGroup> {
+        self.conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
+    }
+
     pub fn is_complete(&self) -> bool {
         self.complete
     }
@@ -397,10 +405,32 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        configs_with(provider(), &["localhost".to_string()])
+    }
+
+    /// [`configs`] with X25519MLKEM768 offered first, as in the
+    /// configurations giong-quic builds itself: a ClientHello too long for
+    /// one Initial packet.
+    pub(crate) fn post_quantum_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        configs_with(post_quantum_provider(), &["localhost".to_string()])
+    }
+
+    pub(crate) fn post_quantum_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(crate::pq::offered_first(
+            rustls::crypto::ring::default_provider(),
+        ))
+    }
+
+    /// Configurations on `provider`, the server's certificate naming
+    /// `names` (the more names, the longer the server's flight).
+    pub(crate) fn configs_with(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        names: &[String],
+    ) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let cert = rcgen::generate_simple_self_signed(names.to_vec()).unwrap();
         let der = cert.cert.der().clone();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let mut server = rustls::ServerConfig::builder_with_provider(provider())
+        let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -409,7 +439,7 @@ pub(crate) mod tests {
         server.alpn_protocols = vec![b"giong".to_vec()];
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider())
+        let mut client = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)

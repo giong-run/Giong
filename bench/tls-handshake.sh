@@ -15,11 +15,22 @@
 #     (the key exchange still runs: psk_dhe_ke).
 #   * instructions.tsv: instructions per connection, both ends together,
 #     under callgrind: the run of 140 connections minus the run of 40,
-#     over 100. Repeatable to the instruction, so one run each.
+#     over 100. One run each: keys and signatures are random, so a count
+#     repeats to about 0.1%, not to the instruction.
 #   * wall.tsv: microseconds per connection over CONNECTIONS (default 2000)
 #     connections, the rows taken in turn for ROUNDS (default 9) rounds:
 #     median and fastest. On a shared machine only the order of the rows
 #     means much.
+#   * kem.tsv: ML-KEM-768 alone, as one key exchange uses it (a key pair,
+#     an encapsulation, a decapsulation): microseconds each, median and
+#     fastest of KEM_ROUNDS (default 3000) timings of 20; for giong also
+#     a hundred Keccak permutations, of one state and of four at once.
+#     kem-instructions.tsv: instructions for the three together (300 key
+#     exchanges minus 100, over 200). giong's is the text of
+#     giong-tls/src/pq compiled into the benchmark.
+#   * The rows "no AVX2" are a second build with --cfg giong_pq_portable:
+#     the code giong runs on a processor without AVX2 and BMI, and on
+#     other architectures, measured on this one.
 #
 # Requires: cargo, valgrind, taskset, awk. Results:
 # bench/results/tls-handshake/.
@@ -32,10 +43,16 @@ ROUNDS=${ROUNDS:-9}
 CONNECTIONS=${CONNECTIONS:-2000}
 mkdir -p "$OUT"
 
+KEM_ROUNDS=${KEM_ROUNDS:-3000}
+
 echo "building..." >&2
 (cd tls-handshake && cargo build --release -q)
+(cd tls-handshake && RUSTFLAGS="--cfg giong_pq_portable" cargo build --release -q --target-dir target/portable)
 BIN=tls-handshake/target/release/bench-tls-handshake
+PORTABLE=tls-handshake/target/portable/release/bench-tls-handshake
 
+# Asked before anything is written: the results are tracked files.
+COMMIT=$(git describe --always --dirty 2>/dev/null || echo unknown)
 {
   echo "date: $(date -u +%Y-%m-%dT%H:%MZ)"
   echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
@@ -44,26 +61,27 @@ BIN=tls-handshake/target/release/bench-tls-handshake
   echo "rustc: $(rustc --version)"
   echo "valgrind: $(valgrind --version)"
   echo "pinned to cpu: $CPU"
-  echo "commit: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "commit: $COMMIT"
 } > "$OUT/machine.txt"
 
-# name | key exchange | driver | stack | environment
+# name | key exchange | driver | stack | environment | binary
 ROWS=(
-  "giong|X25519MLKEM768 (own ML-KEM)|io_uring|giong|GIONG_DRIVER=io_uring"
-  "giong|X25519MLKEM768 (own ML-KEM)|epoll|giong|GIONG_DRIVER=epoll"
-  "giong|X25519|io_uring|giong|GIONG_DRIVER=io_uring GIONG_TLS_KX=classical"
-  "giong|X25519|epoll|giong|GIONG_DRIVER=epoll GIONG_TLS_KX=classical"
-  "tokio-rustls (aws-lc-rs)|X25519MLKEM768|epoll|tokio-rustls|"
-  "tokio-rustls (ring)|X25519|epoll|tokio-rustls-ring|"
+  "giong|X25519MLKEM768 (own ML-KEM)|io_uring|giong|GIONG_DRIVER=io_uring|$BIN"
+  "giong|X25519MLKEM768 (own ML-KEM)|epoll|giong|GIONG_DRIVER=epoll|$BIN"
+  "giong|X25519MLKEM768 (own ML-KEM, no AVX2)|io_uring|giong|GIONG_DRIVER=io_uring|$PORTABLE"
+  "giong|X25519|io_uring|giong|GIONG_DRIVER=io_uring GIONG_TLS_KX=classical|$BIN"
+  "giong|X25519|epoll|giong|GIONG_DRIVER=epoll GIONG_TLS_KX=classical|$BIN"
+  "tokio-rustls (aws-lc-rs)|X25519MLKEM768|epoll|tokio-rustls||$BIN"
+  "tokio-rustls (ring)|X25519|epoll|tokio-rustls-ring||$BIN"
 )
 
-instructions() { # environment, stack, mode, connections
+instructions() { # environment, binary, its arguments
   local env=$1 out
   shift
   out=$(mktemp)
   # shellcheck disable=SC2086
   env $env valgrind --tool=callgrind --callgrind-out-file=/dev/null \
-    "$BIN" "$@" 2>"$out" >/dev/null
+    "$@" 2>"$out" >/dev/null
   grep -o 'Collected : [0-9]*' "$out" | grep -o '[0-9]*$'
   rm -f "$out"
 }
@@ -72,10 +90,10 @@ echo "counting instructions..." >&2
 {
   printf 'stack\tkey exchange\tdriver\thandshake\tinstructions per connection\n'
   for row in "${ROWS[@]}"; do
-    IFS='|' read -r name kx driver stack env <<<"$row"
+    IFS='|' read -r name kx driver stack env bin <<<"$row"
     for mode in full resumed; do
-      few=$(instructions "$env" "$stack" "$mode" 40)
-      many=$(instructions "$env" "$stack" "$mode" 140)
+      few=$(instructions "$env" "$bin" "$stack" "$mode" 40)
+      many=$(instructions "$env" "$bin" "$stack" "$mode" 140)
       printf '%s\t%s\t%s\t%s\t%d\n' "$name" "$kx" "$driver" "$mode" $(((many - few) / 100))
     done
   done
@@ -85,10 +103,10 @@ echo "timing..." >&2
 raw=$(mktemp)
 for round in $(seq "$ROUNDS"); do
   for row in "${ROWS[@]}"; do
-    IFS='|' read -r name kx driver stack env <<<"$row"
+    IFS='|' read -r name kx driver stack env bin <<<"$row"
     for mode in full resumed; do
       # shellcheck disable=SC2086
-      us=$(env $env taskset -c "$CPU" "$BIN" "$stack" "$mode" "$CONNECTIONS")
+      us=$(env $env taskset -c "$CPU" "$bin" "$stack" "$mode" "$CONNECTIONS")
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$kx" "$driver" "$mode" "$round" "$us" >> "$raw"
     done
   done
@@ -96,7 +114,7 @@ done
 {
   printf 'stack\tkey exchange\tdriver\thandshake\tmedian us\tfastest us\n'
   for row in "${ROWS[@]}"; do
-    IFS='|' read -r name kx driver stack env <<<"$row"
+    IFS='|' read -r name kx driver stack env bin <<<"$row"
     for mode in full resumed; do
       awk -F'\t' -v n="$name" -v k="$kx" -v d="$driver" -v m="$mode" \
         '$1 == n && $2 == k && $3 == d && $4 == m { print $6 }' "$raw" | sort -n |
@@ -111,4 +129,23 @@ done
 } > "$OUT/wall-rounds.tsv"
 rm -f "$raw"
 
-cat "$OUT/instructions.tsv" "$OUT/wall.tsv"
+echo "ML-KEM alone..." >&2
+KEMS=("giong|$BIN|giong" "giong (no AVX2)|$PORTABLE|giong" "aws-lc-rs|$BIN|aws-lc-rs")
+{
+  printf 'ML-KEM-768\toperation\tmedian us\tfastest us\n'
+  for row in "${KEMS[@]}"; do
+    IFS='|' read -r name bin which <<<"$row"
+    taskset -c "$CPU" "$bin" kem "$which" "$KEM_ROUNDS" | sed "s/^/$name\t/"
+  done
+} > "$OUT/kem.tsv"
+{
+  printf 'ML-KEM-768\tinstructions per key exchange\n'
+  for row in "${KEMS[@]}"; do
+    IFS='|' read -r name bin which <<<"$row"
+    few=$(instructions "" "$bin" kem-count "$which" 100)
+    many=$(instructions "" "$bin" kem-count "$which" 300)
+    printf '%s\t%d\n' "$name" $(((many - few) / 200))
+  done
+} > "$OUT/kem-instructions.tsv"
+
+cat "$OUT/instructions.tsv" "$OUT/wall.tsv" "$OUT/kem.tsv" "$OUT/kem-instructions.tsv"

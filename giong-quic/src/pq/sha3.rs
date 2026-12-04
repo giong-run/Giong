@@ -32,10 +32,36 @@ const ROUND: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
+/// What Keccak does to a lane, so that one text of the permutation serves
+/// one state and four states side by side.
+trait Lane:
+    Copy
+    + std::ops::BitXor<Output = Self>
+    + std::ops::BitAnd<Output = Self>
+    + std::ops::Not<Output = Self>
+{
+    /// The lane turned left by `n` bits, `0 < n < 64`.
+    fn turn(self, n: u32) -> Self;
+    /// The lane with a round's constant mixed in.
+    fn iota(self, round: u64) -> Self;
+}
+
+impl Lane for u64 {
+    #[inline(always)]
+    fn turn(self, n: u32) -> Self {
+        self.rotate_left(n)
+    }
+    #[inline(always)]
+    fn iota(self, round: u64) -> Self {
+        self ^ round
+    }
+}
+
 /// Keccak-f\[1600\]: the permutation under every function here. The 25 lanes
 /// are kept in variables and every step is written out, which is about
 /// half the instructions of loops over an array.
-fn permute(a: &mut [u64; 25]) {
+#[inline(always)]
+fn keccak<L: Lane>(a: &mut [L; 25]) {
     let (mut a0, mut a1, mut a2, mut a3, mut a4) = (a[0], a[1], a[2], a[3], a[4]);
     let (mut a5, mut a6, mut a7, mut a8, mut a9) = (a[5], a[6], a[7], a[8], a[9]);
     let (mut a10, mut a11, mut a12, mut a13, mut a14) = (a[10], a[11], a[12], a[13], a[14]);
@@ -48,64 +74,64 @@ fn permute(a: &mut [u64; 25]) {
         let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
         let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
         let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
-        let d0 = c4 ^ c1.rotate_left(1);
-        let d1 = c0 ^ c2.rotate_left(1);
-        let d2 = c1 ^ c3.rotate_left(1);
-        let d3 = c2 ^ c4.rotate_left(1);
-        let d4 = c3 ^ c0.rotate_left(1);
+        let d0 = c4 ^ c1.turn(1);
+        let d1 = c0 ^ c2.turn(1);
+        let d2 = c1 ^ c3.turn(1);
+        let d3 = c2 ^ c4.turn(1);
+        let d4 = c3 ^ c0.turn(1);
         // Rho and pi: each lane turned and moved; then chi, a row at a
         // time; iota on the first lane.
         let b0 = a0 ^ d0;
-        let b1 = (a6 ^ d1).rotate_left(44);
-        let b2 = (a12 ^ d2).rotate_left(43);
-        let b3 = (a18 ^ d3).rotate_left(21);
-        let b4 = (a24 ^ d4).rotate_left(14);
+        let b1 = (a6 ^ d1).turn(44);
+        let b2 = (a12 ^ d2).turn(43);
+        let b3 = (a18 ^ d3).turn(21);
+        let b4 = (a24 ^ d4).turn(14);
         let n0 = b0 ^ (!b1 & b2);
         let n1 = b1 ^ (!b2 & b3);
         let n2 = b2 ^ (!b3 & b4);
         let n3 = b3 ^ (!b4 & b0);
         let n4 = b4 ^ (!b0 & b1);
-        let b0 = (a3 ^ d3).rotate_left(28);
-        let b1 = (a9 ^ d4).rotate_left(20);
-        let b2 = (a10 ^ d0).rotate_left(3);
-        let b3 = (a16 ^ d1).rotate_left(45);
-        let b4 = (a22 ^ d2).rotate_left(61);
+        let b0 = (a3 ^ d3).turn(28);
+        let b1 = (a9 ^ d4).turn(20);
+        let b2 = (a10 ^ d0).turn(3);
+        let b3 = (a16 ^ d1).turn(45);
+        let b4 = (a22 ^ d2).turn(61);
         let n5 = b0 ^ (!b1 & b2);
         let n6 = b1 ^ (!b2 & b3);
         let n7 = b2 ^ (!b3 & b4);
         let n8 = b3 ^ (!b4 & b0);
         let n9 = b4 ^ (!b0 & b1);
-        let b0 = (a1 ^ d1).rotate_left(1);
-        let b1 = (a7 ^ d2).rotate_left(6);
-        let b2 = (a13 ^ d3).rotate_left(25);
-        let b3 = (a19 ^ d4).rotate_left(8);
-        let b4 = (a20 ^ d0).rotate_left(18);
+        let b0 = (a1 ^ d1).turn(1);
+        let b1 = (a7 ^ d2).turn(6);
+        let b2 = (a13 ^ d3).turn(25);
+        let b3 = (a19 ^ d4).turn(8);
+        let b4 = (a20 ^ d0).turn(18);
         let n10 = b0 ^ (!b1 & b2);
         let n11 = b1 ^ (!b2 & b3);
         let n12 = b2 ^ (!b3 & b4);
         let n13 = b3 ^ (!b4 & b0);
         let n14 = b4 ^ (!b0 & b1);
-        let b0 = (a4 ^ d4).rotate_left(27);
-        let b1 = (a5 ^ d0).rotate_left(36);
-        let b2 = (a11 ^ d1).rotate_left(10);
-        let b3 = (a17 ^ d2).rotate_left(15);
-        let b4 = (a23 ^ d3).rotate_left(56);
+        let b0 = (a4 ^ d4).turn(27);
+        let b1 = (a5 ^ d0).turn(36);
+        let b2 = (a11 ^ d1).turn(10);
+        let b3 = (a17 ^ d2).turn(15);
+        let b4 = (a23 ^ d3).turn(56);
         let n15 = b0 ^ (!b1 & b2);
         let n16 = b1 ^ (!b2 & b3);
         let n17 = b2 ^ (!b3 & b4);
         let n18 = b3 ^ (!b4 & b0);
         let n19 = b4 ^ (!b0 & b1);
-        let b0 = (a2 ^ d2).rotate_left(62);
-        let b1 = (a8 ^ d3).rotate_left(55);
-        let b2 = (a14 ^ d4).rotate_left(39);
-        let b3 = (a15 ^ d0).rotate_left(41);
-        let b4 = (a21 ^ d1).rotate_left(2);
+        let b0 = (a2 ^ d2).turn(62);
+        let b1 = (a8 ^ d3).turn(55);
+        let b2 = (a14 ^ d4).turn(39);
+        let b3 = (a15 ^ d0).turn(41);
+        let b4 = (a21 ^ d1).turn(2);
         let n20 = b0 ^ (!b1 & b2);
         let n21 = b1 ^ (!b2 & b3);
         let n22 = b2 ^ (!b3 & b4);
         let n23 = b3 ^ (!b4 & b0);
         let n24 = b4 ^ (!b0 & b1);
-        a0 = n0 ^ round;
+        a0 = n0.iota(round);
         a1 = n1;
         a2 = n2;
         a3 = n3;
@@ -135,6 +161,120 @@ fn permute(a: &mut [u64; 25]) {
         a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
         a20, a21, a22, a23, a24,
     ];
+}
+
+wide! {
+/// Keccak-f\[1600\] on one state.
+fn permute(a: &mut [u64; 25]) {
+    keccak(a)
+}
+}
+
+/// Keccak on four states at once, in the 256-bit registers of AVX2: the
+/// text of [`keccak`] with a lane that is the same lane of four states.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_sll_epi64, _mm256_srl_epi64, _mm256_storeu_si256, _mm256_xor_si256,
+        _mm_cvtsi32_si128,
+    };
+
+    use super::Lane;
+
+    /// The same lane of four states.
+    ///
+    /// One exists only where the processor has AVX2: [`permute4`], which
+    /// needs it, is the one place that makes a `Y4` from anything but
+    /// another `Y4`. That is what lets the operations below use AVX2.
+    #[derive(Clone, Copy)]
+    struct Y4(__m256i);
+
+    impl std::ops::BitXor for Y4 {
+        type Output = Self;
+        #[inline(always)]
+        fn bitxor(self, other: Self) -> Self {
+            // SAFETY: there is a `Y4`, so the processor has AVX2.
+            Y4(unsafe { _mm256_xor_si256(self.0, other.0) })
+        }
+    }
+
+    impl std::ops::BitAnd for Y4 {
+        type Output = Self;
+        #[inline(always)]
+        fn bitand(self, other: Self) -> Self {
+            // SAFETY: there is a `Y4`, so the processor has AVX2.
+            Y4(unsafe { _mm256_and_si256(self.0, other.0) })
+        }
+    }
+
+    impl std::ops::Not for Y4 {
+        type Output = Self;
+        #[inline(always)]
+        fn not(self) -> Self {
+            // SAFETY: there is a `Y4`, so the processor has AVX2.
+            Y4(unsafe { _mm256_xor_si256(self.0, _mm256_set1_epi64x(-1)) })
+        }
+    }
+
+    impl Lane for Y4 {
+        #[inline(always)]
+        fn turn(self, n: u32) -> Self {
+            // SAFETY: there is a `Y4`, so the processor has AVX2 (and the
+            // SSE2 the counts are made with, as every x86-64 processor).
+            unsafe {
+                let left = _mm256_sll_epi64(self.0, _mm_cvtsi32_si128(n as i32));
+                let right = _mm256_srl_epi64(self.0, _mm_cvtsi32_si128(64 - n as i32));
+                Y4(_mm256_or_si256(left, right))
+            }
+        }
+        #[inline(always)]
+        fn iota(self, round: u64) -> Self {
+            // SAFETY: there is a `Y4`, so the processor has AVX2.
+            Y4(unsafe { _mm256_xor_si256(self.0, _mm256_set1_epi64x(round as i64)) })
+        }
+    }
+
+    /// Keccak-f\[1600\] on four states: `a[lane][state]`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn permute4(a: &mut [[u64; 4]; 25]) {
+        // The first and only `Y4`s made from something else: the caller
+        // answers for AVX2.
+        let mut lanes = [Y4(_mm256_set1_epi64x(0)); 25];
+        for (lane, from) in lanes.iter_mut().zip(a.iter()) {
+            // SAFETY: a lane of `a` is four `u64`: the 32 bytes read
+            // here, from wherever they lie.
+            *lane = Y4(unsafe { _mm256_loadu_si256(from.as_ptr().cast()) });
+        }
+        super::keccak(&mut lanes);
+        for (lane, out) in lanes.iter().zip(a.iter_mut()) {
+            // SAFETY: as above, the 32 bytes of a lane written.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), lane.0) };
+        }
+    }
+}
+
+/// Keccak-f\[1600\] on four states at once: `a[lane][state]`. With AVX2
+/// the four take the time of two; without, they are permuted in turn.
+fn permute4(a: &mut [[u64; 4]; 25]) {
+    #[cfg(target_arch = "x86_64")]
+    if super::has_wide() {
+        // SAFETY: the processor has AVX2: `has_wide` asked it.
+        unsafe { avx2::permute4(a) };
+        return;
+    }
+    for state in 0..4 {
+        let mut one: [u64; 25] = std::array::from_fn(|lane| a[lane][state]);
+        permute(&mut one);
+        for (lane, one) in a.iter_mut().zip(&one) {
+            lane[state] = *one;
+        }
+        super::wipe(&mut one);
+    }
 }
 
 /// The bytes of a block for SHAKE128.
@@ -251,6 +391,72 @@ pub(crate) fn shake256<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
     out
 }
 
+/// Four SHAKE sponges side by side, each over one block of input at most:
+/// what ML-KEM samples its matrix and its noise from. One permutation
+/// serves the four.
+pub(crate) struct Sponge4 {
+    state: [[u64; 4]; 25],
+    rate: usize,
+}
+
+impl Sponge4 {
+    /// SHAKE128 (`rate` 168) or SHAKE256 (136) of `shared` followed by
+    /// each of the `tails`, ready for `read`.
+    fn shake(rate: usize, shared: &[u8; 32], tails: [&[u8]; 4]) -> Self {
+        let mut state = [[0u64; 4]; 25];
+        for (lane, bytes) in state.iter_mut().zip(shared.chunks_exact(8)) {
+            *lane = [u64::from_le_bytes(bytes.try_into().expect("8 bytes")); 4];
+        }
+        for (k, tail) in tails.iter().enumerate() {
+            // A tail is a byte or two: it and the byte that ends the
+            // input share the fifth lane.
+            debug_assert!(tail.len() < 8);
+            let mut last = u64::from(SHAKE) << (8 * tail.len());
+            for (i, byte) in tail.iter().enumerate() {
+                last |= u64::from(*byte) << (8 * i);
+            }
+            state[4][k] = last;
+            state[rate / 8 - 1][k] ^= 0x80 << 56;
+        }
+        permute4(&mut state);
+        Self { state, rate }
+    }
+
+    /// The first `B` bytes of the block of output each sponge is at: a
+    /// number of lanes, and no more than a block.
+    pub(crate) fn read<const B: usize>(&self, out: &mut [[u8; B]; 4]) {
+        debug_assert!(B % 8 == 0 && B <= self.rate);
+        for (k, out) in out.iter_mut().enumerate() {
+            for (bytes, lane) in out.chunks_exact_mut(8).zip(&self.state) {
+                bytes.copy_from_slice(&lane[k].to_le_bytes());
+            }
+        }
+    }
+
+    /// Moves every sponge to its next block.
+    pub(crate) fn next(&mut self) {
+        permute4(&mut self.state);
+    }
+}
+
+impl Drop for Sponge4 {
+    fn drop(&mut self) {
+        for lane in &mut self.state {
+            super::wipe(lane);
+        }
+    }
+}
+
+/// Four SHAKE128 sponges, each over `shared` and one of the `tails`.
+pub(crate) fn shake128x4(shared: &[u8; 32], tails: [&[u8]; 4]) -> Sponge4 {
+    Sponge4::shake(SHAKE128_RATE, shared, tails)
+}
+
+/// Four SHAKE256 sponges, each over `shared` and one of the `tails`.
+pub(crate) fn shake256x4(shared: &[u8; 32], tails: [&[u8]; 4]) -> Sponge4 {
+    Sponge4::shake(SHAKE256_RATE, shared, tails)
+}
+
 /// SHAKE128 of the parts, to squeeze as much as is needed.
 pub(crate) fn shake128(parts: &[&[u8]]) -> Sponge {
     Sponge::of(SHAKE128_RATE, SHAKE, parts)
@@ -324,5 +530,75 @@ mod tests {
         }
         assert_eq!(joined, long);
         assert_eq!(shake256::<200>(&[&data])[..32], shake256::<32>(&[&data]));
+    }
+
+    /// Four different states, every bit of them in use.
+    fn states() -> [[u64; 4]; 25] {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            })
+        })
+    }
+
+    #[test]
+    fn four_states_at_once_are_each_permuted_as_alone() {
+        fn check() {
+            let mut four = states();
+            for round in 0..3 {
+                let mut alone: [[u64; 25]; 4] =
+                    std::array::from_fn(|state| std::array::from_fn(|lane| four[lane][state]));
+                permute4(&mut four);
+                for (state, alone) in alone.iter_mut().enumerate() {
+                    permute(alone);
+                    for (lane, expected) in alone.iter().enumerate() {
+                        assert_eq!(four[lane][state], *expected, "{round} {state} {lane}");
+                    }
+                }
+            }
+        }
+        check();
+        super::super::portable(check);
+        // And the two codes agree with each other.
+        let mut wide = states();
+        permute4(&mut wide);
+        let mut any = states();
+        super::super::portable(|| permute4(&mut any));
+        assert_eq!(wide, any);
+    }
+
+    #[test]
+    fn four_sponges_give_what_each_gives_alone() {
+        fn check() {
+            let shared: [u8; 32] = std::array::from_fn(|i| (i * 11 + 5) as u8);
+            // Tails of two bytes, as the matrix has, over five blocks.
+            let tails = [[0u8, 0], [2, 1], [0xff, 0x80], [7, 0x1f]];
+            let mut four = shake128x4(&shared, [&tails[0], &tails[1], &tails[2], &tails[3]]);
+            let mut alone = tails.map(|tail| shake128(&[&shared[..], &tail[..]]));
+            for block in 0..5 {
+                let mut blocks = [[0u8; SHAKE128_RATE]; 4];
+                four.read(&mut blocks);
+                for (got, alone) in blocks.iter().zip(&mut alone) {
+                    let mut expected = [0u8; SHAKE128_RATE];
+                    alone.squeeze(&mut expected);
+                    assert_eq!(got, &expected, "block {block}");
+                }
+                four.next();
+            }
+            // Tails of one byte, as the noise has, and less than a block.
+            let tails = [[0u8], [1], [0x80], [0xff]];
+            let four = shake256x4(&shared, [&tails[0], &tails[1], &tails[2], &tails[3]]);
+            let mut blocks = [[0u8; 128]; 4];
+            four.read(&mut blocks);
+            for (got, tail) in blocks.iter().zip(&tails) {
+                assert_eq!(got, &shake256::<128>(&[&shared[..], &tail[..]]));
+            }
+        }
+        check();
+        super::super::portable(check);
     }
 }
