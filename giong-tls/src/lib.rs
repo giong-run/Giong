@@ -97,6 +97,7 @@ mod received;
 mod records;
 mod sys;
 mod user;
+mod vault;
 #[cfg(windows)]
 mod winstore;
 
