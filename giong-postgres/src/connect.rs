@@ -594,6 +594,22 @@ pub(crate) async fn startup(stream: Stream, config: &Config) -> Result<Startup, 
             Backend::AuthenticationMd5Password(salt) => {
                 method = AuthMethod::Md5;
                 check_auth(config, method)?;
+                // The salted MD5 answer lets anyone who reads it test
+                // password guesses offline at one MD5 each; over the
+                // network that takes TLS, or the user's say-so.
+                if !encrypted && !config.is_local() && config.require_auth.is_none() {
+                    return Err(Error::new(
+                        ErrorKind::Auth,
+                        format!(
+                            "the server at {} asks for an MD5 password over a connection \
+                             without TLS; refusing, since anyone on the network could read the \
+                             answer and guess the password from it offline. Turn on TLS \
+                             (sslmode=verify-full), use scram-sha-256 in the server's \
+                             pg_hba.conf, or allow it with require_auth=md5",
+                            config.target()
+                        ),
+                    ));
+                }
                 let mut data = md5_password(user, password()?, salt).into_bytes();
                 data.push(0);
                 out.reserve_exact(5 + data.len());
