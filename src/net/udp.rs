@@ -658,10 +658,10 @@ impl UdpSocket {
 
     /// Wraps a socket created by the standard library, with the options it
     /// was given, and does not check who else holds its port. giong adds
-    /// one option on macOS, `SO_NOSIGPIPE`, and the readiness drivers (epoll
-    /// and kqueue) make the socket non-blocking when they first use it:
-    /// `O_NONBLOCK`, which every descriptor of the socket shares, such as
-    /// one from `try_clone`.
+    /// one option on macOS, `SO_NOSIGPIPE`, and makes the socket
+    /// non-blocking: on macOS at once, elsewhere when the readiness drivers
+    /// (epoll and kqueue) first use it. `O_NONBLOCK` is shared by every
+    /// descriptor of the socket, such as one from `try_clone`.
     pub fn from_std(socket: std::net::UdpSocket) -> Self {
         // SAFETY: we take over the descriptor that `socket` owned.
         Self::from_socket(unsafe { Socket::from_raw_fd(socket.into_raw_fd()) })
@@ -673,6 +673,12 @@ impl UdpSocket {
         // one that came from somewhere else (`from_std`).
         #[cfg(target_os = "macos")]
         drop(sock.set_nosigpipe(true));
+        // Non-blocking from the start on macOS, as a stream is (see
+        // `StreamSocket::new`): a send there passes no `MSG_DONTWAIT` (see
+        // `sys::SEND_DONTWAIT`), and the first one may come before the
+        // driver has used the socket.
+        #[cfg(target_os = "macos")]
+        drop(sock.set_nonblocking(true));
         #[cfg(windows)]
         crate::sys::ready_udp(&sock);
         Self {

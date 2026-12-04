@@ -130,7 +130,14 @@ fn flood_once(size: usize, label: &str, others: usize) {
 #[test]
 #[ignore]
 fn probe_1_flood_eagain() {
-    for &(size, others) in &[(2, 0), (1200, 0), (60_000, 0), (2, 3), (1200, 3), (60_000, 3)] {
+    for &(size, others) in &[
+        (2, 0),
+        (1200, 0),
+        (60_000, 0),
+        (2, 3),
+        (1200, 3),
+        (60_000, 3),
+    ] {
         for round in 0..3 {
             flood_once(size, &format!("round {round}"), others);
         }
@@ -195,7 +202,9 @@ fn probe_2_shared_port_echo_under_flood() {
             let (received, replied) = (received.clone(), replied.clone());
             clients.push(std::thread::spawn(move || {
                 let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-                client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
                 let (mut ok, mut lost) = (0, 0);
                 let mut stuck = Vec::new();
                 for i in 0..3000 {
@@ -205,7 +214,11 @@ fn probe_2_shared_port_echo_under_flood() {
                         Ok(_) => ok += 1,
                         Err(_) => {
                             lost += 1;
-                            stuck.push((i, received.load(Ordering::SeqCst), replied.load(Ordering::SeqCst)));
+                            stuck.push((
+                                i,
+                                received.load(Ordering::SeqCst),
+                                replied.load(Ordering::SeqCst),
+                            ));
                             if lost >= 2 {
                                 break;
                             }
@@ -236,7 +249,6 @@ fn probe_2_shared_port_echo_under_flood() {
     }
 }
 
-
 /// Several threads sending on duplicates of one UDP socket (as giong's
 /// workers do on macOS), with and without MSG_DONTWAIT.
 #[test]
@@ -254,7 +266,8 @@ fn probe_3_shared_socket_send_lock() {
             let mut hs = Vec::new();
             for _ in 0..threads {
                 let s = shared.try_clone().unwrap();
-                let (again, sent, edge, to) = (again.clone(), sent.clone(), edge.clone(), to.clone());
+                let (again, sent, edge, to) =
+                    (again.clone(), sent.clone(), edge.clone(), to.clone());
                 hs.push(std::thread::spawn(move || {
                     let fd = s.as_raw_fd();
                     let kq = kq_write(fd, true);

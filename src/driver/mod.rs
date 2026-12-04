@@ -796,6 +796,13 @@ fn send_now(mut send: impl FnMut() -> isize) -> Option<i32> {
     if !budget::spend_budget() {
         return None;
     }
+    // The test hook's `EAGAIN` for UDP sends (`--cfg giong_inject_enobufs`,
+    // whose tests run on the readiness drivers: only UDP sends come here).
+    #[cfg(giong_inject_enobufs)]
+    if crate::inject_enobufs::datagram_send() {
+        budget::give_back_budget();
+        return None;
+    }
     loop {
         let res = send();
         if res >= 0 {
