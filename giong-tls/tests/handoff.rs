@@ -93,6 +93,12 @@ fn rounds(suites: Option<&'static [rustls::SupportedCipherSuite]>, early: bool) 
         }
         // One connection, one handshake, never resumed.
         assert_eq!(tls.conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        // Wait for the server to close first: it hands the connection over
+        // once more after the last pong, and a detach refuses a connection
+        // whose peer has already ended its side.
+        let mut rest = Vec::new();
+        let _ = tls.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "the server sent more than asked");
     });
     giong::block_on(async move {
         let listener = TcpListener::from_std(listener);
