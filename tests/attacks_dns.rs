@@ -195,8 +195,12 @@ fn lookup(
     (result, heap, cpu)
 }
 
+/// The CPU bound of a test: `optimised` in an optimised build, eight times
+/// that in a debug build, none under a sanitizer.
 fn cpu_bound(optimised: Duration) -> Duration {
-    if cfg!(debug_assertions) {
+    if cfg!(any(giong_tsan, giong_asan)) {
+        Duration::MAX
+    } else if cfg!(debug_assertions) {
         optimised * 8
     } else {
         optimised

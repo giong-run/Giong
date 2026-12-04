@@ -172,11 +172,11 @@ impl Meter {
 
     /// Asserts that the thread used at most `optimised` of CPU time since
     /// `mark`, eight times that in a debug build; not checked under
-    /// ThreadSanitizer, nor where the time cannot be read.
+    /// ThreadSanitizer or AddressSanitizer, nor where the time cannot be read.
     pub fn cpu_within(&self, mark: &Mark, optimised: Duration, what: &str) -> Option<Duration> {
         let used = self.cpu_since(mark)?;
         eprintln!("attack cost: {what}: cpu {used:?} (bound {optimised:?} optimised)");
-        if cfg!(giong_tsan) {
+        if cfg!(any(giong_tsan, giong_asan)) {
             return Some(used);
         }
         let bound = if cfg!(debug_assertions) {

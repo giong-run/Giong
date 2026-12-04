@@ -95,7 +95,7 @@ impl Mark {
         let took = self.start.elapsed();
         eprintln!("attack cost: {what}: heap {peak} B, time {took:?}");
         assert!(peak <= bytes, "{what}: held {peak} bytes, bound {bytes}");
-        if cfg!(giong_tsan) {
+        if cfg!(any(giong_tsan, giong_asan)) {
             return;
         }
         let bound = if cfg!(debug_assertions) {

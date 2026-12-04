@@ -11,8 +11,9 @@ time that thread spent. Heap comes from a counting global allocator per thread
 ([`giong-http/tests/support/attack.rs`](../giong-http/tests/support/attack.rs), shared by every
 suite; the QUIC and TLS record suites keep their own thread-local copy), CPU from the thread's
 own `/proc/self/task/<tid>/schedstat`, so tests running in parallel do not count. Bounds are for
-an optimised build; a debug build gets eight times the CPU bound, and ThreadSanitizer none. Every
-line printed as `attack cost:` is a measurement (run with `--nocapture`).
+an optimised build; a debug build gets eight times the CPU bound, and the sanitizers
+(ThreadSanitizer, AddressSanitizer) none. Every line printed as `attack cost:` is a measurement
+(run with `--nocapture`).
 
 The measured column is from one release run on a 4-vCPU virtual machine (Linux 6.18,
 Rust 1.100), 2026-12-04.
