@@ -367,3 +367,47 @@ fn the_http2_client_stays_within_its_windows_whatever_the_server_sends() {
     }
     assert!(responses > ROUNDS / 20, "only {responses} responses");
 }
+
+/// The helpers of the differential targets (`head_httparse`,
+/// `hpack_loona`) read what the RFCs' examples say.
+#[test]
+fn the_differential_helpers_read_the_rfc_examples() {
+    use crate::invariants::{head_parts, hpack_blocks};
+    let head =
+        head_parts(b"POST /a?b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nbody")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (&head.method[..], &head.target[..]),
+        (&b"POST"[..], &b"/a?b"[..])
+    );
+    assert_eq!(head.minor, 1);
+    assert_eq!(head.headers.len(), 2);
+    assert!(head.chunked && head.content_length.is_none());
+    assert!(head_parts(b"GET / HTTP/1.1\r\nHost: x\r\n").is_none());
+    // Codings other than chunked alone are refused (stricter than RFC 9112).
+    assert!(matches!(
+        head_parts(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
+        Some(Err(501))
+    ));
+    assert!(matches!(
+        head_parts(b"GET / HTTP/1.1\r\nHost : x\r\n\r\n"),
+        Some(Err(400))
+    ));
+
+    // RFC 7541, C.3: three requests on one connection, the third indexing
+    // what the first two added.
+    let blocks: &[&[u8]] = &[
+        b"\x82\x86\x84\x41\x0fwww.example.com",
+        b"\x82\x86\x84\xbe\x58\x08no-cache",
+        b"\x82\x87\x85\xbf\x40\x0acustom-key\x0ccustom-value",
+    ];
+    let read = hpack_blocks(4096, blocks);
+    assert_eq!(read.len(), 3);
+    let third = read[2].as_ref().unwrap();
+    assert_eq!(third[4], (b"custom-key".to_vec(), b"custom-value".to_vec()));
+    // A table size update past the limit ends the run at that block.
+    let read = hpack_blocks(64, &[b"\x3f\xe1\x1f\x82", blocks[0]]);
+    assert_eq!(read.len(), 1);
+    assert!(read[0].is_err());
+}

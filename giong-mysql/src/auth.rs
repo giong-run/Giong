@@ -131,6 +131,12 @@ impl RsaPublicKey {
         Ok(Self { n, e })
     }
 
+    /// The modulus' length in bytes: the length of every ciphertext.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn modulus_len(&self) -> usize {
+        self.n.len()
+    }
+
     /// RSAES-OAEP-ENCRYPT (RFC 8017, 7.1.1) with SHA-1, MGF1-SHA-1 and an
     /// empty label.
     pub(crate) fn encrypt_oaep_sha1(
@@ -197,7 +203,9 @@ fn pem_body(text: &str) -> Option<(String, String)> {
     let label_end = rest.find("-----")?;
     let label = rest[..label_end].to_owned();
     let body_start = label_end + 5;
-    let end = rest.find(&format!("-----END {label}-----"))?;
+    // The end line comes after the begin line: searched from the start, a
+    // label like `X-----END X` would find it inside the begin line itself.
+    let end = body_start + rest[body_start..].find(&format!("-----END {label}-----"))?;
     let body: String = rest[body_start..end]
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -579,6 +587,39 @@ fTch7m+1IYlE
         }
         format!("-----BEGIN RSA PUBLIC KEY-----\n{b64}\n-----END RSA PUBLIC KEY-----\n")
             .into_bytes()
+    }
+
+    /// What a hostile server could send when asked for its key: PEM blocks
+    /// cut short or folded onto themselves are refused, never a panic.
+    #[test]
+    fn malformed_pem_is_refused() {
+        for pem in [
+            &b"-----BEGIN X-----END X-----"[..],
+            b"-----BEGIN RSA PUBLIC KEY-----END RSA PUBLIC KEY-----",
+            b"-----BEGIN PUBLIC KEY-----",
+            b"-----BEGIN -----END -----",
+            b"-----BEGIN PUBLIC KEY-----\nMA==\n-----END PUBLIC KEY-----",
+            b"-----BEGIN PUBLIC KEY-----\n!!!!\n-----END PUBLIC KEY-----",
+        ] {
+            assert!(
+                RsaPublicKey::from_pem(pem).is_err(),
+                "{}",
+                String::from_utf8_lossy(pem)
+            );
+        }
+    }
+
+    /// The costliest key a server can hand over (8192 bits, a 32-bit
+    /// exponent) takes one encryption's worth of CPU, not more.
+    #[test]
+    fn the_largest_key_costs_one_encryption() {
+        let mut n = vec![0xC3; 1024];
+        n[1023] |= 1;
+        let pem = pkcs1_pem(&n, &[0xFF, 0xFF, 0xFF, 0xFF]);
+        let start = std::time::Instant::now();
+        let sealed = rsa_encrypt_password("secret", b"nonce", &pem).unwrap();
+        eprintln!("an 8192-bit key with e = 2^32 - 1: {:?}", start.elapsed());
+        assert_eq!(sealed.len(), 1024);
     }
 
     #[test]

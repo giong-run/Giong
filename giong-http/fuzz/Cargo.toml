@@ -15,6 +15,9 @@ giong-http = { path = "..", features = ["client", "http3", "websocket"] }
 giong-quic = { path = "../../giong-quic", features = ["unstable-rustls"] }
 rcgen = "0.13"
 rustls = { version = "0.23.33", default-features = false, features = ["ring", "std"] }
+# Referees for the differential targets, never dependencies of giong-http.
+httparse = "1.10"
+loona-hpack = "0.4"
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]
@@ -116,6 +119,20 @@ bench = false
 [[bin]]
 name = "websocket"
 path = "fuzz_targets/websocket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "head_httparse"
+path = "fuzz_targets/head_httparse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack_loona"
+path = "fuzz_targets/hpack_loona.rs"
 test = false
 doc = false
 bench = false

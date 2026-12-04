@@ -170,6 +170,8 @@ pub(crate) struct Counters {
 struct Gap {
     hold: std::sync::atomic::AtomicBool,
     inside: std::sync::atomic::AtomicBool,
+    /// Set once the sleep's clock reading is stored, after the gap.
+    announced: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -221,15 +223,25 @@ mod idle_tests {
         let t = Instant::now();
         let before = counters.idle_ns();
         std::thread::sleep(Duration::from_millis(30));
+        // The second reading is taken once the sleep is stored, so that it
+        // counts some of it: a release that comes late (a slow machine,
+        // ThreadSanitizer) can leave the worker in the gap past the 30 ms,
+        // and both readings would then give the total without the sleep.
+        while !counters.gap.announced.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // A clock tick past the stored reading.
+        std::thread::sleep(Duration::from_millis(1));
         let after = counters.idle_ns();
         let window = t.elapsed();
         release.join().unwrap();
         worker.join().unwrap();
         let idle = Duration::from_nanos(after - before);
         assert!(idle <= window, "{idle:?} of idle time in {window:?}");
-        // Most of the window, unless the release came late (a slow machine,
-        // ThreadSanitizer) and the reader gave up waiting for it, which
-        // `a_reader_does_not_wait_long_for_a_held_up_worker` covers.
+        // Most of the window, unless the release came late and the first
+        // reader gave up waiting for it, which
+        // `a_reader_does_not_wait_long_for_a_held_up_worker` covers; then at
+        // least the time since the worker stored its later reading.
         assert!(idle > Duration::ZERO, "{idle:?}");
     }
 
@@ -359,6 +371,8 @@ impl Counters {
             self.idle_ns
                 .store(total.wrapping_sub(clock_ns()) | ASLEEP, Ordering::Release);
         }
+        #[cfg(test)]
+        self.gap.announced.store(true, Ordering::SeqCst);
     }
 
     /// The sleep announced with [`sleeping`](Self::sleeping) is over.

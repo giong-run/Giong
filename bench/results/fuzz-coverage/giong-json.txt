@@ -1,0 +1,304 @@
+# giong-json: 3 targets: parse serde typed 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+value.rs                          376               358     4.79%          78                76     2.56%         312               298     4.49%           0                 0         -
+shortest.rs                       370               370     0.00%          15                15     0.00%         218               218     0.00%           0                 0         -
+number.rs                         213                62    70.89%          22                 9    59.09%         147                48    67.35%           0                 0         -
+write.rs                          184                 0   100.00%          12                 0   100.00%         135                 0   100.00%           0                 0         -
+fuzzing.rs                         59                 3    94.92%           3                 0   100.00%          45                 3    93.33%           0                 0         -
+serde/value.rs                    108                40    62.96%          27                13    51.85%          97                36    62.89%           0                 0         -
+serde/ser.rs                      386               274    29.02%          76                54    28.95%         423               314    25.77%           0                 0         -
+serde/mod.rs                       43                13    69.77%           9                 2    77.78%          34                 9    73.53%           0                 0         -
+serde/de.rs                       564                77    86.35%          82                14    82.93%         543                86    84.16%           0                 0         -
+to_json.rs                         69                69     0.00%          23                23     0.00%          66                66     0.00%           0                 0         -
+lib.rs                             27                14    48.15%           6                 4    33.33%          22                12    45.45%           0                 0         -
+error.rs                          126                79    37.30%          18                 9    50.00%         126                77    38.89%           0                 0         -
+map.rs                            332               175    47.29%          73                46    36.99%         294               158    46.26%           0                 0         -
+read_float.rs                      76                 2    97.37%           3                 0   100.00%          56                 2    96.43%           0                 0         -
+parse.rs                          616                25    95.94%          44                 4    90.91%         514                21    95.91%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            3549              1561    56.02%         491               269    45.21%        3032              1348    55.54%           0                 0         -
+
+## Functions no target enters
+error.rs:
+  60: <giong_json::error::ErrorKind>::number
+  76: <giong_json::error::ErrorKind>::summary
+  91: <giong_json::error::ErrorKind>::fix
+  214: <giong_json::error::Error>::code
+  219: <giong_json::error::Error>::detail
+  234: <giong_json::error::Error>::line
+  240: <giong_json::error::Error>::column
+  246: <giong_json::error::Error as core::fmt::Display>::fmt
+  268: <core::io::error::Error as core::convert::From<giong_json::error::Error>>::from
+lib.rs:
+  77: giong_json::to_vec
+  82: giong_json::to_vec_pretty
+  87: giong_json::write_to
+  92: giong_json::write_str
+map.rs:
+  138: <giong_json::map::Map>::get_mut
+  139: <giong_json::map::Map>::get_mut::{closure#0}
+  143: <giong_json::map::Map>::contains_key
+  205: <giong_json::map::Map>::from_parsed::{closure#0}
+  214: <giong_json::map::Map>::from_parsed::{closure#1}
+  225: <giong_json::map::Map>::push
+  226: <giong_json::map::Map>::push::{closure#0}
+  247: <giong_json::map::Map>::remove
+  255: <giong_json::map::Map>::retain::<_>
+  257: <giong_json::map::Map>::retain::<_>::{closure#0}
+  264: <giong_json::map::Map>::clear
+  269: <giong_json::map::Map>::reindex
+  270: <giong_json::map::Map>::reindex::{closure#0}
+  274: <giong_json::map::Map>::entry::<&str>
+  288: <giong_json::map::Map>::iter_mut
+  293: <giong_json::map::Map>::keys
+  298: <giong_json::map::Map>::values
+  303: <giong_json::map::Map>::values_mut
+  310: <giong_json::map::Map>::sort_keys
+  311: <giong_json::map::Map>::sort_keys::{closure#0}
+  338: <giong_json::map::Entry>::key
+  346: <giong_json::map::Entry>::or_insert
+  355: <giong_json::map::Entry>::or_insert_with::<_>
+  363: <giong_json::map::Entry>::and_modify::<_>
+  373: <giong_json::map::OccupiedEntry>::get
+  378: <giong_json::map::OccupiedEntry>::get_mut
+  383: <giong_json::map::OccupiedEntry>::into_mut
+  388: <giong_json::map::OccupiedEntry>::insert
+  395: <giong_json::map::VacantEntry>::insert
+  408: <giong_json::map::Map as core::fmt::Debug>::fmt
+  417: <giong_json::map::Map as core::ops::index::Index<&str>>::index
+  419: <giong_json::map::Map as core::ops::index::Index<&str>>::index::{closure#0}
+  425: <giong_json::map::Map as core::ops::index::IndexMut<&str>>::index_mut
+  427: <giong_json::map::Map as core::ops::index::IndexMut<&str>>::index_mut::{closure#0}
+  432: <giong_json::map::Map as core::iter::traits::collect::FromIterator<(_, _)>>::from_iter::<_>
+  440: <giong_json::map::Map as core::iter::traits::collect::Extend<(_, _)>>::extend::<_>
+  457: <giong_json::map::Iter as core::iter::traits::iterator::Iterator>::size_hint
+  463: <giong_json::map::Iter as core::iter::traits::double_ended::DoubleEndedIterator>::next_back
+  464: <giong_json::map::Iter as core::iter::traits::double_ended::DoubleEndedIterator>::next_back::{closure#0}
+  476: <giong_json::map::IterMut as core::iter::traits::iterator::Iterator>::next
+  477: <giong_json::map::IterMut as core::iter::traits::iterator::Iterator>::next::{closure#0}
+  480: <giong_json::map::IterMut as core::iter::traits::iterator::Iterator>::size_hint
+  486: <giong_json::map::IterMut as core::iter::traits::double_ended::DoubleEndedIterator>::next_back
+  487: <giong_json::map::IterMut as core::iter::traits::double_ended::DoubleEndedIterator>::next_back::{closure#0}
+  506: <&mut giong_json::map::Map as core::iter::traits::collect::IntoIterator>::into_iter
+  515: <giong_json::map::Map as core::iter::traits::collect::IntoIterator>::into_iter
+number.rs:
+  69: <giong_json::number::Number>::as_u64
+  77: <giong_json::number::Number>::as_i64
+  101: <giong_json::number::Number>::is_u64
+  106: <giong_json::number::Number>::is_i64
+  112: <giong_json::number::Number>::is_f64
+  162: <giong_json::number::Number as core::fmt::Debug>::fmt
+  263: giong_json::number::write_f64
+  273: giong_json::number::write_f64_bytes
+  287: giong_json::number::write_f32_bytes
+parse.rs:
+  37: <giong_json::parse::Options>::new
+  44: <giong_json::parse::Options>::max_depth
+  50: <giong_json::parse::Options>::max_bytes
+  57: <giong_json::parse::Options>::allow_duplicate_keys
+serde/de.rs:
+  268: <giong_json::serde::de::Skip as serde_core::de::Visitor>::expecting
+  381: <&mut giong_json::serde::de::Deserializer as serde_core::de::Deserializer>::deserialize_bytes::<_>
+  396: <&mut giong_json::serde::de::Deserializer as serde_core::de::Deserializer>::deserialize_byte_buf::<_>
+  409: <&mut giong_json::serde::de::Deserializer as serde_core::de::Deserializer>::deserialize_unit::<serde_core::de::impls::UnitVisitor>::{closure#0}
+  414: <&mut giong_json::serde::de::Deserializer as serde_core::de::Deserializer>::deserialize_unit_struct::<_>
+  441: <&mut giong_json::serde::de::Deserializer as serde_core::de::Deserializer>::deserialize_tuple_struct::<_>
+  627: <giong_json::serde::de::Map as serde_core::de::MapAccess>::next_key_seed::<core::marker::PhantomData<<<typed::Kind as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_enum::__Field>>::{closure#0}
+  647: <giong_json::serde::de::Key>::not_a
+  659: <giong_json::serde::de::Key as serde_core::de::Deserializer>::deserialize_u128::<_>
+  692: <giong_json::serde::de::Key as serde_core::de::Deserializer>::deserialize_option::<_>
+  696: <giong_json::serde::de::Key as serde_core::de::Deserializer>::deserialize_newtype_struct::<_>
+  704: <giong_json::serde::de::Key as serde_core::de::Deserializer>::deserialize_enum::<_>
+  737: <giong_json::serde::de::UnitOnly as serde_core::de::VariantAccess>::unit_variant
+  845: <giong_json::error::Error as serde_core::ser::Error>::custom::<_>
+serde/mod.rs:
+  76: giong_json::serde::from_str::<_>
+  99: giong_json::serde::from_slice_with::<_>
+serde/ser.rs:
+  57: giong_json::serde::ser::unwritable
+  101: <giong_json::serde::ser::Compound<_>>::key
+  129: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_i8
+  134: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_i16
+  139: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_i32
+  149: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_i128
+  155: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_u8
+  160: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_u16
+  165: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_u32
+  175: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_u128
+  181: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_f32
+  189: <&mut giong_json::serde::ser::Ser<true: bool> as serde_core::ser::Serializer>::serialize_f64
+  197: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_char
+  208: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_bytes
+  217: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_none
+  222: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_some::<_>
+  231: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_unit_struct
+  236: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_unit_variant
+  257: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_newtype_variant::<_>
+  275: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_tuple
+  279: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_tuple_struct
+  288: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_tuple_variant
+  305: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_struct
+  314: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::serialize_struct_variant
+  327: <&mut giong_json::serde::ser::Ser<_> as serde_core::ser::Serializer>::collect_str::<_>
+  335: giong_json::serde::ser::collect_str::<_>
+  338: <giong_json::serde::ser::collect_str::Escaped as core::fmt::Write>::write_str
+  370: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeTuple>::serialize_element::<_>
+  374: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeTuple>::end
+  383: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeTupleStruct>::serialize_field::<_>
+  387: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeTupleStruct>::end
+  396: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeTupleVariant>::serialize_field::<_>
+  401: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeTupleVariant>::end
+  415: giong_json::serde::ser::close_outer::<_>
+  450: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeStruct>::serialize_field::<_>
+  459: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeStruct>::end
+  469: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeStructVariant>::serialize_field::<_>
+  478: <giong_json::serde::ser::Compound<_> as serde_core::ser::SerializeStructVariant>::end
+  494: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_unit_variant
+  502: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_some::<_>
+  505: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_newtype_variant::<_>
+  514: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_seq
+  517: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_tuple
+  520: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_tuple_struct
+  527: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_tuple_variant
+  536: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_map
+  539: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_struct
+  546: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_struct_variant
+  567: <giong_json::serde::ser::MapKey as serde_core::ser::Serializer>::serialize_u128
+  593: <giong_json::serde::ser::MapKey as serde_core::ser::Serializer>::serialize_char
+  612: <giong_json::serde::ser::MapKey as serde_core::ser::Serializer>::serialize_unit_variant
+  621: <giong_json::serde::ser::MapKey as serde_core::ser::Serializer>::serialize_newtype_struct::<_>
+  629: <giong_json::serde::ser::MapKey as serde_core::ser::Serializer>::collect_str::<_>
+  687: <giong_json::serde::ser::RawNumber as serde_core::ser::Serializer>::serialize_newtype_struct::<_>
+serde/value.rs:
+  63: <giong_json::serde::value::ValueVisitor as serde_core::de::Visitor>::expecting
+  82: <giong_json::serde::value::ValueVisitor as serde_core::de::Visitor>::visit_f64::<giong_json::error::Error>::{closure#0}
+  89: <giong_json::serde::value::ValueVisitor as serde_core::de::Visitor>::visit_string::<_>
+  97: <giong_json::serde::value::ValueVisitor as serde_core::de::Visitor>::visit_none::<_>
+  101: <giong_json::serde::value::ValueVisitor as serde_core::de::Visitor>::visit_some::<_>
+  129: <giong_json::serde::value::MapVisitor as serde_core::de::Visitor>::expecting
+  145: <giong_json::map::Map as serde_core::de::Deserialize>::deserialize::<_>
+  155: <giong_json::serde::value::NumberVisitor as serde_core::de::Visitor>::expecting
+  159: <giong_json::serde::value::NumberVisitor as serde_core::de::Visitor>::visit_i64::<_>
+  163: <giong_json::serde::value::NumberVisitor as serde_core::de::Visitor>::visit_u64::<_>
+  167: <giong_json::serde::value::NumberVisitor as serde_core::de::Visitor>::visit_f64::<_>
+  169: <giong_json::serde::value::NumberVisitor as serde_core::de::Visitor>::visit_f64::<_>::{closure#0}
+  174: <giong_json::number::Number as serde_core::de::Deserialize>::deserialize::<_>
+shortest.rs:
+  26: giong_json::shortest::decimal_exponent
+  35: giong_json::shortest::binary_shift
+  41: giong_json::shortest::pow10
+  46: giong_json::shortest::mul_hi
+  52: giong_json::shortest::mul_add_hi
+  58: giong_json::shortest::mul192_hi128
+  79: giong_json::shortest::to_decimal64
+  130: giong_json::shortest::to_decimal32
+  156: giong_json::shortest::to_decimal_power_of_two
+  180: giong_json::shortest::bcd8
+  191: giong_json::shortest::drop_zeros
+  204: giong_json::shortest::text
+  244: giong_json::shortest::write
+  318: giong_json::shortest::format64
+  350: giong_json::shortest::format32
+to_json.rs:
+  35: <giong_json::value::Value as giong_json::to_json::ToJson>::to_json
+  41: <giong_json::map::Map as giong_json::to_json::ToJson>::to_json
+  47: <giong_json::number::Number as giong_json::to_json::ToJson>::to_json
+  53: <bool as giong_json::to_json::ToJson>::to_json
+  61: <isize as giong_json::to_json::ToJson>::to_json
+  70: <() as giong_json::to_json::ToJson>::to_json
+  76: <str as giong_json::to_json::ToJson>::to_json
+  82: <alloc::string::String as giong_json::to_json::ToJson>::to_json
+  88: <alloc::borrow::Cow<str> as giong_json::to_json::ToJson>::to_json
+  94: <&_ as giong_json::to_json::ToJson>::to_json
+  100: <&mut _ as giong_json::to_json::ToJson>::to_json
+  106: <alloc::boxed::Box<_> as giong_json::to_json::ToJson>::to_json
+  112: <alloc::rcs::rc::Rc<_> as giong_json::to_json::ToJson>::to_json
+  118: <alloc::rcs::arc::Arc<_> as giong_json::to_json::ToJson>::to_json
+  125: <core::option::Option<_> as giong_json::to_json::ToJson>::to_json
+  131: <[_] as giong_json::to_json::ToJson>::to_json
+  137: <[_; _] as giong_json::to_json::ToJson>::to_json
+  143: <alloc::vec::Vec<_> as giong_json::to_json::ToJson>::to_json
+  150: <alloc::collections::btree::map::BTreeMap<_, _> as giong_json::to_json::ToJson>::to_json
+  153: <alloc::collections::btree::map::BTreeMap<_, _> as giong_json::to_json::ToJson>::to_json::{closure#0}
+  162: <std::collections::hash::map::HashMap<_, _, _> as giong_json::to_json::ToJson>::to_json
+  163: <std::collections::hash::map::HashMap<_, _, _> as giong_json::to_json::ToJson>::to_json::{closure#0}
+  168: <std::collections::hash::map::HashMap<_, _, _> as giong_json::to_json::ToJson>::to_json::{closure#2}
+value.rs:
+  30: <giong_json::value::Value>::is_null
+  35: <giong_json::value::Value>::is_boolean
+  40: <giong_json::value::Value>::is_number
+  45: <giong_json::value::Value>::is_string
+  50: <giong_json::value::Value>::is_array
+  55: <giong_json::value::Value>::is_object
+  60: <giong_json::value::Value>::is_u64
+  65: <giong_json::value::Value>::is_i64
+  70: <giong_json::value::Value>::is_f64
+  75: <giong_json::value::Value>::as_bool
+  83: <giong_json::value::Value>::as_number
+  91: <giong_json::value::Value>::as_u64
+  96: <giong_json::value::Value>::as_i64
+  101: <giong_json::value::Value>::as_f64
+  106: <giong_json::value::Value>::as_str
+  114: <giong_json::value::Value>::as_array
+  122: <giong_json::value::Value>::as_array_mut
+  130: <giong_json::value::Value>::as_object
+  138: <giong_json::value::Value>::as_object_mut
+  147: <giong_json::value::Value>::get::<_>
+  152: <giong_json::value::Value>::get_mut::<_>
+  157: <giong_json::value::Value>::take
+  163: <giong_json::value::Value>::pointer
+  181: <giong_json::value::Value>::pointer_mut
+  199: giong_json::value::unescape_token
+  208: giong_json::value::array_index
+  211: giong_json::value::array_index::{closure#0}
+  238: <usize as giong_json::value::Key>::get
+  242: <usize as giong_json::value::Key>::get_mut
+  246: <usize as giong_json::value::Key>::index_or_insert
+  250: <usize as giong_json::value::Key>::index_or_insert::{closure#0}
+  260: <&str as giong_json::value::Key>::get
+  264: <&str as giong_json::value::Key>::get_mut
+  268: <&str as giong_json::value::Key>::index_or_insert
+  280: <&alloc::string::String as giong_json::value::Key>::get
+  284: <&alloc::string::String as giong_json::value::Key>::get_mut
+  288: <&alloc::string::String as giong_json::value::Key>::index_or_insert
+  294: <alloc::string::String as giong_json::value::Key>::get
+  298: <alloc::string::String as giong_json::value::Key>::get_mut
+  302: <alloc::string::String as giong_json::value::Key>::index_or_insert
+  307: giong_json::value::kind
+  323: <giong_json::value::Value as core::ops::index::Index<_>>::index
+  332: <giong_json::value::Value as core::ops::index::IndexMut<_>>::index_mut
+  339: <giong_json::value::Value as core::fmt::Display>::fmt
+  350: <giong_json::value::Value as core::fmt::Debug>::fmt
+  372: <giong_json::value::Value as core::str::traits::FromStr>::from_str
+  380: <giong_json::value::Value as core::convert::From<bool>>::from
+  386: <giong_json::value::Value as core::convert::From<giong_json::number::Number>>::from
+  394: <giong_json::value::Value as core::convert::From<isize>>::from
+  404: <giong_json::value::Value as core::convert::From<f64>>::from
+  411: <giong_json::value::Value as core::convert::From<f32>>::from
+  420: <giong_json::value::Value as core::convert::From<&str>>::from
+  426: <giong_json::value::Value as core::convert::From<alloc::string::String>>::from
+  432: <giong_json::value::Value as core::convert::From<&alloc::string::String>>::from
+  438: <giong_json::value::Value as core::convert::From<alloc::borrow::Cow<str>>>::from
+  444: <giong_json::value::Value as core::convert::From<char>>::from
+  450: <giong_json::value::Value as core::convert::From<giong_json::map::Map>>::from
+  456: <giong_json::value::Value as core::convert::From<()>>::from
+  462: <giong_json::value::Value as core::convert::From<&giong_json::value::Value>>::from
+  468: <giong_json::value::Value as core::convert::From<alloc::vec::Vec<_>>>::from
+  474: <giong_json::value::Value as core::convert::From<&[_]>>::from
+  480: <giong_json::value::Value as core::convert::From<[_; _]>>::from
+  487: <giong_json::value::Value as core::convert::From<core::option::Option<_>>>::from
+  493: <giong_json::value::Value as core::iter::traits::collect::FromIterator<_>>::from_iter::<_>
+  502: <giong_json::value::Value as core::cmp::PartialEq<str>>::eq
+  508: <giong_json::value::Value as core::cmp::PartialEq<&str>>::eq
+  514: <giong_json::value::Value as core::cmp::PartialEq<alloc::string::String>>::eq
+  520: <str as core::cmp::PartialEq<giong_json::value::Value>>::eq
+  526: <&str as core::cmp::PartialEq<giong_json::value::Value>>::eq
+  532: <alloc::string::String as core::cmp::PartialEq<giong_json::value::Value>>::eq
+  538: <giong_json::value::Value as core::cmp::PartialEq<bool>>::eq
+  544: <bool as core::cmp::PartialEq<giong_json::value::Value>>::eq
+  552: <giong_json::value::Value as core::cmp::PartialEq<i8>>::eq
+  561: <i8 as core::cmp::PartialEq<giong_json::value::Value>>::eq
+  570: <giong_json::value::Value as core::cmp::PartialEq<f64>>::eq
+  579: <f64 as core::cmp::PartialEq<giong_json::value::Value>>::eq

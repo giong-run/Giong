@@ -151,7 +151,8 @@ pub mod fuzzing {
     };
     pub use crate::invariants::{
         check_chunked, check_h2_output, check_h3_frames, check_head, check_hpack, check_huffman,
-        check_qpack, check_qpack_table, h2_connection, h2_input,
+        check_qpack, check_qpack_table, h2_connection, h2_input, head_parts, hpack_blocks,
+        HeadParts,
     };
     #[cfg(feature = "http3")]
     pub use crate::invariants::{check_h3_response, h3_connection, h3_input, H3Input, H3Request};

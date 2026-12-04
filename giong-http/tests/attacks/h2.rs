@@ -312,9 +312,11 @@ fn settings_entries_times_open_streams() {
         settings(&mut out, &pairs);
     }
     let mark = target.meter.start();
-    let end = c
-        .flood(&out)
-        .unwrap_or_else(|| c.end(Duration::from_secs(10)));
+    // The server may still be reading the 8.2 M entries when the last byte
+    // is sent: wait for its answer, not a window sized for a fast build
+    // (ThreadSanitizer on arm64 needed more than 10 s).
+    let within = if cfg!(giong_tsan) { WAIT * 4 } else { WAIT };
+    let end = c.flood(&out).unwrap_or_else(|| c.end(within));
     assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", "SETTINGS entries");
     target.meter.heap_within(&mark, 2 * MIB, "SETTINGS entries");
     target.meter.cpu_within(&mark, 300 * MS, "SETTINGS entries");

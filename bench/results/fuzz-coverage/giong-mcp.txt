@@ -1,0 +1,189 @@
+# giong-mcp: 1 targets: request 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+proc.rs                            54                 7    87.04%          12                 0   100.00%          40                 2    95.00%           0                 0         -
+tools.rs                          865               445    48.55%          84                44    47.62%         652               308    52.76%           0                 0         -
+fuzzing.rs                         70                 7    90.00%           9                 0   100.00%          58                 4    93.10%           0                 0         -
+lib.rs                            378               378     0.00%          48                48     0.00%         362               362     0.00%           0                 0         -
+slow.rs                           678               678     0.00%          62                62     0.00%         549               549     0.00%           0                 0         -
+http.rs                           132                57    56.82%          17                 6    64.71%         111                37    66.67%           0                 0         -
+limits.rs                         208                44    78.85%          28                 6    78.57%         135                22    83.70%           0                 0         -
+schema.rs                         709                 0   100.00%          16                 0   100.00%         415                 0   100.00%           0                 0         -
+watch.rs                           70                41    41.43%           7                 4    42.86%          56                29    48.21%           0                 0         -
+rpc.rs                            213                71    66.67%          16                 3    81.25%         164                65    60.37%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            3377              1728    48.83%         299               173    42.14%        2542              1378    45.79%           0                 0         -
+
+## Functions no target enters
+http.rs:
+  36: giong_mcp::http::serve
+  40: giong_mcp::http::serve::{closure#0}::{closure#0}
+  43: giong_mcp::http::serve::{closure#0}::{closure#0}::{closure#0}
+  82: giong_mcp::http::answer::{closure#0}::{closure#0}
+  83: giong_mcp::http::answer::{closure#0}::{closure#1}
+lib.rs:
+  126: <giong_mcp::Config>::tcp::<alloc::string::String>
+  147: <giong_mcp::Config>::unix::<&str>
+  151: <giong_mcp::Config>::with
+  166: <giong_mcp::Config>::from_env
+  198: <giong_mcp::Config>::token::<alloc::string::String>
+  209: <giong_mcp::Config>::allow_unauthenticated
+  218: <giong_mcp::Config>::snapshot_timeout
+  232: <giong_mcp::Config>::start
+  273: <giong_mcp::Config>::start::{closure#0}
+  278: <giong_mcp::Config>::start::{closure#0}::{closure#0}
+  316: <giong_mcp::Config as core::fmt::Debug>::fmt
+  343: giong_mcp::start_from_env
+  389: <giong_mcp::FromEnv>::server
+  397: <giong_mcp::FromEnv>::error
+  438: <giong_mcp::FileId>::of
+  446: <giong_mcp::FileId>::at
+  447: <giong_mcp::FileId>::at::{closure#0}
+  497: <giong_mcp::McpServer>::url
+  505: <giong_mcp::McpServer>::place
+  513: <giong_mcp::McpServer>::local_addr
+  521: <giong_mcp::McpServer>::unix_path
+  530: <giong_mcp::McpServer>::stop
+  534: <giong_mcp::McpServer>::shut_down
+  548: <giong_mcp::McpServer as core::ops::drop::Drop>::drop
+  554: <giong_mcp::McpServer as core::fmt::Debug>::fmt
+  572: <giong_mcp::Listen>::bind
+  576: <giong_mcp::Listen>::bind::{closure#0}
+  578: <giong_mcp::Listen>::bind::{closure#1}
+  583: <giong_mcp::Listen>::bind::{closure#2}
+  596: giong_mcp::bound_where_asked
+  609: giong_mcp::bind_error
+  627: giong_mcp::in_use
+  694: giong_mcp::bind_unix
+  713: giong_mcp::bind_unix::{closure#0}
+  720: giong_mcp::link_over_stale
+  721: giong_mcp::link_over_stale::{closure#0}
+  748: giong_mcp::bind_in_place
+  749: giong_mcp::bind_in_place::{closure#0}
+  757: giong_mcp::bind_in_place::{closure#1}
+  763: giong_mcp::is_stale
+  832: giong_mcp::remove_if
+  838: giong_mcp::bad_token
+  852: giong_mcp::check_token
+  859: giong_mcp::check_token::{closure#0}
+  876: giong_mcp::bad_address
+  888: giong_mcp::parse_local
+  894: giong_mcp::parse_local::{closure#0}
+  895: giong_mcp::parse_local::{closure#1}
+limits.rs:
+  69: giong_mcp::limits::limits_in::{closure#0}
+  121: giong_mcp::limits::smallest::<u64>::{closure#0}
+  139: giong_mcp::limits::quota_v2::{closure#0}
+  149: giong_mcp::limits::quota_v1::{closure#1}
+  176: giong_mcp::limits::workers_from::{closure#2}
+  186: giong_mcp::limits::json::{closure#0}
+rpc.rs:
+  108: giong_mcp::rpc::too_large
+  151: giong_mcp::rpc::handle_one::{closure#0}::{closure#0}
+  211: giong_mcp::rpc::tool_error
+slow.rs:
+  31: <giong_mcp::slow::TraceGuard as core::ops::drop::Drop>::drop
+  49: giong_mcp::slow::phases
+  55: giong_mcp::slow::mean
+  63: giong_mcp::slow::slow_requests
+  66: giong_mcp::slow::slow_requests::{closure#0}
+  101: giong_mcp::slow::slow_requests::{closure#0}::{closure#0}
+  102: giong_mcp::slow::slow_requests::{closure#0}::{closure#1}
+  108: giong_mcp::slow::slow_requests::{closure#0}::{closure#2}
+  109: giong_mcp::slow::slow_requests::{closure#0}::{closure#3}
+  115: giong_mcp::slow::slow_requests::{closure#0}::{closure#4}
+  141: giong_mcp::slow::slow_requests::{closure#0}::{closure#5}
+  153: giong_mcp::slow::slow_requests::{closure#0}::{closure#6}
+  166: giong_mcp::slow::slow_requests::{closure#0}::{closure#7}
+  169: giong_mcp::slow::slow_requests::{closure#0}::{closure#8}
+  172: giong_mcp::slow::slow_requests::{closure#0}::{closure#8}::{closure#0}
+  177: giong_mcp::slow::slow_requests::{closure#0}::{closure#9}
+  178: giong_mcp::slow::slow_requests::{closure#0}::{closure#9}::{closure#0}
+  188: giong_mcp::slow::slow_requests::{closure#0}::{closure#10}
+  192: giong_mcp::slow::slow_requests::{closure#0}::{closure#11}
+  196: giong_mcp::slow::slow_requests::{closure#0}::{closure#12}
+  224: giong_mcp::slow::slow_requests::{closure#0}::{closure#13}
+  234: giong_mcp::slow::slow_requests::{closure#0}::{closure#14}
+  236: giong_mcp::slow::slow_requests::{closure#0}::{closure#15}
+  240: giong_mcp::slow::slow_requests::{closure#0}::{closure#16}
+  253: giong_mcp::slow::route_name
+  256: giong_mcp::slow::route_name::{closure#1}
+  259: giong_mcp::slow::add_long_poll
+  285: giong_mcp::slow::blocked_wins
+  294: giong_mcp::slow::analyse
+  309: giong_mcp::slow::analyse::{closure#0}
+  310: giong_mcp::slow::analyse::{closure#1}
+  324: giong_mcp::slow::analyse::{closure#2}
+  326: giong_mcp::slow::analyse::{closure#3}
+  333: giong_mcp::slow::analyse::{closure#4}
+  349: giong_mcp::slow::analyse::{closure#5}
+  356: giong_mcp::slow::analyse::{closure#6}
+  404: giong_mcp::slow::analyse::{closure#7}
+  405: giong_mcp::slow::analyse::{closure#8}
+  444: giong_mcp::slow::analyse::{closure#9}
+  451: giong_mcp::slow::analyse::{closure#9}::{closure#0}
+  454: giong_mcp::slow::analyse::{closure#10}
+  455: giong_mcp::slow::analyse::{closure#11}
+  456: giong_mcp::slow::analyse::{closure#12}
+  473: giong_mcp::slow::analyse::{closure#13}
+  474: giong_mcp::slow::analyse::{closure#14}
+  496: giong_mcp::slow::analyse::{closure#19}
+  506: giong_mcp::slow::analyse::{closure#15}
+  507: giong_mcp::slow::analyse::{closure#16}
+  535: giong_mcp::slow::analyse::{closure#17}
+  559: giong_mcp::slow::analyse::{closure#18}
+  586: giong_mcp::slow::analyse::{closure#20}
+  597: giong_mcp::slow::lower_edge
+  605: giong_mcp::slow::phase_name
+  617: giong_mcp::slow::quantile_label
+  627: giong_mcp::slow::record_json
+  628: giong_mcp::slow::record_json::{closure#0}
+  652: giong_mcp::slow::record_json::{closure#1}
+  654: giong_mcp::slow::record_json::{closure#1}::{closure#0}
+  660: giong_mcp::slow::suggestion
+tools.rs:
+  277: giong_mcp::tools::location
+  290: giong_mcp::tools::round
+  295: giong_mcp::tools::ms
+  299: giong_mcp::tools::us
+  320: giong_mcp::tools::http_connection
+  324: giong_mcp::tools::in_giong_http_server
+  330: giong_mcp::tools::in_giong_http_server::{closure#0}
+  333: giong_mcp::tools::blocked_warning
+  373: giong_mcp::tools::ask::<giong::observe::requests::RequestReport, giong_mcp::slow::slow_requests::{closure#0}::{closure#3}, giong_mcp::slow::slow_requests::{closure#0}::{closure#3}::{closure#0}>::{closure#0}::{closure#0}
+  410: giong_mcp::tools::ask_all::<giong::observe::requests::RequestReport, giong_mcp::slow::slow_requests::{closure#0}::{closure#3}, giong_mcp::slow::slow_requests::{closure#0}::{closure#3}::{closure#0}>::{closure#0}::{closure#1}
+  452: giong_mcp::tools::overview::{closure#0}
+  467: giong_mcp::tools::overview::{closure#2}
+  468: giong_mcp::tools::overview::{closure#3}
+  524: giong_mcp::tools::driver_choice_json::{closure#0}
+  528: giong_mcp::tools::driver_choice_json::{closure#1}
+  533: giong_mcp::tools::workers
+  541: giong_mcp::tools::workers::{closure#0}::{closure#0}
+  547: giong_mcp::tools::workers::{closure#0}::{closure#0}::{closure#0}
+  555: giong_mcp::tools::workers::{closure#0}::{closure#0}::{closure#1}
+  609: giong_mcp::tools::tasks::{closure#0}::{closure#1}
+  616: giong_mcp::tools::tasks::{closure#0}::{closure#2}
+  618: giong_mcp::tools::tasks::{closure#0}::{closure#2}::{closure#0}
+  624: giong_mcp::tools::tasks::{closure#0}::{closure#3}
+  662: giong_mcp::tools::sources::{closure#0}::{closure#0}
+  666: giong_mcp::tools::sources::{closure#0}::{closure#0}::{closure#0}
+  672: giong_mcp::tools::sources::{closure#0}::{closure#0}::{closure#1}
+  676: giong_mcp::tools::sources::{closure#0}::{closure#0}::{closure#1}::{closure#0}
+  684: giong_mcp::tools::sources::{closure#0}::{closure#0}::{closure#2}
+  825: <giong_mcp::tools::ProfileGuard as core::ops::drop::Drop>::drop
+  831: giong_mcp::tools::profile
+  847: giong_mcp::tools::profile::{closure#0}::{closure#0}
+  849: giong_mcp::tools::profile::{closure#0}::{closure#1}
+  857: giong_mcp::tools::profile::{closure#0}::{closure#2}
+  859: giong_mcp::tools::profile::{closure#0}::{closure#3}
+  869: giong_mcp::tools::profile::{closure#0}::{closure#4}
+  880: giong_mcp::tools::profile::{closure#0}::{closure#5}
+  881: giong_mcp::tools::profile::{closure#0}::{closure#6}
+  894: giong_mcp::tools::profile::{closure#0}::{closure#7}
+  915: giong_mcp::tools::profile::{closure#0}::{closure#8}
+  919: giong_mcp::tools::profile::{closure#0}::{closure#9}
+watch.rs:
+  69: <giong_mcp::watch::Watch>::sample::{closure#0}
+  109: <giong_mcp::watch::Watch>::rates::{closure#0}
+  121: giong_mcp::watch::run

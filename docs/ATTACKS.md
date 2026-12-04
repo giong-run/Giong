@@ -190,6 +190,29 @@ random (`sessions_with_a_hostile_server_end_every_request`,
 | Counts in headers that would size allocations (array counts, column counts, parameter descriptions) | the RUSTSEC-2026-0491 pattern | all three | Redis caps by the bytes left (`resp.rs`), MySQL `a_result_with_more_columns_than_mysql_allows_is_refused`; PostgreSQL's ParameterDescription now caps by its body too |
 | Nesting deeper than any reply | RESP3 recursion DoS | giong-redis | `what_is_not_resp_is_an_error` (`MAX_DEPTH`) |
 
+## Differential fuzzing
+
+Request smuggling, header confusion and misrouted packets come from two parsers that read the
+same bytes differently. Three fuzz targets hold Gióng's parsers against a widely deployed one
+and fail on the first input where Gióng takes something and reads it differently:
+
+| Target | Gióng's parser | Held against | What must agree when Gióng takes the input |
+|---|---|---|---|
+| `giong-http` `head_httparse` | HTTP/1.1 request head | httparse 1.10 | where the head ends, method, target, version, every field; framing as RFC 9112 section 6.3 gives it (chunked last, else one `Content-Length` value) |
+| `giong-http` `hpack_loona` | HPACK decoder, blocks in sequence on one table | loona-hpack 0.4 | every block's fields, in order, at table limits 0 to 4096 |
+| `giong-quic` `header_quinn` | native engine packet headers, coalesced | quinn-proto 0.11 (`PartialDecode`) | destination connection ID and packet length of each packet (QUIC v1 and short headers) |
+
+Gióng may refuse what the other parser takes: it is the stricter one on purpose (a table size
+update after a field, a long header without room for a header protection sample). First runs
+(2026-12-04, 5 minutes each, one core, 4-vCPU VM): 24.5 M request heads, 0.8 M sequences of
+header blocks and 18.5 M datagrams found no disagreement. The one stop on the way was in the
+target itself (`Content-Length: 5` and `Content-Length: 05` are one length, RFC 9110 section
+8.6).
+
+The h2 crate's HPACK decoder is private, so loona-hpack stands in. quinn-proto keeps its frame
+parser private as well; QUIC frames have their own round-trip target (`frame`), and transport
+parameters are held against quinn-proto in `params`.
+
 ## Not covered yet
 
 - HTTP/1.1 and HTTP/2 *client* attacks (a hostile server against `giong-http`'s client).
