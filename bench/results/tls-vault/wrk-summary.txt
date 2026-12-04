@@ -1,0 +1,10 @@
+endpoint     server            req/s median       min       max   p50 ms   p99 ms  cpu%   us/req  errors
+json         giong-http-tls          180199    170822    191421     0.25     0.37   101     5.54       0
+json         giong-http-tls-vault       172330    160106    194688     0.27     0.42   101     5.79       0
+
+users        giong-http-tls           59417     58816     64723     0.79     0.91   101    16.73       0
+users        giong-http-tls-vault        60015     58446     63148     0.78     0.93   101    16.60       0
+
+bytes64k     giong-http-tls           37138     33883     44501     1.27     1.59   100    26.61       0
+bytes64k     giong-http-tls-vault        35505     34146     41096     1.32     1.73   100    27.78       0
+
