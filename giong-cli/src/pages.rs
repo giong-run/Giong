@@ -2207,6 +2207,45 @@ The acceptor was made with `TlsAcceptor::from_rustls`, from a rustls configurati
 
 [All error codes](README.md)
 "#),
+    (2030, r#"# GIONG-E2030: the key process did not start
+
+Raised by giong-tls, `Certificates::from_pem_isolated`, `Certificates::add_pem_isolated` and `Certificates::replace_pem_isolated`. In code: `giong::error::Code::KeyProcessStart`.
+
+## What happened
+
+These functions keep the private key out of the server: they start a small child process (the key process, `giong-tls-key-process` in `ps`) that reads the key file, locks itself down with a seccomp filter and only signs handshakes. It did not get that far. The message says which step failed:
+
+- the program could not run itself again: forking or executing `/proc/self/exe` was refused (a sandbox that forbids `execve`, or no `/proc`);
+- the key file could not be read by the key process, or holds no private key of a supported type (RSA, ECDSA, Ed25519);
+- the key process could not seal itself (a kernel without seccomp filters, `CONFIG_SECCOMP_FILTER`);
+- the system is not Linux, where the key process does not run yet.
+
+A key that reads fine but does not belong to the certificate fails with [GIONG-E2002](E2002.md) instead.
+
+## How to fix it
+
+- Read the key process's own message: it writes it to the server's standard error.
+- Check that the file exists and that the server's user may read it (`sudo -u <user> cat <file>`); it must be PEM (`-----BEGIN PRIVATE KEY-----`, or the RSA or EC forms).
+- Make the certificates before any sandbox that forbids running programs (giong's own seal, a container profile without `execve`), and keep `/proc` mounted.
+- On systems other than Linux, load the key with `Certificates::from_pem`.
+
+[All error codes](README.md)
+"#),
+    (2031, r#"# GIONG-E2031: the key process stopped answering
+
+Raised by giong-tls, during a full handshake on an acceptor whose certificates came from `Certificates::from_pem_isolated` (or `add_pem_isolated`, `replace_pem_isolated`). In code: `giong::error::Code::KeyProcessLost`.
+
+## What happened
+
+The private key lives in a separate process, which signs each full handshake for the server. For this handshake it did not: it had exited or been killed (the OOM killer, an operator, a seccomp kill if its filter missed a system call), or it did not answer within 2 seconds. The handshake failed; resumed handshakes, which sign nothing, still work. A channel that failed is closed, so a late answer cannot be taken for the next request's.
+
+## How to fix it
+
+- Look for the key process (`giong-tls-key-process`) in the system log: `dmesg` shows an OOM kill, or an `audit: type=1326` line naming the system call its seccomp filter refused. Report the latter as a giong-tls bug, with the line.
+- Start a new key process by loading the certificates again: `certs.replace_pem_isolated(&[(chain, key_file)])`. Every acceptor made from the set uses it from the next handshake on.
+
+[All error codes](README.md)
+"#),
     (3001, r#"# GIONG-E3001: invalid PostgreSQL configuration
 
 Raised by giong-postgres, building a `Config` or parsing a URL. In code: `giong::error::Code::PostgresConfig`.

@@ -39,6 +39,7 @@ dependencies = [
  "aws-lc-rs",
  "giong",
  "giong-tls",
+ "libc",
  "rcgen",
  "ring",
  "rustls",
