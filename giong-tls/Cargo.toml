@@ -29,6 +29,10 @@ post-quantum = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
 # giong's `unstable-grants`): a secret bound to a host can be revealed to a
 # TLS connection to it. Off by default; unstable like giong's feature.
 unstable-grants = ["giong/unstable-grants"]
+# Prototype: hand a TLS 1.3 connection's record state to another process
+# (`TlsStream::detach`, `TlsStream::attach`, hidden). Linux only. Not part of
+# the 1.0 API; off, none of it is compiled.
+unstable-handoff = ["giong/unstable-handoff"]
 
 [dependencies]
 giong = { path = "..", version = "1.6.9" }

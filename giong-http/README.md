@@ -215,6 +215,28 @@ Memory per connection, measured with `bench/hold` over HTTP/2 with prior knowled
 
 An idle connection gives its buffers back, so what it keeps is its task, its HPACK tables and its state. An HTTP/2 connection goes on in a task of its own once its preface arrives (or TLS picks `h2`), so it does not also keep the task that read its first bytes, which is as large as an HTTP/1.1 connection's: 2.5 KiB of heap per idle HTTP/2 connection, 6.2 KiB over TLS, and 1.2 KiB per idle HTTP/1.1 one (`bench/instr`'s `idle-h2`, `idle-h2-tls` and `idle-http1`). Results are in `bench/results/h2/`.
 
+## Live connections on deploy
+
+With the `unstable-handoff` feature (Linux, off by default), `Server::handoff_path` hands the
+server's idle HTTP/1.1 connections, plain and TLS 1.3, to the next process of the service when
+it shuts down: the socket and, for TLS, about 100 bytes of record state. Keep-alive clients
+neither connect again nor repeat a TLS handshake. The listening socket is shared the usual way
+(systemd socket activation or a supervisor), and the receiver must run as the same user from
+the same executable, or the one `Server::handoff_allow_exe` names. On a rolling deploy with
+1,000 keep-alive clients at 4,000 requests/s, a new process every 4 s: 0 failed requests and 0
+new connections, against 3,100-5,000 failed requests and 4,400-6,100 new connections when only
+the listening socket is passed on. Design, threat model and limits:
+[docs/design/connection-handoff.md](../docs/design/connection-handoff.md); raw data in
+`bench/results/handoff/`.
+
+```rust,ignore
+// `listener` from giong::net::activated_sockets(); errors GIONG-E0055 to E0058.
+Server::new()
+    .handoff_path("/run/app/handoff.sock")
+    .serve(listener, handler)
+    .await;
+```
+
 ## HTTP/3
 
 The `http3` feature adds HTTP/3 (RFC 9114) on [`giong-quic`](../giong-quic/README.md), for

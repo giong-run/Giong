@@ -1,0 +1,332 @@
+//! Live connections handed to the next process of the service at shutdown
+//! (`Server::handoff_path`). The test process is the old
+//! generation; the new one is this test binary started again, running
+//! `child_generation` with the listening socket passed as systemd does.
+#![cfg(all(feature = "unstable-handoff", feature = "tls", target_os = "linux"))]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use giong_http::{Request, Response, Server};
+use giong_tls::{Certificates, TlsAcceptor};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+const PARK: Duration = Duration::from_millis(50);
+
+fn server(path: &Path) -> Server {
+    Server::new()
+        .park_idle_after(PARK)
+        .handoff_path(path.to_path_buf())
+}
+
+async fn answer(_: Request) -> Response {
+    Response::new(200).body(format!("pid {}", std::process::id()))
+}
+
+fn acceptor(dir: &Path) -> TlsAcceptor {
+    let certs = Certificates::from_pem(
+        &std::fs::read(dir.join("cert.pem")).unwrap(),
+        &std::fs::read(dir.join("key.pem")).unwrap(),
+    )
+    .unwrap();
+    TlsAcceptor::with_certificates(&certs).unwrap()
+}
+
+/// The new generation, when started by a test below.
+#[test]
+#[ignore = "run by the other tests as the new process"]
+fn child_generation() {
+    let Some(dir) = std::env::var_os("GIONG_HANDOFF_TEST_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let tls = std::env::var_os("GIONG_HANDOFF_TEST_TLS").is_some();
+    let sockets = Arc::new(giong::net::activated_sockets().unwrap());
+    giong::Builder::new()
+        .workers(1)
+        .shutdown_on_signals(true)
+        .build()
+        .unwrap()
+        .run(move |_| {
+            let (sockets, dir) = (sockets.clone(), dir.clone());
+            async move {
+                let listener = sockets[0].tcp_listener().unwrap();
+                let server = server(&dir.join("handoff.sock"));
+                if tls {
+                    server.serve_tls(listener, acceptor(&dir), answer).await;
+                } else {
+                    server.serve(listener, answer).await;
+                }
+            }
+        })
+        .unwrap();
+}
+
+struct Setup {
+    dir: PathBuf,
+    listener: std::net::TcpListener,
+    roots: RootCertStore,
+}
+
+fn setup(name: &str) -> Setup {
+    let dir =
+        std::env::temp_dir().join(format!("giong-handoff-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), key.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), key.key_pair.serialize_pem()).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(key.cert.der().to_vec()))
+        .unwrap();
+    Setup {
+        dir,
+        listener: std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        roots,
+    }
+}
+
+fn inode(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.ino())
+}
+
+/// Starts the new generation with the listening socket, and waits until it
+/// has bound the hand-over path.
+fn start_child(s: &Setup, tls: bool) -> Child {
+    let sock = s.dir.join("handoff.sock");
+    let before = inode(&sock);
+    // SAFETY: plain system call on a descriptor this process owns.
+    let fd = unsafe { libc::fcntl(s.listener.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 100) };
+    assert!(fd >= 100);
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg("LISTEN_PID=$$ exec \"$0\" --exact child_generation --ignored --nocapture")
+        .arg(std::env::current_exe().unwrap())
+        .env("LISTEN_FDS", "1")
+        .env("GIONG_HANDOFF_TEST_DIR", &s.dir);
+    if tls {
+        cmd.env("GIONG_HANDOFF_TEST_TLS", "1");
+    }
+    // SAFETY: dup2 is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(fd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    // SAFETY: closes this process's duplicate.
+    unsafe { libc::close(fd) };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while inode(&sock) == before {
+        assert!(
+            Instant::now() < deadline,
+            "the new generation did not start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child
+}
+
+fn stop(mut child: Child) {
+    // SAFETY: plain system call.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let _ = child.wait();
+}
+
+/// The old generation: this process, until `handle.shutdown()`.
+fn start_old(s: &Setup, tls: bool) -> (giong::Handle, std::thread::JoinHandle<()>) {
+    start_old_allowing(s, tls, None)
+}
+
+fn start_old_allowing(
+    s: &Setup,
+    tls: bool,
+    allow_exe: Option<PathBuf>,
+) -> (giong::Handle, std::thread::JoinHandle<()>) {
+    let rt = giong::Builder::new().workers(1).build().unwrap();
+    let handle = rt.handle();
+    let listener = s.listener.try_clone().unwrap();
+    let dir = s.dir.clone();
+    let thread = std::thread::spawn(move || {
+        let listener = Arc::new(listener);
+        rt.run(move |_| {
+            let (listener, dir, allow_exe) = (listener.clone(), dir.clone(), allow_exe.clone());
+            async move {
+                let listener = giong::net::TcpListener::from_std(listener.try_clone().unwrap());
+                let mut server = server(&dir.join("handoff.sock"));
+                if let Some(exe) = allow_exe {
+                    server = server.handoff_allow_exe(exe);
+                }
+                if tls {
+                    server.serve_tls(listener, acceptor(&dir), answer).await;
+                } else {
+                    server.serve(listener, answer).await;
+                }
+            }
+        })
+        .unwrap();
+    });
+    (handle, thread)
+}
+
+/// One response: its body.
+fn read_response(r: &mut impl Read) -> std::io::Result<String> {
+    let mut got = Vec::new();
+    let mut byte = [0u8; 1];
+    while !got.ends_with(b"\r\n\r\n") {
+        if r.read(&mut byte)? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        got.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&got).to_ascii_lowercase();
+    assert!(!head.contains("connection: close"), "{head}");
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .map(|v| v.trim().parse().unwrap())
+        .unwrap();
+    let mut body = vec![0; len];
+    r.read_exact(&mut body)?;
+    Ok(String::from_utf8(body).unwrap())
+}
+
+const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n";
+
+fn tls_client(addr: SocketAddr, roots: RootCertStore) -> StreamOwned<ClientConnection, TcpStream> {
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    StreamOwned::new(ClientConnection::new(Arc::new(config), name).unwrap(), tcp)
+}
+
+fn pid_of(body: &str) -> u32 {
+    body.strip_prefix("pid ").unwrap().parse().unwrap()
+}
+
+#[test]
+fn idle_tls_connections_go_on_in_the_next_process_without_a_handshake() {
+    let s = setup("tls");
+    let addr = s.listener.local_addr().unwrap();
+    let (handle, old) = start_old(&s, true);
+    let mut clients: Vec<_> = (0..20).map(|_| tls_client(addr, s.roots.clone())).collect();
+    for c in &mut clients {
+        c.write_all(GET).unwrap();
+        assert_eq!(pid_of(&read_response(c).unwrap()), std::process::id());
+    }
+    let child = start_child(&s, true);
+    std::thread::sleep(PARK * 4);
+    handle.shutdown();
+    old.join().unwrap();
+    for c in &mut clients {
+        for _ in 0..3 {
+            c.write_all(GET).unwrap();
+            assert_eq!(pid_of(&read_response(c).unwrap()), child.id());
+        }
+        // The one handshake the connection ever had.
+        assert_eq!(c.conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+    }
+    stop(child);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn a_request_that_arrives_during_the_hand_over_is_answered_by_one_process() {
+    let s = setup("plain");
+    let addr = s.listener.local_addr().unwrap();
+    let (handle, old) = start_old(&s, false);
+    let mut clients: Vec<_> = (0..20)
+        .map(|_| {
+            let c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            c
+        })
+        .collect();
+    for c in &mut clients {
+        c.write_all(GET).unwrap();
+        assert_eq!(pid_of(&read_response(c).unwrap()), std::process::id());
+    }
+    let child = start_child(&s, false);
+    std::thread::sleep(PARK * 4);
+    // Requests on their way while the old process hands its connections
+    // over: each is answered once, by one of the two.
+    for c in &mut clients {
+        c.write_all(GET).unwrap();
+    }
+    handle.shutdown();
+    for c in &mut clients {
+        let pid = pid_of(&read_response(c).unwrap());
+        assert!(pid == std::process::id() || pid == child.id(), "{pid}");
+    }
+    old.join().unwrap();
+    for c in &mut clients {
+        c.write_all(GET).unwrap();
+        assert_eq!(pid_of(&read_response(c).unwrap()), child.id());
+    }
+    stop(child);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn without_a_new_process_connections_close_as_at_any_shutdown() {
+    let s = setup("alone");
+    let addr = s.listener.local_addr().unwrap();
+    let (handle, old) = start_old(&s, false);
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.write_all(GET).unwrap();
+    assert_eq!(pid_of(&read_response(&mut c).unwrap()), std::process::id());
+    std::thread::sleep(PARK * 4);
+    // The path leads back to this process: nothing is handed over.
+    handle.shutdown();
+    old.join().unwrap();
+    let mut rest = Vec::new();
+    assert_eq!(c.read_to_end(&mut rest).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn a_new_process_of_another_executable_gets_nothing() {
+    let s = setup("exe");
+    let addr = s.listener.local_addr().unwrap();
+    // Only /bin/sh may take the connections over: the new process (this
+    // test binary) is refused, and the old one shuts down as without it.
+    let (handle, old) = start_old_allowing(&s, false, Some(PathBuf::from("/bin/sh")));
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.write_all(GET).unwrap();
+    assert_eq!(pid_of(&read_response(&mut c).unwrap()), std::process::id());
+    let child = start_child(&s, false);
+    std::thread::sleep(PARK * 4);
+    handle.shutdown();
+    old.join().unwrap();
+    let mut rest = Vec::new();
+    assert_eq!(c.read_to_end(&mut rest).unwrap(), 0);
+    let stats = giong_http::handoff_stats();
+    assert!(stats.failures >= 1, "{stats:?}");
+    assert_eq!(
+        stats.last_failure,
+        Some(giong::error::Code::HandoffRefused),
+        "{stats:?}"
+    );
+    stop(child);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
