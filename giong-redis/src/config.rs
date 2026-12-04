@@ -20,6 +20,10 @@ use crate::error::Error;
 pub enum Tls {
     /// No TLS. Use it only on a network you trust: anyone on the path can
     /// read and change what is sent, the password included.
+    ///
+    /// Without TLS set either way, giong-redis refuses to send a password
+    /// to anything but this machine in clear text; choosing `Disable` (or
+    /// `?tls=disable` in a `redis://` URL) is how to send it anyway.
     Disable,
     /// TLS, checking the server's certificate with this connector: against
     /// its trusted authorities, and against the host name the client
@@ -87,6 +91,13 @@ impl std::ops::Deref for Password {
 /// against the certificate authorities installed on the machine (or those
 /// given), and against the host name. `redis://` and a Unix socket do not
 /// use TLS.
+///
+/// **A password is not sent in clear text to another machine**: with a
+/// password, a `redis://` connection to anything but a loopback address
+/// (or a Unix socket) fails with [`ErrorKind::Config`](crate::ErrorKind),
+/// since anyone on the path could read the `AUTH`. Use `rediss://`, or say
+/// that the network is trusted with [`Tls::Disable`] (`?tls=disable` in the
+/// URL).
 #[derive(Clone)]
 pub struct Config {
     pub(crate) host: Host,
@@ -274,9 +285,11 @@ impl Config {
     ///
     /// The parameters understood are `db` (the database, for a Unix socket),
     /// `client-name`, `connect-timeout` and `response-timeout` (seconds, as
-    /// `0.5` or `10`), and `cacert` (a PEM file of certificate authorities
-    /// to trust instead of the machine's, for `rediss://`); any other is an
-    /// error rather than being ignored.
+    /// `0.5` or `10`), `cacert` (a PEM file of certificate authorities
+    /// to trust instead of the machine's, for `rediss://`), and
+    /// `tls=disable` (no TLS on purpose, which lets a `redis://` URL send its
+    /// password to another machine in clear text); any other is an error
+    /// rather than being ignored.
     pub fn from_url(url: &str) -> Result<Self, Error> {
         parse_url(url)
     }
@@ -290,11 +303,45 @@ impl Config {
         }
     }
 
-    /// The connector to use, or `None` for no TLS.
+    /// Whether the host is this machine: a Unix socket or a loopback address.
+    pub(crate) fn is_local(&self) -> bool {
+        match &self.host {
+            Host::Unix(_) => true,
+            Host::Tcp(h) => {
+                h.eq_ignore_ascii_case("localhost")
+                    || h.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                        std::net::IpAddr::V6(v6) => {
+                            v6.is_loopback()
+                                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                        }
+                    })
+            }
+        }
+    }
+
+    fn has_password(&self) -> bool {
+        #[cfg(feature = "unstable-grants")]
+        if self.password_secret.is_some() {
+            return true;
+        }
+        self.password.is_some()
+    }
+
+    /// The connector to use, or `None` for no TLS. Without TLS chosen
+    /// either way, a password bound for another machine is refused rather
+    /// than sent in clear text.
     pub(crate) fn tls_connector(&self) -> Result<Option<TlsConnector>, Error> {
         match (&self.tls, &self.host) {
-            (_, Host::Unix(_)) | (None | Some(Tls::Disable), _) => Ok(None),
+            (_, Host::Unix(_)) | (Some(Tls::Disable), _) => Ok(None),
             (Some(Tls::Verify(connector)), _) => Ok(Some(connector.clone())),
+            (None, _) if self.has_password() && !self.is_local() => Err(Error::config(format!(
+                "giong-redis does not send a password in clear text to another machine ({}): \
+                 anyone on the path could read it. Use rediss:// (TLS), or, on a network you \
+                 trust, add ?tls=disable to the URL (Config::tls(Tls::Disable) in code)",
+                self.target()
+            ))),
+            (None, _) => Ok(None),
         }
     }
 
@@ -512,6 +559,7 @@ fn parse(url: &str) -> Result<Config, Error> {
         }
     }
     let mut cacert = None;
+    let mut disable = false;
     for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let value = percent_decode(value, name)?;
@@ -525,13 +573,28 @@ fn parse(url: &str) -> Result<Config, Error> {
             "connect-timeout" => config.connect_timeout = seconds(&value, name)?,
             "response-timeout" => config.response_timeout = seconds(&value, name)?,
             "cacert" => cacert = Some(value),
+            "tls" if value == "disable" => disable = true,
+            "tls" => {
+                return Err(Error::config(format!(
+                    "tls={value:?} in the URL is not understood: the only value is tls=disable \
+                     (for TLS, write rediss://)"
+                )))
+            }
             other => {
                 return Err(Error::config(format!(
                     "the URL parameter {other:?} is not one giong-redis knows (db, client-name, \
-                     connect-timeout, response-timeout, cacert)"
+                     connect-timeout, response-timeout, cacert, tls)"
                 )))
             }
         }
+    }
+    if disable {
+        if tls {
+            return Err(Error::config(
+                "tls=disable contradicts rediss://, which means TLS; write redis:// for no TLS",
+            ));
+        }
+        config.tls = Some(Tls::Disable);
     }
     if let Some(path) = cacert {
         if !tls {
@@ -577,7 +640,30 @@ mod tests {
         assert_eq!(c.password.as_deref(), Some("s@cret"));
         assert_eq!(c.database, 3);
         assert_eq!(c.client_name.as_deref(), Some("web"));
+        // A password for another machine is not sent in clear text...
+        let refused = c.tls_connector().unwrap_err();
+        assert_eq!(refused.kind(), crate::ErrorKind::Config);
+        assert!(refused.to_string().contains("rediss://"), "{refused}");
+        // ...unless the URL says the network is trusted,
+        let c = Config::from_url("redis://:pw@cache.internal/?tls=disable").unwrap();
         assert!(c.tls_connector().unwrap().is_none());
+        // or the code does.
+        let c = Config::new().host("10.0.0.7").password("pw").tls(Tls::Disable);
+        assert!(c.tls_connector().unwrap().is_none());
+        // Without a password, or to this machine, nothing secret goes out.
+        for url in [
+            "redis://cache.internal",
+            "redis://:pw@localhost",
+            "redis://:pw@127.0.0.2",
+            "redis://:pw@[::1]",
+            "redis://:pw@[::ffff:127.0.0.1]",
+            "redis+unix:///run/redis.sock",
+        ] {
+            let c = Config::from_url(url).unwrap();
+            assert!(c.tls_connector().unwrap().is_none(), "{url}");
+        }
+        assert!(Config::from_url("rediss://h/?tls=disable").is_err());
+        assert!(Config::from_url("redis://h/?tls=verify").is_err());
 
         let c = Config::from_url("redis://:pw@[::1]/").unwrap();
         assert_eq!(c.host, Host::Tcp("::1".into()));

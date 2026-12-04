@@ -2960,7 +2960,8 @@ The configuration or the connection URL is not valid. The message names the sett
 ## How to fix it
 
 - The URL form is `redis://user:password@host:port/database`, `rediss://...` for TLS, and `redis+unix:///path/to/redis.sock?db=N` for a Unix socket; percent-encode special characters in the password.
-- The parameters understood are `db`, `client-name`, `connect-timeout`, `response-timeout` and `cacert` (for `rediss://` only); any other parameter is refused rather than ignored.
+- The parameters understood are `db`, `client-name`, `connect-timeout`, `response-timeout`, `cacert` (for `rediss://` only) and `tls=disable`; any other parameter is refused rather than ignored.
+- A password is not sent in clear text to another machine: with a password, a `redis://` connection to anything but a loopback address or a Unix socket is refused when it opens. Use `rediss://` (TLS); on a network you trust, add `?tls=disable` to the URL, or `Config::tls(Tls::Disable)` in code.
 - A user name needs a password: Redis logs in an ACL user with both.
 - A client name cannot contain spaces (Redis refuses it).
 
