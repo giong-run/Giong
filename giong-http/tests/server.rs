@@ -666,13 +666,18 @@ fn slow_requests_time_out_and_idle_connections_are_closed() {
         echo,
     );
 
-    // Half a head, then silence.
-    let mut c = server.client();
+    // Half a head, then silence. Each lower bound is timed from before the
+    // connect: the server's clock for a connection starts once the
+    // handshake is done, which can come before `connect` returns to this
+    // thread, by a scheduler quantum or more on a busy Windows runner
+    // (#737: an idle close measured under 300 ms from after the connect).
     let start = Instant::now();
+    let mut c = server.client();
     c.send("GET / HTTP/1.1\r\nHost:");
     let r = c.reply();
     assert_eq!(r.status, 408);
-    assert!(start.elapsed() >= Duration::from_millis(150));
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(150), "408 after {took:?}");
     c.expect_closed();
 
     // Half a body, then silence.
@@ -698,11 +703,12 @@ fn slow_requests_time_out_and_idle_connections_are_closed() {
     assert!(start.elapsed() < Duration::from_secs(5));
 
     // An idle connection is closed silently.
-    let mut c = server.client();
     let start = Instant::now();
+    let mut c = server.client();
     c.expect_closed();
-    assert!(start.elapsed() >= Duration::from_millis(300));
-    assert!(start.elapsed() < Duration::from_secs(5));
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(300), "closed after {took:?}");
+    assert!(took < Duration::from_secs(5), "closed after {took:?}");
 
     // A connection that is used stays open past the idle timeout in total.
     // The pauses are a sixth of the idle timeout: macOS lets a sleeping
