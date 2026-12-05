@@ -163,6 +163,17 @@ impl Conn {
         conn
     }
 
+    /// Acknowledges the server's SETTINGS, on its own. Sent before the test
+    /// builds what it sends next: building a flood of tens of megabytes can
+    /// outlast the server's 10 s deadline for the acknowledgement in a slow
+    /// build (ThreadSanitizer on arm64 did, for CONTINUATION and SETTINGS
+    /// floods), and the server then ends the connection for that instead.
+    pub fn ack(&mut self) {
+        let mut out = Vec::new();
+        settings_ack(&mut out);
+        self.send(&out);
+    }
+
     /// Writes all of `bytes`; false when the server closed first.
     pub fn send(&mut self, bytes: &[u8]) -> bool {
         self.stream.write_all(bytes).is_ok()
