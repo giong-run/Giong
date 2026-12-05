@@ -64,6 +64,8 @@ fn child() {
         "learn" => case_learn(),
         #[cfg(feature = "unstable-grants")]
         "unsealed" => case_unsealed(),
+        #[cfg(feature = "unstable-grants")]
+        "connect_filter" => case_connect_filter(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -597,4 +599,98 @@ fn a_widening_manifest_in_a_runtime_that_ends_unsealed_is_said() {
     if expect_complete() {
         assert!(stderr.contains("the process was never sealed"), "{stderr}");
     }
+}
+
+/// The running kernel's version, from `uname`.
+#[cfg(feature = "unstable-grants")]
+fn kernel_version() -> (u32, u32, u32) {
+    // SAFETY: `uname` fills the struct, all-zero being a valid start, and
+    // NUL-terminates `release`.
+    let release = unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        assert_eq!(libc::uname(&mut u), 0);
+        std::ffi::CStr::from_ptr(u.release.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut v = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let mut next = || v.next().unwrap_or(0);
+    (next(), next(), next())
+}
+
+/// A manifest whose connect rules are all addresses: the rings refuse a
+/// connect anywhere else from start-up (Linux 7.2.11), and the seal leaves
+/// no `connect(2)`.
+#[cfg(feature = "unstable-grants")]
+fn case_connect_filter() {
+    use giong::grant::Grant;
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (a, o) = (allowed.local_addr().unwrap(), other.local_addr().unwrap());
+    let manifest = Grant::builder("service")
+        .connect_net("127.0.0.1/32", Some(a.port()))
+        .build()
+        .unwrap();
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .effects(manifest)
+        .block_on(async move {
+            let report = giong::sandbox::report().unwrap();
+            let line = report.layer(Layer::ConnectFilters).unwrap().clone();
+            let filtered = line.state == LayerState::Applied;
+            let kernel = kernel_version();
+            if giong::driver_kind() == giong::DriverKind::IoUring
+                && expect_complete()
+                && kernel >= (7, 2, 11)
+            {
+                assert!(filtered, "{report:?}");
+            }
+            if kernel < (7, 2, 11) {
+                assert_ne!(line.state, LayerState::Applied, "{report:?}");
+            }
+            // Before the seal: the listed address, and only it, on the
+            // rings.
+            giong::net::TcpStream::connect(a).await.unwrap();
+            let e = giong::net::TcpStream::connect(o).await;
+            if filtered {
+                let e = e.unwrap_err();
+                assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+            } else {
+                eprintln!("note: no connect filter here: {line:?}");
+                e.unwrap();
+            }
+            let report = giong::sandbox::seal().await.unwrap();
+            let seccomp = report.layer(Layer::Seccomp).unwrap();
+            let proof = report.layer(Layer::SelfProof).unwrap();
+            if filtered {
+                assert!(
+                    seccomp.detail.contains("connect (connects go through"),
+                    "{report:?}"
+                );
+                assert!(
+                    proof
+                        .detail
+                        .contains("an address the manifest does not list"),
+                    "{report:?}"
+                );
+                assert_eq!(proof.state, LayerState::Applied, "{report:?}");
+                // connect(2) is gone; the rings still reach the listed
+                // address.
+                let e = std::net::TcpStream::connect(a).unwrap_err();
+                assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}");
+                giong::net::TcpStream::connect(a).await.unwrap();
+                let e = giong::net::TcpStream::connect(o).await.unwrap_err();
+                assert!(refused(&e), "{e}");
+            }
+        })
+        .unwrap();
+    drop((allowed, other));
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_of_addresses_keeps_ring_connects_to_them() {
+    run_case("connect_filter", &[]);
 }

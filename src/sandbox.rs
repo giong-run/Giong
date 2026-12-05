@@ -22,6 +22,15 @@
 //! - [`Layer::OpenFilters`] (Linux 7.0, only for [`FileAccess::ReadOnly`]):
 //!   classic BPF filters on `openat` and `openat2` that refuse an open for
 //!   writing, creating or truncating, on the workers' rings and on new rings.
+//! - `Layer::ConnectFilters` (Linux 7.2.11, feature `unstable-grants`, only
+//!   with an effect manifest whose connect rules are all addresses and
+//!   ranges): a classic BPF filter on io_uring's `connect` that lets a ring
+//!   reach only those addresses and ports (and Unix sockets), from start-up.
+//!   [`seal`] then refuses `connect(2)` on an io_uring runtime, so that the
+//!   rings are the only way to connect. Kernels from 7.2 to 7.2.10 gave the
+//!   filter a zeroed end of some IPv6 addresses (CVE-2026-99042): giong uses
+//!   no connect filter there, and Landlock keeps connects to the manifest's
+//!   ports.
 //!
 //! Covered threads are the thread that calls [`Runtime::run`] or
 //! [`Builder::block_on`], every worker, and every thread they or giong's
@@ -272,6 +281,13 @@ pub enum Layer {
     /// Opens for writing are refused by classic BPF filters on `openat` and
     /// `openat2` (Linux 7.0's `IORING_REGISTER_BPF_FILTER`).
     OpenFilters,
+    /// Connects on the rings reach only the addresses of the effect
+    /// manifest ([`Builder::effects`](crate::Builder::effects)), by a classic
+    /// BPF filter on io_uring's `connect` (Linux 7.2.11), and the seal leaves
+    /// no other way to connect. Only for a manifest whose connect rules are
+    /// all addresses and ranges. `unstable-grants`.
+    #[cfg(feature = "unstable-grants")]
+    ConnectFilters,
     /// Access by path and TCP ports follow the sandbox in a Landlock domain
     /// on every thread ([`seal`]; Landlock ABI 8).
     Landlock,
@@ -555,9 +571,10 @@ async fn prove(sandbox: &Sandbox) -> LayerReport {
         let mut attempts = seal::try_calls(sandbox);
         let handle = crate::runtime::handle();
         let forbidden = seal::forbidden_dev_null(sandbox);
+        let connect = seal::forbidden_connect();
         for worker in 0..handle.workers() {
             let ring = handle.spawn_on(worker, move || async move {
-                seal::try_ring(forbidden)
+                seal::try_ring(forbidden, connect)
                     .await
                     .into_iter()
                     .map(|a| (a.what, a.result))
@@ -1013,11 +1030,13 @@ pub(crate) fn finish(
     ring: Vec<LayerReport>,
     thread: Vec<LayerReport>,
 ) -> io::Result<WorkerSandbox> {
-    let mut layers: Vec<LayerReport> = Vec::with_capacity(3);
+    let mut layers: Vec<LayerReport> = Vec::with_capacity(4);
     for layer in [
         Layer::RingRestrictions,
         Layer::TaskRestrictions,
         Layer::OpenFilters,
+        #[cfg(feature = "unstable-grants")]
+        Layer::ConnectFilters,
     ] {
         let mut lines = ring
             .iter()
@@ -1027,11 +1046,17 @@ pub(crate) fn finish(
             // The filters must be wherever opens can be submitted: on the
             // worker's ring and on new rings. The worst of the two counts.
             Layer::OpenFilters => lines.max_by_key(|l| rank(l.state)).cloned(),
+            #[cfg(feature = "unstable-grants")]
+            Layer::ConnectFilters => lines.max_by_key(|l| rank(l.state)).cloned(),
             _ => lines.next().cloned(),
         };
         layers.push(line.unwrap_or_else(|| LayerReport {
             layer,
-            state: LayerState::NotNeeded,
+            state: if sandbox.mode == Mode::Audit {
+                LayerState::Audit
+            } else {
+                LayerState::NotNeeded
+            },
             detail: "not needed for this sandbox".into(),
         }));
     }
@@ -1051,10 +1076,12 @@ pub(crate) fn finish(
         network: sandbox.network,
         advisories: Vec::new(),
     };
+    // Connect filters narrow what Landlock's ports already keep: a kernel
+    // without them is said in the report, and is no reason to refuse.
     let missing: Vec<&LayerReport> = report
         .layers
         .iter()
-        .filter(|l| l.state == LayerState::Unavailable)
+        .filter(|l| l.state == LayerState::Unavailable && !extra(l.layer))
         .collect();
     if !missing.is_empty() {
         match sandbox.mode {
@@ -1067,6 +1094,30 @@ pub(crate) fn finish(
         sandbox: *sandbox,
         report,
     })
+}
+
+/// The rings' connect filter holds on the current worker (its report says
+/// so).
+#[cfg(feature = "unstable-grants")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn connect_filtered() -> bool {
+    crate::runtime::try_with_worker(|w| {
+        w.sandbox()
+            .and_then(|s| s.report.layer(Layer::ConnectFilters))
+            .is_some_and(|l| l.state == LayerState::Applied)
+    })
+    .unwrap_or(false)
+}
+
+/// A layer that only narrows another, whose absence [`Mode::Require`]
+/// does not refuse.
+fn extra(layer: Layer) -> bool {
+    #[cfg(feature = "unstable-grants")]
+    if layer == Layer::ConnectFilters {
+        return true;
+    }
+    let _ = layer;
+    false
 }
 
 /// Orders states from best to worst, for [`finish`].

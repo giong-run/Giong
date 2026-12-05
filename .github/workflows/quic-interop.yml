@@ -93,6 +93,9 @@ jobs:
               "${{ inputs.peers || 'quinn,quiche,ngtcp2,msquic' }}" \
               "${{ inputs.tests || 'onlyTests' }}" "interop-${{ matrix.engine }}" || true
           test -f "interop-${{ matrix.engine }}/result.json"
+      - name: Trace details of the rebind and keyupdate runs
+        if: always()
+        run: giong-quic/interop/paths.sh "interop-${{ matrix.engine }}" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -106,10 +106,12 @@ pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
             } else {
                 baseline
             };
+            let rings_connect_only = rings_connect_only();
             let policy = seccomp::Policy {
                 files,
                 network: sandbox.network,
                 landlock_files,
+                rings_connect_only,
                 audit,
             };
             let program = seccomp::program(&calls, policy);
@@ -133,6 +135,9 @@ pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
                         },
                         match sandbox.network {
                             Network::None => "new sockets, connect, bind and listen",
+                            Network::Connect if rings_connect_only =>
+                                "sockets other than Unix, IPv4 and IPv6 streams and datagrams, \
+                                 and connect (connects go through the rings' filter)",
                             Network::Connect =>
                                 "sockets other than Unix, IPv4 and IPv6 streams and datagrams",
                         },
@@ -408,6 +413,81 @@ fn try_manifest(
     out
 }
 
+/// Whether the rings' connect filter holds on this runtime's io_uring
+/// workers, so that `connect(2)` can be refused (see `seccomp::Policy`).
+fn rings_connect_only() -> bool {
+    #[cfg(feature = "unstable-grants")]
+    {
+        crate::runtime::driver_kind() == crate::DriverKind::IoUring && super::connect_filtered()
+    }
+    #[cfg(not(feature = "unstable-grants"))]
+    false
+}
+
+/// An address and port no rule of the manifest allows, for the proof of
+/// the rings' connect filter: `None` without the filter.
+pub(crate) fn forbidden_connect() -> Option<std::net::SocketAddr> {
+    #[cfg(feature = "unstable-grants")]
+    {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        if !super::connect_filtered() {
+            return None;
+        }
+        let nets = super::effects::get()?.grant.kernel_rules().connect_nets?;
+        let allowed = |a: SocketAddr| {
+            nets.iter().any(|&(net, prefix, port)| {
+                port.map_or(true, |p| p == a.port()) && in_range(a.ip(), net, prefix)
+            })
+        };
+        let candidates = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        ];
+        candidates.iter().find_map(|&ip| {
+            (49152..=65535u16)
+                .rev()
+                .map(|p| SocketAddr::new(ip, p))
+                .find(|&a| !allowed(a))
+        })
+    }
+    #[cfg(not(feature = "unstable-grants"))]
+    None
+}
+
+/// `ip` is inside `net`/`prefix` (an IPv4 range also holds the IPv4-mapped
+/// IPv6 forms of its addresses).
+#[cfg(feature = "unstable-grants")]
+fn in_range(ip: std::net::IpAddr, net: std::net::IpAddr, prefix: u8) -> bool {
+    use std::net::IpAddr;
+    let canon = |ip: IpAddr| match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    let (ip, prefix, net) = match (canon(ip), canon(net)) {
+        (a, n) if a.is_ipv4() == n.is_ipv4() => {
+            let p = if n.is_ipv4() && net.is_ipv6() {
+                prefix.saturating_sub(96)
+            } else {
+                prefix
+            };
+            (a, p, n)
+        }
+        _ => return false,
+    };
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let m = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            u32::from(a) & m == u32::from(n) & m
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let m = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            u128::from(a) & m == u128::from(n) & m
+        }
+        _ => false,
+    }
+}
+
 /// A regular file directly in `dir`, if it has one.
 #[cfg(feature = "unstable-grants")]
 fn some_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -468,12 +548,37 @@ fn describe_open(flags: i32) -> &'static str {
 /// Tries, on the current worker's ring, inline and on io_uring's kernel
 /// workers, what the sandbox forbids: an open, a new socket. Nothing on a
 /// worker without a ring.
-pub(crate) async fn try_ring(forbidden: Option<i32>) -> Vec<Attempt> {
+pub(crate) async fn try_ring(
+    forbidden: Option<i32>,
+    connect: Option<std::net::SocketAddr>,
+) -> Vec<Attempt> {
     if crate::runtime::driver_kind() != crate::DriverKind::IoUring {
         return Vec::new();
     }
     let worker = crate::runtime::worker_id();
     let mut out = Vec::new();
+    if let Some(addr) = connect {
+        // Through the ring's connect filter; an address it let through
+        // fails some other way (refused, or the deadline for one that does
+        // not answer), which does not count as refused by the sandbox.
+        let result = match crate::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(Ok(_)) => 0,
+            Ok(Err(e)) => -e.raw_os_error().unwrap_or(libc::EIO),
+            Err(_) => -libc::ETIMEDOUT,
+        };
+        out.push(Attempt {
+            what: format!(
+                "worker {worker}'s ring: connect to {addr} (an address the manifest does not \
+                 list)"
+            ),
+            result,
+        });
+    }
     for in_worker in [false, true] {
         let place = if in_worker {
             "on io_uring's kernel workers"

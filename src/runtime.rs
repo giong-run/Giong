@@ -2128,6 +2128,15 @@ impl Builder {
     /// one by one. `run` rules stay giong's check: the seal refuses every
     /// `execve`.
     ///
+    /// When every connect rule is an address or a range (`connect
+    /// "10.0.0.7:5432"`, `connect_net`, no host names), Linux 7.2.11 also
+    /// keeps the rings' connects to those addresses from start-up (a classic
+    /// BPF filter on io_uring's `connect`), and the seal refuses
+    /// `connect(2)` on an io_uring runtime, so the rings are the only way
+    /// to connect: a library that connects with `std::net` after the seal
+    /// gets `EPERM`. UDP datagrams sent to an address (`send_to`) are not
+    /// filtered.
+    ///
     /// Until the seal, a manifest that grants a directory more than the
     /// sandbox's `FileAccess` widens the start-up layers (the rings'
     /// restrictions, the open filters) everywhere, and only giong's own check

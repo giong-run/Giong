@@ -45,10 +45,32 @@ PY
 
 cd "$runner"
 # -d: the runner keeps docker compose's output to itself without it, and a
-# compliance check that fails says only "not compliant".
-args=(-d -s "$giong,$peers" -c "$giong,$peers" -i "$giong"
-      -j "$out/result.json" -m -l "$out/logs")
-if [ -n "$tests" ]; then
-    args+=(-t "$tests")
-fi
-python3 run.py "${args[@]}" 2>&1 | tee "$out/matrix.txt"
+# compliance check that fails says only "not compliant". Two passes, giong
+# as server against every client, then the peers as servers against giong: the runner's summary step needs every pair of its
+# servers and clients to have run (with -i, pairs of two peers are skipped
+# and it fails with a KeyError). -n: giong's own failures stay failures
+# rather than being marked "unsupported" when every peer fails them too.
+run_pass() {
+    local name=$1 servers=$2 clients=$3
+    local args=(-d -s "$servers" -c "$clients" -n "$giong"
+                -j "$out/$name.json" -m -l "$out/logs-$name")
+    if [ -n "$tests" ]; then
+        args+=(-t "$tests")
+    fi
+    python3 run.py "${args[@]}" 2>&1 | tee "$out/$name.txt"
+}
+status=0
+run_pass giong-server "$giong" "$giong,$peers" || status=1
+run_pass giong-client "$peers" "$giong" || status=1
+python3 - "$out" <<'PY'
+import json, sys
+out = sys.argv[1]
+merged = {}
+for name in ("giong-server", "giong-client"):
+    try:
+        merged[name] = json.load(open(f"{out}/{name}.json"))
+    except OSError:
+        pass
+json.dump(merged, open(f"{out}/result.json", "w"), indent=1)
+PY
+exit $status
