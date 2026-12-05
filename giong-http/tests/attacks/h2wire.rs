@@ -147,6 +147,9 @@ pub struct Conn {
     pub next_id: u32,
     /// Bytes read from the server so far.
     pub received: usize,
+    /// SETTINGS acknowledgements seen by [`flood`](Self::flood) and
+    /// [`end`](Self::end) so far.
+    pub settings_acks: usize,
 }
 
 impl Conn {
@@ -158,6 +161,7 @@ impl Conn {
             buf: Vec::new(),
             next_id: 1,
             received: 0,
+            settings_acks: 0,
         };
         conn.send(&out);
         conn
@@ -226,6 +230,9 @@ impl Conn {
                 return None;
             }
             let kind = self.buf[3];
+            if kind == SETTINGS && self.buf[4] & ACK != 0 {
+                self.settings_acks += 1;
+            }
             let payload = self.buf[9..9 + len].to_vec();
             self.buf.drain(..9 + len);
             if kind == GOAWAY && payload.len() >= 8 {
@@ -269,13 +276,19 @@ impl Conn {
 
     /// Reads until the server sends GOAWAY or closes, for `within` at most.
     pub fn end(&mut self, within: Duration) -> End {
+        self.end_unless(within, |_| false)
+    }
+
+    /// [`end`](Self::end), but `Open` as soon as `open` says that what the
+    /// server sent so far shows the connection is fine.
+    pub fn end_unless(&mut self, within: Duration, open: impl Fn(&Self) -> bool) -> End {
         self.stream.set_read_timeout(Some(within)).unwrap();
         if let Some(end) = self.scan_goaway() {
             return end;
         }
         let deadline = Instant::now() + within;
         loop {
-            if Instant::now() >= deadline {
+            if open(self) || Instant::now() >= deadline {
                 return End::Open;
             }
             let mut chunk = [0; 16 * 1024];
