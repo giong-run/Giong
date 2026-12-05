@@ -1951,6 +1951,7 @@ mod tests {
 
     /// The child half of the next test: reads a vaulted key inside its
     /// gate, then without one, and reports how it died.
+    #[cfg(target_os = "linux")]
     fn read_a_vaulted_key(gate_open: bool) -> ! {
         extern "C" fn on_fault(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
             // SAFETY: the kernel passes a valid siginfo_t to an SA_SIGINFO
@@ -1989,6 +1990,7 @@ mod tests {
     /// With PKU, reading a key in the vault without its gate faults with
     /// `SEGV_PKUERR`; with the gate open the same read works. Run in a
     /// child process (this test binary again, filtered to this test).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_vaulted_key_cannot_be_read_outside_its_gate() {
         if let Ok(mode) = std::env::var("GIONG_TLS_VAULT_PROBE") {
@@ -2025,6 +2027,7 @@ mod tests {
     /// have (MADV_DONTFORK): dropping them leaves it alone, and the child's
     /// own new connections get a vault of their own. Runs in a child
     /// process (this test binary again), where only this test's thread runs.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_fork_child_drops_inherited_keys_and_makes_its_own() {
         if std::env::var_os("GIONG_TLS_VAULT_FORK").is_none() {
