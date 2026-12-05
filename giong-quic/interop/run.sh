@@ -44,7 +44,8 @@ json.dump(impls, open(path, "w"), indent=2)
 PY
 
 cd "$runner"
-# Two passes, giong as server against every client, then the peers as
+# -d: the runner keeps docker compose's output to itself without it, and a
+# compliance check that fails says only "not compliant". Two passes, giong as server against every client, then the peers as
 # servers against giong: the runner's summary step needs every pair of its
 # servers and clients to have run (with -i, pairs of two peers are skipped
 # and it fails with a KeyError). -n: giong's own failures stay failures

@@ -419,7 +419,12 @@ fn newest_use(paths: &[PathBuf], now: SystemTime) -> SystemTime {
 /// Units built by another compiler (or not used for `days`), and stale
 /// incremental data, in every profile directory of `target`.
 pub fn plan(target: &Path, current_rustc: Option<u64>, days: Option<u64>) -> Plan {
-    let now = SystemTime::now();
+    plan_at(target, current_rustc, days, SystemTime::now())
+}
+
+/// [`plan`] as of `now`: a test asks about a time later than its files'
+/// instead of waiting for the clock to get there.
+fn plan_at(target: &Path, current_rustc: Option<u64>, days: Option<u64>, now: SystemTime) -> Plan {
     let mut paths = Vec::new();
     for profile in profile_dirs(target) {
         for unit in units(&profile) {
@@ -724,9 +729,13 @@ mod tests {
         assert_eq!(p.paths, want);
         // Unknown compiler: nothing is removed.
         assert!(plan(&t, None, None).paths.is_empty());
-        // --days 0 removes every unit (all are older than 0 days).
-        std::thread::sleep(Duration::from_millis(1100));
-        let p = plan(&t, Some(2), Some(0));
+        // --days 0 removes every unit (all are older than 0 days), asked a
+        // minute from now. Waiting for the clock instead (1.1 s) failed on
+        // a macOS runner (#737): a file time at or after the plan's `now`
+        // (the clock stepped back, or a read by the plan itself updated an
+        // access time) counts as used now, so the unit stayed.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let p = plan_at(&t, Some(2), Some(0), later);
         assert!(p
             .paths
             .iter()

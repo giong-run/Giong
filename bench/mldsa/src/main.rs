@@ -4,7 +4,12 @@
 //! client checks three signatures: two in certificates, one in
 //! CertificateVerify. Run by bench/mldsa.sh.
 //!
-//!   bench-mldsa handshake <mldsa65|p256> <giong|aws-lc-rs> <n>
+//!   bench-mldsa handshake <mldsa65|p256>[-elided] <giong|aws-lc-rs> <n>
+//!
+//! With `-elided` the server sends the leaf alone and the client trusts
+//! the intermediate as its anchor (intermediate elision, as a private PKI
+//! can set it up today and draft-ietf-tls-trust-anchor-ids negotiates):
+//! two signatures to check, and one certificate fewer on the wire.
 //!
 //! `n` full handshakes in memory, X25519, server on rustls with aws-lc-rs
 //! (which signs with ML-DSA), client on rustls with *ring* and giong-tls'
@@ -73,6 +78,15 @@ fn client_provider(client: &str) -> CryptoProvider {
 }
 
 fn handshakes(chain: &str, client: &str, n: usize) {
+    let (chain, elided) = match chain.strip_suffix("-elided") {
+        Some(chain) => (chain, true),
+        None => (chain, false),
+    };
+    let mut sent = vec![cert(&format!("{chain}-leaf.pem"))];
+    if !elided {
+        sent.push(cert(&format!("{chain}-intermediate.pem")));
+    }
+    let anchor = if elided { "intermediate" } else { "root" };
     let mut server_provider = rustls::crypto::aws_lc_rs::default_provider();
     server_provider
         .kx_groups
@@ -83,16 +97,13 @@ fn handshakes(chain: &str, client: &str, n: usize) {
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
-                vec![
-                    cert(&format!("{chain}-leaf.pem")),
-                    cert(&format!("{chain}-intermediate.pem")),
-                ],
+                sent,
                 PrivateKeyDer::from_pem_slice(&file(&format!("{chain}-leaf.key"))).unwrap(),
             )
             .unwrap(),
     );
     let mut roots = RootCertStore::empty();
-    roots.add(cert(&format!("{chain}-root.pem"))).unwrap();
+    roots.add(cert(&format!("{chain}-{anchor}.pem"))).unwrap();
     let client = Arc::new(
         ClientConfig::builder_with_provider(Arc::new(client_provider(client)))
             .with_protocol_versions(&[&rustls::version::TLS13])

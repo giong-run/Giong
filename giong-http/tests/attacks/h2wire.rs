@@ -147,6 +147,9 @@ pub struct Conn {
     pub next_id: u32,
     /// Bytes read from the server so far.
     pub received: usize,
+    /// SETTINGS acknowledgements seen by [`flood`](Self::flood) and
+    /// [`end`](Self::end) so far.
+    pub settings_acks: usize,
 }
 
 impl Conn {
@@ -158,9 +161,19 @@ impl Conn {
             buf: Vec::new(),
             next_id: 1,
             received: 0,
+            settings_acks: 0,
         };
         conn.send(&out);
         conn
+    }
+
+    /// Acknowledges the server's SETTINGS, on its own, right after the
+    /// preface: put at the start of a flood, the acknowledgement waits for
+    /// the flood's first write.
+    pub fn ack(&mut self) {
+        let mut out = Vec::new();
+        settings_ack(&mut out);
+        self.send(&out);
     }
 
     /// Writes all of `bytes`; false when the server closed first.
@@ -217,6 +230,9 @@ impl Conn {
                 return None;
             }
             let kind = self.buf[3];
+            if kind == SETTINGS && self.buf[4] & ACK != 0 {
+                self.settings_acks += 1;
+            }
             let payload = self.buf[9..9 + len].to_vec();
             self.buf.drain(..9 + len);
             if kind == GOAWAY && payload.len() >= 8 {
@@ -260,13 +276,19 @@ impl Conn {
 
     /// Reads until the server sends GOAWAY or closes, for `within` at most.
     pub fn end(&mut self, within: Duration) -> End {
+        self.end_unless(within, |_| false)
+    }
+
+    /// [`end`](Self::end), but `Open` as soon as `open` says that what the
+    /// server sent so far shows the connection is fine.
+    pub fn end_unless(&mut self, within: Duration, open: impl Fn(&Self) -> bool) -> End {
         self.stream.set_read_timeout(Some(within)).unwrap();
         if let Some(end) = self.scan_goaway() {
             return end;
         }
         let deadline = Instant::now() + within;
         loop {
-            if Instant::now() >= deadline {
+            if open(self) || Instant::now() >= deadline {
                 return End::Open;
             }
             let mut chunk = [0; 16 * 1024];
@@ -308,10 +330,32 @@ impl Conn {
         frames
     }
 
+    /// Goes on numbering streams after those of `ids`, which a test used
+    /// for frames it built before the connection opened.
+    pub fn continue_from(&mut self, ids: Ids) {
+        self.next_id = ids.0 * 2 + 1;
+    }
+
     pub fn new_stream(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 2;
         id
+    }
+}
+
+/// Client stream ids (1, 3, 5...) for frames built before the connection
+/// opens. The attacks build their floods first, then connect: building tens
+/// of megabytes takes longer than the server's deadlines in a slow build
+/// (ThreadSanitizer took over 60 s for the SETTINGS flood, and the server
+/// closed the idle connection meanwhile), and those deadlines are not what
+/// the attacks test.
+#[derive(Default)]
+pub struct Ids(u32);
+
+impl Ids {
+    pub fn next(&mut self) -> u32 {
+        self.0 += 1;
+        self.0 * 2 - 1
     }
 }
 

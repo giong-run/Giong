@@ -1,0 +1,526 @@
+# giong-grpc: 6 targets: descriptors framing gzip metadata status_message timeout 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+generated/health.rs               385               385     0.00%          61                61     0.00%         298               298     0.00%           0                 0         -
+generated/reflection.rs          2064              2064     0.00%         202               202     0.00%        1394              1394     0.00%           0                 0         -
+health.rs                         148               148     0.00%          33                33     0.00%         155               155     0.00%           0                 0         -
+message.rs                         69                69     0.00%          17                17     0.00%          70                70     0.00%           0                 0         -
+metadata.rs                       185                69    62.70%          31                15    51.61%         157                71    54.78%           0                 0         -
+reflection.rs                     398               173    56.53%          25                15    40.00%         319               169    47.02%           0                 0         -
+client.rs                         380               380     0.00%          51                51     0.00%         415               415     0.00%           0                 0         -
+fuzzing.rs                        152                 0   100.00%          10                 0   100.00%         100                 0   100.00%           0                 0         -
+server.rs                         761               761     0.00%          96                96     0.00%         769               769     0.00%           0                 0         -
+codec.rs                          498               133    73.29%          38                11    71.05%         404               109    73.02%           0                 0         -
+status.rs                         105                84    20.00%          18                14    22.22%         103                78    24.27%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            5145              4266    17.08%         582               515    11.51%        4184              3528    15.68%           0                 0         -
+
+## Functions no target enters
+client.rs:
+  77: <giong_grpc::client::ChannelBuilder>::timeout
+  83: <giong_grpc::client::ChannelBuilder>::connect_timeout
+  92: <giong_grpc::client::ChannelBuilder>::max_message_size
+  101: <giong_grpc::client::ChannelBuilder>::compress
+  108: <giong_grpc::client::ChannelBuilder>::tls
+  120: <giong_grpc::client::ChannelBuilder>::build
+  121: <giong_grpc::client::ChannelBuilder>::build::{closure#0}
+  170: <giong_grpc::client::ChannelBuilder as core::fmt::Debug>::fmt
+  192: <giong_grpc::client::CallOptions>::new
+  198: <giong_grpc::client::CallOptions>::timeout
+  204: <giong_grpc::client::CallOptions>::metadata
+  211: <giong_grpc::client::CallOptions>::compress
+  225: <giong_grpc::client::Channel>::new
+  230: <giong_grpc::client::Channel>::builder
+  242: <giong_grpc::client::Channel>::request
+  359: <giong_grpc::client::Channel>::bidi::<_, _>
+  392: <giong_grpc::client::Channel>::client_streaming::<_, _>
+  410: <giong_grpc::client::Channel as core::fmt::Debug>::fmt
+  434: <giong_grpc::client::Deadline>::passed
+  449: giong_grpc::client::transport
+  469: giong_grpc::client::ended
+  514: <giong_grpc::client::RequestSink<_>>::send::<_>::{closure#0}
+  521: <giong_grpc::client::RequestSink<_>>::send::<_>::{closure#0}::{closure#0}
+  526: <giong_grpc::client::RequestSink<_>>::send::<_>::{closure#0}::{closure#1}
+  546: <giong_grpc::client::RequestSink<_>>::compress
+  560: <giong_grpc::client::RequestSink<_>>::finish
+  567: <giong_grpc::client::RequestSink<_>>::cancel
+  575: <giong_grpc::client::RequestSink<_>>::is_closed
+  581: <giong_grpc::client::RequestSink<_> as core::fmt::Debug>::fmt
+  618: <giong_grpc::client::ResponseStream<giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse>>::new
+  633: <giong_grpc::client::ResponseStream<giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse>>::fail
+  657: <giong_grpc::client::ResponseStream<giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse>>::abort
+  780: <giong_grpc::client::ResponseStream<_>>::metadata
+  800: <giong_grpc::client::ResponseStream<_>>::message
+  856: <giong_grpc::client::ResponseStream<giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse>>::end
+  865: <giong_grpc::client::ResponseStream<giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse>>::end::{closure#0}
+  903: <giong_grpc::client::ResponseStream<_>>::trailers
+  909: <giong_grpc::client::ResponseStream<giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse> as core::ops::drop::Drop>::drop
+  917: <giong_grpc::client::ResponseStream<_> as core::fmt::Debug>::fmt
+  932: giong_grpc::client::read_status
+  935: giong_grpc::client::read_status::{closure#0}
+  969: <giong_grpc::client::ClientStreaming<_, _>>::send::<_>::{closure#0}
+  979: <giong_grpc::client::ClientStreaming<_, _>>::compress
+  990: <giong_grpc::client::ClientStreaming<_, _>>::finish
+  1015: <giong_grpc::client::ClientStreaming<_, _>>::cancel
+  1021: <giong_grpc::client::ClientStreaming<_, _> as core::fmt::Debug>::fmt
+codec.rs:
+  34: <giong_grpc::codec::Buf as core::default::Default>::default
+  47: <giong_grpc::codec::Payload>::was_compressed
+  54: <giong_grpc::codec::Payload>::framed
+  67: <giong_grpc::codec::Payload>::into_frame
+  110: giong_grpc::codec::encode_frame::<giong_grpc::health::pb::grpc::health::v1::HealthCheckRequest>
+  122: giong_grpc::codec::encode_frame_into::<giong_grpc::health::pb::grpc::health::v1::HealthCheckRequest>
+  371: <giong_grpc::codec::Deframer>::finish::{closure#0}
+  442: giong_grpc::codec::gzip_decompress::{closure#2}
+  502: giong_grpc::codec::is_grpc_content_type
+  510: giong_grpc::codec::deadline_after
+  514: giong_grpc::codec::deadline_after::{closure#0}
+generated/health.rs:
+  59: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView>::service
+  64: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView>::decode
+  67: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView>::__giong_class
+  78: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView as giong_proto::view::View>::merge
+  99: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView as giong_proto::view::View>::canonical_len
+  110: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView as giong_proto::view::View>::encode_canonical
+  123: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView as giong_proto::view::Encode>::encoded_len
+  128: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView as giong_proto::view::Encode>::encode_raw
+  133: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequestView as core::fmt::Debug>::fmt
+  148: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequest as giong_proto::view::Encode>::encoded_len
+  156: <giong_grpc::health::pb::grpc::health::v1::HealthCheckRequest as giong_proto::view::Encode>::encode_raw
+  188: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView>::decode
+  191: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView>::__giong_class
+  202: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView as giong_proto::view::View>::merge
+  223: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView as giong_proto::view::View>::canonical_len
+  234: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView as giong_proto::view::View>::encode_canonical
+  247: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView as giong_proto::view::Encode>::encoded_len
+  252: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView as giong_proto::view::Encode>::encode_raw
+  257: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponseView as core::fmt::Debug>::fmt
+  272: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse as giong_proto::view::Encode>::encoded_len
+  280: <giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse as giong_proto::view::Encode>::encode_raw
+  306: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView>::decode
+  309: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView>::__giong_class
+  319: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView as giong_proto::view::View>::merge
+  336: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView as giong_proto::view::View>::canonical_len
+  344: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView as giong_proto::view::View>::encode_canonical
+  354: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView as giong_proto::view::Encode>::encoded_len
+  359: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView as giong_proto::view::Encode>::encode_raw
+  364: <giong_grpc::health::pb::grpc::health::v1::HealthListRequestView as core::fmt::Debug>::fmt
+  376: <giong_grpc::health::pb::grpc::health::v1::HealthListRequest as giong_proto::view::Encode>::encoded_len
+  381: <giong_grpc::health::pb::grpc::health::v1::HealthListRequest as giong_proto::view::Encode>::encode_raw
+  405: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView>::statuses
+  410: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView>::decode
+  413: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView>::__giong_class
+  424: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView as giong_proto::view::View>::merge
+  442: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView as giong_proto::view::View>::canonical_len
+  451: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView as giong_proto::view::View>::encode_canonical
+  462: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView as giong_proto::view::Encode>::encoded_len
+  467: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView as giong_proto::view::Encode>::encode_raw
+  472: <giong_grpc::health::pb::grpc::health::v1::HealthListResponseView as core::fmt::Debug>::fmt
+  487: <giong_grpc::health::pb::grpc::health::v1::HealthListResponse as giong_proto::view::Encode>::encoded_len
+  495: <giong_grpc::health::pb::grpc::health::v1::HealthListResponse as giong_proto::view::Encode>::encode_raw
+  572: <giong_grpc::health::pb::grpc::health::v1::health::HealthServer<giong_grpc::health::Health>>::new
+  580: <giong_grpc::health::pb::grpc::health::v1::health::HealthServer<_> as giong_grpc::server::Service>::name
+  584: <giong_grpc::health::pb::grpc::health::v1::health::HealthServer<_> as giong_grpc::server::Service>::call
+  591: <giong_grpc::health::pb::grpc::health::v1::health::HealthServer<_> as giong_grpc::server::Service>::call::{closure#0}
+  592: <giong_grpc::health::pb::grpc::health::v1::health::HealthServer<_> as giong_grpc::server::Service>::call::{closure#1}
+  593: <giong_grpc::health::pb::grpc::health::v1::health::HealthServer<_> as giong_grpc::server::Service>::call::{closure#2}
+  608: <giong_grpc::health::pb::grpc::health::v1::health::HealthClient>::new
+  615: <giong_grpc::health::pb::grpc::health::v1::health::HealthClient>::check::<_>
+  619: <giong_grpc::health::pb::grpc::health::v1::health::HealthClient>::check::<_>::{closure#0}
+  626: <giong_grpc::health::pb::grpc::health::v1::health::HealthClient>::list::<_>
+  630: <giong_grpc::health::pb::grpc::health::v1::health::HealthClient>::list::<_>::{closure#0}
+  639: <giong_grpc::health::pb::grpc::health::v1::health::HealthClient>::watch::<_>
+  643: <giong_grpc::health::pb::grpc::health::v1::health::HealthClient>::watch::<_>::{closure#0}
+  668: <giong_grpc::health::pb::grpc::health::v1::health_check_response::ServingStatus as giong_proto::view::EnumType>::from_i32
+  678: <giong_grpc::health::pb::grpc::health::v1::health_check_response::ServingStatus as giong_proto::view::EnumType>::to_i32
+  685: <giong_grpc::health::pb::grpc::health::v1::health_check_response::ServingStatus>::is_known
+generated/reflection.rs:
+  168: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView>::host
+  173: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView>::message_request
+  178: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView>::decode
+  181: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView>::__giong_class
+  197: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView as giong_proto::view::View>::merge
+  230: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView as giong_proto::view::View>::canonical_len
+  249: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView as giong_proto::view::View>::encode_canonical
+  270: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView as giong_proto::view::Encode>::encoded_len
+  275: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView as giong_proto::view::Encode>::encode_raw
+  280: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequestView as core::fmt::Debug>::fmt
+  298: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest as giong_proto::view::Encode>::encoded_len
+  314: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest as giong_proto::view::Encode>::encode_raw
+  350: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView>::containing_type
+  355: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView>::extension_number
+  360: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView>::decode
+  363: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView>::__giong_class
+  375: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView as giong_proto::view::View>::merge
+  400: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView as giong_proto::view::View>::canonical_len
+  414: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView as giong_proto::view::View>::encode_canonical
+  430: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView as giong_proto::view::Encode>::encoded_len
+  435: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView as giong_proto::view::Encode>::encode_raw
+  440: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequestView as core::fmt::Debug>::fmt
+  458: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequest as giong_proto::view::Encode>::encoded_len
+  469: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionRequest as giong_proto::view::Encode>::encode_raw
+  501: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView>::valid_host
+  506: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView>::original_request
+  511: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView>::message_response
+  516: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView>::decode
+  519: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView>::__giong_class
+  535: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView as giong_proto::view::View>::merge
+  589: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView as giong_proto::view::View>::canonical_len
+  610: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView as giong_proto::view::View>::encode_canonical
+  633: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView as giong_proto::view::Encode>::encoded_len
+  638: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView as giong_proto::view::Encode>::encode_raw
+  643: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponseView as core::fmt::Debug>::fmt
+  664: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse as giong_proto::view::Encode>::encoded_len
+  682: <giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse as giong_proto::view::Encode>::encode_raw
+  719: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView>::file_descriptor_proto
+  724: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView>::decode
+  727: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView>::__giong_class
+  738: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView as giong_proto::view::View>::merge
+  756: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView as giong_proto::view::View>::canonical_len
+  765: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView as giong_proto::view::View>::encode_canonical
+  776: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView as giong_proto::view::Encode>::encoded_len
+  781: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView as giong_proto::view::Encode>::encode_raw
+  786: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponseView as core::fmt::Debug>::fmt
+  801: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponse as giong_proto::view::Encode>::encoded_len
+  807: <giong_grpc::reflection::pb::grpc::reflection::v1::FileDescriptorResponse as giong_proto::view::Encode>::encode_raw
+  833: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView>::base_type_name
+  838: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView>::extension_number
+  843: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView>::decode
+  846: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView>::__giong_class
+  858: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView as giong_proto::view::View>::merge
+  880: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView as giong_proto::view::View>::canonical_len
+  892: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView as giong_proto::view::View>::encode_canonical
+  906: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView as giong_proto::view::Encode>::encoded_len
+  911: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView as giong_proto::view::Encode>::encode_raw
+  916: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponseView as core::fmt::Debug>::fmt
+  934: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponse as giong_proto::view::Encode>::encoded_len
+  943: <giong_grpc::reflection::pb::grpc::reflection::v1::ExtensionNumberResponse as giong_proto::view::Encode>::encode_raw
+  971: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView>::service
+  976: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView>::decode
+  979: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView>::__giong_class
+  990: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView as giong_proto::view::View>::merge
+  1008: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView as giong_proto::view::View>::canonical_len
+  1017: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView as giong_proto::view::View>::encode_canonical
+  1028: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView as giong_proto::view::Encode>::encoded_len
+  1033: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView as giong_proto::view::Encode>::encode_raw
+  1038: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponseView as core::fmt::Debug>::fmt
+  1053: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponse as giong_proto::view::Encode>::encoded_len
+  1061: <giong_grpc::reflection::pb::grpc::reflection::v1::ListServiceResponse as giong_proto::view::Encode>::encode_raw
+  1088: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView>::name
+  1093: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView>::decode
+  1096: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView>::__giong_class
+  1107: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView as giong_proto::view::View>::merge
+  1128: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView as giong_proto::view::View>::canonical_len
+  1139: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView as giong_proto::view::View>::encode_canonical
+  1152: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView as giong_proto::view::Encode>::encoded_len
+  1157: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView as giong_proto::view::Encode>::encode_raw
+  1162: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponseView as core::fmt::Debug>::fmt
+  1177: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponse as giong_proto::view::Encode>::encoded_len
+  1185: <giong_grpc::reflection::pb::grpc::reflection::v1::ServiceResponse as giong_proto::view::Encode>::encode_raw
+  1213: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView>::error_code
+  1218: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView>::error_message
+  1223: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView>::decode
+  1226: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView>::__giong_class
+  1238: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView as giong_proto::view::View>::merge
+  1263: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView as giong_proto::view::View>::canonical_len
+  1277: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView as giong_proto::view::View>::encode_canonical
+  1293: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView as giong_proto::view::Encode>::encoded_len
+  1298: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView as giong_proto::view::Encode>::encode_raw
+  1303: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponseView as core::fmt::Debug>::fmt
+  1321: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponse as giong_proto::view::Encode>::encoded_len
+  1332: <giong_grpc::reflection::pb::grpc::reflection::v1::ErrorResponse as giong_proto::view::Encode>::encode_raw
+  1385: <giong_grpc::reflection::pb::grpc::reflection::v1::server_reflection::ServerReflectionServer<_>>::new
+  1393: <giong_grpc::reflection::pb::grpc::reflection::v1::server_reflection::ServerReflectionServer<_> as giong_grpc::server::Service>::name
+  1397: <giong_grpc::reflection::pb::grpc::reflection::v1::server_reflection::ServerReflectionServer<_> as giong_grpc::server::Service>::call
+  1404: <giong_grpc::reflection::pb::grpc::reflection::v1::server_reflection::ServerReflectionServer<_> as giong_grpc::server::Service>::call::{closure#0}
+  1419: <giong_grpc::reflection::pb::grpc::reflection::v1::server_reflection::ServerReflectionClient>::new
+  1425: <giong_grpc::reflection::pb::grpc::reflection::v1::server_reflection::ServerReflectionClient>::server_reflection_info
+  1534: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView>::host
+  1539: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView>::message_request
+  1544: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView>::decode
+  1547: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView>::__giong_class
+  1563: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView as giong_proto::view::View>::merge
+  1596: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView as giong_proto::view::View>::canonical_len
+  1615: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView as giong_proto::view::View>::encode_canonical
+  1636: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView as giong_proto::view::Encode>::encoded_len
+  1641: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView as giong_proto::view::Encode>::encode_raw
+  1646: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequestView as core::fmt::Debug>::fmt
+  1664: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequest as giong_proto::view::Encode>::encoded_len
+  1680: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionRequest as giong_proto::view::Encode>::encode_raw
+  1716: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView>::containing_type
+  1721: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView>::extension_number
+  1726: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView>::decode
+  1729: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView>::__giong_class
+  1741: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView as giong_proto::view::View>::merge
+  1766: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView as giong_proto::view::View>::canonical_len
+  1780: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView as giong_proto::view::View>::encode_canonical
+  1796: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView as giong_proto::view::Encode>::encoded_len
+  1801: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView as giong_proto::view::Encode>::encode_raw
+  1806: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequestView as core::fmt::Debug>::fmt
+  1824: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequest as giong_proto::view::Encode>::encoded_len
+  1835: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionRequest as giong_proto::view::Encode>::encode_raw
+  1867: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView>::valid_host
+  1872: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView>::original_request
+  1877: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView>::message_response
+  1882: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView>::decode
+  1885: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView>::__giong_class
+  1901: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView as giong_proto::view::View>::merge
+  1955: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView as giong_proto::view::View>::canonical_len
+  1976: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView as giong_proto::view::View>::encode_canonical
+  1999: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView as giong_proto::view::Encode>::encoded_len
+  2004: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView as giong_proto::view::Encode>::encode_raw
+  2009: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponseView as core::fmt::Debug>::fmt
+  2030: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponse as giong_proto::view::Encode>::encoded_len
+  2048: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServerReflectionResponse as giong_proto::view::Encode>::encode_raw
+  2085: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView>::file_descriptor_proto
+  2090: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView>::decode
+  2093: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView>::__giong_class
+  2104: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView as giong_proto::view::View>::merge
+  2122: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView as giong_proto::view::View>::canonical_len
+  2131: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView as giong_proto::view::View>::encode_canonical
+  2142: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView as giong_proto::view::Encode>::encoded_len
+  2147: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView as giong_proto::view::Encode>::encode_raw
+  2152: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponseView as core::fmt::Debug>::fmt
+  2167: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponse as giong_proto::view::Encode>::encoded_len
+  2173: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::FileDescriptorResponse as giong_proto::view::Encode>::encode_raw
+  2199: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView>::base_type_name
+  2204: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView>::extension_number
+  2209: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView>::decode
+  2212: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView>::__giong_class
+  2224: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView as giong_proto::view::View>::merge
+  2246: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView as giong_proto::view::View>::canonical_len
+  2258: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView as giong_proto::view::View>::encode_canonical
+  2272: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView as giong_proto::view::Encode>::encoded_len
+  2277: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView as giong_proto::view::Encode>::encode_raw
+  2282: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponseView as core::fmt::Debug>::fmt
+  2300: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponse as giong_proto::view::Encode>::encoded_len
+  2309: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ExtensionNumberResponse as giong_proto::view::Encode>::encode_raw
+  2337: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView>::service
+  2342: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView>::decode
+  2345: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView>::__giong_class
+  2356: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView as giong_proto::view::View>::merge
+  2374: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView as giong_proto::view::View>::canonical_len
+  2383: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView as giong_proto::view::View>::encode_canonical
+  2394: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView as giong_proto::view::Encode>::encoded_len
+  2399: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView as giong_proto::view::Encode>::encode_raw
+  2404: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponseView as core::fmt::Debug>::fmt
+  2419: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponse as giong_proto::view::Encode>::encoded_len
+  2427: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ListServiceResponse as giong_proto::view::Encode>::encode_raw
+  2454: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView>::name
+  2459: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView>::decode
+  2462: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView>::__giong_class
+  2473: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView as giong_proto::view::View>::merge
+  2494: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView as giong_proto::view::View>::canonical_len
+  2505: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView as giong_proto::view::View>::encode_canonical
+  2518: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView as giong_proto::view::Encode>::encoded_len
+  2523: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView as giong_proto::view::Encode>::encode_raw
+  2528: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponseView as core::fmt::Debug>::fmt
+  2543: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponse as giong_proto::view::Encode>::encoded_len
+  2551: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ServiceResponse as giong_proto::view::Encode>::encode_raw
+  2579: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView>::error_code
+  2584: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView>::error_message
+  2589: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView>::decode
+  2592: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView>::__giong_class
+  2604: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView as giong_proto::view::View>::merge
+  2629: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView as giong_proto::view::View>::canonical_len
+  2643: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView as giong_proto::view::View>::encode_canonical
+  2659: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView as giong_proto::view::Encode>::encoded_len
+  2664: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView as giong_proto::view::Encode>::encode_raw
+  2669: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponseView as core::fmt::Debug>::fmt
+  2687: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponse as giong_proto::view::Encode>::encoded_len
+  2698: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::ErrorResponse as giong_proto::view::Encode>::encode_raw
+  2751: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::server_reflection::ServerReflectionServer<_>>::new
+  2759: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::server_reflection::ServerReflectionServer<_> as giong_grpc::server::Service>::name
+  2763: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::server_reflection::ServerReflectionServer<_> as giong_grpc::server::Service>::call
+  2770: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::server_reflection::ServerReflectionServer<_> as giong_grpc::server::Service>::call::{closure#0}
+  2785: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::server_reflection::ServerReflectionClient>::new
+  2791: <giong_grpc::reflection::pb::grpc::reflection::v1alpha::server_reflection::ServerReflectionClient>::server_reflection_info
+health.rs:
+  100: <giong_grpc::health::Health as core::default::Default>::default
+  107: <giong_grpc::health::Health>::new
+  115: <giong_grpc::health::Health>::state
+  124: <giong_grpc::health::Health>::set
+  125: <giong_grpc::health::Health>::set::{closure#0}
+  130: <giong_grpc::health::Health>::remove
+  131: <giong_grpc::health::Health>::remove::{closure#0}
+  137: <giong_grpc::health::Health>::set_all_not_serving
+  138: <giong_grpc::health::Health>::set_all_not_serving::{closure#0}
+  149: <giong_grpc::health::Health>::get
+  153: <giong_grpc::health::Health>::change::<<giong_grpc::health::Health>::remove::{closure#0}>
+  171: <giong_grpc::health::Health>::service
+  176: <giong_grpc::health::Health>::snapshot
+  182: <giong_grpc::health::Health>::changed
+  190: <<giong_grpc::health::Health>::changed::{closure#0}::Waiting as core::ops::drop::Drop>::drop
+  192: <<giong_grpc::health::Health>::changed::{closure#0}::Waiting as core::ops::drop::Drop>::drop::{closure#0}
+  200: <giong_grpc::health::Health>::changed::{closure#0}::{closure#0}
+  214: <giong_grpc::health::Health>::changed::{closure#0}::{closure#0}::{closure#0}
+  227: <giong_grpc::health::Health as core::fmt::Debug>::fmt
+  232: giong_grpc::health::wire
+  240: giong_grpc::health::response
+  248: <giong_grpc::health::Health as giong_grpc::health::pb::grpc::health::v1::health::Health>::check
+  251: <giong_grpc::health::Health as giong_grpc::health::pb::grpc::health::v1::health::Health>::check::{closure#0}
+  262: <giong_grpc::health::Health as giong_grpc::health::pb::grpc::health::v1::health::Health>::list
+  265: <giong_grpc::health::Health as giong_grpc::health::pb::grpc::health::v1::health::Health>::list::{closure#0}
+  269: <giong_grpc::health::Health as giong_grpc::health::pb::grpc::health::v1::health::Health>::list::{closure#0}::{closure#0}
+  277: <giong_grpc::health::Health as giong_grpc::health::pb::grpc::health::v1::health::Health>::watch
+  281: <giong_grpc::health::Health as giong_grpc::health::pb::grpc::health::v1::health::Health>::watch::{closure#0}
+  306: giong_grpc::health::check
+  334: giong_grpc::health::watch
+  367: <giong_grpc::health::Watch>::next
+message.rs:
+  26: <giong_grpc::message::Received<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest>>::new
+  40: <giong_grpc::message::Received<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest>>::message
+  45: <giong_grpc::message::Received<_>>::as_bytes
+  50: <giong_grpc::message::Received<_>>::was_compressed
+  62: <giong_grpc::message::Received<_> as core::fmt::Debug>::fmt
+  105: <giong_grpc::message::Reply<_>>::new::<_>
+  110: <giong_grpc::message::Reply<_>>::framed
+  131: <giong_grpc::message::Reply<_>>::with_metadata
+  140: <giong_grpc::message::Reply<_>>::with_trailers
+  148: <giong_grpc::message::Reply<_>>::compress
+  160: <giong_grpc::message::Reply<giong_grpc::health::pb::grpc::health::v1::HealthCheckResponse>>::message
+  165: <giong_grpc::message::Reply<_>>::as_bytes
+  171: <giong_grpc::message::Reply<_>>::was_compressed
+  176: <giong_grpc::message::Reply<_>>::metadata
+  181: <giong_grpc::message::Reply<_>>::trailers
+  185: <giong_grpc::message::Reply<_>>::into_parts
+  191: <giong_grpc::message::Reply<_> as core::fmt::Debug>::fmt
+metadata.rs:
+  67: <giong_grpc::metadata::Metadata>::add::<_>
+  90: <giong_grpc::metadata::Metadata>::add::<_>::{closure#0}
+  106: <giong_grpc::metadata::Metadata>::get
+  109: <giong_grpc::metadata::Metadata>::get::{closure#0}
+  110: <giong_grpc::metadata::Metadata>::get::{closure#1}
+  114: <giong_grpc::metadata::Metadata>::get_str
+  115: <giong_grpc::metadata::Metadata>::get_str::{closure#0}
+  119: <giong_grpc::metadata::Metadata>::get_all
+  122: <giong_grpc::metadata::Metadata>::get_all::{closure#0}
+  123: <giong_grpc::metadata::Metadata>::get_all::{closure#1}
+  137: <giong_grpc::metadata::Metadata>::is_empty
+  142: <giong_grpc::metadata::Metadata>::extend
+  196: <giong_grpc::metadata::Metadata as core::fmt::Debug>::fmt
+  198: <giong_grpc::metadata::Metadata as core::fmt::Debug>::fmt::{closure#0}
+  209: giong_grpc::metadata::invalid
+reflection.rs:
+  262: <giong_grpc::reflection::Index>::with_imports
+  327: <giong_grpc::reflection::Reflection>::v1
+  337: <giong_grpc::reflection::Reflection>::v1alpha
+  359: <giong_grpc::reflection::Reflection as core::fmt::Debug>::fmt
+  373: <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::name
+  377: <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call
+  385: <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call::{closure#0}
+  392: giong_grpc::reflection::answer
+  396: giong_grpc::reflection::answer::{closure#0}
+  416: giong_grpc::reflection::answer::{closure#0}::{closure#0}
+  447: giong_grpc::reflection::answer::{closure#0}::{closure#1}
+  466: giong_grpc::reflection::answer::{closure#0}::{closure#2}
+  484: giong_grpc::reflection::answer::{closure#0}::{closure#3}
+  523: giong_grpc::reflection::send
+  528: giong_grpc::reflection::send::{closure#0}
+server.rs:
+  49: <giong_grpc::server::Answer as core::fmt::Debug>::fmt
+  91: <giong_grpc::server::Server as core::default::Default>::default
+  99: <giong_grpc::server::Server>::new
+  112: <giong_grpc::server::Server>::inner
+  127: <giong_grpc::server::Server>::add::<_>
+  129: <giong_grpc::server::Server>::add::<_>::{closure#0}
+  138: <giong_grpc::server::Server>::max_message_size
+  146: <giong_grpc::server::Server>::compress
+  154: <giong_grpc::server::Server>::default_timeout
+  160: <giong_grpc::server::Server>::service_names
+  161: <giong_grpc::server::Server>::service_names::{closure#0}
+  166: <giong_grpc::server::Server as core::fmt::Debug>::fmt
+  177: <giong_grpc::server::Server as giong_http::server::Handler>::stream_body
+  182: <giong_grpc::server::Server as giong_http::server::Handler>::call
+  207: <giong_grpc::server::Server as giong_http::server::Handler>::call::{closure#0}::{closure#0}
+  211: <giong_grpc::server::Server as giong_http::server::Handler>::call::{closure#0}::{closure#1}
+  223: giong_grpc::server::no_method
+  236: giong_grpc::server::status_fields
+  266: giong_grpc::server::closing
+  288: giong_grpc::server::head
+  299: giong_grpc::server::with_metadata
+  306: giong_grpc::server::with_metadata::{closure#0}
+  320: giong_grpc::server::trailers_only
+  339: giong_grpc::server::bad_trailer
+  368: <giong_grpc::server::Call>::new
+  389: <giong_grpc::server::Call>::new::{closure#0}
+  397: <giong_grpc::server::Call>::new::{closure#1}
+  421: <giong_grpc::server::Call>::new::{closure#2}
+  434: <giong_grpc::server::Call>::incoming::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest>
+  447: <giong_grpc::server::Call>::gzip
+  451: <giong_grpc::server::Call>::deadline_passed
+  456: <giong_grpc::server::Call>::unimplemented
+  457: <giong_grpc::server::Call>::unimplemented::{closure#0}
+  473: <giong_grpc::server::Call>::unary::<_, _, _, _>
+  480: <giong_grpc::server::Call>::unary::<_, _, _, _>::{closure#0}
+  482: <giong_grpc::server::Call>::unary::<_, _, _, _>::{closure#0}::{closure#0}
+  494: <giong_grpc::server::Call>::client_streaming::<_, _, _, _>
+  501: <giong_grpc::server::Call>::client_streaming::<_, _, _, _>::{closure#0}
+  513: <giong_grpc::server::Call>::server_streaming::<_, _, _, _>
+  520: <giong_grpc::server::Call>::server_streaming::<_, _, _, _>::{closure#0}
+  527: <giong_grpc::server::Call>::server_streaming::<_, _, _, _>::{closure#0}::{closure#0}
+  541: <giong_grpc::server::Call>::bidi::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest, giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call::{closure#0}, giong_grpc::reflection::answer::{closure#0}>
+  548: <giong_grpc::server::Call>::bidi::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest, giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call::{closure#0}, giong_grpc::reflection::answer::{closure#0}>::{closure#0}
+  550: <giong_grpc::server::Call>::bidi::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest, giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call::{closure#0}, giong_grpc::reflection::answer::{closure#0}>::{closure#0}::{closure#0}
+  556: <giong_grpc::server::Call>::within_deadline::<_, _>
+  559: <giong_grpc::server::Call>::within_deadline::<_, _>::{closure#0}
+  562: <giong_grpc::server::Call>::within_deadline::<_, _>::{closure#0}::{closure#0}
+  563: <giong_grpc::server::Call>::within_deadline::<_, _>::{closure#0}::{closure#0}::{closure#0}
+  577: <giong_grpc::server::Call>::reply::<_>
+  580: <giong_grpc::server::Call>::reply::<_>::{closure#0}
+  605: <giong_grpc::server::Call>::stream::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, giong_grpc::reflection::answer::{closure#0}, <giong_grpc::server::Call>::bidi<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest, giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call::{closure#0}, giong_grpc::reflection::answer::{closure#0}>::{closure#0}::{closure#0}>
+  609: <giong_grpc::server::Call>::stream::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, giong_grpc::reflection::answer::{closure#0}, <giong_grpc::server::Call>::bidi<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest, giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call::{closure#0}, giong_grpc::reflection::answer::{closure#0}>::{closure#0}::{closure#0}>::{closure#0}
+  641: <giong_grpc::server::Call>::stream::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, giong_grpc::reflection::answer::{closure#0}, <giong_grpc::server::Call>::bidi<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest, giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse, <giong_grpc::reflection::Reflector as giong_grpc::server::Service>::call::{closure#0}, giong_grpc::reflection::answer::{closure#0}>::{closure#0}::{closure#0}>::{closure#0}::{closure#0}
+  660: <giong_grpc::server::Call as core::fmt::Debug>::fmt
+  669: giong_grpc::server::trim
+  679: giong_grpc::server::panicked
+  683: giong_grpc::server::deadline_passed
+  693: giong_grpc::server::cancelled
+  748: <giong_grpc::server::Shared>::start
+  756: <giong_grpc::server::Shared>::start_streaming
+  769: giong_grpc::server::drive::<giong_grpc::reflection::answer::{closure#0}>
+  772: giong_grpc::server::drive::<giong_grpc::reflection::answer::{closure#0}>::{closure#0}
+  782: giong_grpc::server::drive::<giong_grpc::reflection::answer::{closure#0}>::{closure#0}::{closure#0}
+  789: giong_grpc::server::drive::<giong_grpc::reflection::answer::{closure#0}>::{closure#0}::{closure#0}::{closure#0}
+  795: giong_grpc::server::drive::<giong_grpc::reflection::answer::{closure#0}>::{closure#0}::{closure#0}::{closure#1}
+  940: <giong_grpc::server::Sink<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse>>::send::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse>::{closure#0}
+  949: <giong_grpc::server::Sink<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse>>::send::<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionResponse>::{closure#0}::{closure#0}
+  994: <giong_grpc::server::Sink<_>>::set_metadata
+  1012: <giong_grpc::server::Sink<_>>::set_trailers
+  1027: <giong_grpc::server::Sink<_>>::compress
+  1046: <giong_grpc::server::Sink<_>>::is_closed
+  1051: <giong_grpc::server::Sink<_>>::is_closed::{closure#0}
+  1056: <giong_grpc::server::Sink<_> as core::fmt::Debug>::fmt
+  1082: <giong_grpc::server::Request<_>>::message
+  1087: <giong_grpc::server::Request<_>>::as_bytes
+  1092: <giong_grpc::server::Request<_>>::was_compressed
+  1097: <giong_grpc::server::Request<_>>::metadata
+  1104: <giong_grpc::server::Request<_>>::deadline
+  1109: <giong_grpc::server::Request<_>>::timeout
+  1114: <giong_grpc::server::Request<_>>::peer_addr
+  1120: <giong_grpc::server::Request<_> as core::fmt::Debug>::fmt
+  1154: <giong_grpc::server::RequestStream<giong_grpc::reflection::pb::grpc::reflection::v1::ServerReflectionRequest>>::message
+  1197: <giong_grpc::server::RequestStream<_>>::metadata
+  1202: <giong_grpc::server::RequestStream<_>>::deadline
+  1207: <giong_grpc::server::RequestStream<_>>::timeout
+  1212: <giong_grpc::server::RequestStream<_>>::peer_addr
+  1217: <giong_grpc::server::RequestStream<_>>::single
+  1218: <giong_grpc::server::RequestStream<_>>::single::{closure#0}::{closure#0}
+  1245: <giong_grpc::server::RequestStream<_> as core::fmt::Debug>::fmt
+  1256: <giong_grpc::codec::Payload as core::convert::From<giong_grpc::message::Received<_>>>::from
+status.rs:
+  77: <giong_grpc::status::Code>::number
+  83: <giong_grpc::status::Code>::from_number
+  92: <giong_grpc::status::Code>::name
+  130: <giong_grpc::status::Code as core::fmt::Display>::fmt
+  193: <giong_grpc::status::Status>::with_details::<alloc::vec::Vec<u8>>
+  199: <giong_grpc::status::Status>::with_metadata
+  210: <giong_grpc::status::Status>::message
+  215: <giong_grpc::status::Status>::details
+  220: <giong_grpc::status::Status>::metadata
+  230: <giong_grpc::status::Status>::metadata_mut
+  236: <giong_grpc::status::Status as core::fmt::Debug>::fmt
+  250: <giong_grpc::status::Status as core::fmt::Display>::fmt
+  262: <core::io::error::Error as core::convert::From<giong_grpc::status::Status>>::from
+  270: <giong_grpc::status::Status as core::convert::From<giong_proto::error::Error>>::from

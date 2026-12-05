@@ -1,0 +1,15 @@
+stack	key exchange	driver	handshake	median us	fastest us
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	358.8	348.8
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	219.4	217.4
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	355.5	348.9
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	221.3	219.4
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	372.6	369.0
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	239.6	238.5
+giong	X25519	io_uring	full	304.6	300.6
+giong	X25519	io_uring	resumed	170.8	169.7
+giong	X25519	epoll	full	307.0	304.0
+giong	X25519	epoll	resumed	173.6	172.6
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	372.8	368.8
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	251.0	250.3
+tokio-rustls (ring)	X25519	epoll	full	325.7	324.3
+tokio-rustls (ring)	X25519	epoll	resumed	202.9	201.5

@@ -139,6 +139,20 @@ pub fn check_url(data: &[u8]) {
     }
 }
 
+/// Fuzz entry: an RSA public key in PEM, as a server sends it when asked
+/// for its key (`caching_sha2_password` without TLS). An error or a key;
+/// a key small enough to keep the target fast also encrypts a password to
+/// a ciphertext of its modulus' length.
+pub fn check_public_key(data: &[u8]) {
+    if let Ok(key) = crate::auth::RsaPublicKey::from_pem(data) {
+        if key.modulus_len() <= 256 {
+            if let Ok(sealed) = crate::auth::rsa_encrypt_password("secret", b"nonce", data) {
+                assert_eq!(sealed.len(), key.modulus_len());
+            }
+        }
+    }
+}
+
 /// A server played from bytes: each read gets the next piece of what it
 /// sends (nothing, once they run out: the server closed the connection),
 /// and what the client writes is kept.

@@ -1,0 +1,52 @@
+# giong-flate: 2 targets: decode round_trip 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+checksum.rs                        74                 6    91.89%           9                 2    77.78%          52                 6    88.46%           0                 0         -
+gzip.rs                           266                72    72.93%          19                 7    63.16%         218                64    70.64%           0                 0         -
+fuzzing.rs                         72                 3    95.83%           2                 0   100.00%          49                 1    97.96%           0                 0         -
+deflate.rs                       1006                64    93.64%          49                 4    91.84%         687                54    92.14%           0                 0         -
+error.rs                           62                54    12.90%          11                 9    18.18%          65                54    16.92%           0                 0         -
+inflate.rs                        929                96    89.67%          40                 3    92.50%         707                62    91.23%           0                 0         -
+zlib.rs                           164                54    67.07%          13                 6    53.85%         156                51    67.31%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            2573               349    86.44%         143                31    78.32%        1934               292    84.90%           0                 0         -
+
+## Functions no target enters
+checksum.rs:
+  46: <giong_flate::checksum::Crc32 as core::default::Default>::default
+  106: <giong_flate::checksum::Adler32 as core::default::Default>::default
+deflate.rs:
+  233: <giong_flate::deflate::Deflate as core::fmt::Debug>::fmt
+  281: <giong_flate::deflate::Deflate>::reset
+  299: <giong_flate::deflate::Deflate>::level
+  332: <giong_flate::deflate::Deflate>::slide
+error.rs:
+  43: <giong_flate::error::ErrorKind>::number
+  55: <giong_flate::error::ErrorKind>::summary
+  66: <giong_flate::error::ErrorKind>::fix
+  114: <giong_flate::error::Error>::kind
+  119: <giong_flate::error::Error>::code
+  124: <giong_flate::error::Error>::detail
+  130: <giong_flate::error::Error>::offset
+  136: <giong_flate::error::Error as core::fmt::Display>::fmt
+  153: <core::io::error::Error as core::convert::From<giong_flate::error::Error>>::from
+gzip.rs:
+  19: giong_flate::gzip::compress
+  76: <giong_flate::gzip::Encoder>::new
+  86: <giong_flate::gzip::Encoder>::reset
+  95: <giong_flate::gzip::Encoder>::compress
+  155: <giong_flate::gzip::Decoder as core::default::Default>::default
+  174: <giong_flate::gzip::Decoder>::reset
+  184: <giong_flate::gzip::Decoder>::members
+inflate.rs:
+  308: <giong_flate::inflate::Inflate as core::default::Default>::default
+  314: <giong_flate::inflate::Inflate as core::fmt::Debug>::fmt
+  371: <giong_flate::inflate::Inflate>::total_out
+zlib.rs:
+  15: giong_flate::zlib::compress
+  89: <giong_flate::zlib::Encoder>::new
+  98: <giong_flate::zlib::Encoder>::reset
+  106: <giong_flate::zlib::Encoder>::compress
+  146: <giong_flate::zlib::Decoder as core::default::Default>::default
+  163: <giong_flate::zlib::Decoder>::reset

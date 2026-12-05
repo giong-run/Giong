@@ -1,8 +1,9 @@
-date: 2026-12-03T22:40Z
-cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+date: 2026-12-05T06:24Z
+cpu: Intel(R) Xeon(R) Processor
 cores: 4
-kernel: 6.18.44-fc-v1157
-rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+avx-512: yes
+kernel: 6.18.44-fc-v1252
+rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
 valgrind: valgrind-3.22.0
 pinned to cpu: 2
-commit: v1.6.9-18-g94e4294f
+commit: 167650c (run on 3531502 with this commit's benchmark changes not yet committed)

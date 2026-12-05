@@ -1,0 +1,221 @@
+# giong-web: 3 targets: gzip request routes 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+req.rs                            307               113    63.19%          55                17    69.09%         296               104    64.86%           0                 0         -
+router.rs                         293                96    67.24%          36                14    61.11%         303                98    67.66%           0                 0         -
+route/model.rs                    225                 4    98.22%          24                 2    91.67%         168                 4    97.62%           0                 0         -
+middleware/request_id.rs           70                14    80.00%          10                 2    80.00%          65                15    76.92%           0                 0         -
+middleware/compression.rs         304                33    89.14%          36                 5    86.11%         237                28    88.19%           0                 0         -
+middleware/record.rs              562               562     0.00%          56                56     0.00%         451               451     0.00%           0                 0         -
+middleware/mod.rs                   5                 5     0.00%           1                 1     0.00%           3                 3     0.00%           0                 0         -
+middleware/logger.rs              111                24    78.38%          11                 3    72.73%          84                17    79.76%           0                 0         -
+middleware/timeout.rs              23                23     0.00%           3                 3     0.00%          25                25     0.00%           0                 0         -
+middleware/cors.rs                245                57    76.73%          27                 4    85.19%         208                59    71.63%           0                 0         -
+header.rs                          17                 0   100.00%           6                 0   100.00%          14                 0   100.00%           0                 0         -
+fuzzing.rs                        273                29    89.38%          43                10    76.74%         199                23    88.44%           0                 0         -
+log.rs                            280               214    23.57%          24                17    29.17%         236               189    19.92%           0                 0         -
+json.rs                            80                 8    90.00%          11                 0   100.00%          69                 4    94.20%           0                 0         -
+routes.rs                         121               101    16.53%          22                19    13.64%         119                87    26.89%           0                 0         -
+error.rs                          227               155    31.72%          31                20    35.48%         218               148    32.11%           0                 0         -
+route.rs                          392                40    89.80%          48                 0   100.00%         363                40    88.98%           0                 0         -
+de.rs                             167                43    74.25%          28                 7    75.00%         174                52    70.11%           0                 0         -
+next.rs                            98                25    74.49%          13                 3    76.92%          87                22    74.71%           0                 0         -
+percent.rs                         58                 0   100.00%          11                 0   100.00%          51                 0   100.00%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            3858              1546    59.93%         496               183    63.10%        3370              1369    59.38%           0                 0         -
+
+## Functions no target enters
+de.rs:
+  159: giong_web::de::borrow_bug
+  193: <giong_web::de::DeError as core::fmt::Display>::fmt
+  234: <giong_web::de::Query as serde_core::de::Deserializer>::deserialize_any::<_>
+  239: <giong_web::de::Query as serde_core::de::Deserializer>::deserialize_map::<_>
+  352: <giong_web::de::Part as serde_core::de::Deserializer>::deserialize_unit::<_>
+  356: <giong_web::de::Part as serde_core::de::Deserializer>::deserialize_newtype_struct::<_>
+  374: <giong_web::de::Part as serde_core::de::Deserializer>::deserialize_seq::<_>
+error.rs:
+  115: <giong_web::error::Error>::from_status::<_, _>
+  141: <giong_web::error::Error>::bad_request::<_, _>
+  150: <giong_web::error::Error>::unauthorized::<_, _>
+  158: <giong_web::error::Error>::forbidden::<_, _>
+  166: <giong_web::error::Error>::not_found::<_, _>
+  175: <giong_web::error::Error>::conflict::<&str, alloc::string::String>
+  184: <giong_web::error::Error>::unprocessable::<_, _>
+  194: <giong_web::error::Error>::internal::<alloc::string::String>
+  202: <giong_web::error::Error>::unavailable::<alloc::boxed::Box<dyn core::error::Error + core::marker::Sync + core::marker::Send>>
+  256: <giong_web::error::Error>::try_with_header::<_, _>
+  270: <giong_web::error::Error>::with_source::<alloc::string::String>
+  291: <giong_web::error::Error>::source
+  348: <giong_web::error::Error>::from_cause
+  379: <giong_web::error::Error as core::convert::From<_>>::from
+  394: giong_web::error::giong_code
+  415: giong_web::error::code_in_message
+  418: giong_web::error::code_in_message::{closure#0}
+  426: giong_web::error::is_unavailable
+  446: <giong_web::error::Error as core::fmt::Display>::fmt
+  456: <giong_web::error::Error as core::fmt::Debug>::fmt
+fuzzing.rs:
+  44: giong_web::fuzzing::run::clone
+  105: giong_web::fuzzing::app::me
+  109: giong_web::fuzzing::app::file
+  134: giong_web::fuzzing::app::conflict
+  274: giong_web::fuzzing::app::check::{closure#11}
+  302: giong_web::fuzzing::app::check_problem::{closure#0}
+  322: giong_web::fuzzing::app::check_problem::{closure#1}
+log.rs:
+  73: <giong_web::log::Sink as core::fmt::Debug>::fmt
+  110: <giong_web::log::Pending>::is_empty
+  147: <giong_web::log::Registered as core::ops::drop::Drop>::drop
+  160: giong_web::log::lock::<giong_web::log::Pending>
+  163: giong_web::log::lock::<giong_web::log::Pending>::{closure#0}
+  166: giong_web::log::writer
+  167: giong_web::log::writer::{closure#0}
+  184: giong_web::log::append
+  186: giong_web::log::append::{closure#0}
+  188: giong_web::log::append::{closure#0}::{closure#0}
+  233: giong_web::log::write_loop
+  247: giong_web::log::write_loop::{closure#0}
+  296: giong_web::log::write_loop::{closure#1}
+  307: giong_web::log::take_lines
+  315: giong_web::log::trim
+  346: giong_web::log::flush::{closure#1}
+  352: giong_web::log::unlogged_error
+middleware/compression.rs:
+  63: <giong_web::middleware::compression::Compression as core::default::Default>::default
+  86: <giong_web::middleware::compression::Compression>::level
+  106: <giong_web::middleware::compression::Compression>::max_size
+  167: giong_web::middleware::compression::accepts_gzip::{closure#0}::{closure#0}
+  170: giong_web::middleware::compression::accepts_gzip::{closure#1}
+middleware/cors.rs:
+  66: <giong_web::middleware::cors::Cors as core::default::Default>::default
+  126: <giong_web::middleware::cors::Cors>::allow_any_origin
+  204: <giong_web::middleware::cors::Cors>::max_age
+  319: giong_web::middleware::cors::any_with_credentials
+middleware/logger.rs:
+  96: <giong_web::middleware::logger::Logger as giong_web::next::Middleware>::call::{closure#0}::{closure#1}
+  98: <giong_web::middleware::logger::Logger as giong_web::next::Middleware>::call::{closure#0}::{closure#1}::{closure#0}
+  99: <giong_web::middleware::logger::Logger as giong_web::next::Middleware>::call::{closure#0}::{closure#1}::{closure#1}
+middleware/mod.rs:
+  55: giong_web::middleware::invalid_config
+middleware/record.rs:
+  138: <giong_web::middleware::record::Record>::new
+  156: <giong_web::middleware::record::Record>::max_body
+  169: <giong_web::middleware::record::Record>::redact_header
+  177: <giong_web::middleware::record::Record>::redact_field
+  186: <giong_web::middleware::record::Record>::keep_field
+  191: <giong_web::middleware::record::Record>::secret_field
+  195: <giong_web::middleware::record::Record>::secret_field::{closure#0}
+  201: <giong_web::middleware::record::Record>::secret_field::{closure#1}
+  207: <giong_web::middleware::record::Record>::redact_pairs
+  238: <giong_web::middleware::record::Record>::redact_json
+  277: <giong_web::middleware::record::Record>::redact_body
+  278: <giong_web::middleware::record::Record>::redact_body::{closure#0}
+  308: <giong_web::middleware::record::Record>::secret
+  309: <giong_web::middleware::record::Record>::secret::{closure#0}
+  310: <giong_web::middleware::record::Record>::secret::{closure#1}
+  319: <giong_web::middleware::record::Record>::redact_multipart
+  336: <giong_web::middleware::record::Record>::redact_multipart::{closure#0}
+  339: <giong_web::middleware::record::Record>::redact_multipart::{closure#1}
+  365: <giong_web::middleware::record::Record>::headers::<_>
+  386: <giong_web::middleware::record::Record>::body
+  411: <giong_web::middleware::record::Record as giong_web::next::Middleware<_>>::call
+  429: <giong_web::middleware::record::Record as giong_web::next::Middleware<_>>::call::{closure#0}::{closure#0}
+  440: <giong_web::middleware::record::Record as giong_web::next::Middleware<_>>::call::{closure#0}::{closure#1}
+  444: <giong_web::middleware::record::Record as giong_web::next::Middleware<_>>::call::{closure#0}::{closure#2}
+  445: <giong_web::middleware::record::Record as giong_web::next::Middleware<_>>::call::{closure#0}::{closure#3}
+  485: giong_web::middleware::record::with
+  499: giong_web::middleware::record::secret_name
+  520: giong_web::middleware::record::secret_name::{closure#0}
+  523: giong_web::middleware::record::secret_name::{closure#0}::{closure#0}
+  529: giong_web::middleware::record::boundary
+  533: giong_web::middleware::record::boundary::{closure#0}
+  535: giong_web::middleware::record::boundary::{closure#0}::{closure#0}
+  538: giong_web::middleware::record::boundary::{closure#0}::{closure#0}::{closure#0}
+  542: giong_web::middleware::record::boundary::{closure#1}
+  547: giong_web::middleware::record::part_name
+  548: giong_web::middleware::record::part_name::{closure#0}
+  554: giong_web::middleware::record::part_name::{closure#1}
+  556: giong_web::middleware::record::part_name::{closure#1}::{closure#0}
+  560: giong_web::middleware::record::part_name::{closure#1}::{closure#0}::{closure#0}
+  569: giong_web::middleware::record::part_is_json
+  570: giong_web::middleware::record::part_is_json::{closure#0}
+  571: giong_web::middleware::record::part_is_json::{closure#0}::{closure#0}
+  578: giong_web::middleware::record::percent_decode
+  591: giong_web::middleware::record::percent_decode::{closure#0}
+  592: giong_web::middleware::record::percent_decode::{closure#1}
+  611: giong_web::middleware::record::string_end
+  623: giong_web::middleware::record::skip_space
+  633: giong_web::middleware::record::value_end
+  671: giong_web::middleware::record::unescape
+  686: giong_web::middleware::record::unescape::{closure#0}
+  688: giong_web::middleware::record::unescape::{closure#1}
+  706: giong_web::middleware::record::text
+  709: giong_web::middleware::record::text::{closure#0}
+  714: giong_web::middleware::record::base64_into
+middleware/request_id.rs:
+  38: <giong_web::middleware::request_id::RequestId as core::default::Default>::default
+  60: <giong_web::middleware::request_id::RequestId>::header
+middleware/timeout.rs:
+  65: <giong_web::middleware::timeout::Timeout>::new
+  77: <giong_web::middleware::timeout::Timeout as giong_web::next::Middleware<_>>::call
+next.rs:
+  235: giong_web::next::panicked
+  243: giong_web::next::panicked::{closure#0}
+  252: <giong_web::next::Next<_> as core::fmt::Debug>::fmt
+req.rs:
+  108: <giong_web::req::Req<_>>::state
+  114: <giong_web::req::Req<_>>::state_rc
+  217: <giong_web::req::Req<_>>::param_raw
+  238: <giong_web::req::Req>::raw_param::{closure#2}
+  284: <giong_web::req::Req>::query_param::<i32>::{closure#1}::{closure#0}
+  337: <giong_web::req::Req<_>>::set_request_id
+  349: <giong_web::req::Req<_>>::set_extension::<_>
+  350: <giong_web::req::Req<_>>::set_extension::<_>::{closure#0}
+  358: <giong_web::req::Req<_>>::extension::<_>
+  359: <giong_web::req::Req<_>>::extension::<_>::{closure#0}
+  409: <giong_web::req::Req<_>>::http
+  414: <giong_web::req::Req<_>>::into_http
+  502: giong_web::req::names_a_device
+  506: giong_web::req::names_a_device::{closure#0}
+  525: giong_web::req::looks_short
+  529: giong_web::req::looks_short::{closure#0}
+  574: <giong_web::req::Req<_> as core::fmt::Debug>::fmt
+route/model.rs:
+  77: giong_web::route::model::check::{closure#0}
+  151: giong_web::route::model::check::{closure#10}
+router.rs:
+  127: <giong_web::router::Router<_> as core::default::Default>::default
+  170: <giong_web::router::Router<_>>::put::<_, _>
+  180: <giong_web::router::Router<_>>::patch::<_, _>
+  206: <giong_web::router::Router<_>>::route::<_, _>
+  327: <giong_web::router::Router<_>>::stream_bodies
+  445: giong_web::router::invalid_route
+  455: <giong_web::router::Router<_> as core::fmt::Debug>::fmt
+  459: <giong_web::router::Router<_> as core::fmt::Debug>::fmt::{closure#0}
+  583: <giong_web::router::App<_>>::routes
+  620: <giong_web::router::App<_>>::stream_limit
+  651: <giong_web::router::App<_> as giong_http::server::Handler>::call
+  655: <giong_web::router::App<_> as giong_http::server::Handler>::stream_body
+  669: <giong_web::router::App<_> as core::fmt::Debug>::fmt
+  670: <giong_web::router::App<_> as core::fmt::Debug>::fmt::{closure#0}
+routes.rs:
+  80: <giong_web::routes::RouteList>::new::{closure#0}::{closure#0}
+  93: <giong_web::routes::RouteList>::live
+  94: <giong_web::routes::RouteList>::live::{closure#0}
+  96: <giong_web::routes::RouteList>::live::{closure#0}::{closure#0}
+  97: <giong_web::routes::RouteList>::live::{closure#0}::{closure#1}
+  103: <giong_web::routes::RouteList>::iter
+  108: <giong_web::routes::RouteList>::len
+  113: <giong_web::routes::RouteList>::is_empty
+  125: <giong_web::routes::RouteList>::to_json
+  161: <giong_web::routes::RouteEntry>::method
+  167: <giong_web::routes::RouteEntry>::pattern
+  173: <giong_web::routes::RouteEntry>::params
+  179: <giong_web::routes::RouteEntry>::catch_all
+  186: <giong_web::routes::RouteEntry>::stream_limit
+  192: <giong_web::routes::RouteEntry>::middleware
+  197: <giong_web::routes::RouteEntry>::added_at
+  201: <giong_web::routes::RouteEntry>::write_json
+  229: <giong_web::routes::RouteList as core::fmt::Debug>::fmt
+  235: <giong_web::routes::RouteEntry as core::fmt::Debug>::fmt

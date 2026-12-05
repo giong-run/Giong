@@ -79,7 +79,10 @@ jobs:
       - run: cargo test -p giong --release --locked --no-fail-fast $SUITES
       # The handle count after each of five runtime lives, for the log.
       - run: cargo test -p giong --release --locked --test soak -- --nocapture the_descriptor_count
+      # About 4 minutes. A hang ends at its step's limit, not the job's, so
+      # that its log is kept: the test names the step it hangs in (#731).
       - run: cargo test -p giong --release --locked --test handles -- --nocapture
+        timeout-minutes: 12
       # Ctrl+Break sent to a child process in its own process group.
       - run: cargo test -p giong --release --locked --test console
       # The long wake-up race tests and the other ignored ones.

@@ -12,6 +12,8 @@ libfuzzer-sys = "0.4"
 giong-json = { path = "..", features = ["serde"] }
 # The parser giong-json replaces: both must judge every input alike.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# Typed values for the `typed` target.
+serde = { version = "1", features = ["derive"] }
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]
@@ -26,6 +28,13 @@ bench = false
 [[bin]]
 name = "serde"
 path = "fuzz_targets/serde.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "typed"
+path = "fuzz_targets/typed.rs"
 test = false
 doc = false
 bench = false

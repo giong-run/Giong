@@ -380,6 +380,12 @@ fn sealed_lines() -> Vec<LayerReport> {
     SEALED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// `true` once [`seal`] has run in this process.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn is_sealed() -> bool {
+    !SEALED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 /// Seals the current runtime's process: applies the sandbox's last layers
 /// to every thread at once, then proves them. Call it once start-up is done,
 /// when listeners are bound and the files and pools the service needs are

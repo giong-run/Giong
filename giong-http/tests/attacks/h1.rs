@@ -286,17 +286,13 @@ fn pipelined_requests_from_a_client_that_does_not_read() {
         .cycle()
         .take(one.len() * 500_000)
         .collect();
-    let mark = target.meter.start();
+    let mark = target.measure();
     s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
     let _ = s.write_all(&all);
     std::thread::sleep(Duration::from_millis(500));
     // About 1 KB of answer per 38-byte request: 500 MB if queued.
-    target
-        .meter
-        .heap_within(&mark, 2 * MIB, "unread pipelined requests");
-    target
-        .meter
-        .cpu_within(&mark, 2_000 * MS, "unread pipelined requests");
+    target.heap_within(&mark, 2 * MIB, "unread pipelined requests");
+    target.cpu_within(&mark, 2_000 * MS, "unread pipelined requests");
 }
 
 /// Heads made of many fields, or one huge one: refused with 431 at
@@ -311,11 +307,11 @@ fn header_floods() {
         head.push_str("a: b\r\n");
     }
     head.push_str("\r\n");
-    let mark = target.meter.start();
+    let mark = target.measure();
     let _ = s.write_all(head.as_bytes());
     let (got, _) = read_all(&mut s, Duration::from_secs(5));
     assert_eq!(statuses(&got).first(), Some(&431));
-    target.meter.heap_within(&mark, 512 * KIB, "header flood");
+    target.heap_within(&mark, 512 * KIB, "header flood");
 
     // 6,000 small fields within the limit: served, in linear time.
     let mut s = target.connect();
@@ -324,10 +320,10 @@ fn header_floods() {
         head.push_str(&format!("a{}: b\r\n", i % 10));
     }
     head.push_str("Connection: close\r\n\r\n");
-    let mark = target.meter.start();
+    let mark = target.measure();
     s.write_all(head.as_bytes()).unwrap();
     let (got, _) = read_all(&mut s, Duration::from_secs(5));
     assert_eq!(statuses(&got).first(), Some(&200));
-    target.meter.heap_within(&mark, 512 * KIB, "many fields");
-    target.meter.cpu_within(&mark, 50 * MS, "many fields");
+    target.heap_within(&mark, 512 * KIB, "many fields");
+    target.cpu_within(&mark, 50 * MS, "many fields");
 }

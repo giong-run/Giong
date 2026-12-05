@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::auth::{self, RsaPublicKey};
+use crate::auth;
 use crate::client::Client;
 use crate::config::Config;
 use crate::error::ErrorKind;
@@ -165,9 +165,7 @@ fn urls_and_key_files_never_panic() {
     for _ in 0..2_000 {
         let mut input = pem.to_vec();
         mutate(&mut rng, &mut input);
-        if RsaPublicKey::from_pem(&input).is_ok() {
-            let _ = auth::rsa_encrypt_password("secret", b"0123456789abcdefghij", &input);
-        }
+        crate::fuzzing::check_public_key(&input);
     }
 }
 

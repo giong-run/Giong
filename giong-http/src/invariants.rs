@@ -5,6 +5,43 @@
 use crate::chunked::{Decoder, Progress};
 use crate::parse::{find_head_end, header_lines, parse_head};
 
+/// A request head as giong-http reads it, for the differential target
+/// that holds it against httparse (`giong-http/fuzz`, `head_httparse`).
+#[derive(Debug)]
+pub struct HeadParts {
+    /// The method, as sent.
+    pub method: Vec<u8>,
+    /// The request target, as sent.
+    pub target: Vec<u8>,
+    /// The `x` of `HTTP/1.x`.
+    pub minor: u8,
+    /// Every header line's name and value, in order.
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The body length `Content-Length` gives, if the body is framed by it.
+    pub content_length: Option<u64>,
+    /// Whether the body is chunked.
+    pub chunked: bool,
+}
+
+/// The head that ends `input` at its first empty line: `None` when there
+/// is none, `Some(Err(status))` when giong-http refuses it.
+pub fn head_parts(input: &[u8]) -> Option<Result<HeadParts, u16>> {
+    let end = find_head_end(input, 0)?;
+    let head = &input[..end];
+    Some(parse_head(head).map(|p| {
+        HeadParts {
+            method: head[p.method.clone()].to_vec(),
+            target: head[p.target.clone()].to_vec(),
+            minor: p.minor,
+            headers: header_lines(&head[p.headers.clone()])
+                .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                .collect(),
+            content_length: p.content_length,
+            chunked: p.chunked,
+        }
+    }))
+}
+
 /// Checks the head parser on `input`. `from` picks an earlier offset to search
 /// from (taken modulo the possible range). Returns `true` if a complete head
 /// was found and accepted.
@@ -133,6 +170,30 @@ use crate::h2::hpack::{Decoder as HeaderDecoder, Encoder, Index, TABLE_SIZE};
 /// Checks HPACK decoding and encoding on `input` (see `h2::hpack::check`).
 pub fn check_hpack(input: &[u8]) -> bool {
     crate::h2::hpack::check(input)
+}
+
+/// Header fields, name and value, in order.
+pub type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Header blocks decoded one after another on one decoder whose table
+/// limit is `limit`, as on a connection, for the differential target that
+/// holds giong-http's HPACK against another decoder (`hpack_loona`): each
+/// block's fields, until the first block refused (`Err` with its reason;
+/// nothing after it is decoded, as the connection would end).
+pub fn hpack_blocks(limit: usize, blocks: &[&[u8]]) -> Vec<Result<Fields, &'static str>> {
+    let mut decoder = HeaderDecoder::new(limit);
+    let mut out = Vec::new();
+    for block in blocks {
+        let mut fields = Vec::new();
+        match decoder.decode(block, |n, v| fields.push((n.to_vec(), v.to_vec()))) {
+            Ok(()) => out.push(Ok(fields)),
+            Err(e) => {
+                out.push(Err(e.0));
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Checks Huffman coding on `input` (see `h2::hpack::check_huffman`).

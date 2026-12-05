@@ -228,6 +228,8 @@ when it is no longer raised.
 | [GIONG-E2011](E2011.md) | `KtlsKeyUpdate` | the kernel cannot change TLS keys |
 | [GIONG-E2012](E2012.md) | `TlsKeysExhausted` | TLS keys used up |
 | [GIONG-E2013](E2013.md) | `TlsConfig` | TLS setting not possible here |
+| [GIONG-E2014](E2014.md) | `TlsKeyVaultUnavailable` | the TLS key vault is not available |
+| [GIONG-E2015](E2015.md) | `TlsKeyVaultRefused` | TLS keys cannot go into the key vault |
 | [GIONG-E2030](E2030.md) | `KeyProcessStart` | the key process did not start |
 | [GIONG-E2031](E2031.md) | `KeyProcessLost` | the key process stopped answering |
 
@@ -379,6 +381,9 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5023](E5023.md) | `CompilerWarning` | the compiler has a warning |
 | [GIONG-E5024](E5024.md) | `ListensOnNetwork` | the service would listen on every network interface |
 | [GIONG-E5025](E5025.md) | `StoreUnusable` | the build store cannot share a build |
+| [GIONG-E5026](E5026.md) | `EffectsDrift` | the service had an effect its manifest does not allow |
+| [GIONG-E5027](E5027.md) | `EffectsUnused` | the learning run did not use a manifest rule |
+| [GIONG-E5028](E5028.md) | `EffectsFile` | a manifest or learned file cannot be read |
 | [GIONG-E5030](E5030.md) | `BadProjectName` | the project name is not valid |
 | [GIONG-E5031](E5031.md) | `TargetNotEmpty` | the directory for the new project is not empty |
 | [GIONG-E5032](E5032.md) | `BadTemplateChoice` | the template does not offer that choice |

@@ -2498,6 +2498,45 @@ The acceptor was made with `TlsAcceptor::from_rustls`, from a rustls configurati
 
 [All error codes](README.md)
 "#),
+    (2014, r#"# GIONG-E2014: the TLS key vault is not available
+
+Raised by giong-tls, by `TlsAcceptor::key_vault` and `TlsConnector::key_vault` with `KeyVault::Required`. In code: `giong::error::Code::TlsKeyVaultUnavailable`.
+
+## What happened
+
+The key vault was required, and this machine cannot lock keys behind a memory protection key. The vault's strong form needs memory protection keys (PKU): an x86-64 CPU from Intel Skylake-SP or AMD Zen 3 on, a Linux kernel that turns them on (`ospke` in `/proc/cpuinfo`), and a hypervisor that passes them through. arm64 servers have no equivalent exposed today, and Valgrind hides PKU from the programs it runs.
+
+## How to fix it
+
+- Use `KeyVault::Preferred`, which keeps keys in the vault with whatever the machine offers (`memfd_secret` and sealing without PKU) and never fails because of it.
+- Run on a machine with PKU: `grep -w ospke /proc/cpuinfo` prints it where it is on.
+
+[All error codes](README.md)
+"#),
+    (2015, r#"# GIONG-E2015: TLS keys cannot go into the key vault
+
+Raised by giong-tls, by `TlsAcceptor::accept` and `TlsConnector::connect` on an acceptor or connector set to `KeyVault::Required`. In code: `giong::error::Code::TlsKeyVaultRefused`.
+
+## What happened
+
+The handshake finished, but the connection's keys could not move into the key vault, so the connection was closed before any data. The message says which of these it was:
+
+- The connection uses TLS 1.2. giong-tls keeps its own records, and so the vault, for TLS 1.3 only; rustls keeps a TLS 1.2 connection's keys.
+- The cipher suite is a FIPS one, whose cryptography stays in the FIPS module.
+- The acceptor or connector was made with `from_rustls` from a configuration that does not set `enable_secret_extraction`, so rustls keeps the keys.
+- `GIONG_TLS_RECORDS=rustls` keeps every connection on rustls' own records.
+- The vault could not map memory for the keys.
+
+Connections the kernel takes (kernel TLS) are not refused: their keys are in the kernel.
+
+## How to fix it
+
+- Allow TLS 1.3 only, or make sure peers offer it.
+- Set `enable_secret_extraction = true` in a rustls configuration given to `from_rustls`.
+- Use `KeyVault::Preferred` to let such connections keep their keys on the heap instead of failing.
+
+[All error codes](README.md)
+"#),
     (2030, r#"# GIONG-E2030: the key process did not start
 
 Raised by giong-tls, `Certificates::from_pem_isolated`, `Certificates::add_pem_isolated` and `Certificates::replace_pem_isolated`. In code: `giong::error::Code::KeyProcessStart`.
@@ -2960,7 +2999,8 @@ The configuration or the connection URL is not valid. The message names the sett
 ## How to fix it
 
 - The URL form is `redis://user:password@host:port/database`, `rediss://...` for TLS, and `redis+unix:///path/to/redis.sock?db=N` for a Unix socket; percent-encode special characters in the password.
-- The parameters understood are `db`, `client-name`, `connect-timeout`, `response-timeout` and `cacert` (for `rediss://` only); any other parameter is refused rather than ignored.
+- The parameters understood are `db`, `client-name`, `connect-timeout`, `response-timeout`, `cacert` (for `rediss://` only) and `tls=disable`; any other parameter is refused rather than ignored.
+- A password is not sent in clear text to another machine: with a password, a `redis://` connection to anything but a loopback address or a Unix socket is refused when it opens. Use `rediss://` (TLS); on a network you trust, add `?tls=disable` to the URL, or `Config::tls(Tls::Disable)` in code.
 - A user name needs a password: Redis logs in an ACL user with both.
 - A client name cannot contain spaces (Redis refuses it).
 
@@ -4225,6 +4265,57 @@ Nothing is lost when a build is skipped: the project builds and runs as before, 
 - Put the store on the same drive as your projects: `GIONG_STORE_DIR=/path/on/that/drive/.giong-store`.
 - Make the store directory yours alone: `chmod go-w ~/.giong/store ~/.giong/store/objects`.
 - A build that was in use: run `giong cache share` again once it ends (`giong dev` does it after each build on its own).
+
+[All error codes](README.md)
+"#),
+    (5026, r#"# GIONG-E5026: the service had an effect its manifest does not allow
+
+Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output: `"code": "GIONG-E5026"`. An error: the command exits with 1.
+
+## What happened
+
+A run of the service (or of its tests) under `GIONG_EFFECTS_LEARN=<learned>` wrote each effect giong saw it have, as a manifest line: a directory it read or changed, a port it listened on, a host or address it connected to, a program it ran. One of those lines is allowed by no rule of the effect manifest the service gives `Builder::effects`.
+
+Once the service calls `giong::sandbox::seal()`, the kernel refuses what the manifest does not name (Landlock, for directories and TCP ports), so this effect would fail in production: the code has started to do something new, or the manifest has fallen behind it.
+
+The comparison follows the grant's own matching: a directory beneath a granted one with as much access, a name a `*.suffix` rule matches, any port for a `*` rule, an address inside a `connect_net` range.
+
+## How to fix it
+
+- If the service needs it, add the line the finding names to the manifest (or widen a rule: `files /srv/data read-write` covers what is beneath it).
+- If it should not happen, find the code that asked for it: the line names the path, address or program.
+- A learned file grows with each process that writes to it: remove it before the learning run, so that old effects do not come back.
+
+[All error codes](README.md)
+"#),
+    (5027, r#"# GIONG-E5027: the learning run did not use a manifest rule
+
+Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output: `"code": "GIONG-E5027"`. Information: the command does not fail for it.
+
+## What happened
+
+No effect in the learned file (written by a run under `GIONG_EFFECTS_LEARN`) needed this rule of the effect manifest. Each rule the manifest keeps is something the sealed service may still do, so a rule nothing uses widens what an attacker inside the process could reach.
+
+## How to fix it
+
+- Remove the rule if no path of the service needs it.
+- Keep it if the run did not reach the code that needs it (a test suite seldom covers every error path or every scheduled job); a fuller learning run then confirms it.
+
+[All error codes](README.md)
+"#),
+    (5028, r#"# GIONG-E5028: a manifest or learned file cannot be read
+
+Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output: `"code": "GIONG-E5028"`. The command could not do its job: it exits with 2.
+
+## What happened
+
+`giong sandbox check <manifest> <learned>` could not read one of its two files, or a line of one is not a rule. Both files hold one rule per line, in the words `Grant::rules` prints and `Grant::parse` reads; `#` starts a comment.
+
+## How to fix it
+
+- Check the paths: the first is the manifest the service gives `Builder::effects`, the second the file a run under `GIONG_EFFECTS_LEARN=<learned>` wrote (a run that had no effect writes no file).
+- Write each rule as one of: `connect host:port` (`*` for any port, `*.example.com` for every name under it), `connect_net 10.0.0.0/8 port 5432` (or `any port`), `unix /run/app.sock`, `listen 0.0.0.0:8080`, `files /srv/data read-only` (or `read-write`), `run /usr/bin/convert`.
+- A `secret` rule cannot be in a manifest, which holds no secret bytes: bind secrets with `GrantBuilder::secret` where the grant is built.
 
 [All error codes](README.md)
 "#),

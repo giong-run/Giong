@@ -87,13 +87,14 @@ applies.
 
 ## What does not move
 
-- **Key updates.** rustls gives the traffic secrets out only as keys and IVs, and the next
-  secret after a `KeyUpdate` is derived from the secret itself. A connection handed over
-  therefore cannot change keys: a `KeyUpdate` from the peer, or this side reaching the
-  suite's record limit (2^24.5 records with AES-GCM), ends it with an alert, and the client
-  connects again. Browsers do not send `KeyUpdate` on HTTP connections in practice. A fix:
-  capture the traffic secrets through rustls' `KeyLog` hook for connections that may be
-  handed over.
+- **Key updates, for some connections.** A server keeps its own TLS 1.3 key schedule when
+  giong-tls caught its traffic secrets during the handshake (through rustls' `KeyLog` hook,
+  in the configurations giong-tls makes), and the two secrets move with it: a handed-over
+  server follows `KeyUpdate`s as before. A server whose schedule rustls kept (a
+  configuration from `from_rustls`) moves without one, since rustls gives the secrets out
+  only as keys and IVs: a `KeyUpdate` from the peer, or this side reaching the suite's
+  record limit (2^24.5 records with AES-GCM), ends it with an alert, and the client
+  connects again.
 - **Session tickets.** giong-tls sets no ticketer, so rustls keeps resumption state in a
   256-entry in-memory cache; clients that reconnect after a deploy (for another reason)
   cannot resume with the new process. A shared ticket key in the hand-over would fix it.

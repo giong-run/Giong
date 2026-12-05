@@ -15,6 +15,14 @@ an optimised build; a debug build gets eight times the CPU bound, and the saniti
 (ThreadSanitizer, AddressSanitizer) none. Every line printed as `attack cost:` is a measurement
 (run with `--nocapture`).
 
+The HTTP/1.1 and HTTP/2 suites report one more number beside the heap: what the worker's driver
+moved from its receive pool to the heap because the server's reader fell behind (the `basic`
+io_uring tier, kernels without deferred task work, on a worker that was off the CPU; 5.5 MB of
+a SETTINGS flood once on a CI runner). That backlog is bounded per worker whatever the
+connections do, three pools' worth, and held by `readers_that_stop_reading_hold_a_bounded_amount_of_memory`
+in `tests/net.rs`; the HTTP suites allow it up to that bound and keep their own bound for the
+rest.
+
 The measured column is from one release run on a 4-vCPU virtual machine (Linux 6.18,
 Rust 1.100), 2026-12-04.
 
@@ -189,6 +197,29 @@ random (`sessions_with_a_hostile_server_end_every_request`,
 | Results, notices, errors and packets past their limits | memory DoS | all three | `a_result_over_the_limit_fails_and_the_connection_survives`, `large_notices_are_skipped_and_large_errors_fail_only_their_statement`, `long_messages_are_joined_or_thrown_away`, `a_reply_over_the_limit_is_thrown_away_and_the_next_one_read` |
 | Counts in headers that would size allocations (array counts, column counts, parameter descriptions) | the RUSTSEC-2026-0491 pattern | all three | Redis caps by the bytes left (`resp.rs`), MySQL `a_result_with_more_columns_than_mysql_allows_is_refused`; PostgreSQL's ParameterDescription now caps by its body too |
 | Nesting deeper than any reply | RESP3 recursion DoS | giong-redis | `what_is_not_resp_is_an_error` (`MAX_DEPTH`) |
+
+## Differential fuzzing
+
+Request smuggling, header confusion and misrouted packets come from two parsers that read the
+same bytes differently. Three fuzz targets hold Gióng's parsers against a widely deployed one
+and fail on the first input where Gióng takes something and reads it differently:
+
+| Target | Gióng's parser | Held against | What must agree when Gióng takes the input |
+|---|---|---|---|
+| `giong-http` `head_httparse` | HTTP/1.1 request head | httparse 1.10 | where the head ends, method, target, version, every field; framing as RFC 9112 section 6.3 gives it (chunked last, else one `Content-Length` value) |
+| `giong-http` `hpack_loona` | HPACK decoder, blocks in sequence on one table | loona-hpack 0.4 | every block's fields, in order, at table limits 0 to 4096 |
+| `giong-quic` `header_quinn` | native engine packet headers, coalesced | quinn-proto 0.11 (`PartialDecode`) | destination connection ID and packet length of each packet (QUIC v1 and short headers) |
+
+Gióng may refuse what the other parser takes: it is the stricter one on purpose (a table size
+update after a field, a long header without room for a header protection sample). First runs
+(2026-12-04, 5 minutes each, one core, 4-vCPU VM): 24.5 M request heads, 0.8 M sequences of
+header blocks and 18.5 M datagrams found no disagreement. The one stop on the way was in the
+target itself (`Content-Length: 5` and `Content-Length: 05` are one length, RFC 9110 section
+8.6).
+
+The h2 crate's HPACK decoder is private, so loona-hpack stands in. quinn-proto keeps its frame
+parser private as well; QUIC frames have their own round-trip target (`frame`), and transport
+parameters are held against quinn-proto in `params`.
 
 ## Not covered yet
 

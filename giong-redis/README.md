@@ -81,11 +81,13 @@ fn configs() -> Result<(), Error> {
 }
 ```
 
-A URL is `redis://user:password@host:port/database?param=value`, `rediss://` for TLS, and `redis+unix:///run/redis/redis.sock?db=2` (or `unix://`) for a Unix socket; in code, a host starting with `/` is a socket. `redis://:secret@host` gives a password alone, for `requirepass`. The parameters understood are `db`, `client-name`, `connect-timeout` and `response-timeout` (seconds, as `0.5`), and `cacert` (a PEM file of the authorities to trust, for `rediss://`). Any other parameter is an error, not silently ignored.
+A URL is `redis://user:password@host:port/database?param=value`, `rediss://` for TLS, and `redis+unix:///run/redis/redis.sock?db=2` (or `unix://`) for a Unix socket; in code, a host starting with `/` is a socket. `redis://:secret@host` gives a password alone, for `requirepass`. The parameters understood are `db`, `client-name`, `connect-timeout` and `response-timeout` (seconds, as `0.5`), `cacert` (a PEM file of the authorities to trust, for `rediss://`), and `tls=disable` (see below). Any other parameter is an error, not silently ignored.
 
 A connection logs in, names itself and selects its database once, when it opens (`HELLO 3 AUTH ... SETNAME ...`, then `SELECT`), in one round trip.
 
 **TLS** is used for `rediss://` and when `Config::tls` asks for it: the server's certificate is checked against the certificate authorities installed on the machine, or the ones given (`Tls::Verify(TlsConnector::with_root_pem(..)?)`), and against the host name. There is no setting that skips the check. `redis://` and Unix sockets do not use TLS.
+
+**A password is not sent in clear text to another machine.** With a password, a `redis://` connection to anything but a loopback address or a Unix socket fails as it opens ([E3201](../docs/errors/E3201.md)), since anyone on the path could read the `AUTH`. Use `rediss://`, or, on a network you trust, say so: `?tls=disable` in the URL, `Config::tls(Tls::Disable)` in code.
 
 ## Sharing a connection
 

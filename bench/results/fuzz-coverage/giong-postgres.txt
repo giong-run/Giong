@@ -1,0 +1,363 @@
+# giong-postgres: 4 targets: messages scram session url 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+connect.rs                        565               465    17.70%          62                42    32.26%         496               402    18.95%           0                 0         -
+pool.rs                           924               853     7.68%          98                94     4.08%         818               758     7.33%           0                 0         -
+auth.rs                           393               196    50.13%          43                22    48.84%         342               167    51.17%           0                 0         -
+text.rs                            37                10    72.97%           4                 1    75.00%          30                 8    73.33%           0                 0         -
+client.rs                        1226               563    54.08%         134                57    57.46%        1126               508    54.88%           0                 0         -
+fuzzing.rs                        313                11    96.49%          27                 1    96.30%         226                 7    96.90%           0                 0         -
+types.rs                          382               269    29.58%          56                35    37.50%         297               203    31.65%           0                 0         -
+protocol.rs                       485                89    81.65%          48                15    68.75%         354                65    81.64%           0                 0         -
+error.rs                          270               162    40.00%          40                25    37.50%         255               141    44.71%           0                 0         -
+store.rs                           10                 0   100.00%           3                 0   100.00%          10                 0   100.00%           0                 0         -
+row.rs                            163                72    55.83%          31                15    51.61%         152                61    59.87%           0                 0         -
+config.rs                         456               149    67.32%          67                27    59.70%         423               143    66.19%           0                 0         -
+client/copy.rs                    409               129    68.46%          53                18    66.04%         392               132    66.33%           0                 0         -
+secret.rs                          38                 3    92.11%          10                 1    90.00%          34                 3    91.18%           0                 0         -
+sql_hash.rs                        37                 0   100.00%           7                 0   100.00%          28                 0   100.00%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            5708              2971    47.95%         683               353    48.32%        4983              2598    47.86%           0                 0         -
+
+## Functions no target enters
+auth.rs:
+  49: <giong_postgres::auth::Scram>::new
+  53: <giong_postgres::auth::Scram>::new::{closure#0}
+  72: <giong_postgres::auth::Scram>::is_done
+  77: <giong_postgres::auth::Scram>::client_first
+  91: <giong_postgres::auth::Scram>::password
+  271: <giong_postgres::auth::KeyId as core::ops::drop::Drop>::drop
+  284: <giong_postgres::auth::KeyCache>::salted_password
+  289: <giong_postgres::auth::KeyCache>::salted_password::{closure#0}
+  300: <giong_postgres::auth::KeyCache>::salted_password::{closure#0}::{closure#0}
+  310: <giong_postgres::auth::KeyCache>::salted_password::{closure#0}::{closure#1}
+  330: <giong_postgres::auth::KeyCache>::salted_password::{closure#0}::{closure#2}
+  355: <giong_postgres::auth::Derive>::run
+  363: <giong_postgres::auth::Derive>::run::{closure#0}
+  378: <giong_postgres::auth::Derive as core::ops::drop::Drop>::drop
+  384: <giong_postgres::auth::Derive as core::ops::drop::Drop>::drop::{closure#0}
+  390: giong_postgres::auth::md5_password
+  404: giong_postgres::auth::hex
+  405: giong_postgres::auth::hex::{closure#0}
+  409: giong_postgres::auth::hex_into
+  419: giong_postgres::auth::md5
+  426: giong_postgres::auth::md5::{closure#0}
+  437: giong_postgres::auth::md5::{closure#1}
+client.rs:
+  86: giong_postgres::client::abandoned
+  237: giong_postgres::client::read_only_guard
+  244: giong_postgres::client::read_only_guard::{closure#0}
+  249: giong_postgres::client::read_only_guard::{closure#0}::{closure#0}
+  253: giong_postgres::client::read_only_guard::{closure#1}
+  322: <giong_postgres::client::Wakers>::register::{closure#0}
+  435: giong_postgres::client::abandon_tx
+  497: <giong_postgres::client::Client>::connect
+  584: <giong_postgres::client::Client>::query_shared
+  589: <giong_postgres::client::Client>::query_shared::{closure#0}
+  654: <giong_postgres::client::Client>::query_opt
+  674: giong_postgres::client::at_most_one_row
+  752: <giong_postgres::client::Client>::cancel_token
+  762: <giong_postgres::client::Client>::parameter
+  766: <giong_postgres::client::Client>::parameter::{closure#0}
+  767: <giong_postgres::client::Client>::parameter::{closure#1}
+  778: <giong_postgres::client::Client>::rest
+  790: <giong_postgres::client::Client>::waiting_for
+  794: <giong_postgres::client::Client>::waiting_for::{closure#0}
+  800: <giong_postgres::client::Client>::in_transaction
+  813: <giong_postgres::client::Client>::wake_when_idle
+  815: <giong_postgres::client::Client>::wake_when_idle::{closure#0}
+  821: <giong_postgres::client::Client>::requests
+  845: <giong_postgres::client::Client>::should_retire
+  976: <giong_postgres::client::Client>::send::{closure#0}::{closure#2}
+  1005: <giong_postgres::client::Client as core::fmt::Debug>::fmt
+  1077: <giong_postgres::client::Conn>::enqueue_batched::<<giong_postgres::client::Client>::send::{closure#0}::{closure#0}>
+  1086: <giong_postgres::client::Conn>::enqueue_batched::<<giong_postgres::client::Client>::send::{closure#0}::{closure#0}>::{closure#0}
+  1138: <giong_postgres::client::Conn>::queue_slot
+  1154: <giong_postgres::client::Conn>::finish_member
+  1355: <giong_postgres::client::Conn>::front::{closure#0}
+  1376: <giong_postgres::client::Conn>::handle::{closure#0}
+  1528: <giong_postgres::client::Conn>::db_error::{closure#0}
+  1546: <giong_postgres::client::Conn>::handle_batched
+  1658: <giong_postgres::client::Conn>::complete::{closure#0}
+  1760: <giong_postgres::client::Conn>::settle_cache::{closure#0}
+  1952: <giong_postgres::client::Transaction>::commit
+  1961: <giong_postgres::client::Transaction>::commit::{closure#0}::{closure#0}
+  1982: <giong_postgres::client::Transaction>::commit_after
+  1992: <giong_postgres::client::Transaction>::commit_after::{closure#0}::{closure#0}
+  1996: <giong_postgres::client::Transaction>::commit_after::{closure#0}::{closure#1}
+  2013: <giong_postgres::client::Transaction>::rollback
+  2043: <giong_postgres::client::Transaction as core::fmt::Debug>::fmt
+  2078: <giong_postgres::client::Lease>::start_cancel
+  2093: <giong_postgres::client::Lease>::finish_cancel
+  2097: <giong_postgres::client::Lease>::is_ended
+  2118: <giong_postgres::client::CancelToken>::cancel
+  2119: <giong_postgres::client::CancelToken>::cancel::{closure#0}::{closure#0}
+  2126: <giong_postgres::client::CancelToken>::cancel::{closure#0}::{closure#1}
+  2129: <giong_postgres::client::CancelToken>::cancel::{closure#0}::{closure#2}
+  2153: <giong_postgres::client::CancelToken as core::fmt::Debug>::fmt
+client/copy.rs:
+  91: giong_postgres::client::copy::not_started
+  263: <giong_postgres::client::Transaction>::copy_in
+  359: <giong_postgres::client::copy::CopyIn>::is_binary
+  364: <giong_postgres::client::copy::CopyIn>::columns
+  368: <giong_postgres::client::copy::CopyIn>::columns::{closure#0}
+  424: <giong_postgres::client::copy::CopyIn as core::fmt::Debug>::fmt
+  505: <giong_postgres::client::copy::CopyOut>::rows
+  511: <giong_postgres::client::copy::CopyOut>::is_binary
+  516: <giong_postgres::client::copy::CopyOut>::columns
+  520: <giong_postgres::client::copy::CopyOut>::columns::{closure#0}
+  543: <giong_postgres::client::copy::CopyOut as core::fmt::Debug>::fmt
+  562: <giong_postgres::client::Conn>::poll_idle::{closure#0}
+  683: <giong_postgres::client::Conn>::copy_wait_for_room
+  684: <giong_postgres::client::Conn>::copy_wait_for_room::{closure#0}::{closure#0}
+  695: <giong_postgres::client::Conn>::copy_has_room
+  700: <giong_postgres::client::Conn>::copy_has_room::{closure#0}
+config.rs:
+  84: <giong_postgres::config::Password>::new
+  92: <giong_postgres::config::Password as core::ops::deref::Deref>::deref
+  152: <giong_postgres::config::Config as core::default::Default>::default
+  167: <giong_postgres::config::Config>::describe
+  223: <giong_postgres::config::Config>::port
+  229: <giong_postgres::config::Config>::user
+  238: <giong_postgres::config::Config>::password
+  260: <giong_postgres::config::Config>::database
+  267: <giong_postgres::config::Config>::application_name
+  274: <giong_postgres::config::Config>::param
+  281: <giong_postgres::config::Config>::tls
+  300: <giong_postgres::config::Config>::require_auth
+  307: <giong_postgres::config::Config>::connect_timeout
+  330: <giong_postgres::config::Config>::statement_timeout::<_>
+  421: <giong_postgres::config::Config>::batch_reads
+  460: <giong_postgres::config::Config>::target
+  468: <giong_postgres::config::Config>::socket_path
+  474: <giong_postgres::config::Config>::without_password
+  486: <giong_postgres::config::Config>::is_local
+  491: <giong_postgres::config::Config>::is_local::{closure#0}
+  495: <giong_postgres::config::Config>::is_local::{closure#0}::{closure#0}
+  503: <giong_postgres::config::Config>::tls_connector
+  511: <giong_postgres::config::Config>::tls_connector::{closure#0}
+  552: <giong_postgres::config::Config as core::str::traits::FromStr>::from_str
+  732: giong_postgres::config::parse::{closure#9}::{closure#0}
+  748: giong_postgres::config::parse::{closure#9}::{closure#2}
+connect.rs:
+  47: <giong_postgres::connect::Chunk as core::ops::deref::Deref>::deref
+  57: <giong_postgres::connect::Stream>::recv
+  61: <giong_postgres::connect::Stream>::recv::{closure#0}::{closure#0}
+  112: <giong_postgres::connect::Stream>::idle
+  131: <giong_postgres::connect::Tail as giong::buf::IoBuf>::as_ptr
+  259: giong_postgres::connect::connect_error::<_>
+  268: giong_postgres::connect::open
+  272: giong_postgres::connect::open::{closure#0}::{closure#0}
+  285: giong_postgres::connect::open::{closure#0}::{closure#1}
+  286: giong_postgres::connect::open::{closure#0}::{closure#2}
+  293: giong_postgres::connect::open::{closure#0}::{closure#3}
+  294: giong_postgres::connect::open::{closure#0}::{closure#4}
+  335: giong_postgres::connect::open::{closure#0}::{closure#5}
+  346: giong_postgres::connect::tune
+  359: giong_postgres::connect::next_message
+  375: giong_postgres::connect::next_message::{closure#0}::{closure#0}
+  385: giong_postgres::connect::send
+  387: giong_postgres::connect::send::{closure#0}::{closure#0}
+  393: giong_postgres::connect::startup_error
+  432: giong_postgres::connect::check_auth
+  435: giong_postgres::connect::check_auth::{closure#0}
+  456: giong_postgres::connect::statement_timeout_ms
+  513: giong_postgres::connect::startup
+  514: giong_postgres::connect::startup::{closure#0}::{closure#0}
+  543: giong_postgres::connect::startup::{closure#0}::{closure#1}
+  552: giong_postgres::connect::startup::{closure#0}::{closure#1}::{closure#0}
+  619: giong_postgres::connect::startup::{closure#0}::{closure#2}
+  634: giong_postgres::connect::startup::{closure#0}::{closure#3}
+  670: giong_postgres::connect::startup::{closure#0}::{closure#4}
+  673: giong_postgres::connect::startup::{closure#0}::{closure#5}
+  715: giong_postgres::connect::connect
+  717: giong_postgres::connect::connect::{closure#0}::{closure#0}
+  732: giong_postgres::connect::cancel
+  733: giong_postgres::connect::cancel::{closure#0}::{closure#0}
+  749: giong_postgres::connect::cancel::{closure#0}::{closure#1}
+error.rs:
+  93: <giong_postgres::error::ErrorKind>::giong_code
+  124: <giong_postgres::error::Error>::with_sqlstate::<&str>
+  154: <giong_postgres::error::Error>::with_db::<&str>
+  204: <giong_postgres::error::Error>::context::{closure#0}
+  209: <giong_postgres::error::Error>::kind
+  216: <giong_postgres::error::Error>::giong_code
+  254: <giong_postgres::error::Error>::is_transient
+  282: <giong_postgres::error::Error>::what
+  299: <giong_postgres::error::Error as core::fmt::Display>::fmt
+  308: <giong_postgres::error::Error as core::fmt::Debug>::fmt
+  317: <giong_postgres::error::Error as core::error::Error>::source
+  320: <giong_postgres::error::Error as core::error::Error>::source::{closure#0}
+  326: <core::io::error::Error as core::convert::From<giong_postgres::error::Error>>::from
+  409: <giong_postgres::error::DbError>::severity
+  420: <giong_postgres::error::DbError>::message
+  425: <giong_postgres::error::DbError>::detail
+  430: <giong_postgres::error::DbError>::hint
+  435: <giong_postgres::error::DbError>::position
+  440: <giong_postgres::error::DbError>::where_
+  445: <giong_postgres::error::DbError>::schema
+  450: <giong_postgres::error::DbError>::table
+  455: <giong_postgres::error::DbError>::column
+  460: <giong_postgres::error::DbError>::constraint
+  468: <giong_postgres::error::DbError>::routine
+  474: <giong_postgres::error::DbError as core::fmt::Display>::fmt
+fuzzing.rs:
+  281: giong_postgres::fuzzing::session_with::{closure#0}::{closure#1}
+pool.rs:
+  127: <giong_postgres::pool::Inner as core::ops::drop::Drop>::drop
+  149: <giong_postgres::pool::Observed as giong::observe::Source>::kind
+  153: <giong_postgres::pool::Observed as giong::observe::Source>::name
+  157: <giong_postgres::pool::Observed as giong::observe::Source>::stats
+  159: <giong_postgres::pool::Observed as giong::observe::Source>::stats::{closure#0}
+  175: giong_postgres::pool::stats_of
+  180: giong_postgres::pool::stats_of::{closure#0}
+  243: <giong_postgres::pool::Member>::is_free
+  248: <giong_postgres::pool::Member>::is_retiring
+  257: giong_postgres::pool::connect_backoff
+  273: <giong_postgres::pool::State>::room
+  279: <giong_postgres::pool::State>::wake_all
+  286: <giong_postgres::pool::State>::wake_gets
+  292: <giong_postgres::pool::State>::wake_one_shared
+  300: <giong_postgres::pool::State>::rest
+  313: <giong_postgres::pool::State>::sweep
+  316: <giong_postgres::pool::State>::sweep::{closure#0}
+  337: <giong_postgres::pool::State>::rebalance
+  343: <giong_postgres::pool::State>::rebalance::{closure#0}
+  349: <giong_postgres::pool::State>::rebalance::{closure#1}
+  350: <giong_postgres::pool::State>::rebalance::{closure#2}
+  356: <giong_postgres::pool::State>::rebalance::{closure#3}
+  367: <giong_postgres::pool::State>::remove_ticket
+  368: <giong_postgres::pool::State>::remove_ticket::{closure#0}
+  418: <giong_postgres::pool::Connecting as core::ops::drop::Drop>::drop
+  437: <giong_postgres::pool::Waiting as core::ops::drop::Drop>::drop
+  455: <giong_postgres::pool::Ticket as core::ops::drop::Drop>::drop
+  488: <giong_postgres::pool::Pool>::new
+  514: <giong_postgres::pool::Pool>::settings
+  516: <giong_postgres::pool::Pool>::settings::{closure#0}
+  531: <giong_postgres::pool::Pool>::wait_timeout
+  545: <giong_postgres::pool::Pool>::idle_timeout
+  560: <giong_postgres::pool::Pool>::max_lifetime
+  573: <giong_postgres::pool::Pool>::query
+  603: <giong_postgres::pool::Pool>::query_one
+  615: <giong_postgres::pool::Pool>::query_opt
+  627: <giong_postgres::pool::Pool>::execute
+  646: <giong_postgres::pool::Pool>::batch_execute
+  695: <giong_postgres::pool::Pool>::get
+  702: <giong_postgres::pool::Pool>::get::{closure#0}::{closure#0}
+  704: <giong_postgres::pool::Pool>::get::{closure#0}::{closure#0}::{closure#0}
+  713: <giong_postgres::pool::Pool>::get::{closure#0}::{closure#0}::{closure#1}
+  719: <giong_postgres::pool::Pool>::get::{closure#0}::{closure#0}::{closure#2}
+  772: <giong_postgres::pool::Pool>::stats
+  778: <giong_postgres::pool::Pool>::expiry
+  790: <giong_postgres::pool::Pool>::expiry::{closure#0}
+  801: <giong_postgres::pool::Pool>::shared
+  804: <giong_postgres::pool::Pool>::shared::{closure#0}::{closure#0}
+  810: <giong_postgres::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#0}
+  821: <giong_postgres::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#1}
+  822: <giong_postgres::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#2}
+  823: <giong_postgres::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#3}
+  837: <giong_postgres::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#4}
+  838: <giong_postgres::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#5}
+  879: <giong_postgres::pool::Pool>::flush_wakes
+  887: <giong_postgres::pool::Pool>::start_reaper
+  901: <giong_postgres::pool::Pool>::acquire::<_, _>
+  905: <giong_postgres::pool::Pool>::acquire::<_, _>::{closure#0}
+  984: <giong_postgres::pool::Pool>::acquire::<_, _>::{closure#0}::{closure#0}
+  1035: giong_postgres::pool::reap
+  1038: giong_postgres::pool::reap::{closure#0}::{closure#0}
+  1082: <giong_postgres::pool::Lent as core::ops::deref::Deref>::deref
+  1088: <giong_postgres::pool::Lent as core::ops::drop::Drop>::drop
+  1099: <giong_postgres::pool::Lent as core::ops::drop::Drop>::drop::{closure#0}
+  1117: giong_postgres::pool::is_select
+  1120: giong_postgres::pool::is_select::{closure#0}
+  1121: giong_postgres::pool::is_select::{closure#1}
+  1125: giong_postgres::pool::is_select::{closure#2}
+  1133: giong_postgres::pool::refuse_on_shared
+  1142: giong_postgres::pool::refuse_on_shared::{closure#0}
+  1143: giong_postgres::pool::refuse_on_shared::{closure#1}
+  1284: <giong_postgres::pool::Lead>::words
+  1312: <giong_postgres::pool::Words>::get
+  1341: <giong_postgres::pool::Words>::settled
+  1429: <giong_postgres::pool::Statements>::next::{closure#0}
+  1451: giong_postgres::pool::skip_quoted
+  1470: giong_postgres::pool::dollar_tag
+  1472: giong_postgres::pool::dollar_tag::{closure#0}
+  1482: <giong_postgres::pool::Pool as core::fmt::Debug>::fmt
+  1507: <giong_postgres::pool::PooledClient>::transaction
+  1515: <giong_postgres::pool::PooledClient as core::ops::deref::Deref>::deref
+  1521: <giong_postgres::pool::PooledClient as core::ops::deref::DerefMut>::deref_mut
+  1527: <giong_postgres::pool::PooledClient as core::ops::drop::Drop>::drop
+  1568: <giong_postgres::pool::PooledClient as core::fmt::Debug>::fmt
+protocol.rs:
+  30: giong_postgres::protocol::framed::<giong_postgres::protocol::copy_fail::{closure#0}>::{closure#0}
+  52: giong_postgres::protocol::startup
+  57: giong_postgres::protocol::startup::{closure#0}
+  67: giong_postgres::protocol::ssl_request
+  72: giong_postgres::protocol::cancel_request
+  80: giong_postgres::protocol::password
+  81: giong_postgres::protocol::password::{closure#0}
+  84: giong_postgres::protocol::sasl_initial_response
+  89: giong_postgres::protocol::sasl_initial_response::{closure#0}
+  129: giong_postgres::protocol::close_statement
+  130: giong_postgres::protocol::close_statement::{closure#0}
+  145: giong_postgres::protocol::copy_fail
+  147: giong_postgres::protocol::copy_fail::{closure#0}
+  208: giong_postgres::protocol::bind::<giong_postgres::client::read_only_guard::{closure#0}::{closure#0}, core::array::iter::IntoIter<bool, 0: usize>>::{closure#0}
+  220: giong_postgres::protocol::bind::<giong_postgres::client::read_only_guard::{closure#0}::{closure#0}, core::array::iter::IntoIter<bool, 0: usize>>::{closure#1}
+row.rs:
+  94: <giong_postgres::row::RowsBuilder>::push::{closure#0}
+  99: <giong_postgres::row::RowsBuilder>::push::{closure#1}
+  180: <usize as giong_postgres::row::RowIndex>::describe
+  186: <&str as giong_postgres::row::RowIndex>::position
+  187: <&str as giong_postgres::row::RowIndex>::position::{closure#0}
+  190: <&str as giong_postgres::row::RowIndex>::describe
+  220: <giong_postgres::row::Row>::get::<core::option::Option<i32>, usize>::{closure#0}
+  221: <giong_postgres::row::Row>::get::<core::option::Option<i32>, usize>::{closure#0}::{closure#0}
+  246: <giong_postgres::row::Row>::is_null::<_>
+  247: <giong_postgres::row::Row>::is_null::<_>::{closure#0}
+  251: <giong_postgres::row::Row>::columns
+  256: <giong_postgres::row::Row>::len
+  261: <giong_postgres::row::Row>::is_empty
+  270: <giong_postgres::row::Ignored as giong_postgres::types::FromSql>::from_sql
+  276: <giong_postgres::row::Row as core::fmt::Debug>::fmt
+secret.rs:
+  102: <giong_postgres::secret::Wiped<_> as core::fmt::Debug>::fmt
+text.rs:
+  38: giong_postgres::text::a::{closure#0}
+types.rs:
+  98: <giong_postgres::types::Type>::oid
+  195: giong_postgres::types::put_int::{closure#0}
+  203: giong_postgres::types::put_int::{closure#1}
+  207: giong_postgres::types::put_int::{closure#2}
+  212: giong_postgres::types::put_int::{closure#3}
+  239: <f64 as giong_postgres::types::ToSql>::to_sql
+  260: <f32 as giong_postgres::types::ToSql>::to_sql
+  273: giong_postgres::types::put_float_text
+  286: <bool as giong_postgres::types::ToSql>::to_sql
+  313: <alloc::string::String as giong_postgres::types::ToSql>::to_sql
+  319: <[u8] as giong_postgres::types::ToSql>::to_sql
+  329: <alloc::vec::Vec<u8> as giong_postgres::types::ToSql>::to_sql
+  335: <[u8; _] as giong_postgres::types::ToSql>::to_sql
+  344: <std::time::SystemTime as giong_postgres::types::ToSql>::to_sql
+  358: <std::time::SystemTime as giong_postgres::types::ToSql>::to_sql::{closure#0}
+  361: <std::time::SystemTime as giong_postgres::types::ToSql>::to_sql::{closure#1}
+  362: <std::time::SystemTime as giong_postgres::types::ToSql>::to_sql::{closure#2}
+  369: <core::option::Option<_> as giong_postgres::types::ToSql>::to_sql
+  384: <alloc::boxed::Box<_> as giong_postgres::types::ToSql>::to_sql
+  437: <_ as giong_postgres::types::FromSql>::from_null
+  470: giong_postgres::types::fixed::<8: usize>::{closure#0}
+  484: giong_postgres::types::get_int::{closure#0}
+  487: giong_postgres::types::get_int::{closure#2}
+  497: <i64 as giong_postgres::types::FromSql>::from_sql::{closure#1}
+  510: <f64 as giong_postgres::types::FromSql>::from_sql
+  524: <f32 as giong_postgres::types::FromSql>::from_sql
+  538: <bool as giong_postgres::types::FromSql>::from_sql
+  552: <&str as giong_postgres::types::FromSql>::from_sql::{closure#0}
+  557: <alloc::string::String as giong_postgres::types::FromSql>::from_sql
+  566: <&[u8] as giong_postgres::types::FromSql>::from_sql
+  575: <alloc::vec::Vec<u8> as giong_postgres::types::FromSql>::from_sql
+  581: <std::time::SystemTime as giong_postgres::types::FromSql>::from_sql
+  594: <std::time::SystemTime as giong_postgres::types::FromSql>::from_sql::{closure#0}
+  600: <std::time::SystemTime as giong_postgres::types::FromSql>::from_sql::{closure#1}
+  609: <core::option::Option<i32> as giong_postgres::types::FromSql>::from_null

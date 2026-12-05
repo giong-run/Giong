@@ -39,3 +39,4 @@ bench/go-http/bench-go-http
 
 # Corpora that cargo fuzz grows locally; inputs worth keeping go in fuzz/seeds/.
 **/fuzz/corpus/
+**/fuzz/coverage/

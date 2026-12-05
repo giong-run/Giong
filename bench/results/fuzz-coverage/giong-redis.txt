@@ -1,0 +1,353 @@
+# giong-redis: 3 targets: connection replies url 
+
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+commands.rs                       100               100     0.00%          28                28     0.00%          98                98     0.00%           0                 0         -
+value.rs                          420               420     0.00%          61                61     0.00%         339               339     0.00%           0                 0         -
+connect.rs                        298               298     0.00%          32                32     0.00%         278               278     0.00%           0                 0         -
+pool.rs                           516               516     0.00%          65                65     0.00%         474               474     0.00%           0                 0         -
+client.rs                         832               425    48.92%          80                56    30.00%         758               409    46.04%           0                 0         -
+fuzzing.rs                        145                 3    97.93%          12                 0   100.00%         109                 1    99.08%           0                 0         -
+error.rs                          144                74    48.61%          27                13    51.85%         142                70    50.70%           0                 0         -
+config.rs                         348               100    71.26%          50                18    64.00%         316                79    75.00%           0                 0         -
+secret.rs                          38                14    63.16%          10                 4    60.00%          34                12    64.71%           0                 0         -
+cmd.rs                            208               208     0.00%          33                33     0.00%         206               206     0.00%           0                 0         -
+resp.rs                           484                80    83.47%          45                16    64.44%         369                63    82.93%           0                 0         -
+pubsub.rs                         208               208     0.00%          32                32     0.00%         204               204     0.00%           0                 0         -
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                            3741              2446    34.62%         475               358    24.63%        3327              2233    32.88%           0                 0         -
+
+## Functions no target enters
+client.rs:
+  206: <giong_redis::client::Client>::connect
+  211: <giong_redis::client::Client>::start
+  257: <giong_redis::client::Client>::query::<_>::{closure#0}
+  261: <giong_redis::client::Client>::query::<_>::{closure#0}::{closure#0}
+  268: <giong_redis::client::Client>::query_raw::<_>
+  272: <giong_redis::client::Client>::query_raw::<_>::{closure#0}
+  275: <giong_redis::client::Client>::query_raw::<_>::{closure#0}::{closure#0}
+  306: <giong_redis::client::Client>::query_blocking::<_>::{closure#0}
+  310: <giong_redis::client::Client>::query_blocking::<_>::{closure#0}::{closure#0}
+  335: <giong_redis::client::Client>::pipeline::<_>::{closure#0}
+  348: <giong_redis::client::Client>::pipeline::<_>::{closure#0}::{closure#0}
+  391: <giong_redis::client::Client>::watch::<_>::{closure#0}
+  407: <giong_redis::client::Client>::watch::<_>::{closure#0}::{closure#0}
+  413: <giong_redis::client::Client>::server_version
+  418: <giong_redis::client::Client>::server_name
+  423: <giong_redis::client::Client>::connection_id
+  429: <giong_redis::client::Client>::is_closed
+  435: <giong_redis::client::Client>::rest
+  440: <giong_redis::client::Client>::in_flight
+  447: <giong_redis::client::Client>::is_blocked
+  448: <giong_redis::client::Client>::is_blocked::{closure#0}
+  453: <giong_redis::client::Client>::is_stale
+  458: <giong_redis::client::Client>::head_since
+  466: <giong_redis::client::Client as core::ops::drop::Drop>::drop
+  476: <giong_redis::client::Client as core::fmt::Debug>::fmt
+  490: <giong_redis::client::Conn>::send::<_>
+  496: <giong_redis::client::Conn>::send::<_>::{closure#0}
+  519: <giong_redis::client::Conn>::wait_for_room
+  520: <giong_redis::client::Conn>::wait_for_room::{closure#0}::{closure#0}
+  530: <giong_redis::client::Conn>::wait_for_room::{closure#0}::{closure#1}
+  604: <giong_redis::client::Conn>::fail
+  672: <giong_redis::client::Conn>::watch_deadlines
+  718: <giong_redis::client::Conn>::process::{closure#0}
+  843: giong_redis::client::outcome::{closure#0}
+  866: giong_redis::client::read_loop
+  874: giong_redis::client::read_loop::{closure#0}::{closure#0}
+  908: giong_redis::client::write_loop
+  911: giong_redis::client::write_loop::{closure#0}::{closure#0}
+  953: giong_redis::client::write_loop::{closure#0}::{closure#1}
+  980: <giong_redis::client::Watch>::query::<_>::{closure#0}
+  991: <giong_redis::client::Watch>::exec::<_>::{closure#0}
+  998: <giong_redis::client::Watch>::exec::<_>::{closure#0}::{closure#0}
+  1010: <giong_redis::client::Watch as core::ops::drop::Drop>::drop
+  1017: <giong_redis::client::Watch as core::ops::drop::Drop>::drop::{closure#0}
+  1023: <giong_redis::client::Watch as core::fmt::Debug>::fmt
+  1307: <giong_redis::client::noop_waker::Noop as alloc::task::Wake>::wake
+cmd.rs:
+  36: <giong_redis::cmd::Name>::new
+  50: <giong_redis::cmd::Name>::as_str
+  62: <giong_redis::cmd::Name as core::fmt::Debug>::fmt
+  68: giong_redis::cmd::bulk
+  84: giong_redis::cmd::encode_raw
+  99: giong_redis::cmd::cmd
+  104: <giong_redis::cmd::Cmd>::new
+  117: <giong_redis::cmd::Cmd>::with_capacity
+  128: <giong_redis::cmd::Cmd>::wipe
+  133: <giong_redis::cmd::Cmd>::capacity
+  138: <giong_redis::cmd::Cmd>::encoded_len
+  144: <giong_redis::cmd::Cmd>::arg::<u32>
+  151: <giong_redis::cmd::Cmd>::args::<_>
+  163: <giong_redis::cmd::Cmd>::push
+  169: <giong_redis::cmd::Cmd>::name
+  174: <giong_redis::cmd::Cmd>::encode
+  183: <giong_redis::cmd::Cmd>::rest
+  186: <giong_redis::cmd::Cmd>::rest::{closure#0}
+  190: <giong_redis::cmd::Cmd>::rest::{closure#0}::{closure#0}
+  203: <giong_redis::cmd::Cmd>::is_blocking
+  210: <giong_redis::cmd::Cmd>::is_blocking::{closure#0}
+  211: <giong_redis::cmd::Cmd>::is_blocking::{closure#1}
+  220: <giong_redis::cmd::Cmd>::check
+  254: <giong_redis::cmd::Cmd>::check::{closure#0}
+  303: <giong_redis::cmd::Pipeline>::new
+  310: <giong_redis::cmd::Pipeline>::add
+  323: <giong_redis::cmd::Pipeline>::atomic
+  329: <giong_redis::cmd::Pipeline>::len
+  334: <giong_redis::cmd::Pipeline>::is_empty
+  338: <giong_redis::cmd::Pipeline>::is_atomic
+  343: <giong_redis::cmd::Pipeline>::check
+  345: <giong_redis::cmd::Pipeline>::check::{closure#0}
+  362: <giong_redis::cmd::Pipeline>::encode
+commands.rs:
+  23: <giong_redis::pool::Pool>::get::<_, _>
+  26: <giong_redis::pool::Pool>::get::<_, _>::{closure#0}
+  34: <giong_redis::pool::Pool>::set::<_, _>
+  38: <giong_redis::pool::Pool>::set::<_, _>::{closure#0}
+  46: <giong_redis::pool::Pool>::set_ex::<_, _>
+  51: <giong_redis::pool::Pool>::set_ex::<_, _>::{closure#0}
+  61: <giong_redis::pool::Pool>::set_nx::<_, _>
+  65: <giong_redis::pool::Pool>::set_nx::<_, _>::{closure#0}
+  74: <giong_redis::pool::Pool>::del::<_>::{closure#0}
+  81: <giong_redis::pool::Pool>::exists::<_>::{closure#0}
+  90: <giong_redis::pool::Pool>::expire::<_>
+  94: <giong_redis::pool::Pool>::expire::<_>::{closure#0}
+  104: <giong_redis::pool::Pool>::incr::<_>::{closure#0}
+  113: <giong_redis::pool::Pool>::mget::<_, _>
+  116: <giong_redis::pool::Pool>::mget::<_, _>::{closure#0}
+  124: <giong_redis::pool::Pool>::hget::<_, _, _>
+  128: <giong_redis::pool::Pool>::hget::<_, _, _>::{closure#0}
+  136: <giong_redis::pool::Pool>::hset::<_, _, _>
+  141: <giong_redis::pool::Pool>::hset::<_, _, _>::{closure#0}
+  149: <giong_redis::pool::Pool>::hgetall::<_, _>
+  152: <giong_redis::pool::Pool>::hgetall::<_, _>::{closure#0}
+  161: <giong_redis::pool::Pool>::publish::<_, _>
+  165: <giong_redis::pool::Pool>::publish::<_, _>::{closure#0}
+  172: <giong_redis::pool::Pool>::ping
+config.rs:
+  55: <giong_redis::config::Password as core::ops::deref::Deref>::deref
+  110: <giong_redis::config::Config as core::default::Default>::default
+  125: <giong_redis::config::Config>::describe
+  157: <giong_redis::config::Config>::host
+  163: <giong_redis::config::Config>::host::{closure#0}
+  171: <giong_redis::config::Config>::port
+  178: <giong_redis::config::Config>::user
+  188: <giong_redis::config::Config>::password
+  207: <giong_redis::config::Config>::database
+  213: <giong_redis::config::Config>::client_name
+  220: <giong_redis::config::Config>::tls
+  227: <giong_redis::config::Config>::connect_timeout
+  285: <giong_redis::config::Config>::target
+  294: <giong_redis::config::Config>::tls_connector
+  307: <giong_redis::config::Config>::system_tls::{closure#1}
+  337: <giong_redis::config::Config as core::str::traits::FromStr>::from_str
+  545: giong_redis::config::parse::{closure#9}
+connect.rs:
+  54: <giong_redis::connect::Chunk as core::ops::deref::Deref>::deref
+  64: <giong_redis::connect::Stream>::recv
+  68: <giong_redis::connect::Stream>::recv::{closure#0}::{closure#0}
+  81: <giong_redis::connect::Stream>::read_into
+  100: <giong_redis::connect::Stream>::write_all
+  112: <giong_redis::connect::Stream>::shutdown
+  125: <giong_redis::connect::Stream>::idle
+  150: giong_redis::connect::connect_error::<_>
+  160: giong_redis::connect::tune
+  175: giong_redis::connect::connect
+  190: giong_redis::connect::open
+  193: giong_redis::connect::open::{closure#0}::{closure#0}
+  206: giong_redis::connect::open::{closure#0}::{closure#1}
+  207: giong_redis::connect::open::{closure#0}::{closure#2}
+  211: giong_redis::connect::open::{closure#0}::{closure#3}
+  231: giong_redis::connect::hello
+  234: giong_redis::connect::hello::{closure#0}
+  262: giong_redis::connect::hello::{closure#1}
+  309: giong_redis::connect::handshake
+  326: giong_redis::connect::handshake::{closure#0}::{closure#0}
+  375: giong_redis::connect::read
+  397: giong_redis::connect::read::{closure#0}::{closure#0}
+  413: giong_redis::connect::hello_error
+  455: giong_redis::connect::server_info
+  458: giong_redis::connect::server_info::{closure#0}
+error.rs:
+  107: <giong_redis::error::Error>::io::<alloc::string::String>
+  128: <giong_redis::error::Error>::conversion::<alloc::string::String>
+  136: <giong_redis::error::Error>::command::<alloc::string::String>
+  150: <giong_redis::error::Error>::closed::<alloc::string::String>
+  170: <giong_redis::error::Error>::server
+  176: <giong_redis::error::Error>::server_code
+  177: <giong_redis::error::Error>::server_code::{closure#0}
+  189: <giong_redis::error::Error>::is_transient
+  231: <giong_redis::error::Error as core::fmt::Debug>::fmt
+  240: <giong_redis::error::Error as core::error::Error>::source
+  243: <giong_redis::error::Error as core::error::Error>::source::{closure#0}
+  249: <core::io::error::Error as core::convert::From<giong_redis::error::Error>>::from
+  293: <giong_redis::error::ServerError>::message
+pool.rs:
+  92: <giong_redis::pool::Inner as core::ops::drop::Drop>::drop
+  114: <giong_redis::pool::Observed as giong::observe::Source>::kind
+  118: <giong_redis::pool::Observed as giong::observe::Source>::name
+  122: <giong_redis::pool::Observed as giong::observe::Source>::stats
+  124: <giong_redis::pool::Observed as giong::observe::Source>::stats::{closure#0}
+  140: giong_redis::pool::stats_of
+  145: giong_redis::pool::stats_of::{closure#0}
+  210: <giong_redis::pool::Member>::is_free
+  245: giong_redis::pool::connect_backoff
+  261: <giong_redis::pool::State>::room
+  267: <giong_redis::pool::State>::untaken
+  268: <giong_redis::pool::State>::untaken::{closure#0}
+  273: <giong_redis::pool::State>::rest
+  288: <giong_redis::pool::State>::sweep
+  291: <giong_redis::pool::State>::sweep::{closure#0}
+  319: <giong_redis::pool::State>::balance
+  326: <giong_redis::pool::State>::balance::{closure#0}
+  343: <giong_redis::pool::State>::take_idle
+  344: <giong_redis::pool::State>::take_idle::{closure#0}
+  366: <giong_redis::pool::Ticket as core::ops::drop::Drop>::drop
+  370: <giong_redis::pool::Ticket as core::ops::drop::Drop>::drop::{closure#0}
+  389: <giong_redis::pool::Connecting as core::ops::drop::Drop>::drop
+  399: <giong_redis::pool::Waiting as core::ops::drop::Drop>::drop
+  421: <giong_redis::pool::Pool>::new
+  456: <giong_redis::pool::Pool>::wait_timeout
+  469: <giong_redis::pool::Pool>::idle_timeout
+  484: <giong_redis::pool::Pool>::max_lifetime
+  489: <giong_redis::pool::Pool>::settings
+  491: <giong_redis::pool::Pool>::settings::{closure#0}
+  497: <giong_redis::pool::Pool>::query::<_>::{closure#0}
+  504: <giong_redis::pool::Pool>::query_raw::<_>
+  508: <giong_redis::pool::Pool>::query_raw::<_>::{closure#0}
+  515: <giong_redis::pool::Pool>::pipeline::<_>::{closure#0}
+  538: <giong_redis::pool::Pool>::take
+  544: <giong_redis::pool::Pool>::take::{closure#0}::{closure#0}
+  581: <giong_redis::pool::Pool>::stats
+  587: <giong_redis::pool::Pool>::expiry
+  599: <giong_redis::pool::Pool>::expiry::{closure#0}
+  603: <giong_redis::pool::Pool>::start_reaper
+  622: <giong_redis::pool::Pool>::shared
+  624: <giong_redis::pool::Pool>::shared::{closure#0}::{closure#0}
+  628: <giong_redis::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#0}
+  634: <giong_redis::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#1}
+  640: <giong_redis::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#2}
+  660: <giong_redis::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#3}
+  661: <giong_redis::pool::Pool>::shared::{closure#0}::{closure#0}::{closure#4}
+  695: <giong_redis::pool::Pool>::notify
+  704: <giong_redis::pool::Pool>::acquire::<_, _>
+  707: <giong_redis::pool::Pool>::acquire::<_, _>::{closure#0}
+  774: <giong_redis::pool::Pool>::acquire::<_, _>::{closure#0}::{closure#0}
+  818: giong_redis::pool::reap
+  821: giong_redis::pool::reap::{closure#0}::{closure#0}
+  859: <giong_redis::pool::Pool as core::fmt::Debug>::fmt
+  879: <giong_redis::pool::Lent as core::ops::deref::Deref>::deref
+  885: <giong_redis::pool::Lent as core::ops::drop::Drop>::drop
+  903: <giong_redis::pool::PooledClient as core::ops::deref::Deref>::deref
+  909: <giong_redis::pool::PooledClient as core::ops::deref::DerefMut>::deref_mut
+  915: <giong_redis::pool::PooledClient as core::ops::drop::Drop>::drop
+  944: <giong_redis::pool::PooledClient as core::fmt::Debug>::fmt
+pubsub.rs:
+  56: <giong_redis::pubsub::Message>::channel
+  62: <giong_redis::pubsub::Message>::pattern
+  67: <giong_redis::pubsub::Message>::payload
+  72: <giong_redis::pubsub::Message>::payload_str
+  73: <giong_redis::pubsub::Message>::payload_str::{closure#0}
+  83: <giong_redis::pubsub::Message>::into_payload
+  98: <giong_redis::pubsub::PubSub>::connect
+  111: <giong_redis::pubsub::PubSub>::connection_id
+  123: <giong_redis::pubsub::PubSub>::subscribe::<_>::{closure#0}
+  131: <giong_redis::pubsub::PubSub>::psubscribe::<_>::{closure#0}
+  139: <giong_redis::pubsub::PubSub>::unsubscribe::<_>::{closure#0}
+  147: <giong_redis::pubsub::PubSub>::punsubscribe::<_>::{closure#0}
+  156: <giong_redis::pubsub::PubSub>::next_message
+  169: <giong_redis::pubsub::PubSub>::call
+  193: <giong_redis::pubsub::PubSub>::call::{closure#0}::{closure#0}
+  214: <giong_redis::pubsub::PubSub>::check_open
+  224: <giong_redis::pubsub::PubSub>::read_confirmation
+  245: <giong_redis::pubsub::PubSub>::read_one
+  263: <giong_redis::pubsub::PubSub>::read_one::{closure#0}
+  296: <giong_redis::pubsub::PubSub>::receive
+  323: giong_redis::pubsub::bytes
+  333: giong_redis::pubsub::message
+  344: <giong_redis::pubsub::PubSub as core::ops::drop::Drop>::drop
+  350: <giong_redis::pubsub::PubSub as core::fmt::Debug>::fmt
+resp.rs:
+  70: <giong_redis::resp::Tail as giong::buf::IoBuf>::as_ptr
+  73: <giong_redis::resp::Tail as giong::buf::IoBuf>::len
+  82: <giong_redis::resp::Tail as giong::buf::IoBufMut>::as_mut_ptr
+  86: <giong_redis::resp::Tail as giong::buf::IoBufMut>::capacity
+  89: <giong_redis::resp::Tail as giong::buf::IoBufMut>::set_init
+  168: <giong_redis::resp::ReadBuf as core::default::Default>::default
+  185: <giong_redis::resp::ReadBuf>::lend
+  199: <giong_redis::resp::ReadBuf>::filled
+  321: <giong_redis::resp::ReadBuf>::next::{closure#1}
+  499: giong_redis::resp::line::{closure#0}
+  514: giong_redis::resp::parse::{closure#0}
+  546: giong_redis::resp::parse::{closure#4}
+  550: giong_redis::resp::parse::{closure#5}
+  553: giong_redis::resp::parse::{closure#6}
+  573: giong_redis::resp::parse::{closure#7}
+  577: giong_redis::resp::parse::{closure#8}
+secret.rs:
+  41: <[_] as giong_redis::secret::Wipe>::wipe
+  48: <[_; _] as giong_redis::secret::Wipe>::wipe
+  83: <giong_redis::secret::Wiped<_> as core::ops::deref::Deref>::deref
+  102: <giong_redis::secret::Wiped<_> as core::fmt::Debug>::fmt
+value.rs:
+  63: <giong_redis::value::Value>::is_nil
+  69: <giong_redis::value::Value>::as_bytes
+  80: <giong_redis::value::Value>::as_str
+  81: <giong_redis::value::Value>::as_str::{closure#0}
+  85: <giong_redis::value::Value>::as_int
+  93: <giong_redis::value::Value>::describe
+  116: giong_redis::value::mismatch
+  131: giong_redis::value::nil
+  156: <_ as giong_redis::value::FromValue>::from_byte_vec
+  162: <giong_redis::value::Value as giong_redis::value::FromValue>::from_value
+  169: <() as giong_redis::value::FromValue>::from_value
+  180: <bool as giong_redis::value::FromValue>::from_value
+  193: giong_redis::value::integer::<u64>
+  201: giong_redis::value::integer::<u64>::{closure#0}
+  205: giong_redis::value::integer::<u64>::{closure#1}
+  213: <u32 as giong_redis::value::FromValue>::from_value
+  222: <u8 as giong_redis::value::FromValue>::from_value
+  226: <u8 as giong_redis::value::FromValue>::from_byte_vec
+  232: <i128 as giong_redis::value::FromValue>::from_value
+  237: <i128 as giong_redis::value::FromValue>::from_value::{closure#0}
+  240: <i128 as giong_redis::value::FromValue>::from_value::{closure#1}
+  241: <i128 as giong_redis::value::FromValue>::from_value::{closure#2}
+  251: <f64 as giong_redis::value::FromValue>::from_value
+  255: <f64 as giong_redis::value::FromValue>::from_value::{closure#0}
+  260: <f64 as giong_redis::value::FromValue>::from_value::{closure#1}
+  266: <f32 as giong_redis::value::FromValue>::from_value
+  267: <f32 as giong_redis::value::FromValue>::from_value::{closure#0}
+  274: <alloc::string::String as giong_redis::value::FromValue>::from_value
+  276: <alloc::string::String as giong_redis::value::FromValue>::from_value::{closure#0}
+  293: <core::option::Option<_> as giong_redis::value::FromValue>::from_value
+  303: giong_redis::value::elements
+  308: giong_redis::value::elements::{closure#0}
+  319: <alloc::vec::Vec<_> as giong_redis::value::FromValue>::from_value
+  345: giong_redis::value::pairs
+  372: <std::collections::hash::map::HashMap<_, _, _> as giong_redis::value::FromValue>::from_value
+  375: <std::collections::hash::map::HashMap<_, _, _> as giong_redis::value::FromValue>::from_value::{closure#0}
+  382: <alloc::collections::btree::map::BTreeMap<_, _> as giong_redis::value::FromValue>::from_value
+  385: <alloc::collections::btree::map::BTreeMap<_, _> as giong_redis::value::FromValue>::from_value::{closure#0}
+  396: <std::collections::hash::set::HashSet<_, _> as giong_redis::value::FromValue>::from_value
+  406: <alloc::collections::btree::set::BTreeSet<_> as giong_redis::value::FromValue>::from_value
+  419: <(_, _, _, _, _, _) as giong_redis::value::FromValue>::from_value
+  492: <giong_redis::value::ArgWriter>::write
+  513: <giong_redis::value::ArgWriter>::len
+  514: <giong_redis::value::ArgWriter>::len::{closure#0}
+  518: <giong_redis::value::ArgWriter>::is_empty
+  524: <giong_redis::value::ArgWriter>::finish
+  551: <giong_redis::value::ArgWriter as core::fmt::Write>::write_str
+  558: giong_redis::value::write_bulk::<u32>
+  570: <&str as giong_redis::value::ToArg>::write_arg
+  576: <str as giong_redis::value::ToArg>::write_arg
+  582: <alloc::string::String as giong_redis::value::ToArg>::write_arg
+  588: <[u8] as giong_redis::value::ToArg>::write_arg
+  594: <alloc::vec::Vec<u8> as giong_redis::value::ToArg>::write_arg
+  600: <[u8; _] as giong_redis::value::ToArg>::write_arg
+  608: <u64 as giong_redis::value::ToArg>::write_arg
+  618: <isize as giong_redis::value::ToArg>::write_arg
+  625: <usize as giong_redis::value::ToArg>::write_arg
+  632: giong_redis::value::decimal
+  658: giong_redis::value::decimal_u64
+  674: <f64 as giong_redis::value::ToArg>::write_arg
+  685: <f32 as giong_redis::value::ToArg>::write_arg

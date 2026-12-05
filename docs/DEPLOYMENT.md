@@ -154,8 +154,8 @@ memory per worker  ≈  max_buffered_request_bytes
   ([GIONG-E1120](errors/E1120.md)). Bodies read as a stream (`Handler::stream_body`) hold
   one piece at a time and are not counted.
 - An idle connection costs about 1.2 KiB over HTTP/1.1 (190 bytes once parked, see
-  `Server::park_idle_after`), 2.5 KiB over HTTP/2, 5.0 KiB over HTTPS (1.9 KiB once parked)
-  and 6.2 KiB over HTTP/2 with TLS in the process, and the kernel about 4 KiB more per socket (charged to the
+  `Server::park_idle_after`), 2.5 KiB over HTTP/2, 5.0 KiB over HTTPS (1.2 KiB once parked)
+  and 5.5 KiB over HTTP/2 with TLS in the process, and the kernel about 4 KiB more per socket (charged to the
   container's memory under cgroup v2). `max_connections` (10,000 per `serve` call by
   default) bounds the count.
 
