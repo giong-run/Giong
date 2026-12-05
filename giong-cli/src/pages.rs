@@ -4268,6 +4268,57 @@ Nothing is lost when a build is skipped: the project builds and runs as before, 
 
 [All error codes](README.md)
 "#),
+    (5026, r#"# GIONG-E5026: the service had an effect its manifest does not allow
+
+Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output: `"code": "GIONG-E5026"`. An error: the command exits with 1.
+
+## What happened
+
+A run of the service (or of its tests) under `GIONG_EFFECTS_LEARN=<learned>` wrote each effect giong saw it have, as a manifest line: a directory it read or changed, a port it listened on, a host or address it connected to, a program it ran. One of those lines is allowed by no rule of the effect manifest the service gives `Builder::effects`.
+
+Once the service calls `giong::sandbox::seal()`, the kernel refuses what the manifest does not name (Landlock, for directories and TCP ports), so this effect would fail in production: the code has started to do something new, or the manifest has fallen behind it.
+
+The comparison follows the grant's own matching: a directory beneath a granted one with as much access, a name a `*.suffix` rule matches, any port for a `*` rule, an address inside a `connect_net` range.
+
+## How to fix it
+
+- If the service needs it, add the line the finding names to the manifest (or widen a rule: `files /srv/data read-write` covers what is beneath it).
+- If it should not happen, find the code that asked for it: the line names the path, address or program.
+- A learned file grows with each process that writes to it: remove it before the learning run, so that old effects do not come back.
+
+[All error codes](README.md)
+"#),
+    (5027, r#"# GIONG-E5027: the learning run did not use a manifest rule
+
+Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output: `"code": "GIONG-E5027"`. Information: the command does not fail for it.
+
+## What happened
+
+No effect in the learned file (written by a run under `GIONG_EFFECTS_LEARN`) needed this rule of the effect manifest. Each rule the manifest keeps is something the sealed service may still do, so a rule nothing uses widens what an attacker inside the process could reach.
+
+## How to fix it
+
+- Remove the rule if no path of the service needs it.
+- Keep it if the run did not reach the code that needs it (a test suite seldom covers every error path or every scheduled job); a fuller learning run then confirms it.
+
+[All error codes](README.md)
+"#),
+    (5028, r#"# GIONG-E5028: a manifest or learned file cannot be read
+
+Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output: `"code": "GIONG-E5028"`. The command could not do its job: it exits with 2.
+
+## What happened
+
+`giong sandbox check <manifest> <learned>` could not read one of its two files, or a line of one is not a rule. Both files hold one rule per line, in the words `Grant::rules` prints and `Grant::parse` reads; `#` starts a comment.
+
+## How to fix it
+
+- Check the paths: the first is the manifest the service gives `Builder::effects`, the second the file a run under `GIONG_EFFECTS_LEARN=<learned>` wrote (a run that had no effect writes no file).
+- Write each rule as one of: `connect host:port` (`*` for any port, `*.example.com` for every name under it), `connect_net 10.0.0.0/8 port 5432` (or `any port`), `unix /run/app.sock`, `listen 0.0.0.0:8080`, `files /srv/data read-only` (or `read-write`), `run /usr/bin/convert`.
+- A `secret` rule cannot be in a manifest, which holds no secret bytes: bind secrets with `GrantBuilder::secret` where the grant is built.
+
+[All error codes](README.md)
+"#),
     (5030, r#"# GIONG-E5030: the project name is not valid
 
 Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code": "GIONG-E5030"`.

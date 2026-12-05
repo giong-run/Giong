@@ -105,6 +105,10 @@ pub const POLICIES: &[Policy] = &[
     read_only("explain", "explains a GIONG code"),
     read_only("routes", "lists the service's routes"),
     read_only("top", "shows a running service's load"),
+    read_only(
+        "sandbox",
+        "checks the effects a learning run had against the effect manifest",
+    ),
     Policy {
         name: "dev",
         reads: "status (what giong dev serves, its last build) and logs (the service's output)",

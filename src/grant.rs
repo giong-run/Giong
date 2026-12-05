@@ -179,6 +179,9 @@ impl std::hash::Hasher for IpHasher {
 struct Rules {
     label: Arc<str>,
     audit: bool,
+    /// The grant of a learning run (`GIONG_EFFECTS_LEARN`): in audit mode,
+    /// and what it lets through is recorded as manifest lines.
+    learn: bool,
     hosts: Vec<HostRule>,
     nets: Vec<NetRule>,
     unix: Vec<PathBuf>,
@@ -211,6 +214,7 @@ impl Grant {
         GrantBuilder {
             label: label.into(),
             audit: false,
+            learn: false,
             rules: Vec::new(),
         }
     }
@@ -218,6 +222,15 @@ impl Grant {
     /// The label given to [`builder`](Self::builder).
     pub fn label(&self) -> &str {
         &self.rules.label
+    }
+
+    /// The grant every task of a learning run runs under: no rules, in
+    /// audit mode, and recording what it lets through (see
+    /// `sandbox::effects`).
+    pub(crate) fn learner() -> Grant {
+        let mut b = Grant::builder("learn").audit();
+        b.learn = true;
+        b.build().expect("a grant without rules builds")
     }
 
     /// `true` for a grant built with [`GrantBuilder::audit`].
@@ -306,6 +319,114 @@ impl Grant {
         }
         out
     }
+
+    /// Reads an effect manifest: one rule per line, in the words
+    /// [`rules`](Self::rules) prints them (`connect api.example.com:443`,
+    /// `connect_net 10.0.0.0/8 port 5432`, `connect_net fd00::/8 any port`,
+    /// `unix /run/app.sock`, `listen 0.0.0.0:8080`,
+    /// `files /srv/data read-write`, `run /usr/bin/convert`). `#` starts a
+    /// comment; blank lines are skipped. The grant is labelled `"manifest"`.
+    ///
+    /// For [`Builder::effects`](crate::Builder::effects), and for the lines a
+    /// learning run writes (`GIONG_EFFECTS_LEARN`). A `secret` line is
+    /// refused, as a manifest does not hold a secret's bytes: build such a
+    /// grant with [`GrantBuilder::secret`]. Fails with
+    /// [`GIONG-E0004`](Code::InvalidConfig) naming the first line that is not
+    /// valid, as [`GrantBuilder::build`] does (a directory must exist).
+    ///
+    /// ```no_run
+    /// use giong::grant::Grant;
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let manifest = Grant::parse(
+    ///     "# the API service\n\
+    ///      files /srv/data read-write\n\
+    ///      listen 0.0.0.0:8080\n\
+    ///      connect db.internal:5432\n",
+    /// )?;
+    /// assert_eq!(manifest.rules().len(), 3);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn parse(text: &str) -> io::Result<Grant> {
+        let mut b = Grant::builder("manifest");
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            b.rules.push(parse_line(line).map_err(|why| {
+                raise(
+                    Code::InvalidConfig,
+                    format!(
+                        "line {} of the effect manifest, {line:?}, is not a rule: {why}",
+                        i + 1
+                    ),
+                    "write one rule per line, as Grant::rules prints them: connect host:port, \
+                     connect_net 10.0.0.0/8 port 5432 (or any port), unix /path, listen \
+                     0.0.0.0:8080, files /dir read-only (or read-write), run /path/to/program",
+                )
+            })?);
+        }
+        b.build()
+    }
+}
+
+/// One line of a manifest (comment and blank lines already removed) as the
+/// builder rule it names. The targets themselves are checked by `build`.
+fn parse_line(line: &str) -> Result<Pending, &'static str> {
+    let (word, rest) = line
+        .split_once(char::is_whitespace)
+        .map_or((line, ""), |(w, r)| (w, r.trim()));
+    let one = |rest: &str| {
+        if rest.is_empty() {
+            Err("the rule needs what it allows after its first word")
+        } else if rest.split_whitespace().nth(1).is_some() {
+            Err("the rule takes one target, with no spaces")
+        } else {
+            Ok(rest.to_string())
+        }
+    };
+    Ok(match word {
+        "connect" => Pending::Connect(one(rest)?),
+        "listen" => Pending::Listen(one(rest)?),
+        "unix" if !rest.is_empty() => Pending::Unix(PathBuf::from(rest)),
+        "run" if !rest.is_empty() => Pending::Run(OsString::from(rest)),
+        "files" => {
+            let (dir, access) = rest
+                .rsplit_once(char::is_whitespace)
+                .ok_or("write files /dir read-only, or files /dir read-write")?;
+            let access = match access {
+                "read-only" => Access::ReadOnly,
+                "read-write" => Access::ReadWrite,
+                _ => return Err("the access is read-only or read-write"),
+            };
+            Pending::Files(PathBuf::from(dir.trim_end()), access)
+        }
+        "connect_net" => {
+            let mut words = rest.split_whitespace();
+            let cidr = words
+                .next()
+                .ok_or("write connect_net 10.0.0.0/8 port 5432")?;
+            let port = match (words.next(), words.next(), words.next()) {
+                (Some("port"), Some(p), None) => Some(
+                    p.parse::<u16>()
+                        .map_err(|_| "the port is a number from 0 to 65535")?,
+                ),
+                (Some("any"), Some("port"), None) => None,
+                _ => return Err("the range is followed by port N, or by any port"),
+            };
+            Pending::ConnectNet(cidr.to_string(), port)
+        }
+        "secret" => {
+            return Err(
+                "a manifest does not hold a secret's bytes: add the secret where the \
+                        grant is built, with GrantBuilder::secret",
+            )
+        }
+        "unix" | "run" => return Err("the rule needs a path after its first word"),
+        _ => return Err("the first word is connect, connect_net, unix, listen, files or run"),
+    })
 }
 
 /// What the kernel layers of [`sandbox::seal`](crate::sandbox::seal) can
@@ -435,6 +556,7 @@ enum Pending {
 pub struct GrantBuilder {
     label: String,
     audit: bool,
+    learn: bool,
     rules: Vec<Pending>,
 }
 
@@ -512,6 +634,7 @@ impl GrantBuilder {
         let mut r = Rules {
             label: Arc::from(self.label),
             audit: self.audit,
+            learn: self.learn,
             hosts: Vec::new(),
             nets: Vec::new(),
             unix: Vec::new(),
@@ -985,6 +1108,14 @@ pub(crate) struct Node {
 }
 
 impl Node {
+    /// `grant` alone, whatever is in force now.
+    pub(crate) fn push_root(grant: Grant) -> Arc<Node> {
+        Arc::new(Node {
+            grant,
+            parent: None,
+        })
+    }
+
     /// `grant` on top of the chain in force now.
     pub(crate) fn push(grant: Grant) -> Arc<Node> {
         Arc::new(Node {
@@ -1075,6 +1206,26 @@ impl<F: Future> Future for Suspended<F> {
         let _out = suspend();
         // SAFETY: the field is structurally pinned and never moved.
         unsafe { self.map_unchecked_mut(|s| &mut s.0) }.poll(cx)
+    }
+}
+
+/// A future polled with `node` in force, when there is one: a runtime's
+/// main future in a learning run.
+pub(crate) struct InForce<F> {
+    pub(crate) node: Option<Arc<Node>>,
+    pub(crate) fut: F,
+}
+
+impl<F: Future> Future for InForce<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `fut` is structurally pinned and never moved; `node` is
+        // not pinned and only read.
+        let this = unsafe { self.get_unchecked_mut() };
+        let _in = this.node.as_ref().map(enter);
+        // SAFETY: as above.
+        unsafe { Pin::new_unchecked(&mut this.fut) }.poll(cx)
     }
 }
 
@@ -1207,6 +1358,11 @@ fn decide(chain: &Node, effect: &Effect<'_>, allowed: impl Fn(&Rules) -> bool) -
 #[cold]
 #[inline(never)]
 fn refused(grant: &Grant, effect: &Effect<'_>) -> io::Result<()> {
+    if grant.rules.learn {
+        grant.rules.audited.fetch_add(1, Ordering::Relaxed);
+        crate::sandbox::effects::learned(effect);
+        return Ok(());
+    }
     let target = effect.target();
     if grant.rules.audit {
         grant.rules.audited.fetch_add(1, Ordering::Relaxed);
@@ -1448,6 +1604,9 @@ pub(crate) fn admit_resolved(
         let mut node = Some(chain);
         while let Some(n) = node {
             let r = &n.grant.rules;
+            if r.learn {
+                crate::sandbox::effects::learned_resolution(&ips);
+            }
             // The host rules the name matches, found once for all its
             // addresses (up to 16 remembered; more is not a real grant).
             let mut matched = [0u32; 16];
@@ -1534,6 +1693,8 @@ pub(crate) struct NameTicket {
     depth: u32,
     /// A grant in force has secrets (see [`has_secrets`]).
     pub(crate) secrets: bool,
+    /// The chain holds the grant of a learning run.
+    learn: bool,
 }
 
 /// Checks a connect to `host` (a name, not an address) and `port` against
@@ -1550,6 +1711,7 @@ pub(crate) fn check_name(host: &str, port: u16) -> io::Result<Option<NameTicket>
             open: 0,
             depth: 0,
             secrets: false,
+            learn: false,
         };
         let mut node = Some(chain);
         while let Some(n) = node {
@@ -1578,6 +1740,7 @@ pub(crate) fn check_name(host: &str, port: u16) -> io::Result<Option<NameTicket>
                 t.open |= 1 << t.depth;
             }
             t.secrets |= !r.secrets.is_empty();
+            t.learn |= r.learn;
             t.depth += 1;
             node = n.parent.as_deref();
         }
@@ -1593,6 +1756,9 @@ impl NameTicket {
     /// name or has an address rule for them takes. Fails with
     /// `GIONG-E0053` when none is kept.
     pub(crate) fn admit(&self, host: &str, mut ips: Vec<IpAddr>) -> io::Result<Vec<IpAddr>> {
+        if self.learn {
+            crate::sandbox::effects::learned_resolution(&ips);
+        }
         let all = if self.depth == 64 {
             u64::MAX
         } else {
@@ -2062,6 +2228,50 @@ mod tests {
             "fd00::1",
         ] {
             assert!(!is_special(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_reads_back_what_rules_prints() {
+        let dir = std::env::temp_dir();
+        let g = Grant::builder("x")
+            .connect("api.example.com:443")
+            .connect("*.example.org:*")
+            .connect("[::1]:8443")
+            .connect_net("10.0.0.0/8", Some(5432))
+            .connect_net("fd00::/8", None)
+            .unix("/run/app.sock")
+            .listen("0.0.0.0:8080")
+            .listen("[::]:*")
+            .files(&dir, Access::ReadWrite)
+            .run("/usr/bin/convert")
+            .build()
+            .unwrap();
+        let text = format!("# a comment\n\n{}\n", g.rules().join("\n  # an aside\n"));
+        let parsed = Grant::parse(&text).unwrap();
+        assert_eq!(parsed.rules(), g.rules());
+        assert_eq!(parsed.label(), "manifest");
+    }
+
+    #[test]
+    fn a_manifest_line_that_is_not_a_rule_is_named() {
+        for (text, line) in [
+            ("connect a.example.com:443\nconnect a.example.com\n", 2),
+            ("\n\nfiles /tmp writable\n", 3),
+            ("listen example.com:80", 1),
+            ("connect_net 10.0.0.0/8 port\n", 1),
+            ("secret KEY to a.example.com:443\n", 1),
+            ("open /etc/passwd\n", 1),
+            ("run\n", 1),
+        ] {
+            let e = Grant::parse(text).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("GIONG-E0004"), "{msg}");
+            // `build` names the rule; the line parser names the line.
+            assert!(
+                msg.contains(&format!("line {line} ")) || msg.contains("is not valid"),
+                "{text:?}: {msg}"
+            );
         }
     }
 

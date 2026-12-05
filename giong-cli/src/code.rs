@@ -4,7 +4,7 @@
 //!
 //! | Codes | Owner (thread) | Commands |
 //! |---|---|---|
-//! | E5000-E5029 | A | the command itself, `doctor`, `check`, `explain`, `clean`, `mcp`, `dev` |
+//! | E5000-E5029 | A | the command itself, `doctor`, `check`, `explain`, `clean`, `mcp`, `dev`, `sandbox` |
 //! | E5030-E5039, E5080-E5089 | B | `new`, `ai`, `fix` |
 //! | E5040-E5049 | C | `db`, config |
 //! | E5050-E5054 | D | `routes`, `openapi`, dashboard |
@@ -70,6 +70,9 @@ codes! {
     COMPILER_WARNING = 5023, "CompilerWarning", "the compiler has a warning";
     LISTENS_ON_NETWORK = 5024, "ListensOnNetwork", "the service would listen on every network interface";
     STORE_UNUSABLE = 5025, "StoreUnusable", "the build store cannot share a build";
+    EFFECTS_DRIFT = 5026, "EffectsDrift", "the service had an effect its manifest does not allow";
+    EFFECTS_UNUSED = 5027, "EffectsUnused", "the learning run did not use a manifest rule";
+    EFFECTS_FILE = 5028, "EffectsFile", "a manifest or learned file cannot be read";
     BAD_NAME = 5030, "BadProjectName", "the project name is not valid";
     TARGET_NOT_EMPTY = 5031, "TargetNotEmpty", "the directory for the new project is not empty";
     BAD_TEMPLATE_CHOICE = 5032, "BadTemplateChoice", "the template does not offer that choice";
