@@ -324,6 +324,8 @@ pub(crate) fn restrict_ring(fd: RawFd, files: FileAccess) -> io::Result<Vec<Laye
     if files == FileAccess::ReadOnly {
         lines.push(open_filters(fd, "the worker's ring"));
     }
+    #[cfg(feature = "unstable-grants")]
+    lines.extend(connect_filters(fd, "the worker's ring"));
     register(fd, REGISTER_ENABLE_RINGS, std::ptr::null(), 0)
         .map_err(io::Error::from_raw_os_error)?;
     Ok(lines)
@@ -431,6 +433,12 @@ pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
                     LayerState::NotNeeded,
                     "io_uring is blocked for this process",
                 ),
+                #[cfg(feature = "unstable-grants")]
+                line(
+                    Layer::ConnectFilters,
+                    LayerState::NotNeeded,
+                    "io_uring is blocked for this process",
+                ),
             ];
         }
         TaskSupport::AlreadyRestricted => {
@@ -446,12 +454,34 @@ pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
                     LayerState::Applied,
                     "kept from the thread that started it",
                 ),
+                #[cfg(feature = "unstable-grants")]
+                line(
+                    Layer::ConnectFilters,
+                    LayerState::Applied,
+                    "kept from the thread that started it",
+                ),
             ];
         }
         TaskSupport::Yes(supported) => restrict_task(files, supported.as_ref()),
     };
     let filters = filters(&task);
-    vec![task, filters]
+    #[cfg(feature = "unstable-grants")]
+    let connect = match task.state {
+        LayerState::Applied => connect_filters(-1, "new rings"),
+        _ => match connect_nets() {
+            Some(Ok(_)) => Some(connect_unavailable(
+                "rings created after start get no connect filter: it comes with per-task \
+                 restrictions",
+            )),
+            Some(Err(l)) => Some(l),
+            None => None,
+        },
+    };
+    #[cfg_attr(not(feature = "unstable-grants"), allow(unused_mut))]
+    let mut lines = vec![task, filters];
+    #[cfg(feature = "unstable-grants")]
+    lines.extend(connect);
+    lines
 }
 
 fn restrict_task(files: FileAccess, supported: Option<&Supported>) -> LayerReport {
@@ -607,6 +637,247 @@ fn open_filters(fd: RawFd, place: &str) -> LayerReport {
     )
 }
 
+/// The first release whose io_uring connect filters see the whole
+/// address: before 7.2.11, a 24-byte `sockaddr_in6` reached the filter
+/// with the end of its address zeroed (CVE-2026-99042).
+#[cfg(feature = "unstable-grants")]
+const CONNECT_FILTER_FIXED: (u32, u32, u32) = (7, 2, 11);
+
+/// The size of the context's `connect` member: family, port, padding and
+/// the address.
+#[cfg(feature = "unstable-grants")]
+const CONNECT_PDU_SIZE: u8 = 24;
+
+/// Offsets in `struct io_uring_bpf_ctx` of the `connect` member's family,
+/// port (with its padding: one word) and address.
+#[cfg(feature = "unstable-grants")]
+const CONNECT_FAMILY: u32 = 16;
+#[cfg(feature = "unstable-grants")]
+const CONNECT_PORT: u32 = 20;
+#[cfg(feature = "unstable-grants")]
+const CONNECT_ADDR: u32 = 24;
+
+/// The most address rules a connect filter takes; a manifest with more is
+/// left to Landlock's ports.
+#[cfg(feature = "unstable-grants")]
+const CONNECT_RULES_MAX: usize = 64;
+
+#[cfg(feature = "unstable-grants")]
+fn connect_unavailable(why: &str) -> LayerReport {
+    line(Layer::ConnectFilters, LayerState::Unavailable, why)
+}
+
+/// An address rule of the effect manifest: range, prefix, port.
+#[cfg(feature = "unstable-grants")]
+type Net = (std::net::IpAddr, u8, Option<u16>);
+
+/// The address rules a connect filter is built from: `None` when the
+/// process has no manifest (or is learning one), `Err` with the report line
+/// when no filter can be used here.
+#[cfg(feature = "unstable-grants")]
+fn connect_nets() -> Option<Result<Vec<Net>, LayerReport>> {
+    let e = super::effects::get().filter(|e| !e.learning())?;
+    let Some(nets) = e.grant.kernel_rules().connect_nets else {
+        return Some(Err(line(
+            Layer::ConnectFilters,
+            LayerState::NotNeeded,
+            "the effect manifest names hosts, whose addresses are not known in advance: \
+             Landlock keeps connects to the manifest's ports",
+        )));
+    };
+    if nets.len() > CONNECT_RULES_MAX {
+        return Some(Err(line(
+            Layer::ConnectFilters,
+            LayerState::NotNeeded,
+            format!(
+                "the effect manifest has {} address rules, more than the {CONNECT_RULES_MAX} \
+                 a filter takes: Landlock keeps connects to the manifest's ports",
+                nets.len()
+            ),
+        )));
+    }
+    if kernel_version() < CONNECT_FILTER_FIXED {
+        return Some(Err(connect_unavailable(&format!(
+            "Linux {} has no io_uring connect filters that see the whole address (Linux \
+             7.2.11 has them; CVE-2026-99042 before it): Landlock keeps connects to the \
+             manifest's ports",
+            kernel_release()
+        ))));
+    }
+    Some(Ok(nets))
+}
+
+/// Registers, on the ring `fd` (or the calling task for -1), the filter
+/// that keeps `connect` operations to the effect manifest's addresses.
+/// `None` when the process has no manifest (or is learning one).
+#[cfg(feature = "unstable-grants")]
+fn connect_filters(fd: RawFd, place: &str) -> Option<LayerReport> {
+    let nets = match connect_nets()? {
+        Ok(nets) => nets,
+        Err(line) => return Some(line),
+    };
+    let program = connect_program(&nets);
+    let mut arg = IoUringBpf {
+        cmd_type: BPF_CMD_FILTER,
+        filter: BpfFilter {
+            opcode: op::CONNECT as u32,
+            flags: BPF_FILTER_SZ_STRICT,
+            filter_len: program.len() as u32,
+            pdu_size: CONNECT_PDU_SIZE,
+            filter_ptr: program.as_ptr() as u64,
+            ..BpfFilter::default()
+        },
+        ..IoUringBpf::default()
+    };
+    Some(
+        match register(
+            fd,
+            REGISTER_BPF_FILTER,
+            (&mut arg as *mut IoUringBpf).cast(),
+            1,
+        ) {
+            Ok(_) => line(
+                Layer::ConnectFilters,
+                LayerState::Applied,
+                format!(
+                    "connects on {place} reach only the effect manifest's {} address rules \
+                     (and Unix sockets)",
+                    nets.len()
+                ),
+            ),
+            Err(e) => connect_unavailable(&format!(
+                "Linux {} refused the connect filter on {place} ({}): Landlock keeps connects \
+                 to the manifest's ports",
+                kernel_release(),
+                errno_name(e)
+            )),
+        },
+    )
+}
+
+/// `BPF_ALU | BPF_AND | BPF_K`, `BPF_JMP | BPF_JEQ | BPF_K` and
+/// `BPF_JMP | BPF_JA`.
+#[cfg(feature = "unstable-grants")]
+const BPF_ALU_AND_K: u16 = 0x54;
+#[cfg(feature = "unstable-grants")]
+const BPF_JMP_JEQ_K: u16 = 0x15;
+#[cfg(feature = "unstable-grants")]
+const BPF_JMP_JA: u16 = 0x05;
+
+/// The words a filter loads at `CONNECT_ADDR` for an address, with the
+/// masks of a prefix: each word as the machine loads it (the bytes are in
+/// network order in the context).
+#[cfg(feature = "unstable-grants")]
+fn address_words(ip: std::net::IpAddr, prefix: u8) -> Vec<(u32, u32)> {
+    let (bytes, mask): (Vec<u8>, Vec<u8>) = match ip {
+        std::net::IpAddr::V4(v4) => (
+            v4.octets().to_vec(),
+            u32::MAX
+                .checked_shl(32 - u32::from(prefix))
+                .unwrap_or(0)
+                .to_be_bytes()
+                .to_vec(),
+        ),
+        std::net::IpAddr::V6(v6) => (
+            v6.octets().to_vec(),
+            u128::MAX
+                .checked_shl(128 - u32::from(prefix))
+                .unwrap_or(0)
+                .to_be_bytes()
+                .to_vec(),
+        ),
+    };
+    let word = |b: &[u8]| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+    bytes
+        .chunks(4)
+        .zip(mask.chunks(4))
+        .map(|(b, m)| (word(m), word(b) & word(m)))
+        .collect()
+}
+
+/// The connect filter: allows (1) a Unix socket, and an IPv4 or IPv6
+/// address inside one of `nets` on its port; refuses (0) everything else,
+/// other families included. An IPv4 range also allows its IPv4-mapped IPv6
+/// form. Every comparison is of whole masked words, so a field the kernel
+/// left zero fails closed.
+#[cfg(feature = "unstable-grants")]
+fn connect_program(nets: &[(std::net::IpAddr, u8, Option<u16>)]) -> Vec<libc::sock_filter> {
+    use std::net::IpAddr;
+    let insn = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    // Per rule: the (mask, value) of each address word, and the port.
+    type Rule = (Vec<(u32, u32)>, Option<u16>);
+    let mut v4: Vec<Rule> = Vec::new();
+    let mut v6: Vec<Rule> = Vec::new();
+    for &(net, prefix, port) in nets {
+        match net {
+            IpAddr::V4(a) => {
+                v4.push((address_words(net, prefix), port));
+                v6.push((
+                    address_words(IpAddr::V6(a.to_ipv6_mapped()), prefix + 96),
+                    port,
+                ));
+            }
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                Some(m) if prefix >= 96 => {
+                    v4.push((address_words(IpAddr::V4(m), prefix - 96), port));
+                    v6.push((address_words(net, prefix), port));
+                }
+                _ => v6.push((address_words(net, prefix), port)),
+            },
+        }
+    }
+    // One block per rule: each word loaded, masked and compared, the port
+    // the same way, then "allow". A mismatch jumps past the rest of the
+    // block, to the next rule.
+    let block = |rule: &Rule| {
+        let (words, port) = rule;
+        let mut checks: Vec<(u32, u32, u32)> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, (mask, _))| *mask != 0)
+            .map(|(i, &(mask, value))| (CONNECT_ADDR + 4 * i as u32, mask, value))
+            .collect();
+        if let Some(p) = port {
+            let b = p.to_be_bytes();
+            checks.push((
+                CONNECT_PORT,
+                u32::from_ne_bytes([0xff, 0xff, 0, 0]),
+                u32::from_ne_bytes([b[0], b[1], 0, 0]),
+            ));
+        }
+        let mut out = Vec::new();
+        let len = checks.len() * 3 + 1;
+        for (i, (offset, mask, value)) in checks.into_iter().enumerate() {
+            // Instructions left in the block after this comparison.
+            let rest = (len - 3 * (i + 1)) as u8;
+            out.push(insn(BPF_LD_W_ABS, 0, 0, offset));
+            out.push(insn(BPF_ALU_AND_K, 0, 0, mask));
+            out.push(insn(BPF_JMP_JEQ_K, 0, rest, value));
+        }
+        out.push(insn(BPF_RET_K, 0, 0, 1));
+        out
+    };
+    let v4_code: Vec<_> = v4.iter().flat_map(block).collect();
+    let v6_code: Vec<_> = v6.iter().flat_map(block).collect();
+    let mut p = vec![
+        insn(BPF_LD_W_ABS, 0, 0, CONNECT_FAMILY),
+        insn(BPF_JMP_JEQ_K, 0, 1, libc::AF_UNIX as u32),
+        insn(BPF_RET_K, 0, 0, 1),
+        insn(BPF_JMP_JEQ_K, 0, 1, libc::AF_INET as u32),
+        // To the IPv4 rules, just after the next three instructions.
+        insn(BPF_JMP_JA, 0, 0, 3),
+        insn(BPF_JMP_JEQ_K, 0, 1, libc::AF_INET6 as u32),
+        // To the IPv6 rules, past the IPv4 ones and their final refusal.
+        insn(BPF_JMP_JA, 0, 0, v4_code.len() as u32 + 2),
+        insn(BPF_RET_K, 0, 0, 0),
+    ];
+    p.extend(v4_code);
+    p.push(insn(BPF_RET_K, 0, 0, 0));
+    p.extend(v6_code);
+    p.push(insn(BPF_RET_K, 0, 0, 0));
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +912,111 @@ mod tests {
         assert!(!read.contains(&op::UNLINKAT));
         assert!(write.contains(&op::RENAMEAT));
         assert!(none.contains(&op::SEND));
+    }
+
+    /// Runs a classic BPF program of the instructions giong's filters use
+    /// on a context.
+    #[cfg(feature = "unstable-grants")]
+    fn run_bpf(p: &[libc::sock_filter], ctx: &[u8; 64]) -> u32 {
+        let mut a = 0u32;
+        let mut pc = 0usize;
+        loop {
+            let i = p[pc];
+            pc += 1;
+            match i.code {
+                BPF_LD_W_ABS => {
+                    let k = i.k as usize;
+                    assert_eq!(k % 4, 0, "unaligned load");
+                    a = u32::from_ne_bytes(ctx[k..k + 4].try_into().unwrap());
+                }
+                BPF_ALU_AND_K => a &= i.k,
+                BPF_JMP_JEQ_K => pc += if a == i.k { i.jt } else { i.jf } as usize,
+                BPF_JMP_JA => pc += i.k as usize,
+                BPF_RET_K => return i.k,
+                c => panic!("unexpected instruction {c:#x}"),
+            }
+        }
+    }
+
+    /// The context the kernel gives a connect filter for `addr`.
+    #[cfg(feature = "unstable-grants")]
+    fn connect_ctx(addr: std::net::SocketAddr) -> [u8; 64] {
+        let mut ctx = [0u8; 64];
+        let family = if addr.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        ctx[16..20].copy_from_slice(&(family as u32).to_ne_bytes());
+        ctx[20..22].copy_from_slice(&addr.port().to_be_bytes());
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) => ctx[24..28].copy_from_slice(&v4.octets()),
+            std::net::IpAddr::V6(v6) => ctx[24..40].copy_from_slice(&v6.octets()),
+        }
+        ctx
+    }
+
+    #[test]
+    #[cfg(feature = "unstable-grants")]
+    fn the_connect_filter_allows_only_the_manifests_addresses() {
+        let nets = [
+            ("10.0.0.0".parse().unwrap(), 8, Some(5432)),
+            ("192.168.1.7".parse().unwrap(), 32, None),
+            ("fd00::".parse().unwrap(), 8, Some(443)),
+            ("2001:db8::1".parse().unwrap(), 128, Some(80)),
+        ];
+        let p = connect_program(&nets);
+        let run = |a: &str| run_bpf(&p, &connect_ctx(a.parse().unwrap()));
+        for ok in [
+            "10.1.2.3:5432",
+            "10.255.255.255:5432",
+            "192.168.1.7:1",
+            "192.168.1.7:65535",
+            "[::ffff:10.9.9.9]:5432",
+            "[::ffff:192.168.1.7]:22",
+            "[fd12:3456::1]:443",
+            "[2001:db8::1]:80",
+        ] {
+            assert_eq!(run(ok), 1, "{ok}");
+        }
+        for refused in [
+            "10.1.2.3:5433",
+            "11.0.0.1:5432",
+            "192.168.1.8:1",
+            "127.0.0.1:5432",
+            "0.0.0.0:5432",
+            "[::ffff:11.0.0.1]:5432",
+            "[fe00::1]:443",
+            "[fd12::1]:444",
+            "[2001:db8::2]:80",
+            "[::]:80",
+        ] {
+            assert_eq!(run(refused), 0, "{refused}");
+        }
+        // Unix sockets pass; other families do not.
+        let mut ctx = [0u8; 64];
+        ctx[16..20].copy_from_slice(&(libc::AF_UNIX as u32).to_ne_bytes());
+        assert_eq!(run_bpf(&p, &ctx), 1);
+        ctx[16..20].copy_from_slice(&(libc::AF_NETLINK as u32).to_ne_bytes());
+        assert_eq!(run_bpf(&p, &ctx), 0);
+        ctx[16..20].copy_from_slice(&0u32.to_ne_bytes());
+        assert_eq!(run_bpf(&p, &ctx), 0);
+        // A zeroed end of an IPv6 address (CVE-2026-99042) fails closed.
+        let mut ctx = connect_ctx("[2001:db8::1]:80".parse().unwrap());
+        ctx[36..40].fill(0);
+        assert_eq!(run_bpf(&p, &ctx), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "unstable-grants")]
+    fn a_manifest_without_addresses_refuses_every_ip_connect() {
+        let p = connect_program(&[]);
+        assert_eq!(run_bpf(&p, &connect_ctx("1.2.3.4:80".parse().unwrap())), 0);
+        assert_eq!(run_bpf(&p, &connect_ctx("[::1]:80".parse().unwrap())), 0);
+        let any: [Net; 1] = [("0.0.0.0".parse().unwrap(), 0, None)];
+        let p = connect_program(&any);
+        assert_eq!(run_bpf(&p, &connect_ctx("1.2.3.4:80".parse().unwrap())), 1);
+        assert_eq!(run_bpf(&p, &connect_ctx("[::1]:80".parse().unwrap())), 0);
     }
 
     #[test]

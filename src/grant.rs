@@ -441,6 +441,10 @@ pub(crate) struct KernelRules {
     /// The TCP ports connecting may reach, or `None` when a rule allows any
     /// (Landlock matches a port, not "every port").
     pub(crate) connect_ports: Option<Vec<u16>>,
+    /// Every address connecting may reach, as ranges and ports (`None`:
+    /// any port), or `None` when a rule names a host, whose addresses are
+    /// not known in advance.
+    pub(crate) connect_nets: Option<Vec<(IpAddr, u8, Option<u16>)>>,
 }
 
 impl Grant {
@@ -471,6 +475,8 @@ impl Grant {
                     .chain(r.nets.iter().map(|n| n.port))
                     .chain(r.secrets.iter().flat_map(|s| s.to.iter().map(|h| h.port))),
             ),
+            connect_nets: (r.hosts.is_empty() && r.secrets.is_empty())
+                .then(|| r.nets.iter().map(|n| (n.net, n.prefix, n.port)).collect()),
         }
     }
 

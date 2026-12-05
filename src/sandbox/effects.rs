@@ -166,6 +166,14 @@ fn learn(
     Ok(())
 }
 
+impl Effects {
+    /// A learning run (`GIONG_EFFECTS_LEARN`): nothing is enforced.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn learning(&self) -> bool {
+        self.learn.is_some()
+    }
+}
+
 /// The grant chain every task runs under in learning mode.
 pub(crate) fn learning_node() -> Option<Arc<crate::grant::Node>> {
     EFFECTS.get()?.learn.as_ref().map(|l| l.node.clone())
