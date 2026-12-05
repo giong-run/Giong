@@ -12,6 +12,8 @@
 #     certificate signatures and CertificateVerify. X25519 on both sides,
 #     TLS 1.3, full handshakes in memory, one thread pinned to MEASURE_CPU
 #     (default 2), release build with LTO.
+#   * Row mldsa65-elided: the server sends the leaf alone and the client
+#     trusts the intermediate (intermediate elision): two signatures.
 #   * bytes.tsv: TLS bytes each way of one handshake.
 #   * instructions.tsv: the client's instructions per handshake, under
 #     callgrind counting only `client_side`: the run of 140 handshakes
@@ -65,7 +67,7 @@ count() { # instructions of a run
 echo "bytes and instructions..." >&2
 printf "chain\tclient\tclient_to_server\tserver_to_client\n" > "$OUT/bytes.tsv"
 printf "chain\tclient\tclient_instructions\n" > "$OUT/instructions.tsv"
-for chain in p256 mldsa65; do
+for chain in p256 mldsa65 mldsa65-elided; do
   for client in giong aws-lc-rs; do
     line=$("$BIN" handshake "$chain" "$client" 1)
     up=$(echo "$line" | awk '{print $2}')
@@ -80,7 +82,7 @@ done
 echo "wall time..." >&2
 printf "round\tchain\tclient\tus_both\tus_client\n" > "$OUT/wall-rounds.tsv"
 for round in $(seq 1 "$ROUNDS"); do
-  for chain in p256 mldsa65; do
+  for chain in p256 mldsa65 mldsa65-elided; do
     for client in giong aws-lc-rs; do
       line=$(taskset -c "$CPU" "$BIN" handshake "$chain" "$client" "$HANDSHAKES")
       printf "%s\t%s\t%s\t%s\t%s\n" "$round" "$chain" "$client" \
