@@ -45,8 +45,8 @@ PY
 
 cd "$runner"
 # -d: the runner keeps docker compose's output to itself without it, and a
-# compliance check that fails says only "not compliant". Two passes, giong as server against every client, then the peers as
-# servers against giong: the runner's summary step needs every pair of its
+# compliance check that fails says only "not compliant". Two passes, giong
+# as server against every client, then the peers as servers against giong: the runner's summary step needs every pair of its
 # servers and clients to have run (with -i, pairs of two peers are skipped
 # and it fails with a KeyError). -n: giong's own failures stay failures
 # rather than being marked "unsupported" when every peer fails them too.
