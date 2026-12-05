@@ -24,7 +24,7 @@ fn every_handle_giong_opens_on_windows_is_closed_again() {
 mod windows {
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use giong::net::{TcpListener, TcpStream, UdpSocket};
@@ -51,10 +51,21 @@ mod windows {
     /// [`STEP_LIMIT`]. A run in a merge queue once hung here until the job's
     /// 30 minutes ran out, and the cancelled job kept no log
     /// ([#731](https://github.com/giong-run/Giong/issues/731)).
+    ///
+    /// It waits on a condition variable, never woken, rather than in
+    /// `thread::sleep`: the standard library's sleep holds a waitable timer
+    /// open while it waits, a handle that came and went with the
+    /// watchdog's wake-ups and put the counts one apart. A condition
+    /// variable's wait holds no handle.
     fn watch() {
+        static NEVER: Condvar = Condvar::new();
         std::thread::spawn(|| loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let at = AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let guard = AT.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = NEVER
+                .wait_timeout(guard, Duration::from_secs(5))
+                .unwrap_or_else(|e| e.into_inner());
+            let at = guard.clone();
+            drop(guard);
             if let Some((step, since)) = at {
                 if since.elapsed() > STEP_LIMIT {
                     eprintln!(
