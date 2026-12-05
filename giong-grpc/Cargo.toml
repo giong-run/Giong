@@ -16,12 +16,14 @@ giong = { path = "..", version = "1.6.9" }
 giong-http = { path = "../giong-http", version = "1.6.9", features = ["client"] }
 giong-proto = { path = "../giong-proto", version = "1.6.9" }
 giong-tls = { path = "../giong-tls", version = "1.6.9" }
-# gzip message compression: deflate in pure Rust, already a dependency of
+# gzip message compression: giong's own deflate, already a dependency of
 # giong-http's client.
-miniz_oxide = "0.9"
+giong-flate = { path = "../giong-flate", version = "1.6.9" }
 
 [dev-dependencies]
 giong-grpc-build = { path = "../giong-grpc-build" }
+# The referee: a message compressed by another implementation reads back.
+miniz_oxide = "0.9"
 
 [package.metadata.docs.rs]
 all-features = true

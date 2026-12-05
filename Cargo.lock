@@ -526,6 +526,7 @@ name = "giong-grpc"
 version = "1.6.9"
 dependencies = [
  "giong",
+ "giong-flate",
  "giong-grpc-build",
  "giong-http",
  "giong-proto",
