@@ -21,14 +21,16 @@ const MS: Duration = Duration::from_millis(1);
 #[test]
 fn rapid_reset_cve_2023_44487() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
     for _ in 0..100_000 {
-        let id = c.new_stream();
+        let id = ids.next();
         headers(&mut out, id, &request("GET", "/wait"), true);
         rst(&mut out, id, CANCEL);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     let end = c
         .flood(&out)
@@ -65,14 +67,16 @@ fn made_you_reset_cve_2025_8671() {
     ];
     for (name, breaker) in ways {
         let target = Target::start(Server::new());
-        let mut c = Conn::open(target.connect(), &[]);
-        c.ack();
+        let mut ids = Ids::default();
         let mut out = Vec::new();
         for _ in 0..50_000 {
-            let id = c.new_stream();
+            let id = ids.next();
             headers(&mut out, id, &request("GET", "/wait"), true);
             breaker(&mut out, id);
         }
+        let mut c = Conn::open(target.connect(), &[]);
+        c.ack();
+        c.continue_from(ids);
         let mark = target.measure();
         let end = c
             .flood(&out)
@@ -97,10 +101,9 @@ fn made_you_reset_cve_2025_8671() {
 #[test]
 fn continuation_flood_of_bytes_cve_2024_27316() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
-    let id = c.new_stream();
+    let id = ids.next();
     frame(&mut out, HEADERS, 0, id, &request("GET", "/"));
     let mut filler = Vec::new();
     while filler.len() + 120 < 16 * 1024 {
@@ -109,6 +112,9 @@ fn continuation_flood_of_bytes_cve_2024_27316() {
     for _ in 0..4_000 {
         frame(&mut out, CONTINUATION, 0, id, &filler);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     let end = c
         .flood(&out)
@@ -130,14 +136,16 @@ fn continuation_flood_of_bytes_cve_2024_27316() {
 #[test]
 fn continuation_flood_of_empty_frames_vu_421644() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
-    let id = c.new_stream();
+    let id = ids.next();
     frame(&mut out, HEADERS, 0, id, &request("GET", "/"));
     for _ in 0..1_000_000 {
         frame(&mut out, CONTINUATION, 0, id, &[]);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     let end = c
         .flood(&out)
@@ -156,16 +164,15 @@ fn continuation_flood_of_empty_frames_vu_421644() {
 #[test]
 fn hpack_bomb() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
     // The table's default size is 4,096 bytes: an entry of 32 + 6 + 4,000.
-    let id = c.new_stream();
+    let id = ids.next();
     let mut block = request("GET", "/");
     literal_indexed(&mut block, b"x-bomb", &[b'b'; 4000]);
     headers(&mut out, id, &block, true);
     for _ in 0..200 {
-        let id = c.new_stream();
+        let id = ids.next();
         let mut block = request("GET", "/");
         for _ in 0..7_000 {
             indexed(&mut block, 62);
@@ -173,6 +180,9 @@ fn hpack_bomb() {
         // 7,000 references of 2 bytes: one 14 KB frame, 28 MB of fields.
         headers(&mut out, id, &block, true);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     // 2.8 MB, written while the server answers each bomb with a few bytes.
     c.send(&out);
@@ -199,14 +209,16 @@ fn hpack_bomb() {
 #[test]
 fn empty_data_frames_rustsec_2026_0258() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
-    let id = c.new_stream();
+    let id = ids.next();
     headers(&mut out, id, &request("POST", "/echo"), false);
     for _ in 0..1_000_000 {
         frame(&mut out, DATA, 0, id, &[]);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     let end = c
         .flood(&out)
@@ -236,8 +248,6 @@ fn control_frame_floods_cve_2019_9512_9513_9515() {
     ];
     for (name, write) in floods {
         let target = Target::start(Server::new());
-        let mut c = Conn::open(target.connect(), &[]);
-        c.ack();
         let mut out = Vec::new();
         if name.starts_with("RST") {
             headers(&mut out, 1, &request("GET", "/"), true);
@@ -245,6 +255,8 @@ fn control_frame_floods_cve_2019_9512_9513_9515() {
         for _ in 0..1_000_000 {
             write(&mut out);
         }
+        let mut c = Conn::open(target.connect(), &[]);
+        c.ack();
         let mark = target.measure();
         let end = c
             .flood(&out)
@@ -261,12 +273,12 @@ fn control_frame_floods_cve_2019_9512_9513_9515() {
 #[test]
 fn ping_flood_from_a_client_that_does_not_read() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
     let mut out = Vec::new();
     for _ in 0..1_000_000 {
         ping(&mut out);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
     let mark = target.measure();
     // Written without reading, until the server stops taking it.
     c.stream
@@ -285,11 +297,10 @@ fn ping_flood_from_a_client_that_does_not_read() {
 #[test]
 fn settings_entries_times_open_streams() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
     for _ in 0..100 {
-        let id = c.new_stream();
+        let id = ids.next();
         headers(&mut out, id, &request("POST", "/echo"), false);
     }
     let pairs: Vec<(u16, u32)> = (0..2730)
@@ -298,6 +309,9 @@ fn settings_entries_times_open_streams() {
     for _ in 0..3_000 {
         settings(&mut out, &pairs);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     // The server may still be reading the 8.2 M entries when the last byte
     // is sent: wait for its answer, not a window sized for a fast build
@@ -468,13 +482,15 @@ fn slow_read_of_large_responses_cve_2019_9511_9517() {
 #[test]
 fn streams_beyond_the_concurrency_limit() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
     for _ in 0..10_000 {
-        let id = c.new_stream();
+        let id = ids.next();
         headers(&mut out, id, &request("GET", "/wait"), true);
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     let _ = c.flood(&out);
     let _ = c.end(Duration::from_secs(2));
@@ -493,11 +509,10 @@ fn streams_beyond_the_concurrency_limit() {
 #[test]
 fn thousands_of_cookie_crumbs() {
     let target = Target::start(Server::new());
-    let mut c = Conn::open(target.connect(), &[]);
-    c.ack();
+    let mut ids = Ids::default();
     let mut out = Vec::new();
     // `cookie` enters the dynamic table once; then each crumb is one byte.
-    let id = c.new_stream();
+    let id = ids.next();
     let mut block = request("GET", "/");
     literal_indexed(&mut block, b"cookie", b"a=b");
     for _ in 0..14_000 {
@@ -511,6 +526,9 @@ fn thousands_of_cookie_crumbs() {
         frame(&mut out, kind, flags, id, piece);
         first = false;
     }
+    let mut c = Conn::open(target.connect(), &[]);
+    c.ack();
+    c.continue_from(ids);
     let mark = target.measure();
     // The request is refused: 431, its stream reset, or the connection
     // ended (which the flood itself may already have seen).
@@ -542,9 +560,9 @@ fn thousands_of_cookie_crumbs() {
 #[test]
 fn header_table_sizes_beyond_any_limit() {
     let target = Target::start(Server::new());
+    let mut out = Vec::new();
     let mut c = Conn::open(target.connect(), &[(1, u32::MAX)]);
     c.ack();
-    let mut out = Vec::new();
     let mark = target.measure();
     for _ in 0..50 {
         let id = c.new_stream();
