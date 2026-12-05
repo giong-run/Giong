@@ -44,9 +44,11 @@ json.dump(impls, open(path, "w"), indent=2)
 PY
 
 cd "$runner"
-args=(-s "$giong,$peers" -c "$giong,$peers" -i "$giong"
+# -d: the runner keeps docker compose's output to itself without it, and a
+# compliance check that fails says only "not compliant".
+args=(-d -s "$giong,$peers" -c "$giong,$peers" -i "$giong"
       -j "$out/result.json" -m -l "$out/logs")
 if [ -n "$tests" ]; then
     args+=(-t "$tests")
 fi
-python3 run.py "${args[@]}" | tee "$out/matrix.txt"
+python3 run.py "${args[@]}" 2>&1 | tee "$out/matrix.txt"

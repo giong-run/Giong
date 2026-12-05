@@ -340,6 +340,9 @@ pub struct Recv {
     pub reset: Option<u64>,
     /// A MAX_STREAM_DATA is due.
     pub max_data_due: bool,
+    /// The application stopped reading (STOP_SENDING): what comes is
+    /// thrown away, and the half is done once its final size is known.
+    pub stopped: bool,
 }
 
 impl Recv {
@@ -351,6 +354,7 @@ impl Recv {
             final_size: None,
             reset: None,
             max_data_due: false,
+            stopped: false,
         }
     }
 
@@ -434,6 +438,20 @@ impl Recv {
     /// Whether the reader got everything up to the FIN.
     pub fn is_finished(&self) -> bool {
         self.final_size == Some(self.asm.read_offset())
+    }
+
+    /// Whether nothing more will come or be read: everything was read,
+    /// the peer reset the stream, or the application stopped reading and
+    /// the final size is known.
+    pub fn is_done(&self) -> bool {
+        self.is_finished() || self.reset.is_some() || (self.stopped && self.final_size.is_some())
+    }
+
+    /// Bytes up to the final size that were never read: when the half
+    /// goes, they come back to the connection's window.
+    pub fn unread(&self) -> u64 {
+        self.final_size
+            .map_or(0, |f| f.saturating_sub(self.asm.read_offset()))
     }
 }
 
@@ -546,6 +564,7 @@ impl Limits {
         }
         let opened = self.remote_opened..(index + 1).max(self.remote_opened);
         self.remote_opened = opened.end;
+        self.raise(false);
         Ok(opened)
     }
 
@@ -557,9 +576,23 @@ impl Limits {
     /// A peer stream is fully closed: raise its allowance by one.
     pub fn on_remote_closed(&mut self) {
         self.remote_closed += 1;
+        self.raise(false);
+    }
+
+    /// STREAMS_BLOCKED from the peer: whatever is held back goes now.
+    pub fn on_blocked(&mut self) {
+        self.raise(true);
+    }
+
+    /// MAX_STREAMS goes in batches, once an eighth of the window freed,
+    /// but at once when the peer is that close to its limit (or says it
+    /// is blocked): a batch held back from a peer that used its whole
+    /// window, with nothing left to close, would hold it for good.
+    fn raise(&mut self, now: bool) {
         let max = (self.remote_closed + self.remote_window).min(MAX_STREAMS);
-        // Send MAX_STREAMS in batches, once an eighth of the window freed.
-        if max >= self.remote_max + (self.remote_window / 8).max(1) {
+        let batch = (self.remote_window / 8).max(1);
+        let near = self.remote_opened + batch > self.remote_max;
+        if max >= self.remote_max + batch || ((now || near) && max > self.remote_max) {
             self.remote_max = max;
             self.max_streams_due = true;
         }
@@ -574,6 +607,31 @@ pub fn clamp(v: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_that_used_its_window_gets_every_stream_closed_back() {
+        // 100 opened and closed, all at once: MAX_STREAMS batches by 12,
+        // so 4 of them were held back, and the peer could never open its
+        // second hundred.
+        let mut l = Limits::new(0, 100);
+        assert_eq!(l.open_remote(99).unwrap(), 0..100);
+        for _ in 0..100 {
+            l.on_remote_closed();
+        }
+        assert_eq!(l.remote_max, 196, "batched while the peer has room");
+        for i in 100..196 {
+            l.open_remote(i).unwrap();
+        }
+        assert_eq!(l.remote_max, 200, "near its limit, the rest goes");
+        assert!(l.max_streams_due);
+        // STREAMS_BLOCKED gets whatever is held back.
+        let mut l = Limits::new(0, 100);
+        l.open_remote(9).unwrap();
+        l.on_remote_closed();
+        assert_eq!(l.remote_max, 100);
+        l.on_blocked();
+        assert_eq!(l.remote_max, 101);
+    }
 
     #[test]
     fn stream_ids_follow_rfc_9000_section_2_1() {
