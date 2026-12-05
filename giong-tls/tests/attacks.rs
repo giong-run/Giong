@@ -105,14 +105,31 @@ impl Target {
             })
             .unwrap();
         });
-        Self {
+        let target = Self {
             addr: rx.recv().unwrap(),
             meter,
             outcomes,
             client: Arc::new(client),
             handle,
             thread: Some(thread),
-        }
+        };
+        target.warm_up();
+        target
+    }
+
+    /// One whole handshake before any test measures. The first handshake
+    /// of a process pays its cryptography's one-time setup on the worker
+    /// (aws-lc-rs, with the `post-quantum` feature: 22 ms of CPU, then
+    /// 0.25 ms a handshake), which is not what any attack costs.
+    fn warm_up(&self) {
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut conn = ClientConnection::new(self.client.clone(), name).unwrap();
+        let mut tcp = self.connect();
+        let mut answer = Vec::new();
+        let _ = rustls::Stream::new(&mut conn, &mut tcp).read_to_end(&mut answer);
+        assert_eq!(answer, b"ok", "the warm-up handshake failed");
+        self.outcomes(1);
+        self.outcomes.lock().unwrap().clear();
     }
 
     fn connect(&self) -> TcpStream {
