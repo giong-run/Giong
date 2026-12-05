@@ -53,18 +53,26 @@ uncompressed data, the summed time over all files.
 
 ## Small JSON bodies, reused compressor (`small.txt`)
 
-What a web server does for each response: µs per body, smaller is better.
+What a web server does for each response: µs per body, smaller is better. libdeflate is
+one reused compressor and one call per body, as giong-web's `fast-gzip` uses it. This
+table was measured again on 2026-12-05 (same VM type, CPU 2) when libdeflate was added
+to `small`; the Silesia tables above are from the first run.
 
-| level | body | giong-flate | miniz_oxide | giong-flate size | miniz_oxide size |
-|---|---|---|---|---|---|
-| 1 | 1 KiB | **6.12 µs** | 9.11 µs | **238 B** | 244 B |
-| 1 | 8 KiB | **12.38 µs** | 15.95 µs | **1,252 B** | 1,315 B |
-| 1 | 64 KiB | **75.33 µs** | 83.22 µs | **8,874 B** | 9,760 B |
-| 6 | 1 KiB | **8.22 µs** | 11.52 µs | **233 B** | 234 B |
-| 6 | 8 KiB | **44.23 µs** | 70.69 µs | 1,208 B | **1,207 B** |
-| 6 | 64 KiB | **565.43 µs** | 732.36 µs | 7,958 B | **7,939 B** |
+| level | body | giong-flate | miniz_oxide | libdeflate | giong-flate size | miniz_oxide size | libdeflate size |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 KiB | 6.03 µs | 8.46 µs | **5.56 µs** | 238 B | 244 B | 240 B |
+| 1 | 8 KiB | **12.28 µs** | 15.19 µs | 13.26 µs | 1,252 B | 1,315 B | **1,238 B** |
+| 1 | 64 KiB | **64.49 µs** | 72.60 µs | 85.92 µs | 8,874 B | 9,760 B | **8,380 B** |
+| 6 | 1 KiB | **7.97 µs** | 11.10 µs | 8.00 µs | 233 B | 234 B | **229 B** |
+| 6 | 8 KiB | 43.36 µs | 71.69 µs | **31.16 µs** | 1,208 B | 1,207 B | **1,164 B** |
+| 6 | 64 KiB | 524.19 µs | 646.24 µs | **319.50 µs** | 7,958 B | 7,939 B | **7,913 B** |
 
-1.10 to 1.60 times as fast at every size; level 6 output is within 0.25%.
+Against miniz_oxide: 1.13 to 1.65 times as fast at every size; level 6 output is within
+0.25%. Against libdeflate: ahead at level 1 on 8 and 64 KiB of this JSON (output 1.1% and
+5.9% larger), behind at 1 KiB level 1 (0.92 times) and at level 6 on 8 and 64 KiB (0.72
+and 0.61 times). The whole gzip path in giong-web, CRC and incompressible bodies
+included, is measured in
+[`web-fast-gzip/giong-flate`](../web-fast-gzip/giong-flate/README.md).
 
 The run was made on the branch before it was squashed (`commit` in `machine.txt` is the
 work-in-progress commit); the code measured is the code in the pull request.

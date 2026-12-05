@@ -1,6 +1,6 @@
 //! The input gzipped by `Compression`'s compressor, at the level and with the
 //! number of copies its first byte picks: it decompresses to the same bytes,
-//! through libdeflate (the `fast-gzip` path) and miniz_oxide alike (see
+//! through libdeflate (the `fast-gzip` path) and giong-flate alike (see
 //! `giong-web/src/fuzzing.rs`).
 #![no_main]
 
