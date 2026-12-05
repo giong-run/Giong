@@ -289,6 +289,9 @@ pub(crate) struct Policy {
     /// read-only opens and `openat2` may then pass seccomp, and Landlock
     /// decides by path.
     pub(crate) landlock_files: bool,
+    /// Refuse `connect(2)`: the rings' connect filter keeps connects to the
+    /// effect manifest's addresses, and this leaves no other way.
+    pub(crate) rings_connect_only: bool,
     /// Log instead of refusing (audit mode).
     pub(crate) audit: bool,
 }
@@ -445,6 +448,8 @@ pub(crate) fn program(calls: &Calls, policy: Policy) -> Vec<Insn> {
     }
     if policy.network == Network::None {
         denied.extend([calls.socket, calls.connect, calls.bind, calls.listen]);
+    } else if policy.rings_connect_only {
+        denied.push(calls.connect);
     }
     for nr in denied {
         a.jump(JEQ_K, nr, To::Label(deny), To::Next);
@@ -594,6 +599,7 @@ pub(crate) mod tests {
             files,
             network,
             landlock_files,
+            rings_connect_only: false,
             audit: false,
         }
     }
