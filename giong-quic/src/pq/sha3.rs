@@ -242,6 +242,17 @@ mod avx2 {
     /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn permute4(a: &mut [[u64; 4]; 25]) {
+        load_permute_store(a)
+    }
+
+    /// The body of [`permute4`] and [`permute4_avx512`], compiled for
+    /// what each of them is compiled for.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
+    #[inline(always)]
+    unsafe fn load_permute_store(a: &mut [[u64; 4]; 25]) {
         // The first and only `Y4`s made from something else: the caller
         // answers for AVX2.
         let mut lanes = [Y4(_mm256_set1_epi64x(0)); 25];
@@ -256,11 +267,32 @@ mod avx2 {
             unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), lane.0) };
         }
     }
+
+    /// [`permute4`] compiled for AVX-512VL as well, still on 256-bit
+    /// registers: the compiler joins the operations of [`super::keccak`]
+    /// into its three-input logic and turn instructions, and has 32
+    /// registers for the 25 lanes instead of 16.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2, AVX-512F and AVX-512VL.
+    #[cfg(giong_avx512)]
+    #[target_feature(enable = "avx2,avx512f,avx512vl")]
+    pub(super) unsafe fn permute4_avx512(a: &mut [[u64; 4]; 25]) {
+        load_permute_store(a)
+    }
 }
 
 /// Keccak-f\[1600\] on four states at once: `a[lane][state]`. With AVX2
 /// the four take the time of two; without, they are permuted in turn.
 fn permute4(a: &mut [[u64; 4]; 25]) {
+    #[cfg(all(target_arch = "x86_64", giong_avx512))]
+    if super::has_avx512() {
+        // SAFETY: the processor has AVX2, AVX-512F and AVX-512VL:
+        // `has_avx512` asked it.
+        unsafe { avx2::permute4_avx512(a) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if super::has_wide() {
         // SAFETY: the processor has AVX2: `has_wide` asked it.
@@ -575,6 +607,14 @@ mod tests {
         let mut any = states();
         super::super::portable(|| permute4(&mut any));
         assert_eq!(wide, any);
+        // The AVX2 code alone too, where AVX-512 would be taken instead.
+        #[cfg(target_arch = "x86_64")]
+        if super::super::has_wide() {
+            let mut avx2 = states();
+            // SAFETY: the processor has AVX2: `has_wide` asked it.
+            unsafe { avx2::permute4(&mut avx2) };
+            assert_eq!(avx2, any);
+        }
     }
 
     #[test]

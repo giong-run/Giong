@@ -28,7 +28,9 @@
 #     kem-instructions.tsv: instructions for the three together (300 key
 #     exchanges minus 100, over 200). giong's is the text of
 #     giong-tls/src/pq compiled into the benchmark.
-#   * The rows "no AVX2" are a second build with --cfg giong_pq_portable:
+#   * The rows "AVX2, no AVX-512" are a second build without the AVX-512
+#     Keccak (BENCH_NO_AVX512=1): the code a processor with AVX2 alone
+#     runs. The rows "no AVX2" are a third with --cfg giong_pq_portable:
 #     the code giong runs on a processor without AVX2 and BMI, and on
 #     other architectures, measured on this one.
 #
@@ -47,8 +49,10 @@ KEM_ROUNDS=${KEM_ROUNDS:-3000}
 
 echo "building..." >&2
 (cd tls-handshake && cargo build --release -q)
+(cd tls-handshake && BENCH_NO_AVX512=1 cargo build --release -q --target-dir target/avx2)
 (cd tls-handshake && RUSTFLAGS="--cfg giong_pq_portable" cargo build --release -q --target-dir target/portable)
 BIN=tls-handshake/target/release/bench-tls-handshake
+AVX2=tls-handshake/target/avx2/release/bench-tls-handshake
 PORTABLE=tls-handshake/target/portable/release/bench-tls-handshake
 
 # Asked before anything is written: the results are tracked files.
@@ -57,6 +61,7 @@ COMMIT=$(git describe --always --dirty 2>/dev/null || echo unknown)
   echo "date: $(date -u +%Y-%m-%dT%H:%MZ)"
   echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
   echo "cores: $(nproc)"
+  echo "avx-512: $(grep -qw avx512vl /proc/cpuinfo && echo yes || echo no)"
   echo "kernel: $(uname -r)"
   echo "rustc: $(rustc --version)"
   echo "valgrind: $(valgrind --version)"
@@ -68,6 +73,7 @@ COMMIT=$(git describe --always --dirty 2>/dev/null || echo unknown)
 ROWS=(
   "giong|X25519MLKEM768 (own ML-KEM)|io_uring|giong|GIONG_DRIVER=io_uring|$BIN"
   "giong|X25519MLKEM768 (own ML-KEM)|epoll|giong|GIONG_DRIVER=epoll|$BIN"
+  "giong|X25519MLKEM768 (own ML-KEM, AVX2, no AVX-512)|io_uring|giong|GIONG_DRIVER=io_uring|$AVX2"
   "giong|X25519MLKEM768 (own ML-KEM, no AVX2)|io_uring|giong|GIONG_DRIVER=io_uring|$PORTABLE"
   "giong|X25519|io_uring|giong|GIONG_DRIVER=io_uring GIONG_TLS_KX=classical|$BIN"
   "giong|X25519|epoll|giong|GIONG_DRIVER=epoll GIONG_TLS_KX=classical|$BIN"
@@ -130,7 +136,8 @@ done
 rm -f "$raw"
 
 echo "ML-KEM alone..." >&2
-KEMS=("giong|$BIN|giong" "giong (no AVX2)|$PORTABLE|giong" "aws-lc-rs|$BIN|aws-lc-rs")
+KEMS=("giong|$BIN|giong" "giong (AVX2, no AVX-512)|$AVX2|giong" "giong (no AVX2)|$PORTABLE|giong"
+  "aws-lc-rs|$BIN|aws-lc-rs")
 {
   printf 'ML-KEM-768\toperation\tmedian us\tfastest us\n'
   for row in "${KEMS[@]}"; do

@@ -1,4 +1,5 @@
 ML-KEM-768	instructions per key exchange
-giong	554852
-giong (no AVX2)	1106033
-aws-lc-rs	556266
+giong	450251
+giong (AVX2, no AVX-512)	450378
+giong (no AVX2)	1116031
+aws-lc-rs	554945

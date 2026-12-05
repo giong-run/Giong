@@ -256,11 +256,13 @@ run_miri() {
     cargo +nightly miri test --quiet -p giong-postgres --lib --features allocator-api -- row::
     cargo +nightly miri test --quiet -p giong-mysql --lib --features allocator-api -- row::
     # giong-tls' own ML-KEM-768, ML-DSA verification and SHA-3: the
-    # volatile writes that wipe secrets, and on x86-64 the code for AVX2. Miri answers
+    # volatile writes that wipe secrets, and on x86-64 the code for AVX2 and
+    # AVX-512VL. Miri answers
     # `is_x86_feature_detected!` from the features the build switches on, so
-    # that code only runs in the second pass.
+    # that code only runs in the second and third passes.
     local pq=(pq::sha3 pq::tests::wiping pq::mlkem::tests::both_codes pq::mlkem::tests::samples
-        pq::mldsa::tests::the_inverse mldsa_referee::one_signature)
+        pq::mlkem::tests::wide pq::mldsa::tests::the_inverse pq::mldsa::tests::wide
+        mldsa_referee::one_signature)
     echo "== Miri: giong-tls (ML-KEM-768, ML-DSA and SHA-3)"
     cargo +nightly miri test --quiet -p giong-tls --lib -- "${pq[@]}"
     if [ "$(uname -m)" = x86_64 ]; then
@@ -268,6 +270,12 @@ run_miri() {
         RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+avx2,+bmi1,+bmi2" \
             CARGO_TARGET_DIR="$CARGO_TARGET_DIR/avx2" \
             cargo +nightly miri test --quiet -p giong-tls --lib -- "${pq[@]}"
+        # Keccak on four states has a third copy, compiled for AVX-512VL
+        # where the compiler can (giong-tls/build.rs).
+        echo "== Miri: giong-tls (SHA-3, the code for AVX-512VL)"
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+avx2,+bmi1,+bmi2,+avx512f,+avx512vl" \
+            CARGO_TARGET_DIR="$CARGO_TARGET_DIR/avx512" \
+            cargo +nightly miri test --quiet -p giong-tls --lib -- pq::sha3
     fi
 }
 

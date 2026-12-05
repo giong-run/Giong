@@ -397,6 +397,12 @@ is loaded.
   `fcntl(F_GETFD)` before closing a descriptor, and aws-lc-rs calls `fstat` on a thread's
   first signature (hence the warm-up signature in every thread before the seal). Run
   `tests/key_process.rs` with and without `--all-features` after touching it.
+- **A `#[target_feature]` copy only recompiles what is inlined into it.** In `src/pq`
+  of giong-tls (and its copy in giong-quic), a function compiled again for AVX-512VL
+  that calls the AVX2 function gets the AVX2 code unchanged: put the body in an
+  `#[inline(always)]` helper and call that from both. valgrind has no AVX-512, so
+  callgrind counts of `src/pq` are of the AVX2 code; time the AVX-512 path, and compare
+  every SIMD kernel bit for bit with the plain one (the `wide_*` tests).
 
 ## Where the project is going
 
