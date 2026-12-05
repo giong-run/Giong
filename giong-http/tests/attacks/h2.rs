@@ -296,7 +296,13 @@ fn ping_flood_from_a_client_that_does_not_read() {
 /// window for every entry does streams x entries of work per frame.
 #[test]
 fn settings_entries_times_open_streams() {
-    let target = Target::start(Server::new());
+    // The streams' request deadline is pushed out of the way: under
+    // ThreadSanitizer on CI the server took longer than 30 s to work
+    // through the entries, the open streams timed out waiting for their
+    // bodies, and the connection, with no stream left (so no work per entry
+    // and nothing to refuse), ended idle with GOAWAY NO_ERROR. That defence
+    // is not the one this attack tests.
+    let target = Target::start(Server::new().request_timeout(Duration::from_secs(600)));
     let mut ids = Ids::default();
     let mut out = Vec::new();
     for _ in 0..100 {
