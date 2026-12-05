@@ -121,6 +121,29 @@ So a bug that lets an attacker read the server's memory, or run code in it, can 
 
 What it costs (`bench/key-process.sh`, [results](../bench/results/key-process/README.md), 4-vCPU cloud VM): only full handshakes sign, once each, so resumed ones cost the same. A full handshake took 11-12 µs more when the key process shares the server's core (+2.9% for ECDSA P-256 and Ed25519, +1.5% for RSA-2048, client and server together), and a server pinned to one core made 3.7% fewer full handshakes per second (6,553 instead of 6,805, ECDSA P-256). When the key process has to be woken on an idle core instead, a full handshake took 51-66 µs more (+8% to +15%) on that VM, where waking an idle virtual CPU is slow. The key process holds 316 KiB of its own memory (733 KiB proportional, the program's pages being shared) and adds about 2 ms to start-up.
 
+## Key vault (off by default)
+
+`KeyVault` keeps the keys of the records above (the expanded AEAD keys, the key bytes and IVs, and a server's traffic secrets) where a memory-read bug cannot reach them. Each thread gets an arena of `memfd_secret` pages (out of the kernel's direct map, never swapped or in a core dump), tagged with a memory protection key of its own (Intel and AMD PKU) and sealed with `mseal`. The thread's PKRU register denies that key except inside a gate: one around each read's records and one around each write's. A buffer over-read or use-after-free anywhere else in the process, on any thread, faults with `SEGV_PKUERR` instead of reading a key; a test reads a key without the gate and checks for exactly that.
+
+```rust,no_run
+use giong_tls::{Certificates, KeyVault, TlsAcceptor};
+
+fn main() -> std::io::Result<()> {
+    let certs = Certificates::from_pem(&std::fs::read("cert.pem")?, &std::fs::read("key.pem")?)?;
+    let acceptor = TlsAcceptor::with_certificates(&certs)?.key_vault(KeyVault::Preferred)?;
+    // ... accept connections as above
+    Ok(())
+}
+```
+
+| Mode | What it does |
+|---|---|
+| `KeyVault::Off` | The default: the keys stay on the heap with the rest of the connection. `GIONG_TLS_VAULT=on` in the environment turns it into `Preferred`, without a rebuild. |
+| `KeyVault::Preferred` | The keys go into the vault with what the machine offers. A connection whose keys rustls keeps (TLS 1.2, a FIPS suite) keeps them on the heap. |
+| `KeyVault::Required` | The keys go into the vault behind a protection key, or the connection fails: `.key_vault()` fails with `GIONG-E2014` without PKU, and a handshake whose keys rustls keeps fails with `GIONG-E2015` before any data. Connections kernel TLS takes are not refused: their keys are in the kernel. |
+
+The cost is the gate: about 24 ns (two `WRPKRU`s), so about 48 ns per HTTPS request, 0.9% of a small keep-alive request's server CPU on our test VM and 0.2% of a 64 KiB response's. Off, the change costs 36 instructions per request and takes 8 bytes off each connection; on, a resting connection keeps 208 bytes in the vault ([`bench/results/tls-vault/`](../bench/results/tls-vault/README.md)). Without PKU (arm64, Valgrind) the vault is `memfd_secret` and sealing only; past `RLIMIT_MEMLOCK` it uses ordinary pages behind the protection key. It protects against reads, not against code an attacker runs, and not what rustls holds during the handshake or a client's next-key secrets.
+
 ## Kernel TLS
 
 With kernel TLS (kTLS), rustls still does the handshake and checks the certificates; then giong-tls hands the connection's keys to the kernel, which encrypts what the program sends and decrypts what it receives. The program keeps the same `TlsStream` API, and the kernel can send encrypted data straight from its own buffers, which is what makes zero-copy sending possible over TLS.

@@ -2498,6 +2498,45 @@ The acceptor was made with `TlsAcceptor::from_rustls`, from a rustls configurati
 
 [All error codes](README.md)
 "#),
+    (2014, r#"# GIONG-E2014: the TLS key vault is not available
+
+Raised by giong-tls, by `TlsAcceptor::key_vault` and `TlsConnector::key_vault` with `KeyVault::Required`. In code: `giong::error::Code::TlsKeyVaultUnavailable`.
+
+## What happened
+
+The key vault was required, and this machine cannot lock keys behind a memory protection key. The vault's strong form needs memory protection keys (PKU): an x86-64 CPU from Intel Skylake-SP or AMD Zen 3 on, a Linux kernel that turns them on (`ospke` in `/proc/cpuinfo`), and a hypervisor that passes them through. arm64 servers have no equivalent exposed today, and Valgrind hides PKU from the programs it runs.
+
+## How to fix it
+
+- Use `KeyVault::Preferred`, which keeps keys in the vault with whatever the machine offers (`memfd_secret` and sealing without PKU) and never fails because of it.
+- Run on a machine with PKU: `grep -w ospke /proc/cpuinfo` prints it where it is on.
+
+[All error codes](README.md)
+"#),
+    (2015, r#"# GIONG-E2015: TLS keys cannot go into the key vault
+
+Raised by giong-tls, by `TlsAcceptor::accept` and `TlsConnector::connect` on an acceptor or connector set to `KeyVault::Required`. In code: `giong::error::Code::TlsKeyVaultRefused`.
+
+## What happened
+
+The handshake finished, but the connection's keys could not move into the key vault, so the connection was closed before any data. The message says which of these it was:
+
+- The connection uses TLS 1.2. giong-tls keeps its own records, and so the vault, for TLS 1.3 only; rustls keeps a TLS 1.2 connection's keys.
+- The cipher suite is a FIPS one, whose cryptography stays in the FIPS module.
+- The acceptor or connector was made with `from_rustls` from a configuration that does not set `enable_secret_extraction`, so rustls keeps the keys.
+- `GIONG_TLS_RECORDS=rustls` keeps every connection on rustls' own records.
+- The vault could not map memory for the keys.
+
+Connections the kernel takes (kernel TLS) are not refused: their keys are in the kernel.
+
+## How to fix it
+
+- Allow TLS 1.3 only, or make sure peers offer it.
+- Set `enable_secret_extraction = true` in a rustls configuration given to `from_rustls`.
+- Use `KeyVault::Preferred` to let such connections keep their keys on the heap instead of failing.
+
+[All error codes](README.md)
+"#),
     (2030, r#"# GIONG-E2030: the key process did not start
 
 Raised by giong-tls, `Certificates::from_pem_isolated`, `Certificates::add_pem_isolated` and `Certificates::replace_pem_isolated`. In code: `giong::error::Code::KeyProcessStart`.

@@ -41,6 +41,9 @@
 #     which the other rustls servers follow; its suite hashes with SHA-384,
 #     which costs a resumed handshake about a sixth of its CPU time. The row
 #     shows how much of giong's handshake rate is that choice.
+#   * `giong-http-tls-vault` is giong-http-tls with giong-tls' key vault on
+#     (`GIONG_TLS_VAULT=on`): the record keys in protected memory, each
+#     batch of records sealed or opened behind one PKRU gate.
 #   * `cpu%` is how busy the server's core was during the measurement. Well
 #     below 100 means that the load generator was the limit, not the server.
 #     `us/req` is the server's CPU time (user + system) per request: kernel
@@ -80,6 +83,7 @@ declare -A CMD=(
   [axum-tls]="axum-tls/target/release/bench-axum-tls"
   [axum-tls-aes128]="env PREFER_AES128=1 axum-tls/target/release/bench-axum-tls"
   [giong-http-tls]="env GIONG_KTLS=off giong-http/target/release/bench-giong-http"
+  [giong-http-tls-vault]="env GIONG_KTLS=off GIONG_TLS_VAULT=on giong-http/target/release/bench-giong-http"
   [giong-http-ktls]="env GIONG_KTLS=required giong-http/target/release/bench-giong-http"
 )
 declare -A URL=(
@@ -88,6 +92,7 @@ declare -A URL=(
   [axum-tls]="https://127.0.0.1:3011"
   [axum-tls-aes128]="https://127.0.0.1:3011"
   [giong-http-tls]="https://127.0.0.1:3010"
+  [giong-http-tls-vault]="https://127.0.0.1:3010"
   [giong-http-ktls]="https://127.0.0.1:3010"
 )
 declare -A PATHS=(
@@ -107,7 +112,15 @@ if [[ " ${NAMES[*]} " == *" giong-http-ktls "* ]] && [ ! -d /sys/module/tls ]; t
 fi
 
 echo "building..." >&2
-for d in axum axum-tls giong-http; do (cd "$d" && cargo build --release -q); done
+# Only the servers measured: each name's program is in the directory its
+# command starts with.
+declare -A BUILT=()
+for s in "${NAMES[@]}"; do
+  d=${CMD[$s]##* }
+  d=${d%%/*}
+  [ -n "${BUILT[$d]:-}" ] || (cd "$d" && cargo build --release -q)
+  BUILT[$d]=1
+done
 
 # CPU time (user + system, in clock ticks) of a process and its threads.
 ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
