@@ -488,6 +488,10 @@ mod avx2 {
     /// [`super::ntt`]. Layers 128 to 16 pair whole registers; layers 8 to
     /// 2 work on 32 coefficients in two registers, shuffled so that each
     /// pair of the layer lies in the same lane of the two.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     // `g` names the group's coefficients as well as its roots.
     #[allow(clippy::needless_range_loop)]
     #[target_feature(enable = "avx2")]
@@ -531,6 +535,10 @@ mod avx2 {
 
     /// [`super::inverse_ntt`]: the layers of [`ntt`] in reverse, then the
     /// scaling.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     // `g` names the group's coefficients as well as its roots.
     #[allow(clippy::needless_range_loop)]
     #[target_feature(enable = "avx2")]
@@ -618,6 +626,10 @@ mod avx2 {
     }
 
     /// [`super::take`].
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn take(
         taken: &mut Taken,

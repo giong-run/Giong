@@ -787,6 +787,10 @@ mod avx2 {
     /// [`super::ntt`]. Layers 128 to 16 pair whole registers; layers 8 to
     /// 1 work on sixteen coefficients in two registers, shuffled so that
     /// each pair of the layer lies in the same lane of the two.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn ntt(f: &mut Poly) {
         let p = f.as_mut_ptr();
@@ -848,6 +852,10 @@ mod avx2 {
 
     /// [`super::inverse_ntt`]: the layers of [`ntt`] in reverse, then the
     /// scaling.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn inverse_ntt(f: &mut Poly) {
         let p = f.as_mut_ptr();
@@ -903,6 +911,10 @@ mod avx2 {
     }
 
     /// [`super::add_product`].
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
         let (acc, a, b) = (acc.as_mut_ptr(), a.as_ptr(), b.as_ptr());
@@ -913,6 +925,10 @@ mod avx2 {
     }
 
     /// [`super::sub_product`].
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn sub_product(w: &mut Poly, c: &Poly, t: &Poly) {
         let (w, c, t) = (w.as_mut_ptr(), c.as_ptr(), t.as_ptr());
@@ -930,6 +946,10 @@ mod avx2 {
     /// that all are are stored at once, and any eight that hold one that
     /// is not, or that would overrun the polynomial, are left to the plain
     /// code.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn take(f: &mut Poly, mut n: usize, block: &[u8; SHAKE128_RATE]) -> usize {
         // Each candidate's three bytes into a 32-bit lane, from a register
