@@ -4,10 +4,29 @@
 # change of the client's address: the runner's rebind check wants the
 # server's first one on a new path to carry a PATH_CHALLENGE, and its
 # message says only that it did not. For keyupdate runs, the first 1-RTT
-# packets whose key phase could not be read.
+# packets whose key phase could not be read. For both, the connection IDs
+# each side announced, and the first bytes of each packet the trace could
+# not read.
 #
 #   giong-quic/interop/paths.sh <out dir of run.sh>
 set -uo pipefail
+
+# The connection IDs each side announced: the source IDs of its long
+# packets and those of its NEW_CONNECTION_ID frames, with when it retired
+# one. A 1-RTT packet to an ID missing here is one the trace cannot read
+# ("Unknown QUIC connection").
+cids() {
+    tshark -r "$1" -o "tls.keylog_file:$2" \
+        -Y 'quic.long.packet_type || quic.nci.connection_id || quic.rci.sequence' \
+        -T fields -E separator='|' -e frame.time_relative -e udp.srcport -e quic.scid \
+        -e quic.nci.sequence -e quic.nci.connection_id -e quic.rci.sequence \
+        2>/dev/null |
+    awk -F'|' '{
+        dir = ($2 == 443) ? "S" : "C"
+        line = dir " scid " $3 " new " $4 ":" $5 " retired " $6
+        if (!(line in seen)) { seen[line] = 1; print "  ids " $1 " " line }
+    }' | head -n 30
+}
 
 find "$1" -path '*/rebind-*/sim/trace_node_right.pcap' -o \
     -path '*/connectionmigration/sim/trace_node_right.pcap' | sort |
@@ -22,12 +41,15 @@ while read -r pcap; do
     tshark -r "$pcap" -o "tls.keylog_file:$keys" -Y quic \
         -T fields -E separator='|' -e frame.time_relative -e ip.src -e ipv6.src \
         -e udp.srcport -e ip.dst -e ipv6.dst -e udp.dstport -e quic.frame_type \
-        -e quic.dcid 2>/dev/null |
+        -e quic.dcid -e udp.payload 2>/dev/null |
     awk -F'|' '{
         if ($4 == 443) { client = $5 $6 ":" $7; dir = "S>C" } else { client = $2 $3 ":" $4; dir = "C>S" }
         if (client != last) { left = 6; print "-- client at " client; last = client }
-        if (left > 0) { print "  " $1 " " dir " frames " $8 " dcid " $9; left-- }
+        # Not read: the first bytes, header and destination ID.
+        raw = ($9 == "") ? " head " substr($10, 1, 42) : ""
+        if (left > 0) { print "  " $1 " " dir " frames " $8 " dcid " $9 raw; left-- }
     }' | head -n 80
+    cids "$pcap" "$keys"
 done
 
 # keyupdate: the runner fails a run as soon as one 1-RTT packet has no key
@@ -41,5 +63,7 @@ while read -r pcap; do
     echo "== ${run#"$1"/} $(basename "$pcap")"
     tshark -r "$pcap" -o "tls.keylog_file:$keys" -Y 'quic.header_form == 0 && !quic.key_phase' \
         -T fields -E separator='|' -e frame.number -e frame.time_relative -e udp.srcport \
-        -e udp.dstport -e udp.length -e quic.dcid -e _ws.expert.message 2>/dev/null | head -n 5
+        -e udp.dstport -e udp.length -e quic.dcid -e _ws.expert.message -e udp.payload \
+        2>/dev/null | awk -F'|' '{ $8 = substr($8, 1, 42); print }' OFS='|' | head -n 5
+    cids "$pcap" "$keys"
 done
