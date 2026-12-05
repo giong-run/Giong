@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use crate::host::{self, Version};
 pub use crate::lockfile::{parse_lock, Locked, Source};
@@ -189,7 +189,7 @@ fn now_secs() -> u64 {
 
 fn read_cache() -> Option<Version> {
     let text = std::fs::read_to_string(cache_file()?).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
+    let v: Value = giong_json::parse(&text).ok()?;
     let at = v["checked_at"].as_u64()?;
     let now = now_secs();
     if at > now || now - at > CACHE_FOR.as_secs() {

@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::{devctl, Command};
 use crate::args::{Args, Flag, Kind};
@@ -2066,7 +2066,7 @@ fn refuse_if_running(state_dir: &Path) -> Result<(), Failure> {
     let Ok(text) = state::read_to_string(&state_dir.join("dev.json")) else {
         return Ok(());
     };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+    let Ok(v) = giong_json::parse(&text) else {
         return Ok(());
     };
     if let Some(pid) = v["pid"].as_u64() {

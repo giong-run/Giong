@@ -3,7 +3,7 @@
 //! message, a bad line must not end the session, and a tool's answer must be
 //! the same report the command prints with `--json`.
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use crate::harness::*;
 
@@ -48,7 +48,7 @@ fn session_with(dir: &std::path::Path, flags: &[&str], lines: &[String]) -> (Out
         .stdout
         .lines()
         .map(|l| {
-            serde_json::from_str(l).unwrap_or_else(|e| {
+            giong_json::parse(l).unwrap_or_else(|e| {
                 panic!("a stdout line is not JSON ({e}): {l:?}\n{}", out.dump())
             })
         })
@@ -144,7 +144,7 @@ fn a_tool_answers_with_the_commands_report() {
         let text = r["content"][0]["text"]
             .as_str()
             .unwrap_or_else(|| panic!("{command}: no text content: {r:#}"));
-        let v: Value = serde_json::from_str(text)
+        let v: Value = giong_json::parse(text)
             .unwrap_or_else(|e| panic!("{command}: the tool text is not JSON ({e}): {text}"));
         crate::schema::check_report(&v, command)
             .unwrap_or_else(|e| panic!("{command}: {e}\n{text}"));

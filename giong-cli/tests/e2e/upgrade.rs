@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::harness::{giong, toolchain, Run, TempDir, VERSION};
 
@@ -572,7 +572,7 @@ fn the_install_scripts_command_is_replaced_by_the_release_archive() {
     .unwrap();
     let (code, stdout, stderr) = run(&["upgrade", "--self", "--to", next, "--json"]);
     assert_eq!(code, 2, "{stdout}\n{stderr}");
-    let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let v: Value = giong_json::parse(stdout.trim()).unwrap();
     assert_eq!(v["error"]["code"], "GIONG-E5096", "{v:#}");
     assert_eq!(
         std::fs::read(&exe).unwrap(),
@@ -582,12 +582,12 @@ fn the_install_scripts_command_is_replaced_by_the_release_archive() {
 
     let (code, stdout, stderr) = run(&["upgrade", "--self", "--to", next, "--dry-run", "--json"]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
-    let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let v: Value = giong_json::parse(stdout.trim()).unwrap();
     assert_eq!(v["data"]["install"]["method"], "install-script", "{v:#}");
 
     let (code, stdout, stderr) = run(&["upgrade", "--self", "--to", next, "--json"]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
-    let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let v: Value = giong_json::parse(stdout.trim()).unwrap();
     assert_eq!(v["data"]["to"], next, "{v:#}");
     let (_, version, _) = run(&["--version"]);
     assert_eq!(version.trim(), format!("giong {next}"));

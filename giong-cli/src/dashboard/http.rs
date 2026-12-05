@@ -51,7 +51,7 @@ pub struct Resp {
 }
 
 impl Resp {
-    pub fn json(status: u16, v: &serde_json::Value) -> Resp {
+    pub fn json(status: u16, v: &giong_json::Value) -> Resp {
         Resp {
             status,
             content_type: "application/json",
@@ -78,7 +78,7 @@ impl Resp {
     ) -> Resp {
         Resp::json(
             status,
-            &serde_json::json!({"error": {"code": code, "message": message.into(), "fix": fix.into()}}),
+            &giong_json::json!({"error": {"code": code, "message": message.into(), "fix": fix.into()}}),
         )
     }
 }

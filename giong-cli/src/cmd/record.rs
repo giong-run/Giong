@@ -10,7 +10,7 @@ use std::io::{BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::routes::{self, BASE_FLAG};
 use super::Command;
@@ -512,7 +512,7 @@ fn save(args: &Args, rest: &[String]) -> Result<Report, Failure> {
                 )
             })?;
             names = case::names_in(&cases);
-            let v: Value = serde_json::from_str(&text).unwrap_or_default();
+            let v: Value = giong_json::parse(&text).unwrap_or_default();
             existing = v["cases"].as_array().cloned().unwrap_or_default();
         } else if !args.has("force") {
             return Err(Failure::new(
@@ -598,7 +598,7 @@ fn save(args: &Args, rest: &[String]) -> Result<Report, Failure> {
     }
     let added = built.cases.len();
     existing.extend(built.cases);
-    let text = serde_json::to_string_pretty(&case::file_json(&existing)).expect("JSON");
+    let text = giong_json::to_string_pretty(&case::file_json(&existing));
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| {
             Failure::new(
@@ -634,7 +634,7 @@ fn save(args: &Args, rest: &[String]) -> Result<Report, Failure> {
     r.data("out", json!(out.display().to_string()));
     r.data("added", json!(added));
     r.data("cases", json!(existing.len()));
-    r.data("env", json!(built.env));
+    r.data("env", json!(built.env.iter().collect::<Vec<_>>()));
     Ok(r)
 }
 

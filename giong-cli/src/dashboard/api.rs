@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::http::{Req, Resp};
 use super::Target;
@@ -73,7 +73,7 @@ fn dev_state(target: &Target) -> Option<DevState> {
 fn dev_raw(target: &Target) -> Option<Value> {
     let root = target.root.as_deref()?;
     let text = crate::state::read_to_string(&root.join(".giong").join("dev.json")).ok()?;
-    serde_json::from_str(&text).ok()
+    giong_json::parse(&text).ok()
 }
 
 /// Whether a process is alive, where that can be told cheaply.
@@ -176,7 +176,7 @@ fn mcp(target: &Target, tool: &str, args: Value) -> Resp {
 }
 
 fn profile(req: &Req, target: &Target) -> Resp {
-    let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+    let body: Value = giong_json::parse_bytes(&req.body).unwrap_or(json!({}));
     let ms = body["duration_ms"]
         .as_u64()
         .unwrap_or(1000)
@@ -314,7 +314,7 @@ pub fn read_lines(path: &Path, after: Option<u64>) -> std::io::Result<(u64, u64,
 pub fn entry(at: u64, line: &str) -> Value {
     let trimmed = line.trim_start();
     if trimmed.starts_with('{') {
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Ok(v) = giong_json::parse(trimmed) {
             if v.is_object() {
                 let kind = match v["event"].as_str() {
                     Some("request") | Some("request cancelled") => "request",
@@ -359,7 +359,7 @@ fn log(req: &Req, target: &Target) -> Resp {
 }
 
 fn send(req: &Req, target: &Target) -> Resp {
-    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+    let Ok(body) = giong_json::parse_bytes(&req.body) else {
         return Resp::error(
             400,
             "GIONG-E5000",
@@ -474,7 +474,7 @@ pub fn exchange_number(path: &Path, at: u64) -> std::io::Result<Option<usize>> {
 }
 
 fn record_save(req: &Req, target: &Target) -> Resp {
-    let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+    let body: Value = giong_json::parse_bytes(&req.body).unwrap_or(json!({}));
     let Some(at) = body["at"].as_u64() else {
         return Resp::error(
             400,
@@ -543,7 +543,7 @@ fn record_save(req: &Req, target: &Target) -> Resp {
         cmd.arg("--append");
     }
     match cmd.output() {
-        Ok(out) => match serde_json::from_slice::<Value>(&out.stdout) {
+        Ok(out) => match giong_json::parse_bytes(&out.stdout) {
             Ok(v) => Resp::json(if out.status.success() { 200 } else { 400 }, &v),
             Err(_) => Resp::error(
                 500,

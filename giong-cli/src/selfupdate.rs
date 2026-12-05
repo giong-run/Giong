@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use crate::code::Code;
 use crate::host::{self, Version};

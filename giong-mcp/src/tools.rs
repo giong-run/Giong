@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use giong::observe::{self, Location, PollProfile, Snapshot, WorkerState};
 use giong::{ChosenBy, DriverChoice, Handle, JoinError};
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use crate::limits;
 use crate::proc;
@@ -205,11 +205,7 @@ pub(crate) fn list() -> Value {
 
 /// `None` for an unknown tool; `Err` for a call the tool refuses, with a
 /// message for the agent.
-pub(crate) async fn call(
-    state: &State,
-    name: &str,
-    args: &Map<String, Value>,
-) -> Option<Result<Value, String>> {
+pub(crate) async fn call(state: &State, name: &str, args: &Map) -> Option<Result<Value, String>> {
     Some(match name {
         "overview" => no_args(args).map(|()| overview(state)),
         "workers" => match no_args(args) {
@@ -234,11 +230,11 @@ pub(crate) async fn call(
     })
 }
 
-fn no_args(args: &Map<String, Value>) -> Result<(), String> {
+fn no_args(args: &Map) -> Result<(), String> {
     check_args(args, &[])
 }
 
-pub(crate) fn check_args(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+pub(crate) fn check_args(args: &Map, allowed: &[&str]) -> Result<(), String> {
     match args.keys().find(|k| !allowed.contains(&k.as_str())) {
         None => Ok(()),
         Some(k) if allowed.is_empty() => {
@@ -252,7 +248,7 @@ pub(crate) fn check_args(args: &Map<String, Value>, allowed: &[&str]) -> Result<
 }
 
 pub(crate) fn int_arg(
-    args: &Map<String, Value>,
+    args: &Map,
     name: &str,
     default: Option<u64>,
     min: u64,
@@ -564,20 +560,20 @@ async fn workers(state: &State) -> Value {
             let o = v.as_object_mut().expect("object");
             match snap {
                 Ok(s) => {
-                    o.insert("tasks".into(), json!(s.tasks));
-                    o.insert("runnable".into(), json!(s.runnable));
-                    o.insert("timers".into(), json!(s.timers));
-                    o.insert("io_in_flight".into(), json!(s.io_in_flight));
+                    o.insert("tasks", json!(s.tasks));
+                    o.insert("runnable", json!(s.runnable));
+                    o.insert("timers", json!(s.timers));
+                    o.insert("io_in_flight", json!(s.io_in_flight));
                     o.insert(
-                        "recv_buffers".into(),
+                        "recv_buffers",
                         json!({ "total": s.recv_buffers, "free": s.recv_buffers_free }),
                     );
-                    o.insert("draining".into(), json!(s.draining));
+                    o.insert("draining", json!(s.draining));
                 }
                 Err(e) => {
-                    o.insert("tasks".into(), json!(p.tasks));
-                    o.insert("runnable".into(), json!(p.runnable));
-                    o.insert("snapshot_error".into(), json!(e));
+                    o.insert("tasks", json!(p.tasks));
+                    o.insert("runnable", json!(p.runnable));
+                    o.insert("snapshot_error", json!(e));
                 }
             }
             v
@@ -586,7 +582,7 @@ async fn workers(state: &State) -> Value {
     json!({ "workers": list })
 }
 
-async fn tasks(state: &State, args: &Map<String, Value>) -> Result<Value, String> {
+async fn tasks(state: &State, args: &Map) -> Result<Value, String> {
     check_args(args, &["worker", "limit"])?;
     let n = state.target.workers() as u64;
     let only = int_arg(args, "worker", None, 0, n.saturating_sub(1))?;
@@ -683,7 +679,7 @@ async fn sources(state: &State) -> Value {
                 "total": object(&sum),
                 "per_worker": per.iter().map(|(w, stats)| {
                     let mut o = object(stats);
-                    o.as_object_mut().expect("object").insert("worker".into(), json!(w));
+                    o.as_object_mut().expect("object").insert("worker", json!(w));
                     o
                 }).collect::<Vec<_>>(),
             })
@@ -692,7 +688,7 @@ async fn sources(state: &State) -> Value {
     let mut out = json!({ "sources": list, "unanswered": unanswered });
     if list_is_empty(&out) {
         out.as_object_mut().expect("object").insert(
-            "note".into(),
+            "note",
             json!(
                 "nothing is registered: giong-postgres, giong-mysql and giong-redis pools \
                    register themselves; other code can with giong::observe::register"
@@ -707,7 +703,7 @@ async fn sources(state: &State) -> Value {
 /// The grants alive in the process and the latest decisions they journaled.
 /// Grants and their journal are process-wide, so no worker is asked.
 #[cfg(feature = "unstable-grants")]
-fn grants(args: &Map<String, Value>) -> Result<Value, String> {
+fn grants(args: &Map) -> Result<Value, String> {
     use giong::grant::{self, Verdict};
     check_args(args, &["limit"])?;
     let limit = int_arg(args, "limit", Some(50), 1, 1024)?.unwrap_or(50) as usize;
@@ -756,7 +752,7 @@ fn grants(args: &Map<String, Value>) -> Result<Value, String> {
     let mut out = json!({ "grants": grants, "decisions": decisions });
     if out["grants"].as_array().is_some_and(Vec::is_empty) {
         out.as_object_mut().expect("object").insert(
-            "note".into(),
+            "note",
             json!(
                 "no capability grant is alive: the service runs no work under \
                  Scope::grant, or its grants have finished"
@@ -794,7 +790,7 @@ async fn routes(state: &State) -> Value {
     let apps: Vec<Value> = apps
         .into_iter()
         .map(|(j, workers)| {
-            let parsed: Value = serde_json::from_str(&j).unwrap_or_else(
+            let parsed: Value = giong_json::parse(&j).unwrap_or_else(
                 |e| json!({ "routes": [], "error": format!("unreadable route list: {e}") }),
             );
             json!({ "workers": workers, "routes": parsed["routes"].clone() })
@@ -803,7 +799,7 @@ async fn routes(state: &State) -> Value {
     let mut out = json!({ "apps": apps, "unanswered": unanswered });
     if out["apps"].as_array().is_some_and(Vec::is_empty) {
         out.as_object_mut().expect("object").insert(
-            "note".into(),
+            "note",
             json!(
                 "no giong-web app is alive on any worker: the service builds none, builds it \
                  after this call, or serves HTTP without giong-web"
@@ -828,7 +824,7 @@ impl Drop for ProfileGuard<'_> {
     }
 }
 
-async fn profile(state: &State, args: &Map<String, Value>) -> Result<Value, String> {
+async fn profile(state: &State, args: &Map) -> Result<Value, String> {
     check_args(args, &["duration_ms", "limit"])?;
     let duration_ms = int_arg(args, "duration_ms", Some(1000), 100, 10_000)?.unwrap_or(1000);
     let limit = int_arg(args, "limit", Some(20), 1, 500)?.unwrap_or(20) as usize;

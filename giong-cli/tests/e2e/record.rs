@@ -8,7 +8,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use crate::harness::*;
 
@@ -169,7 +169,7 @@ fn a_log_becomes_cases_that_replay_against_new_ids() {
     out.report("record");
     out.expect_code(0);
     let text = std::fs::read_to_string(&cases).unwrap();
-    let file: Value = serde_json::from_str(&text).expect("the case file is JSON");
+    let file: Value = giong_json::parse(&text).expect("the case file is JSON");
     assert_eq!(file["cases"].as_array().map(Vec::len), Some(2), "{text}");
     // The id the service made, and its timestamp, are placeholders now; the
     // redacted header is read from the environment, never written.
@@ -288,7 +288,7 @@ fn a_saved_case_holds_no_secret_from_a_body_or_a_query() {
         return;
     }
     const SECRETS: [&str; 3] = ["hunter2-SECRET", "AK-SECRET-123", "4242424242424242"];
-    let mut login: Value = serde_json::from_str(&exchange(
+    let mut login: Value = giong_json::parse(&exchange(
         "POST",
         "/login",
         json!([["content-type", "application/json"]]),

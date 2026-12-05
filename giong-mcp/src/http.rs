@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use giong::Handle;
 use giong_http::{Request, Response, Server};
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use crate::rpc;
 use crate::tools::State;
@@ -118,7 +118,7 @@ pub(crate) async fn answer(state: &State, settings: &Settings, req: Request) -> 
             return plain(400, "unsupported MCP-Protocol-Version");
         }
     }
-    let message: Value = match serde_json::from_slice(req.body()) {
+    let message: Value = match giong_json::parse_bytes(req.body()) {
         Ok(m) => m,
         Err(e) => {
             let body = rpc::error_response(Value::Null, -32700, &format!("parse error: {e}"));

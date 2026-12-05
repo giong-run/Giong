@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::Command as Cmd;
 use crate::args::{Args, Flag, Kind};
@@ -494,7 +494,7 @@ pub(crate) fn build_release(
     }
     let mut bins: Vec<(String, PathBuf)> = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Ok(m) = serde_json::from_str::<Value>(line) else {
+        let Ok(m) = giong_json::parse(line) else {
             continue;
         };
         if m["reason"] != "compiler-artifact" {
@@ -796,7 +796,7 @@ fn round_json(r: &Round) -> Value {
         "round": r.round, "build": r.role, "label": r.label, "rate": r.rate,
         "answered": o.answered(), "rps": (o.rps() * 10.0).round() / 10.0,
         "failed": o.failed, "first_error": o.first_error,
-        "statuses": o.statuses.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        "statuses": o.statuses.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<giong_json::Map>(),
         "p50_us": us(h.quantile(0.5)), "p90_us": us(h.quantile(0.9)), "p99_us": us(h.quantile(0.99)),
         "p999_us": us(h.quantile(0.999)), "max_us": us(h.max()),
         "generator_lag_p99_us": us(o.lag.quantile(0.99)),
@@ -1156,7 +1156,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         "builds",
         json!(builds
             .iter()
-            .map(|b| json!({"build": b.role, "label": b.label, "binary": b.binary}))
+            .map(|b| json!({"build": b.role, "label": b.label, "binary": b.binary.display().to_string()}))
             .collect::<Vec<_>>()),
     );
     finish(
@@ -1329,7 +1329,7 @@ fn finish(
             ));
         }
         let mut cells = Vec::new();
-        let mut obj = serde_json::Map::new();
+        let mut obj = giong_json::Map::new();
         for (name, f, higher_is_worse) in &metrics {
             let c = compare(
                 &metric(&base, f.as_ref()),
@@ -1424,7 +1424,7 @@ fn finish(
         json!(rounds.iter().map(round_json).collect::<Vec<_>>()),
     );
     r.data("compare", summary);
-    r.data("csv", json!(path));
+    r.data("csv", json!(path.map(|p| p.display().to_string())));
     r.data("notes", json!(notes));
     Ok(())
 }

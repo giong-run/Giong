@@ -6,7 +6,7 @@
 //! and refuses to write a value that still looks like a secret: case files
 //! are tests, meant to be committed.
 
-use serde_json::Value;
+use giong_json::Value;
 
 use super::matcher::{self, Part};
 
@@ -318,7 +318,7 @@ pub fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use giong_json::json;
 
     #[test]
     fn secret_names() {

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use serde_json::json;
+use giong_json::json;
 
 use super::routes::{BASE_FLAG, MCP_FLAG};
 use super::Command;

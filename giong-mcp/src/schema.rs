@@ -6,7 +6,7 @@
 //! answer, say) is in `properties` but not in `required`. Objects accept
 //! fields they do not list, so that adding one is not a breaking change.
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })

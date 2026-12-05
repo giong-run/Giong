@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use serde_json::json;
+use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};

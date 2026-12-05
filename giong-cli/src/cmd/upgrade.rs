@@ -17,7 +17,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
@@ -857,7 +857,7 @@ fn project_upgrade(args: &Args) -> Result<Report, Failure> {
 }
 
 fn lock_json(lock: &[versions::Locked]) -> Value {
-    let mut m = serde_json::Map::new();
+    let mut m = giong_json::Map::new();
     for c in versions::giong_from_registry(lock) {
         m.insert(c.name.clone(), json!(c.version.to_string()));
     }
@@ -874,7 +874,7 @@ fn msrv(root: &Path, target: Version, offline: bool) -> Result<(), Failure> {
         "1".into(),
     ];
     let meta: Value = match cargo_step(root, &args, offline) {
-        Ok(out) => serde_json::from_str(&out).unwrap_or(Value::Null),
+        Ok(out) => giong_json::parse(&out).unwrap_or(Value::Null),
         Err(e) => {
             return Err(Failure::new(
                 Code::CARGO_FAILED,

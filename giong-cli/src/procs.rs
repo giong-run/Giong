@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use crate::state;
 
@@ -58,7 +58,7 @@ pub fn list(root: &Path) -> Vec<Entry> {
     let Ok(text) = state::read_to_string(&path(root)) else {
         return Vec::new();
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+    let Ok(doc) = giong_json::parse(&text) else {
         return Vec::new();
     };
     doc["processes"]

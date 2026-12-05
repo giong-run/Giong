@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
@@ -442,7 +442,7 @@ fn merge_mcp(existing: Option<&str>) -> Change {
     let mut doc = match existing {
         None => Value::Object(Map::new()),
         Some(text) if text.trim().is_empty() => Value::Object(Map::new()),
-        Some(text) => match serde_json::from_str::<Value>(text) {
+        Some(text) => match giong_json::parse(text) {
             Ok(v) => v,
             Err(e) => return invalid(format!("it is not valid JSON: {e}")),
         },
@@ -471,7 +471,7 @@ fn merge_mcp(existing: Option<&str>) -> Change {
     } else {
         String::new()
     };
-    text.push_str(&serde_json::to_string_pretty(&doc).expect("a Value always serialises"));
+    text.push_str(&giong_json::to_string_pretty(&doc));
     text.push('\n');
     Change::Write(text)
 }
@@ -992,7 +992,7 @@ mod tests {
         )) {
             Change::Write(t) => {
                 assert!(t.starts_with('\u{feff}'));
-                let v: Value = serde_json::from_str(&t[3..]).unwrap();
+                let v: Value = giong_json::parse(&t[3..]).unwrap();
                 assert_eq!(v["mcpServers"]["db"]["command"], "psql");
                 assert_eq!(v["mcpServers"]["giong"]["args"][0], "mcp");
             }
@@ -1092,7 +1092,7 @@ mod tests {
         );
         assert!(skill.contains(&format!("Built from giong {GIONG_VERSION}.")));
         assert!(skill.contains(OWNED));
-        let mcp: Value = serde_json::from_str(&read(&dir, ".mcp.json")).unwrap();
+        let mcp: Value = giong_json::parse(&read(&dir, ".mcp.json")).unwrap();
         assert_eq!(mcp["mcpServers"]["giong"]["args"][0], "mcp");
         assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1);
 
@@ -1135,7 +1135,7 @@ mod tests {
         );
 
         let text = read(&dir, ".mcp.json");
-        let mcp: Value = serde_json::from_str(&text).unwrap();
+        let mcp: Value = giong_json::parse(&text).unwrap();
         assert_eq!(mcp["mcpServers"]["db"]["command"], "pg-mcp");
         assert_eq!(
             mcp["mcpServers"]["giong"]["command"], "/opt/giong",
