@@ -168,11 +168,22 @@ fn ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
     }
 }
 
-wide! {
 /// NTT (FIPS 204, algorithm 41), in place. Coefficients below q in
 /// absolute value on the way in; each of the eight layers lets them grow
 /// by q at most, so they stay below 9q.
 fn ntt(f: &mut Poly) {
+    #[cfg(target_arch = "x86_64")]
+    if super::has_wide() {
+        // SAFETY: the processor has AVX2: `has_wide` asked it.
+        unsafe { avx2::ntt(f) };
+        return;
+    }
+    ntt_any(f);
+}
+
+wide! {
+/// [`ntt`] in plain Rust.
+fn ntt_any(f: &mut Poly) {
     let mut k = 1;
     ntt_layer::<128>(f, &mut k);
     ntt_layer::<64>(f, &mut k);
@@ -199,12 +210,27 @@ fn inverse_ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
     }
 }
 
-wide! {
 /// NTT⁻¹ (FIPS 204, algorithm 42), in place, and times 2³² mod q, which
 /// undoes the 2⁻³² of a Montgomery product taken before it. Coefficients
 /// below q in absolute value on the way in (the sums grow to 256q, which
 /// an `i32` holds) and below q on the way out.
 fn inverse_ntt(f: &mut Poly) {
+    #[cfg(target_arch = "x86_64")]
+    if super::has_wide() {
+        // SAFETY: the processor has AVX2: `has_wide` asked it.
+        unsafe { avx2::inverse_ntt(f) };
+        return;
+    }
+    inverse_ntt_any(f);
+}
+
+/// 2⁶⁴/256 mod q: the 1/256 of the inverse NTT, and 2³² twice, since the
+/// Montgomery product takes one away.
+const INVERSE_SCALE: i32 = 41_978;
+
+wide! {
+/// [`inverse_ntt`] in plain Rust.
+fn inverse_ntt_any(f: &mut Poly) {
     let mut k = N;
     inverse_ntt_layer::<1>(f, &mut k);
     inverse_ntt_layer::<2>(f, &mut k);
@@ -214,60 +240,71 @@ fn inverse_ntt(f: &mut Poly) {
     inverse_ntt_layer::<32>(f, &mut k);
     inverse_ntt_layer::<64>(f, &mut k);
     inverse_ntt_layer::<128>(f, &mut k);
-    // 2⁶⁴/256 mod q: the 1/256 of the inverse, and 2³² twice, since
-    // the Montgomery product takes one away.
-    const F: i64 = 41_978;
     for a in f.iter_mut() {
-        *a = montgomery(F * i64::from(*a));
+        *a = montgomery(i64::from(INVERSE_SCALE) * i64::from(*a));
     }
 }
 }
 
-wide! {
 /// `acc` plus the product of `a` and `b`, coefficient by coefficient, in
 /// the NTT domain, times 2⁻³².
 fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
+    #[cfg(target_arch = "x86_64")]
+    if super::has_wide() {
+        // SAFETY: the processor has AVX2: `has_wide` asked it.
+        unsafe { avx2::add_product(acc, a, b) };
+        return;
+    }
     for ((acc, a), b) in acc.iter_mut().zip(a).zip(b) {
         *acc += montgomery(i64::from(*a) * i64::from(*b));
     }
 }
-}
 
-/// The numbers of `bits` bits each that `bytes` holds, the first in its
-/// low bits (SimpleBitUnpack, FIPS 204, algorithm 18): `bytes` is
-/// 32·`bits` long.
-fn unpack(bytes: &[u8], bits: u32, out: &mut Poly) {
-    debug_assert_eq!(bytes.len(), 32 * bits as usize);
-    let mask = (1u64 << bits) - 1;
-    let mut acc = 0u64;
-    let mut have = 0;
-    let mut bytes = bytes.iter();
-    for c in out.iter_mut() {
-        while have < bits {
-            acc |= u64::from(*bytes.next().expect("32·bits bytes")) << have;
-            have += 8;
-        }
-        *c = (acc & mask) as i32;
-        acc >>= bits;
-        have -= bits;
+/// `w` minus the product of `c` and `t`, coefficient by coefficient, in
+/// the NTT domain, times 2⁻³², then reduced: `w` below 8q in absolute
+/// value before, at most 6,283,008 after.
+fn sub_product(w: &mut Poly, c: &Poly, t: &Poly) {
+    #[cfg(target_arch = "x86_64")]
+    if super::has_wide() {
+        // SAFETY: the processor has AVX2: `has_wide` asked it.
+        unsafe { avx2::sub_product(w, c, t) };
+        return;
+    }
+    for ((w, c), t) in w.iter_mut().zip(c).zip(t) {
+        *w = reduce32(*w - montgomery(i64::from(*c) * i64::from(*t)));
     }
 }
 
-/// The coefficients, `bits` bits each, the first in the low bits
-/// (SimpleBitPack, FIPS 204, algorithm 16): `out` is 32·`bits` long.
-fn pack(f: &Poly, bits: u32, out: &mut [u8]) {
-    debug_assert_eq!(out.len(), 32 * bits as usize);
-    let mut acc = 0u64;
-    let mut have = 0;
-    let mut out = out.iter_mut();
-    for c in f {
-        acc |= (*c as u64) << have;
-        have += bits;
-        while have >= 8 {
-            *out.next().expect("32·bits bytes") = acc as u8;
-            acc >>= 8;
-            have -= 8;
+/// The numbers of `BITS` bits each that `bytes` holds, the first in its
+/// low bits (SimpleBitUnpack, FIPS 204, algorithm 18): `bytes` is
+/// 32·`BITS` long. Four numbers take `BITS`/2 bytes (`BITS` is even in
+/// every use), read as one little-endian word.
+#[inline(always)]
+fn unpack<const BITS: usize>(bytes: &[u8], out: &mut Poly) {
+    debug_assert_eq!(bytes.len(), 32 * BITS);
+    let mask = (1u32 << BITS) - 1;
+    for (four, out) in bytes.chunks_exact(BITS / 2).zip(out.chunks_exact_mut(4)) {
+        let mut word = [0u8; 16];
+        word[..BITS / 2].copy_from_slice(four);
+        let word = u128::from_le_bytes(word);
+        for (i, c) in out.iter_mut().enumerate() {
+            *c = ((word >> (BITS * i)) as u32 & mask) as i32;
         }
+    }
+}
+
+/// The coefficients, `BITS` bits each and not negative, the first in the
+/// low bits (SimpleBitPack, FIPS 204, algorithm 16): `out` is 32·`BITS`
+/// long. The reverse of [`unpack`].
+#[inline(always)]
+fn pack<const BITS: usize>(f: &Poly, out: &mut [u8]) {
+    debug_assert_eq!(out.len(), 32 * BITS);
+    for (four, out) in f.chunks_exact(4).zip(out.chunks_exact_mut(BITS / 2)) {
+        let mut word = 0u128;
+        for (i, c) in four.iter().enumerate() {
+            word |= u128::from(*c as u32) << (BITS * i);
+        }
+        out.copy_from_slice(&word.to_le_bytes()[..BITS / 2]);
     }
 }
 
@@ -275,8 +312,19 @@ fn pack(f: &Poly, bits: u32, out: &mut [u8]) {
 /// FIPS 204, algorithm 30): every three bytes, with the top bit cleared,
 /// that are a number below q, after the `n` there are. Gives how many
 /// there are now.
-fn take(f: &mut Poly, mut n: usize, block: &[u8; SHAKE128_RATE]) -> usize {
-    for c in block.chunks_exact(3) {
+fn take(f: &mut Poly, n: usize, block: &[u8; SHAKE128_RATE]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if super::has_wide() {
+        // SAFETY: the processor has AVX2: `has_wide` asked it.
+        return unsafe { avx2::take(f, n, block) };
+    }
+    take_from(f, n, block)
+}
+
+/// [`take`] in plain Rust, from any number of whole candidates.
+#[inline(always)]
+fn take_from(f: &mut Poly, mut n: usize, bytes: &[u8]) -> usize {
+    for c in bytes.chunks_exact(3) {
         if n == N {
             break;
         }
@@ -300,8 +348,10 @@ fn add_matrix_times(p: &Params, rho: &[u8; 32], z: &[Poly], w: &mut [Poly], a: &
     let at = |e: usize| [(e % p.l) as u8, (e / p.l) as u8];
     let mut entry = 0;
     if super::has_wide() {
-        while entry + 4 <= entries {
-            let tails = [0, 1, 2, 3].map(|k| at(entry + k));
+        // The last few entries too, with the last one again in the lanes
+        // left over: four states take less time than two alone.
+        while entry < entries {
+            let tails = [0, 1, 2, 3].map(|k| at((entry + k).min(entries - 1)));
             let mut xof = shake128x4(rho, [&tails[0], &tails[1], &tails[2], &tails[3]]);
             let mut n = [0; 4];
             let mut blocks = [[0u8; SHAKE128_RATE]; 4];
@@ -315,7 +365,7 @@ fn add_matrix_times(p: &Params, rho: &[u8; 32], z: &[Poly], w: &mut [Poly], a: &
                 }
                 xof.next();
             }
-            for (k, a) in a.iter().enumerate() {
+            for (k, a) in a.iter().enumerate().take(entries - entry) {
                 let e = entry + k;
                 add_product(&mut w[e / p.l], a, &z[e % p.l]);
             }
@@ -435,6 +485,54 @@ fn use_hint_by_division(gamma2: i32, r: i32, hint: bool) -> i32 {
     }
 }
 
+wide! {
+/// One polynomial of the response z from its `bytes` in a signature, γ₁
+/// = 2^`gamma1_bits`: each coefficient is γ₁ minus the number written.
+/// Whether every coefficient is below γ₁ − β in absolute value, as it
+/// must be.
+fn response(bytes: &[u8], z: &mut Poly, gamma1_bits: u32, beta: i32) -> bool {
+    if gamma1_bits == 17 {
+        unpack::<18>(bytes, z);
+    } else {
+        unpack::<20>(bytes, z);
+    }
+    let gamma1 = 1 << gamma1_bits;
+    let mut large = false;
+    for c in z.iter_mut() {
+        *c = gamma1 - *c;
+        large |= c.abs() >= gamma1 - beta;
+    }
+    !large
+}
+}
+
+wide! {
+/// One row of t1 from its 320 bytes in a public key, times 2ᵈ: below
+/// 2²³, so below q.
+fn public_row(bytes: &[u8], t: &mut Poly) {
+    unpack::<10>(bytes, t);
+    for x in t.iter_mut() {
+        *x <<= D;
+    }
+}
+}
+
+wide! {
+/// One row of w1, written out to `out`, from w′ below q in absolute
+/// value and the hints of the row.
+fn high_bits(w: &mut Poly, hinted: &[bool; N], narrow: bool, out: &mut [u8]) {
+    for c in w.iter_mut() {
+        *c += (*c >> 31) & Q;
+    }
+    use_hints(w, hinted, narrow);
+    if narrow {
+        pack::<6>(w, out);
+    } else {
+        pack::<4>(w, out);
+    }
+}
+}
+
 /// What a verification works on: about 19 KiB, kept off the stack.
 struct Work {
     /// ẑ, the response in the NTT domain.
@@ -512,14 +610,9 @@ pub(crate) fn verify_mu(p: &Params, public_key: &[u8], mu: &[u8; 64], signature:
 
     // z: each coefficient is γ₁ minus what is written, and must be below
     // γ₁ − β in absolute value.
-    let gamma1 = 1 << p.gamma1_bits;
     for (z, bytes) in z.iter_mut().zip(z_bytes.chunks_exact(p.z_len())) {
-        unpack(bytes, p.gamma1_bits + 1, z);
-        for c in z.iter_mut() {
-            *c = gamma1 - *c;
-            if c.abs() >= gamma1 - p.beta {
-                return false;
-            }
+        if !response(bytes, z, p.gamma1_bits, p.beta) {
+            return false;
         }
         ntt(z);
     }
@@ -535,32 +628,340 @@ pub(crate) fn verify_mu(p: &Params, public_key: &[u8], mu: &[u8; 64], signature:
     let mut w1 = [0u8; MAX_K * 192];
     for (i, (w, t1)) in w.iter_mut().zip(t1.chunks_exact(320)).enumerate() {
         let t = &mut a[0];
-        unpack(t1, 10, t);
-        for x in t.iter_mut() {
-            // Below 2²³, so below q.
-            *x <<= D;
-        }
+        public_row(t1, t);
         ntt(t);
-        for ((w, t), c) in w.iter_mut().zip(t.iter()).zip(&c) {
-            // Below 8q in absolute value before the reduction.
-            *w = reduce32(*w - montgomery(i64::from(*c) * i64::from(*t)));
-        }
+        // w below 8q in absolute value before the reduction.
+        sub_product(w, &c, t);
         inverse_ntt(w);
         let mut hinted = [false; N];
         for &at in &y[bounds[i]..bounds[i + 1]] {
             hinted[usize::from(at)] = true;
         }
-        for c in w.iter_mut() {
-            *c += (*c >> 31) & Q;
-        }
-        use_hints(w, &hinted, p.gamma2 == (Q - 1) / 88);
-        pack(w, p.w1_bits(), &mut w1[i * w1_len..(i + 1) * w1_len]);
+        high_bits(
+            w,
+            &hinted,
+            p.gamma2 == (Q - 1) / 88,
+            &mut w1[i * w1_len..(i + 1) * w1_len],
+        );
     }
 
     // c̃ must be the hash of μ and w1; a SHAKE256 output is the first
     // bytes of any longer one.
     let again: [u8; 64] = shake256(&[mu, &w1[..p.k * w1_len]]);
     again[..p.c_tilde] == *c_tilde
+}
+
+/// The NTTs, the products and the sampling of the matrix with AVX2, eight
+/// coefficients a register: what the code above does, to the bit, in a
+/// tenth of the instructions or less. A Montgomery product here takes the
+/// even and the odd lanes through `vpmuldq` apart and joins them; it is
+/// [`montgomery`] lane by lane, so the NTTs give exactly what the plain
+/// ones give, which the tests below check.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blend_epi32, _mm256_castsi256_ps,
+        _mm256_cmpgt_epi32, _mm256_loadu_si256, _mm256_movemask_ps, _mm256_mul_epi32,
+        _mm256_mullo_epi32, _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set1_epi32,
+        _mm256_setr_epi8, _mm256_slli_epi64, _mm256_srai_epi32, _mm256_srli_epi64,
+        _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_epi64, _mm256_unpackhi_epi64,
+        _mm256_unpacklo_epi64,
+    };
+
+    use super::{take_from, Poly, INVERSE_SCALE, N, Q, QINV, SHAKE128_RATE, ZETAS};
+
+    /// The zetas of one of the three narrowest layers (`len` 4, 2 or 1)
+    /// for each group of sixteen coefficients, in the order of the lanes
+    /// that [`ntt`] and [`inverse_ntt`] give them (negated for the
+    /// inverse), or each times q⁻¹ mod 2³² where `qinv` is set.
+    const fn narrow_zetas(len: usize, inverse: bool, qinv: bool) -> [[i32; 8]; 16] {
+        // Which block of the group each lane's pair belongs to.
+        let lanes: [usize; 8] = match len {
+            4 => [0, 0, 0, 0, 1, 1, 1, 1],
+            2 => [0, 0, 2, 2, 1, 1, 3, 3],
+            _ => [0, 4, 1, 5, 2, 6, 3, 7],
+        };
+        let per_group = 8 / len;
+        let mut table = [[0; 8]; 16];
+        let mut g = 0;
+        while g < 16 {
+            let mut i = 0;
+            while i < 8 {
+                let block = g * per_group + lanes[i];
+                let zeta = if inverse {
+                    -ZETAS[N / len - 1 - block]
+                } else {
+                    ZETAS[N / (2 * len) + block]
+                };
+                table[g][i] = if qinv { zeta.wrapping_mul(QINV) } else { zeta };
+                i += 1;
+            }
+            g += 1;
+        }
+        table
+    }
+
+    /// The zetas of layers 4, 2 and 1, then the same times q⁻¹.
+    static FORWARD: [[[i32; 8]; 16]; 6] = [
+        narrow_zetas(4, false, false),
+        narrow_zetas(2, false, false),
+        narrow_zetas(1, false, false),
+        narrow_zetas(4, false, true),
+        narrow_zetas(2, false, true),
+        narrow_zetas(1, false, true),
+    ];
+    static INVERSE: [[[i32; 8]; 16]; 6] = [
+        narrow_zetas(4, true, false),
+        narrow_zetas(2, true, false),
+        narrow_zetas(1, true, false),
+        narrow_zetas(4, true, true),
+        narrow_zetas(2, true, true),
+        narrow_zetas(1, true, true),
+    ];
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load(at: *const i32) -> __m256i {
+        _mm256_loadu_si256(at.cast())
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store(at: *mut i32, v: __m256i) {
+        _mm256_storeu_si256(at.cast(), v)
+    }
+
+    /// `montgomery(a·b)` in each lane, given `bq`, b·q⁻¹ mod 2³².
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mul(a: __m256i, b: __m256i, bq: __m256i) -> __m256i {
+        let q = _mm256_set1_epi32(Q);
+        // vpmuldq multiplies the even lanes: the odd ones are moved down.
+        let (a1, b1, bq1) = (
+            _mm256_srli_epi64(a, 32),
+            _mm256_srli_epi64(b, 32),
+            _mm256_srli_epi64(bq, 32),
+        );
+        // t = a·b·q⁻¹ mod 2³² in the low half; a·b − t·q has nothing in
+        // its low half, and its high half is the answer.
+        let t0 = _mm256_mul_epi32(a, bq);
+        let t1 = _mm256_mul_epi32(a1, bq1);
+        let r0 = _mm256_sub_epi64(_mm256_mul_epi32(a, b), _mm256_mul_epi32(t0, q));
+        let r1 = _mm256_sub_epi64(_mm256_mul_epi32(a1, b1), _mm256_mul_epi32(t1, q));
+        _mm256_blend_epi32(_mm256_srli_epi64(r0, 32), r1, 0xaa)
+    }
+
+    /// `montgomery(a·b)` in each lane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mul_any(a: __m256i, b: __m256i) -> __m256i {
+        mul(a, b, _mm256_mullo_epi32(b, _mm256_set1_epi32(QINV)))
+    }
+
+    /// `montgomery(a·zeta)` in each lane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mul_by(a: __m256i, zeta: i32) -> __m256i {
+        mul(
+            a,
+            _mm256_set1_epi32(zeta),
+            _mm256_set1_epi32(zeta.wrapping_mul(QINV)),
+        )
+    }
+
+    /// A butterfly of the NTT: (a + b·ζ, a − b·ζ).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn forward(a: __m256i, b: __m256i, z: __m256i, zq: __m256i) -> (__m256i, __m256i) {
+        let t = mul(b, z, zq);
+        (_mm256_add_epi32(a, t), _mm256_sub_epi32(a, t))
+    }
+
+    /// A butterfly of the inverse: (a + b, (a − b)·ζ).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn backward(a: __m256i, b: __m256i, z: __m256i, zq: __m256i) -> (__m256i, __m256i) {
+        (_mm256_add_epi32(a, b), mul(_mm256_sub_epi32(a, b), z, zq))
+    }
+
+    /// [`super::ntt`]. Layers 128 to 16 pair whole registers; layers 8 to
+    /// 1 work on sixteen coefficients in two registers, shuffled so that
+    /// each pair of the layer lies in the same lane of the two.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn ntt(f: &mut Poly) {
+        let p = f.as_mut_ptr();
+        let mut k = 1;
+        let mut len = 128;
+        while len >= 16 {
+            let mut start = 0;
+            while start < N {
+                let (z, zq) = (
+                    _mm256_set1_epi32(ZETAS[k]),
+                    _mm256_set1_epi32(ZETAS[k].wrapping_mul(QINV)),
+                );
+                k += 1;
+                for j in (start..start + len).step_by(8) {
+                    let (a, b) = forward(load(p.add(j)), load(p.add(j + len)), z, zq);
+                    store(p.add(j), a);
+                    store(p.add(j + len), b);
+                }
+                start += 2 * len;
+            }
+            len /= 2;
+        }
+        for g in 0..16 {
+            let (x, y) = (load(p.add(16 * g)), load(p.add(16 * g + 8)));
+            let zeta = |i: usize| load(FORWARD[i][g].as_ptr());
+            // Layer 8: lane by lane.
+            let t = mul_by(y, ZETAS[16 + g]);
+            let (x, y) = (_mm256_add_epi32(x, t), _mm256_sub_epi32(x, t));
+            // Layer 4: the low halves of x and y against their high ones.
+            let (lo, hi) = (
+                _mm256_permute2x128_si256(x, y, 0x20),
+                _mm256_permute2x128_si256(x, y, 0x31),
+            );
+            let (lo, hi) = forward(lo, hi, zeta(0), zeta(3));
+            let (x, y) = (
+                _mm256_permute2x128_si256(lo, hi, 0x20),
+                _mm256_permute2x128_si256(lo, hi, 0x31),
+            );
+            // Layer 2: pairs of lanes.
+            let (lo, hi) = (_mm256_unpacklo_epi64(x, y), _mm256_unpackhi_epi64(x, y));
+            let (lo, hi) = forward(lo, hi, zeta(1), zeta(4));
+            let (x, y) = (_mm256_unpacklo_epi64(lo, hi), _mm256_unpackhi_epi64(lo, hi));
+            // Layer 1: even lanes against odd ones.
+            let (lo, hi) = (
+                _mm256_blend_epi32(x, _mm256_slli_epi64(y, 32), 0xaa),
+                _mm256_blend_epi32(_mm256_srli_epi64(x, 32), y, 0xaa),
+            );
+            let (lo, hi) = forward(lo, hi, zeta(2), zeta(5));
+            store(
+                p.add(16 * g),
+                _mm256_blend_epi32(lo, _mm256_slli_epi64(hi, 32), 0xaa),
+            );
+            store(
+                p.add(16 * g + 8),
+                _mm256_blend_epi32(_mm256_srli_epi64(lo, 32), hi, 0xaa),
+            );
+        }
+    }
+
+    /// [`super::inverse_ntt`]: the layers of [`ntt`] in reverse, then the
+    /// scaling.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn inverse_ntt(f: &mut Poly) {
+        let p = f.as_mut_ptr();
+        for g in 0..16 {
+            let (x, y) = (load(p.add(16 * g)), load(p.add(16 * g + 8)));
+            let zeta = |i: usize| load(INVERSE[i][g].as_ptr());
+            let (lo, hi) = (
+                _mm256_blend_epi32(x, _mm256_slli_epi64(y, 32), 0xaa),
+                _mm256_blend_epi32(_mm256_srli_epi64(x, 32), y, 0xaa),
+            );
+            let (lo, hi) = backward(lo, hi, zeta(2), zeta(5));
+            let (x, y) = (
+                _mm256_blend_epi32(lo, _mm256_slli_epi64(hi, 32), 0xaa),
+                _mm256_blend_epi32(_mm256_srli_epi64(lo, 32), hi, 0xaa),
+            );
+            let (lo, hi) = (_mm256_unpacklo_epi64(x, y), _mm256_unpackhi_epi64(x, y));
+            let (lo, hi) = backward(lo, hi, zeta(1), zeta(4));
+            let (x, y) = (_mm256_unpacklo_epi64(lo, hi), _mm256_unpackhi_epi64(lo, hi));
+            let (lo, hi) = (
+                _mm256_permute2x128_si256(x, y, 0x20),
+                _mm256_permute2x128_si256(x, y, 0x31),
+            );
+            let (lo, hi) = backward(lo, hi, zeta(0), zeta(3));
+            let (x, y) = (
+                _mm256_permute2x128_si256(lo, hi, 0x20),
+                _mm256_permute2x128_si256(lo, hi, 0x31),
+            );
+            let zeta = -ZETAS[31 - g];
+            store(p.add(16 * g), _mm256_add_epi32(x, y));
+            store(p.add(16 * g + 8), mul_by(_mm256_sub_epi32(x, y), zeta));
+        }
+        let mut len = 16;
+        while len <= 128 {
+            let blocks = N / (2 * len);
+            for block in 0..blocks {
+                let zeta = -ZETAS[N / len - 1 - block];
+                let (z, zq) = (
+                    _mm256_set1_epi32(zeta),
+                    _mm256_set1_epi32(zeta.wrapping_mul(QINV)),
+                );
+                let start = block * 2 * len;
+                for j in (start..start + len).step_by(8) {
+                    let (a, b) = backward(load(p.add(j)), load(p.add(j + len)), z, zq);
+                    store(p.add(j), a);
+                    store(p.add(j + len), b);
+                }
+            }
+            len *= 2;
+        }
+        for j in (0..N).step_by(8) {
+            store(p.add(j), mul_by(load(p.add(j)), INVERSE_SCALE));
+        }
+    }
+
+    /// [`super::add_product`].
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
+        let (acc, a, b) = (acc.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+        for j in (0..N).step_by(8) {
+            let product = mul_any(load(a.add(j)), load(b.add(j)));
+            store(acc.add(j), _mm256_add_epi32(load(acc.add(j)), product));
+        }
+    }
+
+    /// [`super::sub_product`].
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sub_product(w: &mut Poly, c: &Poly, t: &Poly) {
+        let (w, c, t) = (w.as_mut_ptr(), c.as_ptr(), t.as_ptr());
+        let q = _mm256_set1_epi32(Q);
+        for j in (0..N).step_by(8) {
+            let a = _mm256_sub_epi32(load(w.add(j)), mul_any(load(c.add(j)), load(t.add(j))));
+            // reduce32: a − ⌊(a + 2²²)/2²³⌋·q.
+            let r = _mm256_srai_epi32(_mm256_add_epi32(a, _mm256_set1_epi32(1 << 22)), 23);
+            store(w.add(j), _mm256_sub_epi32(a, _mm256_mullo_epi32(r, q)));
+        }
+    }
+
+    /// [`super::take`]: eight candidates from 24 bytes at a time. Nearly
+    /// every candidate is below q (all but one in a thousand), so eight
+    /// that all are are stored at once, and any eight that hold one that
+    /// is not, or that would overrun the polynomial, are left to the plain
+    /// code.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn take(f: &mut Poly, mut n: usize, block: &[u8; SHAKE128_RATE]) -> usize {
+        // Each candidate's three bytes into a 32-bit lane, from a register
+        // whose low half holds bytes 0 to 15 of the 24 and whose high half
+        // bytes 8 to 23.
+        let spread = _mm256_setr_epi8(
+            0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1, 4, 5, 6, -1, 7, 8, 9, -1, 10, 11,
+            12, -1, 13, 14, 15, -1,
+        );
+        let (mask, q) = (_mm256_set1_epi32(0x7f_ffff), _mm256_set1_epi32(Q));
+        let mut group = 0;
+        while group < SHAKE128_RATE / 24 && n + 8 <= N {
+            // The last 24 bytes are read as bytes 8 to 31 of the last 32.
+            let v = if group < SHAKE128_RATE / 24 - 1 {
+                let v = _mm256_loadu_si256(block.as_ptr().add(24 * group).cast());
+                _mm256_permute4x64_epi64(v, 0b10_01_01_00)
+            } else {
+                let v = _mm256_loadu_si256(block.as_ptr().add(SHAKE128_RATE - 32).cast());
+                _mm256_permute4x64_epi64(v, 0b11_10_10_01)
+            };
+            let x = _mm256_and_si256(std::arch::x86_64::_mm256_shuffle_epi8(v, spread), mask);
+            let below = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(q, x)));
+            if below == 0xff {
+                store(f.as_mut_ptr().add(n), x);
+                n += 8;
+            } else {
+                n = take_from(f, n, &block[24 * group..24 * group + 24]);
+            }
+            group += 1;
+        }
+        take_from(f, n, &block[24 * group..])
+    }
 }
 
 #[cfg(test)]
@@ -611,6 +1012,59 @@ mod tests {
         }
     }
 
+    /// The AVX2 code gives what the plain code gives, bit for bit, on
+    /// inputs of every size each function allows.
+    #[test]
+    fn wide_matches_plain() {
+        if !super::super::has_wide() {
+            return;
+        }
+        use super::super::portable as plain;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) % (2 * bound as u64 - 1)) as i32 - (bound - 1)
+        };
+        let rounds = if cfg!(miri) { 2 } else { 300 };
+        for _ in 0..rounds {
+            let f: Poly = std::array::from_fn(|_| next(Q));
+            let (mut a, mut b) = (f, f);
+            ntt(&mut a);
+            plain(|| ntt(&mut b));
+            assert_eq!(a, b);
+            let (mut a, mut b) = (f, f);
+            inverse_ntt(&mut a);
+            plain(|| inverse_ntt(&mut b));
+            assert_eq!(a, b);
+            let x: Poly = std::array::from_fn(|_| next(9 * Q));
+            let (mut a, mut b) = (f, f);
+            add_product(&mut a, &f, &x);
+            plain(|| add_product(&mut b, &f, &x));
+            assert_eq!(a, b);
+            let w: Poly = std::array::from_fn(|_| next(7 * Q));
+            let (mut a, mut b) = (w, w);
+            sub_product(&mut a, &f, &x);
+            plain(|| sub_product(&mut b, &f, &x));
+            assert_eq!(a, b);
+            // Blocks with candidates at or above q here and there.
+            let mut block = [0u8; SHAKE128_RATE];
+            for (i, byte) in block.iter_mut().enumerate() {
+                *byte = next(256).unsigned_abs() as u8;
+                if i % 3 == 2 && next(20) == 0 {
+                    *byte |= 0x7f;
+                }
+            }
+            for start in [0, 100, 200, 240, 249, 250, 255, 256] {
+                let (mut a, mut b) = (ZERO, ZERO);
+                let n = take(&mut a, start, &block);
+                assert_eq!(n, plain(|| take(&mut b, start, &block)));
+                assert_eq!(a, b);
+            }
+        }
+    }
+
     /// The shifts and multiplications of `use_hints` give what the
     /// division of FIPS 204 gives, for every coefficient, both γ₂ and
     /// both hints.
@@ -642,9 +1096,32 @@ mod tests {
             *c = (i as i32 * 37) & 0x3ff;
         }
         let mut bytes = [0u8; 320];
-        pack(&f, 10, &mut bytes);
+        pack::<10>(&f, &mut bytes);
         let mut g = ZERO;
-        unpack(&bytes, 10, &mut g);
+        unpack::<10>(&bytes, &mut g);
+        assert_eq!(f, g);
+        // The widths of z and w1 as well.
+        for (i, c) in f.iter_mut().enumerate() {
+            *c = (i as i32 * 4_099) & 0xf_ffff;
+        }
+        let mut bytes = [0u8; 640];
+        pack::<20>(&f, &mut bytes);
+        unpack::<20>(&bytes, &mut g);
+        assert_eq!(f, g);
+        let mut bytes = [0u8; 576];
+        f.iter_mut().for_each(|c| *c &= 0x3_ffff);
+        pack::<18>(&f, &mut bytes);
+        unpack::<18>(&bytes, &mut g);
+        assert_eq!(f, g);
+        let mut bytes = [0u8; 192];
+        f.iter_mut().for_each(|c| *c &= 0x3f);
+        pack::<6>(&f, &mut bytes);
+        unpack::<6>(&bytes, &mut g);
+        assert_eq!(f, g);
+        let mut bytes = [0u8; 128];
+        f.iter_mut().for_each(|c| *c &= 0xf);
+        pack::<4>(&f, &mut bytes);
+        unpack::<4>(&bytes, &mut g);
         assert_eq!(f, g);
     }
 

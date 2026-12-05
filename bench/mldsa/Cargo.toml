@@ -21,6 +21,6 @@ debug = 1
 
 [lints.rust]
 # The files of giong-tls/src/pq read these.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(giong_pq_portable)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(giong_pq_portable)', 'cfg(giong_avx512)'] }
 
 [workspace]

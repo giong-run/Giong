@@ -24,7 +24,9 @@
 #     parameter set: microseconds (median and fastest of VERIFY_ROUNDS,
 #     default 2000, timings of 20) and instructions (250 minus 50, over
 #     200). giong's is the text of giong-tls/src/pq compiled into the
-#     benchmark; "no AVX2" is a second build with --cfg giong_pq_portable.
+#     benchmark; "AVX2, no AVX-512" is a second build without the
+#     AVX-512 Keccak (BENCH_NO_AVX512=1: what a processor with AVX2 alone
+#     runs), "no AVX2" a third with --cfg giong_pq_portable.
 #
 # Requires: cargo, valgrind, taskset, python3. Results: bench/results/mldsa/.
 set -euo pipefail
@@ -39,14 +41,17 @@ mkdir -p "$OUT"
 
 echo "building..." >&2
 (cd mldsa && cargo build --release -q)
+(cd mldsa && BENCH_NO_AVX512=1 cargo build --release -q --target-dir target/avx2)
 (cd mldsa && RUSTFLAGS="--cfg giong_pq_portable" cargo build --release -q --target-dir target/portable)
 BIN=mldsa/target/release/bench-mldsa
+AVX2=mldsa/target/avx2/release/bench-mldsa
 PORTABLE=mldsa/target/portable/release/bench-mldsa
 
 COMMIT=$(git describe --always --dirty 2>/dev/null || echo unknown)
 MACHINE="date: $(date -u +%Y-%m-%dT%H:%MZ)
 cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')
 cores: $(nproc)
+avx-512: $(grep -qw avx512vl /proc/cpuinfo && echo yes || echo no)
 kernel: $(uname -r)
 rustc: $(rustc --version)
 commit: $COMMIT"
@@ -101,7 +106,8 @@ PY
 echo "verification alone..." >&2
 printf "set\tverifier\tus_median\tus_fastest\tinstructions\n" > "$OUT/verify.tsv"
 for set in 44 65 87; do
-  for row in "giong:$BIN:giong" "giong (no AVX2):$PORTABLE:giong" "aws-lc-rs:$BIN:aws-lc-rs"; do
+  for row in "giong:$BIN:giong" "giong (AVX2, no AVX-512):$AVX2:giong" \
+    "giong (no AVX2):$PORTABLE:giong" "aws-lc-rs:$BIN:aws-lc-rs"; do
     IFS=: read -r name bin who <<< "$row"
     line=$(taskset -c "$CPU" "$bin" verify "$who" "$set" "$VERIFY_ROUNDS")
     a=$(count "$bin" verify-count "$who" "$set" 50)
