@@ -95,7 +95,6 @@ impl Handler for App {
     }
 }
 
-/// A server on a worker of its own, whose heap and CPU time `meter` counts.
 /// The size of a receive buffer of the server's worker (giong's default,
 /// `Builder::recv_buffers`).
 const RECV_BUFFER: u64 = 16 * 1024;
@@ -106,6 +105,7 @@ pub struct TargetMark {
     copied: u64,
 }
 
+/// A server on a worker of its own, whose heap and CPU time `meter` counts.
 pub struct Target {
     pub addr: SocketAddr,
     pub seen: Arc<Seen>,
