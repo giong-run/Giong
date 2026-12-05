@@ -163,6 +163,15 @@ impl Conn {
         conn
     }
 
+    /// Acknowledges the server's SETTINGS, on its own, right after the
+    /// preface: put at the start of a flood, the acknowledgement waits for
+    /// the flood's first write.
+    pub fn ack(&mut self) {
+        let mut out = Vec::new();
+        settings_ack(&mut out);
+        self.send(&out);
+    }
+
     /// Writes all of `bytes`; false when the server closed first.
     pub fn send(&mut self, bytes: &[u8]) -> bool {
         self.stream.write_all(bytes).is_ok()
@@ -308,10 +317,32 @@ impl Conn {
         frames
     }
 
+    /// Goes on numbering streams after those of `ids`, which a test used
+    /// for frames it built before the connection opened.
+    pub fn continue_from(&mut self, ids: Ids) {
+        self.next_id = ids.0 * 2 + 1;
+    }
+
     pub fn new_stream(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 2;
         id
+    }
+}
+
+/// Client stream ids (1, 3, 5...) for frames built before the connection
+/// opens. The attacks build their floods first, then connect: building tens
+/// of megabytes takes longer than the server's deadlines in a slow build
+/// (ThreadSanitizer took over 60 s for the SETTINGS flood, and the server
+/// closed the idle connection meanwhile), and those deadlines are not what
+/// the attacks test.
+#[derive(Default)]
+pub struct Ids(u32);
+
+impl Ids {
+    pub fn next(&mut self) -> u32 {
+        self.0 += 1;
+        self.0 * 2 - 1
     }
 }
 

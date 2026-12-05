@@ -15,6 +15,14 @@ an optimised build; a debug build gets eight times the CPU bound, and the saniti
 (ThreadSanitizer, AddressSanitizer) none. Every line printed as `attack cost:` is a measurement
 (run with `--nocapture`).
 
+The HTTP/1.1 and HTTP/2 suites report one more number beside the heap: what the worker's driver
+moved from its receive pool to the heap because the server's reader fell behind (the `basic`
+io_uring tier, kernels without deferred task work, on a worker that was off the CPU; 5.5 MB of
+a SETTINGS flood once on a CI runner). That backlog is bounded per worker whatever the
+connections do, three pools' worth, and held by `readers_that_stop_reading_hold_a_bounded_amount_of_memory`
+in `tests/net.rs`; the HTTP suites allow it up to that bound and keep their own bound for the
+rest.
+
 The measured column is from one release run on a 4-vCPU virtual machine (Linux 6.18,
 Rust 1.100), 2026-12-04.
 

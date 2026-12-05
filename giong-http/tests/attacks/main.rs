@@ -95,6 +95,16 @@ impl Handler for App {
     }
 }
 
+/// The size of a receive buffer of the server's worker (giong's default,
+/// `Builder::recv_buffers`).
+const RECV_BUFFER: u64 = 16 * 1024;
+
+/// A measurement started with [`Target::measure`].
+pub struct TargetMark {
+    mark: attack::Mark,
+    copied: u64,
+}
+
 /// A server on a worker of its own, whose heap and CPU time `meter` counts.
 pub struct Target {
     pub addr: SocketAddr,
@@ -162,6 +172,66 @@ impl Target {
 
     pub fn smuggled(&self) -> usize {
         self.seen.smuggled.load(Ordering::SeqCst)
+    }
+
+    /// Starts a measurement on the server's worker ([`Meter::start`]), and
+    /// notes what its driver has moved to the heap so far (see
+    /// [`heap_within`](Self::heap_within)).
+    pub fn measure(&self) -> TargetMark {
+        let copied = self.worker_stats().recv_copied;
+        TargetMark {
+            mark: self.meter.start(),
+            copied,
+        }
+    }
+
+    /// Asserts that the server's worker held at most `bytes` above `mark`,
+    /// besides what its driver queued for a reader that fell behind.
+    ///
+    /// On a ring without deferred task work (the `basic` tier, kernels
+    /// before 6.1) the kernel fills the worker's receive pool while the
+    /// worker is off the CPU, and once the pool runs low the driver moves
+    /// what the reader has not taken yet to the heap: a slow runner did
+    /// it for 5.5 MB of a SETTINGS flood. That backlog is the driver's,
+    /// bounded per worker whatever the connections do (three pools' worth,
+    /// `readers_that_stop_reading_hold_a_bounded_amount_of_memory` in
+    /// tests/net.rs), so it is allowed here up to that bound, and `bytes`
+    /// stays the bound on what the code under attack held.
+    pub fn heap_within(&self, mark: &TargetMark, bytes: u64, what: &str) -> u64 {
+        // Read before the query below, which allocates on the worker.
+        let peak = self.meter.peak_since(&mark.mark);
+        let stats = self.worker_stats();
+        let copied = stats.recv_copied - mark.copied;
+        let backlog = copied.min(3 * stats.recv_buffers as u64 * RECV_BUFFER);
+        eprintln!(
+            "attack cost: {what}: heap {peak} B (bound {bytes}, \
+             plus {backlog} B queued by the driver)"
+        );
+        assert!(
+            peak <= bytes + backlog,
+            "{what}: the side under attack held {peak} bytes at most, more than the bound of \
+             {bytes} plus the {backlog} bytes its driver queued"
+        );
+        peak
+    }
+
+    /// [`Meter::cpu_within`], from a [`measure`](Self::measure).
+    pub fn cpu_within(
+        &self,
+        mark: &TargetMark,
+        optimised: Duration,
+        what: &str,
+    ) -> Option<Duration> {
+        self.meter.cpu_within(&mark.mark, optimised, what)
+    }
+
+    /// The server worker's counters.
+    fn worker_stats(&self) -> giong::observe::WorkerStats {
+        let (tx, rx) = mpsc::channel();
+        drop(self.handle.spawn_on(0, move || async move {
+            let _ = tx.send(giong::observe::worker_stats());
+        }));
+        rx.recv().unwrap()
     }
 
     /// Waits until no handler runs, for a minute at most.
