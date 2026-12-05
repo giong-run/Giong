@@ -434,6 +434,8 @@ pub struct Connection {
     retires_due: Vec<u64>,
     /// The Destination Connection ID of the packet being handled.
     rx_dcid: ConnectionId,
+    /// The Destination Connection ID the peer last used on the path.
+    path_dcid: ConnectionId,
     /// The Destination Connection ID of the client's first Initial.
     original_dcid: ConnectionId,
     /// A client takes the server's Source Connection ID once.
@@ -735,6 +737,7 @@ impl Connection {
             retire_prior_to: 0,
             retires_due: Vec::new(),
             rx_dcid: local_cid,
+            path_dcid: local_cid,
             original_dcid,
             remote_cid_set: false,
             token: Vec::new(),
@@ -1251,7 +1254,15 @@ impl Connection {
         self.validated = false;
         self.bytes_in = self.rx_len as u64;
         self.bytes_out = 0;
-        self.switch_remote_cid();
+        // A peer that moved on purpose comes with a new connection ID, and
+        // gets one back. A NAT rebinding keeps the peer's ID, and ours
+        // stays too (RFC 9000, 9.5): the peer did not ask for one, and
+        // a trace of the path, which may not have seen the frames that
+        // gave the next one, can still follow it.
+        if self.rx_dcid != self.path_dcid {
+            self.switch_remote_cid();
+        }
+        self.path_dcid = self.rx_dcid;
         self.start_challenge(now);
     }
 
@@ -1769,6 +1780,9 @@ impl Connection {
             }
             _ => None,
         };
+        if moved.is_none() {
+            self.path_dcid = p.dcid;
+        }
         self.handle_payload(now, space, p.kind, pn, &buf[payload])?;
         if let Some((from, true)) = moved {
             if self.rx_non_probing && self.state == State::Established {
@@ -2380,6 +2394,14 @@ impl Connection {
         self.ecn.on_pto();
         let i = sidx(space);
         self.probes[i] = 2;
+        if space == SpaceId::Handshake && self.keys[2].is_some() {
+            // A client waiting for HANDSHAKE_DONE: its probes are Handshake
+            // packets the server, done with those keys, no longer reads,
+            // and its 1-RTT ACKs went out alone, never to go again. One
+            // rides along, or the server, hearing nothing, backs its PTO
+            // off to the idle timeout while the client still answers.
+            self.spaces[2].ack_again();
+        }
         let tokens: Vec<u32> = self.spaces[i]
             .sent()
             .filter(|p| p.ack_eliciting)
@@ -3217,8 +3239,21 @@ impl Connection {
                 self.paced_until = Some(t);
             }
         }
+        // A 1-RTT packet never follows an Initial in one datagram: it goes
+        // in the next one. RFC 9000 (12.2) allows it, but packet traces
+        // (Wireshark) take a short header after an Initial for padding,
+        // so the frames in it, NEW_CONNECTION_ID among them, are lost to
+        // them, and so is every later packet to the IDs those frames
+        // gave. It costs one datagram, once per handshake.
+        let short_alone = self.keys[2].is_some();
         let wants = SPACES.map(|s| self.has_to_send(now, s));
-        let Some(last) = SPACES.into_iter().rev().find(|s| wants[sidx(*s)]) else {
+        let after_initial =
+            |s: SpaceId| short_alone && s == SpaceId::Data && wants[sidx(SpaceId::Initial)];
+        let Some(last) = SPACES
+            .into_iter()
+            .rev()
+            .find(|s| wants[sidx(*s)] && !after_initial(*s))
+        else {
             // Nothing may go: held back by the window or the pacer, or out
             // of data. Either says whether the window may grow.
             self.note_limited(now);
@@ -3233,6 +3268,9 @@ impl Connection {
         let mut initial_eliciting = false;
         let mut has_initial = false;
         for space in SPACES.into_iter().filter(|s| wants[sidx(*s)]) {
+            if has_initial && short_alone && space == SpaceId::Data {
+                break;
+            }
             let pad_to = if space == last {
                 let pad = has_initial || space == SpaceId::Initial;
                 let pad = pad
@@ -4670,6 +4708,55 @@ mod tests {
     }
 
     #[test]
+    fn a_short_packet_never_follows_an_initial() {
+        // Wireshark reads a short header after an Initial as padding, and
+        // the frames in it, NEW_CONNECTION_ID among them, would be lost to
+        // packet traces (the interop runner's rebind and keyupdate cases).
+        let mut p = pair(Config::default());
+        let mut buf = vec![0; 65536];
+        let mut shorts = 0;
+        let mut next_cid = 30;
+        for _ in 0..20 {
+            for dir in 0..2 {
+                let (from, to) = if dir == 0 {
+                    (&mut p.client, &mut p.server)
+                } else {
+                    (&mut p.server, &mut p.client)
+                };
+                while let Some((n, ecn)) = from.poll_transmit_ecn(p.now, &mut buf) {
+                    let mut kinds = Vec::new();
+                    let mut at = 0;
+                    while at < n {
+                        let h = packet::parse(&buf[at..n], 8).unwrap();
+                        kinds.push(h.kind);
+                        if h.kind == Kind::Short {
+                            shorts += 1;
+                            break;
+                        }
+                        at += h.len;
+                    }
+                    assert!(
+                        !(kinds.first() == Some(&Kind::Initial) && kinds.contains(&Kind::Short)),
+                        "a datagram of {kinds:?}"
+                    );
+                    to.handle_ecn(p.now, &mut buf[..n], ecn);
+                    // As the endpoint does: new IDs as soon as the
+                    // connection is up, before its next datagram.
+                    while to.cids_wanted() > 0 {
+                        next_cid += 1;
+                        assert!(to.add_cid(cid(next_cid)));
+                    }
+                }
+            }
+            p.now += Duration::from_millis(30);
+            p.client.on_timeout(p.now);
+            p.server.on_timeout(p.now);
+        }
+        assert!(p.client.is_established() && p.server.is_established());
+        assert!(shorts > 0);
+    }
+
+    #[test]
     fn requests_get_through_thirty_percent_loss() {
         // The interop runner's handshakeloss case: connections that each
         // fetch a small file through 30% loss both ways, here 2000 of them
@@ -5576,9 +5663,10 @@ mod tests {
         assert_eq!(p.server.remote_addr(), Some(at("198.51.100.7:61000")));
         assert!(p.server.path_validated());
         // Same host: the congestion window was kept, not reset to the
-        // initial one; a fresh ID of the client's is in use.
+        // initial one. The client kept its ID of the server's, so the
+        // server keeps its ID of the client's (RFC 9000, 9.5).
         assert!(p.server.cc.window() >= window);
-        assert_ne!(p.server.remote_cid, old_cid);
+        assert_eq!(p.server.remote_cid, old_cid);
     }
 
     #[test]
@@ -5586,6 +5674,7 @@ mod tests {
         let mut p = addressed_pair();
         let old_cid = p.client.remote_cid;
         send_at(&mut p, 100_000, |_| at(CLIENT_AT), |_, _, _| {});
+        let server_old_cid = p.server.remote_cid;
         // Not a client's thing: a server cannot.
         assert!(!p.server.migrate(p.now));
         assert!(p.client.migrate(p.now));
@@ -5593,6 +5682,8 @@ mod tests {
         assert!(!p.client.path_validated());
         send_at(&mut p, 1 << 20, |_| at("203.0.113.9:4433"), |_, _, _| {});
         assert_eq!(p.server.remote_addr(), Some(at("203.0.113.9:4433")));
+        // The client came with a new ID, and got one back (RFC 9000, 9.5).
+        assert_ne!(p.server.remote_cid, server_old_cid);
         assert!(p.server.path_validated());
         assert!(p.client.path_validated());
         assert_eq!(p.server.state, State::Established);

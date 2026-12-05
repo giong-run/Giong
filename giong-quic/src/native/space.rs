@@ -249,6 +249,14 @@ impl Space {
         (self.ecn_received != Ecn::default()).then_some(self.ecn_received)
     }
 
+    /// The next packet of this space carries an ACK, if anything was
+    /// received, even with nothing new since the last one.
+    pub fn ack_again(&mut self) {
+        if self.has_ack_to_send() {
+            self.ack_now = true;
+        }
+    }
+
     /// Whether the next packet of this space should carry an ACK.
     pub fn ack_due(&self, now: Instant) -> bool {
         self.ack_now || self.ack_deadline.is_some_and(|d| now >= d)
