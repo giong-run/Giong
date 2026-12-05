@@ -1,0 +1,14 @@
+# ThreadSanitizer suppressions for `scripts/check.sh tsan`: races inside
+# third-party C code that are there by design and that TSan cannot model.
+# Name only the C functions themselves, so that a race in Gióng's own code,
+# even one that calls into them, still fails the run.
+#
+# SQLite's WAL index (giong-durable's `sqlite` journal, #742): two connections
+# to one WAL database in a process share the wal-index header through mmap.
+# A writer updates it with plain stores (walIndexWriteHdr), and a reader copies
+# it twice with sqlite3MemoryBarrier() between and keeps the copy only when
+# both match (walIndexTryHdr). That lock-free double read is a race by design,
+# and TSan does not see the barrier as an ordering. Suppressed by function
+# name only.
+race:walIndexWriteHdr
+race:walIndexTryHdr
