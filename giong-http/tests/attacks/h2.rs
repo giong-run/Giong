@@ -4,7 +4,7 @@
 //! frames (RUSTSEC-2026-0258), flow-control windows pushed past their
 //! limit (nginx CVE-2026-123007) and HPACK bombs.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong_http::Server;
 
@@ -309,22 +309,59 @@ fn settings_entries_times_open_streams() {
         let id = ids.next();
         headers(&mut out, id, &request("POST", "/echo"), false);
     }
-    let pairs: Vec<(u16, u32)> = (0..2730)
+    // Under the sanitizers a frame of 2,730 entries takes the server longer
+    // than the budget for frames that do no work refills (500 a second), so
+    // it never refuses them, rightly; frames of one entry, more of them,
+    // still test that budget there. The cost of many entries per frame is
+    // the CPU bound, which the sanitizers do not check.
+    let (entries, frames) = if cfg!(any(giong_tsan, giong_asan)) {
+        (1, 30_000)
+    } else {
+        (2_730, 3_000)
+    };
+    let pairs: Vec<(u16, u32)> = (0..entries)
         .map(|i| (INITIAL_WINDOW_SIZE, if i % 2 == 0 { 1 } else { 65_535 }))
         .collect();
-    for _ in 0..3_000 {
-        settings(&mut out, &pairs);
+    for i in 0..frames {
+        if entries == 1 {
+            // One entry a frame: alternate between frames instead.
+            let window = if i % 2 == 0 { 1 } else { 65_535 };
+            settings(&mut out, &[(INITIAL_WINDOW_SIZE, window)]);
+        } else {
+            settings(&mut out, &pairs);
+        }
     }
     let mut c = Conn::open(target.connect(), &[]);
     c.ack();
     c.continue_from(ids);
     let mark = target.measure();
-    // The server may still be reading the 8.2 M entries when the last byte
-    // is sent: wait for its answer, not a window sized for a fast build
-    // (ThreadSanitizer on arm64 needed more than 10 s).
-    let within = if cfg!(giong_tsan) { WAIT * 4 } else { WAIT };
-    let end = c.flood(&out).unwrap_or_else(|| c.end(within));
-    assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", "SETTINGS entries");
+    let started = Instant::now();
+    // The server may still be reading the entries when the last byte is
+    // sent: wait for its answer, not a window sized for a fast build.
+    let within = if cfg!(any(giong_tsan, giong_asan)) {
+        WAIT * 4
+    } else {
+        WAIT
+    };
+    // Its SETTINGS ack for the preface's, then one for each of ours.
+    let all_acked = |c: &Conn| c.settings_acks > frames;
+    let end = c
+        .flood(&out)
+        .unwrap_or_else(|| c.end_unless(within, all_acked));
+    if matches!(end, End::Open) && all_acked(&c) {
+        // Every frame answered and none refused: the budget refills at
+        // 500 frames a second after a burst of 1,000, so that is right only
+        // for a server that took at least that long over them.
+        let took = started.elapsed();
+        let refill = Duration::from_millis((frames as u64 - 1_000) * 1_000 / 500);
+        eprintln!("attack cost: SETTINGS entries: all {frames} frames answered in {took:?}");
+        assert!(
+            took >= refill,
+            "SETTINGS entries: {frames} frames taken in {took:?}, faster than the budget refills ({refill:?})"
+        );
+    } else {
+        assert_goaway(&end, ENHANCE_YOUR_CALM, "GIONG-E1117", "SETTINGS entries");
+    }
     target.heap_within(&mark, 2 * MIB, "SETTINGS entries");
     target.cpu_within(&mark, 300 * MS, "SETTINGS entries");
 }
