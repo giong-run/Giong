@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::harness::{giong, new_package, TempDir};
 
@@ -115,9 +115,9 @@ fn copy_tree(from: &Path, to: &Path, edit_json: &dyn Fn(&mut Value)) {
         }
         let mut bytes = std::fs::read(&src).unwrap();
         if src.extension().is_some_and(|x| x == "json") {
-            if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+            if let Ok(mut v) = giong_json::parse_bytes(&bytes) {
                 edit_json(&mut v);
-                bytes = serde_json::to_vec(&v).unwrap();
+                bytes = giong_json::to_vec(&v);
             }
         }
         std::fs::write(dst, bytes).unwrap();

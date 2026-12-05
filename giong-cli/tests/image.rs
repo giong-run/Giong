@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use giong_json::Value;
 
 /// The variables of the cargo running these tests that would change how
 /// the test project builds: under `scripts/check.sh tsan` they ask for a
@@ -55,7 +55,7 @@ fn giong(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
     }
     let out = cmd.output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let v = serde_json::from_str(&text).unwrap_or_else(|e| {
+    let v = giong_json::parse(&text).unwrap_or_else(|e| {
         panic!(
             "not JSON ({e}): {text}\nstderr: {}",
             String::from_utf8_lossy(&out.stderr)
@@ -194,10 +194,10 @@ fn the_archive_is_reproducible_and_complete() {
         .unwrap();
     assert!(ok.success());
     let index: Value =
-        serde_json::from_slice(&std::fs::read(layer_dir.join("index.json")).unwrap()).unwrap();
+        giong_json::parse_bytes(&std::fs::read(layer_dir.join("index.json")).unwrap()).unwrap();
     let manifest_digest = index["manifests"][0]["digest"].as_str().unwrap();
     assert_eq!(manifest_digest, a["data"]["digest"]);
-    let manifest: Value = serde_json::from_slice(
+    let manifest: Value = giong_json::parse_bytes(
         &std::fs::read(layer_dir.join("blobs/sha256").join(&manifest_digest[7..])).unwrap(),
     )
     .unwrap();

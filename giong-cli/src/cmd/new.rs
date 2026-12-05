@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
-use serde_json::json;
+use giong_json::json;
 
 use super::{ai, Command};
 use crate::args::{Args, Flag, Kind};
@@ -543,7 +543,7 @@ mod tests {
         assert!(!dir.exists());
         let files = r.data_value("files").unwrap().as_array().unwrap();
         assert!(files.iter().any(|f| f == "migrations/0001_init.sql"));
-        assert_eq!(r.data_value("written").unwrap(), false);
+        assert_eq!(*r.data_value("written").unwrap(), false);
     }
 
     #[test]

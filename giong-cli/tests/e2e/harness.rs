@@ -2,7 +2,7 @@
 //! directory of its own, with a controlled environment, a timeout, and the
 //! output checked against the contract in `src/report.rs`.
 //!
-//! Standard library only (and serde_json, which the crate already uses), so
+//! Standard library only (and giong_json, which the crate already uses), so
 //! the tests build wherever the command builds: Linux, macOS and Windows.
 
 use std::ffi::OsString;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use giong_json::Value;
 
 /// The binary under test, built by cargo for this test target.
 pub const GIONG: &str = env!("CARGO_BIN_EXE_giong");

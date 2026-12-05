@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::clean::{find_target_dirs, human};
 use super::Command;

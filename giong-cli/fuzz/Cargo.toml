@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-serde_json = "1"
+giong-json = { path = "../../giong-json" }
 
 # Its own workspace, like the other fuzz crates: needs nightly and cargo-fuzz.
 [workspace]

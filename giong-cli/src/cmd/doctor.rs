@@ -10,7 +10,7 @@
 use std::net::TcpListener;
 use std::path::Path;
 
-use serde_json::json;
+use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
@@ -439,7 +439,7 @@ fn giong_versions(p: &Project, offline: bool, r: &mut Report) {
     if giong.is_empty() {
         return;
     }
-    let mut locked = serde_json::Map::new();
+    let mut locked = giong_json::Map::new();
     for c in &giong {
         locked.insert(c.name.clone(), json!(c.version.to_string()));
     }

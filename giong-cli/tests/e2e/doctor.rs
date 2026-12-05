@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::harness::{fake_tool, giong, new_package, TempDir};
 

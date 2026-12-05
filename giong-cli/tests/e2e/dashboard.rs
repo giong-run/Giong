@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::harness::*;
 
@@ -55,7 +55,7 @@ fn start(dir: &std::path::Path) -> Dashboard {
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut first_line)
             .unwrap();
-        let report = serde_json::from_str::<Value>(first_line.trim()).unwrap_or_default();
+        let report = giong_json::parse(first_line.trim()).unwrap_or_default();
         if report["error"]["code"] == "GIONG-E5053" {
             let _ = child.wait();
             failures.push(first_line);
@@ -220,7 +220,7 @@ fn the_api_needs_the_token_printed_at_start() {
     }
     let dir = TempDir::new("dashboard-token");
     let a = start(dir.path());
-    let v: Value = serde_json::from_str(a.first_line.trim()).unwrap();
+    let v: Value = giong_json::parse(a.first_line.trim()).unwrap();
     let url_a = v["data"]["url"].as_str().unwrap().to_string();
     let token = |u: &str| u.rsplit(['=', '/']).next().unwrap_or("").to_string();
     let bare = format!("http://127.0.0.1:{}/", a.port);
@@ -242,7 +242,7 @@ fn the_api_needs_the_token_printed_at_start() {
     drop(a);
     // A new start makes a new token.
     let b = start(dir.path());
-    let v: Value = serde_json::from_str(b.first_line.trim()).unwrap();
+    let v: Value = giong_json::parse(b.first_line.trim()).unwrap();
     assert_ne!(
         token(&url_a),
         token(v["data"]["url"].as_str().unwrap()),

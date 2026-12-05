@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use serde_json::json;
+use giong_json::json;
 
 use super::{find, unknown, Command, COMMANDS};
 use crate::args::{Args, Kind, GLOBAL};

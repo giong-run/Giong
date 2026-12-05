@@ -1,6 +1,6 @@
 # giong-cli
 
-The `giong` command: start, run, check and ship services on the [Gióng](https://github.com/giong-run/Giong) async runtime. One small binary (the standard library, `serde_json`, and `socket2` on Unix), the same on Linux, macOS and Windows.
+The `giong` command: start, run, check and ship services on the [Gióng](https://github.com/giong-run/Giong) async runtime. One small binary (the standard library, giong-json, and libc on Unix), the same on Linux, macOS and Windows.
 
 ```sh
 curl -fsSL https://giong.run/install.sh | sh                 # Linux, macOS

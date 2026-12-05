@@ -1,6 +1,6 @@
 //! `giong explain <code>`: the page of an error code, offline.
 
-use serde_json::json;
+use giong_json::json;
 
 use super::Command;
 use crate::args::Args;

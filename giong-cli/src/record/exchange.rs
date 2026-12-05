@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::io::BufRead;
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::base64;
 
@@ -148,7 +148,7 @@ pub fn parse_line(line: &str, number: usize) -> Result<Option<Exchange>, String>
     if !line.starts_with('{') || !line.contains("\"exchange\"") {
         return Ok(None);
     }
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
+    let Ok(v) = giong_json::parse(line) else {
         return Ok(None);
     };
     if v["event"] != "exchange" {
@@ -390,7 +390,7 @@ pub(crate) mod tests {
 
     #[test]
     fn base64_bodies_and_streams_are_read() {
-        let mut v: Value = serde_json::from_str(&line("POST", "/f", 200, "", "")).unwrap();
+        let mut v: Value = giong_json::parse(&line("POST", "/f", 200, "", "")).unwrap();
         v["request"]["body"] = Value::Null;
         v["request"].as_object_mut().unwrap().remove("body");
         v["request"]["body_base64"] = json!("AP8=");
@@ -407,7 +407,7 @@ pub(crate) mod tests {
 
     #[test]
     fn truncated_or_streamed_requests_are_not_replayable() {
-        let mut v: Value = serde_json::from_str(&line("POST", "/f", 200, "abc", "")).unwrap();
+        let mut v: Value = giong_json::parse(&line("POST", "/f", 200, "abc", "")).unwrap();
         v["request"]["truncated"] = json!(true);
         v["request"]["body_len"] = json!(9);
         let x = parse_line(&v.to_string(), 1).unwrap().unwrap();

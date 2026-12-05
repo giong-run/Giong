@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 /// The modification time of a shared unit of height 0: 2020-01-01 00:00 UTC.
 /// Later than the time cargo gives every file of a crate it downloads
@@ -483,7 +483,7 @@ fn read_unit(dir: &Path, package: &str, hash: &str) -> Option<Unit> {
         return None;
     };
     let stem = json_path.file_stem()?.to_str()?.to_string();
-    let v: Value = serde_json::from_str(&fs::read_to_string(json_path).ok()?).ok()?;
+    let v: Value = giong_json::parse(&fs::read_to_string(json_path).ok()?).ok()?;
     let fingerprint = fs::read_to_string(fp_dir.join(&stem))
         .ok()?
         .trim()
@@ -1389,7 +1389,7 @@ pub struct Registry {
 
 impl Registry {
     fn parse(text: &str) -> Registry {
-        let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let v: Value = giong_json::parse(text).unwrap_or(Value::Null);
         let projects = v["projects"]
             .as_array()
             .into_iter()
@@ -1440,7 +1440,7 @@ fn update_registry(store: &Store, f: impl FnOnce(&mut Registry)) -> io::Result<(
     let mut reg = registry(store);
     f(&mut reg);
     let tmp = store.root.join("projects.json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&reg.to_json())?)?;
+    fs::write(&tmp, giong_json::to_vec_pretty(&reg.to_json()))?;
     fs::rename(&tmp, store.registry_path())
 }
 

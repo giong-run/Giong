@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Proc, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
@@ -296,7 +296,7 @@ fn load_state(root: &Path) -> (Vec<Started>, Vec<(Option<Engine>, String)>) {
             return (good, bad);
         }
     };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+    let Ok(v) = giong_json::parse(&text) else {
         return (good, bad);
     };
     let project = project_name(root);
@@ -362,7 +362,7 @@ fn procs_path(root: &Path) -> PathBuf {
 fn write_state(root: &Path, all: &[Started]) -> Result<(), Failure> {
     let mut m = Map::new();
     for s in all {
-        m.insert(s.engine.name().into(), s.to_json());
+        m.insert(s.engine.name(), s.to_json());
     }
     let path = state_path(root);
     // Never through a link: the project can come from a cloned repository.
@@ -374,7 +374,7 @@ fn write_state(root: &Path, all: &[Started]) -> Result<(), Failure> {
                 _ => return Ok(()),
             }
         }
-        let text = serde_json::to_string_pretty(&Value::Object(m))? + "\n";
+        let text = giong_json::to_string_pretty(&Value::Object(m)) + "\n";
         state::replace_private(&path, text.as_bytes())
     };
     write().map_err(|e| io_failure(&path, e))

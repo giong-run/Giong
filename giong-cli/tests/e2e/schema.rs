@@ -7,7 +7,7 @@
 //! command's own and is only checked to be an object; commands check their
 //! own `data` in their test files.
 
-use serde_json::{Map, Value};
+use giong_json::{Map, Value};
 
 /// Top-level keys of a report, and whether each must be present.
 const REPORT_KEYS: &[(&str, bool)] = &[
@@ -57,7 +57,7 @@ pub fn parse_single_document(stdout: &str) -> Result<Value, String> {
             "stdout holds more than one line; --json prints one document on one line".into(),
         );
     }
-    serde_json::from_str(body).map_err(|e| format!("stdout is not JSON: {e}"))
+    giong_json::parse(body).map_err(|e| format!("stdout is not JSON: {e}"))
 }
 
 /// Checks a report against the contract.
@@ -150,7 +150,7 @@ pub fn check_finding(f: &Value) -> Result<(), String> {
     check_url(str_field(obj, "url")?, code)?;
     let place: Vec<bool> = ["file", "line", "column"]
         .iter()
-        .map(|k| obj.contains_key(*k))
+        .map(|k| obj.contains_key(k))
         .collect();
     if place.iter().any(|p| *p) {
         if !place.iter().all(|p| *p) {
@@ -232,9 +232,9 @@ fn check_url(url: &str, code: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn keys(obj: &Map<String, Value>, spec: &[(&str, bool)], what: &str) -> Result<(), String> {
+fn keys(obj: &Map, spec: &[(&str, bool)], what: &str) -> Result<(), String> {
     for (k, required) in spec {
-        if *required && !obj.contains_key(*k) {
+        if *required && !obj.contains_key(k) {
             return Err(format!("the {what} has no {k:?}"));
         }
     }
@@ -249,7 +249,7 @@ fn keys(obj: &Map<String, Value>, spec: &[(&str, bool)], what: &str) -> Result<(
     Ok(())
 }
 
-fn str_field<'a>(obj: &'a Map<String, Value>, k: &str) -> Result<&'a str, String> {
+fn str_field<'a>(obj: &'a Map, k: &str) -> Result<&'a str, String> {
     obj.get(k)
         .ok_or_else(|| format!("no {k:?}"))?
         .as_str()
@@ -258,7 +258,7 @@ fn str_field<'a>(obj: &'a Map<String, Value>, k: &str) -> Result<&'a str, String
 
 #[test]
 fn the_checker_rejects_what_it_should() {
-    use serde_json::json;
+    use giong_json::json;
     let good = json!({"command": "x", "version": crate::harness::VERSION, "ok": true,
                       "findings": [], "data": {}});
     check_report(&good, "x").unwrap();
