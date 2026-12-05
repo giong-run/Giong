@@ -123,6 +123,18 @@ pub(crate) fn has_wide() -> bool {
     false
 }
 
+/// Whether this processor has AVX-512F and AVX-512VL besides what
+/// [`has_wide`] asks for, which Keccak on four states uses where the
+/// compiler is new enough to compile for them (`giong_avx512`, set by
+/// the build script from Rust 1.89 on).
+#[cfg(all(target_arch = "x86_64", giong_avx512))]
+#[inline]
+pub(crate) fn has_avx512() -> bool {
+    has_wide()
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vl")
+}
+
 #[cfg(any(test, fuzzing))]
 thread_local! {
     /// Set while a test runs the code for any processor.

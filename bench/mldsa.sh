@@ -12,6 +12,8 @@
 #     certificate signatures and CertificateVerify. X25519 on both sides,
 #     TLS 1.3, full handshakes in memory, one thread pinned to MEASURE_CPU
 #     (default 2), release build with LTO.
+#   * Row mldsa65-elided: the server sends the leaf alone and the client
+#     trusts the intermediate (intermediate elision): two signatures.
 #   * bytes.tsv: TLS bytes each way of one handshake.
 #   * instructions.tsv: the client's instructions per handshake, under
 #     callgrind counting only `client_side`: the run of 140 handshakes
@@ -24,7 +26,9 @@
 #     parameter set: microseconds (median and fastest of VERIFY_ROUNDS,
 #     default 2000, timings of 20) and instructions (250 minus 50, over
 #     200). giong's is the text of giong-tls/src/pq compiled into the
-#     benchmark; "no AVX2" is a second build with --cfg giong_pq_portable.
+#     benchmark; "AVX2, no AVX-512" is a second build without the
+#     AVX-512 Keccak (BENCH_NO_AVX512=1: what a processor with AVX2 alone
+#     runs), "no AVX2" a third with --cfg giong_pq_portable.
 #
 # Requires: cargo, valgrind, taskset, python3. Results: bench/results/mldsa/.
 set -euo pipefail
@@ -39,14 +43,17 @@ mkdir -p "$OUT"
 
 echo "building..." >&2
 (cd mldsa && cargo build --release -q)
+(cd mldsa && BENCH_NO_AVX512=1 cargo build --release -q --target-dir target/avx2)
 (cd mldsa && RUSTFLAGS="--cfg giong_pq_portable" cargo build --release -q --target-dir target/portable)
 BIN=mldsa/target/release/bench-mldsa
+AVX2=mldsa/target/avx2/release/bench-mldsa
 PORTABLE=mldsa/target/portable/release/bench-mldsa
 
 COMMIT=$(git describe --always --dirty 2>/dev/null || echo unknown)
 MACHINE="date: $(date -u +%Y-%m-%dT%H:%MZ)
 cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')
 cores: $(nproc)
+avx-512: $(grep -qw avx512vl /proc/cpuinfo && echo yes || echo no)
 kernel: $(uname -r)
 rustc: $(rustc --version)
 commit: $COMMIT"
@@ -60,7 +67,7 @@ count() { # instructions of a run
 echo "bytes and instructions..." >&2
 printf "chain\tclient\tclient_to_server\tserver_to_client\n" > "$OUT/bytes.tsv"
 printf "chain\tclient\tclient_instructions\n" > "$OUT/instructions.tsv"
-for chain in p256 mldsa65; do
+for chain in p256 mldsa65 mldsa65-elided; do
   for client in giong aws-lc-rs; do
     line=$("$BIN" handshake "$chain" "$client" 1)
     up=$(echo "$line" | awk '{print $2}')
@@ -75,7 +82,7 @@ done
 echo "wall time..." >&2
 printf "round\tchain\tclient\tus_both\tus_client\n" > "$OUT/wall-rounds.tsv"
 for round in $(seq 1 "$ROUNDS"); do
-  for chain in p256 mldsa65; do
+  for chain in p256 mldsa65 mldsa65-elided; do
     for client in giong aws-lc-rs; do
       line=$(taskset -c "$CPU" "$BIN" handshake "$chain" "$client" "$HANDSHAKES")
       printf "%s\t%s\t%s\t%s\t%s\n" "$round" "$chain" "$client" \
@@ -101,7 +108,8 @@ PY
 echo "verification alone..." >&2
 printf "set\tverifier\tus_median\tus_fastest\tinstructions\n" > "$OUT/verify.tsv"
 for set in 44 65 87; do
-  for row in "giong:$BIN:giong" "giong (no AVX2):$PORTABLE:giong" "aws-lc-rs:$BIN:aws-lc-rs"; do
+  for row in "giong:$BIN:giong" "giong (AVX2, no AVX-512):$AVX2:giong" \
+    "giong (no AVX2):$PORTABLE:giong" "aws-lc-rs:$BIN:aws-lc-rs"; do
     IFS=: read -r name bin who <<< "$row"
     line=$(taskset -c "$CPU" "$bin" verify "$who" "$set" "$VERIFY_ROUNDS")
     a=$(count "$bin" verify-count "$who" "$set" 50)

@@ -1,15 +1,17 @@
 stack	key exchange	driver	handshake	instructions per connection
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	4560911
-giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	2993429
-giong	X25519MLKEM768 (own ML-KEM)	epoll	full	4560528
-giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	2990905
-giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	5112589
-giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	3545719
-giong	X25519	io_uring	full	3836677
-giong	X25519	io_uring	resumed	2184004
-giong	X25519	epoll	full	3835647
-giong	X25519	epoll	resumed	2182512
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	4348920
-tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	2885267
-tokio-rustls (ring)	X25519	epoll	full	3882813
-tokio-rustls (ring)	X25519	epoll	resumed	2289304
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	full	4472451
+giong	X25519MLKEM768 (own ML-KEM)	io_uring	resumed	2895203
+giong	X25519MLKEM768 (own ML-KEM)	epoll	full	4467143
+giong	X25519MLKEM768 (own ML-KEM)	epoll	resumed	2893952
+giong	X25519MLKEM768 (own ML-KEM, AVX2, no AVX-512)	io_uring	full	4469015
+giong	X25519MLKEM768 (own ML-KEM, AVX2, no AVX-512)	io_uring	resumed	2895091
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	full	5136406
+giong	X25519MLKEM768 (own ML-KEM, no AVX2)	io_uring	resumed	3561769
+giong	X25519	io_uring	full	3851291
+giong	X25519	io_uring	resumed	2202678
+giong	X25519	epoll	full	3852540
+giong	X25519	epoll	resumed	2201182
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	full	4352154
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	epoll	resumed	2886449
+tokio-rustls (ring)	X25519	epoll	full	3883312
+tokio-rustls (ring)	X25519	epoll	resumed	2289340

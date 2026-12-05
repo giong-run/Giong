@@ -1,5 +1,7 @@
 chain	client	client_instructions
-p256	giong	3090335
-p256	aws-lc-rs	3043050
-mldsa65	giong	3820238
-mldsa65	aws-lc-rs	3102618
+p256	giong	3090385
+p256	aws-lc-rs	3043100
+mldsa65	giong	2981279
+mldsa65	aws-lc-rs	3102371
+mldsa65-elided	giong	2208903
+mldsa65-elided	aws-lc-rs	2286009
