@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use giong::observe::{self, Breakdown, PollProfile, RequestRecord, RouteStats};
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use crate::tools::{
     ask_all, check_args, http_connection, int_arg, location, ms, ours, round, snapshots, State,
@@ -60,10 +60,7 @@ fn mean(d: Duration, n: u64) -> Duration {
     }
 }
 
-pub(crate) async fn slow_requests(
-    state: &State,
-    args: &Map<String, Value>,
-) -> Result<Value, String> {
+pub(crate) async fn slow_requests(state: &State, args: &Map) -> Result<Value, String> {
     check_args(args, &["duration_ms", "route", "quantile", "limit"])?;
     let duration_ms = int_arg(args, "duration_ms", Some(5000), 100, 30_000)?.unwrap_or(5000);
     let limit = int_arg(args, "limit", Some(10), 1, 100)?.unwrap_or(10) as usize;
@@ -153,11 +150,11 @@ pub(crate) async fn slow_requests(
             .filter(|s| s.kind.ends_with("pool"))
         {
             let mut o = Map::new();
-            o.insert("kind".into(), json!(src.kind));
-            o.insert("name".into(), json!(src.name));
-            o.insert("worker".into(), json!(w));
+            o.insert("kind", json!(src.kind));
+            o.insert("name", json!(src.name));
+            o.insert("worker", json!(w));
             for (k, v) in src.stats {
-                o.insert(k.into(), json!(v));
+                o.insert(k, json!(v));
             }
             pools.push(Value::Object(o));
         }
@@ -237,7 +234,7 @@ pub(crate) async fn slow_requests(
         "long_polls": long_polls,
         "pools": pools,
         "unanswered": unanswered,
-        "phases": PHASES.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>(),
+        "phases": PHASES.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map>(),
         "note": "Measured: every request that finished during the window, on routes named by \
                  giong-web (or giong::observe::set_route); requests no code named are under \
                  \"(no route)\". Latencies are bucketed to within a quarter. The cause is the \
@@ -558,12 +555,12 @@ fn analyse(
 
     let breakdown_json = |means: &[Duration], total: Duration, blocked: Duration, count: u64| {
         let mut o = Map::new();
-        o.insert("requests".into(), json!(count));
-        o.insert("total_ms".into(), json!(ms(total)));
+        o.insert("requests", json!(count));
+        o.insert("total_ms", json!(ms(total)));
         for ((k, _), d) in PHASES.iter().zip(means) {
             o.insert(format!("{k}_ms"), json!(ms(*d)));
         }
-        o.insert("blocked_ms".into(), json!(ms(blocked)));
+        o.insert("blocked_ms", json!(ms(blocked)));
         Value::Object(o)
     };
     let slowest: Vec<Value> = r.slowest.iter().take(3).map(record_json).collect();

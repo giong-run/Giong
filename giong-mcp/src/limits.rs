@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 /// What [`limits`] found; `None` where there is no limit or it cannot be read.
 #[derive(Debug, Default, PartialEq)]

@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 use std::fs;
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn process() -> Value {
