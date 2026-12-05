@@ -131,6 +131,8 @@ run_tsan() {
     # allocator_may_return_null: TSan's malloc aborts the process on a request
     # over 1 TiB instead of failing it as the system allocator does, and the
     # fs test of #296 asks for 2^60 bytes through try_reserve.
+    # scripts/tsan.supp: races inside SQLite's WAL index that are there by
+    # design (#742), suppressed by SQLite's function names only.
     # compiler_builtins is left uninstrumented, as libgcc is in a C program.
     # -Zbuild-std builds it with the rest of the standard library, and since
     # its exported aarch64 outline atomics (`__aarch64_swp1_acq` and the like)
@@ -145,7 +147,7 @@ run_tsan() {
     for round in $(seq 1 "$ROUNDS"); do
         echo "== ThreadSanitizer: round $round/$ROUNDS"
         RUSTFLAGS="-Zsanitizer=thread --cfg giong_tsan" \
-        TSAN_OPTIONS="halt_on_error=1 allocator_may_return_null=1" \
+        TSAN_OPTIONS="halt_on_error=1 allocator_may_return_null=1 suppressions=$PWD/scripts/tsan.supp" \
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tsan" \
             cargo +nightly test -Zbuild-std -Zprofile-rustflags \
             --config "profile.dev.package.compiler_builtins.rustflags=$builtins" \
