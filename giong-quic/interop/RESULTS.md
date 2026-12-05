@@ -14,9 +14,13 @@ the case). Raw logs: the workflow run's artifacts and job logs.
 Not done by either engine yet: QUIC v2, connection migration to a server's preferred address.
 The quinn-proto engine fails retry and keyupdate wherever giong has to start them: the
 `GIONG_QUIC_RETRY` and `GIONG_QUIC_KEY_UPDATE_AFTER` settings exist on the native engine only.
-Open on the native engine: ECN, NAT rebinding (rebind-port, rebind-addr) except with quinn,
-keyupdate as a client against quinn and msquic, handshakeloss and handshakecorruption against
-some peers.
+Open on the native engine at this run: ECN, NAT rebinding (rebind-port, rebind-addr) except
+with quinn, keyupdate as a client against quinn and msquic, handshakeloss and handshakecorruption
+against some peers. Since then, ECN (marking only once confirmed, so a client that only downloads
+never had a marked packet acknowledged) and handshakeloss (a PTO resent the same old packets
+again and again) are fixed; see changelog.d. The keyupdate and rebind failures happen on both
+engines whenever giong's endpoint is the client, so they point at the endpoint rather than the
+engine; `paths.sh` prints the trace details the runner leaves out.
 
 
 ## native engine
