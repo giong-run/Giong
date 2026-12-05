@@ -60,6 +60,10 @@ fn child() {
         "require" => case_require(),
         #[cfg(feature = "unstable-grants")]
         "manifest" => case_manifest(),
+        #[cfg(feature = "unstable-grants")]
+        "learn" => case_learn(),
+        #[cfg(feature = "unstable-grants")]
+        "unsealed" => case_unsealed(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -480,4 +484,117 @@ fn base_of(dir: &std::path::Path) -> std::path::PathBuf {
 #[test]
 fn sealing_an_effect_manifest_keeps_each_directory_and_port_to_its_rule() {
     run_case("manifest", &[]);
+}
+
+/// Learning mode: nothing is refused, and each effect is written as a
+/// manifest line when the runtime ends.
+#[cfg(feature = "unstable-grants")]
+fn case_learn() {
+    use giong::grant::Grant;
+    let learned = std::path::PathBuf::from(std::env::var("GIONG_EFFECTS_LEARN").unwrap());
+    let base = learned.parent().unwrap().to_path_buf();
+    let (ro, out, spawned) = (base.join("ro"), base.join("out"), base.join("spawned"));
+    for d in [&ro, &out, &spawned] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(ro.join("data.txt"), b"seed").unwrap();
+    std::fs::write(spawned.join("data.txt"), b"seed").unwrap();
+    // The manifest allows only reading `ro`: the run must still do the rest.
+    let manifest = Grant::parse(&format!("files {} read-only\n", ro.display())).unwrap();
+    let (ro2, out2, spawned2) = (ro.clone(), out.clone(), spawned.clone());
+    let port = giong::Builder::new()
+        .sandbox(Sandbox::require().network(Network::None))
+        .effects(manifest)
+        .block_on(async move {
+            let report = giong::sandbox::seal().await.unwrap();
+            assert_eq!(
+                state(&report, Layer::Landlock),
+                LayerState::Audit,
+                "{report:?}"
+            );
+            assert_eq!(
+                giong::fs::read(ro2.join("data.txt")).await.unwrap(),
+                b"seed"
+            );
+            giong::fs::write(out2.join("new.txt"), &b"x"[..])
+                .await
+                .unwrap();
+            // A spawned task runs under the learning grant too.
+            let f = spawned2.join("data.txt");
+            giong::spawn(async move { giong::fs::read(f).await.unwrap() })
+                .await
+                .unwrap();
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accept = giong::spawn(async move { listener.accept().await.map(drop) });
+            giong::net::TcpStream::connect(format!("localhost:{port}"))
+                .await
+                .unwrap();
+            accept.await.unwrap().unwrap();
+            port
+        })
+        .unwrap();
+    let text = std::fs::read_to_string(&learned).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    for want in [
+        format!("files {} read-only", ro.display()),
+        format!("files {} read-only", spawned.display()),
+        format!("files {} read-write", out.display()),
+        "listen 127.0.0.1:0".to_string(),
+        format!("connect localhost:{port}"),
+    ] {
+        assert!(lines.contains(&want.as_str()), "no {want:?} in:\n{text}");
+    }
+    // The address `localhost` resolved to is the name's: no line of its own.
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("connect 127.0.0.1:") || l.starts_with("connect [::1]:")),
+        "{text}"
+    );
+    // The lines are a manifest.
+    Grant::parse(&text).unwrap();
+}
+
+/// A manifest that widens the start-up layers (Landlock ABI 8 only), in a
+/// runtime that ends unsealed: said on stderr.
+#[cfg(feature = "unstable-grants")]
+fn case_unsealed() {
+    use giong::grant::{Access, Grant};
+    let dir = std::env::temp_dir().join(format!("giong-unsealed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = Grant::builder("service")
+        .files(&dir, Access::ReadWrite)
+        .build()
+        .unwrap();
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort().files(FileAccess::ReadOnly))
+        .effects(manifest)
+        .block_on(async {})
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_learning_run_refuses_nothing_and_writes_each_effect_as_a_manifest_line() {
+    let base = std::env::temp_dir().join(format!("giong-learn-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let learned = base.join("effects.learned");
+    let _ = std::fs::remove_file(&learned);
+    let stderr = run_case(
+        "learn",
+        &[("GIONG_EFFECTS_LEARN", learned.to_str().unwrap())],
+    );
+    assert!(stderr.contains("GIONG_EFFECTS_LEARN is set"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_widening_manifest_in_a_runtime_that_ends_unsealed_is_said() {
+    let stderr = run_case("unsealed", &[]);
+    if expect_complete() {
+        assert!(stderr.contains("the process was never sealed"), "{stderr}");
+    }
 }

@@ -29,6 +29,7 @@ pub mod new;
 pub mod openapi;
 pub mod record;
 pub mod routes;
+pub mod sandbox;
 pub mod test;
 pub mod top;
 pub mod upgrade;
@@ -68,6 +69,7 @@ pub const COMMANDS: &[&Command] = &[
     &routes::COMMAND,
     &openapi::COMMAND,
     &record::COMMAND,
+    &sandbox::COMMAND,
     &dashboard::COMMAND,
     &top::COMMAND,
     &clean::COMMAND,
