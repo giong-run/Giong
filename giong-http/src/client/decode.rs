@@ -7,8 +7,7 @@
 //! that ends before its compressed data does is an error, so a truncated
 //! response is never taken for a whole one.
 
-use miniz_oxide::inflate::stream::{inflate, InflateState};
-use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
+use giong_flate::{Adler32, Crc32};
 
 /// The encodings the client asks for, in `Accept-Encoding`.
 pub(crate) const ACCEPT_ENCODING: &str = "gzip, deflate";
@@ -57,6 +56,8 @@ enum Phase {
     Data,
     /// A gzip member's trailer: CRC-32 and length.
     GzipTrailer,
+    /// The zlib trailer: Adler-32 of the data, big-endian.
+    ZlibTrailer,
     /// The deflate stream ended; nothing may follow.
     Done,
 }
@@ -65,7 +66,11 @@ enum Phase {
 pub(crate) struct Inflate {
     encoding: Encoding,
     phase: Phase,
-    state: Box<InflateState>,
+    /// The raw deflate decoder; the gzip and zlib wrappers are read here.
+    state: giong_flate::Inflate,
+    /// A `deflate` body with the zlib wrapper (its Adler-32 is checked).
+    zlib: bool,
+    adler: Adler32,
     /// Compressed bytes received and not decoded yet.
     input: Vec<u8>,
     /// Where `input` starts being unread.
@@ -85,7 +90,9 @@ impl Inflate {
                 Encoding::Gzip => Phase::GzipHeader,
                 Encoding::Deflate => Phase::DeflateStart,
             },
-            state: InflateState::new_boxed(DataFormat::Raw),
+            state: giong_flate::Inflate::new(),
+            zlib: false,
+            adler: Adler32::new(),
             input: Vec::new(),
             at: 0,
             crc: Crc32::new(),
@@ -141,12 +148,10 @@ impl Inflate {
                         && cmf >> 4 <= 7
                         && (u16::from(cmf) << 8 | u16::from(flg)) % 31 == 0
                         && flg & 0x20 == 0;
-                    let format = if zlib {
-                        DataFormat::Zlib
-                    } else {
-                        DataFormat::Raw
-                    };
-                    self.state = InflateState::new_boxed(format);
+                    if zlib {
+                        self.at += 2;
+                    }
+                    self.zlib = zlib;
                     self.phase = Phase::Data;
                 }
                 Phase::Data => {
@@ -154,39 +159,30 @@ impl Inflate {
                         return Ok(());
                     }
                     let room = (max - out.len()).min(self.scratch.len());
-                    let result = inflate(
-                        &mut self.state,
-                        rest,
-                        &mut self.scratch[..room],
-                        MZFlush::None,
-                    );
-                    let written = &self.scratch[..result.bytes_written];
+                    let step = self
+                        .state
+                        .decompress(rest, &mut self.scratch[..room])
+                        .map_err(|_| {
+                            DecodeError::Damaged(format!("the {} data is damaged", self.name()))
+                        })?;
+                    let written = &self.scratch[..step.written];
                     out.extend_from_slice(written);
-                    self.at += result.bytes_consumed;
+                    self.at += step.read;
                     if self.encoding == Encoding::Gzip {
                         self.crc.update(written);
                         self.size = self.size.wrapping_add(written.len() as u32);
+                    } else if self.zlib {
+                        self.adler.update(written);
                     }
-                    match result.status {
-                        Ok(MZStatus::StreamEnd) => {
-                            self.phase = match self.encoding {
-                                Encoding::Gzip => Phase::GzipTrailer,
-                                Encoding::Deflate => Phase::Done,
-                            };
-                        }
-                        Ok(_) => {
-                            if result.bytes_consumed == 0 && result.bytes_written == 0 {
-                                return Ok(());
-                            }
-                        }
+                    if self.state.is_done() {
+                        self.phase = match self.encoding {
+                            Encoding::Gzip => Phase::GzipTrailer,
+                            Encoding::Deflate if self.zlib => Phase::ZlibTrailer,
+                            Encoding::Deflate => Phase::Done,
+                        };
+                    } else if step.read == 0 && step.written == 0 {
                         // No progress without more input.
-                        Err(MZError::Buf) => return Ok(()),
-                        Err(_) => {
-                            return Err(DecodeError::Damaged(format!(
-                                "the {} data is damaged",
-                                self.name()
-                            )))
-                        }
+                        return Ok(());
                     }
                 }
                 Phase::GzipTrailer => {
@@ -203,8 +199,21 @@ impl Inflate {
                     self.at += 8;
                     self.members += 1;
                     // Another member may follow (RFC 1952 section 2.2).
-                    self.state = InflateState::new_boxed(DataFormat::Raw);
+                    self.state.reset();
                     self.phase = Phase::GzipHeader;
+                }
+                Phase::ZlibTrailer => {
+                    if rest.len() < 4 {
+                        return Ok(());
+                    }
+                    let adler = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                    if adler != self.adler.value() {
+                        return Err(DecodeError::Damaged(
+                            "the deflate data does not match its checksum".into(),
+                        ));
+                    }
+                    self.at += 4;
+                    self.phase = Phase::Done;
                 }
                 Phase::Done => {
                     if rest.is_empty() {
@@ -286,48 +295,6 @@ fn gzip_header(b: &[u8]) -> Result<Option<usize>, DecodeError> {
         at += 2;
     }
     Ok((b.len() >= at).then_some(at))
-}
-
-/// CRC-32 as gzip uses it (IEEE 802.3, reflected).
-#[derive(Clone, Copy)]
-struct Crc32(u32);
-
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xedb8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
-impl Crc32 {
-    fn new() -> Self {
-        Crc32(!0)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        let mut c = self.0;
-        for &b in bytes {
-            c = CRC_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
-        }
-        self.0 = c;
-    }
-
-    fn value(self) -> u32 {
-        !self.0
-    }
 }
 
 #[cfg(test)]
@@ -434,6 +401,12 @@ mod tests {
         let mut trailing = compress_to_vec_zlib(b"abc", 6);
         trailing.push(0);
         assert!(decode(Encoding::Deflate, &trailing, 999).is_err());
+        // The zlib wrapper's Adler-32 is checked, and its trailer must come.
+        let zlib = compress_to_vec_zlib(&data[..50_000], 6);
+        let mut bad_adler = zlib.clone();
+        *bad_adler.last_mut().unwrap() ^= 1;
+        assert!(decode(Encoding::Deflate, &bad_adler, 999).is_err());
+        assert!(decode(Encoding::Deflate, &zlib[..zlib.len() - 2], 999).is_err());
         assert!(decode(Encoding::Gzip, b"plain text, not gzip", 999).is_err());
         let mut flipped = gz.clone();
         flipped[200] ^= 0xff;
