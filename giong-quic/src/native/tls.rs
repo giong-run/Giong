@@ -332,6 +332,11 @@ impl Handshake {
         &mut self.send[index(space)]
     }
 
+    /// How much of `space`'s CRYPTO stream was received in order.
+    pub fn crypto_received(&self, space: SpaceId) -> u64 {
+        self.recv[index(space)].read_offset()
+    }
+
     /// Whether `space` has CRYPTO data waiting to be sent.
     pub fn has_crypto(&self, space: SpaceId) -> bool {
         self.send[index(space)].has_data()

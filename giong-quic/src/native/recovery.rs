@@ -582,13 +582,22 @@ impl EcnValidation {
         self.phase == EcnPhase::Failed
     }
 
-    /// A datagram went out marked.
-    pub fn on_datagram_marked(&mut self) {
-        if self.phase == EcnPhase::Testing {
+    /// A datagram went out marked. Only an ack-eliciting one counts as a
+    /// test: an ACK-only datagram may never be answered, nor declared lost.
+    pub fn on_datagram_marked(&mut self, eliciting: bool) {
+        if self.phase == EcnPhase::Testing && eliciting {
             self.tested += 1;
             if self.tested >= ECN_TESTING {
                 self.phase = EcnPhase::Unknown;
             }
+        }
+    }
+
+    /// A PTO fired: testing stops, and marking waits for an answer to a
+    /// marked packet, so probes go unmarked on a path that drops marks.
+    pub fn on_pto(&mut self) {
+        if self.phase == EcnPhase::Testing {
+            self.phase = EcnPhase::Unknown;
         }
     }
 
@@ -837,7 +846,7 @@ mod tests {
         let mut e = EcnValidation::new(true);
         for _ in 0..ECN_TESTING {
             assert!(e.may_mark());
-            e.on_datagram_marked();
+            e.on_datagram_marked(true);
             e.on_packet_marked(2);
         }
         // Testing is over: nothing marked until an answer comes.
@@ -855,7 +864,7 @@ mod tests {
     fn ecn_fails_on_bleaching_remarking_and_lost_marks() {
         let marked = |e: &mut EcnValidation, n| {
             for _ in 0..n {
-                e.on_datagram_marked();
+                e.on_datagram_marked(true);
                 e.on_packet_marked(2);
             }
         };
@@ -910,6 +919,36 @@ mod tests {
         assert!(e.is_failed());
         // Turned off.
         assert!(!EcnValidation::new(false).may_mark());
+    }
+
+    #[test]
+    fn ecn_testing_counts_answerable_datagrams_and_stops_on_a_pto() {
+        // ACK-only datagrams are never answered: they do not end testing.
+        let mut e = EcnValidation::new(true);
+        for _ in 0..ECN_TESTING * 2 {
+            e.on_datagram_marked(false);
+            e.on_packet_marked(2);
+        }
+        assert!(e.may_mark());
+        // A PTO: the probes go unmarked until a marked packet is answered.
+        e.on_pto();
+        assert!(!e.may_mark() && !e.is_failed());
+        assert!(!e.on_ack(2, 1, counts(1, 0)));
+        assert!(e.is_capable() && e.may_mark());
+        // Once validated, a PTO changes nothing.
+        e.on_pto();
+        assert!(e.is_capable() && e.may_mark());
+        // A PTO, then every marked packet lost: the path drops marks.
+        let mut e = EcnValidation::new(true);
+        for _ in 0..3 {
+            e.on_datagram_marked(true);
+            e.on_packet_marked(0);
+        }
+        e.on_pto();
+        for _ in 0..3 {
+            e.on_marked_lost();
+        }
+        assert!(e.is_failed());
     }
 
     #[test]

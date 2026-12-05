@@ -534,6 +534,9 @@ pub struct Connection {
     pto_count: u32,
     /// Ack-eliciting probe packets owed per space after a PTO.
     probes: [u8; 3],
+    /// Handshake retransmissions left that go before the PTO, on a sign
+    /// that the peer lost our CRYPTO data (RFC 9002, 6.2.3).
+    speedups: u8,
     /// When the last packet was sent (the client's anti-deadlock timer).
     last_sent: Instant,
     /// Packets declared lost so far.
@@ -551,6 +554,8 @@ pub struct Connection {
     rx_ecn: Option<EcnCodepoint>,
     /// Whether the datagram being built is marked ECT(0).
     tx_ecn: bool,
+    /// Whether the datagram being built carries an ack-eliciting packet.
+    tx_eliciting: bool,
     /// Congestion events from CE marks.
     pub(crate) ce_events: u64,
 }
@@ -562,6 +567,10 @@ fn sidx(s: SpaceId) -> usize {
         SpaceId::Data => 2,
     }
 }
+
+/// Handshake retransmissions per connection that go before their PTO
+/// ([`Connection::speed_up`]).
+const HANDSHAKE_SPEEDUPS: u8 = 2;
 
 const SPACES: [SpaceId; 3] = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
 
@@ -783,6 +792,7 @@ impl Connection {
             in_flight: 0,
             pto_count: 0,
             probes: [0; 3],
+            speedups: HANDSHAKE_SPEEDUPS,
             last_sent: now,
             lost_packets: 0,
             ack_only: false,
@@ -792,6 +802,7 @@ impl Connection {
             ecn: EcnValidation::new(config.ecn),
             rx_ecn: None,
             tx_ecn: false,
+            tx_eliciting: false,
             ce_events: 0,
             local_params,
             config,
@@ -1642,7 +1653,16 @@ impl Connection {
         } else {
             let Some(keys) = &self.keys[i] else {
                 // Keys not there yet (a reordered Handshake packet) or
-                // gone.
+                // gone. A client with no Handshake keys yet that gets one
+                // lost the server's Initial (RFC 9002, 6.2.3): its Initial
+                // probe, with the ACK the server needs to send it again,
+                // goes now rather than at the PTO.
+                if self.side == Initiator::Client
+                    && !self.discarded[i]
+                    && self.keys[sidx(SpaceId::Handshake)].is_none()
+                {
+                    self.speed_up(SpaceId::Initial);
+                }
                 return Ok(());
             };
             (keys.remote.header.as_ref(), keys.remote.packet.as_ref())
@@ -1879,6 +1899,13 @@ impl Connection {
                 self.detect_lost(now, space);
             }
             Frame::Crypto { offset, data } => {
+                // CRYPTO data we had already: the peer sent it again, so it
+                // probably lacks ours (RFC 9002, 6.2.3).
+                if space != SpaceId::Data
+                    && offset + data.len() as u64 <= self.hs.crypto_received(space)
+                {
+                    self.speed_up(space);
+                }
                 self.hs.on_crypto(space, offset, data)?;
                 self.handshake_progress(now)?;
             }
@@ -2317,29 +2344,78 @@ impl Connection {
         best.map(|(t, s)| (t, s, false))
     }
 
+    /// Sends `space`'s unacknowledged CRYPTO data again now, in a probe,
+    /// a few times per connection only: an endpoint that always answered
+    /// what it cannot use would keep a loop of packets going.
+    fn speed_up(&mut self, space: SpaceId) {
+        if self.speedups == 0 || self.confirmed {
+            return;
+        }
+        let i = sidx(space);
+        let unacked: Vec<Retx> = self.spaces[i]
+            .sent()
+            .filter(|p| p.ack_eliciting)
+            .filter_map(|p| self.retx.get(&p.token))
+            .flatten()
+            .filter(|r| matches!(r, Retx::Crypto(..)))
+            .cloned()
+            .collect();
+        if unacked.is_empty() {
+            return;
+        }
+        self.speedups -= 1;
+        self.probes[i] = self.probes[i].max(1);
+        for r in unacked {
+            self.on_lost(r);
+        }
+    }
+
     /// A PTO fired in `space`: up to two ack-eliciting probes, carrying the
     /// data of the oldest packets in flight again when there is no new
     /// data (RFC 9002, 6.2.4).
     fn on_pto(&mut self, space: SpaceId) {
         self.pto_count += 1;
+        // Probes and what follows go unmarked until a marked packet is
+        // answered: a path that drops marks must not hold the handshake.
+        self.ecn.on_pto();
         let i = sidx(space);
         self.probes[i] = 2;
         let tokens: Vec<u32> = self.spaces[i]
             .sent()
             .filter(|p| p.ack_eliciting)
-            .take(2)
             .map(|p| p.token)
             .collect();
+        // The data of the two oldest packets that still carry some goes
+        // again, taken out of them (RFC 9002, 6.2.4): left in, the same
+        // packets would be picked at every PTO, and what came after them,
+        // a response say, never.
+        let mut taken = 0;
         for token in tokens {
-            if let Some(records) = self.retx.get(&token).cloned() {
-                for r in records {
-                    // Not a token: the peer would have it twice if the
-                    // packet was only late. It goes again once lost.
-                    if !matches!(r, Retx::MtuProbe(_) | Retx::NewToken(_)) {
-                        self.on_lost(r);
-                    }
+            if taken == 2 {
+                break;
+            }
+            let Some(records) = self.retx.get_mut(&token) else {
+                continue;
+            };
+            // Not a token: the peer would have it twice if the packet was
+            // only late. It goes again once lost. Nor an MTU probe.
+            let stays = |r: &Retx| matches!(r, Retx::MtuProbe(_) | Retx::NewToken(_));
+            if records.iter().all(stays) {
+                continue;
+            }
+            let mut again = self.retx_spare.pop().unwrap_or_default();
+            again.extend(records.iter().filter(|r| !stays(r)).cloned());
+            records.retain(stays);
+            if records.is_empty() {
+                if let Some(empty) = self.retx.remove(&token) {
+                    self.recycle(empty);
                 }
             }
+            for r in again.drain(..) {
+                self.on_lost(r);
+            }
+            self.recycle(again);
+            taken += 1;
         }
     }
 
@@ -3026,9 +3102,10 @@ impl Connection {
             }
         }
         self.tx_ecn = false;
+        self.tx_eliciting = false;
         let n = self.transmit(now, out)?;
         let ecn = if self.tx_ecn {
-            self.ecn.on_datagram_marked();
+            self.ecn.on_datagram_marked(self.tx_eliciting);
             Some(EcnCodepoint::Ect0)
         } else {
             None
@@ -3147,9 +3224,11 @@ impl Connection {
             self.note_limited(now);
             return None;
         };
-        // Marked once confirmed only: by then every packet is 1-RTT, and a
-        // path that drops marked packets cannot stall the handshake.
-        self.tx_ecn = self.confirmed && self.ecn.may_mark();
+        // Marked from the first packet (RFC 9000, 13.4.2), so the peer's
+        // first ACKs already validate the path, whichever side then only
+        // acknowledges. A path that drops marked packets costs one PTO:
+        // testing stops on it (`on_pto`).
+        self.tx_ecn = self.ecn.may_mark();
         let mut len = 0;
         let mut initial_eliciting = false;
         let mut has_initial = false;
@@ -3612,6 +3691,7 @@ impl Connection {
         if self.tx_ecn {
             self.ecn.on_packet_marked(i);
         }
+        self.tx_eliciting |= eliciting;
         self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token, self.tx_ecn);
         self.stats.sent_packets += 1;
         if in_flight {
@@ -3985,7 +4065,7 @@ mod tests {
         )
         .unwrap();
         let mut buf = vec![0; 65536];
-        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let (n, ecn) = client.poll_transmit_ecn(now, &mut buf).unwrap();
         assert!(n >= MIN_INITIAL, "client Initial datagram of {n} bytes");
         let h = packet::parse(&buf[..n], 8).unwrap();
         let (dcid, scid) = (
@@ -3993,7 +4073,7 @@ mod tests {
             ConnectionId::new(h.scid).unwrap(),
         );
         let mut server = Connection::accept(sc, config, cid(2), dcid, scid, now).unwrap();
-        server.handle(now, &mut buf[..n]);
+        server.handle_ecn(now, &mut buf[..n], ecn);
         Pair {
             client,
             server,
@@ -4028,7 +4108,7 @@ mod tests {
         let mut retry = [0; 256];
         let r = packet::write_retry(&mut retry, h.scid, &cid(9), &odcid, &token).unwrap();
         client.handle(now, &mut retry[..r]);
-        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let (n, ecn) = client.poll_transmit_ecn(now, &mut buf).unwrap();
         let h = packet::parse(&buf[..n], 8).unwrap();
         assert_eq!(h.dcid, &cid(9)[..]);
         let original = key.validate_retry(h.token, &peer, 101, 10).unwrap();
@@ -4043,7 +4123,7 @@ mod tests {
             now,
         )
         .unwrap();
-        server.handle(now, &mut buf[..n]);
+        server.handle_ecn(now, &mut buf[..n], ecn);
         Pair {
             client,
             server,
@@ -4104,6 +4184,8 @@ mod tests {
         /// Delivered marked CE if it was sent ECT, as a congested router
         /// does.
         Ce,
+        /// Dropped if it was sent ECT, as a faulty middlebox does.
+        DropMarked,
     }
 
     impl Pair {
@@ -4142,6 +4224,8 @@ mod tests {
                             }
                             Fate::Mark(m) => m,
                             Fate::Ce => ecn.map(|_| EcnCodepoint::Ce),
+                            Fate::DropMarked if ecn.is_some() => continue,
+                            Fate::DropMarked => None,
                             Fate::Deliver | Fate::Hold => ecn,
                         };
                         to.handle_ecn(self.now, &mut buf[..n], ecn);
@@ -4546,6 +4630,174 @@ mod tests {
             ..Config::default()
         });
         p.run(|_, _| {});
+        assert!(!p.client.ecn_capable() && !p.server.ecn_capable());
+    }
+
+    #[test]
+    fn a_client_that_only_asks_validates_ecn_too() {
+        // A download: the client sends one small request, then ACKs only,
+        // which draw no ACK back. Marking only once the handshake was
+        // confirmed, it never saw an ACK of a marked packet, so the
+        // server never sent ECN counts (the interop runner's ecn case).
+        let mut p = pair(Config::default());
+        let mut id = None;
+        let mut got = 0;
+        p.run_lossy(
+            Duration::from_secs(60),
+            |_, _, _| Fate::Deliver,
+            |c, s| {
+                if id.is_none() && c.is_established() {
+                    let i = c.open(Dir::Bi).unwrap();
+                    c.write(i, Bytes::from_static(b"GET /"));
+                    c.finish(i);
+                    id = Some(i);
+                }
+                let Some(id) = id else {
+                    return false;
+                };
+                if s.accept_stream().is_some() {
+                    s.write(id, Bytes::from(vec![0; 100_000]));
+                    s.finish(id);
+                }
+                s.read(id, |_| {});
+                c.read(id, |b| got += b.len());
+                c.is_finished(id)
+            },
+        );
+        assert_eq!(got, 100_000);
+        assert!(p.client.ecn_capable(), "the server never counted marks");
+        assert!(p.server.ecn_capable());
+    }
+
+    #[test]
+    fn requests_get_through_thirty_percent_loss() {
+        // The interop runner's handshakeloss case: connections that each
+        // fetch a small file through 30% loss both ways, here 2000 of them
+        // on seeded loss with the interop endpoint's 60 s idle timeout.
+        // Three stalled for good before handshake retransmissions went
+        // ahead of the PTO and a PTO stopped resending the same old
+        // packets (seeds 742, 1294 and 1576).
+        let config = Config {
+            idle_timeout: Duration::from_secs(60),
+            ..Config::default()
+        };
+        let mut times = Vec::new();
+        for seed in 0..2000u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut p = pair(config.clone());
+            let start = p.now;
+            let mut id = None;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.run_lossy(
+                    Duration::from_secs(300),
+                    |_, _, _| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        if x % 100 < 30 {
+                            Fate::Drop
+                        } else {
+                            Fate::Deliver
+                        }
+                    },
+                    |c, s| {
+                        if id.is_none() && c.is_established() {
+                            let i = c.open(Dir::Bi).unwrap();
+                            c.write(i, Bytes::from_static(b"GET /"));
+                            c.finish(i);
+                            id = Some(i);
+                        }
+                        let Some(id) = id else {
+                            return false;
+                        };
+                        if s.accept_stream().is_some() {
+                            s.write(id, Bytes::from(vec![0; 1000]));
+                            s.finish(id);
+                        }
+                        s.read(id, |_| {});
+                        c.read(id, |_| {});
+                        c.is_finished(id)
+                    },
+                );
+                p.now - start
+            }));
+            match r {
+                Ok(t) => times.push(t),
+                Err(_) => panic!("seed {seed}: the request never got through"),
+            }
+        }
+        times.sort();
+        // Measured: p50 27 ms, p99 8 s of virtual time (15.4 s before).
+        assert!(times[times.len() * 99 / 100] < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_path_that_drops_marked_packets_costs_each_side_one_pto() {
+        // Each side marks until its first PTO: then testing stops and the
+        // probes go unmarked and get through. Nothing marked is answered,
+        // so neither side marks again.
+        let (sc, cc) = configs();
+        let start = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            start,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        // The first Initial, marked, is dropped; its probe is not.
+        let (_, ecn) = client.poll_transmit_ecn(start, &mut buf).unwrap();
+        assert_eq!(ecn, Some(EcnCodepoint::Ect0));
+        let now = client.next_timeout().unwrap();
+        client.on_timeout(now);
+        let (n, ecn) = client.poll_transmit_ecn(now, &mut buf).unwrap();
+        assert_eq!(ecn, None);
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let mut server =
+            Connection::accept(sc, Config::default(), cid(2), dcid, scid, now).unwrap();
+        server.handle_ecn(now, &mut buf[..n], ecn);
+        let mut p = Pair {
+            client,
+            server,
+            now,
+            sent: [2, 0],
+            largest: n,
+        };
+        let mut id = None;
+        let mut got = 0;
+        p.run_lossy(
+            Duration::from_secs(60),
+            |_, _, _| Fate::DropMarked,
+            |c, s| {
+                if id.is_none() && c.is_established() {
+                    let i = c.open(Dir::Bi).unwrap();
+                    c.write(i, Bytes::from_static(b"GET /"));
+                    c.finish(i);
+                    id = Some(i);
+                }
+                let Some(id) = id else {
+                    return false;
+                };
+                if s.accept_stream().is_some() {
+                    s.write(id, Bytes::from(vec![0; 100_000]));
+                    s.finish(id);
+                }
+                s.read(id, |_| {});
+                c.read(id, |b| got += b.len());
+                c.is_finished(id)
+            },
+        );
+        assert_eq!(got, 100_000);
+        let took = p.now - start;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(!p.client.ecn.may_mark() && !p.server.ecn.may_mark());
         assert!(!p.client.ecn_capable() && !p.server.ecn_capable());
     }
 
