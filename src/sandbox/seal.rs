@@ -5,7 +5,9 @@
 use std::ffi::CStr;
 use std::io;
 
-use super::{landlock, seccomp, FileAccess, Layer, LayerReport, LayerState, Network, Sandbox};
+use super::{
+    baseline, landlock, seccomp, FileAccess, Layer, LayerReport, LayerState, Network, Sandbox,
+};
 use crate::driver::{Io, ProbeKind};
 use crate::kbox::KernelBox;
 use crate::op::Op;
@@ -22,21 +24,42 @@ fn line(layer: Layer, state: LayerState, detail: impl Into<String>) -> LayerRepo
 /// their report lines.
 pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
     let audit = sandbox.mode == super::Mode::Audit;
+    let baseline = baseline(sandbox);
+    #[cfg(feature = "unstable-grants")]
+    let rules = super::effects::get().map(|e| e.grant.kernel_rules());
     let (landlock_line, landlock_files) = if audit {
         (super::audit_line(Layer::Landlock), false)
     } else {
-        match landlock::apply(sandbox.files, sandbox.network) {
-            landlock::Outcome::Applied { abi, files, net } => {
+        match landlock::apply(
+            baseline,
+            sandbox.network,
+            #[cfg(feature = "unstable-grants")]
+            rules.as_ref(),
+        ) {
+            landlock::Outcome::Applied {
+                abi,
+                files,
+                net,
+                manifest,
+            } => {
                 let mut what = Vec::new();
                 if files {
-                    what.push(match sandbox.files {
+                    what.push(match baseline {
                         FileAccess::None => "no file by path (but /proc/self, read only)",
                         FileAccess::ReadOnly => "files read only",
                         FileAccess::ReadWrite => "no Unix socket by path",
                     });
                 }
-                if net {
+                if net && sandbox.network == Network::None {
                     what.push("no TCP bind or connect");
+                }
+                let manifest_line;
+                if manifest > 0 {
+                    manifest_line = format!(
+                        "the effect manifest's {manifest} directories and ports (nothing else \
+                         beyond that)"
+                    );
+                    what.push(&manifest_line);
                 }
                 (
                     line(
@@ -47,7 +70,7 @@ pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
                             what.join(", ")
                         ),
                     ),
-                    files && sandbox.files != FileAccess::ReadWrite,
+                    files && baseline != FileAccess::ReadWrite,
                 )
             }
             landlock::Outcome::NotNeeded => (
@@ -75,8 +98,16 @@ pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
             "giong's seccomp filter knows the system calls of x86-64 and arm64 only",
         ),
         Some(calls) => {
+            // The start-up layers let the manifest's directories through by
+            // open flags (super::effects); seccomp does too only when
+            // Landlock keeps them to those directories.
+            let files = if landlock_files {
+                sandbox.files
+            } else {
+                baseline
+            };
             let policy = seccomp::Policy {
-                files: sandbox.files,
+                files,
                 network: sandbox.network,
                 landlock_files,
                 audit,
@@ -95,7 +126,7 @@ pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
                     format!(
                         "every thread refuses execve, ptrace, new rings, mounts and namespaces, \
                          modules, bpf, {} and {} ({} instructions)",
-                        match sandbox.files {
+                        match files {
                             FileAccess::None => "every open and change by path",
                             FileAccess::ReadOnly => "opens for writing and changes by path",
                             FileAccess::ReadWrite => "no file operation",
@@ -170,6 +201,51 @@ fn forbidden_open(files: FileAccess) -> Option<i32> {
     }
 }
 
+/// The open flags with which an open of `/dev/null` must be refused, if
+/// any: those the sandbox forbids outside the manifest's directories, unless
+/// the manifest grants `/dev/null` itself.
+pub(crate) fn forbidden_dev_null(sandbox: &Sandbox) -> Option<i32> {
+    let flags = forbidden_open(baseline(sandbox))?;
+    #[cfg(feature = "unstable-grants")]
+    if let Some(e) = super::effects::get() {
+        let access = if flags & super::write_open_flags() != 0 {
+            crate::grant::Access::ReadWrite
+        } else {
+            crate::grant::Access::ReadOnly
+        };
+        if e.grant
+            .dir_allows(std::path::Path::new("/dev/null"), access)
+        {
+            return None;
+        }
+    }
+    Some(flags)
+}
+
+/// An existing directory for the removal attempt, outside every directory
+/// the effect manifest lets change: a path that does not exist would fail
+/// its lookup before Landlock is asked, and unlinking a directory without
+/// `AT_REMOVEDIR` fails (`EISDIR`) after the checks of every layer.
+fn removal_target() -> Option<&'static CStr> {
+    [c"/dev", c"/proc", c"/tmp", c"/etc"].into_iter().find(|d| {
+        // SAFETY: an all-zero `stat` is valid; `d` is NUL-terminated.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: as above; `st` is written by the call.
+        let is_dir = unsafe { libc::stat(d.as_ptr(), &mut st) } == 0
+            && st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        #[cfg(feature = "unstable-grants")]
+        if let Some(e) = super::effects::get() {
+            if e.grant.dir_allows(
+                std::path::Path::new(&*d.to_string_lossy()),
+                crate::grant::Access::ReadWrite,
+            ) {
+                return false;
+            }
+        }
+        is_dir
+    })
+}
+
 /// Tries, by system call on this thread, what a sealed process must not do.
 /// None of them can do harm when it is not refused: paths that do not exist,
 /// `/dev/null`, a no-op `unshare`, an empty read of the process's own memory.
@@ -229,7 +305,7 @@ pub(crate) fn try_calls(sandbox: &Sandbox) -> Vec<Attempt> {
     let r = unsafe { libc::syscall(libc::SYS_unshare, 0) };
     push("unshare (new namespaces)", sys_result(r));
 
-    if let Some(flags) = forbidden_open(sandbox.files) {
+    if let Some(flags) = forbidden_dev_null(sandbox) {
         // SAFETY: a NUL-terminated path; the descriptor, if any, is closed.
         let r = unsafe { libc::openat(libc::AT_FDCWD, DEV_NULL.as_ptr(), flags) };
         let r = sys_result(r as libc::c_long);
@@ -242,9 +318,15 @@ pub(crate) fn try_calls(sandbox: &Sandbox) -> Vec<Attempt> {
             ),
             r,
         );
-        // SAFETY: a NUL-terminated path that does not exist.
-        let r = unsafe { libc::unlinkat(libc::AT_FDCWD, MISSING.as_ptr(), 0) };
-        push("unlinkat (remove a file)", sys_result(r as libc::c_long));
+        if let Some(dir) = removal_target() {
+            // SAFETY: a NUL-terminated path. Removing a directory as a file
+            // fails (EISDIR) after the layers' checks, which come first.
+            let r = unsafe { libc::unlinkat(libc::AT_FDCWD, dir.as_ptr(), 0) };
+            push(
+                &format!("unlinkat {} (remove a file)", dir.to_string_lossy()),
+                sys_result(r as libc::c_long),
+            );
+        }
     }
 
     let (family, ty, what) = match sandbox.network {
@@ -264,7 +346,115 @@ pub(crate) fn try_calls(sandbox: &Sandbox) -> Vec<Attempt> {
     let r = sys_result(r as libc::c_long);
     close_if_fd(r);
     push(what, r);
+    #[cfg(feature = "unstable-grants")]
+    if let Some(e) = super::effects::get() {
+        out.extend(try_manifest(&e.grant, e.baseline, sandbox.network));
+    }
     out
+}
+
+/// Tries what the effect manifest forbids: writing to a file in each
+/// directory it grants for reading only, and binding and connecting TCP
+/// sockets to a port it does not list. Harmless when not refused: the file
+/// is opened, not written; the sockets are closed at once.
+#[cfg(feature = "unstable-grants")]
+fn try_manifest(
+    grant: &crate::grant::Grant,
+    baseline: FileAccess,
+    network: Network,
+) -> Vec<Attempt> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::new();
+    let rules = grant.kernel_rules();
+    if baseline < FileAccess::ReadWrite {
+        for (_, access, dir) in &rules.dirs {
+            if *access != crate::grant::Access::ReadOnly
+                || grant.dir_allows(dir, crate::grant::Access::ReadWrite)
+            {
+                continue;
+            }
+            let Some(file) = some_file(dir) else { continue };
+            let Ok(c) = std::ffi::CString::new(file.as_os_str().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: a NUL-terminated path; the descriptor, if any, is
+            // closed without writing.
+            let r = unsafe {
+                libc::openat(libc::AT_FDCWD, c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC)
+            };
+            let r = sys_result(r as libc::c_long);
+            close_if_fd(r);
+            out.push(Attempt {
+                what: format!("openat {} for writing (granted read only)", file.display()),
+                result: r,
+            });
+        }
+    }
+    if network == Network::Connect {
+        for (ports, connect) in [(&rules.bind_ports, false), (&rules.connect_ports, true)] {
+            let Some(ports) = ports else { continue };
+            let Some(port) = (49152..=65535u16).rev().find(|p| !ports.contains(p)) else {
+                continue;
+            };
+            out.push(Attempt {
+                what: format!(
+                    "{} 127.0.0.1:{port} (a TCP port the manifest does not list)",
+                    if connect { "connect" } else { "bind" }
+                ),
+                result: tcp_to(port, connect),
+            });
+        }
+    }
+    out
+}
+
+/// A regular file directly in `dir`, if it has one.
+#[cfg(feature = "unstable-grants")]
+fn some_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+}
+
+/// Binds a new TCP socket to, or connects it to, 127.0.0.1:`port`, without
+/// waiting: the result of that call.
+#[cfg(feature = "unstable-grants")]
+fn tcp_to(port: u16, connect: bool) -> i32 {
+    // SAFETY: plain socket(2); the descriptor is closed below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return sys_result(-1);
+    }
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    let p = (&addr as *const libc::sockaddr_in).cast::<libc::sockaddr>();
+    let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: `addr` is a valid IPv4 address of the length passed.
+    let r = unsafe {
+        if connect {
+            libc::connect(fd, p, len)
+        } else {
+            libc::bind(fd, p, len)
+        }
+    };
+    let r = sys_result(r as libc::c_long);
+    // SAFETY: the descriptor was made above and is ours.
+    unsafe { libc::close(fd) };
+    r
 }
 
 fn describe_open(flags: i32) -> &'static str {
@@ -278,7 +468,7 @@ fn describe_open(flags: i32) -> &'static str {
 /// Tries, on the current worker's ring, inline and on io_uring's kernel
 /// workers, what the sandbox forbids: an open, a new socket. Nothing on a
 /// worker without a ring.
-pub(crate) async fn try_ring(files: FileAccess) -> Vec<Attempt> {
+pub(crate) async fn try_ring(forbidden: Option<i32>) -> Vec<Attempt> {
     if crate::runtime::driver_kind() != crate::DriverKind::IoUring {
         return Vec::new();
     }
@@ -291,7 +481,7 @@ pub(crate) async fn try_ring(files: FileAccess) -> Vec<Attempt> {
             "inline"
         };
         let mut tries = vec![(ProbeKind::Socket, 0, "a new socket".to_string())];
-        if let Some(flags) = forbidden_open(files) {
+        if let Some(flags) = forbidden {
             tries.push((
                 ProbeKind::Open,
                 flags,
