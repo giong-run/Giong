@@ -2310,6 +2310,133 @@ impl Uring {
     }
 
     fn dispatch(&mut self, user_data: u64, res: i32, flags: u32) {
+        // Every `UD_*` value has bit 63 set, a linked operation bit 62: one
+        // test sends them out of line, and a plain key's path stays short.
+        if user_data >= LINKED {
+            return self.dispatch_tagged(user_data, res, flags);
+        }
+        let more = uring::more(flags);
+        if !more {
+            self.inflight = self.inflight.saturating_sub(1);
+        }
+        let key = user_data as usize;
+        // A descriptor an ignored open produced: nobody will take it.
+        let mut orphan_fd = None;
+        let remove = match self.ops.get_mut(key) {
+            None => false,
+            Some(OpState::Single(lc, _)) => {
+                let remove;
+                (remove, orphan_fd) = Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
+                remove
+            }
+            Some(OpState::Multi(m)) => {
+                if !more {
+                    m.armed = false;
+                    if !m.multishot && m.kind == MultiKind::Recv && !m.shared {
+                        // A single-shot stream receive: did it find
+                        // its data in the socket when submitted?
+                        self.once_done = self.once_done.saturating_add(1);
+                        if m.armed_turn == self.turn {
+                            self.once_inline = self.once_inline.saturating_add(1);
+                        }
+                    }
+                }
+                // What a receive brought: account for its buffer
+                // first, in the order the kernel posted completions.
+                let item = match uring::buffer_select(flags) {
+                    Some(bid) if m.kind == MultiKind::Recv => {
+                        self.recv_reaped = self.recv_reaped.wrapping_add(1);
+                        let more_in_buf = flags & F_BUF_MORE != 0;
+                        match self.pool.received(m.ring, bid, res, more_in_buf) {
+                            Received::Data { bid, off, len } => Queued::Piece {
+                                bid,
+                                off,
+                                len,
+                                turn: self.turn,
+                            },
+                            Received::Nothing => Queued::Raw(res),
+                        }
+                    }
+                    _ => Queued::Raw(res),
+                };
+                if m.orphan {
+                    Self::release(&self.pool, m.kind, item);
+                    !more
+                } else {
+                    let paused = !more && mem::replace(&mut m.pausing, false);
+                    let recv = m.kind == MultiKind::Recv;
+                    if recv && res == -libc::ENOBUFS {
+                        // The ring ran dry. Not an error for the reader (its
+                        // next poll re-arms); keep more buffers in the ring,
+                        // and free up buffers after this batch.
+                        self.pool.ran_dry(m.ring);
+                        self.starved = true;
+                        Self::release(&self.pool, m.kind, item);
+                    } else if paused && res == -libc::ECANCELED {
+                        // The cancellation we asked for when pausing.
+                        Self::release(&self.pool, m.kind, item);
+                    } else {
+                        let limit = match m.kind {
+                            MultiKind::Accept => ACCEPT_BACKLOG_LIMIT,
+                            MultiKind::Recv => self.recv_limit,
+                        };
+                        // Behind: the oldest unread piece was already
+                        // there in an earlier turn, so the reader ran
+                        // and did not take it.
+                        let behind = matches!(
+                            m.queue.front(),
+                            Some(Queued::Piece { turn, .. }) if *turn != self.turn
+                        );
+                        let pool_low = self.pool.free() * 4 < self.pool.count() as usize;
+                        match item {
+                            Queued::Piece { bid, off, len, .. }
+                                if m.queue.len() >= limit && behind && pool_low =>
+                            {
+                                // Nobody is keeping up with this stream, and
+                                // others need buffers: do not let it sit on
+                                // pool buffers.
+                                m.queue
+                                    .push_back(Queued::Heap(self.pool.copy_out(bid, off, len)));
+                                self.pool.release(bid);
+                                self.recv_copied += u64::from(len);
+                                self.heap_queued += len as usize;
+                            }
+                            item => {
+                                if let Queued::Piece { .. } = item {
+                                    self.pooled_queued += 1;
+                                }
+                                m.queue.push_back(item);
+                            }
+                        }
+                        // Pause when the backlog reaches the limit — and ask again
+                        // each time it grows by another `limit`, in case an
+                        // earlier cancellation did not take.
+                        if m.armed && m.queue.len() % limit == 0 {
+                            m.pausing = true;
+                            self.to_pause.push(key);
+                        }
+                    }
+                    // One waiting task per completion.
+                    if let Some(waker) = next_waiter(m, &mut self.more_waiters, key) {
+                        waker.wake();
+                    }
+                    false
+                }
+            }
+        };
+        if remove {
+            self.ops.remove(key);
+        }
+        if let Some(fd) = orphan_fd {
+            self.close_fd(fd);
+        }
+    }
+
+    /// [`dispatch`](Self::dispatch) for a `user_data` that is not a plain
+    /// key: one of the `UD_*` values, or an operation submitted with a
+    /// linked timeout (see [`LINKED`]).
+    #[inline(never)]
+    fn dispatch_tagged(&mut self, user_data: u64, res: i32, flags: u32) {
         if user_data == UD_LINK {
             // A linked timeout that fired, or one the kernel reports
             // anyway: not counted in flight (see `UD_LINK`).
@@ -2323,133 +2450,31 @@ impl Uring {
             UD_IGNORE => {}
             UD_WAKE => self.wake_armed = false,
             UD_CLOSE => self.pending_closes -= 1,
-            key => {
-                // A linked operation's: the key is in the low 32 bits.
-                let linked = key & LINKED != 0;
-                let key = if linked {
-                    key as u32 as usize
-                } else {
-                    key as usize
-                };
-                // A descriptor an ignored open produced: nobody will take it.
-                let mut orphan_fd = None;
-                let remove = match self.ops.get_mut(key) {
-                    None => false,
-                    Some(OpState::Single(lc, generation))
-                        if !linked || op_user_data(key, *generation) == user_data =>
-                    {
-                        let remove;
-                        (remove, orphan_fd) =
-                            Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
-                        remove
-                    }
-                    Some(OpState::Multi(m)) if !linked => {
-                        if !more {
-                            m.armed = false;
-                            if !m.multishot && m.kind == MultiKind::Recv && !m.shared {
-                                // A single-shot stream receive: did it find
-                                // its data in the socket when submitted?
-                                self.once_done = self.once_done.saturating_add(1);
-                                if m.armed_turn == self.turn {
-                                    self.once_inline = self.once_inline.saturating_add(1);
-                                }
-                            }
-                        }
-                        // What a receive brought: account for its buffer
-                        // first, in the order the kernel posted completions.
-                        let item = match uring::buffer_select(flags) {
-                            Some(bid) if m.kind == MultiKind::Recv => {
-                                self.recv_reaped = self.recv_reaped.wrapping_add(1);
-                                let more_in_buf = flags & F_BUF_MORE != 0;
-                                match self.pool.received(m.ring, bid, res, more_in_buf) {
-                                    Received::Data { bid, off, len } => Queued::Piece {
-                                        bid,
-                                        off,
-                                        len,
-                                        turn: self.turn,
-                                    },
-                                    Received::Nothing => Queued::Raw(res),
-                                }
-                            }
-                            _ => Queued::Raw(res),
-                        };
-                        if m.orphan {
-                            Self::release(&self.pool, m.kind, item);
-                            !more
-                        } else {
-                            let paused = !more && mem::replace(&mut m.pausing, false);
-                            let recv = m.kind == MultiKind::Recv;
-                            if recv && res == -libc::ENOBUFS {
-                                // The ring ran dry. Not an error for the reader (its
-                                // next poll re-arms); keep more buffers in the ring,
-                                // and free up buffers after this batch.
-                                self.pool.ran_dry(m.ring);
-                                self.starved = true;
-                                Self::release(&self.pool, m.kind, item);
-                            } else if paused && res == -libc::ECANCELED {
-                                // The cancellation we asked for when pausing.
-                                Self::release(&self.pool, m.kind, item);
-                            } else {
-                                let limit = match m.kind {
-                                    MultiKind::Accept => ACCEPT_BACKLOG_LIMIT,
-                                    MultiKind::Recv => self.recv_limit,
-                                };
-                                // Behind: the oldest unread piece was already
-                                // there in an earlier turn, so the reader ran
-                                // and did not take it.
-                                let behind = matches!(
-                                    m.queue.front(),
-                                    Some(Queued::Piece { turn, .. }) if *turn != self.turn
-                                );
-                                let pool_low = self.pool.free() * 4 < self.pool.count() as usize;
-                                match item {
-                                    Queued::Piece { bid, off, len, .. }
-                                        if m.queue.len() >= limit && behind && pool_low =>
-                                    {
-                                        // Nobody is keeping up with this stream, and
-                                        // others need buffers: do not let it sit on
-                                        // pool buffers.
-                                        m.queue.push_back(Queued::Heap(
-                                            self.pool.copy_out(bid, off, len),
-                                        ));
-                                        self.pool.release(bid);
-                                        self.recv_copied += u64::from(len);
-                                        self.heap_queued += len as usize;
-                                    }
-                                    item => {
-                                        if let Queued::Piece { .. } = item {
-                                            self.pooled_queued += 1;
-                                        }
-                                        m.queue.push_back(item);
-                                    }
-                                }
-                                // Pause when the backlog reaches the limit — and ask again
-                                // each time it grows by another `limit`, in case an
-                                // earlier cancellation did not take.
-                                if m.armed && m.queue.len() % limit == 0 {
-                                    m.pausing = true;
-                                    self.to_pause.push(key);
-                                }
-                            }
-                            // One waiting task per completion.
-                            if let Some(waker) = next_waiter(m, &mut self.more_waiters, key) {
-                                waker.wake();
-                            }
-                            false
-                        }
-                    }
-                    // Not the operation this completion is for (see
-                    // `LINKED`); it never happens, a linked operation's slot
-                    // is freed only by its own completion.
-                    Some(_) => false,
-                };
-                if remove {
-                    self.ops.remove(key);
-                }
-                if let Some(fd) = orphan_fd {
-                    self.close_fd(fd);
-                }
+            linked => self.dispatch_linked(linked, res, flags, more),
+        }
+    }
+
+    /// [`dispatch_tagged`](Self::dispatch_tagged) for an operation
+    /// submitted with a linked timeout (see [`LINKED`]).
+    fn dispatch_linked(&mut self, user_data: u64, res: i32, flags: u32, more: bool) {
+        let key = user_data as u32 as usize;
+        let remove;
+        let orphan_fd;
+        match self.ops.get_mut(key) {
+            Some(OpState::Single(lc, generation))
+                if op_user_data(key, *generation) == user_data =>
+            {
+                (remove, orphan_fd) = Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
             }
+            // Not the operation this completion is for; it never happens, a
+            // linked operation's slot is freed only by its own completion.
+            _ => return,
+        }
+        if remove {
+            self.ops.remove(key);
+        }
+        if let Some(fd) = orphan_fd {
+            self.close_fd(fd);
         }
     }
 
