@@ -1,5 +1,7 @@
 chain	client	us_both_median	us_both_fastest	us_client_median	us_client_fastest
-p256	giong	355.2	353.6	241.9	241.6
-p256	aws-lc-rs	338.6	334.7	250.3	247.4
-mldsa65	giong	537.8	531.4	281.6	276.8
-mldsa65	aws-lc-rs	491.1	472.9	253.0	242.1
+p256	giong	354.6	351.6	242.4	240.4
+p256	aws-lc-rs	335.2	334.4	247.7	246.9
+mldsa65	giong	446.8	444.3	194.2	191.5
+mldsa65	aws-lc-rs	469.9	465.1	240.4	239.8
+mldsa65-elided	giong	399.0	392.2	153.6	151.4
+mldsa65-elided	aws-lc-rs	411.5	403.5	188.2	186.6

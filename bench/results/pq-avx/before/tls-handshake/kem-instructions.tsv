@@ -1,0 +1,4 @@
+ML-KEM-768	instructions per key exchange
+giong	554775
+giong (no AVX2)	1116045
+aws-lc-rs	555070

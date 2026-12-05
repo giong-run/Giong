@@ -1,0 +1,3 @@
+chain	leaf	intermediate	certificate message	zlib	brotli	zstd
+p256	453	414	881	672	650	668
+mldsa65	5581	5545	11140	10954	10908	10905
