@@ -22,6 +22,9 @@ on:
       tests:
         description: The runner's test names, comma-separated, or onlyTests for all.
         default: onlyTests
+      trace_lines:
+        description: Datagrams the trace details print after each change of the client's address.
+        default: "6"
 
 permissions:
   contents: read
@@ -95,6 +98,8 @@ jobs:
           test -f "interop-${{ matrix.engine }}/result.json"
       - name: Trace details of the rebind and keyupdate runs
         if: always()
+        env:
+          PATHS_LINES: ${{ inputs.trace_lines || '6' }}
         run: giong-quic/interop/paths.sh "interop-${{ matrix.engine }}" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -9,7 +9,10 @@
 # not read.
 #
 #   giong-quic/interop/paths.sh <out dir of run.sh>
+#
+# PATHS_LINES (default 6): datagrams printed after each change of address.
 set -uo pipefail
+lines=${PATHS_LINES:-6}
 
 # The connection IDs each side announced: the source IDs of its long
 # packets and those of its NEW_CONNECTION_ID frames, with when it retired
@@ -35,20 +38,22 @@ while read -r pcap; do
     keys=$run/client/keys.log
     [ -s "$keys" ] || keys=$run/server/keys.log
     echo "== ${run#"$1"/}"
-    # One line per datagram, the next six after each change of the
+    # One line per datagram, the next PATHS_LINES after each change of the
     # client's address as the server sees it: time, direction, the frame
-    # types of its packets, the destination connection ID.
+    # types of its packets, the destination connection ID, the path data.
     tshark -r "$pcap" -o "tls.keylog_file:$keys" -Y quic \
         -T fields -E separator='|' -e frame.time_relative -e ip.src -e ipv6.src \
         -e udp.srcport -e ip.dst -e ipv6.dst -e udp.dstport -e quic.frame_type \
-        -e quic.dcid -e udp.payload 2>/dev/null |
-    awk -F'|' '{
+        -e quic.dcid -e udp.payload -e quic.path_challenge.data \
+        -e quic.path_response.data 2>/dev/null |
+    awk -F'|' -v lines="$lines" '{
         if ($4 == 443) { client = $5 $6 ":" $7; dir = "S>C" } else { client = $2 $3 ":" $4; dir = "C>S" }
-        if (client != last) { left = 6; print "-- client at " client; last = client }
+        if (client != last) { left = lines; print "-- client at " client; last = client }
         # Not read: the first bytes, header and destination ID.
         raw = ($9 == "") ? " head " substr($10, 1, 42) : ""
-        if (left > 0) { print "  " $1 " " dir " frames " $8 " dcid " $9 raw; left-- }
-    }' | head -n 80
+        path = ($11 != "" ? " challenge " $11 : "") ($12 != "" ? " response " $12 : "")
+        if (left > 0) { print "  " $1 " " dir " frames " $8 " dcid " $9 raw path; left-- }
+    }' | head -n $((lines * 14))
     cids "$pcap" "$keys"
 done
 
