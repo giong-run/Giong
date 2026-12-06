@@ -548,8 +548,14 @@ per second:
 Statements from every task share the pool's connections and are pipelined, so one client
 core does 3.3 and 2.5 times the work of deadpool at its best. Over one shared connection
 both libraries pipeline and the server's single backend is the limit; there giong-postgres
-is 7–9% behind tokio-postgres at the median (47.7k against 51.4k by key). The crate's README has the full table, including what happens with more
-connections than the server has cores.
+is 7–9% behind tokio-postgres at the median (47.7k against 51.4k by key). With
+`Config::gather_answers(true)` (off by default; it keeps the client's core busy) its reader
+lets the answers in flight gather for 20 µs before it reads, so the server no longer wakes it
+once per statement: 3.3 times tokio-postgres by key (184.1k against 55.6k, p99 0.56 against
+1.28 ms) and 1.3 times Bun 1.4.4 (196.5k against 146.8k), with 100-row reads unchanged
+([`bench/results/postgres-gather/`](../bench/results/postgres-gather/README.md)). The crate's
+README has the full table, including what happens with more connections than the server has
+cores.
 
 With `Config::batch_reads(true)` (new in 1.1, off by default), the `SELECT`s waiting for
 one shared connection go to the server under one `Sync`, at most 16, so the server replies

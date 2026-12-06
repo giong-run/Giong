@@ -28,20 +28,75 @@ pub(crate) fn connect(e: impl std::fmt::Display) -> io::Error {
 pub(crate) enum Why {
     TimedOut,
     LocallyClosed,
+    /// The peer refused the handshake with `handshake_failure` while
+    /// `GIONG_TLS_KX=post-quantum-only` offered X25519MLKEM768 alone.
+    NotPostQuantum,
     Other,
 }
 
-pub(crate) fn lost(e: &quinn_proto::ConnectionError) -> io::Error {
-    let why = match e {
+/// The transport error code of the TLS alert `handshake_failure` (40):
+/// CRYPTO_ERROR plus the alert (RFC 9001, section 4.8).
+pub(crate) const HANDSHAKE_FAILURE: u64 = 0x100 + 40;
+
+/// [`Why::NotPostQuantum`] for a connection the peer closed with transport
+/// error `code` in the handshake, under `GIONG_TLS_KX=post-quantum-only`;
+/// `other` otherwise.
+pub(crate) fn refused_by_peer(code: u64, other: Why) -> Why {
+    if code == HANDSHAKE_FAILURE && crate::pq::kx() == crate::pq::Kx::PostQuantumOnly {
+        Why::NotPostQuantum
+    } else {
+        other
+    }
+}
+
+fn why(e: &quinn_proto::ConnectionError) -> Why {
+    match e {
         quinn_proto::ConnectionError::TimedOut => Why::TimedOut,
         quinn_proto::ConnectionError::LocallyClosed => Why::LocallyClosed,
+        quinn_proto::ConnectionError::ConnectionClosed(c) => {
+            refused_by_peer(u64::from(c.error_code), Why::Other)
+        }
         _ => Why::Other,
-    };
-    lost_because(why, e)
+    }
+}
+
+pub(crate) fn lost(e: &quinn_proto::ConnectionError) -> io::Error {
+    lost_because(why(e), e)
+}
+
+/// The error of a connection that `e` ended before its handshake did.
+pub(crate) fn connect_lost(e: &quinn_proto::ConnectionError) -> io::Error {
+    connect_failed(why(e), e)
+}
+
+/// The error of a connection that could not be set up because of `e`.
+pub(crate) fn connect_failed(why: Why, e: impl std::fmt::Display) -> io::Error {
+    match why {
+        Why::NotPostQuantum => lost_because(why, e),
+        _ => connect(e),
+    }
+}
+
+/// `GIONG-E2016`: the peer refused a ClientHello offering X25519MLKEM768
+/// alone with `handshake_failure`, `e`.
+fn not_post_quantum(e: impl std::fmt::Display) -> io::Error {
+    raise(
+        Code::TlsNotPostQuantum,
+        format!(
+            "the peer refused the handshake ({e}) while {} offered X25519MLKEM768 alone: most \
+             likely it has no post-quantum key exchange",
+            crate::pq::kx_setting()
+        ),
+        "upgrade the peer to a QUIC stack with X25519MLKEM768 (giong-quic, quinn with rustls' \
+         default provider, or one built on OpenSSL 3.5 or BoringSSL), or reach it from a \
+         process without GIONG_TLS_KX=post-quantum-only."
+            .to_string(),
+    )
 }
 
 pub(crate) fn lost_because(why: Why, e: impl std::fmt::Display) -> io::Error {
     let fix = match why {
+        Why::NotPostQuantum => return not_post_quantum(e),
         Why::TimedOut => {
             "the peer stopped answering: check the network path, or raise the idle timeout with \
              TransportConfig::idle_timeout."

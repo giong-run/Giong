@@ -1094,7 +1094,7 @@ impl Shared {
                 return Poll::Ready(Ok(()));
             }
             if let Some(e) = &c.lost {
-                return Poll::Ready(Err(error::connect(e)));
+                return Poll::Ready(Err(error::connect_lost(e)));
             }
             add_waker(&mut c.waiters, cx.waker());
             Poll::Pending

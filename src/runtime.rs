@@ -181,6 +181,9 @@ pub(crate) struct RuntimeShared {
     /// and [`TRACING`] (see [`Handle::set_request_tracing`]), one load per
     /// batch of tasks for both.
     measuring: AtomicU8,
+    /// How many times request tracing was turned on: a request counts only
+    /// in the window it began in (see [`counts_trace`](Self::counts_trace)).
+    trace_window: AtomicUsize,
     /// The blocking and compute lanes ([`crate::lane`]).
     pub(crate) lanes: Lanes,
     /// Balanced listeners judge workers by their recent CPU time (see
@@ -218,6 +221,7 @@ impl RuntimeShared {
             }),
             jobs_len: JobCount::new(),
             measuring: AtomicU8::new(0),
+            trace_window: AtomicUsize::new(0),
             lanes: Lanes::new(lanes),
             by_cpu_time,
         }))
@@ -271,6 +275,20 @@ impl RuntimeShared {
     /// What workers measure: [`PROFILING`] and [`TRACING`] bits.
     pub(crate) fn measuring(&self) -> u8 {
         self.measuring.load(Ordering::Relaxed)
+    }
+
+    /// The current request tracing window: see [`counts_trace`](Self::counts_trace).
+    pub(crate) fn trace_window(&self) -> usize {
+        self.trace_window.load(Ordering::Relaxed)
+    }
+
+    /// Whether a request whose trace began in `window` is counted when it
+    /// ends: only while tracing is still on, in that same window. A request
+    /// that ends after tracing was turned off spent time no one measured
+    /// (long polls are no longer timed), so it would be slow for no reason
+    /// the report can give (#744).
+    pub(crate) fn counts_trace(&self, window: usize) -> bool {
+        self.measuring() & TRACING != 0 && self.trace_window() == window
     }
 
     fn set_measuring(&self, what: u8, on: bool) {
@@ -3162,7 +3180,8 @@ impl Handle {
     /// each task poll to find the long ones; [`observe::take_requests`]
     /// collects the result on a worker. Turned off, it costs one read of a
     /// thread-local per request. Workers notice the change at their next
-    /// batch of tasks; requests already in flight then are not traced.
+    /// batch of tasks; requests already in flight then are not traced, and
+    /// requests still in flight when it is turned off are not counted.
     ///
     /// ```
     /// let rt = giong::Builder::new().workers(1).build()?;
@@ -3172,6 +3191,9 @@ impl Handle {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn set_request_tracing(&self, on: bool) {
+        if on && !self.is_request_tracing() {
+            self.rt.trace_window.fetch_add(1, Ordering::Relaxed);
+        }
         self.rt.set_measuring(TRACING, on);
     }
 

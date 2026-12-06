@@ -57,4 +57,8 @@ statement (checked with strace); Bun's writes carry more statements each, so the
 answers more of them per wake-up. Unpinned, outside the script, the order flipped (giong
 123k/s, Bun 56k/s for 20,000), so it depends on how the client's and server's scheduling line
 up; it is the single-connection case the README already reports as giong-postgres's weak
-spot, and a pool is the recommended setup. It is left for a separate investigation.
+spot, and a pool is the recommended setup. The cause is the server waking giong-postgres's
+reader once per reply; with `Config::gather_answers(true)` (off by default) the reader lets
+replies gather while statements are in flight, and the same test gives 196.5k/s against
+Bun's 146.8k/s, at less server CPU: see
+[`bench/results/postgres-gather/`](../postgres-gather/README.md).

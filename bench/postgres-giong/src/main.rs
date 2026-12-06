@@ -4,6 +4,7 @@
 //!
 //! `pool`: a giong_postgres::Pool of POOL_SIZE connections (4 by default),
 //! statements through Pool::query (shared, pipelined). `client`: one Client shared by every task.
+//! `batch`: `pool` with Config::batch_reads. `gather`: `client` with Config::gather_answers.
 //! Prints `ops=<per second> p50_us=<..> p99_us=<..> cpu=<%>` for the measured part,
 //! after a warm-up of 2 seconds.
 
@@ -74,7 +75,10 @@ fn main() {
                     std::env::var("POOL_SIZE").map_or(4, |v| v.parse().unwrap()),
                 ))
             }
-            _ => Target::Client(Rc::new(Client::connect(&config).await.unwrap())),
+            _ => {
+                let config = config.gather_answers(mode == "gather");
+                Target::Client(Rc::new(Client::connect(&config).await.unwrap()))
+            }
         });
         let measuring = Rc::new(Cell::new(false));
         let stop = Rc::new(Cell::new(false));

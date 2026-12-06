@@ -2,13 +2,21 @@
 //! come in pieces of any size, and the decoder keeps the last 32 KiB it
 //! wrote, which later matches may copy from.
 //!
-//! The design follows zlib's and libdeflate's: Huffman codes are decoded
-//! through tables indexed by the next bits of input (a first table for
-//! the short codes and small second tables for the long ones), and a fast
-//! loop runs while at least 8 bytes of input and 274 bytes of room are
-//! left, refilling a 64-bit bit buffer with one unaligned read. Near the
-//! ends of the input or the output a careful loop takes over, which can
-//! stop and resume anywhere.
+//! The design follows libdeflate's: Huffman codes are decoded through
+//! tables indexed by the next bits of input (a first table for the short
+//! codes and small second tables for the long ones), each entry saying
+//! how many bits to drop, extra bits included, so that one shift and one
+//! subtraction consume a symbol. A fast loop runs while at least 16 bytes
+//! of input and 290 bytes of room are left: it refills a 64-bit bit
+//! buffer with one unaligned read and no branch, looks up the next entry
+//! before it copies a match, and takes up to three literals per refill.
+//! Near the ends of the input or the output a careful loop takes over,
+//! which can stop and resume anywhere.
+//!
+//! When the whole output goes into one growing buffer ([`inflate`], and
+//! zlib's and gzip's whole-buffer functions), the decoder writes straight
+//! into it: matches copy from the bytes already written, and the 32 KiB
+//! window is not kept.
 
 use std::sync::OnceLock;
 
@@ -16,10 +24,17 @@ use crate::error::{Error, ErrorKind};
 
 /// Bits of the first lookup table for literals and lengths, and for
 /// distances: codes up to this long take one lookup, longer ones two.
-const LIT_BITS: u32 = 10;
+const LIT_BITS: u32 = 11;
 const DIST_BITS: u32 = 8;
 /// The code-length code has codes of up to 7 bits: one table.
 const CL_BITS: u32 = 7;
+
+/// The most entries a table can need, second tables included (zlib's
+/// `enough` for 288 symbols, 11 bits, codes up to 15 bits; and for 32
+/// symbols, 8 bits).
+const LIT_ENOUGH: usize = 2342;
+const DIST_ENOUGH: usize = 402;
+const CL_ENOUGH: usize = 1 << CL_BITS;
 
 /// The window: how far back a match may reach.
 pub(crate) const WINDOW: usize = 32 * 1024;
@@ -27,10 +42,11 @@ pub(crate) const WINDOW: usize = 32 * 1024;
 /// The longest match.
 const MAX_MATCH: usize = 258;
 
-/// The fast loop's needs: input for one 8-byte refill, and room for the
-/// longest match plus the overshoot of a copy 8 bytes at a time.
-const FAST_IN: usize = 8;
-const FAST_OUT: usize = MAX_MATCH + 16;
+/// The fast loop's needs: input for two 8-byte refills, and room for the
+/// longest match plus the overshoot of a copy 16 bytes at a time (and
+/// three literals before it).
+const FAST_IN: usize = 16;
+const FAST_OUT: usize = MAX_MATCH + 32;
 
 pub(crate) const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -53,46 +69,81 @@ pub(crate) const CL_ORDER: [usize; 19] = [
 ];
 
 // A table entry, in a u32:
-//   bits 0..4    bits of input this entry stands for (after the first
-//                table, for an entry of a second table)
-//   bits 4..8    extra bits after the code (length, distance), or the
-//                index bits of the second table an entry points to
-//   bits 8..11   what it is (below)
-//   bits 16..32  the literal, the base length or distance, or where the
-//                second table starts
-const KIND_SHIFT: u32 = 8;
-const LITERAL: u32 = 0;
-const BASE: u32 = 1;
-const END: u32 = 2;
-const SUBTABLE: u32 = 3;
-const INVALID: u32 = 4;
+//   bits 0..8    bits of input to drop for it: the code (after the first
+//                table, for an entry of a second table) and its extra
+//                bits; for a pointer to a second table, the first
+//                table's bits
+//   bits 8..12   the code's own length, where the extra bits start; for
+//                a pointer, the index bits of the second table
+//   bit 12       a pointer to a second table
+//   bit 13       the end of the block
+//   bit 15       exceptional: a pointer, the end of a block, or no code
+//                (an entry with only this bit set drops nothing)
+//   bits 16..31  the base length or distance, the code-length symbol, or
+//                where the second table starts
+//
+// A literal entry (bit 31) is laid out differently:
+//   bits 0..8    bits to drop: its code's length
+//   bits 8..16   the literal
+//
+// Literals are the sign bit, so the test is one instruction; dropping a
+// symbol is `bits >>= entry` (a shift takes the low 6 bits) and
+// `nbits -= entry`, whose low byte stays right whatever the high bits do.
+const LITERAL: u32 = 1 << 31;
+const EXCEPTIONAL: u32 = 1 << 15;
+const POINTER: u32 = 1 << 12;
+const END: u32 = 1 << 13;
+const INVALID: u32 = EXCEPTIONAL;
 
 #[inline(always)]
-fn entry(len: u32, extra: u32, kind: u32, value: u32) -> u32 {
-    len | extra << 4 | kind << KIND_SHIFT | value << 16
+const fn literal(code_len: u32, byte: u32) -> u32 {
+    LITERAL | byte << 8 | code_len
 }
 
 #[inline(always)]
-fn e_len(e: u32) -> u32 {
-    e & 0xf
+const fn base(code_len: u32, extra: u32, value: u32) -> u32 {
+    value << 16 | code_len << 8 | (code_len + extra)
 }
 
 #[inline(always)]
-fn e_extra(e: u32) -> u32 {
-    (e >> 4) & 0xf
+const fn end(code_len: u32) -> u32 {
+    EXCEPTIONAL | END | code_len
 }
 
 #[inline(always)]
-fn e_kind(e: u32) -> u32 {
-    (e >> KIND_SHIFT) & 0x7
+const fn pointer(bits: u32, sub_bits: u32, start: u32) -> u32 {
+    EXCEPTIONAL | POINTER | start << 16 | sub_bits << 8 | bits
 }
 
 #[inline(always)]
-fn e_value(e: u32) -> u32 {
-    e >> 16
+fn is_literal(e: u32) -> bool {
+    (e as i32) < 0
 }
 
-const INVALID_ENTRY: u32 = INVALID << KIND_SHIFT;
+/// The value field: a base, a symbol or where a second table starts.
+#[inline(always)]
+fn value(e: u32) -> usize {
+    ((e >> 16) & 0x7fff) as usize
+}
+
+/// The bits an entry drops.
+#[inline(always)]
+fn drops(e: u32) -> u32 {
+    e & 0xff
+}
+
+/// The code's own length (or a pointer's second-table bits).
+#[inline(always)]
+fn code_len(e: u32) -> u32 {
+    (e >> 8) & 0xf
+}
+
+/// The extra bits of a length or distance entry, from the bit buffer as
+/// it was before the entry was dropped.
+#[inline(always)]
+fn extra(saved: u64, e: u32) -> usize {
+    ((saved & !u64::MAX.wrapping_shl(drops(e))) >> code_len(e)) as usize
+}
 
 /// Which code a table is for: they differ in what an incomplete code may
 /// be and in what their symbols mean.
@@ -104,22 +155,19 @@ enum Tree {
 }
 
 impl Tree {
-    fn symbol(self, sym: usize) -> (u32, u32, u32) {
+    /// The entry of `sym` for a code `len` bits long.
+    fn entry(self, sym: usize, len: u32) -> u32 {
         match self {
-            Tree::CodeLengths => (LITERAL, 0, sym as u32),
+            Tree::CodeLengths => base(len, 0, sym as u32),
             Tree::Literals => match sym {
-                0..=255 => (LITERAL, 0, sym as u32),
-                256 => (END, 0, 0),
-                257..=285 => (
-                    BASE,
-                    LEN_EXTRA[sym - 257].into(),
-                    LEN_BASE[sym - 257].into(),
-                ),
-                _ => (INVALID, 0, 0),
+                0..=255 => literal(len, sym as u32),
+                256 => end(len),
+                257..=285 => base(len, LEN_EXTRA[sym - 257].into(), LEN_BASE[sym - 257].into()),
+                _ => INVALID,
             },
             Tree::Distances => match sym {
-                0..=29 => (BASE, DIST_EXTRA[sym].into(), DIST_BASE[sym].into()),
-                _ => (INVALID, 0, 0),
+                0..=29 => base(len, DIST_EXTRA[sym].into(), DIST_BASE[sym].into()),
+                _ => INVALID,
             },
         }
     }
@@ -130,8 +178,9 @@ fn reverse(code: u32, len: u32) -> u32 {
 }
 
 /// Builds the lookup table of the canonical Huffman code with these
-/// lengths (RFC 1951 section 3.2.2) into `table`.
-fn build(lens: &[u8], bits: u32, tree: Tree, table: &mut Vec<u32>) -> Result<(), &'static str> {
+/// lengths (RFC 1951 section 3.2.2) into `table`, whose first `1 << bits`
+/// entries are the first table and the rest room for second tables.
+fn build(lens: &[u8], bits: u32, tree: Tree, table: &mut [u32]) -> Result<(), &'static str> {
     let mut count = [0u16; 16];
     for &l in lens {
         count[usize::from(l)] += 1;
@@ -145,7 +194,7 @@ fn build(lens: &[u8], bits: u32, tree: Tree, table: &mut Vec<u32>) -> Result<(),
             return Err("a Huffman code has more codes than its lengths allow");
         }
     }
-    let used: u32 = count.iter().map(|&c| u32::from(c)).sum();
+    let used: usize = count.iter().map(|&c| usize::from(c)).sum();
     if left > 0 {
         // An incomplete code: only a distance or literal code with a
         // single code of one bit may be (zlib's rule); the code-length
@@ -155,70 +204,114 @@ fn build(lens: &[u8], bits: u32, tree: Tree, table: &mut Vec<u32>) -> Result<(),
             return Err("a Huffman code leaves codes unused");
         }
     }
-    table.clear();
-    table.resize(1 << bits, INVALID_ENTRY);
-    // The first code of each length, then each symbol's code in order.
-    let mut next = [0u32; 16];
-    let mut code = 0u32;
+    let size = 1usize << bits;
+    // Symbols in canonical order (by length, then by symbol), sorted by
+    // counting.
+    let mut offs = [0u16; 16];
     for len in 1..16 {
-        code = (code + u32::from(count[len - 1])) << 1;
-        next[len] = code;
+        offs[len] = offs[len - 1] + count[len - 1];
     }
-    // Symbols in canonical order: by length, then by symbol.
-    let mut order: Vec<(u32, u32, usize)> = Vec::with_capacity(used as usize);
+    let mut sorted = [0u16; 288];
     for (sym, &l) in lens.iter().enumerate() {
         if l != 0 {
-            let l = u32::from(l);
-            order.push((l, next[l as usize], sym));
-            next[l as usize] += 1;
+            sorted[usize::from(offs[usize::from(l)])] = sym as u16;
+            offs[usize::from(l)] += 1;
         }
     }
-    order.sort_unstable();
-    let mut i = 0;
-    while i < order.len() {
-        let (len, code, sym) = order[i];
-        let (kind, extra, value) = tree.symbol(sym);
-        if len <= bits {
-            let e = entry(len, extra, kind, value);
-            let mut at = reverse(code, len) as usize;
-            while at < table.len().min(1 << bits) {
-                table[at] = e;
-                at += 1 << len;
+    let sorted = &sorted[..used];
+    // Each symbol's code and length, in that order: the codes count up,
+    // and shift left as the length grows.
+    let mut lens_sorted = [0u8; 288];
+    {
+        let mut k = 0;
+        for len in 1..16u8 {
+            for _ in 0..count[usize::from(len)] {
+                lens_sorted[k] = len;
+                k += 1;
             }
-            i += 1;
-            continue;
         }
+    }
+    // The first table, short codes first: the entries for codes up to
+    // `len` bits long fill its first `1 << len` entries, which are then
+    // doubled for the next length (a code of `len` bits repeats every
+    // `1 << len` entries). Entries no code reaches stay invalid.
+    table[..2].fill(INVALID);
+    let mut filled = 1u32;
+    let mut code = 0u32;
+    let mut prev_len = 0u32;
+    let mut i = 0;
+    while i < used {
+        let len = u32::from(lens_sorted[i]);
+        if len > bits {
+            break;
+        }
+        code <<= len - prev_len;
+        prev_len = len;
+        while filled < len {
+            table.copy_within(..1 << filled, 1 << filled);
+            filled += 1;
+        }
+        table[reverse(code, len) as usize] = tree.entry(usize::from(sorted[i]), len);
+        code += 1;
+        i += 1;
+    }
+    while filled < bits {
+        table.copy_within(..1 << filled, 1 << filled);
+        filled += 1;
+    }
+    let mut next_free = size;
+    while i < used {
+        let len = u32::from(lens_sorted[i]);
+        code <<= len - prev_len;
+        prev_len = len;
         // Long codes sharing their first `bits` bits go in one second
         // table, as wide as the longest of them needs.
         let prefix = code >> (len - bits);
         let mut j = i;
         let mut max = len;
-        while j < order.len() && order[j].1 >> (order[j].0 - bits) == prefix {
-            max = max.max(order[j].0);
-            j += 1;
+        {
+            let (mut c, mut pl) = (code, len);
+            while j < used {
+                let l = u32::from(lens_sorted[j]);
+                c <<= l - pl;
+                pl = l;
+                if c >> (l - bits) != prefix {
+                    break;
+                }
+                max = max.max(l);
+                c += 1;
+                j += 1;
+            }
         }
         let sub = max - bits;
-        let start = table.len();
-        table.resize(start + (1 << sub), INVALID_ENTRY);
-        table[reverse(prefix, bits) as usize] = entry(bits, sub, SUBTABLE, start as u32);
-        for &(len, code, sym) in &order[i..j] {
-            let (kind, extra, value) = tree.symbol(sym);
+        let start = next_free;
+        if start + (1 << sub) > table.len() {
+            return Err("a Huffman code needs more table than any valid code");
+        }
+        next_free += 1 << sub;
+        table[start..next_free].fill(INVALID);
+        table[reverse(prefix, bits) as usize] = pointer(bits, sub, start as u32);
+        while i < j {
+            let len = u32::from(lens_sorted[i]);
+            code <<= len - prev_len;
+            prev_len = len;
             let rest = len - bits;
-            let e = entry(rest, extra, kind, value);
+            let e = tree.entry(usize::from(sorted[i]), rest);
             let mut at = reverse(code & ((1 << rest) - 1), rest) as usize;
             while at < 1 << sub {
                 table[start + at] = e;
                 at += 1 << rest;
             }
+            code += 1;
+            i += 1;
         }
-        i = j;
     }
     Ok(())
 }
 
 struct Fixed {
-    lit: Vec<u32>,
-    dist: Vec<u32>,
+    lit: Box<[u32; LIT_ENOUGH]>,
+    dist: Box<[u32; DIST_ENOUGH]>,
 }
 
 fn fixed() -> &'static Fixed {
@@ -229,10 +322,11 @@ fn fixed() -> &'static Fixed {
         lens[144..256].fill(9);
         lens[256..280].fill(7);
         lens[280..].fill(8);
-        let mut lit = Vec::new();
-        build(&lens, LIT_BITS, Tree::Literals, &mut lit).expect("the fixed code is complete");
-        let mut dist = Vec::new();
-        build(&[5; 32], DIST_BITS, Tree::Distances, &mut dist).expect("the fixed code is complete");
+        let mut lit = Box::new([INVALID; LIT_ENOUGH]);
+        build(&lens, LIT_BITS, Tree::Literals, &mut lit[..]).expect("the fixed code is complete");
+        let mut dist = Box::new([INVALID; DIST_ENOUGH]);
+        build(&[5; 32], DIST_BITS, Tree::Distances, &mut dist[..])
+            .expect("the fixed code is complete");
         Fixed { lit, dist }
     })
 }
@@ -286,6 +380,7 @@ pub struct Inflate {
     nbits: u32,
     /// Bytes written before the current call.
     total: u64,
+    /// Empty until the first output of a call is kept.
     window: Box<[u8]>,
     /// Where the next byte goes in `window`, a ring.
     wnext: usize,
@@ -319,6 +414,18 @@ impl std::fmt::Debug for Inflate {
     }
 }
 
+/// Why the fast loop stopped.
+enum Exit {
+    /// Too little input or room left.
+    Room,
+    /// The block ended.
+    End,
+    /// A match that starts before the output: `(length, distance)`.
+    Window(usize, usize),
+    /// Damaged data.
+    Bad(&'static str),
+}
+
 /// What the careful loop ran out of.
 enum Short {
     Input,
@@ -334,7 +441,7 @@ impl Inflate {
             bits: 0,
             nbits: 0,
             total: 0,
-            window: vec![0; WINDOW].into_boxed_slice(),
+            window: Box::default(),
             wnext: 0,
             lit: Vec::new(),
             dist: Vec::new(),
@@ -399,6 +506,13 @@ impl Inflate {
 
     /// Adds what was just written to the window.
     fn keep(&mut self, out: &[u8]) {
+        if out.is_empty() {
+            return;
+        }
+        if self.window.is_empty() {
+            // Allocated on first use: whole-buffer decoding never needs it.
+            self.window = vec![0; WINDOW].into_boxed_slice();
+        }
         let out = &out[out.len().saturating_sub(WINDOW)..];
         let first = out.len().min(WINDOW - self.wnext);
         self.window[self.wnext..self.wnext + first].copy_from_slice(&out[..first]);
@@ -493,6 +607,7 @@ impl Inflate {
                         self.have += 1;
                     }
                     let lens = self.lens;
+                    self.cl.resize(CL_ENOUGH, INVALID);
                     if let Err(what) = build(&lens[..19], CL_BITS, Tree::CodeLengths, &mut self.cl)
                     {
                         return damaged(what, *ip);
@@ -512,6 +627,8 @@ impl Inflate {
                         return damaged("a block has no end-of-block code", *ip);
                     }
                     let lens = self.lens;
+                    self.lit.resize(LIT_ENOUGH, INVALID);
+                    self.dist.resize(DIST_ENOUGH, INVALID);
                     if let Err(what) =
                         build(&lens[..self.hlit], LIT_BITS, Tree::Literals, &mut self.lit)
                     {
@@ -528,11 +645,14 @@ impl Inflate {
                     // The tables leave self while the loops change it.
                     let own_lit = std::mem::take(&mut self.lit);
                     let own_dist = std::mem::take(&mut self.dist);
-                    let (lit, dist): (&[u32], &[u32]) = if self.fixed {
+                    let (lit, dist): (&[u32; LIT_ENOUGH], &[u32; DIST_ENOUGH]) = if self.fixed {
                         let f = fixed();
                         (&f.lit, &f.dist)
                     } else {
-                        (&own_lit, &own_dist)
+                        (
+                            own_lit[..].try_into().expect("built to its size"),
+                            own_dist[..].try_into().expect("built to its size"),
+                        )
                     };
                     let r = self.codes(lit, dist, input, ip, out, op);
                     self.lit = own_lit;
@@ -566,10 +686,9 @@ impl Inflate {
         let damaged = |what: &'static str, at: usize| Err(Error::new(ErrorKind::Damaged, what, at));
         while self.have < n {
             let saved = (self.bits, self.nbits, *ip);
-            let Some(e) = self.symbol(cl, CL_BITS, input, ip)? else {
+            let Some((_, sym)) = self.symbol(cl, CL_BITS, input, ip)? else {
                 return Ok(false);
             };
-            let sym = e_value(e);
             let (extra, add) = match sym {
                 16 => (2, 3),
                 17 => (3, 3),
@@ -650,10 +769,10 @@ impl Inflate {
         v
     }
 
-    /// The history available: the window, then `out[..op]`.
+    /// The history before `out` that matches may reach: the window.
     #[inline(always)]
-    fn history(&self, op: usize) -> u64 {
-        self.total.min(WINDOW as u64) + op as u64
+    fn window_have(&self) -> usize {
+        self.total.min(WINDOW as u64) as usize
     }
 
     /// Copies as much of the pending match as fits.
@@ -668,17 +787,19 @@ impl Inflate {
     /// or the room runs out (`true`).
     fn codes(
         &mut self,
-        lit: &[u32],
-        dist: &[u32],
+        lit: &[u32; LIT_ENOUGH],
+        dist: &[u32; DIST_ENOUGH],
         input: &[u8],
         ip: &mut usize,
         out: &mut [u8],
         op: &mut usize,
     ) -> Result<bool, Error> {
         loop {
-            self.fast(lit, dist, input, ip, out, op)?;
-            if self.mode != Mode::Codes {
-                return Ok(false);
+            if *ip + FAST_IN <= input.len() && *op + FAST_OUT <= out.len() {
+                self.fast(lit, dist, input, ip, out, op)?;
+                if self.mode != Mode::Codes {
+                    return Ok(false);
+                }
             }
             match self.careful(lit, dist, input, ip, out, op)? {
                 None if self.mode == Mode::Codes => {}
@@ -688,117 +809,169 @@ impl Inflate {
         }
     }
 
-    /// The fast loop: one refill of the bit buffer per symbol, no checks
-    /// for input or room inside.
-    #[inline(always)]
+    /// The fast loop: no checks for input or room inside a symbol, one
+    /// refill without a branch for up to three literals or one length.
+    /// Runs while `FAST_IN` bytes of input and `FAST_OUT` of room are
+    /// left.
+    #[inline(never)]
     fn fast(
         &mut self,
-        lit: &[u32],
-        dist: &[u32],
+        lit: &[u32; LIT_ENOUGH],
+        dist: &[u32; DIST_ENOUGH],
         input: &[u8],
         ip: &mut usize,
         out: &mut [u8],
         op: &mut usize,
     ) -> Result<(), Error> {
+        const LMASK: u64 = (1 << LIT_BITS) - 1;
+        const DMASK: u64 = (1 << DIST_BITS) - 1;
         let mut bits = self.bits;
+        // Only the low byte counts (see the entry layout).
         let mut nbits = self.nbits;
         let mut i = *ip;
         let mut o = *op;
-        let lmask = (1u64 << LIT_BITS) - 1;
-        let dmask = (1u64 << DIST_BITS) - 1;
-        let result = loop {
-            if i + FAST_IN > input.len() || o + FAST_OUT > out.len() {
-                break Ok(());
-            }
-            // Refill to at least 56 bits. Bits above `nbits` are the
-            // next input bits or zero, so the overlapping read is safe.
-            let word = u64::from_le_bytes(input[i..i + 8].try_into().expect("8 bytes"));
-            bits |= word << nbits;
-            let add = (63 - nbits) >> 3;
-            i += add as usize;
-            nbits += add * 8;
+        // The loop runs while `i <= in_last` and `o <= out_last`; the
+        // caller checked that it may start.
+        let in_last = input.len() - FAST_IN;
+        let out_last = out.len() - FAST_OUT;
 
-            let mut e = lit[(bits & lmask) as usize];
-            if e_kind(e) == SUBTABLE {
-                bits >>= LIT_BITS;
-                nbits -= LIT_BITS;
-                e = lit[e_value(e) as usize + (bits & ((1 << e_extra(e)) - 1)) as usize];
+        // Refills the buffer to 56 to 63 bits. Bits above the count are
+        // the next input bits or zero, so the overlapping read is safe;
+        // `i` moves past the whole bytes taken in.
+        macro_rules! refill {
+            () => {
+                let word = u64::from_le_bytes(input[i..i + 8].try_into().expect("8 bytes"));
+                bits |= word.wrapping_shl(nbits);
+                i += 7 - ((nbits as usize >> 3) & 7);
+                nbits |= 56;
+            };
+        }
+        macro_rules! drop_bits {
+            ($e:expr) => {
+                bits = bits.wrapping_shr($e);
+                nbits = nbits.wrapping_sub($e);
+            };
+        }
+
+        // The entry for the next symbol is always looked up ahead.
+        refill!();
+        let mut e = lit[(bits & LMASK) as usize];
+        let exit = loop {
+            if i > in_last || o > out_last {
+                break Exit::Room;
             }
-            let len = e_len(e);
-            bits >>= len;
-            nbits -= len;
-            match e_kind(e) {
-                LITERAL => {
-                    out[o] = e_value(e) as u8;
+            refill!();
+            let mut saved = bits;
+            drop_bits!(e);
+            if is_literal(e) {
+                // Up to two more literals fit in the bits left: a code in
+                // the first table takes at most 11.
+                out[o] = (e >> 8) as u8;
+                o += 1;
+                e = lit[(bits & LMASK) as usize];
+                if is_literal(e) {
+                    drop_bits!(e);
+                    out[o] = (e >> 8) as u8;
                     o += 1;
-                    // Up to two more literals fit in the bits left.
-                    for _ in 0..2 {
-                        let e2 = lit[(bits & lmask) as usize];
-                        if e_kind(e2) != LITERAL {
-                            break;
-                        }
-                        let len = e_len(e2);
-                        bits >>= len;
-                        nbits -= len;
-                        out[o] = e_value(e2) as u8;
+                    e = lit[(bits & LMASK) as usize];
+                    if is_literal(e) {
+                        drop_bits!(e);
+                        out[o] = (e >> 8) as u8;
                         o += 1;
+                        e = lit[(bits & LMASK) as usize];
                     }
-                    continue;
                 }
-                BASE => {}
-                END => {
-                    self.end_block();
-                    break Ok(());
+                continue;
+            }
+            if e & EXCEPTIONAL != 0 {
+                if e & POINTER != 0 {
+                    // A long code: its second table, by the next bits.
+                    let sub = code_len(e);
+                    e = lit[value(e) + (bits & ((1 << sub) - 1)) as usize];
+                    saved = bits;
+                    drop_bits!(e);
+                    if is_literal(e) {
+                        out[o] = (e >> 8) as u8;
+                        o += 1;
+                        e = lit[(bits & LMASK) as usize];
+                        continue;
+                    }
                 }
-                _ => break Err("a literal or length code is not in its table"),
-            }
-            let extra = e_extra(e);
-            let length = e_value(e) as usize + (bits & ((1 << extra) - 1)) as usize;
-            bits >>= extra;
-            nbits -= extra;
-
-            let mut d = dist[(bits & dmask) as usize];
-            if e_kind(d) == SUBTABLE {
-                bits >>= DIST_BITS;
-                nbits -= DIST_BITS;
-                d = dist[e_value(d) as usize + (bits & ((1 << e_extra(d)) - 1)) as usize];
-            }
-            if e_kind(d) != BASE {
-                break Err("a distance code is not in its table");
-            }
-            let len = e_len(d);
-            bits >>= len;
-            nbits -= len;
-            let extra = e_extra(d);
-            let distance = e_value(d) as usize + (bits & ((1 << extra) - 1)) as usize;
-            bits >>= extra;
-            nbits -= extra;
-            if distance <= o {
-                fast_copy(out, o, distance, length);
-            } else {
-                if distance as u64 > self.history(o) {
-                    break Err("a match reaches back before the start of the data");
+                if e & EXCEPTIONAL != 0 {
+                    if e & END != 0 {
+                        break Exit::End;
+                    }
+                    break Exit::Bad("a literal or length code is not in its table");
                 }
-                copy_match(&self.window, self.wnext, out, o, distance, length);
             }
+            // A length, then its distance. The length took at most 20
+            // bits of the 56 the refill gave, a distance in the first
+            // table takes at most 21, and 11 are left for the next
+            // lookup; a distance in a second table (up to 28 bits) needs
+            // a refill first.
+            let length = value(e) + extra(saved, e);
+            let mut d = dist[(bits & DMASK) as usize];
+            if d & EXCEPTIONAL != 0 {
+                if d & POINTER == 0 {
+                    break Exit::Bad("a distance code is not in its table");
+                }
+                refill!();
+                let sub = code_len(d);
+                drop_bits!(d);
+                d = dist[value(d) + (bits & ((1 << sub) - 1)) as usize];
+                if d & EXCEPTIONAL != 0 {
+                    break Exit::Bad("a distance code is not in its table");
+                }
+            }
+            saved = bits;
+            drop_bits!(d);
+            let distance = value(d) + extra(saved, d);
+            e = lit[(bits & LMASK) as usize];
+            if distance > o {
+                // From the window, or too far: outside the loop.
+                break Exit::Window(length, distance);
+            }
+            fast_copy(out, o, distance, length);
             o += length;
         };
-        // The refills leave the next input bits above `nbits`; everything
-        // else (a stored block's bytes copied straight from the input, the
-        // careful loop's one-byte pulls) expects zeros there.
+        // The refills leave the next input bits above the count;
+        // everything else (a stored block's bytes copied straight from the
+        // input, the careful loop's one-byte pulls) expects zeros there.
+        let nbits = nbits & 0xff;
         self.bits = bits & ((1u64 << nbits) - 1);
         self.nbits = nbits;
         *ip = i;
         *op = o;
-        result.map_err(|what| Error::new(ErrorKind::Damaged, what, i))
+        match exit {
+            Exit::Room => Ok(()),
+            Exit::End => {
+                self.end_block();
+                Ok(())
+            }
+            Exit::Window(length, distance) => {
+                if distance > o + self.window_have() {
+                    return Err(Error::new(
+                        ErrorKind::Damaged,
+                        "a match reaches back before the start of the data",
+                        i,
+                    ));
+                }
+                // The copy the careful way, then back to the codes.
+                self.copy_len = length;
+                self.copy_dist = distance;
+                self.mode = Mode::Copy;
+                Ok(())
+            }
+            Exit::Bad(what) => Err(Error::new(ErrorKind::Damaged, what, i)),
+        }
     }
 
     /// The careful loop, for the last bytes of input or room: each symbol
     /// is decoded whole or not at all. `Some` says what ran out.
     fn careful(
         &mut self,
-        lit: &[u32],
-        dist: &[u32],
+        lit: &[u32; LIT_ENOUGH],
+        dist: &[u32; DIST_ENOUGH],
         input: &[u8],
         ip: &mut usize,
         out: &mut [u8],
@@ -814,50 +987,29 @@ impl Inflate {
                 s.nbits = saved.1;
                 *ip = saved.2;
             };
-            let Some(e) = self.symbol(lit, LIT_BITS, input, ip)? else {
+            let Some((e, v)) = self.symbol(lit, LIT_BITS, input, ip)? else {
                 restore(self, ip);
                 return Ok(Some(Short::Input));
             };
-            match e_kind(e) {
-                LITERAL => {
-                    if *op == out.len() {
-                        restore(self, ip);
-                        return Ok(Some(Short::Output));
-                    }
-                    out[*op] = e_value(e) as u8;
-                    *op += 1;
-                    continue;
+            if is_literal(e) {
+                if *op == out.len() {
+                    restore(self, ip);
+                    return Ok(Some(Short::Output));
                 }
-                END => {
-                    self.end_block();
-                    return Ok(None);
-                }
-                _ => {}
+                out[*op] = v as u8;
+                *op += 1;
+                continue;
             }
-            let extra = e_extra(e);
-            if !self.need(extra, input, ip) {
-                restore(self, ip);
-                return Ok(Some(Short::Input));
+            if e & END != 0 {
+                self.end_block();
+                return Ok(None);
             }
-            let length = e_value(e) as usize + self.take(extra) as usize;
-            let Some(d) = self.symbol(dist, DIST_BITS, input, ip)? else {
+            let length = v;
+            let Some((_, distance)) = self.symbol(dist, DIST_BITS, input, ip)? else {
                 restore(self, ip);
                 return Ok(Some(Short::Input));
             };
-            if e_kind(d) != BASE {
-                return Err(Error::new(
-                    ErrorKind::Damaged,
-                    "a distance code is not in its table",
-                    *ip,
-                ));
-            }
-            let extra = e_extra(d);
-            if !self.need(extra, input, ip) {
-                restore(self, ip);
-                return Ok(Some(Short::Input));
-            }
-            let distance = e_value(d) as usize + self.take(extra) as usize;
-            if distance as u64 > self.history(*op) {
+            if distance > *op + self.window_have() {
                 return Err(Error::new(
                     ErrorKind::Damaged,
                     "a match reaches back before the start of the data",
@@ -874,31 +1026,42 @@ impl Inflate {
         }
     }
 
-    /// Decodes one code, pulling input as it needs: `None` if the input
-    /// runs out first. An entry that is not a literal, length or distance
-    /// (or the end of a block) is an error.
+    /// Decodes one symbol with its extra bits, pulling input as it needs:
+    /// `None` if the input runs out first. Gives the entry and its value:
+    /// the literal's byte, the length, distance or code-length symbol.
+    /// Bits that no code starts with are an error.
     fn symbol(
         &mut self,
         table: &[u32],
         bits: u32,
         input: &[u8],
         ip: &mut usize,
-    ) -> Result<Option<u32>, Error> {
+    ) -> Result<Option<(u32, usize)>, Error> {
         loop {
-            let p = table[(self.bits & ((1 << bits) - 1)) as usize];
-            // The entry, the bits it takes, and the bits that choose it.
-            let (e, len, chosen_by) = if e_kind(p) == SUBTABLE {
-                let sub = e_extra(p);
-                let e =
-                    table[e_value(p) as usize + ((self.bits >> bits) & ((1 << sub) - 1)) as usize];
-                (e, bits + e_len(e), bits + sub)
+            let b = self.bits;
+            let p = table[(b & ((1 << bits) - 1)) as usize];
+            // The entry, the bits before it, and the bits that choose it.
+            let (e, prefix, chosen_by) = if !is_literal(p) && p & POINTER != 0 {
+                let sub = code_len(p);
+                let e = table[value(p) + ((b >> bits) & ((1 << sub) - 1)) as usize];
+                (e, bits, bits + sub)
             } else {
-                (p, e_len(p), bits)
+                (p, 0, bits)
             };
-            if e_kind(e) != INVALID {
-                if len <= self.nbits {
-                    self.take(len);
-                    return Ok(Some(e));
+            if e != INVALID {
+                let total = prefix + drops(e);
+                if total <= self.nbits {
+                    let saved = b >> prefix;
+                    self.bits >>= total;
+                    self.nbits -= total;
+                    let v = if is_literal(e) {
+                        ((e >> 8) & 0xff) as usize
+                    } else if e & END != 0 {
+                        0
+                    } else {
+                        value(e) + extra(saved, e)
+                    };
+                    return Ok(Some((e, v)));
                 }
             } else if self.nbits >= chosen_by {
                 return Err(Error::new(
@@ -914,33 +1077,43 @@ impl Inflate {
     }
 }
 
-/// Copies a match that lies within `out`, with room for 16 bytes past
-/// it: 16 or 8 bytes at a time when the distance allows; when it is
-/// shorter, the pattern is written out once and then copied from a
+/// Copies a match that lies within `out`, with room for 32 bytes past
+/// it. The first 32 bytes are copied whatever the length (most matches
+/// are shorter), 16 or 8 bytes at a time when the distance allows; when
+/// it is shorter, the pattern is written out once and then copied from a
 /// multiple of its length at least 8 back.
 #[inline(always)]
 fn fast_copy(out: &mut [u8], at: usize, dist: usize, len: usize) {
     let from = at - dist;
     if dist >= 16 {
-        let mut k = 0;
-        while k < len {
-            let w: [u8; 16] = out[from + k..from + k + 16].try_into().expect("16 bytes");
-            out[at + k..at + k + 16].copy_from_slice(&w);
-            k += 16;
+        // One bounds check for the first 32 bytes: within `r`, the source
+        // starts at 0 and the destination at `dist`.
+        let r = &mut out[from..][..dist + 32];
+        let w: [u8; 16] = r[..16].try_into().expect("16 bytes");
+        r[dist..dist + 16].copy_from_slice(&w);
+        let w: [u8; 16] = r[16..32].try_into().expect("16 bytes");
+        r[dist + 16..dist + 32].copy_from_slice(&w);
+        if len > 32 {
+            copy_rest(out, from, at, len, 16);
         }
     } else if dist >= 8 {
-        let mut k = 0;
-        while k < len {
-            let w: [u8; 8] = out[from + k..from + k + 8].try_into().expect("8 bytes");
-            out[at + k..at + k + 8].copy_from_slice(&w);
-            k += 8;
+        let r = &mut out[from..][..dist + 32];
+        for k in 0..4 {
+            let w: [u8; 8] = r[k * 8..k * 8 + 8].try_into().expect("8 bytes");
+            r[dist + k * 8..dist + k * 8 + 8].copy_from_slice(&w);
+        }
+        if len > 32 {
+            copy_rest(out, from, at, len, 8);
         }
     } else if dist == 1 {
-        let w = [out[from]; 16];
-        let mut k = 0;
-        while k < len {
-            out[at + k..at + k + 16].copy_from_slice(&w);
-            k += 16;
+        let w = [out[from]; 32];
+        out[at..at + 32].copy_from_slice(&w);
+        if len > 32 {
+            let mut k = 32;
+            while k < len {
+                out[at + k..at + k + 16].copy_from_slice(&w[..16]);
+                k += 16;
+            }
         }
     } else {
         for k in 0..8 {
@@ -956,6 +1129,36 @@ fn fast_copy(out: &mut [u8], at: usize, dist: usize, len: usize) {
             out[at + k..at + k + 8].copy_from_slice(&w);
             k += 8;
         }
+    }
+}
+
+/// The rest of a long match past its first 32 bytes, `step` (8 or 16,
+/// at most the distance) bytes at a time.
+#[inline(never)]
+fn copy_rest(out: &mut [u8], from: usize, at: usize, len: usize, step: usize) {
+    let dist = at - from;
+    let mut k = 32;
+    if dist >= 32 {
+        // 32 bytes a round, each round's source written before it.
+        while k < len {
+            let r = &mut out[from + k..][..dist + 32];
+            let w: [u8; 16] = r[..16].try_into().expect("16 bytes");
+            r[dist..dist + 16].copy_from_slice(&w);
+            let w: [u8; 16] = r[16..32].try_into().expect("16 bytes");
+            r[dist + 16..dist + 32].copy_from_slice(&w);
+            k += 32;
+        }
+        return;
+    }
+    while k < len {
+        if step == 16 {
+            let w: [u8; 16] = out[from + k..from + k + 16].try_into().expect("16 bytes");
+            out[at + k..at + k + 16].copy_from_slice(&w);
+        } else {
+            let w: [u8; 8] = out[from + k..from + k + 8].try_into().expect("8 bytes");
+            out[at + k..at + k + 8].copy_from_slice(&w);
+        }
+        k += step;
     }
 }
 
@@ -1009,7 +1212,7 @@ fn copy_match(window: &[u8], wnext: usize, out: &mut [u8], at: usize, dist: usiz
 pub fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let mut d = Inflate::new();
     let mut out = Vec::new();
-    let read = inflate_into(&mut d, input, &mut out, limit)?;
+    let read = inflate_into(&mut d, input, &mut out, limit, 0)?;
     if read != input.len() {
         return Err(Error::new(
             ErrorKind::TrailingData,
@@ -1020,60 +1223,83 @@ pub fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Decodes a whole stream from the start of `input`, appending to `out`
-/// (at most `limit` bytes): the bytes of input it took.
+/// Decodes a whole stream from the start of `input` (the decoder starts
+/// over), appending to `out` at most `limit` bytes: the bytes of input it
+/// took. `hint` is the size the caller expects, or 0.
+///
+/// The output goes straight into `out`, which grows as it needs: matches
+/// copy from what is already there and the window is not kept, so the
+/// decoder is only good for [`Inflate::reset`] afterwards.
 pub(crate) fn inflate_into(
     d: &mut Inflate,
     input: &[u8],
     out: &mut Vec<u8>,
     limit: usize,
+    hint: usize,
 ) -> Result<usize, Error> {
+    d.reset();
     let start = out.len();
-    let mut read = 0;
+    // One byte past the limit: filling it means too much.
+    let cap = limit.saturating_add(1);
+    let first = if hint > 0 {
+        // Room for the fast loop to the end. The hint comes with the data
+        // (gzip's trailer), so it is held to what the input could inflate
+        // to: deflate expands at most 1032 times.
+        hint.min(input.len().saturating_mul(1032))
+            .saturating_add(FAST_OUT)
+    } else {
+        input.len().saturating_mul(4).max(4096)
+    }
+    .min(cap);
+    if out.capacity() == 0 {
+        // A fresh buffer comes zeroed from the allocator (large ones as
+        // fresh pages), without writing the zeros.
+        *out = vec![0; first];
+    } else {
+        out.resize(start + first, 0);
+    }
+    let mut ip = 0;
+    let mut op = 0;
     loop {
-        let have = out.len() - start;
-        if have >= limit {
-            // Full: anything more is too much.
-            let mut probe = [0u8; 1];
-            let step = d.decompress(&input[read..], &mut probe)?;
-            read += step.read;
-            if step.written > 0 {
-                return Err(Error::new(
-                    ErrorKind::TooLarge,
-                    "the data inflates past the limit",
-                    read,
-                ));
-            }
-            if d.is_done() {
-                return Ok(read);
-            }
-            if step.read == 0 {
-                return Err(Error::new(
-                    ErrorKind::Truncated,
-                    "the deflate data ends early",
-                    read,
-                ));
-            }
-            continue;
-        }
-        let want = (input.len() - read)
-            .saturating_mul(4)
-            .clamp(4096, 1 << 20)
-            .min(limit - have);
-        let len = out.len();
-        out.resize(len + want, 0);
-        let step = d.decompress(&input[read..], &mut out[len..])?;
-        out.truncate(len + step.written);
-        read += step.read;
+        d.run(input, &mut ip, &mut out[start..], &mut op)?;
         if d.is_done() {
-            return Ok(read);
+            break;
         }
-        if step.read == 0 && step.written == 0 {
+        let len = out.len() - start;
+        if op < len {
             return Err(Error::new(
                 ErrorKind::Truncated,
                 "the deflate data ends early",
-                read,
+                ip - (d.nbits / 8) as usize,
             ));
         }
+        if len >= cap {
+            return Err(Error::new(
+                ErrorKind::TooLarge,
+                "the data inflates past the limit",
+                ip - (d.nbits / 8) as usize,
+            ));
+        }
+        // Twice the room, or more when the input read so far says the
+        // rest inflates further: each growth copies and zeroes.
+        let guess =
+            (op as u128 * input.len() as u128 / ip.max(1) as u128).min(usize::MAX as u128) as usize;
+        let next = len.saturating_mul(2).max(guess.saturating_add(guess / 8));
+        out.resize(start + next.min(cap), 0);
     }
+    // Whole bytes still in the bit buffer are not the stream's.
+    let back = (d.nbits / 8) as usize;
+    ip -= back;
+    d.nbits %= 8;
+    d.bits &= (1u64 << d.nbits) - 1;
+    if op > limit {
+        return Err(Error::new(
+            ErrorKind::TooLarge,
+            "the data inflates past the limit",
+            ip,
+        ));
+    }
+    out.truncate(start + op);
+    d.total = op as u64;
+    Ok(ip)
 }

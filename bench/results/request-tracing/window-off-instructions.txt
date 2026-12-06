@@ -1,0 +1,20 @@
+# Instructions per request with request tracing OFF, before and after a
+# request trace began to remember its tracing window (#744). bench/instructions.sh
+# 20000, endpoints json and json-h2, one worker under callgrind, the two
+# binaries alternated (before, after, before, after). The bench server never
+# turns tracing on, so this is the cost on every request of a service that
+# does not trace. Same compiler for both; cloud VM, 6.18.44-fc-v1252.
+#
+# binary                         endpoint   requests  instructions_per_request
+7b46ca88 (main, before)             json          20000                      6015
+this change                     json          20000                      6042
+7b46ca88 (main, before)             json          20000                      5997
+this change                     json          20000                      6006
+7b46ca88 (main, before)             json-h2       20000                     10647
+this change                     json-h2       20000                     10629
+7b46ca88 (main, before)             json-h2       20000                     10654
+this change                     json-h2       20000                     10634
+#
+# Means: json 6006 -> 6024 (+0.3%), json-h2 10651 -> 10632 (-0.2%). Two runs
+# of the same binary differed by up to 36 (0.6%), so neither moves past the
+# noise: no measurable cost while tracing is off.
