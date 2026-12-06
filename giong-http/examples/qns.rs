@@ -330,7 +330,7 @@ async fn download(c: Case) -> io::Result<()> {
     } else {
         "[::]:0".parse().unwrap()
     };
-    let endpoint = Endpoint::client(local)?;
+    let mut endpoint = Endpoint::client(local)?;
     let groups: Vec<&[Want]> = if c.one_per_file {
         wants.chunks(1).collect()
     } else if c.resume {
@@ -343,6 +343,14 @@ async fn download(c: Case) -> io::Result<()> {
             continue;
         }
         let w = &group[0];
+        if c.one_per_file && k > 0 {
+            // A port of its own for each connection, as msquic's client does:
+            // msquic's server, sent one connection after another from one
+            // port, now and then ACKs a ClientHello from the client's own
+            // Destination Connection ID before its ServerHello from another,
+            // and the runner counts each server ID as a handshake.
+            endpoint = Endpoint::client(local)?;
+        }
         let conn = if c.early && k > 0 {
             endpoint.connect_early(w.addr, &w.host, &config).await?
         } else {

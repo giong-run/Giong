@@ -35,9 +35,18 @@ engine; `paths.sh` prints the trace details the runner leaves out.
   Reproduced on loopback with the `cloudflare/quiche-qns` image of 2026-11-27 behind a NAT
   that drops packets still in flight to the old port at a rebinding: both engines, small and
   large windows. Without those in-flight drops the same runs pass.
-- **msquic client, rebind-port and rebind-addr, giong as server (both engines).** msquic uses
-  zero-length connection IDs, so the runner's trace cannot tell which connection the server's
-  packets on the new path belong to.
+- **ngtcp2 server, rebind-port, a slow client.** The sim's rebindings follow a fixed seed;
+  at 21 s it moves the client to port 745. ngtcp2's example server drops every datagram from a
+  source port below 1024 (and 1900, 5353, 11211, 20800, 27015: `util::prohibited_port` in
+  `examples/util.cc`), so a client still downloading then is cut off. Gióng's endpoint used
+  16 KiB stream windows in this test case (TESTCASE=transfer, one 10 MB file) and was still
+  downloading; with 128 KiB it is done before then.
+- **ngtcp2 server, connectionmigration, giong as client.** The test needs the client to move
+  to the server's preferred address (RFC 9000, 9.6), which Gióng's client does not do yet.
+
+Traces are read with Wireshark 4.6 from its PPA: Ubuntu 24.04's 4.2 decrypted none of
+ngtcp2's 1-RTT packets, and could not tell which connection msquic's client (zero-length
+connection IDs) used on a new path, so those runs failed the runner's trace checks.
 
 ## native engine
 
