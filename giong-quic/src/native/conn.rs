@@ -215,6 +215,9 @@ struct PathFrames {
 /// PATH_RESPONSEs owed to other addresses than the path's, at most.
 const MAX_OFF_PATH_RESPONSES: usize = 4;
 
+/// PATH_RESPONSEs owed on the path, at most.
+const MAX_PATH_RESPONSES: usize = 4;
+
 /// What happened, for the endpoint and the application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -473,7 +476,8 @@ pub struct Connection {
     new_tokens_due: Vec<Vec<u8>>,
     new_tokens: Vec<Vec<u8>>,
     confirmed: bool,
-    path_response: Option<[u8; 8]>,
+    /// The data of the peer's PATH_CHALLENGEs on the path not answered yet.
+    path_response: VecDeque<[u8; 8]>,
     /// The peer's address on the path in use, once known.
     remote: Option<SocketAddr>,
     /// Where the datagram being handled came from, and its length.
@@ -768,7 +772,7 @@ impl Connection {
             new_tokens_due: Vec::new(),
             new_tokens: Vec::new(),
             confirmed: false,
-            path_response: None,
+            path_response: VecDeque::new(),
             remote: None,
             rx_from: None,
             rx_len: 0,
@@ -2123,7 +2127,15 @@ impl Connection {
                         self.off_path_responses.push((from, data, self.rx_len));
                     }
                 }
-                _ => self.path_response = Some(data),
+                _ => {
+                    // Every challenge gets its response (RFC 9000, 8.2.2):
+                    // ngtcp2 sends two at once on a new path. The newest
+                    // few are kept.
+                    if self.path_response.len() == MAX_PATH_RESPONSES {
+                        self.path_response.pop_front();
+                    }
+                    self.path_response.push_back(data);
+                }
             },
             Frame::PathResponse(data) => {
                 if self.challenge.is_some_and(|c| c.data == data) {
@@ -3176,7 +3188,7 @@ impl Connection {
     fn next_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         if self.challenge.is_some()
             || !self.off_path_responses.is_empty()
-            || self.path_response.is_some()
+            || !self.path_response.is_empty()
         {
             if let Some(t) = self.poll_path(now, out) {
                 return Some(t);
@@ -3229,18 +3241,18 @@ impl Connection {
         let Some(c) = self.challenge.filter(|c| now >= c.next_send) else {
             // The peer's challenge alone.
             let frames = PathFrames {
-                response: Some(self.path_response?),
+                response: Some(*self.path_response.front()?),
                 ..PathFrames::default()
             };
             let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
-            self.path_response = None;
+            self.path_response.pop_front();
             self.bytes_out += t.len as u64;
             self.last_sent = now;
             return Some(t);
         };
         let frames = PathFrames {
             challenge: Some(c.data),
-            response: self.path_response.take(),
+            response: self.path_response.pop_front(),
             off_path: false,
         };
         let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
@@ -3467,7 +3479,7 @@ impl Connection {
         }
         self.handshake_done_due
             || !self.new_tokens_due.is_empty()
-            || self.path_response.is_some()
+            || !self.path_response.is_empty()
             || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
             || self.flow.max_data_due
             || self.bidi.max_streams_due
@@ -3852,10 +3864,11 @@ impl Connection {
                 records.push(Retx::NewToken(token));
             }
         }
-        if let Some(d) = self.path_response {
-            if put(&mut w, Frame::PathResponse(d)) {
-                self.path_response = None;
+        while let Some(&d) = self.path_response.front() {
+            if !put(&mut w, Frame::PathResponse(d)) {
+                break;
             }
+            self.path_response.pop_front();
         }
         if self.flow.max_data_due && put(&mut w, Frame::MaxData(self.flow.recv_max)) {
             self.flow.max_data_due = false;
@@ -5957,6 +5970,46 @@ mod tests {
         p.server
             .handle_from(p.now, rebound, &mut buf[..r.len], r.ecn);
         assert!(p.server.path_validated());
+    }
+
+    #[test]
+    fn every_path_challenge_gets_its_response() {
+        // ngtcp2 sends two PATH_CHALLENGEs at once on a new path; the
+        // interop runner's rebind check wants a PATH_RESPONSE for each.
+        // Only the last one was answered.
+        let mut p = addressed_pair();
+        let mut buf = vec![0; 65536];
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let id = p.client.open(Dir::Bi).unwrap();
+            assert!(p.client.write(id, Bytes::from_static(b"hello")));
+            let t = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+            sent.push((buf[..t.len].to_vec(), t.ecn));
+        }
+        // The client moves twice before any challenge reaches it.
+        let mut challenges = Vec::new();
+        let mut held = Vec::new();
+        for ((mut d, ecn), to) in sent
+            .into_iter()
+            .zip(["198.51.100.7:61000", "198.51.100.7:61001"])
+        {
+            p.server.handle_from(p.now, at(to), &mut d, ecn);
+            challenges.push(p.server.challenge.unwrap().data);
+            while let Some(c) = p.server.poll_transmit_to(p.now, &mut buf) {
+                held.push((buf[..c.len].to_vec(), c.ecn));
+            }
+        }
+        for (mut d, ecn) in held {
+            p.client.handle_from(p.now, at(SERVER_AT), &mut d, ecn);
+        }
+        assert_ne!(challenges[0], challenges[1]);
+        assert_eq!(Vec::from(p.client.path_response.clone()), challenges);
+        let mut full = 0;
+        while let Some(t) = p.client.poll_transmit_to(p.now, &mut buf) {
+            full += usize::from(t.len >= MIN_INITIAL);
+        }
+        assert!(p.client.path_response.is_empty());
+        assert!(full >= 2, "{full} full-size datagrams");
     }
 
     #[test]

@@ -15,6 +15,12 @@ set -uo pipefail
 lines=${PATHS_LINES:-6}
 tshark --version 2>/dev/null | head -n 1
 
+# Wireshark 4.6 prints frame types as 0x and sixteen digits: three are
+# enough (0x01e for HANDSHAKE_DONE).
+short_types() {
+    sed -E 's/0x0{13}([0-9a-f]{3})/0x\1/g'
+}
+
 # The connection IDs each side announced: the source IDs of its long
 # packets and those of its NEW_CONNECTION_ID frames, with when it retired
 # one. A 1-RTT packet to an ID missing here is one the trace cannot read
@@ -78,7 +84,7 @@ while read -r pcap; do
         -T fields -E separator='|' -e frame.time_relative -e ip.src -e ipv6.src \
         -e udp.srcport -e ip.dst -e ipv6.dst -e udp.dstport -e quic.frame_type \
         -e quic.dcid -e udp.payload -e quic.path_challenge.data \
-        -e quic.path_response.data 2>/dev/null |
+        -e quic.path_response.data 2>/dev/null | short_types |
     awk -F'|' -v lines="$lines" '{
         if ($4 == 443) { client = $5 $6 ":" $7; dir = "S>C" } else { client = $2 $3 ":" $4; dir = "C>S" }
         if (client != last) { left = lines; print "-- client at " client; last = client }
@@ -117,10 +123,12 @@ while read -r pcap; do
     cids "$pcap" "$keys"
 done
 
-# handshakeloss and handshakecorruption: every connection runs from a port
-# of its own. For each one the server never sent HANDSHAKE_DONE on, all of
-# its datagrams: time, direction, length, packet types, IDs, packet numbers
-# and frame types (up to 40 lines, the first three such connections).
+# handshakeloss and handshakecorruption: one connection after another. A
+# connection is known by the client's Source Connection ID in its long
+# packets (the server's are sent to it); short packets go with the last one
+# seen. For each one the server never sent HANDSHAKE_DONE on, its datagrams:
+# time, direction, length, packet types, IDs, packet numbers and frame types
+# (up to 40 lines, the first three such connections).
 find "$1" -path '*/handshake*/sim/trace_node_left.pcap' | sort |
 while read -r pcap; do
     run=$(dirname "$(dirname "$pcap")")
@@ -131,24 +139,31 @@ while read -r pcap; do
         -T fields -E separator='|' -e frame.time_relative -e udp.srcport \
         -e udp.dstport -e udp.length -e quic.long.packet_type -e quic.dcid \
         -e quic.scid -e quic.packet_number -e quic.frame_type 2>/dev/null |
+        short_types |
         awk -F'|' '{
-            port = ($2 == 443) ? $3 : $2
-            if (!(port in seen)) { seen[port] = 1; order[++n] = port }
             dir = ($2 == 443) ? "S>C" : "C>S"
-            if (dir == "S>C" && $9 ~ /(^|,)30(,|$)/) done[port] = 1
-            if (count[port] < 40) {
-                lines[port, ++count[port]] = "  " $1 " " dir " len " $4 " types " $5 " dcid " $6 " scid " $7 " pn " $8 " frames " $9
+            if ($5 != "") {
+                split((dir == "C>S") ? $7 : $6, ids, ",")
+                if (ids[1] != "") conn = ids[1]
+            }
+            if (conn == "") next
+            if (!(conn in seen)) { seen[conn] = 1; order[++n] = conn }
+            if (dir == "S>C" && $9 ~ /(^|,)(30|0x01e)(,|$)/) done[conn] = 1
+            if (count[conn] < 40) {
+                lines[conn, ++count[conn]] = "  " $1 " " dir " len " $4 " types " $5 " dcid " $6 " scid " $7 " pn " $8 " frames " $9
             }
         }
         END {
             shown = 0
             for (i = 1; i <= n && shown < 3; i++) {
-                p = order[i]
-                if (p in done) continue
+                c = order[i]
+                if (c in done) continue
                 shown++
-                print "  -- connection from port " p " (" i " of " n "), no HANDSHAKE_DONE"
-                for (j = 1; j <= count[p]; j++) print lines[p, j]
+                print "  -- connection " c " (" i " of " n "), no HANDSHAKE_DONE"
+                for (j = 1; j <= count[c]; j++) print lines[c, j]
             }
-            print "  connections: " n ", without HANDSHAKE_DONE: " n - length(done)
+            undone = 0
+            for (i = 1; i <= n; i++) if (!(order[i] in done)) undone++
+            print "  connections: " n ", without HANDSHAKE_DONE: " undone
         }'
 done
