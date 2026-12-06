@@ -3,7 +3,7 @@ name = "giong-flate"
 version = "1.6.9"
 edition = "2021"
 rust-version = "1.80"
-description = "deflate, zlib and gzip for giong: compression and decompression in safe Rust, in steps or at once, with limits against decompression bombs"
+description = "deflate, zlib and gzip for giong: compression and decompression in safe Rust (vector checksums aside), in steps or at once, with limits against decompression bombs"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/giong-run/Giong"
@@ -18,5 +18,5 @@ categories = ["compression"]
 miniz_oxide = "0.9"
 
 [lints.rust]
-# Set by `cargo fuzz` (see fuzz/).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+# `fuzzing` is set by `cargo fuzz` (see fuzz/), `giong_avx512` by build.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(giong_avx512)'] }

@@ -9,6 +9,10 @@
 //!                                                     # statements back to back on one connection
 //!
 //! Prints `secs=<wall> bytes=<data> rows=<rows> cpu_s=<user+system> rss_mib=<peak RSS>`.
+//!
+//! `SPIN_BEFORE_PARK_US=<n>` runs the worker with `Builder::spin_before_park` of n
+//! microseconds (default: off, as `giong::block_on`). `GATHER_ANSWERS=1` turns on
+//! `Config::gather_answers` (default: off).
 
 use std::rc::Rc;
 use std::time::{Instant, SystemTime};
@@ -179,9 +183,20 @@ async fn query(client: Rc<Client>, kind: &str, count: usize, tasks: usize) -> (u
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let config = Config::from_url(&args[1]).unwrap().statement_timeout(None);
+    let config = Config::from_url(&args[1])
+        .unwrap()
+        .statement_timeout(None)
+        .gather_answers(std::env::var("GATHER_ANSWERS").is_ok_and(|v| v == "1"));
     let mode = args[2].clone();
-    giong::block_on(async move {
+    let spin: u64 = std::env::var("SPIN_BEFORE_PARK_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut builder = giong::Builder::new();
+    if spin > 0 {
+        builder = builder.spin_before_park(std::time::Duration::from_micros(spin));
+    }
+    let run = builder.block_on(async move {
         let mut client = Client::connect(&config).await.unwrap();
         // Warm up the connection and the statement cache outside the timing.
         client.query("SELECT 1", &[]).await.unwrap();
@@ -204,4 +219,5 @@ fn main() {
             peak_rss_mib()
         );
     });
+    run.unwrap();
 }

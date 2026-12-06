@@ -131,6 +131,8 @@ struct Conn {
     /// Requests sent since the connection opened: a pool compares the count
     /// before and after lending it, to know whether it was used.
     requests: Cell<u64>,
+    /// How many `ReadyForQuery` the server has sent (for [`Gather`]).
+    answered: Cell<u64>,
     /// While a pool lends the connection to one task: the flag its cancel
     /// tokens check, cleared when the connection goes back.
     lease: RefCell<Option<Arc<Lease>>>,
@@ -516,6 +518,7 @@ impl Client {
             shared: Cell::new(false),
             idle_wakers: RefCell::new(Vec::new()),
             requests: Cell::new(0),
+            answered: Cell::new(0),
             lease: RefCell::new(None),
             retire: Cell::new(false),
             user_prepared: Cell::new(false),
@@ -1351,6 +1354,14 @@ impl Conn {
         Ok(())
     }
 
+    /// Requests sent (or queued to be) that the server has not answered,
+    /// not counting a batch's guard and end.
+    #[inline]
+    fn owed(&self) -> usize {
+        let st = self.state.borrow();
+        st.queue.len() - st.extra
+    }
+
     fn front(&self) -> Result<Rc<Slot>, Error> {
         self.state.borrow().queue.front().cloned().ok_or_else(|| {
             Error::protocol("the server sent a reply to a request that was never made")
@@ -1490,6 +1501,7 @@ impl Conn {
                     let mut st = self.state.borrow_mut();
                     st.status = status;
                     st.queue.pop_front();
+                    self.answered.set(self.answered.get().wrapping_add(1));
                     self.head_since
                         .set((!st.queue.is_empty()).then(giong::time::Instant::now));
                     st.queue.is_empty()
@@ -1594,6 +1606,7 @@ impl Conn {
                     let mut st = self.state.borrow_mut();
                     st.status = status;
                     st.queue.pop_front();
+                    self.answered.set(self.answered.get().wrapping_add(1));
                     st.extra -= 1;
                     self.head_since
                         .set((!st.queue.is_empty()).then(giong::time::Instant::now));
@@ -1845,15 +1858,113 @@ impl Conn {
     }
 }
 
+/// How long the reader lets answers gather before it reads again, while
+/// the server still owes it answers (see [`Gather`]).
+const GATHER_FOR: std::time::Duration = std::time::Duration::from_micros(20);
+/// Gathers in a row that brought fewer than two answers before the reader
+/// stops gathering for a while.
+const GATHER_MISSES: u8 = 4;
+/// Reads without gathering after the first run of misses; it doubles with
+/// each run after it, up to `GATHER_SKIP << GATHER_MAX_BACKOFF`.
+const GATHER_SKIP: u32 = 16;
+const GATHER_MAX_BACKOFF: u8 = 6;
+
+/// When the reader waits a moment before reading again.
+///
+/// The server answers each `Sync` with a write of its own. A reader that
+/// reads as soon as it has taken apart what came is usually asleep when the
+/// next answer comes, so every answer wakes it: on one shared connection
+/// with many statements in flight, the server spends a large part of its
+/// time in that wake-up (`sock_def_readable`, a cross-CPU interrupt on a
+/// virtual machine) instead of running statements, and each read brings one
+/// answer, each write one statement.
+///
+/// So, with [`Config::gather_answers`] on, while the server owes two
+/// answers or more, the reader yields for
+/// [`GATHER_FOR`] before it reads: other tasks run (the ones its last answers
+/// woke send their next statements, which go out in one write), answers that
+/// arrive meanwhile wake nobody, and one read takes them all. A gather that
+/// brings fewer than two answers was wasted (statements slower than the
+/// wait, or few in flight); after [`GATHER_MISSES`] of those in a row the
+/// reader reads at once for a while, and tries again later.
+#[derive(Default)]
+struct Gather {
+    /// Answers received before the gather in progress, if one is.
+    since: Option<u64>,
+    misses: u8,
+    backoff: u8,
+    /// Reads left before the reader gathers again.
+    skip: u32,
+}
+
+impl Gather {
+    /// Whether to gather before the next read, with `owed` answers owed.
+    #[inline]
+    fn wanted(&mut self, owed: usize) -> bool {
+        if owed < 2 {
+            return false;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Judges the gather before the read just taken apart, if there was one.
+    #[inline]
+    fn judge(&mut self, answered: u64) {
+        let Some(since) = self.since.take() else {
+            return;
+        };
+        if answered.wrapping_sub(since) >= 2 {
+            self.misses = 0;
+            self.backoff = 0;
+        } else {
+            self.misses += 1;
+            if self.misses >= GATHER_MISSES {
+                self.misses = 0;
+                self.skip = GATHER_SKIP << self.backoff;
+                self.backoff = (self.backoff + 1).min(GATHER_MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Yields until [`GATHER_FOR`] has passed, letting other tasks run.
+async fn gather() {
+    let until = std::time::Instant::now() + GATHER_FOR;
+    poll_fn(|cx| {
+        if std::time::Instant::now() >= until {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
+}
+
 async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
+    let mut gathering = Gather::default();
+    let gather_answers = conn.config.gather_answers;
     let err = loop {
         if let Err(e) = conn.process(&mut buf) {
             break e;
+        }
+        if gather_answers {
+            gathering.judge(conn.answered.get());
         }
         #[cfg(feature = "copy")]
         if conn.copy_paused.get() {
             conn.copy_wait_for_room().await;
             continue;
+        }
+        // Only with `Config::gather_answers`. `head_since` is set while
+        // requests wait for answers: a client that runs one statement at a
+        // time skips the rest.
+        if gather_answers && conn.head_since.get().is_some() && gathering.wanted(conn.owed()) {
+            gathering.since = Some(conn.answered.get());
+            gather().await;
         }
         match conn.stream.read_into(&mut buf).await {
             Ok(0) => {
@@ -2159,8 +2270,61 @@ impl std::fmt::Debug for CancelToken {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_stale, Tag};
+    use super::{is_stale, Gather, Tag, GATHER_MAX_BACKOFF, GATHER_MISSES, GATHER_SKIP};
     use crate::error::DbError;
+
+    /// Runs one gather that brought `answers` answers.
+    fn gather_once(g: &mut Gather, answered: &mut u64, answers: u64) {
+        g.since = Some(*answered);
+        *answered += answers;
+        g.judge(*answered);
+    }
+
+    #[test]
+    fn the_reader_gathers_only_while_two_answers_are_owed() {
+        let mut g = Gather::default();
+        assert!(!g.wanted(0));
+        assert!(!g.wanted(1));
+        assert!(g.wanted(2));
+        assert!(g.wanted(64));
+    }
+
+    #[test]
+    fn gathers_that_bring_one_answer_stop_gathering_for_longer_each_time() {
+        let mut g = Gather::default();
+        let mut answered = 0;
+        for run in 0..=u32::from(GATHER_MAX_BACKOFF) + 1 {
+            for _ in 0..GATHER_MISSES {
+                assert!(g.wanted(8));
+                gather_once(&mut g, &mut answered, 1);
+            }
+            let skip = GATHER_SKIP << run.min(u32::from(GATHER_MAX_BACKOFF));
+            for _ in 0..skip {
+                assert!(!g.wanted(8));
+            }
+            assert!(g.wanted(8), "gathers again after {skip} reads");
+        }
+        // A gather that pays ends the back-off: the next misses skip the
+        // shortest stretch again.
+        gather_once(&mut g, &mut answered, 3);
+        for _ in 0..GATHER_MISSES {
+            assert!(g.wanted(8));
+            gather_once(&mut g, &mut answered, 0);
+        }
+        for _ in 0..GATHER_SKIP {
+            assert!(!g.wanted(8));
+        }
+        assert!(g.wanted(8));
+    }
+
+    #[test]
+    fn a_read_without_a_gather_is_not_judged() {
+        let mut g = Gather::default();
+        for answered in 0..100 {
+            g.judge(answered);
+        }
+        assert_eq!((g.misses, g.skip), (0, 0));
+    }
 
     fn db_error(fields: &[(u8, &str)]) -> DbError {
         let mut body = Vec::new();

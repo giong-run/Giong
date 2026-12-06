@@ -1387,6 +1387,8 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
     // requests delays none of them (on macOS the four clients fell into
     // step with the 1 ms timer, and every hold missed them).
     static FAST_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // `/fast` requests served so far, to size the tail to this runner.
+    static FAST_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let handler = |req: giong_http::Request| {
         let path = req.path().to_owned();
         async move {
@@ -1414,6 +1416,7 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
                 FAST_IN_FLIGHT.fetch_add(1, Relaxed);
                 giong::time::sleep(Duration::from_millis(1)).await;
                 FAST_IN_FLIGHT.fetch_sub(1, Relaxed);
+                FAST_DONE.fetch_add(1, Relaxed);
             }
             giong_http::Response::text("ok")
         }
@@ -1425,15 +1428,24 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
             .collect();
         let report = load(addr, "/report", Duration::from_millis(100), stop.clone());
         thread::sleep(Duration::from_millis(100));
-        // The tail from p99.9 up: the holds delay only the few `/fast`
-        // requests in flight when one starts (about 3 per hold, 11 to 15
-        // holds), so they are not always 1% of the ~3,800 requests. When
-        // they were fewer, p99 fell among the 1 ms requests, and the tail
-        // from p99 up was rightly "uniformly this slow".
+        // The tail is sized to this runner: about 8 requests. The holds
+        // delay only the few `/fast` requests in flight when one starts
+        // (about 3 per hold, 11 to 15 holds in the window), so the tail
+        // must stay well inside those 30 to 45. A fixed quantile does not:
+        // p99 of ~3,800 requests fell among the 1 ms ones when the held
+        // requests were fewer than 1% (the tail was then rightly
+        // "uniformly this slow"), and p99.9 of the 1,136 requests a slow
+        // Windows runner served was one request, which the scheduler
+        // rather than the hold had made slowest (#744).
+        let counted = FAST_DONE.load(std::sync::atomic::Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(300));
+        let rate = FAST_DONE.load(std::sync::atomic::Ordering::Relaxed) - counted;
+        let expected = (rate * 5).max(1) as f64;
+        let quantile = (1.0 - 8.0 / expected).clamp(0.99, 0.999);
         let answer = tool(
             mcp,
             "slow_requests",
-            json!({ "duration_ms": 1500, "route": "/fast", "quantile": 0.999 }),
+            json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
         );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for c in fast {

@@ -1,0 +1,15 @@
+3 rounds; median (min-max) of the rounds; data file 1000 MiB
+test          client   wall s             MiB/s       rows/s or ops/s  client cpu s  peak RSS MiB  server cpu s
+query-insert  giong      5.97                 -   33478 (31226-34795)          1.42           4.0          6.51
+query-insert  bun        5.98                 -   33434 (33417-34376)          2.35          39.0          6.45
+
+query-point   giong      4.00                 -   49938 (49628-53447)          1.54           4.0          4.08
+query-point   bun        1.53                 -130634 (118694-154202)          1.49          39.3          1.34
+
+query-list    giong      8.25                 -   24237 (23340-25256)          3.16           4.3          8.45
+query-list    bun       10.18                 -   19641 (19526-22334)         10.13          43.7          5.37
+
+client CPU per statement (us), median of the rounds
+  point   giong    7.70   bun    7.46   giong/bun 1.03
+  list    giong   15.82   bun   50.67   giong/bun 0.31
+  insert  giong    7.09   bun   11.75   giong/bun 0.60

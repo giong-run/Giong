@@ -4,7 +4,7 @@
 use crate::checksum::Adler32;
 use crate::deflate::Deflate;
 use crate::error::{Error, ErrorKind};
-use crate::inflate::{Inflate, Step};
+use crate::inflate::{inflate_into, Inflate, Step};
 
 /// Compresses `data` as a zlib stream at `level` (0 to 9).
 ///
@@ -22,46 +22,50 @@ pub fn compress(data: &[u8], level: u8) -> Vec<u8> {
 /// Decompresses a zlib stream that holds at most `limit` bytes. The data
 /// must end where the stream does.
 pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let mut d = Decoder::new();
-    let mut out = Vec::new();
-    let mut read = 0;
-    loop {
-        let have = out.len();
-        let room = (data.len() - read)
-            .saturating_mul(4)
-            .clamp(4096, 1 << 20)
-            .min(limit + 1 - have);
-        out.resize(have + room, 0);
-        let step = d
-            .decompress(&data[read..], &mut out[have..])
-            .map_err(|e| e.shifted(read))?;
-        out.truncate(have + step.written);
-        read += step.read;
-        if out.len() > limit {
-            return Err(Error::new(
-                ErrorKind::TooLarge,
-                "the data inflates past the limit",
-                read,
-            ));
-        }
-        if d.is_done() {
-            if read != data.len() {
-                return Err(Error::new(
-                    ErrorKind::TrailingData,
-                    "bytes follow the end of the zlib stream",
-                    read,
-                ));
-            }
-            return Ok(out);
-        }
-        if step.read == 0 && step.written == 0 {
-            return Err(Error::new(
-                ErrorKind::Truncated,
-                "the zlib data ends early",
-                read,
-            ));
-        }
+    let Some(head) = data.get(..2) else {
+        return Err(Error::new(
+            ErrorKind::Truncated,
+            "the zlib data ends early",
+            data.len(),
+        ));
+    };
+    if !is_header(head) {
+        let what = if head[1] & 0x20 != 0 {
+            "the zlib stream needs a preset dictionary"
+        } else {
+            "the zlib header is not valid"
+        };
+        return Err(Error::new(ErrorKind::Header, what, 2));
     }
+    // The deflate data straight into the output, then the trailer.
+    let mut d = Inflate::new();
+    let mut out = Vec::new();
+    let read =
+        2 + inflate_into(&mut d, &data[2..], &mut out, limit, 0).map_err(|e| e.shifted(2))?;
+    let Some(trailer) = data.get(read..read + 4) else {
+        return Err(Error::new(
+            ErrorKind::Truncated,
+            "the zlib data ends early",
+            data.len(),
+        ));
+    };
+    let mut adler = Adler32::new();
+    adler.update(&out);
+    if u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) != adler.value() {
+        return Err(Error::new(
+            ErrorKind::Checksum,
+            "the zlib Adler-32 does not match the data",
+            read + 4,
+        ));
+    }
+    if read + 4 != data.len() {
+        return Err(Error::new(
+            ErrorKind::TrailingData,
+            "bytes follow the end of the zlib stream",
+            read + 4,
+        ));
+    }
+    Ok(out)
 }
 
 /// Whether `b` starts with a zlib header (RFC 1950 section 2.2): deflate

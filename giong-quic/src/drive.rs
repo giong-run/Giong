@@ -181,6 +181,20 @@ impl Conn {
 /// the words quinn-proto used (the same API, the same errors).
 fn describe(closed: &Closed) -> (Why, String) {
     match closed {
+        // An error this side found in what the peer sent: what it was, as
+        // quinn-proto's TransportError says it.
+        Closed::Local {
+            code,
+            app: false,
+            reason,
+        } => {
+            let mut text = transport_code(*code);
+            if !reason.is_empty() {
+                text.push_str(": ");
+                text.push_str(reason);
+            }
+            (Why::Other, text)
+        }
         Closed::Local { .. } => (Why::LocallyClosed, "closed".into()),
         Closed::Peer {
             code,
@@ -203,7 +217,7 @@ fn describe(closed: &Closed) -> (Why, String) {
                 text.push_str(": ");
                 text.push_str(&String::from_utf8_lossy(reason));
             }
-            (Why::Other, text)
+            (error::refused_by_peer(*code, Why::Other), text)
         }
         Closed::Idle => (Why::TimedOut, "timed out".into()),
         Closed::VersionMismatch(_) => (
@@ -1037,8 +1051,8 @@ impl Shared {
             if c.connected {
                 return Poll::Ready(Ok(()));
             }
-            if let Some((_, what)) = &c.lost {
-                return Poll::Ready(Err(error::connect(what)));
+            if let Some((why, what)) = &c.lost {
+                return Poll::Ready(Err(error::connect_failed(*why, what)));
             }
             add_waker(&mut c.waiters, cx.waker());
             Poll::Pending
@@ -1437,6 +1451,28 @@ mod tests {
 
     use super::*;
     use crate::ClientConfig;
+
+    #[test]
+    fn an_error_found_here_is_named_and_a_close_by_the_application_is_not() {
+        let found = Closed::Local {
+            code: 0xa,
+            app: false,
+            reason: "reserved header bits set".into(),
+        };
+        assert_eq!(
+            describe(&found),
+            (
+                Why::Other,
+                "detected an error with protocol compliance: reserved header bits set".into()
+            )
+        );
+        let closed = Closed::Local {
+            code: 0,
+            app: true,
+            reason: String::new(),
+        };
+        assert_eq!(describe(&closed), (Why::LocallyClosed, "closed".into()));
+    }
 
     /// Over UDP, end to end: the tokens a server gives are kept with the
     /// client's configuration, the next connection made with it brings one

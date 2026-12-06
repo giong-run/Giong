@@ -347,7 +347,13 @@ fn damage_before_the_last_batch_refuses_to_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.log");
     let sizes = write_in_commits(&path);
+    // The log only, as in the tests above: past it the file holds the
+    // 4 MiB of zeros it was grown with, which every one of the thousands
+    // of tries below would copy, write, read and scan again (16 minutes
+    // under ThreadSanitizer on CI, a third of the job, for bytes that are
+    // not what this test damages).
     let file = std::fs::read(&path).unwrap();
+    let file = file[..*sizes.last().unwrap() as usize].to_vec();
     let last_batch = sizes[sizes.len() - 2] as usize;
     let bad = dir.path().join("bad.log");
     for at in sizes[0] as usize..last_batch {

@@ -1,0 +1,8 @@
+date: 2026-12-06T08:12Z
+cpu: Intel(R) Xeon(R) Processor @ 2.30GHz (AVX-512, VPCLMULQDQ, AVX512-VNNI)
+cores: 4
+kernel: 6.18.44-fc-v1252
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+pinned to cpu: 2
+commit: 748c635 (main) with this change applied, not yet committed; gzip-bodies-with-new-decoder.tsv also with #765
+libdeflate: 1.26 through libdeflater
