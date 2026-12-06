@@ -24,6 +24,22 @@
 //! One ML-DSA verification of a 64-byte message: median and fastest of
 //! `rounds` timings of 20, in microseconds; `verify-count` only runs `n`,
 //! for callgrind.
+//!
+//!   bench-mldsa sign <giong|aws-lc-rs> <44|65|87> <rounds>
+//!   bench-mldsa sign-count <giong|aws-lc-rs> <44|65|87> <n>
+//!
+//! One hedged ML-DSA signature of a 64-byte message, as a TLS 1.3 server
+//! signs CertificateVerify: 32 random bytes from the system's generator
+//! each time (inside aws-lc-rs; *ring*'s `SystemRandom` for giong's), the
+//! messages differing so that the number of rejected attempts varies as
+//! it does in use. The mean over each timing of 20, then the median and
+//! fastest of `rounds` such timings.
+//!
+//!   bench-mldsa keygen <giong|aws-lc-rs> <44|65|87> <rounds>
+//!   bench-mldsa keygen-count <giong|aws-lc-rs> <44|65|87> <n>
+//!
+//! One key pair from 32 random bytes, ready to sign: for giong, the key as
+//! the server holds it (its parts in the NTT domain and the matrix Â).
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -47,6 +63,15 @@ fn main() {
         }
         [what, who, set, n] if what == "verify" || what == "verify-count" => {
             verify(who, set, what == "verify-count", n.parse().unwrap())
+        }
+        [what, who, set, n] if what.starts_with("sign") || what.starts_with("keygen") => {
+            sign(
+                who,
+                set,
+                what.starts_with("keygen"),
+                what.ends_with("-count"),
+                n.parse().unwrap(),
+            )
         }
         _ => panic!("see the top of src/main.rs"),
     }
@@ -217,6 +242,73 @@ fn verify(who: &str, set: &str, count: bool, n: usize) {
             UnparsedPublicKey::new(verifying, black_box(&public))
                 .verify(black_box(&message), black_box(&sig))
                 .unwrap()
+        }),
+        _ => panic!("giong or aws-lc-rs"),
+    };
+    if count {
+        for _ in 0..n {
+            once();
+        }
+        return;
+    }
+    let mut ns: Vec<u128> = (0..n)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..20 {
+                once();
+            }
+            start.elapsed().as_nanos() / 20
+        })
+        .collect();
+    ns.sort_unstable();
+    println!(
+        "median {:.1} fastest {:.1}",
+        ns[ns.len() / 2] as f64 / 1000.0,
+        ns[0] as f64 / 1000.0
+    );
+}
+
+/// Hedged signing, or key generation: see the top of this file.
+fn sign(who: &str, set: &str, keygen: bool, count: bool, n: usize) {
+    use aws_lc_rs::signature::{
+        PqdsaKeyPair, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING,
+    };
+    use ring::rand::{SecureRandom, SystemRandom};
+    let (signing, params) = match set {
+        "44" => (&ML_DSA_44_SIGNING, &pq::mldsa::ML_DSA_44),
+        "65" => (&ML_DSA_65_SIGNING, &pq::mldsa::ML_DSA_65),
+        "87" => (&ML_DSA_87_SIGNING, &pq::mldsa::ML_DSA_87),
+        _ => panic!("44, 65 or 87"),
+    };
+    let random = SystemRandom::new();
+    let fresh = || {
+        let mut bytes = [0u8; 32];
+        random.fill(&mut bytes).unwrap();
+        bytes
+    };
+    let ours = pq::mldsa_sign::SigningKey::from_seed(params, &fresh());
+    let theirs = PqdsaKeyPair::generate(signing).unwrap();
+    let mut message = [7u8; 64];
+    let mut sig = vec![0; signing.signature_len()];
+    let mut i = 0u64;
+    let mut once: Box<dyn FnMut()> = match (who, keygen) {
+        ("giong", false) => Box::new(|| {
+            i += 1;
+            message[..8].copy_from_slice(&i.to_le_bytes());
+            let rnd = fresh();
+            black_box(ours.sign(black_box(&message), &[], &rnd).unwrap());
+        }),
+        ("aws-lc-rs", false) => Box::new(|| {
+            i += 1;
+            message[..8].copy_from_slice(&i.to_le_bytes());
+            theirs.sign(black_box(&message), &mut sig).unwrap();
+            black_box(&sig);
+        }),
+        ("giong", true) => Box::new(|| {
+            black_box(pq::mldsa_sign::SigningKey::from_seed(params, &fresh()));
+        }),
+        ("aws-lc-rs", true) => Box::new(|| {
+            black_box(PqdsaKeyPair::generate(signing).unwrap());
         }),
         _ => panic!("giong or aws-lc-rs"),
     };

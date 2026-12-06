@@ -13,7 +13,8 @@ giong-tls = { path = ".." }
 rcgen = "0.13"
 # The referee of `mlkem_reference`: a formally verified ML-KEM-768.
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
-# The referee of `mldsa_reference`: a formally verified ML-DSA.
+# The referee of `mldsa_reference` and `mldsa_sign_reference`: a formally
+# verified ML-DSA.
 libcrux-ml-dsa = "0.0.12"
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
@@ -36,6 +37,20 @@ bench = false
 [[bin]]
 name = "mldsa_reference"
 path = "fuzz_targets/mldsa_reference.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mldsa_sign_reference"
+path = "fuzz_targets/mldsa_sign_reference.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mldsa_private_key"
+path = "fuzz_targets/mldsa_private_key.rs"
 test = false
 doc = false
 bench = false

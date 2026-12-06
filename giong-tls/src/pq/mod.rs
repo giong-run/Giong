@@ -10,25 +10,32 @@
 //!
 //! Certificates and handshakes signed with ML-DSA ([`mldsa`]) are
 //! accepted too: a private PKI can issue them today, and a signature
-//! stays unforgeable by a quantum computer only if it is one.
+//! stays unforgeable by a quantum computer only if it is one. A server or
+//! client whose own certificate has an ML-DSA key signs its handshakes
+//! with [`mldsa_sign`].
 //!
 //! giong-tls and giong-quic each keep an identical copy of the files in
 //! `src/pq`; a change to one goes to both.
 
 use std::ptr;
 use std::sync::atomic::{compiler_fence, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, PublicKey, UnparsedPublicKey, X25519};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::crypto::{
-    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, KeyProvider, SharedSecret,
+    SupportedKxGroup,
 };
 use rustls::pki_types::{
-    alg_id, AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm,
+    alg_id, AlgorithmIdentifier, InvalidSignature, PrivateKeyDer, SignatureVerificationAlgorithm,
+    SubjectPublicKeyInfoDer,
 };
-use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion, SignatureScheme};
+use rustls::sign::{Signer, SigningKey};
+use rustls::{
+    Error, NamedGroup, PeerMisbehaved, ProtocolVersion, SignatureAlgorithm, SignatureScheme,
+};
 
 /// Defines a function whose body is compiled twice on x86-64: as for any
 /// processor, and for those with AVX2 and BMI, which run that copy. The
@@ -63,6 +70,7 @@ macro_rules! wide {
 
 pub(crate) mod ct;
 pub(crate) mod mldsa;
+pub(crate) mod mldsa_sign;
 pub(crate) mod mlkem;
 pub(crate) mod sha3;
 
@@ -81,6 +89,7 @@ pub(crate) const SERVER_SHARE: usize = mlkem::CIPHERTEXT + X25519_LEN;
 pub(crate) trait Plain: Copy {}
 impl Plain for u8 {}
 impl Plain for i16 {}
+impl Plain for i32 {}
 impl Plain for u64 {}
 
 /// Overwrites a secret with zeros. The writes are volatile and followed by
@@ -153,16 +162,18 @@ pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// `provider` with the post-quantum algorithms of this module: it offers
-/// X25519MLKEM768 ahead of its other key exchange groups, and accepts
-/// ML-DSA signatures on certificates and handshakes, on the client and
-/// the server.
+/// X25519MLKEM768 ahead of its other key exchange groups, accepts ML-DSA
+/// signatures on certificates and handshakes, on the client and the
+/// server, and signs with an ML-DSA private key (PKCS#8, RFC 9881) of its
+/// own.
 ///
 /// Each can be turned off by an environment variable, read once per
 /// process: `GIONG_TLS_KX=classical` leaves the key exchange groups as
 /// they are, for a network path that drops a ClientHello of two packets
 /// (the key share is 1,216 bytes); `GIONG_TLS_SIG=classical` leaves the
 /// signature algorithms as they are, should a fault be found in this
-/// crate's ML-DSA before an upgrade can be made.
+/// crate's ML-DSA before an upgrade can be made (an ML-DSA private key is
+/// then refused, as *ring* refuses it).
 pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
     if !classical(&KX_CLASSICAL, "GIONG_TLS_KX") {
         provider.kx_groups.insert(0, &X25519MLKEM768);
@@ -170,8 +181,141 @@ pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
     if !classical(&SIG_CLASSICAL, "GIONG_TLS_SIG") {
         provider.signature_verification_algorithms =
             with_ml_dsa(provider.signature_verification_algorithms);
+        provider.key_provider = with_ml_dsa_keys(provider.key_provider);
     }
     provider
+}
+
+/// `keys` (*ring*'s, which every caller passes), and ML-DSA private keys
+/// before it: built once, from the first passed; others are left as they
+/// are.
+fn with_ml_dsa_keys(keys: &'static dyn KeyProvider) -> &'static dyn KeyProvider {
+    static WITH: OnceLock<MlDsaKeys> = OnceLock::new();
+    let with = WITH.get_or_init(|| MlDsaKeys { others: keys });
+    if !ptr::addr_eq(with.others, keys) {
+        return keys;
+    }
+    with
+}
+
+/// Loads ML-DSA private keys in PKCS#8 form, and hands every other key to
+/// `others`.
+#[derive(Debug)]
+struct MlDsaKeys {
+    others: &'static dyn KeyProvider,
+}
+
+impl KeyProvider for MlDsaKeys {
+    fn load_private_key(&self, key: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, Error> {
+        if let PrivateKeyDer::Pkcs8(der) = &key {
+            if let Some(found) = mldsa_sign::from_pkcs8(der.secret_pkcs8_der()) {
+                let found = found.map_err(|why| Error::General(why.into()))?;
+                return Ok(Arc::new(MlDsaKey::new(found)));
+            }
+        }
+        self.others.load_private_key(key)
+    }
+
+    fn fips(&self) -> bool {
+        false
+    }
+}
+
+/// An ML-DSA private key as rustls signs with one: one signature scheme,
+/// that of its parameter set (draft-ietf-tls-mldsa), TLS 1.3 only.
+struct MlDsaKey {
+    key: Arc<mldsa_sign::SigningKey>,
+    scheme: SignatureScheme,
+    spki: Vec<u8>,
+}
+
+impl MlDsaKey {
+    fn new(key: mldsa_sign::SigningKey) -> Self {
+        let (scheme, id) = [
+            (
+                &mldsa::ML_DSA_44,
+                SignatureScheme::ML_DSA_44,
+                alg_id::ML_DSA_44,
+            ),
+            (
+                &mldsa::ML_DSA_65,
+                SignatureScheme::ML_DSA_65,
+                alg_id::ML_DSA_65,
+            ),
+            (
+                &mldsa::ML_DSA_87,
+                SignatureScheme::ML_DSA_87,
+                alg_id::ML_DSA_87,
+            ),
+        ]
+        .into_iter()
+        .find(|(p, _, _)| ptr::eq(*p, key.params()))
+        .map(|(_, scheme, id)| (scheme, id))
+        .expect("one of the three parameter sets");
+        let spki = rustls::sign::public_key_to_spki(&id, key.public_key()).to_vec();
+        Self {
+            key: Arc::new(key),
+            scheme,
+            spki,
+        }
+    }
+}
+
+impl std::fmt::Debug for MlDsaKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsaKey")
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SigningKey for MlDsaKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        offered.contains(&self.scheme).then(|| {
+            Box::new(MlDsaSigner {
+                key: self.key.clone(),
+                scheme: self.scheme,
+            }) as Box<dyn Signer>
+        })
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        Some(SubjectPublicKeyInfoDer::from(self.spki.as_slice()))
+    }
+
+    /// No TLS 1.2 algorithm: as aws-lc-rs' provider says of its ML-DSA
+    /// keys, which keeps them out of TLS 1.2.
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::Unknown(0)
+    }
+}
+
+struct MlDsaSigner {
+    key: Arc<mldsa_sign::SigningKey>,
+    scheme: SignatureScheme,
+}
+
+impl std::fmt::Debug for MlDsaSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsaSigner")
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Signer for MlDsaSigner {
+    /// Hedged: 32 fresh random bytes in each signature (FIPS 204, 3.4).
+    /// TLS 1.3 signs with an empty context.
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut rnd = random::<32>()?;
+        let signature = self.key.sign(message, &[], &rnd);
+        wipe(&mut rnd);
+        signature.ok_or_else(|| Error::General("ML-DSA signing failed".into()))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.scheme
+    }
 }
 
 static KX_CLASSICAL: OnceLock<bool> = OnceLock::new();
@@ -562,6 +706,86 @@ pub mod mldsa_verify {
 
     /// Runs `f` with the code for any processor, whatever this one has:
     /// the target runs every input through both.
+    pub fn portable<R>(f: impl FnOnce() -> R) -> R {
+        super::portable(f)
+    }
+}
+
+/// For the fuzz targets that compare this ML-DSA key generation and
+/// signing with another implementation, and read PKCS#8 private keys: the
+/// functions of [`mldsa_sign`] for a parameter set by its number (44, 65
+/// or 87).
+// As with `check_key_shares`, giong-quic's copy is not used.
+#[cfg(fuzzing)]
+#[allow(dead_code)]
+pub mod mldsa_signing {
+    use super::{mldsa, mldsa_sign};
+
+    fn params(set: u16) -> &'static mldsa::Params {
+        match set {
+            44 => &mldsa::ML_DSA_44,
+            65 => &mldsa::ML_DSA_65,
+            87 => &mldsa::ML_DSA_87,
+            _ => panic!("no parameter set {set}"),
+        }
+    }
+
+    /// The public key and the expanded private key of a 32-byte seed.
+    pub fn generate(set: u16, seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+        let (public, secret) = mldsa_sign::generate(params(set), seed);
+        (public, secret.to_vec())
+    }
+
+    /// The key an expanded private key holds, as its public key and a
+    /// signer: `None` when it is not a valid one.
+    pub fn load(set: u16, secret: &[u8]) -> Option<Key> {
+        mldsa_sign::SigningKey::from_expanded(params(set), secret).map(Key)
+    }
+
+    /// A private key in PKCS#8 form: `None` when it is not ML-DSA,
+    /// `Some(Err)` when it is but cannot be used, else its parameter set's
+    /// number and the key.
+    pub fn from_pkcs8(der: &[u8]) -> Option<Result<(u16, Key), &'static str>> {
+        mldsa_sign::from_pkcs8(der).map(|found| {
+            found.map(|key| {
+                let set = match key.params().public_key_len() {
+                    1312 => 44,
+                    1952 => 65,
+                    _ => 87,
+                };
+                (set, Key(key))
+            })
+        })
+    }
+
+    /// A key ready to sign.
+    pub struct Key(mldsa_sign::SigningKey);
+
+    impl Key {
+        /// The public key (pkEncode).
+        pub fn public_key(&self) -> &[u8] {
+            self.0.public_key()
+        }
+
+        /// ML-DSA.Sign with the randomness `rnd`: `None` for a context
+        /// longer than 255 bytes.
+        pub fn sign(&self, message: &[u8], context: &[u8], rnd: &[u8; 32]) -> Option<Vec<u8>> {
+            self.0.sign(message, context, rnd)
+        }
+    }
+
+    /// ML-DSA.Verify, to check a signature made here.
+    pub fn verify(
+        set: u16,
+        public_key: &[u8],
+        message: &[u8],
+        context: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        mldsa::verify(params(set), public_key, message, context, signature)
+    }
+
+    /// Runs `f` with the code for any processor, whatever this one has.
     pub fn portable<R>(f: impl FnOnce() -> R) -> R {
         super::portable(f)
     }

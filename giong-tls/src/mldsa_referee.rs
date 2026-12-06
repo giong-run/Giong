@@ -83,6 +83,84 @@ fn every_acvp_vector_passes() {
     eprintln!("{seen} cases passed");
 }
 
+/// Checks the cases of an ACVP keyGen and sigGen file in the form of
+/// `tests/data/mldsa-sign-acvp.txt`: the key pair a seed gives, the key an
+/// expanded private key gives (its public key computed from it), and the
+/// signature, to the byte. Gives how many cases there were.
+fn check_acvp_signing(vectors: &str) -> usize {
+    use crate::pq::mldsa_sign::{generate, SigningKey};
+    let mut seen = 0;
+    for line in vectors.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split(' ').collect();
+        let (kind, p, case) = (f[0], params(f[1]), f[2]);
+        if kind == "keygen" {
+            let seed: [u8; 32] = unhex(f[3]).try_into().unwrap();
+            let (pk, sk) = generate(p, &seed);
+            assert_eq!(pk, unhex(f[4]), "keyGen ML-DSA-{} case {case}: pk", f[1]);
+            assert_eq!(
+                *sk,
+                unhex(f[5])[..],
+                "keyGen ML-DSA-{} case {case}: sk",
+                f[1]
+            );
+            let key = SigningKey::from_seed(p, &seed);
+            assert_eq!(key.public_key(), pk);
+            seen += 1;
+            continue;
+        }
+        let rnd: [u8; 32] = if f[3] == "-" {
+            [0; 32]
+        } else {
+            unhex(f[3]).try_into().unwrap()
+        };
+        let key = SigningKey::from_expanded(p, &unhex(f[4])).expect("a valid key");
+        assert_eq!(
+            key.public_key(),
+            unhex(f[5]),
+            "ML-DSA-{} case {case}: pk",
+            f[1]
+        );
+        let expected = unhex(f[6]);
+        let signature = match kind {
+            "external" => key.sign(&unhex(f[7]), &unhex(f[8]), &rnd).unwrap(),
+            "internal" => key.sign_internal(&[&unhex(f[7])], &rnd),
+            "mu" => key.sign_mu(&unhex(f[7]).try_into().unwrap(), &rnd),
+            other => panic!("unknown kind of case: {other}"),
+        };
+        assert!(
+            signature == expected,
+            "{kind} ML-DSA-{} case {case}: another signature",
+            f[1]
+        );
+        seen += 1;
+    }
+    seen
+}
+
+/// NIST's keyGen cases and sigGen cases for the three parameter sets,
+/// deterministic and hedged, through the three ways in: with the code
+/// this processor runs, and with the code for any processor.
+#[test]
+fn the_acvp_signing_vectors_of_nist_pass() {
+    let vectors = include_str!("../tests/data/mldsa-sign-acvp.txt");
+    assert_eq!(check_acvp_signing(vectors), 27);
+    assert_eq!(crate::pq::portable(|| check_acvp_signing(vectors)), 27);
+}
+
+/// The whole keyGen and sigGen files, when `GIONG_MLDSA_SIGN_ACVP` names a
+/// file of that form made from all of them (see the header of
+/// `mldsa-sign-acvp.txt`).
+#[test]
+#[ignore = "needs GIONG_MLDSA_SIGN_ACVP"]
+fn every_acvp_signing_vector_passes() {
+    let path = std::env::var("GIONG_MLDSA_SIGN_ACVP").expect("GIONG_MLDSA_SIGN_ACVP");
+    let vectors = std::fs::read_to_string(path).unwrap();
+    let seen = check_acvp_signing(&vectors);
+    let portable = crate::pq::portable(|| check_acvp_signing(&vectors));
+    assert_eq!(seen, portable);
+    eprintln!("{seen} cases passed");
+}
+
 /// One signature of OpenSSL's verifies with both codes and a changed one
 /// does not: the test Miri runs (it reads no files).
 #[test]
@@ -268,6 +346,154 @@ fn scheme(
         .1[0]
 }
 
+fn chain(leaf: &str) -> Vec<CertificateDer<'static>> {
+    vec![cert(leaf), cert("intermediate.pem")]
+}
+
+fn key(name: &str) -> rustls::pki_types::PrivateKeyDer<'static> {
+    rustls::pki_types::PrivateKeyDer::from_pem_slice(&pem(name)).unwrap()
+}
+
+/// Runs a handshake in memory; gives the certificates the client
+/// presented (zero or more) and the bytes the server sent.
+fn handshake(
+    client: Arc<rustls::ClientConfig>,
+    server: Arc<rustls::ServerConfig>,
+) -> (usize, usize) {
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut client = rustls::ClientConnection::new(client, name).unwrap();
+    let mut server = rustls::ServerConnection::new(server).unwrap();
+    let mut from_server = 0;
+    while client.is_handshaking() || server.is_handshaking() {
+        let mut buf = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut buf).unwrap();
+        }
+        // read_tls takes a record or so at a time.
+        let mut rest = &buf[..];
+        while !rest.is_empty() {
+            server.read_tls(&mut rest).unwrap();
+            server.process_new_packets().unwrap();
+        }
+        let mut buf = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut buf).unwrap();
+        }
+        from_server += buf.len();
+        let mut rest = &buf[..];
+        while !rest.is_empty() {
+            client.read_tls(&mut rest).unwrap();
+            client.process_new_packets().unwrap();
+        }
+    }
+    (
+        server.peer_certificates().map_or(0, <[_]>::len),
+        from_server,
+    )
+}
+
+/// OpenSSL's ML-DSA private keys (PKCS#8 with the seed and the expanded
+/// key) load, belong to their certificates, and sign, for their own
+/// scheme only, what their certificates' keys verify.
+#[test]
+fn openssl_keys_sign_for_their_certificates() {
+    use rustls::sign::CertifiedKey;
+    for (key_file, cert_file, scheme) in [
+        ("server.key", "server.pem", SignatureScheme::ML_DSA_44),
+        ("client.key", "client.pem", SignatureScheme::ML_DSA_65),
+    ] {
+        let provider = ring_with_ours();
+        let signing = provider
+            .key_provider
+            .load_private_key(key(key_file))
+            .unwrap();
+        CertifiedKey::new(vec![cert(cert_file)], signing.clone())
+            .keys_match()
+            .unwrap();
+        assert!(signing
+            .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+            .is_none());
+        let signer = signing.choose_scheme(&[scheme]).unwrap();
+        assert_eq!(signer.scheme(), scheme);
+        let leaf_cert = cert(cert_file);
+        let leaf = webpki::EndEntityCert::try_from(&leaf_cert).unwrap();
+        let alg = self::scheme(&provider.signature_verification_algorithms, scheme);
+        let first = signer.sign(b"a TLS 1.3 CertificateVerify").unwrap();
+        leaf.verify_signature(alg, b"a TLS 1.3 CertificateVerify", &first)
+            .unwrap();
+        // Hedged: the next signature of the same message is another one.
+        assert_ne!(signer.sign(b"a TLS 1.3 CertificateVerify").unwrap(), first);
+        // *ring* alone cannot load the key.
+        assert!(rustls::crypto::ring::default_provider()
+            .key_provider
+            .load_private_key(key(key_file))
+            .is_err());
+    }
+}
+
+/// A server of ours with OpenSSL's ML-DSA chain and key signs its
+/// handshake, which a client of ours verifies; a client of ours presents
+/// the ML-DSA client certificate to a server of ours that requires one.
+#[test]
+fn our_server_and_client_sign_with_ml_dsa() {
+    let provider = || Arc::new(ring_with_ours());
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots(), provider())
+        .build()
+        .unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain("server.pem"), key("server.key"))
+        .unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots())
+        .with_client_auth_cert(chain("client.pem"), key("client.key"))
+        .unwrap();
+    let (presented, bytes) = handshake(Arc::new(client), Arc::new(server));
+    assert_eq!(presented, 2);
+    // Two ML-DSA certificates and a 2,420-byte signature.
+    assert!(bytes > 12_000, "{bytes}");
+}
+
+/// Through the crate's own API: `Certificates::from_pem` with the ML-DSA
+/// chain and key, and a connector trusting the ML-DSA root.
+#[test]
+fn certificates_from_pem_take_an_ml_dsa_key() {
+    let mut chain = pem("server.pem");
+    chain.extend(pem("intermediate.pem"));
+    let certs = crate::Certificates::from_pem(&chain, &pem("server.key")).unwrap();
+    let acceptor = crate::TlsAcceptor::with_certificates(&certs).unwrap();
+    let connector = crate::TlsConnector::with_root_pem(&pem("root.pem")).unwrap();
+    giong::block_on(async move {
+        let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = giong::spawn(async move {
+            let tcp = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            tls.write_all(b"signed with ML-DSA".to_vec())
+                .await
+                .0
+                .unwrap();
+            tls.shutdown().await.unwrap();
+        });
+        let tcp = giong::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector.connect("localhost", tcp).await.unwrap();
+        let mut got = Vec::new();
+        loop {
+            let data = tls.recv().await.unwrap();
+            if data.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&data);
+        }
+        assert_eq!(got, b"signed with ML-DSA");
+        server.await.unwrap();
+    });
+}
+
 /// A client offers the three ML-DSA schemes, after the others.
 #[test]
 fn the_schemes_are_offered_last() {
@@ -297,58 +523,14 @@ mod handshakes {
     use std::sync::Arc;
 
     use rustls::crypto::CryptoProvider;
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::server::WebPkiClientVerifier;
-    use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
+    use rustls::{ClientConfig, ServerConfig};
 
-    use super::{cert, pem, ring_with_ours, roots};
-
-    fn chain(leaf: &str) -> Vec<CertificateDer<'static>> {
-        vec![cert(leaf), cert("intermediate.pem")]
-    }
-
-    fn key(name: &str) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::from_pem_slice(&pem(name)).unwrap()
-    }
+    use super::{chain, handshake, key, ring_with_ours, roots};
 
     fn aws() -> Arc<CryptoProvider> {
         Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-    }
-
-    /// Runs a handshake in memory; gives the certificates the client
-    /// presented (zero or more) and the bytes the server sent.
-    fn handshake(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> (usize, usize) {
-        let name = ServerName::try_from("localhost").unwrap();
-        let mut client = ClientConnection::new(client, name).unwrap();
-        let mut server = ServerConnection::new(server).unwrap();
-        let mut from_server = 0;
-        while client.is_handshaking() || server.is_handshaking() {
-            let mut buf = Vec::new();
-            while client.wants_write() {
-                client.write_tls(&mut buf).unwrap();
-            }
-            // read_tls takes a record or so at a time.
-            let mut rest = &buf[..];
-            while !rest.is_empty() {
-                server.read_tls(&mut rest).unwrap();
-                server.process_new_packets().unwrap();
-            }
-            let mut buf = Vec::new();
-            while server.wants_write() {
-                server.write_tls(&mut buf).unwrap();
-            }
-            from_server += buf.len();
-            let mut rest = &buf[..];
-            while !rest.is_empty() {
-                client.read_tls(&mut rest).unwrap();
-                client.process_new_packets().unwrap();
-            }
-        }
-        (
-            server.peer_certificates().map_or(0, <[_]>::len),
-            from_server,
-        )
     }
 
     /// A server on aws-lc-rs with the ML-DSA-44 leaf: our client verifies
@@ -370,6 +552,34 @@ mod handshakes {
             let (_, bytes) = handshake(Arc::new(client), Arc::new(server));
             // Two ML-DSA certificates and a 2,420-byte signature.
             assert!(bytes > 12_000, "{bytes}");
+        }
+    }
+
+    /// The other way round: a server of ours signs with the ML-DSA-44 key
+    /// and requires a client certificate; a client on aws-lc-rs verifies
+    /// our signature and presents its own ML-DSA certificate. Our
+    /// signatures are hedged, so each handshake checks a new one.
+    #[test]
+    fn aws_lc_rs_verifies_our_ml_dsa_signatures() {
+        for _ in 0..5 {
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(roots(), Arc::new(ring_with_ours()))
+                    .build()
+                    .unwrap();
+            let server = ServerConfig::builder_with_provider(Arc::new(ring_with_ours()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(chain("server.pem"), key("server.key"))
+                .unwrap();
+            let client = ClientConfig::builder_with_provider(aws())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots())
+                .with_client_auth_cert(chain("client.pem"), key("client.key"))
+                .unwrap();
+            let (presented, _) = handshake(Arc::new(client), Arc::new(server));
+            assert_eq!(presented, 2);
         }
     }
 

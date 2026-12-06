@@ -241,6 +241,37 @@ fn handshakes_are_signed_by_a_sealed_key_process_that_leaves_with_its_key() {
     }
 }
 
+/// An ML-DSA-44 key (OpenSSL 3.5's, PKCS#8 with the seed and the expanded
+/// key) signs through a sealed key process: giong-tls' own ML-DSA runs in
+/// the child, and draws its signing randomness there after the seal.
+#[test]
+fn an_ml_dsa_key_signs_through_a_key_process() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let chain = [
+        include_str!("data/mldsa/server.pem"),
+        include_str!("data/mldsa/intermediate.pem"),
+    ]
+    .concat();
+    let root = include_str!("data/mldsa/root.pem");
+    let key_file = temp_file(include_str!("data/mldsa/server.key"));
+    let certs = Certificates::from_pem_isolated(chain.as_bytes(), &key_file).unwrap();
+    let _ = std::fs::remove_file(&key_file);
+    let acceptor = TlsAcceptor::with_certificates(&certs).unwrap();
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    giong::block_on({
+        let outcomes = outcomes.clone();
+        async move {
+            let addr = serve(acceptor, outcomes);
+            for _ in 0..10 {
+                let connector = TlsConnector::with_root_pem(root.as_bytes()).unwrap();
+                assert_eq!(fetch(addr, &connector).await.unwrap(), b"ok");
+            }
+        }
+    });
+    let outcomes = outcomes.lock().unwrap();
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+}
+
 #[test]
 fn keys_that_cannot_be_used_fail_with_a_code() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

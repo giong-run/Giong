@@ -138,8 +138,8 @@ What is run, and how often, is listed in the README under
   and parsers, the database clients' read buffers), under AddressSanitizer and
   LeakSanitizer every night (every test of the workspace) and under ThreadSanitizer on
   every merge; Kani proves the core's buffer and operation lifetimes;
-- giong's own cryptography (the ML-KEM-768 and SHA-3 in `src/pq`) is checked for
-  constant time on every pull request, as compiled with the release profile: under
+- giong's own cryptography (the ML-KEM-768, SHA-3 and ML-DSA key generation and
+  signing in `src/pq`) is checked for constant time on every pull request, as compiled with the release profile: under
   Valgrind's memcheck with its secrets marked undefined, no branch, conditional move or
   memory address may depend on a secret, and no division instruction may appear
   (`scripts/ct.sh`);

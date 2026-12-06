@@ -1,6 +1,8 @@
-//! Checks that ML-KEM-768 and SHA-3, as compiled, never branch on a secret
-//! and never use one to choose a memory address: the two ways a secret
-//! reaches the time an operation takes on today's processors.
+//! Checks that ML-KEM-768, SHA-3 and ML-DSA's key generation, key loading
+//! and signing, as compiled, never branch on a secret and never use one to
+//! choose a memory address: the two ways a secret reaches the time an
+//! operation takes on today's processors. ML-DSA verification handles
+//! nothing secret and is not checked.
 //!
 //! The method is ctgrind's (Adam Langley, 2010), the one BoringSSL runs:
 //! under Valgrind's memcheck the secret inputs are marked *undefined*, as
@@ -8,9 +10,10 @@
 //! instruction of the compiled program and reports a conditional jump or
 //! move, or an address, computed from an undefined value. Arithmetic on a
 //! secret is allowed; deciding on one is not. A result that is public by
-//! design (a ciphertext, the shared secret handed to the caller) is marked
-//! defined again before the test looks at it, and inside the code only
-//! [`public`] does that, at the places a comment there justifies.
+//! design (a ciphertext, the shared secret handed to the caller, a
+//! signature) is marked defined again before the test looks at it, and
+//! inside the code only [`public`] does that, at the places a comment
+//! there justifies (for ML-DSA, the list at the top of `mldsa_sign.rs`).
 //!
 //! Each check runs both copies of the code: the one compiled for AVX2
 //! (which Valgrind runs where the processor has it) and the one for any
@@ -140,6 +143,8 @@ pub(crate) fn public<T: ?Sized>(value: &T) {
 #[cfg(test)]
 mod tests {
     use super::valgrind;
+    use crate::pq::mldsa::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
+    use crate::pq::mldsa_sign::{generate, SigningKey};
     use crate::pq::mlkem::{self, DecapsKey};
     use crate::pq::sha3;
 
@@ -268,5 +273,71 @@ mod tests {
             }
         });
         assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+    }
+
+    #[test]
+    fn ml_dsa_key_generation_decides_nothing_on_the_seed() {
+        for p in [&ML_DSA_44, &ML_DSA_65, &ML_DSA_87] {
+            let found = reports(|| {
+                let seed: [u8; 32] = std::array::from_fn(|i| i as u8 ^ 0x5a);
+                valgrind::secret(&seed);
+                let (public, secret) = generate(p, &seed);
+                // The caller gets the private key, to keep secret.
+                valgrind::public(&*secret);
+                assert_eq!(public.len(), p.public_key_len());
+                assert_eq!(secret.len(), p.secret_key_len());
+            });
+            assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+        }
+    }
+
+    #[test]
+    fn ml_dsa_key_loading_decides_nothing_on_the_key() {
+        for p in [&ML_DSA_44, &ML_DSA_65, &ML_DSA_87] {
+            let (public, secret) = generate(p, &[0x33; 32]);
+            let found = reports(|| {
+                let mut expanded = secret.to_vec();
+                // ρ (the first 32 bytes) is the public key's.
+                valgrind::secret(&expanded[32..]);
+                let key = SigningKey::from_expanded(p, &expanded).expect("a valid key");
+                assert_eq!(key.public_key(), public);
+                // A changed s1 is refused: on one bit decided at the end.
+                expanded[200] ^= 0x24;
+                valgrind::secret(&expanded[32..]);
+                assert!(SigningKey::from_expanded(p, &expanded).is_none());
+            });
+            assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+        }
+    }
+
+    #[test]
+    fn ml_dsa_signing_decides_nothing_on_the_key_or_its_randomness() {
+        for p in [&ML_DSA_44, &ML_DSA_65, &ML_DSA_87] {
+            let key = SigningKey::from_seed(p, &[0x44; 32]);
+            let mut signatures = Vec::new();
+            let found = reports(|| {
+                key.mark_secret_for_tests();
+                // Several messages: different numbers of rejected attempts.
+                for m in 0..4u8 {
+                    let rnd = std::hint::black_box([m ^ 0x6c; 32]);
+                    valgrind::secret(&rnd);
+                    let signature = key.sign(&[m; 50], b"", &rnd).expect("a short context");
+                    valgrind::public(&*signature);
+                    signatures.push(signature);
+                }
+            });
+            assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+            // Checked outside, the verification inlined nowhere above.
+            for (m, signature) in signatures.iter().enumerate() {
+                let message = [m as u8 % 4; 50];
+                assert!(crate::pq::mldsa::verify(
+                    p,
+                    key.public_key(),
+                    &message,
+                    b"",
+                    signature
+                ));
+            }
+        }
     }
 }

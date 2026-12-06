@@ -1,6 +1,8 @@
 //! ML-DSA signature verification (FIPS 204), for the three parameter sets
 //! ML-DSA-44, ML-DSA-65 and ML-DSA-87: what a certificate signed with a
-//! post-quantum key needs, since *ring* has none. Signing is not here.
+//! post-quantum key needs, since *ring* has none. Key generation and
+//! signing are in [`mldsa_sign`](super::mldsa_sign), which builds on what
+//! is here.
 //!
 //! Verification reads nothing secret: the public key, the message and the
 //! signature are all public, so this code may branch on them and take as
@@ -12,40 +14,42 @@
 use super::sha3::{shake128, shake128x4, shake256, shake256_reader, SHAKE128_RATE};
 
 /// The coefficients of a polynomial.
-const N: usize = 256;
+pub(super) const N: usize = 256;
 /// The modulus: 2²³ − 2¹³ + 1.
-const Q: i32 = 8_380_417;
+pub(super) const Q: i32 = 8_380_417;
 /// q⁻¹ mod 2³², for Montgomery reduction.
 const QINV: i32 = 58_728_449;
 /// The bits dropped from t (`t1` is t without its `D` low bits).
-const D: u32 = 13;
+pub(super) const D: u32 = 13;
 
-type Poly = [i32; N];
-const ZERO: Poly = [0; N];
+pub(super) type Poly = [i32; N];
+pub(super) const ZERO: Poly = [0; N];
 
 /// The most rows (k) and columns (l) of the three parameter sets.
-const MAX_K: usize = 8;
-const MAX_L: usize = 7;
+pub(super) const MAX_K: usize = 8;
+pub(super) const MAX_L: usize = 7;
 
 /// One parameter set (FIPS 204, table 1).
 #[derive(Debug)]
 pub(crate) struct Params {
     /// Rows of the matrix A.
-    k: usize,
+    pub(super) k: usize,
     /// Columns of the matrix A.
-    l: usize,
+    pub(super) l: usize,
+    /// η: the range of the coefficients of the secret vectors s1 and s2.
+    pub(super) eta: i32,
     /// Nonzero coefficients of the challenge.
-    tau: usize,
+    pub(super) tau: usize,
     /// Bytes of the commitment hash c̃ (λ/4).
-    c_tilde: usize,
+    pub(super) c_tilde: usize,
     /// γ₁ = 2^`gamma1_bits`: the range of z.
-    gamma1_bits: u32,
+    pub(super) gamma1_bits: u32,
     /// γ₂: the low-order rounding range.
-    gamma2: i32,
+    pub(super) gamma2: i32,
     /// β = τ·η.
-    beta: i32,
+    pub(super) beta: i32,
     /// The most hints a signature may hold.
-    omega: usize,
+    pub(super) omega: usize,
 }
 
 impl Params {
@@ -59,13 +63,30 @@ impl Params {
         self.c_tilde + self.l * self.z_len() + self.omega + self.k
     }
 
+    /// The bytes of a private key in its expanded form (skEncode, FIPS
+    /// 204, algorithm 24): ρ, K, tr, then s1 and s2 at
+    /// [`eta_bits`](Self::eta_bits) a coefficient and t0 at 13.
+    pub(crate) const fn secret_key_len(&self) -> usize {
+        128 + 32 * ((self.k + self.l) * self.eta_bits() + D as usize * self.k)
+    }
+
+    /// The bits of a coefficient of s1 or s2 in a private key: η − s is
+    /// from 0 to 2η.
+    pub(super) const fn eta_bits(&self) -> usize {
+        if self.eta == 2 {
+            3
+        } else {
+            4
+        }
+    }
+
     /// The bytes of one polynomial of z.
-    const fn z_len(&self) -> usize {
+    pub(super) const fn z_len(&self) -> usize {
         32 * (self.gamma1_bits as usize + 1)
     }
 
     /// The bits of a coefficient of w1: its values are below (q − 1)/2γ₂.
-    const fn w1_bits(&self) -> u32 {
+    pub(super) const fn w1_bits(&self) -> u32 {
         if self.gamma2 == (Q - 1) / 88 {
             6
         } else {
@@ -77,6 +98,7 @@ impl Params {
 pub(crate) static ML_DSA_44: Params = Params {
     k: 4,
     l: 4,
+    eta: 2,
     tau: 39,
     c_tilde: 32,
     gamma1_bits: 17,
@@ -88,6 +110,7 @@ pub(crate) static ML_DSA_44: Params = Params {
 pub(crate) static ML_DSA_65: Params = Params {
     k: 6,
     l: 5,
+    eta: 4,
     tau: 49,
     c_tilde: 48,
     gamma1_bits: 19,
@@ -99,6 +122,7 @@ pub(crate) static ML_DSA_65: Params = Params {
 pub(crate) static ML_DSA_87: Params = Params {
     k: 8,
     l: 7,
+    eta: 2,
     tau: 60,
     c_tilde: 64,
     gamma1_bits: 19,
@@ -149,7 +173,7 @@ fn montgomery(a: i64) -> i32 {
 /// A number congruent to `a` mod q, at most 6,283,008 in absolute value,
 /// for `a` below 2³¹ − 2²² in absolute value.
 #[inline(always)]
-fn reduce32(a: i32) -> i32 {
+pub(super) fn reduce32(a: i32) -> i32 {
     let t = (a + (1 << 22)) >> 23;
     a - t * Q
 }
@@ -171,7 +195,7 @@ fn ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
 /// NTT (FIPS 204, algorithm 41), in place. Coefficients below q in
 /// absolute value on the way in; each of the eight layers lets them grow
 /// by q at most, so they stay below 9q.
-fn ntt(f: &mut Poly) {
+pub(super) fn ntt(f: &mut Poly) {
     #[cfg(target_arch = "x86_64")]
     if super::has_wide() {
         // SAFETY: the processor has AVX2: `has_wide` asked it.
@@ -214,7 +238,7 @@ fn inverse_ntt_layer<const LEN: usize>(f: &mut Poly, k: &mut usize) {
 /// undoes the 2⁻³² of a Montgomery product taken before it. Coefficients
 /// below q in absolute value on the way in (the sums grow to 256q, which
 /// an `i32` holds) and below q on the way out.
-fn inverse_ntt(f: &mut Poly) {
+pub(super) fn inverse_ntt(f: &mut Poly) {
     #[cfg(target_arch = "x86_64")]
     if super::has_wide() {
         // SAFETY: the processor has AVX2: `has_wide` asked it.
@@ -248,7 +272,7 @@ fn inverse_ntt_any(f: &mut Poly) {
 
 /// `acc` plus the product of `a` and `b`, coefficient by coefficient, in
 /// the NTT domain, times 2⁻³².
-fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
+pub(super) fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
     #[cfg(target_arch = "x86_64")]
     if super::has_wide() {
         // SAFETY: the processor has AVX2: `has_wide` asked it.
@@ -280,7 +304,7 @@ fn sub_product(w: &mut Poly, c: &Poly, t: &Poly) {
 /// 32·`BITS` long. Four numbers take `BITS`/2 bytes (`BITS` is even in
 /// every use), read as one little-endian word.
 #[inline(always)]
-fn unpack<const BITS: usize>(bytes: &[u8], out: &mut Poly) {
+pub(super) fn unpack<const BITS: usize>(bytes: &[u8], out: &mut Poly) {
     debug_assert_eq!(bytes.len(), 32 * BITS);
     let mask = (1u32 << BITS) - 1;
     for (four, out) in bytes.chunks_exact(BITS / 2).zip(out.chunks_exact_mut(4)) {
@@ -297,7 +321,7 @@ fn unpack<const BITS: usize>(bytes: &[u8], out: &mut Poly) {
 /// low bits (SimpleBitPack, FIPS 204, algorithm 16): `out` is 32·`BITS`
 /// long. The reverse of [`unpack`].
 #[inline(always)]
-fn pack<const BITS: usize>(f: &Poly, out: &mut [u8]) {
+pub(super) fn pack<const BITS: usize>(f: &Poly, out: &mut [u8]) {
     debug_assert_eq!(out.len(), 32 * BITS);
     for (four, out) in f.chunks_exact(4).zip(out.chunks_exact_mut(BITS / 2)) {
         let mut word = 0u128;
@@ -337,15 +361,39 @@ fn take_from(f: &mut Poly, mut n: usize, bytes: &[u8]) -> usize {
     n
 }
 
-/// Adds Â∘ẑ to `w`, row by row, with Â sampled from ρ (ExpandA, FIPS 204,
-/// algorithm 32) one entry at a time, or four at a time where the
-/// processor runs Keccak on four states at once: the matrix is never held
-/// whole. `a` is room for four entries.
+/// Adds Â∘ẑ to `w`, row by row: the matrix is sampled as it is used and
+/// never held whole. `a` is room for four entries.
 fn add_matrix_times(p: &Params, rho: &[u8; 32], z: &[Poly], w: &mut [Poly], a: &mut [Poly; 4]) {
+    expand_matrix(p, rho, a, |row, column, entry| {
+        add_product(&mut w[row], entry, &z[column]);
+    });
+}
+
+/// Samples Â from ρ (ExpandA, FIPS 204, algorithm 32), one entry at a
+/// time, or four at a time where the processor runs Keccak on four states
+/// at once, and hands `each` every entry with its row and column, row by
+/// row. `a` is room for four entries.
+pub(super) fn expand_matrix(
+    p: &Params,
+    rho: &[u8; 32],
+    a: &mut [Poly; 4],
+    mut each: impl FnMut(usize, usize, &Poly),
+) {
     let entries = p.k * p.l;
-    // Entry `e` is row e / l, column e % l, and is sampled from ρ, the
-    // column, then the row.
-    let at = |e: usize| [(e % p.l) as u8, (e / p.l) as u8];
+    // Entry `e` is in row e / l and column e % l, counted out here rather
+    // than divided: scripts/ct.sh looks for division instructions in what
+    // key generation and signing compile to, this function included.
+    let mut places = [(0u8, 0u8); MAX_K * MAX_L];
+    let (mut row, mut column) = (0, 0);
+    for place in places.iter_mut().take(entries) {
+        *place = (row, column);
+        column += 1;
+        if usize::from(column) == p.l {
+            (row, column) = (row + 1, 0);
+        }
+    }
+    // It is sampled from ρ, its column, then its row.
+    let at = |e: usize| [places[e].1, places[e].0];
     let mut entry = 0;
     if super::has_wide() {
         // The last few entries too, with the last one again in the lanes
@@ -366,13 +414,13 @@ fn add_matrix_times(p: &Params, rho: &[u8; 32], z: &[Poly], w: &mut [Poly], a: &
                 xof.next();
             }
             for (k, a) in a.iter().enumerate().take(entries - entry) {
-                let e = entry + k;
-                add_product(&mut w[e / p.l], a, &z[e % p.l]);
+                let (row, column) = places[entry + k];
+                each(usize::from(row), usize::from(column), a);
             }
             entry += 4;
         }
     }
-    for e in entry..entries {
+    for (e, &(row, column)) in places.iter().enumerate().take(entries).skip(entry) {
         let mut xof = shake128(&[rho, &at(e)]);
         let mut n = 0;
         let mut block = [0u8; SHAKE128_RATE];
@@ -380,13 +428,13 @@ fn add_matrix_times(p: &Params, rho: &[u8; 32], z: &[Poly], w: &mut [Poly], a: &
             xof.squeeze(&mut block);
             n = take(&mut a[0], n, &block);
         }
-        add_product(&mut w[e / p.l], &a[0], &z[e % p.l]);
+        each(usize::from(row), usize::from(column), &a[0]);
     }
 }
 
 /// The challenge c of the commitment hash c̃ (SampleInBall, FIPS 204,
 /// algorithm 29): τ coefficients ±1, the others 0.
-fn challenge(p: &Params, c_tilde: &[u8]) -> Poly {
+pub(super) fn challenge(p: &Params, c_tilde: &[u8]) -> Poly {
     let mut xof = shake256_reader(&[c_tilde]);
     let mut signs = [0u8; 8];
     xof.squeeze(&mut signs);

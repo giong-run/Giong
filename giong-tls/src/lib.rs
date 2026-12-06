@@ -126,7 +126,7 @@ pub use vault::KeyVault;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
-    pub use crate::pq::{check_key_shares, mldsa_verify, mlkem768};
+    pub use crate::pq::{check_key_shares, mldsa_signing, mldsa_verify, mlkem768};
     pub use crate::records::check_records;
 }
 
