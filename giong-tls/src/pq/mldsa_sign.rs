@@ -275,27 +275,30 @@ fn mask(bytes: &[u8], y: &mut Poly, gamma1_bits: u32) {
     }
 }
 
-/// What key generation works on, kept off the stack and wiped after.
+/// What key generation works on, kept off the stack and wiped after:
+/// as many polynomials as the parameter set has, no more to zero and
+/// wipe (ML-DSA-44 uses 24 of the 42 the largest set would).
 struct KeyWork {
     /// s1, then s2.
-    s: [Poly; MAX_L + MAX_K],
+    s: Box<[Poly]>,
     /// ŝ1.
-    s_hat: [Poly; MAX_L],
+    s_hat: Box<[Poly]>,
     /// t, then t1 row by row.
-    t: [Poly; MAX_K],
+    t: Box<[Poly]>,
     /// t0.
-    t0: [Poly; MAX_K],
+    t0: Box<[Poly]>,
     /// Room for four entries of Â.
     a: [Poly; 4],
 }
 
 impl KeyWork {
-    fn new() -> Box<Self> {
+    fn new(p: &Params) -> Box<Self> {
+        let polys = |n: usize| vec![ZERO; n].into_boxed_slice();
         Box::new(Self {
-            s: [ZERO; MAX_L + MAX_K],
-            s_hat: [ZERO; MAX_L],
-            t: [ZERO; MAX_K],
-            t0: [ZERO; MAX_K],
+            s: polys(p.l + p.k),
+            s_hat: polys(p.l),
+            t: polys(p.k),
+            t0: polys(p.k),
             a: [ZERO; 4],
         })
     }
@@ -314,7 +317,7 @@ impl Drop for KeyWork {
 /// algorithm 35), row by row: t1 into `work.t`, t0 into `work.t0`.
 /// `work.s` holds s1 and s2. Â is sampled once, and kept in `matrix`, row
 /// by row, when there is one.
-fn public_part(p: &Params, rho: &[u8; 32], work: &mut KeyWork, mut matrix: Option<&mut [Poly]>) {
+fn public_part(p: &Params, rho: &[u8; 32], work: &mut KeyWork, mut matrix: Option<&mut Vec<Poly>>) {
     let KeyWork {
         s, s_hat, t, t0, a, ..
     } = work;
@@ -328,8 +331,10 @@ fn public_part(p: &Params, rho: &[u8; 32], work: &mut KeyWork, mut matrix: Optio
     }
     expand_matrix(p, rho, a, |row, column, entry| {
         add_product(&mut t[row], entry, &s_hat[column]);
+        // Entries come row by row, column by column.
         if let Some(matrix) = matrix.as_deref_mut() {
-            matrix[row * p.l + column] = *entry;
+            debug_assert_eq!(matrix.len(), row * p.l + column);
+            matrix.push(*entry);
         }
     });
     for ((t, t0), s2) in t.iter_mut().zip(t0.iter_mut()).zip(s2).take(p.k) {
@@ -362,35 +367,56 @@ fn encode_public(p: &Params, rho: &[u8; 32], t: &[Poly]) -> Vec<u8> {
 /// algorithm 6): the public key and the private key in its expanded form
 /// (pkEncode and skEncode).
 pub(crate) fn generate(p: &Params, seed: &[u8; 32]) -> (Vec<u8>, SecretBytes) {
-    let (public, secret, _) = keygen(p, seed, None);
+    let (public, head, work) = keygen(p, seed, None);
+    let secret = encode_secret(p, &head, &work);
     (public, secret)
 }
 
-/// [`generate`], which also gives what it worked on (s1, s2 and t0) and
-/// keeps Â in `matrix`, if there is one.
+/// The first 128 bytes of the expanded private key: ρ, K and tr.
+struct Head([u8; 128]);
+
+impl Drop for Head {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// The public key, the private key's first part ([`Head`]) and what key
+/// generation worked on (s1, s2, ŝ1 and t0), from a seed ξ; Â is kept in
+/// `matrix`, if there is one. The rest of the expanded private key is
+/// left to [`encode_secret`], which a key made to sign does not need.
 fn keygen(
     p: &Params,
     seed: &[u8; 32],
-    matrix: Option<&mut [Poly]>,
-) -> (Vec<u8>, SecretBytes, Box<KeyWork>) {
+    matrix: Option<&mut Vec<Poly>>,
+) -> (Vec<u8>, Head, Box<KeyWork>) {
     // (ρ, ρ′, K) = H(ξ ‖ k ‖ l).
     let mut expanded: [u8; 128] = shake256(&[seed, &[p.k as u8, p.l as u8]]);
     let rho: [u8; 32] = expanded[..32].try_into().expect("32 bytes");
     // ρ is the public key's first part.
     public(&rho);
-    let rho1: [u8; 64] = expanded[32..96].try_into().expect("64 bytes");
-    let mut work = KeyWork::new();
+    let mut rho1: [u8; 64] = expanded[32..96].try_into().expect("64 bytes");
+    let mut work = KeyWork::new(p);
     expand_s(p, &rho1, &mut work.s[..p.l + p.k]);
+    wipe(&mut rho1);
     public_part(p, &rho, &mut work, matrix);
     // t1 is the public key's second part.
     public(&work.t[..p.k]);
     let key = encode_public(p, &rho, &work.t[..p.k]);
     let tr: [u8; 64] = shake256(&[&key]);
+    let mut head = Head([0; 128]);
+    head.0[..32].copy_from_slice(&rho);
+    head.0[32..64].copy_from_slice(&expanded[96..]);
+    head.0[64..].copy_from_slice(&tr);
+    wipe(&mut expanded);
+    (key, head, work)
+}
 
+/// The expanded private key (skEncode, FIPS 204, algorithm 24): `head`,
+/// then s1, s2 and t0 from `work`.
+fn encode_secret(p: &Params, head: &Head, work: &KeyWork) -> SecretBytes {
     let mut secret = vec![0u8; p.secret_key_len()];
-    secret[..32].copy_from_slice(&rho);
-    secret[32..64].copy_from_slice(&expanded[96..]);
-    secret[64..128].copy_from_slice(&tr);
+    secret[..128].copy_from_slice(&head.0);
     let small = 32 * p.eta_bits();
     let mut at = 128;
     for s in &work.s[..p.l + p.k] {
@@ -415,10 +441,7 @@ fn keygen(
         wipe(&mut shifted);
         at += 32 * D as usize;
     }
-    wipe(&mut expanded);
-    let mut rho1 = rho1;
-    wipe(&mut rho1);
-    (key, SecretBytes(secret), work)
+    SecretBytes(secret)
 }
 
 /// A private key ready to sign: its parts in the NTT domain and the
@@ -446,13 +469,14 @@ impl Drop for SigningKey {
 impl SigningKey {
     /// The key a 32-byte seed ξ gives (ML-DSA.KeyGen_internal).
     pub(crate) fn from_seed(params: &'static Params, seed: &[u8; 32]) -> Self {
-        let mut matrix = vec![ZERO; params.k * params.l].into_boxed_slice();
-        let (public, secret, work) = keygen(params, seed, Some(&mut matrix));
-        Self::assemble(params, &secret, public, &work, matrix)
+        let mut matrix = Vec::with_capacity(params.k * params.l);
+        let (public, head, work) = keygen(params, seed, Some(&mut matrix));
+        Self::assemble(params, &head.0, public, &work, matrix.into_boxed_slice())
     }
 
     /// The key from its expanded form's first 128 bytes (ρ, K, tr), its
-    /// public key, s1, s2 and t0 in `work`, and Â.
+    /// public key, s2 and t0 in `work` with ŝ1 (which [`public_part`]
+    /// left there), and Â.
     fn assemble(
         params: &'static Params,
         secret: &[u8],
@@ -461,15 +485,16 @@ impl SigningKey {
         matrix: Box<[Poly]>,
     ) -> Self {
         let p = params;
-        let mut parts = vec![ZERO; p.l + 2 * p.k].into_boxed_slice();
-        for (hat, s) in parts.iter_mut().zip(&work.s[..p.l + p.k]) {
-            *hat = *s;
+        // Pushed rather than written over zeros: no memset of 9 to 23 KiB.
+        // (The capacity is exact: the vector never moves, leaving a copy.)
+        let mut parts = Vec::with_capacity(p.l + 2 * p.k);
+        parts.extend_from_slice(&work.s_hat[..p.l]);
+        parts.extend_from_slice(&work.s[p.l..p.l + p.k]);
+        parts.extend_from_slice(&work.t0[..p.k]);
+        for hat in &mut parts[p.l..] {
             ntt(hat);
         }
-        for (hat, t0) in parts[p.l + p.k..].iter_mut().zip(&work.t0[..p.k]) {
-            *hat = *t0;
-            ntt(hat);
-        }
+        let parts = parts.into_boxed_slice();
         Self {
             params,
             key: secret[32..64].try_into().expect("32 bytes"),
@@ -491,7 +516,7 @@ impl SigningKey {
         }
         let rho: [u8; 32] = secret[..32].try_into().expect("32 bytes");
         let tr: [u8; 64] = secret[64..128].try_into().expect("64 bytes");
-        let mut work = KeyWork::new();
+        let mut work = KeyWork::new(p);
         let small = 32 * p.eta_bits();
         let mut at = 128;
         // All ones where something is wrong; looked at once, at the end.
@@ -518,8 +543,9 @@ impl SigningKey {
             at += 32 * D as usize;
         }
         public(&rho);
-        let mut matrix = vec![ZERO; p.k * p.l].into_boxed_slice();
+        let mut matrix = Vec::with_capacity(p.k * p.l);
         public_part(p, &rho, &mut work, Some(&mut matrix));
+        let matrix = matrix.into_boxed_slice();
         for (ours, theirs) in work.t0.iter().zip(&t0).take(p.k) {
             for (a, b) in ours.iter().zip(theirs) {
                 wrong |= a ^ b;
