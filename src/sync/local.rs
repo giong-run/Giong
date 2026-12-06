@@ -302,6 +302,10 @@ impl<T> BoundedState<T> {
             };
             self.waiting -= 1;
             self.granted += 1;
+            if self.waiting == 0 {
+                // What is left can only be stale.
+                self.line.clear();
+            }
             return Some(waker);
         }
         None
@@ -323,6 +327,22 @@ impl<T> BoundedState<T> {
         self.waiting += 1;
         self.line.push_back((index, generation));
         (index, generation)
+    }
+
+    /// Keeps the line from filling up with the entries of sends that gave up
+    /// while waiting, which only a grant would otherwise pop: with nobody
+    /// waiting every entry is stale, and past twice the live ones plus a
+    /// margin the stale ones go, so the line stays within a constant factor
+    /// of the waiting senders at an amortised constant cost.
+    fn drop_stale_entries(&mut self) {
+        if self.waiting == 0 {
+            self.line.clear();
+        } else if self.line.len() > 2 * self.waiting + 32 {
+            let places = &self.places;
+            self.line.retain(|&(index, generation)| {
+                matches!(places[index], (g, Place::Waiting(_)) if g == generation)
+            });
+        }
     }
 
     /// Frees a place; returns what it held, to be dropped after the borrow.
@@ -412,7 +432,9 @@ impl<T> Drop for InLine<'_, T> {
                 // cleared the line.
                 Some((g, Place::Waiting(_))) if *g == generation => {
                     state.waiting -= 1;
-                    (Some(state.free_place(index)), None)
+                    let place = state.free_place(index);
+                    state.drop_stale_entries();
+                    (Some(place), None)
                 }
                 Some((g, Place::Granted)) if *g == generation => {
                     // Granted a slot it will not use: pass it on.
@@ -644,5 +666,49 @@ impl<T> fmt::Debug for Receiver<T> {
         f.debug_struct("Receiver")
             .field("len", &self.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::Context;
+
+    /// Polls a send once, so that it takes a place in line, then drops it.
+    fn give_up_in_line(tx: &Sender<u32>) {
+        let mut cx = Context::from_waker(Waker::noop());
+        let send = pin!(tx.send(1));
+        assert!(send.poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn sends_that_give_up_in_line_leave_no_trail() {
+        let (tx, mut rx) = bounded::<u32>(1);
+        tx.try_send(0).unwrap();
+        // Nobody else waiting: the line empties with the last one.
+        for _ in 0..1_000 {
+            give_up_in_line(&tx);
+        }
+        assert_eq!(tx.shared.state().line.len(), 0);
+
+        // One sender stays in line while the others give up: the line stays
+        // within a constant factor of it.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut waiting = Box::pin(tx.send(2));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        for _ in 0..1_000 {
+            give_up_in_line(&tx);
+            assert!(tx.shared.state().line.len() <= 2 + 32);
+        }
+        // The one still in line keeps its place and gets the next slot.
+        assert_eq!(rx.try_recv(), Ok(0));
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(rx.try_recv(), Ok(2));
+        let state = tx.shared.state();
+        assert_eq!(state.line.len(), 0);
+        // Every place is free again.
+        assert_eq!(state.places.len(), state.free.len());
     }
 }
