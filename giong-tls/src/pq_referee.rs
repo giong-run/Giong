@@ -363,6 +363,62 @@ mod handshakes {
         }
     }
 
+    /// Plain X25519 on giong's side is this crate's: a peer on *ring*'s
+    /// X25519 alone settles on it, over TLS 1.3 and 1.2, either side
+    /// being the client.
+    #[cfg(not(feature = "post-quantum"))]
+    #[test]
+    fn our_x25519_and_rings_complete_each_others_handshakes() {
+        use rustls::SupportedProtocolVersion;
+
+        let pki = pki();
+        let x25519_alone = |mut provider: CryptoProvider| {
+            provider
+                .kx_groups
+                .retain(|g| g.name() == NamedGroup::X25519);
+            Arc::new(provider)
+        };
+        let ours = || {
+            let provider = x25519_alone(crate::pq::post_quantum(ring_alone()));
+            assert!(std::ptr::addr_eq(
+                provider.kx_groups[0],
+                &crate::pq::X25519_GROUP
+            ));
+            provider
+        };
+        let theirs = || x25519_alone(ring_alone());
+        let client = |provider, version: &'static SupportedProtocolVersion| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(pki.cert.clone()).unwrap();
+            Arc::new(
+                ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        };
+        let server = |provider, version: &'static SupportedProtocolVersion| {
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.key.clone()));
+            Arc::new(
+                ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![pki.cert.clone()], key)
+                    .unwrap(),
+            )
+        };
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            for _ in 0..10 {
+                let outcome = handshake(&client(ours(), version), &server(theirs(), version));
+                assert_eq!(outcome.group, NamedGroup::X25519);
+                let outcome = handshake(&client(theirs(), version), &server(ours(), version));
+                assert_eq!(outcome.group, NamedGroup::X25519);
+            }
+        }
+    }
+
     /// Without the `post-quantum` feature the provider is *ring* with
     /// this crate's group; with it, aws-lc-rs with its own. Either way a
     /// plain rustls peer on the other provider settles on the group.

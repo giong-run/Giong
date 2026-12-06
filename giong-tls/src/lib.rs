@@ -109,6 +109,8 @@ mod user;
 mod vault;
 #[cfg(windows)]
 mod winstore;
+#[cfg(test)]
+mod x25519_referee;
 
 pub use certs::Certificates;
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -126,7 +128,9 @@ pub use vault::KeyVault;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
-    pub use crate::pq::{check_key_shares, mldsa_signing, mldsa_verify, mlkem768};
+    pub use crate::pq::{
+        check_key_shares, mldsa_signing, mldsa_verify, mlkem768, x25519_fuzz as x25519,
+    };
     pub use crate::records::check_records;
 }
 
@@ -444,7 +448,8 @@ pub(crate) fn pem_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> 
 
 /// The cryptography every configuration giong-tls builds uses: *ring*, with
 /// this crate's X25519MLKEM768 (a post-quantum hybrid, [`pq`]) as the key
-/// exchange offered first and its ML-DSA among the signatures accepted; or
+/// exchange offered first, its X25519 in the place of *ring*'s and its
+/// ML-DSA among the signatures accepted; or
 /// aws-lc-rs with the `post-quantum` feature, which offers its own
 /// X25519MLKEM768 first and verifies ML-DSA itself.
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {

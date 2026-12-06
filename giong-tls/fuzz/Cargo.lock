@@ -230,6 +230,7 @@ dependencies = [
  "libcrux-ml-kem",
  "libfuzzer-sys",
  "rcgen",
+ "ring",
 ]
 
 [[package]]

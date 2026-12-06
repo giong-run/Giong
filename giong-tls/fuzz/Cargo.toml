@@ -16,6 +16,8 @@ libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["ml
 # The referee of `mldsa_reference` and `mldsa_sign_reference`: a formally
 # verified ML-DSA.
 libcrux-ml-dsa = "0.0.12"
+# The referee of `x25519_reference`.
+ring = "0.17.14"
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]
@@ -65,6 +67,13 @@ bench = false
 [[bin]]
 name = "records"
 path = "fuzz_targets/records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x25519_reference"
+path = "fuzz_targets/x25519_reference.rs"
 test = false
 doc = false
 bench = false

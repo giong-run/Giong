@@ -1,5 +1,5 @@
-//! Checks that ML-KEM-768, SHA-3 and ML-DSA's key generation, key loading
-//! and signing, as compiled, never branch on a secret and never use one to
+//! Checks that ML-KEM-768, SHA-3, ML-DSA's key generation, key loading
+//! and signing, and X25519, as compiled, never branch on a secret and never use one to
 //! choose a memory address: the two ways a secret reaches the time an
 //! operation takes on today's processors. ML-DSA verification handles
 //! nothing secret and is not checked.
@@ -21,7 +21,7 @@
 //!
 //! What it does not see: an instruction whose time depends on its operands
 //! (a division: `scripts/ct.sh` looks for those in the compiled functions),
-//! and anything in *ring* (X25519, the AEAD), which is checked upstream.
+//! and anything in *ring* (the AEAD), which is checked upstream.
 //!
 //! The tests do nothing useful outside Valgrind and say so; run them with
 //! `scripts/ct.sh`, which builds them with the release profile (what users
@@ -147,6 +147,7 @@ mod tests {
     use crate::pq::mldsa_sign::{generate, SigningKey};
     use crate::pq::mlkem::{self, DecapsKey};
     use crate::pq::sha3;
+    use crate::pq::x25519;
 
     /// Runs `f` twice, with the AVX2 code where this processor runs it and
     /// with the code for any processor, and gives the reports memcheck made
@@ -339,5 +340,44 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// Runs `f` with each of X25519's codes that this processor, or
+    /// Valgrind, can run: `x25519::Adx` too under Valgrind, which runs
+    /// `adcx` and `adox` but hides them from `cpuid`.
+    fn each_x25519(mut f: impl FnMut()) -> Option<usize> {
+        let found = reports(&mut f)?;
+        #[cfg(target_arch = "x86_64")]
+        let found = found + reports(|| crate::pq::x25519::with_adx(&mut f))?;
+        Some(found)
+    }
+
+    #[test]
+    fn x25519_decides_nothing_on_the_private_key() {
+        let found = each_x25519(|| {
+            for n in 0..3u8 {
+                let secret: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37) ^ n);
+                let secret = std::hint::black_box(secret);
+                valgrind::secret(&secret);
+                // What a key share sends.
+                let public = x25519::public_key(&secret);
+                valgrind::public(&public);
+                let peer = x25519::public_key(&[n ^ 0x77; 32]);
+                // The caller gets the shared secret.
+                let shared = x25519::agree(&secret, &peer).expect("not a small-order point");
+                valgrind::public(&shared);
+                assert_ne!(shared, [0; 32]);
+                // A server's side, with one inversion.
+                let both = x25519::public_key_and_agree(&secret, &peer).expect("the same");
+                valgrind::public(&both);
+                assert_eq!(both, (public, shared));
+            }
+            // A point of small order: refused, on a flag made public.
+            let secret = std::hint::black_box([0x21u8; 32]);
+            valgrind::secret(&secret);
+            assert!(x25519::agree(&secret, &[0; 32]).is_none());
+            assert!(x25519::public_key_and_agree(&secret, &[0; 32]).is_none());
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
     }
 }
