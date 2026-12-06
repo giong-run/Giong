@@ -72,7 +72,12 @@ find "$1" -path '*/rebind-*/sim/trace_node_right.pcap' -o \
     -path '*/connectionmigration/sim/trace_node_right.pcap' | sort |
 while read -r pcap; do
     run=$(dirname "$(dirname "$pcap")")
-    keys=$run/client/keys.log
+    # Gióng's own key log first: the other side's may not be readable.
+    case $run in
+    */logs-giong-server/*) keys=$run/server/keys.log ;;
+    *) keys=$run/client/keys.log ;;
+    esac
+    [ -s "$keys" ] || keys=$run/client/keys.log
     [ -s "$keys" ] || keys=$run/server/keys.log
     echo "== ${run#"$1"/}"
     # One line per datagram, the next PATHS_LINES after each change of the
@@ -113,7 +118,12 @@ done
 find "$1" -path '*/keyupdate/sim/trace_node_*.pcap' | sort |
 while read -r pcap; do
     run=$(dirname "$(dirname "$pcap")")
-    keys=$run/client/keys.log
+    # Gióng's own key log first: the other side's may not be readable.
+    case $run in
+    */logs-giong-server/*) keys=$run/server/keys.log ;;
+    *) keys=$run/client/keys.log ;;
+    esac
+    [ -s "$keys" ] || keys=$run/client/keys.log
     [ -s "$keys" ] || keys=$run/server/keys.log
     echo "== ${run#"$1"/} $(basename "$pcap")"
     tshark -r "$pcap" -o "tls.keylog_file:$keys" -Y 'quic.header_form == 0 && !quic.key_phase' \
@@ -132,7 +142,12 @@ done
 find "$1" -path '*/handshake*/sim/trace_node_left.pcap' | sort |
 while read -r pcap; do
     run=$(dirname "$(dirname "$pcap")")
-    keys=$run/client/keys.log
+    # Gióng's own key log first: the other side's may not be readable.
+    case $run in
+    */logs-giong-server/*) keys=$run/server/keys.log ;;
+    *) keys=$run/client/keys.log ;;
+    esac
+    [ -s "$keys" ] || keys=$run/client/keys.log
     [ -s "$keys" ] || keys=$run/server/keys.log
     echo "== ${run#"$1"/}"
     tshark -r "$pcap" -o "tls.keylog_file:$keys" -Y quic \

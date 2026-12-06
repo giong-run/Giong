@@ -1703,11 +1703,11 @@ impl Connection {
             return Ok(());
         }
         if p.kind != Kind::Short && self.server_scid.is_some_and(|scid| scid != p.scid) {
-            // After the server's first Initial, a client takes no long
-            // packet from another Source Connection ID (RFC 9000, 7.2): a
-            // server that set up a second connection for a copy of the
-            // ClientHello answers from it, and its ServerHello would bring
-            // transport parameters naming the other ID.
+            // After the server's first Initial with handshake data, a client
+            // takes no long packet from another Source Connection ID (RFC
+            // 9000, 7.2): a server that set up a second connection for a
+            // copy of the ClientHello answers from it, and its ServerHello
+            // would bring transport parameters naming the other ID.
             return Ok(());
         }
         let i = sidx(space);
@@ -1820,10 +1820,17 @@ impl Connection {
         if self.spaces[i].is_duplicate(pn) {
             return Ok(());
         }
-        if self.side == Initiator::Client && space == SpaceId::Initial && !self.remote_cid_set {
+        // The client sends to the Source Connection ID of the server's
+        // Initials, and holds on to it from the first one that brings
+        // handshake data: msquic's server ACKs a ClientHello it cannot read
+        // yet from the client's own Destination Connection ID, then sends
+        // its ServerHello, and transport parameters, from another ID.
+        let pick_scid = self.side == Initiator::Client
+            && space == SpaceId::Initial
+            && self.server_scid.is_none();
+        if pick_scid {
             self.remote_cid = p.scid;
             self.remote_cid_set = true;
-            self.server_scid = Some(p.scid);
         }
         if self.side == Initiator::Server && space == SpaceId::Handshake {
             // A Handshake packet proves the client's address (RFC 9000,
@@ -1844,6 +1851,9 @@ impl Connection {
             self.path_dcid = p.dcid;
         }
         self.handle_payload(now, space, p.kind, pn, &buf[payload])?;
+        if pick_scid && self.hs.crypto_received(SpaceId::Initial) > 0 {
+            self.server_scid = Some(p.scid);
+        }
         if let Some((from, true)) = moved {
             if self.rx_non_probing && self.state == State::Established {
                 self.on_peer_migrated(now, from);
@@ -4902,6 +4912,77 @@ mod tests {
             }
             while let Some(n) = a.poll_transmit(t, &mut buf) {
                 client.handle(t, &mut buf[..n]);
+            }
+            if client.is_established() && a.is_established() {
+                break;
+            }
+            t += Duration::from_millis(25);
+            client.on_timeout(t);
+            a.on_timeout(t);
+        }
+        assert!(client.is_established() && a.is_established());
+        assert_eq!(client.remote_cid, cid(2));
+    }
+
+    #[test]
+    fn a_client_follows_the_server_id_until_handshake_data_comes() {
+        // msquic's server in the interop runner's handshakeloss case: it
+        // ACKs a ClientHello it cannot read yet in an Initial from the
+        // client's own Destination Connection ID, then sends its ServerHello
+        // from another ID. The client must follow it to that one.
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let first = buf[..n].to_vec();
+        let h = packet::parse(&first, 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        // An ACK-only Initial from the client's own DCID.
+        let mut ack = vec![0u8; 1200];
+        let keys = initial_keys(dcid.as_slice(), rustls::Side::Server);
+        let tag = keys.local.packet.tag_len();
+        let head = packet::long_header_len(Kind::Initial, 8, 8, 0, 1);
+        let (end, pn_offset) = packet::write_long(
+            &mut ack,
+            Kind::Initial,
+            1,
+            scid.as_slice(),
+            dcid.as_slice(),
+            &[],
+            0,
+            1,
+            1200 - head - tag,
+            tag,
+        )
+        .unwrap();
+        ack[end..end + 5].copy_from_slice(&[ty::ACK as u8, 0, 0, 0, 0]);
+        packet::seal(&mut ack, pn_offset, 0, &keys.local).unwrap();
+        let opened = client.opened;
+        client.handle(now, &mut ack);
+        assert_eq!(client.opened, opened + 1);
+        assert_eq!(client.remote_cid, dcid);
+        // The ServerHello from another ID: the client takes it and moves.
+        let mut a = Connection::accept(sc, Config::default(), cid(2), dcid, scid, now).unwrap();
+        a.handle(now, &mut first.clone());
+        let mut t = now;
+        for _ in 0..400 {
+            while let Some(n) = a.poll_transmit(t, &mut buf) {
+                client.handle(t, &mut buf[..n]);
+            }
+            while let Some(n) = client.poll_transmit(t, &mut buf) {
+                a.handle(t, &mut buf[..n]);
             }
             if client.is_established() && a.is_established() {
                 break;
