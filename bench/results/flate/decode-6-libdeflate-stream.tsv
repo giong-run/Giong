@@ -1,0 +1,14 @@
+file	giong_MBps	miniz_MBps	libdeflate_MBps	giong/miniz	giong/libdeflate
+dickens	754	406	853	1.86x	0.88x
+mozilla	604	388	695	1.56x	0.87x
+mr	827	494	969	1.67x	0.85x
+nci	1400	1055	1839	1.33x	0.76x
+ooffice	483	313	560	1.54x	0.86x
+osdb	1071	622	1201	1.72x	0.89x
+reymont	998	496	1162	2.01x	0.86x
+samba	845	526	1292	1.61x	0.65x
+sao	527	351	567	1.50x	0.93x
+webster	732	434	813	1.68x	0.90x
+x-ray	443	302	522	1.47x	0.85x
+xml	1736	1055	2110	1.65x	0.82x
+all	753	472	888	1.59x	0.85x

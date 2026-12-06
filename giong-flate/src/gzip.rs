@@ -5,7 +5,7 @@
 use crate::checksum::Crc32;
 use crate::deflate::Deflate;
 use crate::error::{Error, ErrorKind};
-use crate::inflate::{Inflate, Step};
+use crate::inflate::{inflate_into, Inflate, Step};
 
 /// The longest file name, comment or extra field read in a header.
 const MAX_FIELD: usize = 64 * 1024;
@@ -26,38 +26,61 @@ pub fn compress(data: &[u8], level: u8) -> Vec<u8> {
 /// Decompresses gzip data (every member) that holds at most `limit`
 /// bytes. The data must end where the last member does.
 pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let mut d = Decoder::new();
+    let mut d = Inflate::new();
     let mut out = Vec::new();
     let mut read = 0;
     loop {
-        let have = out.len();
-        let room = (data.len() - read)
-            .saturating_mul(4)
-            .clamp(4096, 1 << 20)
-            .min(limit + 1 - have);
-        out.resize(have + room, 0);
-        let step = d
-            .decompress(&data[read..], &mut out[have..])
-            .map_err(|e| e.shifted(read))?;
-        out.truncate(have + step.written);
-        read += step.read;
-        if out.len() > limit {
-            return Err(Error::new(
-                ErrorKind::TooLarge,
-                "the data inflates past the limit",
-                read,
-            ));
-        }
-        if read == data.len() && step.written == 0 {
-            d.finish().map_err(|e| e.shifted(read))?;
-            return Ok(out);
-        }
-        if step.read == 0 && step.written == 0 {
+        let Some(head) = header(&data[read..]).map_err(|e| e.shifted(read))? else {
             return Err(Error::new(
                 ErrorKind::Truncated,
-                "the gzip data ends early",
+                "the gzip data ends inside a member",
+                data.len(),
+            ));
+        };
+        read += head;
+        // The deflate data straight into the output. The last member's
+        // size ends the data: the size to expect when there is one member.
+        let start = out.len();
+        let hint = match data.len().checked_sub(4).filter(|_| start == 0) {
+            Some(at) => u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]),
+            None => 0,
+        } as usize;
+        read += inflate_into(
+            &mut d,
+            &data[read..],
+            &mut out,
+            limit - start,
+            hint.min(limit),
+        )
+        .map_err(|e| e.shifted(read))?;
+        let Some(t) = data.get(read..read + 8) else {
+            return Err(Error::new(
+                ErrorKind::Truncated,
+                "the gzip data ends inside a member",
+                data.len(),
+            ));
+        };
+        let crc = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+        let size = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+        read += 8;
+        let mut c = Crc32::new();
+        c.update(&out[start..]);
+        if crc != c.value() {
+            return Err(Error::new(
+                ErrorKind::Checksum,
+                "the gzip CRC-32 does not match the data",
                 read,
             ));
+        }
+        if size != (out.len() - start) as u32 {
+            return Err(Error::new(
+                ErrorKind::Checksum,
+                "the gzip length does not match the data",
+                read,
+            ));
+        }
+        if read == data.len() {
+            return Ok(out);
         }
     }
 }

@@ -1,13 +1,14 @@
-dickens	446	340	1.31x
-mozilla	430	369	1.17x
-mr	531	436	1.22x
-nci	883	739	1.19x
-ooffice	334	290	1.15x
-osdb	581	519	1.12x
-reymont	613	430	1.43x
-samba	575	574	1.00x
-sao	339	298	1.14x
-webster	465	357	1.30x
-x-ray	288	264	1.09x
-xml	1083	977	1.11x
-all	495	417	1.19x
+file	giong_MBps	miniz_MBps	libdeflate_MBps	giong/miniz	giong/libdeflate
+dickens	783	400	910	1.96x	0.86x
+mozilla	622	404	703	1.54x	0.88x
+mr	795	484	937	1.64x	0.85x
+nci	2108	863	2479	2.44x	0.85x
+ooffice	495	325	567	1.52x	0.87x
+osdb	1001	593	1118	1.69x	0.90x
+reymont	996	492	1178	2.02x	0.85x
+samba	1148	654	1316	1.76x	0.87x
+sao	511	346	552	1.48x	0.93x
+webster	753	402	846	1.87x	0.89x
+x-ray	447	304	526	1.47x	0.85x
+xml	1849	1096	2199	1.69x	0.84x
+all	806	470	918	1.72x	0.88x
