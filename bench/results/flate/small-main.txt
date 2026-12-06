@@ -1,0 +1,6 @@
+level 1 1024 B: giong-flate 5.65 µs (238 B), miniz_oxide 7.89 µs (244 B), libdeflate 5.19 µs (240 B)
+level 1 8192 B: giong-flate 11.96 µs (1252 B), miniz_oxide 14.67 µs (1315 B), libdeflate 12.59 µs (1238 B)
+level 1 65536 B: giong-flate 63.32 µs (8874 B), miniz_oxide 70.72 µs (9760 B), libdeflate 85.61 µs (8380 B)
+level 6 1024 B: giong-flate 7.84 µs (233 B), miniz_oxide 10.94 µs (234 B), libdeflate 7.64 µs (229 B)
+level 6 8192 B: giong-flate 40.41 µs (1208 B), miniz_oxide 67.19 µs (1207 B), libdeflate 29.25 µs (1164 B)
+level 6 65536 B: giong-flate 510.41 µs (7958 B), miniz_oxide 630.45 µs (7939 B), libdeflate 310.33 µs (7913 B)
