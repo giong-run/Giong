@@ -51,6 +51,14 @@ unread() {
         -e quic.dcid -e _ws.expert.message 2>/dev/null |
         awk -F'|' '{ print "  unread " $1 " " (($2 == 443) ? "S" : "C") " dcid " $3 " " $4 }' |
         head -n 3
+    # The server's first datagrams, packet by packet: header form, long
+    # type, version, packet number and length as read, and the first bytes.
+    tshark -r "$1" -o "tls.keylog_file:$2" -Y 'udp.srcport == 443' -c 400 \
+        -T fields -E separator='|' -e frame.time_relative -e udp.length \
+        -e quic.header_form -e quic.long.packet_type -e quic.version \
+        -e quic.packet_number -e quic.packet_length -e quic.key_phase \
+        -e quic.frame_type -e udp.payload 2>/dev/null |
+        awk -F'|' 'NR <= 8 { print "  server " $1 " len " $2 " form " $3 " type " $4 " version " $5 " pn " $6 " plen " $7 " kp " $8 " frames " $9 " head " substr($10, 1, 24) }'
 }
 
 find "$1" -path '*/rebind-*/sim/trace_node_right.pcap' -o \

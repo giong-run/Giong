@@ -22,6 +22,22 @@ again and again) are fixed; see changelog.d. The keyupdate and rebind failures h
 engines whenever giong's endpoint is the client, so they point at the endpoint rather than the
 engine; `paths.sh` prints the trace details the runner leaves out.
 
+## Failures that are the peer's
+
+- **quiche server, rebind-port and rebind-addr, giong as client (both engines).** When the
+  NAT moves the client while quiche has packets in flight to the old port, those packets are
+  lost, and quiche never sends their data again. quiche 0.30.1 keeps loss state per path and
+  marks a packet lost only once a later packet of the same path is acknowledged
+  (`detect_lost_packets` stops at the path's largest acknowledged packet); after the rebinding
+  nothing more goes out on the old path. Its PTO takes the same two oldest packets each time,
+  whose data the first probes already delivered, so later probes carry only an ACK. The stream
+  stops at the client's flow-control limit with a gap below it, and the client times out.
+  Reproduced on loopback with the `cloudflare/quiche-qns` image of 2026-11-27 behind a NAT
+  that drops packets still in flight to the old port at a rebinding: both engines, small and
+  large windows. Without those in-flight drops the same runs pass.
+- **msquic client, rebind-port and rebind-addr, giong as server (both engines).** msquic uses
+  zero-length connection IDs, so the runner's trace cannot tell which connection the server's
+  packets on the new path belong to.
 
 ## native engine
 
