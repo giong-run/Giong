@@ -146,6 +146,7 @@ pub struct Config {
     pub(crate) max_result_size: usize,
     pub(crate) statement_cache: usize,
     pub(crate) batch_reads: bool,
+    pub(crate) gather_answers: bool,
 }
 
 impl Default for Config {
@@ -198,6 +199,7 @@ impl Config {
             max_result_size: 64 << 20,
             statement_cache: 256,
             batch_reads: false,
+            gather_answers: false,
         }
     }
 
@@ -425,6 +427,44 @@ impl Config {
     ///   back.
     pub fn batch_reads(mut self, batch: bool) -> Self {
         self.batch_reads = batch;
+        self
+    }
+
+    /// Lets answers gather before the client reads them, on a connection
+    /// that many tasks share: off by default.
+    ///
+    /// The server writes its answer to each statement as soon as it has it.
+    /// A client that reads each one as it comes is usually asleep when the
+    /// next comes, so the server wakes it for every statement; on a virtual
+    /// machine that wake-up is a cross-CPU interrupt, and on one connection
+    /// shared by many tasks the server can spend more time in it than in the
+    /// statements. With this on, while the server still owes the connection
+    /// two answers or more, its reader lets other tasks run for 20 µs before
+    /// it reads again: the tasks that its last answers woke send their next
+    /// statements in one write, and the answers that come meanwhile are read
+    /// together, waking nobody. When those waits bring fewer than two
+    /// answers four times in a row, the reader stops waiting for a while
+    /// (16 reads, doubling each time up to 1024), so a connection with one
+    /// statement at a time in flight, or slow statements, reads at once.
+    ///
+    /// What it costs: those 20 µs are spent on the client's CPU, polling
+    /// rather than sleeping. On a connection busy enough to have answers
+    /// owed, the client's core is kept busy, as Bun's driver keeps its own.
+    /// Measured on 4 vCPUs (PostgreSQL 16 on 3 cores, the client on the
+    /// fourth, one shared connection, `bench/results/postgres-gather/`):
+    /// one-row `SELECT`s from 64 tasks go from 52k to 184k a second and the
+    /// server's CPU per statement drops to a quarter; with 8 or more tasks
+    /// the client's CPU per statement drops too, with 4 tasks it rises by a
+    /// quarter to a third. 100-row reads and inserts stay within about 10%
+    /// either way. Turn it on when one connection (a
+    /// [`Client`](crate::Client) shared by many tasks, or a small
+    /// [`Pool`](crate::Pool)) is the limit and the client has a core to
+    /// spare; leave it off when the client's CPU matters more than the
+    /// database's throughput.
+    ///
+    /// Statements, their results and their order do not change.
+    pub fn gather_answers(mut self, gather: bool) -> Self {
+        self.gather_answers = gather;
         self
     }
 

@@ -1,11 +1,12 @@
-### Changed
+### Added
 
-- **giong-postgres**: one connection shared by many tasks runs 3.2 times as many point
-  statements as before (162.1k against 50.9k a second with 64 tasks, p99 0.47 against
-  1.72 ms; 173.0k against Bun 1.4.4's 128.7k). While the server owes two answers or more,
-  the connection's reader yields for 20 µs before it reads again, so the replies that come
-  meanwhile arrive in one read and the server no longer spends 40% of its time waking the
-  reader once per statement. It stops for a while when that brings fewer than two replies
-  (slower statements), and a connection that runs one statement at a time never waits.
-  100-row reads, inserts and pools are unchanged; measurements in
-  `bench/results/postgres-gather/`.
+- **giong-postgres**: `Config::gather_answers(true)`, off by default. While the server
+  owes a connection two answers or more, its reader lets them gather for 20 µs before it
+  reads again, so the server no longer wakes it once per statement (40% of the server's
+  time on a shared connection). One connection shared by 64 tasks then runs 184.1k point
+  statements a second against 52.1k off and tokio-postgres's 55.6k (p99 0.56 against
+  1.61 ms), and 196.5k against Bun 1.4.4's 146.8k. The cost is the client's core, which
+  polls instead of sleeping, and more client CPU per statement at 4 tasks; it backs off
+  when gathering brings fewer than two answers, and 100-row reads and inserts stay within
+  -10% and +7% of off. Off, nothing changes (+0.09% instructions per statement).
+  Measurements in `bench/results/postgres-gather/`.

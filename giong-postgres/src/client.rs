@@ -1879,7 +1879,8 @@ const GATHER_MAX_BACKOFF: u8 = 6;
 /// virtual machine) instead of running statements, and each read brings one
 /// answer, each write one statement.
 ///
-/// So while the server owes two answers or more, the reader yields for
+/// So, with [`Config::gather_answers`] on, while the server owes two
+/// answers or more, the reader yields for
 /// [`GATHER_FOR`] before it reads: other tasks run (the ones its last answers
 /// woke send their next statements, which go out in one write), answers that
 /// arrive meanwhile wake nobody, and one read takes them all. A gather that
@@ -1945,19 +1946,23 @@ async fn gather() {
 
 async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
     let mut gathering = Gather::default();
+    let gather_answers = conn.config.gather_answers;
     let err = loop {
         if let Err(e) = conn.process(&mut buf) {
             break e;
         }
-        gathering.judge(conn.answered.get());
+        if gather_answers {
+            gathering.judge(conn.answered.get());
+        }
         #[cfg(feature = "copy")]
         if conn.copy_paused.get() {
             conn.copy_wait_for_room().await;
             continue;
         }
-        // `head_since` is set while requests wait for answers: a client
-        // that runs one statement at a time skips the rest.
-        if conn.head_since.get().is_some() && gathering.wanted(conn.owed()) {
+        // Only with `Config::gather_answers`. `head_since` is set while
+        // requests wait for answers: a client that runs one statement at a
+        // time skips the rest.
+        if gather_answers && conn.head_since.get().is_some() && gathering.wanted(conn.owed()) {
             gathering.since = Some(conn.answered.get());
             gather().await;
         }
