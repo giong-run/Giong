@@ -1,26 +1,30 @@
 # QUIC interop results
 
-The `QUIC interop` workflow on PR #723 (head da176df), 2026-12-04: the interop runner at
-`RUNNER_COMMIT` with Docker Engine 28.5, all of its `onlyTests` cases, giong-quic's endpoint
-(`giong-http/examples/qns.rs`) on each QUIC engine against quinn, quiche, ngtcp2 and msquic,
-both ways. S succeeded, F failed, U unsupported (one side exits 127, or the peer does not run
-the case). Raw logs: the workflow run's artifacts and job logs.
+The `QUIC interop` workflow on PR #756 (head 92500d7, run 47622458263), 2026-12-06: the
+interop runner at `RUNNER_COMMIT` with Docker Engine 28.5 and Wireshark 4.6, all of its
+`onlyTests` cases, giong-quic's endpoint (`giong-http/examples/qns.rs`) on each QUIC engine
+against quinn, quiche, ngtcp2 and msquic, both ways. S succeeded, F failed, U unsupported (one
+side exits 127, or the peer does not run the case). Raw logs: the workflow run's job logs.
 
 | engine | succeeded | failed | unsupported |
 |---|---|---|---|
-| native (`GIONG_QUIC_ENGINE=native`) | 146 | 27 | 25 |
-| quinn-proto | 139 | 34 | 25 |
+| native (`GIONG_QUIC_ENGINE=native`) | 169 | 4 | 25 |
+| quinn-proto | 151 | 22 | 25 |
+
+The native engine went from 146 succeeded at the first run (PR #723, 2026-12-04) to 160 (PR
+#749) and 169 here. Its four failures: rebind-port and rebind-addr against quiche's server and
+connectionmigration against ngtcp2's are the peers' (below). The fourth is open: zerortt with
+msquic's client against Gióng's server. msquic sends 5,147 bytes in 1-RTT packets where the
+runner allows 5,000 (half of 40 file names of 250 bytes), the same in two runs; against the
+quinn-proto engine it sends 3,784. All 40 requests do go in 0-RTT (10,684 bytes either way),
+so the rest is ACKs and control frames, or 0-RTT data sent again.
 
 Not done by either engine yet: QUIC v2, connection migration to a server's preferred address.
-The quinn-proto engine fails retry and keyupdate wherever giong has to start them: the
-`GIONG_QUIC_RETRY` and `GIONG_QUIC_KEY_UPDATE_AFTER` settings exist on the native engine only.
-Open on the native engine at this run: ECN, NAT rebinding (rebind-port, rebind-addr) except
-with quinn, keyupdate as a client against quinn and msquic, handshakeloss and handshakecorruption
-against some peers. Since then, ECN (marking only once confirmed, so a client that only downloads
-never had a marked packet acknowledged) and handshakeloss (a PTO resent the same old packets
-again and again) are fixed; see changelog.d. The keyupdate and rebind failures happen on both
-engines whenever giong's endpoint is the client, so they point at the endpoint rather than the
-engine; `paths.sh` prints the trace details the runner leaves out.
+The quinn-proto engine fails retry wherever giong is the server (`GIONG_QUIC_RETRY` exists on
+the native engine only) and zerortt wherever giong is the client ("Client sent too much data
+in 1-RTT packets": 6-20 KB in 1-RTT for 10 KB in 0-RTT). Its other failures, handshake loss
+and corruption and NAT rebinding against ngtcp2, are what this PR and the ones before it fixed
+in the native engine; the quinn-proto engine stays as it was.
 
 ## Failures that are the peer's
 
@@ -52,26 +56,26 @@ connection IDs) used on a new path, so those runs failed the runner's trace chec
 
 | server ← client | handshake | transfer | longrtt | chacha20 | multiplexing | retry | resumption | zerortt | http3 | blackhole | keyupdate | ecn | amplificationlimit | handshakeloss | transferloss | handshakecorruption | transfercorruption | ipv6 | v2 | rebind-port | rebind-addr | connectionmigration |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| giong-native ← giong-native | S | S | S | S | S | S | S | S | S | S | S | F | S | F | S | S | S | S | U | F | F | U |
-| quinn ← giong-native | S | S | S | S | S | S | S | S | S | S | F | F | S | S | S | S | S | S | U | S | S | U |
-| quiche ← giong-native | S | S | S | S | S | S | S | S | S | S | S | U | S | S | S | F | S | S | U | F | F | U |
-| ngtcp2 ← giong-native | S | S | S | S | S | S | S | S | S | S | S | F | S | S | S | S | S | S | U | F | F | F |
-| msquic ← giong-native | S | S | S | S | S | S | S | S | U | S | F | U | S | F | S | F | S | S | U | F | F | U |
+| giong-native ← giong-native | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | U | S | S | U |
+| quinn ← giong-native | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | U | S | S | U |
+| quiche ← giong-native | S | S | S | S | S | S | S | S | S | S | S | U | S | S | S | S | S | S | U | F | F | U |
+| ngtcp2 ← giong-native | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | U | S | S | F |
+| msquic ← giong-native | S | S | S | S | S | S | S | S | U | S | S | U | S | S | S | S | S | S | U | S | S | U |
 | giong-native ← quinn | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | U | S | S | U |
-| giong-native ← quiche | S | S | S | U | S | S | S | S | S | S | U | U | S | S | S | S | S | S | U | F | F | U |
-| giong-native ← ngtcp2 | S | S | S | S | S | S | S | S | S | S | S | F | S | S | S | S | S | S | U | F | F | U |
-| giong-native ← msquic | S | S | S | S | S | S | S | S | U | S | S | U | S | F | S | F | S | S | U | F | F | U |
+| giong-native ← quiche | S | S | S | U | S | S | S | S | S | S | U | U | S | S | S | S | S | S | U | S | S | U |
+| giong-native ← ngtcp2 | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | U | S | S | U |
+| giong-native ← msquic | S | S | S | S | S | S | S | F | U | S | S | U | S | S | S | S | S | S | U | S | S | U |
 
 ## quinn-proto engine
 
 | server ← client | handshake | transfer | longrtt | chacha20 | multiplexing | retry | resumption | zerortt | http3 | blackhole | keyupdate | ecn | amplificationlimit | handshakeloss | transferloss | handshakecorruption | transfercorruption | ipv6 | v2 | rebind-port | rebind-addr | connectionmigration |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| giong-quinn ← giong-quinn | S | S | S | S | S | F | S | F | S | S | F | S | S | S | S | F | S | S | U | F | F | U |
-| quinn ← giong-quinn | S | S | S | S | S | S | S | F | S | S | F | S | S | S | S | S | S | S | U | F | F | U |
-| quiche ← giong-quinn | S | S | S | S | S | S | S | S | S | S | S | U | S | S | S | S | S | S | U | F | F | U |
-| ngtcp2 ← giong-quinn | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | S | U | F | F | F |
-| msquic ← giong-quinn | S | S | S | S | S | S | S | F | U | S | F | U | S | S | S | S | S | S | U | F | F | U |
-| giong-quinn ← quinn | S | S | S | S | S | F | S | S | S | S | S | S | S | F | S | F | S | S | U | S | S | U |
-| giong-quinn ← quiche | S | S | S | U | S | F | S | S | S | S | U | U | S | F | S | F | S | S | U | F | F | U |
-| giong-quinn ← ngtcp2 | S | S | S | S | S | F | S | S | S | S | F | S | S | S | S | S | S | S | U | F | F | U |
-| giong-quinn ← msquic | S | S | S | S | S | F | S | S | U | S | S | U | S | S | S | S | S | S | U | F | F | U |
+| giong-quinn ← giong-quinn | S | S | S | S | S | F | S | F | S | S | S | S | S | F | S | F | S | S | U | S | S | U |
+| quinn ← giong-quinn | S | S | S | S | S | S | S | F | S | S | S | S | S | S | S | S | S | S | U | S | S | U |
+| quiche ← giong-quinn | S | S | S | S | S | S | S | F | S | S | S | U | S | S | S | S | S | S | U | F | F | U |
+| ngtcp2 ← giong-quinn | S | S | S | S | S | S | S | F | S | S | S | S | S | S | S | S | S | S | U | F | F | F |
+| msquic ← giong-quinn | S | S | S | S | S | S | S | F | U | S | S | U | S | F | S | S | S | S | U | S | S | U |
+| giong-quinn ← quinn | S | S | S | S | S | F | S | S | S | S | S | S | S | F | S | S | S | S | U | S | S | U |
+| giong-quinn ← quiche | S | S | S | U | S | F | S | S | S | S | U | U | S | F | S | F | S | S | U | F | S | U |
+| giong-quinn ← ngtcp2 | S | S | S | S | S | F | S | S | S | S | S | S | S | S | S | S | S | S | U | S | S | U |
+| giong-quinn ← msquic | S | S | S | S | S | F | S | S | U | S | S | U | S | S | S | S | S | S | U | S | S | U |
