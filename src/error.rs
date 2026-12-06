@@ -679,6 +679,11 @@ codes! {
     /// without secret extraction, or no memory for the vault. The
     /// connection was closed.
     TlsKeyVaultRefused = 2015, Unsupported, "TLS keys cannot go into the key vault";
+    /// `GIONG_TLS_KX=post-quantum-only` is set and the peer has no
+    /// post-quantum key exchange: a client that offered only classical
+    /// groups (or TLS 1.2), or a server that refused a ClientHello offering
+    /// X25519MLKEM768 alone. The handshake failed.
+    TlsNotPostQuantum = 2016, Unsupported, "the peer has no post-quantum key exchange";
     /// The process that was to hold a private key apart from the server
     /// (`Certificates::from_pem_isolated`) did not start: it could not be
     /// run, the key file cannot be read or does not hold a usable key, or

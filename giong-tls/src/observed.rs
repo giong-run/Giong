@@ -23,6 +23,9 @@ struct KeyExchanges {
     /// A TLS 1.2 session resumed: its keys come from the earlier
     /// connection's exchange.
     resumed_without: Cell<u64>,
+    /// Handshakes `GIONG_TLS_KX=post-quantum-only` refused: the peer had
+    /// no post-quantum group (`GIONG-E2016`).
+    refused_classical: Cell<u64>,
     /// Whether the worker's snapshots list this.
     registered: Cell<bool>,
 }
@@ -41,6 +44,7 @@ impl Source for KeyExchanges {
             ("post_quantum", self.post_quantum.get()),
             ("classical", self.classical.get()),
             ("resumed_without", self.resumed_without.get()),
+            ("refused_classical", self.refused_classical.get()),
         ]
     }
 }
@@ -71,14 +75,26 @@ pub(crate) fn count(group: Option<NamedGroup>) {
             Some(_) => &counts.classical,
             None => &counts.resumed_without,
         };
-        cell.set(cell.get() + 1);
-        if !counts.registered.get() {
-            // `false` outside a runtime (a test driving rustls by hand):
-            // tried again at the next handshake.
-            let source: Weak<dyn Source> = Rc::downgrade(counts) as _;
-            counts.registered.set(giong::observe::register(source));
-        }
+        bump(counts, cell);
     });
+}
+
+/// Counts a handshake `GIONG_TLS_KX=post-quantum-only` refused on this
+/// worker.
+pub(crate) fn count_refused() {
+    KEY_EXCHANGES.with(|counts| bump(counts, &counts.refused_classical));
+}
+
+/// Adds one to `cell`, one of `counts`, and lists `counts` in the
+/// worker's snapshots if it is not yet.
+fn bump(counts: &Rc<KeyExchanges>, cell: &Cell<u64>) {
+    cell.set(cell.get() + 1);
+    if !counts.registered.get() {
+        // `false` outside a runtime (a test driving rustls by hand):
+        // tried again at the next handshake.
+        let source: Weak<dyn Source> = Rc::downgrade(counts) as _;
+        counts.registered.set(giong::observe::register(source));
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +182,7 @@ mod tests {
                     ("post_quantum", post_quantum + 2),
                     ("classical", classic + 2),
                     ("resumed_without", without),
+                    ("refused_classical", 0),
                 ]
             );
         });
