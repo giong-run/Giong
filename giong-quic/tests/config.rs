@@ -102,3 +102,44 @@ fn unusable_certificates_and_keys_are_refused() {
     let e = ClientConfig::with_roots([]).err().unwrap();
     assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
 }
+
+/// A server whose certificate and private key are ML-DSA (an OpenSSL 3.5
+/// chain: root ML-DSA-87, intermediate ML-DSA-65, leaf ML-DSA-44) signs
+/// its handshake with giong's own ML-DSA, and the client checks it.
+#[test]
+fn a_server_signs_with_an_ml_dsa_key() {
+    const SERVER: &[u8] = include_bytes!("../../giong-tls/tests/data/mldsa/server.pem");
+    const INTERMEDIATE: &[u8] = include_bytes!("../../giong-tls/tests/data/mldsa/intermediate.pem");
+    const KEY: &[u8] = include_bytes!("../../giong-tls/tests/data/mldsa/server.key");
+    const ROOT: &[u8] = include_bytes!("../../giong-tls/tests/data/mldsa/root.pem");
+    let chain = [SERVER, INTERMEDIATE].concat();
+    let server = ServerConfig::from_pem(&chain, KEY)
+        .unwrap()
+        .alpn(&[b"giong-test"]);
+    let client = ClientConfig::with_root_pem(ROOT)
+        .unwrap()
+        .alpn(&[b"giong-test"]);
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async move {
+            let ep = Endpoint::server("127.0.0.1:0".parse().unwrap(), server).unwrap();
+            let addr = ep.local_addr().unwrap();
+            giong::spawn(async move {
+                let conn = ep.accept().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut req = recv.read_to_end(1024).await.unwrap();
+                req.reverse();
+                send.write_all(&req).await.unwrap();
+                send.finish().unwrap();
+                let _ = conn.accept_bi().await;
+            });
+            let ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let conn = ep.connect(addr, "localhost", &client).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"ml-dsa").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(1024).await.unwrap(), b"asd-lm");
+            conn.close(0, b"");
+        })
+        .unwrap();
+}

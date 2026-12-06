@@ -1,0 +1,13 @@
+set	who	us_median	us_fastest	instructions
+ML-DSA-44	giong	27.6	26.1	526928
+ML-DSA-44	giong (AVX2, no AVX-512)	31.1	29.6	530195
+ML-DSA-44	giong (no AVX2)	64.9	61.9	1369681
+ML-DSA-44	aws-lc-rs	23.5	22.5	398658
+ML-DSA-65	giong	45.7	43.9	792880
+ML-DSA-65	giong (AVX2, no AVX-512)	50.3	48.0	792082
+ML-DSA-65	giong (no AVX2)	103.0	100.8	2251642
+ML-DSA-65	aws-lc-rs	38.9	37.8	683695
+ML-DSA-87	giong	62.1	60.0	1164474
+ML-DSA-87	giong (AVX2, no AVX-512)	75.2	71.1	1164040
+ML-DSA-87	giong (no AVX2)	168.1	161.0	3600950
+ML-DSA-87	aws-lc-rs	61.9	60.9	1058066

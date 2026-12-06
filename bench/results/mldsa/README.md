@@ -13,8 +13,9 @@ Each chain is root, intermediate, leaf, made by OpenSSL 3.5
 (`bench/mldsa/certs`); the server sends leaf and intermediate, so the
 client checks three signatures. In the rows `mldsa65-elided` the server
 sends the leaf alone and the client trusts the intermediate as its anchor
-(below), so it checks two. The server is rustls on aws-lc-rs (giong does
-not sign with ML-DSA yet), X25519, full handshakes in memory.
+(below), so it checks two. The server is rustls on aws-lc-rs (giong's own
+signing came later: [`../mldsa-sign`](../mldsa-sign/README.md)), X25519, full
+handshakes in memory.
 
 ## One verification (`verify.tsv`)
 

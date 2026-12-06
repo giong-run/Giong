@@ -432,22 +432,23 @@ pub(crate) struct Sponge4 {
 }
 
 impl Sponge4 {
-    /// SHAKE128 (`rate` 168) or SHAKE256 (136) of `shared` followed by
-    /// each of the `tails`, ready for `read`.
-    fn shake(rate: usize, shared: &[u8; 32], tails: [&[u8]; 4]) -> Self {
+    /// SHAKE128 (`rate` 168) or SHAKE256 (136) of `shared` (32 or 64
+    /// bytes) followed by each of the `tails`, ready for `read`.
+    fn shake(rate: usize, shared: &[u8], tails: [&[u8]; 4]) -> Self {
+        debug_assert!(shared.len() % 8 == 0 && shared.len() + 8 < rate);
         let mut state = [[0u64; 4]; 25];
         for (lane, bytes) in state.iter_mut().zip(shared.chunks_exact(8)) {
             *lane = [u64::from_le_bytes(bytes.try_into().expect("8 bytes")); 4];
         }
         for (k, tail) in tails.iter().enumerate() {
             // A tail is a byte or two: it and the byte that ends the
-            // input share the fifth lane.
+            // input share the lane after `shared`.
             debug_assert!(tail.len() < 8);
             let mut last = u64::from(SHAKE) << (8 * tail.len());
             for (i, byte) in tail.iter().enumerate() {
                 last |= u64::from(*byte) << (8 * i);
             }
-            state[4][k] = last;
+            state[shared.len() / 8][k] = last;
             state[rate / 8 - 1][k] ^= 0x80 << 56;
         }
         permute4(&mut state);
@@ -484,8 +485,9 @@ pub(crate) fn shake128x4(shared: &[u8; 32], tails: [&[u8]; 4]) -> Sponge4 {
     Sponge4::shake(SHAKE128_RATE, shared, tails)
 }
 
-/// Four SHAKE256 sponges, each over `shared` and one of the `tails`.
-pub(crate) fn shake256x4(shared: &[u8; 32], tails: [&[u8]; 4]) -> Sponge4 {
+/// Four SHAKE256 sponges, each over `shared` (32 or 64 bytes: a seed of
+/// ML-KEM or ML-DSA) and one of the `tails`.
+pub(crate) fn shake256x4(shared: &[u8], tails: [&[u8]; 4]) -> Sponge4 {
     Sponge4::shake(SHAKE256_RATE, shared, tails)
 }
 
