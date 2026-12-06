@@ -268,7 +268,7 @@ fn a_reset_compressor_writes_what_a_new_one_does() {
     assert_eq!((text.len(), next.len() / 1000), (1_000_000, 400));
     for level in 0..=9 {
         let fresh = giong_flate::deflate(next, level);
-        for first in [0, 10, 5000, 16_380, 16_390, 40_000, 200_000, 1_000_000] {
+        for first in [0, 10, 1020, 1030, 5000, 16_390, 40_000, 200_000, 1_000_000] {
             let first = &text[..first.min(text.len())];
             for finish in [true, false] {
                 let mut c = Deflate::new(level);

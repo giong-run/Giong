@@ -43,8 +43,10 @@ const FIRST_BASE: u32 = 1 << 16;
 const LAST_BASE: u32 = u32::MAX - 2 * BUF as u32;
 /// Streams that end with fewer positions added than this, before any
 /// slide, have their table slots cleared one by one; longer ones clear
-/// the whole tables.
-const CLEAR_ONE_BY_ONE: usize = 1 << 14;
+/// the whole tables. Clearing a slot is a store to a line out of cache,
+/// so filling the 192 KiB is faster past about 1.5 KiB of input (8 KiB
+/// JSON at level 6: 54 µs one by one, 37 µs filled).
+const CLEAR_ONE_BY_ONE: usize = 1 << 10;
 /// Symbols per block at most.
 const BLOCK_SYMBOLS: usize = 1 << 15;
 /// Level 1's blocks: shorter, as it has no other way to follow changes in
