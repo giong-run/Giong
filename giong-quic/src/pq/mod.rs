@@ -16,6 +16,10 @@
 //! client whose own certificate has an ML-DSA key signs its handshakes
 //! with [`mldsa_sign`].
 //!
+//! ECDSA signatures on P-384, the classical curve a PKI moves to while
+//! 256-bit curves fall out of favour, are checked by [`p384`] in place of
+//! *ring*'s code, which is three times slower for that curve.
+//!
 //! giong-tls and giong-quic each keep an identical copy of the files in
 //! `src/pq`; a change to one goes to both.
 
@@ -73,6 +77,7 @@ pub(crate) mod ct;
 pub(crate) mod mldsa;
 pub(crate) mod mldsa_sign;
 pub(crate) mod mlkem;
+pub(crate) mod p384;
 pub(crate) mod sha3;
 pub(crate) mod x25519;
 
@@ -176,17 +181,23 @@ pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// Environment variables, read once per process, change this:
 /// `GIONG_TLS_KX=classical` leaves the key exchange groups as they are,
-/// *ring*'s X25519 included, for a network path that drops a ClientHello
-/// of two packets (the key share is 1,216 bytes);
+/// *ring*'s X25519 and secp384r1 included, for a network path that drops a
+/// ClientHello of two packets (the key share is 1,216 bytes);
 /// `GIONG_TLS_KX=post-quantum-only` keeps X25519MLKEM768 alone, so a peer
 /// without it is refused ([`Kx`]); `GIONG_TLS_SIG=classical` leaves the
-/// signature algorithms as they are, should a fault be found in this
-/// crate's ML-DSA before an upgrade can be made (an ML-DSA private key is
+/// signature algorithms as they are (*ring*'s, P-384 included), should a
+/// fault be found in this crate's ML-DSA or P-384 before an upgrade can be
+/// made (an ML-DSA private key is
 /// then refused, as *ring* refuses it).
 pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
     match kx() {
         Kx::Hybrid => {
             own_x25519(&mut provider.kx_groups);
+            for group in &mut provider.kx_groups {
+                if group.name() == NamedGroup::secp384r1 {
+                    *group = &SECP384R1;
+                }
+            }
             provider.kx_groups.insert(0, &X25519MLKEM768);
         }
         Kx::Classical => {}
@@ -195,37 +206,49 @@ pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
     if !sig_classical() {
         provider.signature_verification_algorithms =
             with_ml_dsa(provider.signature_verification_algorithms);
-        provider.key_provider = with_ml_dsa_keys(provider.key_provider);
+        provider.key_provider = with_own_keys(provider.key_provider);
     }
     provider
 }
 
-/// `keys` (*ring*'s, which every caller passes), and ML-DSA private keys
-/// before it: built once, from the first passed; others are left as they
+/// `keys` (*ring*'s, which every caller passes), and ML-DSA and P-384
+/// private keys before it: built once, from the first passed; others are left as they
 /// are.
-fn with_ml_dsa_keys(keys: &'static dyn KeyProvider) -> &'static dyn KeyProvider {
-    static WITH: OnceLock<MlDsaKeys> = OnceLock::new();
-    let with = WITH.get_or_init(|| MlDsaKeys { others: keys });
+fn with_own_keys(keys: &'static dyn KeyProvider) -> &'static dyn KeyProvider {
+    static WITH: OnceLock<OwnKeys> = OnceLock::new();
+    let with = WITH.get_or_init(|| OwnKeys { others: keys });
     if !ptr::addr_eq(with.others, keys) {
         return keys;
     }
     with
 }
 
-/// Loads ML-DSA private keys in PKCS#8 form, and hands every other key to
-/// `others`.
+/// Loads ML-DSA private keys in PKCS#8 form and P-384 ones in PKCS#8 or
+/// SEC 1 form, and hands every other key to `others`.
 #[derive(Debug)]
-struct MlDsaKeys {
+struct OwnKeys {
     others: &'static dyn KeyProvider,
 }
 
-impl KeyProvider for MlDsaKeys {
+impl KeyProvider for OwnKeys {
     fn load_private_key(&self, key: PrivateKeyDer<'static>) -> Result<Arc<dyn SigningKey>, Error> {
-        if let PrivateKeyDer::Pkcs8(der) = &key {
-            if let Some(found) = mldsa_sign::from_pkcs8(der.secret_pkcs8_der()) {
-                let found = found.map_err(|why| Error::General(why.into()))?;
-                return Ok(Arc::new(MlDsaKey::new(found)));
+        let refused = |why: &str| Error::General(why.into());
+        match &key {
+            PrivateKeyDer::Pkcs8(der) => {
+                let der = der.secret_pkcs8_der();
+                if let Some(found) = mldsa_sign::from_pkcs8(der) {
+                    return Ok(Arc::new(MlDsaKey::new(found.map_err(refused)?)));
+                }
+                if let Some(found) = p384::secret::from_pkcs8(der) {
+                    return Ok(Arc::new(P384Key::new(found.map_err(refused)?)));
+                }
             }
+            PrivateKeyDer::Sec1(der) => {
+                if let Some(found) = p384::secret::from_sec1(der.secret_sec1_der()) {
+                    return Ok(Arc::new(P384Key::new(found.map_err(refused)?)));
+                }
+            }
+            _ => {}
         }
         self.others.load_private_key(key)
     }
@@ -329,6 +352,127 @@ impl Signer for MlDsaSigner {
 
     fn scheme(&self) -> SignatureScheme {
         self.scheme
+    }
+}
+
+/// A P-384 private key as rustls signs with one: ECDSA with SHA-384, the
+/// one scheme TLS 1.3 pairs with the curve (TLS 1.2 too).
+struct P384Key {
+    key: Arc<p384::secret::SecretKey>,
+    spki: Vec<u8>,
+}
+
+impl P384Key {
+    fn new(key: p384::secret::SecretKey) -> Self {
+        let spki = rustls::sign::public_key_to_spki(&alg_id::ECDSA_P384, key.public_key()).to_vec();
+        Self {
+            key: Arc::new(key),
+            spki,
+        }
+    }
+}
+
+impl std::fmt::Debug for P384Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P384Key").finish_non_exhaustive()
+    }
+}
+
+impl SigningKey for P384Key {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        offered
+            .contains(&SignatureScheme::ECDSA_NISTP384_SHA384)
+            .then(|| Box::new(P384Signer(self.key.clone())) as Box<dyn Signer>)
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        Some(SubjectPublicKeyInfoDer::from(self.spki.as_slice()))
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::ECDSA
+    }
+}
+
+struct P384Signer(Arc<p384::secret::SecretKey>);
+
+impl std::fmt::Debug for P384Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P384Signer").finish_non_exhaustive()
+    }
+}
+
+impl Signer for P384Signer {
+    /// Hedged: the nonce comes from the key, the message and 32 fresh
+    /// random bytes ([`p384::secret::SecretKey::sign`]).
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let digest = ring::digest::digest(&ring::digest::SHA384, message);
+        // r or s is zero once in 2^380 tries: try again with new bytes.
+        for _ in 0..4 {
+            let mut entropy = random::<32>()?;
+            let signed = self.0.sign(digest.as_ref(), &entropy);
+            wipe(&mut entropy);
+            if let Some((r, s)) = signed {
+                return Ok(p384::secret::encode_signature(&r, &s));
+            }
+        }
+        Err(Error::General("ECDSA P-384 signing failed".into()))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_NISTP384_SHA384
+    }
+}
+
+/// ECDH on secp384r1 with [`p384::secret`], in place of *ring*'s (TLS 1.3
+/// and 1.2).
+#[derive(Debug)]
+pub(crate) struct Secp384r1;
+
+pub(crate) static SECP384R1: Secp384r1 = Secp384r1;
+
+impl SupportedKxGroup for Secp384r1 {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        // 48 random bytes are a key but once in 2^190 (zero, or n or
+        // above): draw again then.
+        for _ in 0..4 {
+            let mut bytes = random::<48>()?;
+            let key = p384::secret::SecretKey::from_bytes(&bytes);
+            wipe(&mut bytes);
+            if let Some(key) = key {
+                let public = key.public_key();
+                return Ok(Box::new(P384Exchange { key, public }));
+            }
+        }
+        Err(Error::FailedToGetRandomBytes)
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::secp384r1
+    }
+}
+
+struct P384Exchange {
+    key: p384::secret::SecretKey,
+    public: [u8; 97],
+}
+
+impl ActiveKeyExchange for P384Exchange {
+    /// The peer's share must be an uncompressed point on the curve (RFC
+    /// 8446, 4.2.8.2), checked before it is used.
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        let mut secret = self.key.agree(peer).ok_or_else(invalid_share)?;
+        let shared = SharedSecret::from(&secret[..]);
+        wipe(&mut secret);
+        Ok(shared)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::secp384r1
     }
 }
 
@@ -476,11 +620,64 @@ static ML_DSA_SCHEMES: [(SignatureScheme, &[Verifier]); 3] = [
     (SignatureScheme::ML_DSA_87, &[&ML_DSA_87]),
 ];
 
+/// ECDSA on P-384 with one hash, as rustls and webpki see a signature
+/// algorithm ([`p384`]).
+#[derive(Debug)]
+pub(crate) struct EcdsaP384 {
+    hash: &'static ring::digest::Algorithm,
+    id: AlgorithmIdentifier,
+}
+
+impl SignatureVerificationAlgorithm for EcdsaP384 {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        let digest = ring::digest::digest(self.hash, message);
+        match p384::verify(public_key, digest.as_ref(), signature) {
+            true => Ok(()),
+            false => Err(InvalidSignature),
+        }
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::ECDSA_P384
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        self.id
+    }
+}
+
+pub(crate) static ECDSA_P384_SHA384: EcdsaP384 = EcdsaP384 {
+    hash: &ring::digest::SHA384,
+    id: alg_id::ECDSA_SHA384,
+};
+pub(crate) static ECDSA_P384_SHA256: EcdsaP384 = EcdsaP384 {
+    hash: &ring::digest::SHA256,
+    id: alg_id::ECDSA_SHA256,
+};
+
+/// [`p384`]'s verifier for the one `algorithm` is, if it is ECDSA on P-384
+/// with SHA-384 or SHA-256; else `algorithm`.
+fn own_p384(algorithm: Verifier) -> Verifier {
+    if algorithm.public_key_alg_id() != alg_id::ECDSA_P384 {
+        return algorithm;
+    }
+    match algorithm.signature_alg_id() {
+        id if id == alg_id::ECDSA_SHA384 => &ECDSA_P384_SHA384,
+        id if id == alg_id::ECDSA_SHA256 => &ECDSA_P384_SHA256,
+        _ => algorithm,
+    }
+}
+
 /// `algorithms` and ML-DSA after them, as aws-lc-rs' provider lists them:
 /// a client offers the ML-DSA schemes last, and the certificate decides
-/// which is used. The lists are built once, from the first algorithms
-/// passed (*ring*'s, which every caller passes); others are left as they
-/// are.
+/// which is used. ECDSA on P-384 is [`p384`]'s in both lists. The lists
+/// are built once, from the first algorithms passed (*ring*'s, which every
+/// caller passes); others are left as they are.
 fn with_ml_dsa(algorithms: WebPkiSupportedAlgorithms) -> WebPkiSupportedAlgorithms {
     struct Lists {
         from: &'static [Verifier],
@@ -489,9 +686,16 @@ fn with_ml_dsa(algorithms: WebPkiSupportedAlgorithms) -> WebPkiSupportedAlgorith
     }
     static LISTS: OnceLock<Lists> = OnceLock::new();
     let lists = LISTS.get_or_init(|| {
-        let mut all = algorithms.all.to_vec();
+        let mut all: Vec<Verifier> = algorithms.all.iter().map(|a| own_p384(*a)).collect();
         all.extend([&ML_DSA_44 as Verifier, &ML_DSA_65, &ML_DSA_87]);
-        let mut mapping = algorithms.mapping.to_vec();
+        let mut mapping: Vec<(SignatureScheme, &'static [Verifier])> = algorithms
+            .mapping
+            .iter()
+            .map(|(scheme, list)| {
+                let own: Vec<Verifier> = list.iter().map(|a| own_p384(*a)).collect();
+                (*scheme, &*Box::leak(own.into_boxed_slice()))
+            })
+            .collect();
         mapping.extend(ML_DSA_SCHEMES);
         Lists {
             from: algorithms.all,
@@ -869,6 +1073,59 @@ pub mod x25519_fuzz {
     /// Runs `f` with the code for any processor, whatever this one has.
     pub fn portable<R>(f: impl FnOnce() -> R) -> R {
         super::portable(f)
+    }
+}
+
+/// What the fuzz target `p384_reference` compares with *ring*: ECDSA
+/// verification on P-384 of a digest.
+// As with `check_key_shares`, giong-quic's copy is not used.
+#[cfg(fuzzing)]
+#[allow(dead_code)]
+pub mod p384_verify {
+    /// Whether `signature` (DER) signs the message whose hash is `digest`
+    /// under `public_key` (an uncompressed point).
+    pub fn verify(public_key: &[u8], digest: &[u8], signature: &[u8]) -> bool {
+        super::p384::verify(public_key, digest, signature)
+    }
+
+    /// Runs `f` with the code for any processor, whatever this one has.
+    pub fn portable<R>(f: impl FnOnce() -> R) -> R {
+        super::portable(f)
+    }
+}
+
+/// What the fuzz target `p384_private_key` reads: P-384 private keys in
+/// PKCS#8 and SEC 1, and what a loaded key signs.
+// As with `check_key_shares`, giong-quic's copy is not used.
+#[cfg(fuzzing)]
+#[allow(dead_code)]
+pub mod p384_signing {
+    use super::p384::secret;
+
+    /// A loaded key.
+    pub struct Key(secret::SecretKey);
+
+    impl Key {
+        /// Its public key, 0x04 || x || y.
+        pub fn public_key(&self) -> [u8; 97] {
+            self.0.public_key()
+        }
+
+        /// A DER signature of the message whose hash is `digest`.
+        pub fn sign(&self, digest: &[u8], entropy: &[u8; 32]) -> Option<Vec<u8>> {
+            let (r, s) = self.0.sign(digest, entropy)?;
+            Some(secret::encode_signature(&r, &s))
+        }
+    }
+
+    /// As the key provider reads a PKCS#8 key: `None` if not P-384.
+    pub fn from_pkcs8(der: &[u8]) -> Option<Result<Key, &'static str>> {
+        secret::from_pkcs8(der).map(|r| r.map(Key))
+    }
+
+    /// As the key provider reads a SEC 1 key: `None` if not P-384.
+    pub fn from_sec1(der: &[u8]) -> Option<Result<Key, &'static str>> {
+        secret::from_sec1(der).map(|r| r.map(Key))
     }
 }
 

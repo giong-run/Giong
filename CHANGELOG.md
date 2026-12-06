@@ -571,7 +571,7 @@ are added; no API is removed or changed.
 - **giong-tls**, **giong-quic**: the post-quantum half of X25519MLKEM768 (giong's own
   ML-KEM-768 and SHA-3) is checked for constant time on every change, as the compiler
   builds it with the release profile: run under Valgrind's memcheck with its secrets
-  marked undefined, it takes no branch, conditional move or memory address from a secret,
+  marked undefined, it takes no branch or memory address from a secret,
   and contains no division instruction (`scripts/ct.sh`). Key generation, encapsulation,
   decapsulation of valid and changed ciphertexts, and SHA-3/SHAKE pass; planted leaks (a
   branch in the decapsulation's final selection, a division in compression) are caught.
@@ -590,7 +590,7 @@ are added; no API is removed or changed.
   (`giong-http/tests/attacks`, `docs/ATTACKS.md`).
 - **giong-tls**, **giong-quic**: the constant-time check (`scripts/ct.sh`) now also runs
   ML-DSA key generation, loading an expanded key and signing with the key and the random
-  bytes marked secret: no branch, conditional move, memory address or division depends on
+  bytes marked secret: no branch, memory address or division depends on
   them. A planted leak (the rejection of an attempt decided on a secret) is caught.
 - **giong-mysql**: a server's RSA public key whose PEM end line overlapped its begin line
   (`-----BEGIN X-----END X-----`) made the client panic while reading it. The key is asked of the

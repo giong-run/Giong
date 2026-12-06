@@ -1,0 +1,5 @@
+verifier	us_median	us_fastest	instructions
+giong	176.3	171.3	3126604
+giong (no ADX)	188.7	183.4	3071154
+ring	480.6	466.9	10461018
+aws-lc-rs	163.4	157.9	2493988

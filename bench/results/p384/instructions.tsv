@@ -1,0 +1,6 @@
+chain	client	client_instructions
+p384	giong	13239845
+p384	ring	42695420
+p384	aws-lc-rs	10868609
+p256	ring	3829390
+p256	aws-lc-rs	3765097
