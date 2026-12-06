@@ -1,0 +1,15 @@
+# run 1
+case	serde_json_ns	giong_json_ns	speedup
+write /json	21.2	14.8	1.43
+write /users (100)	6364.1	3688.3	1.73
+read NewUser	218.0	161.8	1.35
+# run 2
+case	serde_json_ns	giong_json_ns	speedup
+write /json	20.2	14.5	1.40
+write /users (100)	6310.9	3656.3	1.73
+read NewUser	224.1	160.9	1.39
+# run 3
+case	serde_json_ns	giong_json_ns	speedup
+write /json	21.3	14.8	1.44
+write /users (100)	6401.9	3723.4	1.72
+read NewUser	224.6	165.7	1.36

@@ -52,15 +52,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "giong-json"
+version = "1.6.9"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "giong-web"
 version = "1.6.9"
 dependencies = [
  "giong",
  "giong-http",
+ "giong-json",
  "libdeflater",
  "miniz_oxide",
  "serde",
- "serde_json",
 ]
 
 [[package]]

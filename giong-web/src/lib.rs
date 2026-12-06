@@ -91,7 +91,7 @@
 //! ## Features
 //!
 //! * `serde`: [`Req::json`], [`Req::query`] and [`json`], through serde and
-//!   serde_json.
+//!   giong-json.
 //! * `tls`: [`Server::serve_tls`], for HTTPS.
 //! * `tracing`: the `Trace` middleware, a [`tracing`](https://docs.rs/tracing)
 //!   span per request.

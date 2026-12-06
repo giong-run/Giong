@@ -1,0 +1,19 @@
+# giong-web's JSON path before and after giong-json: the bodies of
+# bench/giong-web's handlers written, and a request body read, with
+# serde_json (default features, as giong-web used it) and giong-json.
+[package]
+name = "web-json-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+giong-json = { path = "../../giong-json", features = ["serde"] }
+serde_json = "1.0.100"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

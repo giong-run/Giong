@@ -663,10 +663,10 @@ version = "1.6.9"
 dependencies = [
  "giong",
  "giong-http",
+ "giong-json",
  "libdeflater",
  "miniz_oxide",
  "serde",
- "serde_json",
  "tracing",
 ]
 

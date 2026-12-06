@@ -109,6 +109,7 @@ version = "1.6.9"
 dependencies = [
  "giong",
  "libc",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

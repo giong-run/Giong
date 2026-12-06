@@ -13,8 +13,9 @@ keywords = ["web", "router", "http", "io-uring", "thread-per-core"]
 categories = ["web-programming::http-server", "network-programming", "asynchronous"]
 
 [features]
-# `Req::json`, `Req::query` and `giong_web::json`, through serde and serde_json.
-serde = ["dep:serde", "dep:serde_json"]
+# `Req::json`, `Req::query` and `giong_web::json`, through serde and
+# giong-json (Gióng's own JSON reader and writer).
+serde = ["dep:serde", "dep:giong-json"]
 # HTTPS: `Server::serve_tls`, re-exported from giong-http.
 tls = ["giong-http/tls"]
 # `middleware::Trace`: a `tracing` span per request.
@@ -43,14 +44,15 @@ miniz_oxide = "0.9"
 # The `fast-gzip` feature: libdeflate, built from source by libdeflate-sys.
 libdeflater = { version = "1.26.1", default-features = false, optional = true }
 serde = { version = "1.0.200", optional = true }
-serde_json = { version = "1.0.100", optional = true }
+giong-json = { path = "../giong-json", version = "1.6.9", features = ["serde"], optional = true }
 tracing = { version = "0.1.40", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 giong-http = { path = "../giong-http", version = "1.6.9", features = ["client"] }
 miniz_oxide = "0.9"
 serde = { version = "1.0.200", features = ["derive"] }
-serde_json = "1.0.100"
+# Reads the log lines, route tables and recordings in the tests.
+giong-json = { path = "../giong-json", version = "1.6.9", features = ["serde"] }
 
 [[test]]
 name = "websocket"
