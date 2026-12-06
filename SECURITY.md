@@ -117,9 +117,9 @@ does giong promise, so that breaking that promise is a vulnerability?
   memory, and bugs in the kernel itself (giong works around the ones it knows,
   `KernelWorkaround`; report the kernel bug upstream).
 - **Cryptographic primitives and their side channels**, which belong to rustls, ring and
-  aws-lc-rs: report those upstream (we will help). The exception is the ML-KEM-768 and
-  SHA-3 of giong-tls and giong-quic (`src/pq`, the post-quantum half of X25519MLKEM768),
-  which are giong's own and in scope, timing side channels included.
+  aws-lc-rs: report those upstream (we will help). The exception is the cryptography in
+  `src/pq` of giong-tls and giong-quic (ML-KEM-768, SHA-3, ML-DSA and X25519), which is
+  giong's own and in scope, timing side channels included.
 - **`unsafe` functions used against their documented contract**, items marked
   `#[doc(hidden)]`, code built only with `--cfg fuzzing`, and features named `unstable-*`
   used outside what they document.

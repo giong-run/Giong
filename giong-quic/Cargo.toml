@@ -66,4 +66,4 @@ name = "post_quantum_only"
 required-features = ["unstable-rustls"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(giong_pq_portable)', 'cfg(giong_avx512)', 'cfg(giong_tsan)', 'cfg(giong_asan)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(giong_pq_portable)', 'cfg(giong_avx512)', 'cfg(giong_bench_adx)', 'cfg(giong_tsan)', 'cfg(giong_asan)'] }

@@ -1,0 +1,11 @@
+stack	key exchange	handshake	instructions per connection
+giong	X25519MLKEM768	full	3749609
+giong	X25519MLKEM768	resumed	2172591
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	3855668
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	2204153
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	4340211
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	2890131
+tokio-rustls (ring)	X25519	full	3885332
+tokio-rustls (ring)	X25519	resumed	2290089
+giong before	X25519MLKEM768 (ring's X25519)	full	4473181
+giong before	X25519MLKEM768 (ring's X25519)	resumed	2897183

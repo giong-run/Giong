@@ -1,7 +1,8 @@
 //! X25519MLKEM768 (RFC 10024): the key exchange of TLS 1.3 that stays
 //! secret from an attacker with a quantum computer, as long as either
-//! X25519 or ML-KEM-768 holds. X25519 is *ring*'s; ML-KEM-768 is
-//! [`mlkem`], since *ring* has none.
+//! X25519 or ML-KEM-768 holds. Both halves are this module's: X25519 is
+//! [`x25519`], which also stands in for *ring*'s plain X25519 group
+//! ([`X25519_GROUP`]), and ML-KEM-768 is [`mlkem`], since *ring* has none.
 //!
 //! A connection recorded today and decrypted once such a computer exists
 //! is protected by its key exchange alone, so this group is offered first.
@@ -22,7 +23,6 @@ use std::ptr;
 use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, PublicKey, UnparsedPublicKey, X25519};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::crypto::{
@@ -74,6 +74,7 @@ pub(crate) mod mldsa;
 pub(crate) mod mldsa_sign;
 pub(crate) mod mlkem;
 pub(crate) mod sha3;
+pub(crate) mod x25519;
 
 /// The bytes of an X25519 public key, and of its shared secret.
 const X25519_LEN: usize = 32;
@@ -89,9 +90,11 @@ pub(crate) const SERVER_SHARE: usize = mlkem::CIPHERTEXT + X25519_LEN;
 /// plain integers.
 pub(crate) trait Plain: Copy {}
 impl Plain for u8 {}
+impl Plain for i8 {}
 impl Plain for i16 {}
 impl Plain for i32 {}
 impl Plain for u64 {}
+impl Plain for i64 {}
 
 /// Overwrites a secret with zeros. The writes are volatile and followed by
 /// a compiler fence, so the compiler cannot drop them as dead stores to
@@ -168,17 +171,24 @@ pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
 /// server, and signs with an ML-DSA private key (PKCS#8, RFC 9881) of its
 /// own.
 ///
+/// The X25519 group is this module's too ([`X25519_GROUP`]), in the place
+/// of *ring*'s.
+///
 /// Environment variables, read once per process, change this:
 /// `GIONG_TLS_KX=classical` leaves the key exchange groups as they are,
-/// for a network path that drops a ClientHello of two packets (the key
-/// share is 1,216 bytes); `GIONG_TLS_KX=post-quantum-only` keeps
-/// X25519MLKEM768 alone, so a peer without it is refused ([`Kx`]);
-/// `GIONG_TLS_SIG=classical` leaves the signature algorithms as they are,
-/// should a fault be found in this crate's ML-DSA before an upgrade can be
-/// made (an ML-DSA private key is then refused, as *ring* refuses it).
+/// *ring*'s X25519 included, for a network path that drops a ClientHello
+/// of two packets (the key share is 1,216 bytes);
+/// `GIONG_TLS_KX=post-quantum-only` keeps X25519MLKEM768 alone, so a peer
+/// without it is refused ([`Kx`]); `GIONG_TLS_SIG=classical` leaves the
+/// signature algorithms as they are, should a fault be found in this
+/// crate's ML-DSA before an upgrade can be made (an ML-DSA private key is
+/// then refused, as *ring* refuses it).
 pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
     match kx() {
-        Kx::Hybrid => provider.kx_groups.insert(0, &X25519MLKEM768),
+        Kx::Hybrid => {
+            own_x25519(&mut provider.kx_groups);
+            provider.kx_groups.insert(0, &X25519MLKEM768);
+        }
         Kx::Classical => {}
         Kx::PostQuantumOnly => provider.kx_groups = vec![&X25519MLKEM768],
     }
@@ -498,7 +508,16 @@ fn with_ml_dsa(algorithms: WebPkiSupportedAlgorithms) -> WebPkiSupportedAlgorith
     }
 }
 
-/// X25519MLKEM768 on *ring*'s X25519 and this crate's ML-KEM-768.
+/// `groups` with this module's X25519 in the place of any other.
+fn own_x25519(groups: &mut [&'static dyn SupportedKxGroup]) {
+    for group in groups {
+        if group.name() == NamedGroup::X25519 {
+            *group = &X25519_GROUP;
+        }
+    }
+}
+
+/// X25519MLKEM768 on this crate's X25519 and ML-KEM-768.
 #[derive(Debug)]
 pub(crate) struct Hybrid;
 
@@ -512,24 +531,34 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
-fn x25519_key() -> Result<(EphemeralPrivateKey, PublicKey), Error> {
-    let key = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
-        .map_err(|_| Error::FailedToGetRandomBytes)?;
-    let public = key
-        .compute_public_key()
-        .map_err(|_| Error::FailedToGetRandomBytes)?;
+/// An X25519 private key, used once: zeroed when dropped.
+struct X25519Key([u8; X25519_LEN]);
+
+impl Drop for X25519Key {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// A fresh X25519 key pair: the private key and its public key.
+fn x25519_key() -> Result<(X25519Key, [u8; X25519_LEN]), Error> {
+    let key = X25519Key(random()?);
+    let public = x25519::public_key(&key.0);
     Ok((key, public))
 }
 
-/// The X25519 secret shared with `peer`; refused when it is all zeros (a
-/// point of small order), as RFC 7748 asks.
-fn x25519_agree(key: EphemeralPrivateKey, peer: &[u8]) -> Result<[u8; X25519_LEN], Error> {
-    agree_ephemeral(key, &UnparsedPublicKey::new(&X25519, peer), |secret| {
-        <[u8; X25519_LEN]>::try_from(secret).ok()
-    })
-    .ok()
-    .flatten()
-    .ok_or_else(invalid_share)
+/// A server's side of an X25519 exchange in one step: a fresh public key
+/// and the secret shared with `peer`, refused as [`x25519_agree`] says.
+fn x25519_server(peer: &[u8]) -> Result<([u8; X25519_LEN], [u8; X25519_LEN]), Error> {
+    let key = X25519Key(random()?);
+    x25519::public_key_and_agree(&key.0, peer).ok_or_else(invalid_share)
+}
+
+/// The X25519 secret shared with `peer`; refused when `peer` is not 32
+/// bytes or the secret is all zeros (a point of small order), as RFC 7748
+/// allows and TLS 1.3 asks (RFC 8446, section 7.4.2).
+fn x25519_agree(key: X25519Key, peer: &[u8]) -> Result<[u8; X25519_LEN], Error> {
+    x25519::agree(&key.0, peer).ok_or_else(invalid_share)
 }
 
 fn invalid_share() -> Error {
@@ -555,7 +584,7 @@ impl SupportedKxGroup for Hybrid {
         let mlkem = mlkem::DecapsKey::generate(random()?);
         let mut share = [0u8; CLIENT_SHARE];
         share[..mlkem::ENCAPS_KEY].copy_from_slice(mlkem.encaps_key());
-        share[mlkem::ENCAPS_KEY..].copy_from_slice(x25519_public.as_ref());
+        share[mlkem::ENCAPS_KEY..].copy_from_slice(&x25519_public);
         Ok(Box::new(Active {
             x25519,
             mlkem,
@@ -572,11 +601,10 @@ impl SupportedKxGroup for Hybrid {
         let (encaps_key, peer_x25519) = peer.split_at(mlkem::ENCAPS_KEY);
         let (ciphertext, mlkem_secret) =
             mlkem::encapsulate(encaps_key, random()?).ok_or_else(invalid_share)?;
-        let (x25519, x25519_public) = x25519_key()?;
-        let x25519_secret = x25519_agree(x25519, peer_x25519)?;
+        let (x25519_public, x25519_secret) = x25519_server(peer_x25519)?;
         let mut share = Vec::with_capacity(SERVER_SHARE);
         share.extend_from_slice(&ciphertext);
-        share.extend_from_slice(x25519_public.as_ref());
+        share.extend_from_slice(&x25519_public);
         Ok(CompletedKeyExchange {
             group: self.name(),
             pub_key: share,
@@ -597,7 +625,7 @@ impl SupportedKxGroup for Hybrid {
 /// A client's half-done exchange: both private keys, until the server
 /// answers.
 struct Active {
-    x25519: EphemeralPrivateKey,
+    x25519: X25519Key,
     mlkem: Box<mlkem::DecapsKey>,
     share: [u8; CLIENT_SHARE],
 }
@@ -633,6 +661,59 @@ impl ActiveKeyExchange for Active {
 
     fn group(&self) -> NamedGroup {
         NamedGroup::X25519MLKEM768
+    }
+}
+
+/// Plain X25519 (RFC 8446 and RFC 8422), on this crate's X25519, for TLS
+/// 1.3 and 1.2: what *ring*'s group does, with the same refusals.
+#[derive(Debug)]
+pub(crate) struct OwnX25519;
+
+pub(crate) static X25519_GROUP: OwnX25519 = OwnX25519;
+
+impl SupportedKxGroup for OwnX25519 {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        let (key, public) = x25519_key()?;
+        Ok(Box::new(ActiveX25519 { key, public }))
+    }
+
+    /// The server's side, in one step.
+    fn start_and_complete(&self, peer: &[u8]) -> Result<CompletedKeyExchange, Error> {
+        let (public, mut secret) = x25519_server(peer)?;
+        let shared = SharedSecret::from(&secret[..]);
+        wipe(&mut secret);
+        Ok(CompletedKeyExchange {
+            group: self.name(),
+            pub_key: public.to_vec(),
+            secret: shared,
+        })
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::X25519
+    }
+}
+
+/// One side's X25519 key pair, until the peer's public key comes.
+struct ActiveX25519 {
+    key: X25519Key,
+    public: [u8; X25519_LEN],
+}
+
+impl ActiveKeyExchange for ActiveX25519 {
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        let mut secret = x25519_agree(self.key, peer)?;
+        let shared = SharedSecret::from(&secret[..]);
+        wipe(&mut secret);
+        Ok(shared)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::X25519
     }
 }
 
@@ -760,6 +841,34 @@ pub mod mlkem768 {
     /// `m`; `None` when the key is not one (the length and modulus checks).
     pub fn encapsulate(encaps_key: &[u8], m: [u8; 32]) -> Option<([u8; 1088], [u8; 32])> {
         mlkem::encapsulate(encaps_key, m)
+    }
+}
+
+/// For the fuzz target that compares this X25519 with *ring*'s: the
+/// public key of a secret and the secret two keys share.
+// As with `check_key_shares`, giong-quic's copy is not used.
+#[cfg(fuzzing)]
+#[allow(dead_code)]
+pub mod x25519_fuzz {
+    /// X25519(secret, 9).
+    pub fn public_key(secret: &[u8; 32]) -> [u8; 32] {
+        super::x25519::public_key(secret)
+    }
+
+    /// X25519(secret, peer); `None` for a peer key that is not 32 bytes
+    /// or a shared secret of zeros.
+    pub fn agree(secret: &[u8; 32], peer: &[u8]) -> Option<[u8; 32]> {
+        super::x25519::agree(secret, peer)
+    }
+
+    /// Both, with one inversion: what a server runs.
+    pub fn public_key_and_agree(secret: &[u8; 32], peer: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+        super::x25519::public_key_and_agree(secret, peer)
+    }
+
+    /// Runs `f` with the code for any processor, whatever this one has.
+    pub fn portable<R>(f: impl FnOnce() -> R) -> R {
+        super::portable(f)
     }
 }
 
@@ -913,7 +1022,7 @@ mod tests {
         let (_, share) = client.hybrid_component().unwrap();
         let (key, public) = x25519_key().unwrap();
         let server = x25519_agree(key, share).unwrap();
-        let secret = client.complete_hybrid_component(public.as_ref()).unwrap();
+        let secret = client.complete_hybrid_component(&public).unwrap();
         assert_eq!(secret.secret_bytes(), server);
     }
 
