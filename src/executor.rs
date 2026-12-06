@@ -809,6 +809,7 @@ impl Worker {
     fn retire(&self, task: Task) {
         let Task { state, fut } = task;
         drop_quietly(fut);
+        self.note_done();
         // TaskWaker states are never downgraded to `Weak`, so one strong
         // reference means ours is the only one. The fence pairs with the
         // release decrement of the last other owner's drop: whatever it did
