@@ -1,0 +1,53 @@
+perf record -e cpu-clock -a -C 0,1,2 -g -- sleep 3 (the server's three cores) while bench-postgres-copy / bun.js ran 'query point' with 64 tasks on core 3.
+Share of all samples on cores 0-2: the postgres processes, and _raw_spin_unlock_irqrestore inside them
+(all of it under send() -> tcp_v4_rcv -> sock_def_readable, the wake-up of the reader; see callchain below).
+giong-before  36.00% postgres    wake-up:14.26%
+bun           37.19% postgres    wake-up:2.14%
+giong-after   42.87% postgres    wake-up:0.78%
+
+Call chain of the wake-up, giong before:
+    14.26%  [k] _raw_spin_unlock_irqrestore
+            |          
+             --14.26%--_start
+                       __libc_start_main@@GLIBC_2.34
+                       __libc_start_call_main
+                       main
+                       PostmasterMain
+                       (postgres)
+                       PostgresMain
+                       (postgres)
+                       (postgres)
+                       __send
+                       entry_SYSCALL_64_after_hwframe
+                       do_syscall_64
+                       __x64_sys_sendto
+                       __sys_sendto
+                       tcp_sendmsg
+                       |          
+                        --14.24%--tcp_sendmsg_locked
+                                  __tcp_push_pending_frames
+                                  tcp_write_xmit
+                                  |          
+                                   --14.24%--__tcp_transmit_skb
+                                             __ip_queue_xmit
+                                             ip_output
+                                             ip_finish_output2
+                                             __dev_queue_xmit
+                                             |          
+                                              --14.20%--__local_bh_enable_ip
+                                                        do_softirq.part.0
+                                                        handle_softirqs
+                                                        net_rx_action
+                                                        __napi_poll
+                                                        process_backlog
+                                                        __netif_receive_skb_one_core
+                                                        ip_local_deliver_finish
+                                                        ip_protocol_deliver_rcu
+                                                        tcp_v4_rcv
+                                                        tcp_v4_do_rcv
+                                                        |          
+                                                         --14.20%--tcp_rcv_established
+                                                                   |          
+                                                                    --14.18%--sock_def_readable
+                                                                              _raw_spin_unlock_irqrestore
+

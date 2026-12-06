@@ -1,0 +1,13 @@
+client,workload,mode,round,ops,p50,p99,cpu,srv
+giong,point,pool,1,404625,117,631,99,282
+giong,point,client,1,155093,398,715,99,97
+giong,list,pool,1,107659,436,4504,99,286
+giong,list,client,1,23498,2724,2834,41,97
+giong,point,pool,2,390338,121,1025,100,287
+giong,point,client,2,162134,393,453,100,97
+giong,list,pool,2,107657,438,4511,100,286
+giong,list,client,2,23683,2673,3876,38,97
+giong,point,pool,3,424657,110,447,100,285
+giong,point,client,3,168042,375,469,100,99
+giong,list,pool,3,107208,430,4496,99,280
+giong,list,client,3,24801,2590,2768,38,98

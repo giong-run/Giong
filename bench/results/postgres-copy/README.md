@@ -50,11 +50,12 @@ CPU time from `getrusage` / `process.cpuUsage`):
 | 100-row `SELECT` | 20.0 us | 61.3 us | 0.33 |
 | one-row `INSERT` | 8.4 us | 14.0 us | 0.60 |
 
-A loss to report: on this one shared connection, Bun ran the point `SELECT`s at 104k/s
-(68k-111k) against giong-postgres's 50k/s (48k-53k), with the server spending about half as
-much CPU per statement for Bun (1.8 s against 4.0 s for 200,000). Both send one `Sync` per
-statement (checked with strace); Bun's writes carry more statements each, so the server
-answers more of them per wake-up. Unpinned, outside the script, the order flipped (giong
-123k/s, Bun 56k/s for 20,000), so it depends on how the client's and server's scheduling line
-up; it is the single-connection case the README already reports as giong-postgres's weak
-spot, and a pool is the recommended setup. It is left for a separate investigation.
+A loss reported here, since closed: on this one shared connection, Bun ran the point
+`SELECT`s at 104k/s (68k-111k) against giong-postgres's 50k/s (48k-53k), with the server
+spending about half as much CPU per statement for Bun (1.8 s against 4.0 s for 200,000). Both
+send one `Sync` per statement (checked with strace). The cause was the server waking
+giong-postgres's reader once per reply; with the reader now letting replies gather while
+statements are in flight, the same test gives giong-postgres 173.0k/s against Bun's 128.7k/s,
+at less server CPU than Bun (1.20 s against 1.44 s): see
+[`bench/results/postgres-gather/`](../postgres-gather/README.md). The table above is of the
+build before that change.
