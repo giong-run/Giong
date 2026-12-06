@@ -293,8 +293,9 @@
 # (changelog.d/faster-oneshot-and-polls.md, bench/results/core/vm-2026-12-06/),
 # measured on main 748c635 and on the change, 3 rounds on a 4-vCPU cloud VM:
 # oneshot -130.0 (-46.7%); spawn, channel, tcp-echo and udp-echo +3.0 (a
-# reference count read before each poll) on both drivers, on top of the rows
-# above. Every other row within 0.1%.
+# reference count read before each poll) on both drivers, on top of what main
+# measures (io_uring udp-echo, not in the note above: 3745.4 on main). Every
+# other row within 0.1%.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1014.4,1
 io_uring,spawn,allocations,0.000,1
