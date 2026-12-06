@@ -429,6 +429,9 @@ pub(crate) struct BufPool {
     spare: RefCell<Vec<u16>>,
     /// Tasks waiting for a buffer to come back.
     waiters: RefCell<Vec<Waker>>,
+    /// The packed ring gets no buffers (see
+    /// [`starve_packed`](Self::starve_packed)).
+    packed_starved: Cell<bool>,
 }
 
 /// Buffers an io_uring worker keeps in each ring at first, by [`RingId`].
@@ -502,6 +505,7 @@ impl BufPool {
             // Buffer 0 on top: the lowest addresses are used first.
             spare: RefCell::new((0..count).rev().collect()),
             waiters: RefCell::new(Vec::new()),
+            packed_starved: Cell::new(false),
         }
     }
 
@@ -594,7 +598,7 @@ impl BufPool {
         for id in [RingId::Whole, RingId::Packed] {
             let ring = self.ring(id);
             let target = ring.target.get();
-            if target == 0 {
+            if target == 0 || (id == RingId::Packed && self.packed_starved.get()) {
                 continue;
             }
             let ran_dry = ring.ran_dry.replace(false);
@@ -667,6 +671,25 @@ impl BufPool {
             }
             _ => !self.spare.borrow().is_empty(),
         }
+    }
+
+    /// While `on`, the packed ring is not topped up and the buffers that
+    /// come back from it go to the spare ones. The io_uring driver turns it
+    /// on while readers that stopped reading hold more than half the pool's
+    /// size on the heap (`Uring::check_heap`). A multishot receive of such a
+    /// reader then runs dry and is armed again only when the reader reads,
+    /// instead of filling the ring again for evacuation to copy out; and
+    /// once the heap holds more than the pool, the ring of whole buffers,
+    /// which stream receives then take one buffer at a time from, can have
+    /// the buffers that came back. A receive armed while the ring is empty
+    /// still gets one buffer ([`ensure_published`](Self::ensure_published)).
+    pub(crate) fn starve_packed(&self, on: bool) {
+        self.packed_starved.set(on);
+    }
+
+    /// See [`starve_packed`](Self::starve_packed).
+    pub(crate) fn packed_starved(&self) -> bool {
+        self.packed_starved.get()
     }
 
     /// `true` if every free buffer is in a ring.
@@ -878,7 +901,9 @@ impl BufPool {
             // less than the target; `refill` keeps the quarter of `goal`.
             let out = ring.out.get().saturating_sub(1);
             ring.out.set(out);
-            if ring.published.get() + out < target {
+            if ring.published.get() + out < target
+                && !(home == RingId::Packed && self.packed_starved.get())
+            {
                 self.push(home, bid);
                 self.publish_tail(home);
                 self.wake_waiters();
