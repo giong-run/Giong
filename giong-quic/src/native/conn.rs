@@ -3118,7 +3118,10 @@ impl Connection {
     }
 
     fn next_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
-        if self.challenge.is_some() || !self.off_path_responses.is_empty() {
+        if self.challenge.is_some()
+            || !self.off_path_responses.is_empty()
+            || self.path_response.is_some()
+        {
             if let Some(t) = self.poll_path(now, out) {
                 return Some(t);
             }
@@ -3141,10 +3144,13 @@ impl Connection {
     }
 
     /// A packet of path frames alone in its datagram, when one is owed: a
-    /// PATH_RESPONSE to another address, or the path's PATH_CHALLENGE.
-    /// Both are padded to 1,200 bytes so that they also check the path
-    /// carries that much (RFC 9000, 8.2), as far as the anti-amplification
-    /// limit allows.
+    /// PATH_RESPONSE to another address, the path's PATH_CHALLENGE, or a
+    /// PATH_RESPONSE on the path. All are padded to 1,200 bytes so that
+    /// they also check the path carries that much (RFC 9000, 8.2.1 and
+    /// 8.2.2), as far as the anti-amplification limit allows. A peer that
+    /// gets its response in a smaller datagram may keep the path
+    /// unvalidated: quiche challenges again, and sends only what the
+    /// anti-amplification limit lets it, until the connection idles out.
     #[cold]
     fn poll_path(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         if self.state != State::Established || self.keys[2].is_none() {
@@ -3159,15 +3165,23 @@ impl Connection {
             };
             return self.build_path(now, &mut out[..size], frames, Some(to));
         }
-        let c = self.challenge?;
-        if now < c.next_send {
-            return None;
-        }
         let mut size = MIN_INITIAL.min(out.len());
         if !self.validated {
             let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
             size = size.min(allowed as usize);
         }
+        let Some(c) = self.challenge.filter(|c| now >= c.next_send) else {
+            // The peer's challenge alone.
+            let frames = PathFrames {
+                response: Some(self.path_response?),
+                ..PathFrames::default()
+            };
+            let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
+            self.path_response = None;
+            self.bytes_out += t.len as u64;
+            self.last_sent = now;
+            return Some(t);
+        };
         let frames = PathFrames {
             challenge: Some(c.data),
             response: self.path_response.take(),
@@ -5719,6 +5733,33 @@ mod tests {
                 p.client.bytes_in == before
             }
         );
+    }
+
+    #[test]
+    fn a_path_response_goes_in_a_full_size_datagram() {
+        // RFC 9000, 8.2.2: the datagram with a PATH_RESPONSE is padded to
+        // 1,200 bytes. quiche keeps a path whose response came smaller
+        // unvalidated, and the transfer stalls (interop rebind cases).
+        let mut p = addressed_pair();
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"hello")));
+        let mut buf = vec![0; 65536];
+        let t = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+        // A NAT rebinding: the server sees the client elsewhere and
+        // challenges the new address.
+        let rebound = at("198.51.100.7:61000");
+        p.server
+            .handle_from(p.now, rebound, &mut buf[..t.len], t.ecn);
+        assert_eq!(p.server.remote_addr(), Some(rebound));
+        let c = p.server.poll_transmit_to(p.now, &mut buf).unwrap();
+        assert_eq!(c.to, Some(rebound));
+        p.client
+            .handle_from(p.now, at(SERVER_AT), &mut buf[..c.len], c.ecn);
+        let r = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+        assert!(r.len >= MIN_INITIAL, "PATH_RESPONSE in {} bytes", r.len);
+        p.server
+            .handle_from(p.now, rebound, &mut buf[..r.len], r.ecn);
+        assert!(p.server.path_validated());
     }
 
     #[test]
