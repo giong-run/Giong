@@ -63,8 +63,8 @@ each ready to sign (for giong: its parts in the NTT domain and Â).
 
 `scripts/ct.sh` runs key generation, loading an expanded key and four
 signatures under Valgrind's memcheck with the private key and the random
-bytes marked secret. They take no branch, conditional move or memory
-address from them, and contain no division instruction. What is made
+bytes marked secret. They take no branch or memory address from
+them, and contain no division instruction. What is made
 public, as BoringSSL's ML-DSA does: whether a half-byte of the key's
 sampling is rejected (the key is the same whatever the rejections), the
 challenge c̃, which is part of the signature, and one bit per attempt

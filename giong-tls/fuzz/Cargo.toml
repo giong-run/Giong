@@ -16,7 +16,11 @@ libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["ml
 # The referee of `mldsa_reference` and `mldsa_sign_reference`: a formally
 # verified ML-DSA.
 libcrux-ml-dsa = "0.0.12"
-# The referee of `x25519_reference`.
+# `p384_reference`: RustCrypto's P-384 makes keys and signatures from the
+# input (deterministic, RFC 6979); *ring*, which giong-tls replaced for
+# this curve, is the referee of every answer. *ring* is also the referee of
+# `x25519_reference`.
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 ring = "0.17.14"
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
@@ -53,6 +57,20 @@ bench = false
 [[bin]]
 name = "mldsa_private_key"
 path = "fuzz_targets/mldsa_private_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p384_reference"
+path = "fuzz_targets/p384_reference.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p384_private_key"
+path = "fuzz_targets/p384_private_key.rs"
 test = false
 doc = false
 bench = false

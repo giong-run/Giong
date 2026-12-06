@@ -2548,7 +2548,7 @@ Raised by giong-tls, by `TlsAcceptor::accept` and `TlsConnector::connect`, and b
 - As a server: the client listed no X25519MLKEM768 in its ClientHello, or offered only TLS 1.2, which has no post-quantum key exchange.
 - As a client: the server answered with a `handshake_failure` alert to a ClientHello that offered X25519MLKEM768 alone. A server without it has no group in common with this client; that is the usual reason for the alert, though a server sends it for other refusals too.
 
-`GIONG_TLS_KX` set to a value giong-tls does not know (`post-quantum_only`, `PostQuantumOnly`, a trailing space) is taken as `post-quantum-only`, and the message names that value: a setting meant to refuse classical peers does not let them through for a typing slip. Set it to `post-quantum-only` or `classical`, or leave it unset.
+`GIONG_TLS_KX` set to a value giong-tls does not know (`post-quantum_only`, `PostQuantumOnly`, a trailing space, and also `hybrid`, which is not a value: the hybrid default is the variable unset) is taken as `post-quantum-only`, and the message names that value: a setting meant to refuse classical peers does not let them through for a typing slip. Set it to `post-quantum-only` or `classical`, or leave it unset.
 
 Nothing was sent over the connection. Without the setting the two sides would have agreed on a classical key exchange (X25519 or an ECDH curve), which a recording of the connection can be decrypted from once a quantum computer exists, or once the curve is broken.
 

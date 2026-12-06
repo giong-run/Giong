@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Checks that giong's own cryptography (ML-KEM-768, SHA-3, ML-DSA's key
-# generation, key loading and signing, and X25519, in src/pq of giong-tls
-# and giong-quic), as the compiler built it, never decides on a secret: no
-# branch, conditional move or memory address computed from one, and no
-# division instruction, whose time depends on its operands.
+# generation, key loading and signing, X25519, and P-384's key generation,
+# ECDH and signing, in src/pq of giong-tls and giong-quic), as the compiler
+# built it, never decides on a secret: no branch or memory address computed
+# from one (a conditional move is allowed: it takes the same time either
+# way, and memcheck does not report one), and no division instruction,
+# whose time depends on its operands.
 #
 #   scripts/ct.sh
 #
@@ -15,8 +17,9 @@
 #    Two planted bugs, a branch and a table lookup on a secret, must be seen,
 #    so a run that could not see one fails too.
 # 2. Looks for div/idiv (x86_64) and udiv/sdiv (arm64) in every compiled
-#    function of src/pq's ML-KEM, SHA-3, ML-DSA, X25519 and the ct tests
-#    (into which the rest is inlined), as in KyberSlash (2024). Left out: ML-DSA
+#    function of src/pq's ML-KEM, SHA-3, ML-DSA, X25519, P-384's secret half
+#    and the ct tests (into which the rest is inlined), as in KyberSlash
+#    (2024). Left out: ML-DSA
 #    verification (`mldsa::verify*`), which handles nothing secret and
 #    divides public lengths, and the other modules' unit tests.
 #
@@ -62,8 +65,8 @@ for line in sys.stdin:
     echo "$crate: a constant-time test failed (the reports above say where)" >&2
     status=1
   fi
-  if ! grep -q 'test result: ok. 10 passed' "$log"; then
-    echo "$crate: expected the 10 tests of src/pq/ct.rs to run and pass" >&2
+  if ! grep -q 'test result: ok. 12 passed' "$log"; then
+    echo "$crate: expected the 12 tests of src/pq/ct.rs to run and pass" >&2
     status=1
   fi
   rm -f "$log"
@@ -75,6 +78,7 @@ for line in sys.stdin:
       watched = (index(fn, lib "::pq::mlkem::") || index(fn, lib "::pq::sha3::") \
         || index(fn, lib "::pq::mldsa::") || index(fn, lib "::pq::mldsa_sign::") \
         || index(fn, lib "::pq::x25519::") \
+        || index(fn, lib "::pq::p384::secret::") \
         || (index(fn, lib "::pq::ct::tests::") && !index(fn, "count_a_taken_branch")))
       if (index(fn, lib "::pq::mldsa::verify") \
           || (index(fn, "::tests::") && !index(fn, lib "::pq::ct::tests::")))
