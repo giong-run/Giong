@@ -1511,18 +1511,31 @@ impl Uring {
 
     /// Makes sure the ring a receive of this kind takes buffers from holds
     /// one: the ring of whole buffers for a receive of datagrams or of one
-    /// buffer (`whole`, or any stream receive under heap pressure), else the
-    /// stream ring. `false` if no buffer is free
-    /// for it.
+    /// buffer (`whole`, or a stream receive under heap pressure while that
+    /// ring can have one), else the stream ring. `false` if no buffer is
+    /// free for it.
     pub(crate) fn ensure_recv_buffer(&self, whole: bool) -> bool {
-        // Under heap pressure stream receives take one buffer at a time too
-        // (see `arm_multi`).
-        let ring = if whole || self.heap_pressure {
-            RingId::Whole
-        } else {
-            self.stream_ring()
-        };
-        self.pool.ensure_published(Some(ring))
+        if whole {
+            return self.pool.ensure_published(Some(RingId::Whole));
+        }
+        self.one_buffer_per_arm() || self.pool.ensure_published(Some(self.stream_ring()))
+    }
+
+    /// Under heap pressure ([`check_heap`](Self::check_heap)), whether a
+    /// stream receive takes one buffer of the ring of whole buffers: when
+    /// that ring holds one or can be given one.
+    ///
+    /// When it cannot, every free buffer is in the stream ring, lent to the
+    /// kernel before the pressure began, where only a receive through that
+    /// ring can take it, and no other buffer comes back while the readers
+    /// wait. A stream receive then takes from the stream ring as it would
+    /// without pressure: waiting for the other ring, every reader of the
+    /// worker waited forever with the whole pool free (#761). Its backlog
+    /// stays bounded as always (see `dispatch`), and the buffers it fills
+    /// and frees go back to the spare ones while the stream ring holds more
+    /// than its half, for the ring of whole buffers to take.
+    fn one_buffer_per_arm(&self) -> bool {
+        self.heap_pressure && self.pool.ensure_published(Some(RingId::Whole))
     }
 
     pub(crate) fn arm_multi(&mut self, key: usize, io: MultiIo) {
@@ -1535,7 +1548,7 @@ impl Uring {
                 fd,
                 once: false,
                 tcp,
-            } if self.heap_pressure => MultiIo::Recv {
+            } if self.one_buffer_per_arm() => MultiIo::Recv {
                 fd,
                 once: true,
                 tcp,
