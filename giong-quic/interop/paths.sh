@@ -41,6 +41,8 @@ while read -r pcap; do
     # One line per datagram, the next PATHS_LINES after each change of the
     # client's address as the server sees it: time, direction, the frame
     # types of its packets, the destination connection ID, the path data.
+    # Then every datagram with path data, the datagrams each way in each
+    # second (a stall shows), and the last ten datagrams.
     tshark -r "$pcap" -o "tls.keylog_file:$keys" -Y quic \
         -T fields -E separator='|' -e frame.time_relative -e ip.src -e ipv6.src \
         -e udp.srcport -e ip.dst -e ipv6.dst -e udp.dstport -e quic.frame_type \
@@ -52,8 +54,18 @@ while read -r pcap; do
         # Not read: the first bytes, header and destination ID.
         raw = ($9 == "") ? " head " substr($10, 1, 42) : ""
         path = ($11 != "" ? " challenge " $11 : "") ($12 != "" ? " response " $12 : "")
-        if (left > 0) { print "  " $1 " " dir " frames " $8 " dcid " $9 raw path; left-- }
-    }' | head -n $((lines * 14))
+        line = "  " $1 " " dir " frames " $8 " dcid " $9 raw path
+        if (left > 0) { print line; left-- } else if (path != "") { print line }
+        sec = int($1); count[sec, dir]++; if (sec > end) end = sec
+        tail[NR % 10] = line; n = NR
+    }
+    END {
+        printf "  per second, S>C/C>S:"
+        for (s = 0; s <= end; s++) printf " %d:%d/%d", s, count[s, "S>C"], count[s, "C>S"]
+        print ""
+        print "  last datagrams:"
+        for (i = n - 9; i <= n; i++) if (i > 0) print tail[i % 10]
+    }'
     cids "$pcap" "$keys"
 done
 
