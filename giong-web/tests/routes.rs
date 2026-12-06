@@ -94,19 +94,19 @@ fn the_json_form_lists_every_field() {
         .put("/files/{*path}", ok)
         .stream_bodies(5)
         .build(());
-    let json: serde_json::Value = serde_json::from_str(&app.routes().to_json()).unwrap();
+    let json: giong_json::Value = giong_json::serde::from_str(&app.routes().to_json()).unwrap();
     let list = json["routes"].as_array().unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["method"], "GET");
     assert_eq!(list[0]["pattern"], "/users/{id}");
-    assert_eq!(list[0]["params"], serde_json::json!(["id"]));
+    assert_eq!(list[0]["params"], giong_json::json!(["id"]));
     assert_eq!(list[0]["catch_all"], false);
     assert_eq!(list[0]["stream_limit"], 5);
     assert_eq!(list[0]["middleware"], 0);
     let at = list[0]["added_at"].as_str().unwrap();
     assert!(at.contains("routes.rs:"), "{at}");
     assert_eq!(list[1]["catch_all"], true);
-    assert_eq!(list[1]["params"], serde_json::json!(["path"]));
+    assert_eq!(list[1]["params"], giong_json::json!(["path"]));
 }
 
 #[test]

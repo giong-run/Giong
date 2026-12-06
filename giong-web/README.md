@@ -298,7 +298,7 @@ The list is made once, when the router is built; nothing runs while requests are
 
 ## Performance
 
-Measured with `bench/web.sh`: the same handlers on giong-web and on axum 0.8.9 (Tokio 1.54, hyper 1.12), both with serde_json 1.0, each server on one core and `wrk` on another of a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18), 50 connections. `/json` serializes a one-field struct, `/users` a list of 100 users (8 KB), `/users/{id}` reads a path parameter, `/compute?n=25` a typed query and then computes a Fibonacci number. The middleware rows add request ids, gzip at level 1 from 1 KiB and a 10 s timeout: giong-web's own, and tower-http 0.6.11's for axum; `wrk` asks for gzip. Requests per second, median of 5 interleaved rounds of 5 s, with the range; p99 is the median of the rounds' p99s.
+Measured with `bench/web.sh`: the same handlers on giong-web and on axum 0.8.9 (Tokio 1.54, hyper 1.12), both with serde_json 1.0 (giong-web has used giong-json since; these numbers were not measured again), each server on one core and `wrk` on another of a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18), 50 connections. `/json` serializes a one-field struct, `/users` a list of 100 users (8 KB), `/users/{id}` reads a path parameter, `/compute?n=25` a typed query and then computes a Fibonacci number. The middleware rows add request ids, gzip at level 1 from 1 KiB and a 10 s timeout: giong-web's own, and tower-http 0.6.11's for axum; `wrk` asks for gzip. Requests per second, median of 5 interleaved rounds of 5 s, with the range; p99 is the median of the rounds' p99s.
 
 | | `/json` | p99 | `/users` | p99 | `/users/{id}` | `/compute` | Pipelined `/json` |
 |---|---|---|---|---|---|---|---|
@@ -324,7 +324,7 @@ HTTPS and a database behind the handlers are measured with the [example REST API
 
 | Feature | Adds |
 |---|---|
-| `serde` | `req.json::<T>()`, `req.query::<T>()` and `json(status, &value)`, through serde and serde_json |
+| `serde` | `req.json::<T>()`, `req.query::<T>()` and `json(status, &value)`, through serde and giong-json (strict: a repeated key, nesting past 128 or a float too large is refused) |
 | `tls` | `Server::serve_tls`, through giong-http: HTTP/2 or HTTP/1.1, as ALPN picks |
 | `websocket` | `giong_web::websocket`, giong-http's WebSocket: a route answers with `websocket::upgrade(req.http(), &config, \|ws\| ...)` (see [its section](../giong-http/README.md#websocket)) |
 | `tracing` | `middleware::Trace`, through `tracing` 0.1 |

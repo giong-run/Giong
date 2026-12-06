@@ -27,7 +27,7 @@ async fn upload(req: Req) -> Result<Response, Error> {
 
 #[cfg(feature = "serde")]
 async fn parse(req: Req) -> Result<Response, Error> {
-    let value: serde_json::Value = req.json()?;
+    let value: giong_json::Value = req.json()?;
     Ok(Response::text(value.to_string()))
 }
 

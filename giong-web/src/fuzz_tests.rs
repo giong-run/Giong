@@ -93,8 +93,9 @@ fn every_request_gets_a_well_formed_answer() {
     }
 }
 
-/// Found by the fuzzer: serde_json reads `2e-75` one unit in the last place
-/// off, and what `json()` writes for that reads back as `2e-75`.
+/// Found by the fuzzer when giong-web read bodies with serde_json, which
+/// reads `2e-75` one unit in the last place off. giong-json reads it exactly,
+/// and the echo is checked to read back as the value sent.
 #[cfg(feature = "serde")]
 #[test]
 fn a_number_that_does_not_read_back_the_same_is_echoed_as_read() {

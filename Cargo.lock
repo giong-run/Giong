@@ -665,10 +665,10 @@ dependencies = [
  "giong",
  "giong-flate",
  "giong-http",
+ "giong-json",
  "libdeflater",
  "miniz_oxide",
  "serde",
- "serde_json",
  "tracing",
 ]
 

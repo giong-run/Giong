@@ -29,7 +29,7 @@ impl<S> Req<S> {
     ///
     /// async fn create(req: Req) -> Result<Response, Error> {
     ///     let user: NewUser = req.json()?;
-    ///     json(201, &serde_json::json!({ "name": user.name, "email": user.email }))
+    ///     json(201, &giong_json::json!({ "name": (user.name), "email": (user.email) }))
     /// }
     /// ```
     ///
@@ -44,21 +44,26 @@ impl<S> Req<S> {
     /// logged cause that says to use one of the two, never a `4xx` that
     /// would blame valid JSON.
     ///
-    /// Numbers are read by serde_json with its default settings, which may
-    /// put an `f64` one unit in the last place off the nearest value. An
-    /// application that needs every float exact turns on serde_json's
-    /// `float_roundtrip` feature in its own `Cargo.toml` (it then applies
-    /// here too), at some cost in parsing speed; amounts of money are best
-    /// sent as integers or strings anyway.
+    /// The body is read by giong-json, strictly:
+    ///
+    /// * An object that repeats a key is refused, so that two programs
+    ///   that read the same body cannot see different values (one taking
+    ///   the first copy, the other the last).
+    /// * Arrays and objects may nest 128 deep, no more.
+    /// * A struct is read from an object only, not from an array of its
+    ///   fields in order.
+    /// * Floats are read correctly rounded, and a number too large for an
+    ///   `f64` is refused rather than read as infinity.
     ///
     /// # Errors
     ///
     /// * `415` (`GIONG-E1208`) unless the `Content-Type` is
     ///   `application/json` or another JSON type (`application/*+json`).
-    /// * `400` (`GIONG-E1207`) when the body is not valid JSON, and `422`
-    ///   (`GIONG-E1207`) when it is JSON of the wrong shape: a missing field,
-    ///   a string where a number belongs. The detail quotes serde_json,
-    ///   with the line and column.
+    /// * `400` (`GIONG-E1207`) when the body is not valid JSON, repeats a
+    ///   key or nests too deep, and `422` (`GIONG-E1207`) when it is JSON
+    ///   of the wrong shape: a missing field, a string where a number
+    ///   belongs. The detail quotes giong-json's error, with its own code
+    ///   (`GIONG-E4301` to `GIONG-E4309`) and the line and column.
     /// * `500` (`GIONG-E1210`) when `T` has a `&str` field and the string
     ///   has an escape (see above), or the route reads its body as a
     ///   stream; the logged cause says what to change.
@@ -81,16 +86,16 @@ impl<S> Req<S> {
                 "Req::json on a route that reads its body as a stream \
                  (Router::stream_bodies): the body has not been received",
                 "read the body with Req::body_stream (BodyStream::read_to_end, then \
-                 serde_json::from_slice), or move the route out of the streaming router.",
+                 giong_json::serde::from_slice), or move the route out of the streaming router.",
             )));
         }
-        serde_json::from_slice(self.body()).map_err(|e| {
+        giong_json::serde::from_slice(self.body()).map_err(|e| {
             let shown = e.to_string();
             if cannot_borrow(&shown) {
                 return borrow_bug("Req::json", "a JSON string with an escape", &shown);
             }
-            let status = match e.classify() {
-                serde_json::error::Category::Data => 422,
+            let status = match e.kind() {
+                giong_json::ErrorKind::Mismatch => 422,
                 _ => 400,
             };
             Error::coded(status, Code::WebBadBody, format!("request body: {shown}"))
@@ -230,7 +235,7 @@ fn decoded(s: &str) -> Result<Cow<'_, str>, DeError> {
 impl<'de> de::Deserializer<'de> for Query<'de> {
     type Error = DeError;
 
-    /// A map, `serde_json::Value` and the like: every key is read.
+    /// A map, `giong_json::Value` and the like: every key is read.
     fn deserialize_any<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, DeError> {
         self.seen = Some(HashSet::new());
         visitor.visit_map(self)

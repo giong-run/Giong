@@ -69,6 +69,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "giong-json"
+version = "1.6.9"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "giong-mysql"
 version = "1.6.9"
 dependencies = [
@@ -106,8 +113,8 @@ dependencies = [
  "giong",
  "giong-flate",
  "giong-http",
+ "giong-json",
  "serde",
- "serde_json",
 ]
 
 [[package]]

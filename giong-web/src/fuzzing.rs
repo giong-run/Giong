@@ -65,8 +65,8 @@ pub(crate) mod app {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use giong_json::Value;
     use serde::{Deserialize, Serialize};
-    use serde_json::Value;
 
     use super::run;
     use crate::header::{is_token, is_value, list_contains};
@@ -242,24 +242,23 @@ pub(crate) mod app {
         } else if status == 200 && method == "POST" && path == "/api/echo" {
             assert_eq!(plain, body, "{what}: the echo differs");
         } else if status == 200 && method == "POST" && path == "/api/json" {
-            // The app read the body with serde_json and answered with `json()`,
-            // so the answer is that value as serde_json writes it. The value
-            // read back from the answer is not compared with the one sent:
-            // without serde_json's `float_roundtrip` a number can come back one
-            // unit in the last place away (`2e-75` reads as
-            // 2.0000000000000002e-75, which is written that way and reads back
-            // as 2e-75).
-            let sent: Value = serde_json::from_slice(&body).expect("the app accepted it");
-            let _: Value = serde_json::from_slice(&plain).expect("json() writes JSON");
-            let expected = serde_json::to_vec(&sent).expect("a Value can be written");
+            // The app read the body with giong-json and answered with
+            // `json()`, so the answer is that value as giong-json writes it.
+            // Floats are read correctly rounded and written in the fewest
+            // digits that read back the same, so the value read back from the
+            // answer is the one sent (`2e-75` stays `2e-75`).
+            let sent: Value = giong_json::serde::from_slice(&body).expect("the app accepted it");
+            let back: Value = giong_json::serde::from_slice(&plain).expect("json() writes JSON");
+            let expected = giong_json::serde::to_vec(&sent).expect("a Value can be written");
             assert_eq!(
                 String::from_utf8_lossy(&plain),
                 String::from_utf8_lossy(&expected),
                 "{what}"
             );
+            assert!(back == sent, "{what}: the value read back differs");
         } else if status == 201 {
-            let sent: Item = serde_json::from_slice(&body).expect("the app accepted it");
-            let back: Item = serde_json::from_slice(&plain).expect("json() writes JSON");
+            let sent: Item = giong_json::serde::from_slice(&body).expect("the app accepted it");
+            let back: Item = giong_json::serde::from_slice(&plain).expect("json() writes JSON");
             assert_eq!(
                 (sent.name, sent.n, sent.tags),
                 (back.name, back.n, back.tags),
@@ -270,7 +269,7 @@ pub(crate) mod app {
         // One log line per request, agreeing with the response.
         let lines = LINES.with(|l| std::mem::take(&mut *l.borrow_mut()));
         assert_eq!(lines.len(), 1, "{what}: log lines {lines:?}");
-        let line: Value = serde_json::from_str(&lines[0])
+        let line: Value = giong_json::serde::from_str(&lines[0])
             .unwrap_or_else(|e| panic!("{what}: log line is not JSON ({e}): {}", lines[0]));
         assert_eq!(line["status"], u64::from(status), "{what}: {line}");
         assert_eq!(line["method"], method.as_str(), "{what}: {line}");
@@ -299,7 +298,7 @@ pub(crate) mod app {
             "{what}"
         );
         assert_eq!(resp.get_header("cache-control"), Some("no-store"), "{what}");
-        let problem: Value = serde_json::from_slice(body).unwrap_or_else(|e| {
+        let problem: Value = giong_json::serde::from_slice(body).unwrap_or_else(|e| {
             panic!(
                 "{what}: problem is not JSON ({e}): {:?}",
                 String::from_utf8_lossy(body)

@@ -79,7 +79,7 @@ async fn list(req: Req) -> Result<Response, Error> {
     };
     json(
         200,
-        &serde_json::json!({ "page": q.page.unwrap_or(1), "sort": sort }),
+        &giong_json::json!({ "page": q.page.unwrap_or(1), "sort": sort }),
     )
 }
 
@@ -130,10 +130,33 @@ fn bodies_that_do_not_fit_say_why() {
     assert_eq!(resp.status(), 400);
     let body = text(&resp);
     assert!(body.contains("\"code\":\"GIONG-E1207\""), "{body}");
-    assert!(
-        body.contains("EOF while parsing a value at line 1 column 14"),
-        "{body}"
+    assert!(body.contains("GIONG-E4302"), "{body}");
+    assert!(body.contains("line 1, column 15"), "{body}");
+
+    // Strict reading: a repeated key, nesting past 128, a struct sent as an
+    // array of its fields.
+    let resp = post(
+        &app,
+        Some("application/json"),
+        r#"{"name":"Ada","age":36,"age":1}"#,
     );
+    assert_eq!(resp.status(), 400);
+    let body = text(&resp);
+    assert!(body.contains("\"code\":\"GIONG-E1207\""), "{body}");
+    assert!(body.contains("GIONG-E4306"), "{body}");
+
+    let deep = format!(
+        r#"{{"name":"Ada","age":1,"x":{}{}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let resp = post(&app, Some("application/json"), &deep);
+    assert_eq!(resp.status(), 400);
+    assert!(text(&resp).contains("GIONG-E4305"), "{}", text(&resp));
+
+    let resp = post(&app, Some("application/json"), r#"["Ada",36]"#);
+    assert_eq!(resp.status(), 422);
+    assert!(text(&resp).contains("GIONG-E4309"), "{}", text(&resp));
 
     let resp = post(
         &app,

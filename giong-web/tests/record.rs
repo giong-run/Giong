@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use giong::net::TcpListener;
 use giong_http::client::Client;
+use giong_json::Value;
 use giong_web::middleware::{Record, RequestId, Timeout};
 use giong_web::{App, Body, Error, Req, Response, Router, Server, Sink};
-use serde_json::Value;
 
 fn memory() -> (Sink, Rc<RefCell<Vec<String>>>) {
     let lines = Rc::new(RefCell::new(Vec::new()));
@@ -34,7 +34,7 @@ fn parse(lines: &Rc<RefCell<Vec<String>>>) -> Vec<Value> {
     lines
         .borrow()
         .iter()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .map(|l| giong_json::serde::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
         .collect()
 }
 
@@ -199,13 +199,15 @@ fn secrets_in_queries_and_bodies_are_redacted() {
     send(&app, raw.as_bytes());
     let got = parse(&lines);
     assert_eq!(got[0]["query"], "api_key=[redacted]&page=2&cursor_token=c1");
-    let body: Value = serde_json::from_str(got[0]["request"]["body"].as_str().unwrap()).unwrap();
+    let body: Value =
+        giong_json::serde::from_str(got[0]["request"]["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["user"], "ada");
     assert_eq!(body["password"], "[redacted]");
     assert_eq!(body["card"], "[redacted]");
     // body_len is the length of the body as it was sent.
     assert_eq!(got[0]["request"]["body_len"], json.len());
-    let resp: Value = serde_json::from_str(got[0]["response"]["body"].as_str().unwrap()).unwrap();
+    let resp: Value =
+        giong_json::serde::from_str(got[0]["response"]["body"].as_str().unwrap()).unwrap();
     assert_eq!(resp["access_token"], "[redacted]");
     assert_eq!(resp["expires_in"], 3600);
     assert_eq!(got[1]["request"]["body"], "user=ada&password=[redacted]");

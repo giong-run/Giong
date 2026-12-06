@@ -114,8 +114,9 @@ pub(crate) fn escape_into(out: &mut String, s: &str) {
 /// }
 /// ```
 ///
-/// A value that cannot be serialised (a map with keys that are not strings,
-/// say), or a status outside `200..=599`, is an [`Error::internal`]: the
+/// A value that cannot be written as JSON (a NaN or infinite float, which
+/// serde_json would have written as `null`, or a map whose keys are not
+/// strings or numbers), or a status outside `200..=599`, is an [`Error::internal`]: the
 /// client gets `500`, and the log says what was wrong. The status is meant
 /// to be a literal; for an error status that comes from elsewhere, see
 /// [`Error::from_status`].
@@ -126,12 +127,12 @@ pub(crate) fn escape_into(out: &mut String, s: &str) {
 /// giong-http, does not: it takes a body that is JSON already (bytes or a
 /// string, say from a cache or another service) and only sets the
 /// `Content-Type`, with status `200`. Use this one for values, so that
-/// strings are escaped by serde_json rather than by hand, and
+/// strings are escaped by giong-json rather than by hand, and
 /// `Response::json` only to pass on JSON made elsewhere.
 #[cfg(feature = "serde")]
 pub fn json<T: serde::Serialize + ?Sized>(status: u16, value: &T) -> Result<Response, Error> {
     let response = Response::try_new(status).map_err(Error::internal)?;
-    let body = serde_json::to_vec(value).map_err(Error::internal)?;
+    let body = giong_json::serde::to_vec(value).map_err(Error::internal)?;
     Ok(response
         .header("Content-Type", "application/json")
         .body(body))
