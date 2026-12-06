@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::harness::{giong, grep_files, has_command, new_package, toolchain, TempDir};
 
@@ -145,7 +145,7 @@ fn every_template_writes_a_project_cargo_reads_and_doctor_accepts() {
         if p.join(".mcp.json").exists() {
             let mcp = std::fs::read_to_string(p.join(".mcp.json")).unwrap();
             assert!(
-                serde_json::from_str::<Value>(&mcp).is_ok(),
+                giong_json::parse(&mcp).is_ok(),
                 "giong new {combo:?}: .mcp.json is not JSON"
             );
             assert!(
@@ -263,7 +263,7 @@ fn ai_init_is_idempotent_and_keeps_what_people_wrote() {
     assert!(dir
         .read("CLAUDE.md")
         .contains("Personal note: keep me too."));
-    let mcp: Value = serde_json::from_str(&dir.read(".mcp.json")).expect(".mcp.json is JSON");
+    let mcp: Value = giong_json::parse(&dir.read(".mcp.json")).expect(".mcp.json is JSON");
     assert_eq!(
         mcp["mcpServers"]["other"]["command"], "other-server",
         "another MCP server was dropped: {mcp:#}"
@@ -418,7 +418,7 @@ fn agent_files_name_only_commands_that_exist() {
         }
     }
     let mcp: Value = std::fs::read_to_string(dir.join(".mcp.json"))
-        .map(|t| serde_json::from_str(&t).unwrap())
+        .map(|t| giong_json::parse(&t).unwrap())
         .unwrap_or(Value::Null);
     if let Some(args) = mcp["mcpServers"]["giong"]["args"].as_array() {
         let w = args[0].as_str().unwrap().to_string();

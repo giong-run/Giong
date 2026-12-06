@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::Value;
+use giong_json::Value;
 
 use super::shape;
 
@@ -332,7 +332,7 @@ pub fn match_json(
                     None => {}
                 }
             }
-            for k in a.keys().filter(|k| !e.contains_key(*k)) {
+            for k in a.keys().filter(|k| !e.contains_key(k)) {
                 if diffs.len() < 20 {
                     diffs.push(format!("{at}: an unexpected field {k:?}"));
                 }
@@ -531,7 +531,7 @@ pub fn match_text(template: &str, actual: &str, vars: &mut Vars) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use giong_json::json;
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -607,7 +607,7 @@ mod tests {
     fn differences_are_capped() {
         let exp: Value = (0..100)
             .map(|i| (format!("k{i}"), json!(i)))
-            .collect::<serde_json::Map<_, _>>()
+            .collect::<giong_json::Map>()
             .into();
         let mut d = Vec::new();
         match_json(&exp, &json!({}), "body", &mut Vars::new(), &mut d);

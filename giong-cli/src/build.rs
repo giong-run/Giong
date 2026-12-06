@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::code::Code;
 use crate::project::{cargo, cargo_missing};
@@ -53,7 +53,7 @@ pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Fai
     let mut out = Outcome::default();
     let stdout = child.stdout.take().expect("piped");
     for line in lossy_lines(stdout) {
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = giong_json::parse(&line) else {
             continue;
         };
         absorb(&v, dir, &mut out);
@@ -274,7 +274,7 @@ pub fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use giong_json::json;
 
     #[test]
     fn diagnostics_become_findings_with_edits() {

@@ -31,7 +31,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command as Process, Stdio};
 
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use super::{Command, COMMANDS};
 use crate::args::{Args, Flag, Kind};
@@ -331,7 +331,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
+        let reply = match giong_json::parse(&line) {
             Ok(Value::Array(batch)) => {
                 let replies: Vec<Value> = batch.iter().filter_map(|m| handle(m, writes)).collect();
                 (!replies.is_empty()).then_some(Value::Array(replies))
@@ -437,21 +437,18 @@ pub fn tools(writes: bool) -> Vec<Value> {
                 props.insert(f.name.to_string(), json!({"type": ty, "description": f.help}));
             }
             if c.max_words > 0 {
-                props.insert(
-                    "words".into(),
+                props.insert("words",
                     json!({"type": "array", "items": {"type": "string"}, "maxItems": c.max_words,
                            "description": "the words after the command (see the usage)"}),
                 );
             }
             if c.usage.contains("-- ") {
-                props.insert(
-                    "passthrough".into(),
+                props.insert("passthrough",
                     json!({"type": "array", "items": {"type": "string"},
                            "description": "arguments after --, passed on untouched"}),
                 );
             }
-            props.insert(
-                "dir".into(),
+            props.insert("dir",
                 json!({"type": "string", "description": "the project directory (default: where giong mcp runs)"}),
             );
             let writes_here = writes && !p.writes.is_empty();
@@ -609,7 +606,7 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
         .output()
         .map_err(|e| format!("giong {} could not run: {e}", command.name))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let doc: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+    let doc: Value = giong_json::parse(&text).unwrap_or_else(|_| {
         json!({"command": command.name, "ok": false,
                "error": {"message": crate::build::strip_ansi(String::from_utf8_lossy(&out.stderr).trim())}})
     });
@@ -630,7 +627,7 @@ fn dev_status(dir: Option<PathBuf>) -> Value {
     let root = crate::project::find_manifest_dir(&dir).unwrap_or(dir);
     let doc = match crate::state::read_to_string(&crate::state::dir(&root).join("dev.json"))
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| giong_json::parse(&t).ok())
     {
         // A giong dev that was killed leaves its file behind.
         Some(v) if super::dev::is_runner(v["pid"].as_u64(), &v["pid_started"]) => {

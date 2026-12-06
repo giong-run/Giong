@@ -194,13 +194,21 @@ impl<S: 'static> Middleware<S> for RequireAuth {
 | `Record::new(Sink::Stdout)` | for development: one `exchange` JSON line per answered request with both sides, headers and bodies (up to 64 KiB each, `.max_body(n)`), so that `giong test record` can turn real requests into tests | secret headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and any named like a secret, such as `X-Session-Token`) and query parameters, form fields (urlencoded and multipart) and JSON keys named like secrets (`password`, `token`, `api_key`, `card`, ...) written as `[redacted]`, more with `.redact_header(..)` and `.redact_field(..)`, fewer with `.keep_field(..)`; add it only when you want recordings, such as when `GIONG_RECORD` is set; in a release build only with the `dev` feature (otherwise `Record::new` panics with `GIONG-E1213`) |
 | `Trace::new()` (feature `tracing`) | runs each request in a `tracing` span with OpenTelemetry's field names (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`, `client.address`) plus `request_id` and `worker`, ended by one event; a `5xx` at `ERROR` with its code and cause | instead of `Logger`, or beside it |
 
+`Compression` compresses with giong-flate, Gióng's own deflate in Rust. It
+takes 12% to 60% less time per body than miniz_oxide, which it replaced, with
+output of the same size or smaller
+([bench/results/web-fast-gzip/giong-flate](../bench/results/web-fast-gzip/giong-flate/README.md)).
+
 With the `fast-gzip` feature, `Compression` gzips bodies of up to 16 KiB at
-level 1 (the default) with libdeflate, a C library, in one call. On an 8 KiB
-JSON response that is 31% less CPU per request and 46% more requests per
-second on one worker (43.5% on four), with the same answers
+level 1 (the default) with libdeflate, a C library, in one call. That takes
+9% to 53% less time per body than giong-flate, and on repetitive HTML the
+output is 14% to 36% smaller (same measurement). Measured as a whole service
+against miniz_oxide, before giong-flate replaced it, it was 31% less CPU per
+request and 46% more requests per second on one worker (43.5% on four) for an
+8 KiB JSON response, with the same answers
 ([bench/results/web-fast-gzip](../bench/results/web-fast-gzip/README.md)).
-Larger bodies and other levels keep the pure Rust compressor, which yields
-between 64 KiB chunks. The feature needs a C compiler to build, and each worker
+Larger bodies and other levels keep giong-flate, which yields between 64 KiB
+chunks. The feature needs a C compiler to build, and each worker
 keeps one libdeflate compressor and a 16 KiB output buffer.
 
 A log line:

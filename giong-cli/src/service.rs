@@ -18,7 +18,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use crate::code::Code;
 use crate::project::find_manifest_dir;
@@ -96,7 +96,7 @@ impl DevState {
     /// Reads `.giong/dev.json` under `root`; `None` when there is none.
     pub fn read(root: &Path) -> Option<DevState> {
         let text = crate::state::read_to_string(&root.join(".giong").join("dev.json")).ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
+        let v: Value = giong_json::parse(&text).ok()?;
         let path = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
         Some(DevState {
             pid: v["pid"].as_u64(),
@@ -364,7 +364,7 @@ impl Service {
         };
         let (status, body) = parse_response(&raw).map_err(|e| self.unreachable(e))?;
         match status {
-            200 => serde_json::from_slice(&body)
+            200 => giong_json::parse_bytes(&body)
                 .map_err(|e| self.unreachable(format!("the answer is not JSON: {e}"))),
             401 => Err(Failure::new(
                 Code::MCP_UNREACHABLE,
@@ -809,7 +809,7 @@ mod tests {
             let log = alias.join(".giong/dev.log");
             std::fs::write(
                 dir.join(".giong/dev.json"),
-                json!({ "log": log }).to_string(),
+                json!({ "log": log.display().to_string() }).to_string(),
             )
             .unwrap();
             assert_eq!(DevState::read(&dir).unwrap().log, Some(log));

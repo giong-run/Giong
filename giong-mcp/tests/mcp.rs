@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use giong::error::Code;
 use giong::observe::{self, Source};
+use giong_json::{json, Value};
 use giong_mcp::Config;
-use serde_json::{json, Value};
 
 /// A listener on the Unix socket `path` made outside giong-mcp, as another
 /// process would make it. Windows' standard library has no Unix sockets.
@@ -148,7 +148,7 @@ fn rpc(addr: SocketAddr, method: &str, params: Value) -> Value {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
     let (status, body) = http(addr, "POST", &[JSON], &body);
     assert_eq!(status, 200, "{body}");
-    serde_json::from_str(&body).unwrap()
+    giong_json::parse(&body).unwrap()
 }
 
 /// Calls a tool and returns its structured result, after checking it
@@ -165,7 +165,7 @@ fn tool(addr: SocketAddr, name: &str, args: Value) -> Value {
     // compact: models pay for every byte.
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(!text.contains('\n'), "{text}");
-    let parsed: Value = serde_json::from_str(text).unwrap();
+    let parsed: Value = giong_json::parse(text).unwrap();
     assert_eq!(parsed, result["structuredContent"]);
     let tools = rpc(addr, "tools/list", json!({}));
     let schema = tools["result"]["tools"]
@@ -570,10 +570,7 @@ fn protocol_errors() {
 
         let (status, body) = http(addr, "POST", &[JSON], "{not json");
         assert_eq!(status, 400);
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
-            -32700
-        );
+        assert_eq!(giong_json::parse(&body).unwrap()["error"]["code"], -32700);
 
         let (status, body) = http(
             addr,
@@ -582,16 +579,13 @@ fn protocol_errors() {
             r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
         );
         assert_eq!(status, 200);
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
-            -32600
-        );
+        assert_eq!(giong_json::parse(&body).unwrap()["error"]["code"], -32600);
 
         // A batch gets a batch back.
         let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":"b","method":"ping"}]"#;
         let (status, body) = http(addr, "POST", &[JSON], batch);
         assert_eq!(status, 200);
-        let replies: Value = serde_json::from_str(&body).unwrap();
+        let replies: Value = giong_json::parse(&body).unwrap();
         assert_eq!(replies.as_array().unwrap().len(), 2);
         assert_eq!(replies[1]["id"], "b");
     });
@@ -749,7 +743,7 @@ fn what_one_request_can_cost_is_bounded() {
         let (status, body) = http(addr, "POST", &[JSON], &workers_batch(800));
         assert_eq!(status, 200);
         assert!(body.len() < 512, "{} bytes", body.len());
-        let reply: Value = serde_json::from_str(&body).unwrap();
+        let reply: Value = giong_json::parse(&body).unwrap();
         assert_eq!(reply["error"]["code"], -32600, "{reply}");
         assert!(reply["error"]["message"]
             .as_str()
@@ -759,7 +753,7 @@ fn what_one_request_can_cost_is_bounded() {
         // Up to 16 messages are answered, for clients of MCP 2025-03-26.
         let (status, body) = http(addr, "POST", &[JSON], &workers_batch(16));
         assert_eq!(status, 200);
-        let replies: Value = serde_json::from_str(&body).unwrap();
+        let replies: Value = giong_json::parse(&body).unwrap();
         assert_eq!(replies.as_array().unwrap().len(), 16);
         assert_eq!(replies[15]["result"]["isError"], false);
         let (_, body) = http(
@@ -769,11 +763,7 @@ fn what_one_request_can_cost_is_bounded() {
             &workers_batch(2),
         );
         assert_eq!(
-            serde_json::from_str::<Value>(&body)
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
+            giong_json::parse(&body).unwrap().as_array().unwrap().len(),
             2
         );
 
@@ -786,7 +776,7 @@ fn what_one_request_can_cost_is_bounded() {
                 &workers_batch(1),
             );
             assert_eq!(status, 200);
-            let reply: Value = serde_json::from_str(&body).unwrap();
+            let reply: Value = giong_json::parse(&body).unwrap();
             assert_eq!(reply["error"]["code"], -32600, "{version}: {reply}");
         }
 
@@ -869,7 +859,7 @@ fn malformed_messages_are_invalid_requests() {
         ] {
             let (status, body) = http(addr, "POST", &[JSON], message);
             assert_eq!(status, 200, "{message}");
-            let reply: Value = serde_json::from_str(&body).unwrap();
+            let reply: Value = giong_json::parse(&body).unwrap();
             assert_eq!(reply["error"]["code"], -32600, "{message}: {reply}");
         }
         // A client's answer to a request of the server's gets no answer.
@@ -1323,7 +1313,7 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
         assert!(served > 100, "{served}");
 
         if std::env::var_os("SHOW_ANSWER").is_some() {
-            println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+            println!("{}", giong_json::to_string_pretty(&answer));
         }
         let checkout = route(&answer, "POST /checkout");
         assert!(checkout["requests"].as_u64().unwrap() > 50, "{answer}");
@@ -1453,7 +1443,7 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
 
         assert_eq!(answer["routes"].as_array().unwrap().len(), 1, "{answer}");
         if std::env::var_os("SHOW_ANSWER").is_some() {
-            println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+            println!("{}", giong_json::to_string_pretty(&answer));
         }
         let fast = route(&answer, "GET /fast");
         let verdict = &fast["verdict"];

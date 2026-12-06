@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0 and the MCP methods a tools-only server answers.
 
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use crate::tools::{self, State};
 
@@ -218,7 +218,7 @@ fn tool_error(id: Value, message: &str) -> Value {
     )
 }
 
-fn initialize(params: &Map<String, Value>) -> Value {
+fn initialize(params: &Map) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = asked
         .and_then(|v| VERSIONS.iter().find(|&&known| known == v))

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::dev::{is_runner, is_service, unix_ms};
 use crate::args::Args;
@@ -85,7 +85,7 @@ pub fn registered() -> Vec<PathBuf> {
         let path = entry.path();
         let Some(doc) = fs::read_to_string(&path)
             .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|t| giong_json::parse(&t).ok())
         else {
             continue;
         };
@@ -120,7 +120,7 @@ pub fn registered() -> Vec<PathBuf> {
 /// `.giong/dev.json` of `root`.
 pub fn read_state(root: &Path) -> Option<Value> {
     let text = state::read_to_string(&state::dir(root).join("dev.json")).ok()?;
-    serde_json::from_str(&text).ok()
+    giong_json::parse(&text).ok()
 }
 
 /// The project root for the control words: the nearest directory with a
@@ -718,7 +718,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
         partial.push_str(&chunk);
         while let Some(end) = partial.find('\n') {
             let line: String = partial.drain(..=end).collect();
-            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            let Ok(v) = giong_json::parse(line.trim()) else {
                 continue;
             };
             match v["event"].as_str() {
@@ -1154,7 +1154,7 @@ mod tests {
         let running = &project_status(&root).0["running"];
         // A recurrence should say why `sleep` passed for a runner.
         assert_eq!(
-            running,
+            *running,
             false,
             "pid {pid}: program {:?}, exe {:?}, this test {:?}, started {started:?} then {:?}",
             super::super::dev::program_name(pid),

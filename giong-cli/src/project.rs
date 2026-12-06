@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::code::Code;
 use crate::report::Failure;
@@ -74,7 +74,7 @@ impl Project {
                 "fix Cargo.toml (cargo metadata says what is wrong)",
             ));
         }
-        let metadata: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+        let metadata: Value = giong_json::parse_bytes(&out.stdout).map_err(|e| {
             Failure::new(
                 Code::CARGO_FAILED,
                 format!("cargo metadata printed something that is not JSON: {e}"),

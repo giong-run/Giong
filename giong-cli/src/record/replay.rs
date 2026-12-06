@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::case::{Body, Case};
 use super::matcher::{fill_json, fill_text, match_json, match_text, Env, Missing, Vars};
@@ -96,7 +96,7 @@ pub fn check(case: &Case, answer: &web_client::Answer, vars: &mut Vars) -> Vec<S
     if answer.status != e.status {
         let mut d = format!("status: expected {}, got {}", e.status, answer.status);
         // A problem+json answer says why: show its code and title.
-        if let Ok(p) = serde_json::from_slice::<Value>(&answer.body) {
+        if let Ok(p) = giong_json::parse_bytes(&answer.body) {
             if let (Some(code), Some(title)) = (p["code"].as_str(), p["title"].as_str()) {
                 d.push_str(&format!(" ({code}: {title})"));
             }
@@ -141,7 +141,7 @@ pub fn check(case: &Case, answer: &web_client::Answer, vars: &mut Vars) -> Vec<S
                 diffs.push(format!("body: {why}"));
             }
         }
-        Body::Json(j) => match serde_json::from_slice::<Value>(&answer.body) {
+        Body::Json(j) => match giong_json::parse_bytes(&answer.body) {
             Ok(actual) => match_json(j, &actual, "body", vars, &mut diffs),
             Err(_) => diffs.push(format!(
                 "body: expected JSON, got {:?}",

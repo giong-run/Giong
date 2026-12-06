@@ -6,8 +6,6 @@
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::Value;
-
 use crate::harness::{giong, toolchain, TempDir};
 
 fn cargo(home: &Path) -> Command {
@@ -71,7 +69,7 @@ fn rebuilt(dir: &Path, home: &Path) -> Vec<String> {
     );
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|l| giong_json::parse(l).ok())
         .filter(|v| v["reason"] == "compiler-artifact" && v["fresh"] == false)
         .map(|v| v["target"]["name"].as_str().unwrap_or("").to_string())
         .collect()

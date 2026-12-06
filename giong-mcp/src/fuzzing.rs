@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use giong::Handle;
 use giong_http::Request;
-use serde_json::Value;
+use giong_json::Value;
 
 use crate::http::{self, Settings};
 use crate::rpc;
@@ -84,7 +84,7 @@ pub fn check_request(data: &[u8]) {
     if status == 202 {
         assert!(body.is_empty());
     } else {
-        let parsed: Value = serde_json::from_slice(body).expect("the body is JSON");
+        let parsed: Value = giong_json::parse_bytes(body).expect("the body is JSON");
         assert!(parsed.is_object() || parsed.is_array(), "{parsed}");
     }
     if status == 401 {

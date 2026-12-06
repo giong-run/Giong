@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use super::routes::{self, App, Route, BASE_FLAG, MCP_FLAG};
 use super::Command;
@@ -185,13 +185,10 @@ fn problem(codes: &[&str], what: &str) -> Value {
 /// named them first).
 fn operation(r: &Route, base: &str, id: &str, names: &[String]) -> Value {
     let mut op = Map::new();
-    op.insert("operationId".into(), json!(id));
+    op.insert("operationId", json!(id));
+    op.insert("summary", json!(format!("{} {}", r.method, r.pattern)));
     op.insert(
-        "summary".into(),
-        json!(format!("{} {}", r.method, r.pattern)),
-    );
-    op.insert(
-        "description".into(),
+        "description",
         json!(format!(
             "Added at {}. {} middleware.",
             r.added_at, r.middleware
@@ -226,24 +223,24 @@ fn operation(r: &Route, base: &str, id: &str, names: &[String]) -> Value {
         })
         .collect();
     if !params.is_empty() {
-        op.insert("parameters".into(), json!(params));
+        op.insert("parameters", json!(params));
     }
     if names.len() == r.params.len() && names.iter().zip(&r.params).any(|(a, b)| a != b) {
-        op.insert("x-giong-pattern".into(), json!(r.pattern));
+        op.insert("x-giong-pattern", json!(r.pattern));
     }
     if let Some(limit) = r.stream_limit {
         op.insert(
-            "requestBody".into(),
+            "requestBody",
             json!({
                 "required": false,
                 "description": format!("read as a stream, up to {limit} bytes; not described"),
                 "content": { "application/octet-stream": {} },
             }),
         );
-        op.insert("x-giong-stream-limit".into(), json!(limit));
+        op.insert("x-giong-stream-limit", json!(limit));
     } else if matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
         op.insert(
-            "requestBody".into(),
+            "requestBody",
             json!({
                 "required": false,
                 "description": "not described: giong-web reads the body at run time",
@@ -253,18 +250,18 @@ fn operation(r: &Route, base: &str, id: &str, names: &[String]) -> Value {
     }
     let mut responses = Map::new();
     responses.insert(
-        "default".into(),
+        "default",
         json!({ "description": "the handler's answer (not described)" }),
     );
     if !r.params.is_empty() {
         responses.insert(
-            "400".into(),
+            "400",
             problem(&["GIONG-E1205"], "a parameter that does not parse"),
         );
     }
     if r.stream_limit.is_some() {
         responses.insert(
-            "413".into(),
+            "413",
             problem(
                 &["GIONG-E1111"],
                 "the body is longer than the route's limit",
@@ -272,31 +269,31 @@ fn operation(r: &Route, base: &str, id: &str, names: &[String]) -> Value {
         );
     } else if matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
         responses.insert(
-            "415".into(),
+            "415",
             problem(&["GIONG-E1208"], "a JSON body without a JSON Content-Type"),
         );
         responses.insert(
-            "422".into(),
+            "422",
             problem(&["GIONG-E1207"], "a JSON body that does not fit"),
         );
     }
     responses.insert(
-        "500".into(),
+        "500",
         problem(
             &["GIONG-E1210"],
             "the handler failed; the cause is in the log",
         ),
     );
     responses.insert(
-        "503".into(),
+        "503",
         problem(
             &["GIONG-E1209", "GIONG-E1211"],
             "no answer in time, or a service the handler needs is down",
         ),
     );
-    op.insert("responses".into(), Value::Object(responses));
+    op.insert("responses", Value::Object(responses));
     op.insert(
-        "x-codeSamples".into(),
+        "x-codeSamples",
         json!([{ "lang": "Shell", "label": "curl", "source": routes::curl(base, r) }]),
     );
     Value::Object(op)
@@ -307,7 +304,7 @@ pub fn document(apps: &[App], title: &str, version: &str, base: &str) -> Value {
     const STANDARD: [&str; 8] = [
         "GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
     ];
-    let mut paths: Map<String, Value> = Map::new();
+    let mut paths: Map = Map::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut by_shape: std::collections::HashMap<String, String> = Default::default();
     let mut ids = std::collections::HashSet::new();
@@ -406,7 +403,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 .sum()
         })
         .unwrap_or(0);
-    let text = serde_json::to_string_pretty(&doc).expect("JSON");
+    let text = giong_json::to_string_pretty(&doc);
     let mut r = Report::new("openapi");
     match args.value("out") {
         Some(out) => {

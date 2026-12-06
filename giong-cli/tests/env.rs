@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use serde_json::Value;
+use giong_json::Value;
 
 struct Project {
     dir: PathBuf,
@@ -44,7 +44,7 @@ impl Project {
             cmd.env(k, v);
         }
         let out = cmd.output().unwrap();
-        let v = serde_json::from_slice(&out.stdout)
+        let v = giong_json::parse_bytes(&out.stdout)
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
         (out.status.code().unwrap_or(-1), v)
     }

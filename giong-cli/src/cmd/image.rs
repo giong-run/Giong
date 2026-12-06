@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use serde_json::json;
+use giong_json::json;
 
 use super::Command as Cmd;
 use crate::args::{Args, Flag, Kind};
@@ -583,10 +583,10 @@ pub fn oci(layer: &[u8], m: &Meta) -> (Vec<(String, Vec<u8>)>, String) {
     // The service runs as nonroot in /app, which root owns: a SQLite file
     // relative to it could not be made. The Dockerfile keeps it in a /data
     // volume; so does the image.
-    let mut volumes = serde_json::Map::new();
+    let mut volumes = giong_json::Map::new();
     if let Some(file) = &m.sqlite {
         env.push(format!("DATABASE_URL=sqlite:///data/{file}"));
-        volumes.insert("/data".into(), json!({}));
+        volumes.insert("/data", json!({}));
     }
     let mut config = json!({
         "architecture": m.arch,
@@ -597,7 +597,7 @@ pub fn oci(layer: &[u8], m: &Meta) -> (Vec<(String, Vec<u8>)>, String) {
             "WorkingDir": "/app",
             "User": format!("{NONROOT}:{NONROOT}"),
             "Env": env,
-            "ExposedPorts": { format!("{}/tcp", m.port): {} },
+            "ExposedPorts": { (format!("{}/tcp", m.port)): {} },
             "Labels": m.labels,
         },
         "rootfs": { "type": "layers", "diff_ids": [layer_digest] },
@@ -1126,7 +1126,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
 
     r.data("image", json!(full));
     r.data("digest", json!(digest));
-    r.data("file", json!(out));
+    r.data("file", json!(out.display().to_string()));
     r.data("architecture", json!(elf.arch));
     r.data("static", json!(!elf.dynamic));
     r.data("target", json!(target));
@@ -1144,7 +1144,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use giong_json::Value;
 
     #[test]
     fn references_parse() {
@@ -1442,7 +1442,7 @@ mod tests {
                 .map(|f| f.1.clone())
                 .unwrap()
         };
-        let index: Value = serde_json::from_slice(&get("index.json")).unwrap();
+        let index: Value = giong_json::parse_bytes(&get("index.json")).unwrap();
         assert_eq!(index["manifests"][0]["digest"], digest);
         assert_eq!(
             index["manifests"][0]["annotations"]["io.containerd.image.name"],
@@ -1453,10 +1453,10 @@ mod tests {
         assert_eq!(qualified("localhost:5000/svc:1"), "localhost:5000/svc:1");
         let manifest_bytes = get(&format!("blobs/sha256/{}", &digest[7..]));
         assert_eq!(format!("sha256:{}", sha256::hex(&manifest_bytes)), digest);
-        let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        let manifest: Value = giong_json::parse_bytes(&manifest_bytes).unwrap();
         let cfg_digest = manifest["config"]["digest"].as_str().unwrap();
         let cfg: Value =
-            serde_json::from_slice(&get(&format!("blobs/sha256/{}", &cfg_digest[7..]))).unwrap();
+            giong_json::parse_bytes(&get(&format!("blobs/sha256/{}", &cfg_digest[7..]))).unwrap();
         assert_eq!(cfg["config"]["Entrypoint"][0], "/app/svc");
         assert_eq!(cfg["config"]["User"], "65532:65532");
         assert!(cfg["config"]["ExposedPorts"].get("3000/tcp").is_some());
@@ -1474,7 +1474,7 @@ mod tests {
             manifest["layers"][0]["digest"]
         );
         assert_eq!(manifest["layers"][0]["size"], layer.len());
-        let docker: Value = serde_json::from_slice(&get("manifest.json")).unwrap();
+        let docker: Value = giong_json::parse_bytes(&get("manifest.json")).unwrap();
         assert_eq!(docker[0]["RepoTags"][0], "svc:1.0.0");
         // The same input, the same digest.
         assert_eq!(oci(&layer, &meta).1, digest);
@@ -1489,7 +1489,7 @@ mod tests {
         let cfg = files
             .iter()
             .filter(|f| f.0.starts_with("blobs/"))
-            .filter_map(|f| serde_json::from_slice::<Value>(&f.1).ok())
+            .filter_map(|f| giong_json::parse_bytes(&f.1).ok())
             .find(|v| v.get("config").is_some_and(|c| c.get("Env").is_some()))
             .unwrap();
         let env = cfg["config"]["Env"].as_array().unwrap();

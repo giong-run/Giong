@@ -142,7 +142,7 @@ fn with_nothing_running_status_logs_and_stop_say_so_and_succeed() {
         if words == ["status", "--all"] {
             assert_eq!(
                 v["data"]["projects"],
-                serde_json::json!([]),
+                giong_json::json!([]),
                 "{}",
                 out.dump()
             );
@@ -269,7 +269,7 @@ fn background_serves_reports_logs_and_stops() {
     let out = dev(&dir, &["status", "--all"], port).run();
     assert_eq!(
         out.report("dev")["data"]["projects"],
-        serde_json::json!([]),
+        giong_json::json!([]),
         "{}",
         out.dump()
     );
@@ -307,7 +307,7 @@ fn background_with_a_broken_build_returns_the_error() {
 }
 
 /// `giong dev status --json` of the project: its data and findings.
-fn status(dir: &TempDir, port: u16) -> serde_json::Value {
+fn status(dir: &TempDir, port: u16) -> giong_json::Value {
     dev(dir, &["status"], port).run().report("dev")
 }
 
@@ -522,8 +522,8 @@ fn a_stale_state_file_never_touches_a_process_that_reused_the_pid() {
         let exe = std::fs::canonicalize("/bin/sleep").unwrap_or_else(|_| "/bin/sleep".into());
         dir.write(
             ".giong/dev.json",
-            &serde_json::json!({
-                "pid": pa, "service_pid": pb, "background": true, "exe": exe,
+            &giong_json::json!({
+                "pid": pa, "service_pid": pb, "background": true, "exe": exe.display().to_string(),
                 "pid_started": ta, "service_started": tb,
                 "started_at": 1_700_000_000_000u64, "addresses": ["127.0.0.1:1"],
                 "build": {"state": "building"}
@@ -533,7 +533,7 @@ fn a_stale_state_file_never_touches_a_process_that_reused_the_pid() {
         std::fs::create_dir_all(dir.join("home/run")).unwrap();
         std::fs::write(
             dir.join(format!("home/run/{pa}.json")),
-            serde_json::json!({"pid": pa, "root": dir.path().display().to_string(),
+            giong_json::json!({"pid": pa, "root": dir.path().display().to_string(),
                                "started_at": 1_700_000_000_000u64})
             .to_string(),
         )

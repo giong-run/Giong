@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::Value;
+use giong_json::Value;
 
 fn runtime() -> Option<String> {
     let candidates = match std::env::var("GIONG_CONTAINER_RUNTIME") {
@@ -75,7 +75,7 @@ impl Project {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        let v = serde_json::from_str(&text).unwrap_or_else(|e| {
+        let v = giong_json::parse(&text).unwrap_or_else(|e| {
             panic!(
                 "not JSON ({e}): {text}\n{}",
                 String::from_utf8_lossy(&out.stderr)
@@ -123,8 +123,7 @@ fn finding_codes(r: &Value) -> Vec<String> {
 
 fn psql_in(p: &Project, sql: &str) -> String {
     let state: Value =
-        serde_json::from_str(&std::fs::read_to_string(p.dir.join(".giong/db.json")).unwrap())
-            .unwrap();
+        giong_json::parse(&std::fs::read_to_string(p.dir.join(".giong/db.json")).unwrap()).unwrap();
     let s = &state["postgres"];
     let out = Command::new(s["runtime"].as_str().unwrap())
         .args(["exec", "-e"])
@@ -420,7 +419,7 @@ fn a_planted_state_file_is_ignored() {
     }
     let decoy = format!("giongclitest-decoy-{}", std::process::id());
     let planted = |runtime: &str, volume: &str| {
-        serde_json::json!({"redis": {
+        giong_json::json!({"redis": {
             "runtime": runtime, "container": decoy, "volume": volume,
             "image": "redis:7-alpine", "port": 6399, "user": "", "password": "",
             "database": "x; DROP DATABASE y",
@@ -491,9 +490,8 @@ fn a_planted_state_file_is_ignored() {
     p.write(".giong/db.json", &planted(&docker, "/"));
     let (s, r) = p.giong(&["db", "up"]);
     assert_eq!(s, 0, "{r}");
-    let state: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(p.dir.join(".giong/db.json")).unwrap())
-            .unwrap();
+    let state: giong_json::Value =
+        giong_json::parse(&std::fs::read_to_string(p.dir.join(".giong/db.json")).unwrap()).unwrap();
     let container = state["redis"]["container"].as_str().unwrap().to_string();
     assert!(
         container.starts_with("giong-giongclitest-planted-"),
@@ -544,7 +542,7 @@ fn a_runtime_in_windows_container_mode_is_refused() {
         .env_remove("DATABASE_URL")
         .output()
         .unwrap();
-    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r: Value = giong_json::parse_bytes(&out.stdout).unwrap();
     assert_ne!(out.status.code(), Some(0), "{r}");
     assert_eq!(r["error"]["code"].as_str(), Some("GIONG-E5040"), "{r}");
     let message = r["error"]["message"].as_str().unwrap_or_default();

@@ -33,7 +33,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use crate::code::Code;
 
@@ -150,21 +150,21 @@ impl Finding {
 
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
-        m.insert("code".into(), json!(self.code.to_string()));
-        m.insert("severity".into(), json!(self.severity.as_str()));
-        m.insert("title".into(), json!(self.title));
-        m.insert("detail".into(), json!(self.detail));
-        m.insert("fix".into(), json!(self.fix));
-        m.insert("url".into(), json!(self.code.url()));
+        m.insert("code", json!(self.code.to_string()));
+        m.insert("severity", json!(self.severity.as_str()));
+        m.insert("title", json!(self.title));
+        m.insert("detail", json!(self.detail));
+        m.insert("fix", json!(self.fix));
+        m.insert("url", json!(self.code.url()));
         if let Some(p) = &self.place {
-            m.insert("file".into(), json!(p.file));
-            m.insert("line".into(), json!(p.line));
-            m.insert("column".into(), json!(p.column));
+            m.insert("file", json!(p.file));
+            m.insert("line", json!(p.line));
+            m.insert("column", json!(p.column));
         }
-        m.insert("fixable".into(), json!(self.fixable));
+        m.insert("fixable", json!(self.fixable));
         if !self.edits.is_empty() {
             m.insert(
-                "edits".into(),
+                "edits",
                 json!(self
                     .edits
                     .iter()
@@ -220,7 +220,7 @@ impl fmt::Display for Failure {
 pub struct Report {
     command: String,
     findings: Vec<Finding>,
-    data: Map<String, Value>,
+    data: Map,
     /// Lines for people, printed before the findings (text mode only).
     lines: Vec<String>,
     /// Nothing is printed at the end (a command that spoke on its own,

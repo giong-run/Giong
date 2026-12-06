@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command as Process;
 
-use serde_json::{json, Value};
+use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
@@ -208,7 +208,7 @@ pub fn suggestions(cargo_json: &str, root: &Path) -> (Vec<Fix>, Option<String>) 
     let mut fixes = Vec::new();
     let mut first_err = None;
     for line in cargo_json.lines() {
-        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        let Ok(msg) = giong_json::parse(line) else {
             continue;
         };
         if msg["reason"] != "compiler-message" {
@@ -515,7 +515,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             )
             .collect::<Vec<_>>()),
     );
-    r.data("files", json!(files));
+    r.data("files", json!(files.iter().collect::<Vec<_>>()));
     let verb = if dry_run { "Would fix" } else { "Fixed" };
     if done.is_empty() {
         r.line("Nothing to fix by itself. giong check lists what needs a decision.");
@@ -641,7 +641,7 @@ mod tests {
             json!({"file_name": file, "byte_start": 0, "byte_end": 2, "suggested_replacement": repl,
                    "suggestion_applicability": app})
         };
-        let msg = |level: &str, children: Value| {
+        let msg = |level: &str, children: giong_json::Value| {
             json!({"reason": "compiler-message", "message": {"level": level, "message": "m",
                    "code": {"code": "clippy::x"}, "spans": [], "children": children,
                    "rendered": "error[E0425]: cannot find value\n  --> here"}})

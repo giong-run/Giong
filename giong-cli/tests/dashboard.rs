@@ -16,9 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
+use giong_json::{json, Value};
 use giong_web::middleware::{Logger, Record, RequestId};
 use giong_web::{Error, Req, Response, Router, Server, Sink};
-use serde_json::{json, Value};
 
 async fn hello(_req: Req<Rc<Cell<u64>>>) -> Result<Response, Error> {
     Ok(Response::json(r#"{"hello":"world"}"#))
@@ -161,7 +161,7 @@ fn dashboard(dir: &Path) -> Dash {
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut first)
         .unwrap();
-    let v: Value = serde_json::from_str(&first).unwrap_or_else(|e| panic!("{e}: {first}"));
+    let v: Value = giong_json::parse(&first).unwrap_or_else(|e| panic!("{e}: {first}"));
     // The report every command prints with --json, before the server blocks.
     assert_eq!(v["command"], "dashboard", "{v}");
     assert_eq!(v["ok"], true, "{v}");
@@ -195,7 +195,7 @@ fn get(addr: &str, path: &str) -> Value {
         ),
     );
     let v: Value =
-        serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: {status} {e}: {body}"));
+        giong_json::parse(&body).unwrap_or_else(|e| panic!("{path}: {status} {e}: {body}"));
     assert!(
         status == 200 || v.get("error").is_some(),
         "{path}: {status} {body}"
@@ -215,7 +215,7 @@ fn post(addr: &str, path: &str, body: &Value) -> (u16, Value) {
     );
     (
         status,
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}")),
+        giong_json::parse(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}")),
     )
 }
 
@@ -329,7 +329,7 @@ fn the_dashboard_shows_the_running_service() {
         .current_dir(&dir)
         .output()
         .unwrap();
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let v: Value = giong_json::parse_bytes(&out.stdout).unwrap();
     assert_eq!(v["data"]["passed"], 2, "{v}");
 
     // Offline error pages.
@@ -434,7 +434,7 @@ fn a_stopped_service_is_reported_not_fatal() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let v: Value = giong_json::parse_bytes(&out.stdout).unwrap();
     assert_eq!(v["error"]["code"], "GIONG-E5053", "{v}");
 }
 
@@ -496,7 +496,7 @@ fn dev_once(dir: &Path, flags: &[&str]) -> (Dash, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let Ok(v) = giong_json::parse(&line) {
                 if tx.send(v).is_err() {
                     break;
                 }

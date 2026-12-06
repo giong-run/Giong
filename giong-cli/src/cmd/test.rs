@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};

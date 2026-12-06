@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{json, Map, Value};
+use giong_json::{json, Map, Value};
 
 use super::exchange::Exchange;
 use super::matcher::{self, as_text, Ph};
@@ -81,20 +81,20 @@ pub enum Body {
 }
 
 impl Body {
-    fn write(&self, obj: &mut Map<String, Value>) {
+    fn write(&self, obj: &mut Map) {
         match self {
             Body::None => {}
             Body::Text(t) => {
-                obj.insert("body".into(), json!(t));
+                obj.insert("body", json!(t));
             }
             Body::Json(v) => {
-                obj.insert("body_json".into(), v.clone());
+                obj.insert("body_json", v.clone());
             }
             Body::Bytes(b) => {
-                obj.insert("body_base64".into(), json!(base64::encode(b)));
+                obj.insert("body_base64", json!(base64::encode(b)));
             }
             Body::Unchecked(why) => {
-                obj.insert("body_unchecked".into(), json!(why));
+                obj.insert("body_unchecked", json!(why));
             }
         }
     }
@@ -171,11 +171,11 @@ pub struct Case {
 impl Case {
     pub fn to_json(&self, from: Option<Value>) -> Value {
         let mut req = Map::new();
-        req.insert("method".into(), json!(self.request.method));
-        req.insert("path".into(), json!(self.request.path));
-        req.insert("query".into(), json!(self.request.query));
+        req.insert("method", json!(self.request.method));
+        req.insert("path", json!(self.request.path));
+        req.insert("query", json!(self.request.query));
         req.insert(
-            "headers".into(),
+            "headers",
             Value::Array(
                 self.request
                     .headers
@@ -186,16 +186,16 @@ impl Case {
         );
         self.request.body.write(&mut req);
         let mut exp = Map::new();
-        exp.insert("status".into(), json!(self.expect.status));
-        exp.insert("headers".into(), json!(self.expect.headers));
+        exp.insert("status", json!(self.expect.status));
+        exp.insert("headers", json!(self.expect.headers));
         self.expect.body.write(&mut exp);
         let mut case = Map::new();
-        case.insert("name".into(), json!(self.name));
+        case.insert("name", json!(self.name));
         if let Some(f) = from {
-            case.insert("from".into(), f);
+            case.insert("from", f);
         }
-        case.insert("request".into(), Value::Object(req));
-        case.insert("expect".into(), Value::Object(exp));
+        case.insert("request", Value::Object(req));
+        case.insert("expect", Value::Object(exp));
         Value::Object(case)
     }
 }
@@ -215,7 +215,7 @@ pub fn file_json(cases: &[Value]) -> Value {
 
 /// Reads a case file's text.
 pub fn load(text: &str) -> Result<Vec<Case>, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    let v: Value = giong_json::parse(text).map_err(|e| format!("not JSON: {e}"))?;
     match v["giong_record"].as_u64() {
         Some(FORMAT) => {}
         Some(n) => {
@@ -1170,7 +1170,7 @@ fn is_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
     if !says_json && !matches!(first, Some(b'{' | b'[')) {
         return None;
     }
-    serde_json::from_slice(body).ok()
+    giong_json::parse_bytes(body).ok()
 }
 
 /// Every name a case file uses: case names and captured variables.
@@ -1291,8 +1291,7 @@ mod tests {
 
     #[test]
     fn locations_capture_ids() {
-        let mut first: Value =
-            serde_json::from_str(&line("POST", "/items", 201, "{}", "")).unwrap();
+        let mut first: Value = giong_json::parse(&line("POST", "/items", 201, "{}", "")).unwrap();
         first["response"]["headers"] =
             json!([["location", "/items/550e8400-e29b-41d4-a716-446655440000"]]);
         let b = built(&[
@@ -1311,7 +1310,7 @@ mod tests {
         );
         assert_eq!(b.cases[1]["request"]["path"], "/items/{{item_id}}");
         // An unused location id is any.
-        let mut only: Value = serde_json::from_str(&line("POST", "/items", 201, "{}", "")).unwrap();
+        let mut only: Value = giong_json::parse(&line("POST", "/items", 201, "{}", "")).unwrap();
         only["response"]["headers"] = json!([["location", "/items/3?x=1"]]);
         let b = built(&[only.to_string()]);
         assert_eq!(
@@ -1404,7 +1403,7 @@ mod tests {
 
     #[test]
     fn form_bodies_headers_and_locations_keep_no_secrets() {
-        let mut v: Value = serde_json::from_str(&line("POST", "/session", 303, "", "")).unwrap();
+        let mut v: Value = giong_json::parse(&line("POST", "/session", 303, "", "")).unwrap();
         v["request"]["headers"] = json!([
             ["content-type", "application/x-www-form-urlencoded"],
             ["x-session-token", "s3cr3t"],
@@ -1430,7 +1429,7 @@ mod tests {
 
     #[test]
     fn noisy_request_headers_are_dropped() {
-        let mut v: Value = serde_json::from_str(&line("GET", "/", 200, "", "ok")).unwrap();
+        let mut v: Value = giong_json::parse(&line("GET", "/", 200, "", "ok")).unwrap();
         v["request"]["headers"] = json!([
             ["host", "x"],
             ["user-agent", "curl"],
@@ -1447,7 +1446,7 @@ mod tests {
 
     #[test]
     fn text_bodies_are_masked_and_odd_bodies_unchecked() {
-        let mut v: Value = serde_json::from_str(&line("GET", "/t", 200, "", "")).unwrap();
+        let mut v: Value = giong_json::parse(&line("GET", "/t", 200, "", "")).unwrap();
         v["response"]["headers"] = json!([["content-type", "text/plain"]]);
         v["response"]["body"] = json!("at 2026-11-22T08:40:01.5Z id 550e8400-e29b-41d4-a716-446655440000 req 5f3a9c2e8b41d706000100000000002a ok");
         let mut gz = v.clone();
@@ -1470,7 +1469,7 @@ mod tests {
 
     #[test]
     fn duplicate_names_get_numbers_and_skips_are_reported() {
-        let mut bad: Value = serde_json::from_str(&line("POST", "/u", 200, "abc", "")).unwrap();
+        let mut bad: Value = giong_json::parse(&line("POST", "/u", 200, "abc", "")).unwrap();
         bad["request"]["truncated"] = json!(true);
         let b = built(&[
             line("GET", "/", 200, "", "a"),
@@ -1489,7 +1488,7 @@ mod tests {
             line("POST", "/users", 201, r#"{"name":"ada"}"#, r#"{"id":7}"#),
             line("GET", "/users/7?x=1", 200, "", r#"{"id":7}"#),
         ]);
-        let text = serde_json::to_string_pretty(&file_json(&b.cases)).unwrap();
+        let text = giong_json::to_string_pretty(&file_json(&b.cases));
         let cases = load(&text).unwrap();
         assert_eq!(cases.len(), 2);
         assert_eq!(cases[1].request.path, "/users/{{user_id}}");

@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::doctor::dir_size;
 use super::Command;
@@ -499,7 +499,7 @@ pub fn unit_rustc(unit: &Path) -> Option<u64> {
     for e in fs::read_dir(unit).ok()?.flatten() {
         if e.path().extension().is_some_and(|x| x == "json") {
             let text = fs::read_to_string(e.path()).ok()?;
-            let v: Value = serde_json::from_str(&text).ok()?;
+            let v: Value = giong_json::parse(&text).ok()?;
             if let Some(n) = v["rustc"].as_u64() {
                 return Some(n);
             }

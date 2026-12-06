@@ -16,8 +16,8 @@ categories = ["web-programming::http-server", "web-programming::http-client", "n
 # HTTPS through `Server::serve_tls`, using giong-tls (rustls).
 tls = ["dep:giong-tls"]
 # The HTTP/1.1 and HTTP/2 client in `giong_http::client`, with HTTPS through giong-tls
-# and gzip/deflate bodies decoded with miniz_oxide.
-client = ["dep:giong-tls", "dep:libc", "dep:miniz_oxide"]
+# and gzip/deflate bodies decoded with giong-flate.
+client = ["dep:giong-tls", "dep:libc", "dep:giong-flate"]
 # HTTP/3 (RFC 9114) over giong-quic: `Server::serve_h3`, and with `client`
 # the client's `http3` and `http3_prior_knowledge`. Stable from 1.6.0.
 http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
@@ -41,7 +41,6 @@ giong-tls = { path = "../giong-tls", version = "1.6.9", optional = true }
 giong-quic = { path = "../giong-quic", version = "1.6.9", optional = true }
 giong-flate = { path = "../giong-flate", version = "1.6.9", optional = true }
 libc = { version = "0.2.172", optional = true }
-miniz_oxide = { version = "0.9", optional = true }
 
 # The server's accept loop peeks at sockets before closing idle connections.
 # Already a dependency of giong.
@@ -62,6 +61,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# The referee: test bodies are compressed by another implementation.
 miniz_oxide = "0.9"
 rcgen = "0.13"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

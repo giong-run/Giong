@@ -1,7 +1,7 @@
 //! `giong routes`: the HTTP routes a running service serves, read from its
 //! giong-mcp `routes` tool, with a curl line for each.
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::Value;
+use giong_json::Value;
 
 /// The variables of the cargo running these tests that would change how
 /// the test project builds: under `scripts/check.sh tsan` they ask for a
@@ -55,7 +55,7 @@ fn giong(cwd: &Path, args: &[&str]) -> (i32, Value) {
     }
     let out = cmd.output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let v = serde_json::from_str(&text).unwrap_or_else(|e| {
+    let v = giong_json::parse(&text).unwrap_or_else(|e| {
         panic!(
             "not JSON ({e}): {text}\nstderr: {}",
             String::from_utf8_lossy(&out.stderr)

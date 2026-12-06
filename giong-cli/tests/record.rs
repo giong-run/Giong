@@ -16,9 +16,9 @@ use std::thread;
 use std::time::Duration;
 
 use giong::net::TcpListener;
+use giong_json::{json, Value};
 use giong_web::middleware::{Record, RequestId};
 use giong_web::{Error, Req, Response, Router, Server, Sink};
-use serde_json::{json, Value};
 
 /// The users of one service: the next id, and the users made.
 struct Users {
@@ -36,7 +36,7 @@ fn user_json(id: u64, name: &str) -> String {
 
 async fn create(req: Req<State>) -> Result<Response, Error> {
     let body: Value =
-        serde_json::from_slice(req.body()).map_err(|e| Error::new(422, "BAD", e.to_string()))?;
+        giong_json::parse_bytes(req.body()).map_err(|e| Error::new(422, "BAD", e.to_string()))?;
     let name = body["name"].as_str().unwrap_or("").to_string();
     let mut u = req.state().borrow_mut();
     let id = u.next;
@@ -158,7 +158,7 @@ fn giong(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
     }
     let out = cmd.output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let v: Value = serde_json::from_str(text.trim())
+    let v: Value = giong_json::parse(text.trim())
         .unwrap_or_else(|e| panic!("{e}: {text} / {}", String::from_utf8_lossy(&out.stderr)));
     (out.status.code().unwrap_or(-1), v)
 }
@@ -604,7 +604,7 @@ fn committed_links_are_never_followed() {
     // ... nor a log named outside .giong.
     std::fs::write(
         dir.join(".giong/dev.json"),
-        json!({ "log": log }).to_string(),
+        json!({ "log": log.display().to_string() }).to_string(),
     )
     .unwrap();
     let (exit, r) = giong(&dir, &["record", "list"], &[]);

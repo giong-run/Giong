@@ -9,7 +9,7 @@
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use giong_json::{json, Value};
 
 use super::routes::MCP_FLAG;
 use super::Command;
@@ -97,9 +97,8 @@ fn num(v: &Value) -> String {
         Value::Number(n) => match (n.as_u64(), n.as_i64(), n.as_f64()) {
             (Some(u), _, _) => u.to_string(),
             (_, Some(i), _) => i.to_string(),
-            (_, _, Some(f)) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{f:.0}"),
-            (_, _, Some(f)) => format!("{f:.2}"),
-            _ => n.to_string(),
+            (_, _, f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{f:.0}"),
+            (_, _, f) => format!("{f:.2}"),
         },
         other => other.to_string(),
     }
@@ -456,7 +455,7 @@ mod tests {
         assert!(s.contains("2300 ms in src/main.rs:40:9"), "{s}");
         assert!(s.contains("TASKS 4 live at 2 spawn locations"), "{s}");
         assert!(s.contains("giong-http/src/server.rs:200:13"), "{s}");
-        // In the order the service gives them (serde_json keeps it).
+        // In the order the service gives them (giong_json keeps it).
         assert!(
             s.contains("postgres pool db:5432/app: open 4, idle 3"),
             "{s}"

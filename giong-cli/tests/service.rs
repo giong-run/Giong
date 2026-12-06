@@ -11,8 +11,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use giong_json::Value;
 use giong_web::{Error, Req, Response, Router};
-use serde_json::Value;
 
 async fn ok(_req: Req) -> Result<Response, Error> {
     Ok(Response::text("ok"))
@@ -141,7 +141,7 @@ fn giong(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
     }
     let out = cmd.output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    let report: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+    let report: Value = giong_json::parse(&text).unwrap_or_else(|e| {
         panic!(
             "not JSON ({e}): {text}\nstderr: {}",
             String::from_utf8_lossy(&out.stderr)
@@ -159,7 +159,7 @@ fn routes_lists_every_route_with_curl_lines() {
     assert_eq!(r["command"], "routes");
     let apps = r["data"]["apps"].as_array().unwrap();
     assert_eq!(apps.len(), 1, "{r}");
-    assert_eq!(apps[0]["workers"], serde_json::json!([0, 1]));
+    assert_eq!(apps[0]["workers"], giong_json::json!([0, 1]));
     let rows: Vec<(String, String)> = apps[0]["routes"]
         .as_array()
         .unwrap()
@@ -218,7 +218,7 @@ fn openapi_writes_a_document_for_the_routes() {
         &[],
     );
     assert_eq!(status, 0, "{r}");
-    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let doc: Value = giong_json::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(doc, r["data"]["document"]);
     assert_eq!(doc["info"]["title"], "users api");
     assert_eq!(doc["servers"][0]["url"], "http://localhost:9000");
@@ -315,7 +315,7 @@ fn the_service_is_found_through_giong_mcp_and_dev_json() {
     let sock = svc.mcp.strip_prefix("unix:").unwrap();
     std::fs::write(
         dir.join(".giong/dev.json"),
-        serde_json::json!({ "pid": 1, "mcp_socket": sock, "listen": ["0.0.0.0:3000"] }).to_string(),
+        giong_json::json!({ "pid": 1, "mcp_socket": sock, "listen": ["0.0.0.0:3000"] }).to_string(),
     )
     .unwrap();
     let (status, r) = giong(&dir, &["routes"], &[]);

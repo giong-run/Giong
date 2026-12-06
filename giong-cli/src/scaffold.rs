@@ -189,7 +189,7 @@ const TAKEN: &[&str] = &[
     "examples",
     "incremental",
     "serde",
-    "serde_json",
+    "giong_json",
     // SQLite, the default database of `giong new`.
     "rusqlite",
     "giong",
