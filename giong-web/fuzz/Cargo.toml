@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# fast-gzip: the gzip target checks libdeflate as well as miniz_oxide.
+# fast-gzip: the gzip target checks libdeflate as well as giong-flate.
 giong-web = { path = "..", features = ["serde", "fast-gzip"] }
 # The app in giong-web's src/fuzzing.rs derives its types.
 serde = { version = "1", features = ["derive"] }

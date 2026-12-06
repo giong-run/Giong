@@ -382,38 +382,13 @@ impl Deframer {
 
 // ----------------------------------------------------------------- gzip
 
-fn crc32(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0u32; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    0xedb8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
-            table[i] = c;
-            i += 1;
-        }
-        table
-    };
-    let mut crc = !0u32;
-    for &b in data {
-        crc = TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
+use giong_flate::crc32;
 
 /// One gzip member (RFC 1952) holding `data`.
 pub(crate) fn gzip_compress(data: &[u8]) -> Vec<u8> {
     // Level 1: messages are small and sent once; speed matters more than
     // the last few percent.
-    let deflated = miniz_oxide::deflate::compress_to_vec(data, 1);
+    let deflated = giong_flate::deflate(data, 1);
     let mut out = Vec::with_capacity(deflated.len() + 18);
     out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
     out.extend_from_slice(&deflated);
@@ -459,8 +434,8 @@ pub(crate) fn gzip_decompress(data: &[u8], max: usize) -> Result<Vec<u8>, Status
         return Err(bad("the header is cut short"));
     }
     let (body, tail) = data[at..].split_at(data.len() - at - 8);
-    let plain = miniz_oxide::inflate::decompress_to_vec_with_limit(body, max).map_err(|e| {
-        if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) {
+    let plain = giong_flate::inflate(body, max).map_err(|e| {
+        if e.kind() == giong_flate::ErrorKind::TooLarge {
             too_large("a received message, once decompressed,", max + 1, max)
         } else {
             bad("the deflate data is damaged")

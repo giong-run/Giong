@@ -1,0 +1,7 @@
+date: 2026-12-05T23:18Z
+cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
+cores: 4
+kernel: 6.18.44-fc-v1252
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+pinned to cpu: 2
+giong-flate build: branch own-flate-port (from d30e61f5); miniz_oxide build: d30e61f5
