@@ -13,7 +13,13 @@
 #     stream is read back by the others: giong-flate's by miniz_oxide and
 #     miniz_oxide's by giong-flate.
 #   * decode-6.tsv: decompression alone of the same stream (miniz_oxide's
-#     at level 6), the two decoders alternated, fastest of RUNS (15).
+#     at level 6), giong-flate, miniz_oxide and libdeflate alternated,
+#     fastest of RUNS (15).
+#   * decode-6-libdeflate-stream.tsv: the same with libdeflate's level-6
+#     stream.
+#   * gzip-bodies.tsv: gzip bodies of 1 KiB to 1 MiB (JSON and Silesia
+#     slices, made by libdeflate) decompressed whole, giong-flate against
+#     libdeflate, µs per body (fastest of 5 rounds).
 #   * small.txt: JSON bodies of 1, 8 and 64 KiB through a reused compressor,
 #     as a server compresses responses, µs per body (fastest of 5 rounds).
 #
@@ -75,6 +81,9 @@ echo "levels 1-9 on Silesia..." >&2
 LEVELS="1 2 3 4 5 6 7 8 9" taskset -c "$CPU" flate/target/release/flate-bench "${files[@]}" > "$OUT/raw.tsv"
 echo "decompression alone..." >&2
 taskset -c "$CPU" flate/target/release/dbench 6 "${files[@]}" > "$OUT/decode-6.tsv"
+SOURCE=libdeflate taskset -c "$CPU" flate/target/release/dbench 6 "${files[@]}" > "$OUT/decode-6-libdeflate-stream.tsv"
+echo "gzip bodies..." >&2
+taskset -c "$CPU" flate/target/release/gzdec "$CORPUS" > "$OUT/gzip-bodies.tsv"
 echo "small bodies..." >&2
 taskset -c "$CPU" flate/target/release/small > "$OUT/small.txt"
 

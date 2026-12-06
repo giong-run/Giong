@@ -57,16 +57,17 @@ loss in [bench/results/flate](../bench/results/flate/README.md)):
 
 | | giong-flate | miniz_oxide |
 |---|---|---|
-| level 1: size, compression speed | **37.2%**, **222 MB/s** | 41.3%, 193 MB/s |
-| level 6: size, compression speed | **32.11%**, **34.3 MB/s** | 32.13%, 30.5 MB/s |
-| level 9: size, compression speed | **31.94%**, **18.1 MB/s** | 31.99%, 16.6 MB/s |
-| decompression, same stream | **495 MB/s** | 417 MB/s |
-| 8 KiB JSON body, level 1 / level 6 | **12.4 / 44.2 µs** | 16.0 / 70.7 µs |
+| level 1: size, compression speed | **37.2%**, **230 MB/s** | 41.3%, 207 MB/s |
+| level 6: size, compression speed | **32.11%**, **36.7 MB/s** | 32.13%, 33.2 MB/s |
+| level 9: size, compression speed | **31.94%**, **19.7 MB/s** | 31.99%, 18.3 MB/s |
+| decompression, same stream | **806 MB/s** | 470 MB/s |
+| 8 KiB JSON body, level 1 / level 6 | **11.8 / 40.6 µs** | 14.7 / 68.6 µs |
 
-It is not the fastest: libdeflate (C) compresses 1.1 to 3 times as fast and decompresses
-about twice as fast. Where giong-flate loses to miniz_oxide: 0.2-0.3% larger output at
-levels 2 and 5, slower compression of some text files at levels 2-9 (dickens down to 0.83
-times), and x-ray decompression at 0.94 times.
+It is not the fastest: libdeflate (C) compresses 1.1 to 2.6 times as fast and
+decompresses 1.1 to 1.2 times as fast (806 against 918 MB/s on the same stream; the
+decoder follows libdeflate's design, in safe Rust). Where giong-flate loses to
+miniz_oxide: 0.2-0.3% larger output at levels 2 and 5, and slower compression of some
+text files at levels 2-9 (dickens down to 0.83 times).
 
 ## How it is checked
 

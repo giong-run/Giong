@@ -207,6 +207,39 @@ fn pieces_of_every_size_decode_the_same() {
     }
 }
 
+/// Every input, from both encoders, read through small and large output
+/// pieces: small pieces keep the decoder on its careful path, large ones on
+/// its fast path with the window in between.
+#[test]
+fn every_input_decodes_the_same_through_any_output_piece() {
+    for data in inputs() {
+        for level in [1u8, 6, 9] {
+            for packed in [
+                giong_flate::deflate(&data, level),
+                miniz_oxide::deflate::compress_to_vec(&data, level),
+            ] {
+                for out_step in [1, 13, 300, 70_000] {
+                    let mut d = Inflate::new();
+                    let mut got = Vec::new();
+                    let mut buf = vec![0u8; out_step];
+                    let mut at = 0;
+                    while !d.is_done() {
+                        let step = d.decompress(&packed[at..], &mut buf).unwrap();
+                        assert!(step.read + step.written > 0, "stuck at {}", got.len());
+                        got.extend_from_slice(&buf[..step.written]);
+                        at += step.read;
+                    }
+                    assert!(
+                        got == data,
+                        "level {level}, piece {out_step}, {} bytes",
+                        data.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn compressing_in_pieces_gives_the_same_stream() {
     let data = inputs().swap_remove(16);
