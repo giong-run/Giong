@@ -112,6 +112,66 @@ fn oneshot_receive_can_be_cancelled_and_resumed() {
     });
 }
 
+/// The two ends of many channels go at once on two threads, one sending
+/// and the other dropping its receiver, sometimes after waiting: every value
+/// is dropped exactly once (handed back to the sender or dropped with the
+/// receiver), and nothing else is left behind.
+#[test]
+fn oneshot_values_are_dropped_once_when_both_ends_go_at_once() {
+    let live = Arc::new(AtomicUsize::new(0));
+    let rounds = if cfg!(miri) { 20 } else { 2_000 };
+    for i in 0..rounds {
+        let (tx, mut rx) = oneshot::channel();
+        let value = Tracked::new(&live);
+        let sender = std::thread::spawn(move || {
+            // Handed back if the receiver is gone, dropped here then.
+            let _ = tx.send(value);
+        });
+        if i % 2 == 0 {
+            // Wait first, so that the sender has a waker to wake.
+            giong::block_on(async {
+                let _ = timeout(Duration::from_micros(1), &mut rx).await;
+            });
+        }
+        drop(rx);
+        sender.join().unwrap();
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+/// `Sender::closed` waits on one thread while the receiver is dropped on
+/// another.
+#[test]
+fn oneshot_closed_wakes_across_threads() {
+    let rounds = if cfg!(miri) { 5 } else { 500 };
+    giong::block_on(async {
+        for _ in 0..rounds {
+            let (tx, rx) = oneshot::channel::<u32>();
+            let thread = std::thread::spawn(move || drop(rx));
+            timeout(Duration::from_secs(10), tx.closed()).await.unwrap();
+            assert!(tx.is_closed());
+            thread.join().unwrap();
+        }
+    });
+}
+
+/// A receiver polled by one task and then awaited by another (a new waker)
+/// still gets the value sent from a third thread.
+#[test]
+fn oneshot_receiver_moved_to_another_task_gets_the_value() {
+    giong::block_on(async {
+        let (tx, mut rx) = oneshot::channel();
+        assert!(timeout(Duration::from_millis(1), &mut rx).await.is_err());
+        let task = giong::spawn(async move { rx.await });
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            tx.send(9).unwrap();
+        });
+        assert_eq!(task.await.unwrap(), Ok(9));
+        thread.join().unwrap();
+    });
+}
+
 // ------------------------------------------------------------------ bounded
 
 #[test]

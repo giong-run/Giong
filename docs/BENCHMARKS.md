@@ -703,27 +703,33 @@ Measured on 2026-11-17 on the same machine; the run before the page-cache path i
 `bench/core.sh 5`: tasks, channels, timers and loopback TCP against Tokio (current thread,
 `LocalSet`, multi-thread), Monoio, Glommio, compio and smol, each on its own scheduler and
 channels, pinned to two cores. Median nanoseconds per operation over five rounds, lower is
-better; giong on io_uring (epoll in parentheses). Method, every runtime and the raw data:
-[bench/results/core/vm](../bench/results/core/vm/README.md).
+better; giong on io_uring (epoll in parentheses). Measured on 2026-12-06; method and every
+runtime: [bench/results/core/vm](../bench/results/core/vm/README.md), this run's raw data:
+[bench/results/core/vm-2026-12-06](../bench/results/core/vm-2026-12-06/README.md).
 
 | ns per operation | giong | Tokio (best) | Monoio | Glommio | compio | smol |
 |---|---|---|---|---|---|---|
-| spawn and join a task | **91.5** (93.3) | 174 | 59.1 | 91.5 | 89.9 | 272 |
-| yield | **23.7** (28.7) | 62.3 | 49.5 | 45.0 | 30.5 | 138 |
-| unbounded channel, one producer | **30.9** (24.3) | 57.9 | 13.8 | 23.4 | 118 | 109 |
-| oneshot answered by a new task | **293** (276) | 527 | 218 | 208 | 415 | 1,793 |
-| 1,000 tasks pass a token | **220** (224) | 289 | 91.8 | 343 | 585 | 484 |
-| 100,000 sleeping tasks, per task | **688** (736) | 886 | 1,497 | 1,328 | 951 | 1,231 |
-| a plain thread feeds a task | **64.0** (68.9) | 155 | 185 | 170 | 223 | 211 |
-| one byte back and forth over TCP | **4,652** (5,304) | 5,231 | 5,181 | 13,517 | 5,257 | 8,851 |
-| resolve `localhost` | **171** (186) | 28,564 | | | | 28,643 |
+| spawn and join a task | **52.1** (55.3) | 129 | 43.5 | 67.3 | 68.9 | 196 |
+| yield | **14.0** (16.1) | 44.1 | 36.7 | 36.0 | 21.2 | 99.7 |
+| two tasks bounce a value | **146** (150) | 338 | 126 | 138 | 446 | 1,300 |
+| unbounded channel, one producer | **16.8** (17.4) | 39.3 | 11.3 | 19.4 | 78.7 | 78.5 |
+| bounded channel, four producers | **29.3** (29.4) | 67.3 | 19.0 | 35.4 | 71.8 | 78.4 |
+| oneshot answered by a new task | **118** (125) | 374 | 149 | 157 | 302 | 1,206 |
+| 1,000 tasks pass a token | **84.1** (85.9) | 201 | 64.9 | 252 | 544 | 322 |
+| 100,000 sleeping tasks, per task | **719** (615) | 759 | 1,323 | 1,044 | 698 | 760 |
+| a plain thread feeds a task | **53.7** (62.9) | 172 | 136 | 129 | 174 | 198 |
+| one byte back and forth over TCP | **2,926** (3,022) | 3,003 | 3,039 | 8,975 | 3,231 | 5,150 |
+| resolve `localhost` | **133** (133) | 31,018 | | | | 31,175 |
 
 - **giong is ahead of every Tokio flavour in every row**, except TCP round trips on epoll,
   where both make the same system calls and are level within noise.
-- **Monoio and Glommio are ahead on spawning, channels and oneshots.** Their tasks and channels
-  only work within one thread, with no atomic operations; giong's carry values between threads
-  and workers as well (the "plain thread" row, where giong is 2.4 to 3.5 times faster than every
-  other runtime).
+- **giong is ahead of Monoio and Glommio on oneshots and yields. Monoio is ahead on
+  spawning, channels within one thread and the token chain, Glommio on bouncing a value.**
+  Their tasks and channels only work within one thread, with no atomic operations; giong's
+  carry values between threads and workers as well (the "plain thread" row, where giong is
+  2.4 to 3.7 times faster than every other runtime).
+- compio's 100,000 sleeping tasks (698) and giong's on io_uring (719) are level: the ranges
+  overlap (giong 573 to 786).
 - `localhost` is answered from giong's cache of `/etc/hosts`; Tokio and smol call
   `getaddrinfo` on a blocking thread every time. Monoio, Glommio and compio have no resolver.
 

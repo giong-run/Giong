@@ -201,6 +201,8 @@ run_loom() {
     echo "== loom models"
     RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loom" \
         cargo test --release --quiet --lib notify
+    RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loom" \
+        cargo test --release --quiet --lib sync::oneshot
     echo "== lost wake-up race on real hardware"
     cargo test --release --quiet --test wake -- --ignored
 }

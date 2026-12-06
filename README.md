@@ -534,7 +534,7 @@ For each job a service has, try these in order and take the first that fits:
 | Messages between processes on one host (Linux) | `giong::ipc` | `tokio::net::UnixStream` | Shared memory: 6.7 times giong's own `UnixStream` on round trips with spinning workers (1.00 against 6.73 µs) and 8.3 times without; 2.0 to 2.1 times on streams of small messages, at half the CPU; not measured against Tokio ([results](bench/results/ipc-giong/README.md)) |
 | Files | `giong::fs` | `tokio::fs` | 8 times Tokio on reads at an offset, 3.2 to 4.1 times on whole small files ([File I/O](docs/BENCHMARKS.md#file-io)) |
 | Name lookups | `giong::net::lookup_host`, `net::Resolver` | `tokio::net::lookup_host`, hickory-resolver | `localhost` from `/etc/hosts`: 171 ns against Tokio's 28.6 µs ([Core primitives](docs/BENCHMARKS.md#core-primitives)); DNS over the network not measured |
-| Tasks, timers, channels | `giong::spawn`, `giong::time`, `giong::sync` (`mpsc`, `oneshot`) | `tokio::spawn`, `tokio::time`, `tokio::sync` | 1.3 to 2.6 times Tokio; Monoio and Glommio are ahead on spawning and channels within one thread ([Core primitives](docs/BENCHMARKS.md#core-primitives)) |
+| Tasks, timers, channels | `giong::spawn`, `giong::time`, `giong::sync` (`mpsc`, `oneshot`) | `tokio::spawn`, `tokio::time`, `tokio::sync` | 1.06 to 3.2 times Tokio; ahead of Monoio and Glommio on oneshots, Monoio ahead on spawning and channels within one thread ([Core primitives](docs/BENCHMARKS.md#core-primitives)) |
 | A gRPC server or client | [`giong-grpc`](giong-grpc/README.md), with [`giong-grpc-build`](giong-grpc-build/README.md) | tonic, prost | 1.3 to 1.5 times tonic on 100-byte unary calls, 1.2 to 1.25 times on 10 kB ones, 3.8 to 4.0 times on server streams, half the memory per open stream; a one-thread client level to 14% ahead ([giong-grpc](giong-grpc/README.md#measured-against-tonic)) |
 | Protocol Buffers | [`giong-proto`](giong-proto/README.md) | prost | Views over the receive buffer, no allocation per field; not measured on its own against prost |
 | HTTP/3, QUIC | `giong-http`, feature `http3`; [`giong-quic`](giong-quic/README.md) | quinn, h3 | The same QUIC engine (quinn-proto) on giong's UDP sockets: level with it on Tokio, 18% less CPU per request than quinn ([QUIC](docs/BENCHMARKS.md#quic)); HTTP/3 end to end not measured yet |
@@ -542,8 +542,8 @@ For each job a service has, try these in order and take the first that fits:
 
 Where a giong crate is not ahead, the sections linked above say so: over one shared
 connection giong-postgres is 7–9% below tokio-postgres at the median, a blocking `std`
-read of a whole small cached file beats every async one, Monoio and Glommio spawn tasks and
-pass values within one thread faster, and TLS handshakes cost the same on both once axum's
+read of a whole small cached file beats every async one, Monoio spawns tasks and passes
+values over channels within one thread faster, and TLS handshakes cost the same on both once axum's
 rustls is set to the cipher suite giong-tls prefers.
 
 What `Compat` adds is measured on its own, on one TCP stream with no protocol on top
@@ -766,7 +766,9 @@ Also:
   that wake its tasks (`src/notify.rs`) are model-checked under every interleaving and
   memory-ordering outcome loom explores. It found a lost wake-up: a task waiting on state
   shared without a lock could sleep forever (about 70 in a million cross-thread wake-ups
-  on x86); fixed, and `tests/wake.rs` runs that race on the real CPU.
+  on x86); fixed, and `tests/wake.rs` runs that race on the real CPU. The lock-free
+  oneshot channel (`src/sync/oneshot.rs`) has models of its own: a value is delivered or
+  dropped exactly once and no wake-up is lost, whichever end goes first.
 - **Coverage-guided fuzzing** (`giong-http/fuzz/`, cargo-fuzz): the request-head parser,
   the chunked decoder, and whole connections over an in-memory transport, in pieces of
   random size. 18 million inputs locally without a finding; CI fuzzes every night and keeps

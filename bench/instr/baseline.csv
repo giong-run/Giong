@@ -279,14 +279,20 @@
 # perf-recv-pool-memory.md, bench/results/pool-memory/), measured on main
 # d5cdd1f and on the change, 3 rounds on a 4-vCPU cloud VM: +10.0, -5.9,
 # -8.1 and -8.0; every other row within 0.1%.
+# The oneshot, spawn and channel instruction rows: a lock-free oneshot and a
+# swap-free first poll (changelog.d/faster-oneshot-and-polls.md,
+# bench/results/core/vm-2026-12-06/), measured on main 748c635 and on the
+# change, 3 rounds on a 4-vCPU cloud VM: oneshot -130.0 (-46.7%), spawn and
+# channel +3.0 (a reference count read before each poll) on both drivers; every
+# other row within 0.1%.
 driver,case,metric,value,tolerance_pct
-io_uring,spawn,instructions,1011.4,1
+io_uring,spawn,instructions,1014.4,1
 io_uring,spawn,allocations,0.000,1
 io_uring,yield,instructions,321.2,1
 io_uring,yield,allocations,0.000,1
-io_uring,oneshot,instructions,278.1,1
+io_uring,oneshot,instructions,148.1,1
 io_uring,oneshot,allocations,1.000,1
-io_uring,channel,instructions,1375.4,1
+io_uring,channel,instructions,1378.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
@@ -328,13 +334,13 @@ io_uring,idle-https,allocations,125.580,1
 io_uring,idle-h2-tls,heap_bytes,3306.4,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,143.500,1
-epoll,spawn,instructions,979.5,1
+epoll,spawn,instructions,982.5,1
 epoll,spawn,allocations,0.000,1
 epoll,yield,instructions,306.2,1
 epoll,yield,allocations,0.000,1
-epoll,oneshot,instructions,278.1,1
+epoll,oneshot,instructions,148.1,1
 epoll,oneshot,allocations,1.000,1
-epoll,channel,instructions,1341.5,1
+epoll,channel,instructions,1344.5,1
 epoll,channel,allocations,0.000,1
 epoll,timeout,instructions,98.1,1
 epoll,timeout,allocations,0.000,1
