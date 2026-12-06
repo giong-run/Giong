@@ -713,7 +713,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # About 35 minutes on a usual runner and 48 to 49 on a slow one
+    # (2026-12-06, 15 merge-queue jobs); one slow run reached 50 and was
+    # cancelled, ejecting a pull request that had nothing to do with it.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
