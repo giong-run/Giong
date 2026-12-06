@@ -13,6 +13,7 @@
 # PATHS_LINES (default 6): datagrams printed after each change of address.
 set -uo pipefail
 lines=${PATHS_LINES:-6}
+tshark --version 2>/dev/null | head -n 1
 
 # The connection IDs each side announced: the source IDs of its long
 # packets and those of its NEW_CONNECTION_ID frames, with when it retired

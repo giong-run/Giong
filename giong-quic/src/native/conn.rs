@@ -269,6 +269,10 @@ enum State {
     Closed,
 }
 
+/// A server keeps this many 1-RTT packets that came before its handshake
+/// completed.
+const EARLY_SHORT_KEPT: usize = 4;
+
 /// A client remembers this many of the server's last tokens.
 const NEW_TOKENS_KEPT: usize = 8;
 
@@ -440,6 +444,8 @@ pub struct Connection {
     original_dcid: ConnectionId,
     /// A client takes the server's Source Connection ID once.
     remote_cid_set: bool,
+    /// Client: the Source Connection ID of the server's first Initial.
+    server_scid: Option<ConnectionId>,
     /// The token every Initial carries: the one of the server's Retry
     /// after it came (RFC 9000, 17.2.5), before that the one an earlier
     /// connection got in a NEW_TOKEN frame ([`Connection::set_token`]).
@@ -485,6 +491,10 @@ pub struct Connection {
     path_only: Option<PathFrames>,
     /// The packet being handled is a 0-RTT one.
     rx_zero_rtt: bool,
+    /// Server: 1-RTT packets that came before the handshake completed,
+    /// with where they came from and their ECN codepoint, read once it has
+    /// (RFC 9001, 5.7).
+    early_short: Vec<(Vec<u8>, Option<SocketAddr>, Option<EcnCodepoint>)>,
     /// Tests: the next this many packets go out with a reserved header bit
     /// set, as a broken peer's would.
     #[cfg(test)]
@@ -740,6 +750,7 @@ impl Connection {
             path_dcid: local_cid,
             original_dcid,
             remote_cid_set: false,
+            server_scid: None,
             token: Vec::new(),
             retry_scid: None,
             peer_params: None,
@@ -767,6 +778,7 @@ impl Connection {
             prev_path: None,
             path_only: None,
             rx_zero_rtt: false,
+            early_short: Vec::new(),
             #[cfg(test)]
             reserved_out: 0,
             #[cfg(test)]
@@ -1363,6 +1375,27 @@ impl Connection {
     }
 
     fn handle_datagram(&mut self, now: Instant, datagram: &mut [u8]) {
+        self.read_datagram(now, datagram);
+        if self.state == State::Established && !self.early_short.is_empty() {
+            // The handshake completed: the 1-RTT packets that waited, as if
+            // they came now (counted already as they arrived).
+            let (rx_from, rx_ecn, rx_len) = (self.rx_from, self.rx_ecn, self.rx_len);
+            for (mut packet, from, ecn) in std::mem::take(&mut self.early_short) {
+                if self.state != State::Established {
+                    break;
+                }
+                (self.rx_from, self.rx_ecn, self.rx_len) = (from, ecn, packet.len());
+                if let Some(p) = Self::parse(&packet, self.local_cid.len()) {
+                    if let Err(e) = self.handle_packet(now, &mut packet, &p) {
+                        self.fail(e);
+                    }
+                }
+            }
+            (self.rx_from, self.rx_ecn, self.rx_len) = (rx_from, rx_ecn, rx_len);
+        }
+    }
+
+    fn read_datagram(&mut self, now: Instant, datagram: &mut [u8]) {
         if matches!(self.state, State::Draining | State::Closed) {
             return;
         }
@@ -1390,6 +1423,20 @@ impl Connection {
                 return;
             };
             let len = p.len;
+            if p.kind == Kind::Short
+                && self.side == Initiator::Server
+                && self.state == State::Handshaking
+            {
+                // A server reads no 1-RTT packet before the handshake is
+                // complete (RFC 9001, 5.7): acknowledged, it would tell the
+                // client its handshake was confirmed, and a client whose
+                // Finished was lost would never send it again. A few wait.
+                if self.early_short.len() < EARLY_SHORT_KEPT {
+                    self.early_short
+                        .push((rest.to_vec(), self.rx_from, self.rx_ecn));
+                }
+                return;
+            }
             let opened = self.opened;
             if let Err(e) = self.handle_packet(now, rest, &p) {
                 self.fail(e);
@@ -1651,6 +1698,14 @@ impl Connection {
         {
             return Ok(());
         }
+        if p.kind != Kind::Short && self.server_scid.is_some_and(|scid| scid != p.scid) {
+            // After the server's first Initial, a client takes no long
+            // packet from another Source Connection ID (RFC 9000, 7.2): a
+            // server that set up a second connection for a copy of the
+            // ClientHello answers from it, and its ServerHello would bring
+            // transport parameters naming the other ID.
+            return Ok(());
+        }
         let i = sidx(space);
         let (hp, current): (
             &dyn rustls::quic::HeaderProtectionKey,
@@ -1764,6 +1819,7 @@ impl Connection {
         if self.side == Initiator::Client && space == SpaceId::Initial && !self.remote_cid_set {
             self.remote_cid = p.scid;
             self.remote_cid_set = true;
+            self.server_scid = Some(p.scid);
         }
         if self.side == Initiator::Server && space == SpaceId::Handshake {
             // A Handshake packet proves the client's address (RFC 9000,
@@ -4768,6 +4824,147 @@ mod tests {
         }
         assert!(p.client.is_established() && p.server.is_established());
         assert!(shorts > 0);
+    }
+
+    #[test]
+    fn a_client_takes_long_packets_only_from_the_first_server_id() {
+        // msquic's server in the interop runner's handshakeloss case: a
+        // copy of the ClientHello set up a second server connection, whose
+        // ServerHello the client took after the first one's Initial; its
+        // transport parameters then named the other ID ("initial_source_
+        // connection_id does not match"). RFC 9000, 7.2: after the first
+        // Initial, packets from another Source Connection ID are dropped.
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let first = buf[..n].to_vec();
+        let h = packet::parse(&first, 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let accept = |local: u8| {
+            let mut s =
+                Connection::accept(sc.clone(), Config::default(), cid(local), dcid, scid, now)
+                    .unwrap();
+            s.handle(now, &mut first.clone());
+            s
+        };
+        let (mut a, mut b) = (accept(2), accept(3));
+        // A's Initial comes first: the client takes A's ID.
+        let n = a.poll_transmit(now, &mut buf).unwrap();
+        let mut held = Vec::new();
+        let at = packet::parse(&buf[..n], 8).unwrap().len;
+        client.handle(now, &mut buf[..at]);
+        held.push(buf[at..n].to_vec());
+        while let Some(n) = a.poll_transmit(now, &mut buf) {
+            held.push(buf[..n].to_vec());
+        }
+        assert_eq!(client.remote_cid, cid(2));
+        // B's datagrams are not read at all.
+        let opened = client.opened;
+        while let Some(n) = b.poll_transmit(now, &mut buf) {
+            client.handle(now, &mut buf[..n]);
+        }
+        assert_eq!(client.opened, opened);
+        assert!(!client.has_ended());
+        // The handshake completes with A.
+        for mut d in held {
+            client.handle(now, &mut d);
+        }
+        let mut t = now;
+        for _ in 0..400 {
+            while let Some(n) = client.poll_transmit(t, &mut buf) {
+                a.handle(t, &mut buf[..n]);
+            }
+            while let Some(n) = a.poll_transmit(t, &mut buf) {
+                client.handle(t, &mut buf[..n]);
+            }
+            if client.is_established() && a.is_established() {
+                break;
+            }
+            t += Duration::from_millis(25);
+            client.on_timeout(t);
+            a.on_timeout(t);
+        }
+        assert!(client.is_established() && a.is_established());
+        assert_eq!(client.remote_cid, cid(2));
+    }
+
+    #[test]
+    fn a_server_reads_no_short_packet_before_its_handshake_completes() {
+        // msquic's client in the interop runner's handshakeloss case: its
+        // Finished was lost, its request in a 1-RTT packet was not. A server
+        // that acknowledged the request confirmed the handshake for the
+        // client (RFC 9001, 4.1.2), which dropped its Handshake keys and
+        // never sent its Finished again; the server waited for it until
+        // the idle timeout.
+        let mut p = pair(Config::default());
+        let mut buf = vec![0; 65536];
+        while let Some((n, ecn)) = p.server.poll_transmit_ecn(p.now, &mut buf) {
+            p.client.handle_ecn(p.now, &mut buf[..n], ecn);
+        }
+        assert!(p.client.is_established());
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from_static(b"GET /\r\n"));
+        p.client.finish(id);
+        // The client's Handshake packets are held back; its 1-RTT ones go.
+        let mut held = Vec::new();
+        let mut shorts = 0;
+        while let Some((n, ecn)) = p.client.poll_transmit_ecn(p.now, &mut buf) {
+            let mut at = 0;
+            while at < n {
+                let h = packet::parse(&buf[at..n], 8).unwrap();
+                if h.kind == Kind::Short {
+                    p.server.handle_ecn(p.now, &mut buf[at..n], ecn);
+                    shorts += 1;
+                    break;
+                }
+                at += h.len;
+            }
+            if at > 0 {
+                held.push(buf[..at.min(n)].to_vec());
+            }
+        }
+        assert!(shorts > 0 && !held.is_empty());
+        assert!(!p.server.is_established());
+        // The server has read none of them, so nothing it sends, its
+        // delayed ACKs included, acknowledges one (a peer would take that
+        // as confirmation).
+        for _ in 0..4 {
+            while let Some((n, ecn)) = p.server.poll_transmit_ecn(p.now, &mut buf) {
+                p.client.handle_ecn(p.now, &mut buf[..n], ecn);
+            }
+            p.now += Duration::from_millis(30);
+            p.server.on_timeout(p.now);
+        }
+        assert_eq!(
+            p.server.spaces[sidx(SpaceId::Data)].largest_received(),
+            None
+        );
+        assert_eq!(p.client.spaces[sidx(SpaceId::Data)].largest_acked(), None);
+        // The Finished arrives: the request that waited is read, with no
+        // new packet from the client.
+        for mut d in held {
+            p.server.handle(p.now, &mut d);
+        }
+        assert!(p.server.is_established());
+        assert_eq!(p.server.accept_stream(), Some(id));
+        let mut got = Vec::new();
+        p.server.read(id, |b| got.extend_from_slice(b));
+        assert_eq!(got, b"GET /\r\n");
+        p.run(|_, _| {});
+        assert!(p.client.confirmed);
     }
 
     #[test]

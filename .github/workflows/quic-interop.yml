@@ -79,10 +79,15 @@ jobs:
           sudo apt-get install -y -q --allow-downgrades "docker-ce=$v" "docker-ce-cli=$v"
           docker version
           docker compose version
+      # Wireshark from its stable PPA: the 4.2 of Ubuntu 24.04 decrypted
+      # none of the 1-RTT packets of ngtcp2's server (which starts its
+      # packet numbers at a random value), so every rebind and migration
+      # check against it failed on the trace, whatever the client did.
       - name: "net: install tshark"
         uses: ./.github/actions/apt-install
         with:
           packages: tshark
+          setup: sudo add-apt-repository -y ppa:wireshark-dev/stable
       - name: "net: install the runner's Python packages"
         run: |
           python3 -m venv "$RUNNER_TEMP/qir"
