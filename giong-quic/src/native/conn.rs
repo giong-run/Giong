@@ -2444,7 +2444,17 @@ impl Connection {
             return;
         }
         let i = sidx(space);
-        let unacked: Vec<Retx> = self.spaces[i]
+        if !self.crypto_again(space) {
+            return;
+        }
+        self.speedups -= 1;
+        self.probes[i] = self.probes[i].max(1);
+    }
+
+    /// Queues `space`'s unacknowledged CRYPTO data to go again; `false`
+    /// when there is none.
+    fn crypto_again(&mut self, space: SpaceId) -> bool {
+        let unacked: Vec<Retx> = self.spaces[sidx(space)]
             .sent()
             .filter(|p| p.ack_eliciting)
             .filter_map(|p| self.retx.get(&p.token))
@@ -2453,13 +2463,12 @@ impl Connection {
             .cloned()
             .collect();
         if unacked.is_empty() {
-            return;
+            return false;
         }
-        self.speedups -= 1;
-        self.probes[i] = self.probes[i].max(1);
         for r in unacked {
             self.on_lost(r);
         }
+        true
     }
 
     /// A PTO fired in `space`: up to two ack-eliciting probes, carrying the
@@ -3727,6 +3736,20 @@ impl Connection {
             if space == SpaceId::Data && !self.ack_only {
                 w = self.write_control(&mut out[..end], w, &mut records, &mut eliciting);
             }
+            // A handshake probe with nothing new to send carries the
+            // unacknowledged CRYPTO data again, so both probes of a PTO bring
+            // it, not one and a PING (RFC 9002, 6.2.4): under loss the
+            // ClientHello gets through twice as often, and msquic's server,
+            // when only the PING arrives, answers from the client's own
+            // Destination Connection ID before its ServerHello from another.
+            if space != SpaceId::Data
+                && self.probes[i] > 0
+                && !self.ack_only
+                && !self.probe_only
+                && !self.hs.has_crypto(space)
+            {
+                self.crypto_again(space);
+            }
             // CRYPTO.
             loop {
                 let avail = end - w;
@@ -4512,6 +4535,47 @@ mod tests {
         );
     }
 
+    /// Both probes of a client's PTO carry the ClientHello, not one and a
+    /// PING: msquic's server, given only the PING, answered from the
+    /// client's own Destination Connection ID before its ServerHello from
+    /// another, and the interop runner counted two handshakes.
+    #[test]
+    fn both_probes_of_a_client_pto_carry_the_client_hello() {
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        // The first flight is lost.
+        while client.poll_transmit(now, &mut buf).is_some() {}
+        let t = client.next_timeout().unwrap();
+        client.on_timeout(t);
+        let mut probes = Vec::new();
+        while let Some(n) = client.poll_transmit(t, &mut buf) {
+            probes.push(buf[..n].to_vec());
+        }
+        assert_eq!(probes.len(), 2);
+        for mut d in probes {
+            let mut s =
+                Connection::accept(sc.clone(), Config::default(), cid(2), dcid, scid, t).unwrap();
+            s.handle(t, &mut d);
+            assert!(s.hs.crypto_received(SpaceId::Initial) > 0);
+        }
+    }
+
     /// Either half of the ClientHello lost: the client's probe timeout
     /// brings it back.
     #[test]
@@ -5119,7 +5183,8 @@ mod tests {
             }
         }
         times.sort();
-        // Measured: p50 27 ms, p99 8 s of virtual time (15.4 s before).
+        // Measured: p50 27 ms, p99 5 s, slowest 27 s of virtual time (p99 8 s
+        // and slowest 88 s with one probe of a PTO a bare PING; 15.4 s before).
         assert!(times[times.len() * 99 / 100] < Duration::from_secs(10));
     }
 
