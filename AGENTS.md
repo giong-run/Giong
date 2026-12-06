@@ -397,12 +397,21 @@ is loaded.
   `fcntl(F_GETFD)` before closing a descriptor, and aws-lc-rs calls `fstat` on a thread's
   first signature (hence the warm-up signature in every thread before the seal). Run
   `tests/key_process.rs` with and without `--all-features` after touching it.
+- **LLVM turns a mask it can prove is 0 or all ones into a branch.** In `src/pq`'s P-384
+  (`p384_secret.rs`), a mask made from a secret goes through `p384::barrier` before it
+  selects, or the table lookups compile to `jne` on the key (scripts/ct.sh caught it).
+  memcheck reports branches and addresses, not conditional moves: a `cmov` on a secret
+  passes the gate, and is fine, since it takes the same time either way.
 - **A `#[target_feature]` copy only recompiles what is inlined into it.** In `src/pq`
   of giong-tls (and its copy in giong-quic), a function compiled again for AVX-512VL
   that calls the AVX2 function gets the AVX2 code unchanged: put the body in an
   `#[inline(always)]` helper and call that from both. valgrind has no AVX-512, so
   callgrind counts of `src/pq` are of the AVX2 code; time the AVX-512 path, and compare
   every SIMD kernel bit for bit with the plain one (the `wide_*` tests).
+- **`src/pq/p384_field.rs` is generated.** The P-384 field products of giong-tls (and
+  its copy in giong-quic) are straight-line code and inline assembly written by
+  `scripts/gen-p384.py`, which rewrites both copies: edit the script, never the file. The
+  compiler does not unroll the 6-limb loops itself, and the unrolled code is twice as fast.
 
 ## Where the project is going
 

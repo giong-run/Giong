@@ -140,6 +140,8 @@ jobs:
           { "crate": "giong-tls", "target": "mldsa_reference" }
           { "crate": "giong-tls", "target": "mldsa_sign_reference" }
           { "crate": "giong-tls", "target": "mldsa_private_key" }
+          { "crate": "giong-tls", "target": "p384_reference" }
+          { "crate": "giong-tls", "target": "p384_private_key" }
           { "crate": "giong-mcp", "target": "request" }
           { "crate": "giong-quic", "target": "packet" }
           { "crate": "giong-quic", "target": "frame" }

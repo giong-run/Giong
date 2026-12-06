@@ -98,6 +98,8 @@ mod observed;
 // then built for the tests that pair the two.
 #[cfg(test)]
 mod mldsa_referee;
+#[cfg(test)]
+mod p384_referee;
 #[cfg_attr(feature = "post-quantum", allow(dead_code))]
 mod pq;
 #[cfg(test)]
@@ -129,7 +131,8 @@ pub use vault::KeyVault;
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
     pub use crate::pq::{
-        check_key_shares, mldsa_signing, mldsa_verify, mlkem768, x25519_fuzz as x25519,
+        check_key_shares, mldsa_signing, mldsa_verify, mlkem768, p384_signing, p384_verify,
+        x25519_fuzz as x25519,
     };
     pub use crate::records::check_records;
 }

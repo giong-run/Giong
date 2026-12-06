@@ -864,7 +864,7 @@ fn parse_private(
 /// The contents of the DER element of tag `tag` at the start of `input`,
 /// and what follows it; `None` if there is none, or its length is not in
 /// the shortest form.
-fn tlv(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+pub(super) fn tlv(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     let (&first, input) = input.split_first()?;
     if first != tag {
         return None;
