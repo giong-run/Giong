@@ -8,6 +8,40 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Post-quantum TLS by default, and Gióng's own JSON and deflate. TLS 1.3 and QUIC now offer
+X25519MLKEM768 first, on every link giong makes (HTTP server and client, HTTP/3, gRPC,
+PostgreSQL, MySQL, Redis), with Gióng's own ML-KEM-768, SHA-3 and X25519: an ML-KEM-768
+exchange takes 22.8 µs against aws-lc-rs' 35.8, a server's X25519 26.4 µs against *ring*'s
+48.6, and a post-quantum handshake runs 13.6% fewer instructions than tokio-rustls on
+aws-lc-rs for a full one. Certificates signed with ML-DSA-44/65/87 are verified (one ML-DSA-65
+verification 27.2 µs against 39.9) and can be served, with Gióng's own constant-time signing;
+a constant-time check runs on every change. `GIONG_TLS_KX=classical` keeps *ring*'s X25519
+first, and the new `GIONG_TLS_KX=post-quantum-only` refuses any peer without the hybrid
+(`GIONG-E2016`). giong-json and giong-flate are on crates.io: giong-mcp, giong-cli and
+giong-web read JSON with giong-json, and the HTTP client, giong-grpc and giong-web compress
+with giong-flate, so serde_json and miniz_oxide leave their dependencies. giong-flate
+decompresses 1.57 times as fast (0.88 times libdeflate) and checks CRC-32 and Adler-32 with
+vector instructions, so a gzipped 1 MiB body decompresses in 46% less time. WebSocket comes
+to giong-http (feature `websocket`, every Autobahn case passing, server and client).
+giong-postgres can gather answers on a shared connection (`Config::gather_answers`, off by
+default: 196.5k statements a second on one connection against Bun's 146.8k). Behind
+features that are off by default: live connections handed to the next process on deploy
+(`unstable-handoff`: 0 failed requests in a rolling deploy at 4,000 requests/s),
+`sandbox::seal` with effect manifests (`unstable-grants`), a PKU key vault for TLS records
+and a separate key process for certificate keys. An idle HTTPS connection holds 36% less
+memory, and an io_uring worker 12% less after load. Fixed: io_uring stream readers could
+hang with the whole receive pool free; a stray `ECANCELED` about once in a million
+operations; a UDP reply that never went out on macOS. The first key exchange of a process
+takes about 0.35 ms more, to build the X25519 table.
+
+Behaviour changes to check before upgrading: giong-redis refuses a password over `redis://`
+to another machine (`GIONG-E3201`; `?tls=disable` or `Tls::Disable` allows it), and
+giong-postgres refuses an MD5 password there (`require_auth=md5` allows it). giong-web's
+`Req::json` answers `400` to a body that repeats a key or nests past 128 levels and `422` to
+a struct sent as an array, refuses numbers too large for an `f64`, and `json()` answers `500`
+for a NaN or infinite float; giong-mcp and giong-cli refuse repeated JSON keys too. Methods
+are added; no API is removed or changed.
+
 ## [1.6.9] - 2026-12-03
 
 Own code under the runtime. The io_uring driver, sockets, TLS 1.3 records, the `.proto`
