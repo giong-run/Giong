@@ -1,0 +1,11 @@
+5 rounds; ns per operation, median [min-max]
+workload   runtime          wall      min      max      cpu
+pingpong   giong           154.0    152.5    208.5    154.0
+pingpong   giong-local      91.6     91.3    103.0     91.6
+
+mpsc       giong            18.4     17.7     19.4     18.2
+mpsc       giong-local       6.6      6.4      7.1      6.6
+
+bounded    giong            30.8     29.7     32.1     30.7
+bounded    giong-local      11.4     10.9     11.7     11.4
+

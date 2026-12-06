@@ -239,6 +239,8 @@ run_miri() {
         echo "== Miri: tests/$file.rs"
         cargo +nightly miri test --quiet --test "$file"
     done
+    echo "== Miri: tests/local_channels.rs"
+    cargo +nightly miri test --quiet --test local_channels --features unstable-local-sync
     echo "== Miri: tests/cancel.rs (files)"
     cargo +nightly miri test --quiet --test cancel -- --exact a_dropped_open_closes_the_descriptor_it_produced
     # The unsafe code of the other crates that Miri can reach: giong-http's

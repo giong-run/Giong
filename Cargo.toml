@@ -61,6 +61,10 @@ allocator-api = []
 # opens and starts processes. Not part of the 1.0 API: may change until it is
 # stabilised. Compiled out by default. docs/design/capability-grants.md.
 unstable-grants = []
+# Channels between tasks of one worker thread (`giong::sync::local`): the
+# `mpsc` API without `Send`, so no lock and no atomic operation per value. Not
+# part of the 1.0 API: may change until it is stabilised.
+unstable-local-sync = []
 # Prototype: hand live connections to a new process on deploy
 # (`TcpStream::detach`, hidden). Linux only. Not part of the 1.0 API; off, none
 # of it is compiled.

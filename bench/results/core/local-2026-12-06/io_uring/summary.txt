@@ -1,0 +1,32 @@
+5 rounds; ns per operation, median [min-max]
+workload   runtime          wall      min      max      cpu
+pingpong   giong           156.9    155.4    206.6    156.7
+pingpong   giong-local      88.3     87.2     91.7     87.7
+pingpong   tokio-ct        348.9    338.9    365.1    348.9
+pingpong   tokio-local     374.1    363.4    385.4    371.8
+pingpong   tokio-mt       9326.5   9229.1   9438.0   9713.8
+pingpong   monoio          128.4    127.6    140.4    128.4
+pingpong   glommio         137.8    134.7    142.7    138.0
+pingpong   compio          465.0    451.7    532.4    464.8
+pingpong   smol           1336.3   1326.2   1359.2   1336.3
+
+mpsc       giong            17.8     17.5     23.1     17.7
+mpsc       giong-local       7.0      6.9      7.9      7.0
+mpsc       tokio-ct         41.9     40.5     46.9     41.8
+mpsc       tokio-local      41.9     40.2     46.8     41.6
+mpsc       tokio-mt        136.6    117.1    140.4    271.5
+mpsc       monoio           11.3     11.1     11.7     11.3
+mpsc       glommio          20.2     19.8     21.7     20.2
+mpsc       compio           80.7     79.4     86.4     80.7
+mpsc       smol             79.8     77.9     81.1     79.8
+
+bounded    giong            30.7     29.9     33.3     30.7
+bounded    giong-local      11.1     11.0     11.4     11.1
+bounded    tokio-ct         69.1     66.9     71.0     69.0
+bounded    tokio-local      68.5     67.3     71.7     68.0
+bounded    tokio-mt        413.7    361.2    453.9    792.0
+bounded    monoio           19.3     18.4     19.4     19.3
+bounded    glommio          36.2     35.5     37.1     36.2
+bounded    compio           73.3     72.4     78.1     73.0
+bounded    smol             80.0     79.3     88.1     80.2
+
