@@ -1558,6 +1558,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "compresses 400 KB: minutes under Miri")]
     fn level_1_positions_start_again_near_the_end_of_u32() {
         let data: Vec<u8> = (0..400_000u32)
             .map(|i| (i % 251) as u8 ^ (i / 4093) as u8)
