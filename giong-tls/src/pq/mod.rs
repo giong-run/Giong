@@ -6,7 +6,8 @@
 //! A connection recorded today and decrypted once such a computer exists
 //! is protected by its key exchange alone, so this group is offered first.
 //! A peer that does not know it gets plain X25519 with no extra round
-//! trip: a client sends both key shares.
+//! trip: a client sends both key shares. `GIONG_TLS_KX=post-quantum-only`
+//! refuses such a peer instead ([`Kx`]).
 //!
 //! Certificates and handshakes signed with ML-DSA ([`mldsa`]) are
 //! accepted too: a private PKI can issue them today, and a signature
@@ -167,18 +168,21 @@ pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
 /// server, and signs with an ML-DSA private key (PKCS#8, RFC 9881) of its
 /// own.
 ///
-/// Each can be turned off by an environment variable, read once per
-/// process: `GIONG_TLS_KX=classical` leaves the key exchange groups as
-/// they are, for a network path that drops a ClientHello of two packets
-/// (the key share is 1,216 bytes); `GIONG_TLS_SIG=classical` leaves the
-/// signature algorithms as they are, should a fault be found in this
-/// crate's ML-DSA before an upgrade can be made (an ML-DSA private key is
-/// then refused, as *ring* refuses it).
+/// Environment variables, read once per process, change this:
+/// `GIONG_TLS_KX=classical` leaves the key exchange groups as they are,
+/// for a network path that drops a ClientHello of two packets (the key
+/// share is 1,216 bytes); `GIONG_TLS_KX=post-quantum-only` keeps
+/// X25519MLKEM768 alone, so a peer without it is refused ([`Kx`]);
+/// `GIONG_TLS_SIG=classical` leaves the signature algorithms as they are,
+/// should a fault be found in this crate's ML-DSA before an upgrade can be
+/// made (an ML-DSA private key is then refused, as *ring* refuses it).
 pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
-    if !classical(&KX_CLASSICAL, "GIONG_TLS_KX") {
-        provider.kx_groups.insert(0, &X25519MLKEM768);
+    match kx() {
+        Kx::Hybrid => provider.kx_groups.insert(0, &X25519MLKEM768),
+        Kx::Classical => {}
+        Kx::PostQuantumOnly => provider.kx_groups = vec![&X25519MLKEM768],
     }
-    if !classical(&SIG_CLASSICAL, "GIONG_TLS_SIG") {
+    if !sig_classical() {
         provider.signature_verification_algorithms =
             with_ml_dsa(provider.signature_verification_algorithms);
         provider.key_provider = with_ml_dsa_keys(provider.key_provider);
@@ -318,12 +322,94 @@ impl Signer for MlDsaSigner {
     }
 }
 
-static KX_CLASSICAL: OnceLock<bool> = OnceLock::new();
-static SIG_CLASSICAL: OnceLock<bool> = OnceLock::new();
+/// Which key exchange groups a configuration offers and accepts, from
+/// `GIONG_TLS_KX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kx {
+    /// Unset or empty: X25519MLKEM768 first, the classical groups after it
+    /// for peers that lack it.
+    Hybrid,
+    /// `classical`: the classical groups alone.
+    Classical,
+    /// `post-quantum-only`: X25519MLKEM768 alone. A client without it is
+    /// refused, a server without it refuses this client, and TLS 1.2,
+    /// which has no post-quantum group, is never agreed: every connection
+    /// recorded today stays secret from a quantum computer, and from an
+    /// attack on X25519 alone. It is what NSA's advisory PP-26-4956 asks of
+    /// links between a service's own parts ("block fallback to classical
+    /// defaults"); a refused handshake fails with `GIONG-E2016`.
+    ///
+    /// Any other value is taken as this one, and said so once on standard
+    /// error and in every refusal ([`kx_setting`]): a setting meant to
+    /// refuse classical peers must not accept them for a typing slip, and
+    /// the slip the other way (`clasical`) shows at the first refusal.
+    PostQuantumOnly,
+}
 
-/// Whether the environment variable `name` is `classical`, read once.
-fn classical(once: &OnceLock<bool>, name: &str) -> bool {
-    *once.get_or_init(|| std::env::var_os(name).is_some_and(|v| v == "classical"))
+/// What a variable this module reads was set to: unset (or empty), one of
+/// `known`, or something else, which is kept to be named in messages.
+enum Setting {
+    Unset,
+    Known(&'static str),
+    Unknown(String),
+}
+
+fn setting(name: &str, known: &[&'static str]) -> Setting {
+    match std::env::var_os(name) {
+        None => Setting::Unset,
+        Some(v) if v.is_empty() => Setting::Unset,
+        Some(v) => match known.iter().find(|k| v == **k) {
+            Some(k) => Setting::Known(k),
+            None => {
+                let value = v.to_string_lossy().into_owned();
+                eprintln!(
+                    "giong-tls: {name}={value:?} is not a value giong-tls knows ({}): it is \
+                     taken as {}",
+                    known.join(", "),
+                    known[known.len() - 1]
+                );
+                Setting::Unknown(value)
+            }
+        },
+    }
+}
+
+/// `GIONG_TLS_KX` as read once: the [`Kx`] and an unknown value, if any.
+fn kx_read() -> &'static (Kx, Option<String>) {
+    static KX: OnceLock<(Kx, Option<String>)> = OnceLock::new();
+    KX.get_or_init(
+        || match setting("GIONG_TLS_KX", &["classical", "post-quantum-only"]) {
+            Setting::Unset => (Kx::Hybrid, None),
+            Setting::Known("classical") => (Kx::Classical, None),
+            Setting::Known(_) => (Kx::PostQuantumOnly, None),
+            Setting::Unknown(value) => (Kx::PostQuantumOnly, Some(value)),
+        },
+    )
+}
+
+/// The [`Kx`] of this process, read once.
+pub(crate) fn kx() -> Kx {
+    kx_read().0
+}
+
+/// How the refusals of [`Kx::PostQuantumOnly`] name the setting:
+/// `GIONG_TLS_KX=post-quantum-only`, or the unknown value taken as it.
+pub(crate) fn kx_setting() -> String {
+    match &kx_read().1 {
+        None => "GIONG_TLS_KX=post-quantum-only".to_string(),
+        Some(value) => format!(
+            "GIONG_TLS_KX={value:?} (not a value giong-tls knows, taken as post-quantum-only)"
+        ),
+    }
+}
+
+/// Whether `GIONG_TLS_SIG` leaves *ring*'s signature algorithms alone,
+/// read once: `classical`, and any value giong-tls does not know, which is
+/// taken as the setting that runs none of this module's verification, the
+/// one a fault found in it would call for.
+fn sig_classical() -> bool {
+    static SIG: OnceLock<bool> = OnceLock::new();
+    *SIG.get_or_init(|| !matches!(setting("GIONG_TLS_SIG", &["classical"]), Setting::Unset))
 }
 
 /// One parameter set of ML-DSA as rustls and webpki see a signature

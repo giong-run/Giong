@@ -290,6 +290,38 @@ fn tls_error(e: rustls::Error) -> io::Error {
         rustls::Error::General(ref text) if text.starts_with(key_process::MARK) => {
             key_process::lost(&text[key_process::MARK.len()..])
         }
+        rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)
+            if pq::kx() == pq::Kx::PostQuantumOnly =>
+        {
+            observed::count_refused();
+            coded(
+                Code::TlsNotPostQuantum,
+                format!(
+                    "the client offered no post-quantum key exchange (X25519MLKEM768), and {} \
+                     refuses classical ones",
+                    pq::kx_setting()
+                ),
+                "upgrade the client to a TLS library with X25519MLKEM768 (OpenSSL 3.5, Go 1.24, \
+                 rustls, giong-tls), or serve it from a process without \
+                 GIONG_TLS_KX=post-quantum-only.",
+            )
+        }
+        rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure)
+            if pq::kx() == pq::Kx::PostQuantumOnly =>
+        {
+            observed::count_refused();
+            coded(
+                Code::TlsNotPostQuantum,
+                format!(
+                    "the peer refused the handshake (handshake_failure alert) while {} offered \
+                     X25519MLKEM768 alone: most likely it has no post-quantum key exchange",
+                    pq::kx_setting()
+                ),
+                "upgrade the peer to a TLS library with X25519MLKEM768 (OpenSSL 3.5, Go 1.24, \
+                 rustls, giong-tls), or reach it from a process without \
+                 GIONG_TLS_KX=post-quantum-only.",
+            )
+        }
         e => coded(
             Code::TlsProtocol,
             format!("TLS error: {e}"),
@@ -426,7 +458,13 @@ fn base_provider() -> rustls::crypto::CryptoProvider {
 
 #[cfg(feature = "post-quantum")]
 fn base_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if pq::kx() == pq::Kx::PostQuantumOnly {
+        provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
+    }
+    provider
 }
 
 /// [`provider`] with AES-128-GCM first, then ChaCha20-Poly1305, then AES-256-GCM,

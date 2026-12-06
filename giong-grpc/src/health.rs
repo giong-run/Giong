@@ -499,7 +499,11 @@ mod tests {
         giong::block_on(async {
             let health = Health::new();
             let channel = serve(&health);
-            let options = CallOptions::new().timeout(Duration::from_millis(100));
+            // The deadline covers opening the call too (connect, request,
+            // headers, first message), which took over 100 ms on a loaded
+            // macOS runner (#753). Long enough to open it anywhere, short
+            // enough that the watch then still ends at its deadline.
+            let options = CallOptions::new().timeout(Duration::from_secs(2));
             let mut watch = watch(&channel, "", options).await.unwrap();
             assert_eq!(watch.next().await.unwrap(), Some(ServingStatus::Serving));
             let ended = watch.next().await.unwrap_err();

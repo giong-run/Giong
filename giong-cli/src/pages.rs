@@ -2333,7 +2333,7 @@ The peer's certificate was rejected. The message says why: `UnknownIssuer` (not 
 - A self-signed certificate for a server must not be marked as an authority, and `openssl req -x509` marks it as one (`CA:TRUE`) unless told otherwise. curl and browsers accept such a certificate once it is trusted; rustls, and so giong, does not. Make it with `-addext "basicConstraints=critical,CA:FALSE"`:
 
   ```sh
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes \
     -keyout key.pem -out cert.pem -days 30 -subj "/CN=localhost" \
     -addext "subjectAltName=DNS:localhost" -addext "basicConstraints=critical,CA:FALSE"
   ```
@@ -2534,6 +2534,29 @@ Connections the kernel takes (kernel TLS) are not refused: their keys are in the
 - Allow TLS 1.3 only, or make sure peers offer it.
 - Set `enable_secret_extraction = true` in a rustls configuration given to `from_rustls`.
 - Use `KeyVault::Preferred` to let such connections keep their keys on the heap instead of failing.
+
+[All error codes](README.md)
+"#),
+    (2016, r#"# GIONG-E2016: the peer has no post-quantum key exchange
+
+Raised by giong-tls, by `TlsAcceptor::accept` and `TlsConnector::connect`, and by giong-quic when a connection is set up, while the environment variable `GIONG_TLS_KX=post-quantum-only` is set. In code: `giong::error::Code::TlsNotPostQuantum`.
+
+## What happened
+
+`GIONG_TLS_KX=post-quantum-only` keeps the post-quantum hybrid X25519MLKEM768 (RFC 10024) as the only key exchange this process offers and accepts, and the peer does not have it:
+
+- As a server: the client listed no X25519MLKEM768 in its ClientHello, or offered only TLS 1.2, which has no post-quantum key exchange.
+- As a client: the server answered with a `handshake_failure` alert to a ClientHello that offered X25519MLKEM768 alone. A server without it has no group in common with this client; that is the usual reason for the alert, though a server sends it for other refusals too.
+
+`GIONG_TLS_KX` set to a value giong-tls does not know (`post-quantum_only`, `PostQuantumOnly`, a trailing space) is taken as `post-quantum-only`, and the message names that value: a setting meant to refuse classical peers does not let them through for a typing slip. Set it to `post-quantum-only` or `classical`, or leave it unset.
+
+Nothing was sent over the connection. Without the setting the two sides would have agreed on a classical key exchange (X25519 or an ECDH curve), which a recording of the connection can be decrypted from once a quantum computer exists, or once the curve is broken.
+
+## How to fix it
+
+- Upgrade the peer to a TLS library with X25519MLKEM768: giong-tls and giong-quic offer it first by default; rustls with its default (aws-lc-rs) provider, OpenSSL 3.5, Go 1.24, BoringSSL, Chrome and Firefox do too. PostgreSQL and MySQL servers get it from the OpenSSL they are built with.
+- For a peer that cannot be upgraded yet, run that link from a process without the setting (`GIONG_TLS_KX` unset offers X25519MLKEM768 first and falls back to a classical group), and keep `post-quantum-only` for the links between your own services.
+- giong-mcp's `sources` tool lists the `tls` source `key exchange`: its `refused_classical` count says how many handshakes this setting refused on each worker.
 
 [All error codes](README.md)
 "#),
