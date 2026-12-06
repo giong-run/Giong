@@ -1,0 +1,29 @@
+# Instructions per request, before and after stream receives under heap
+# pressure fall back to the stream ring when the ring of whole buffers can
+# have no buffer (#761). bench/instructions.sh 20000, endpoints json and
+# json-h2, one worker under callgrind, the two binaries alternated in two
+# batches (main first, then this change first). Same compiler for both;
+# cloud VM, Linux 6.18.
+#
+# binary        endpoint   requests  instructions_per_request
+main            json          20000                      6055
+this change     json          20000                      6036
+main            json          20000                      6042
+this change     json          20000                      6047
+this change     json          20000                      6046
+main            json          20000                      6044
+this change     json          20000                      6049
+main            json          20000                      6045
+main            json-h2       20000                     10633
+this change     json-h2       20000                     10656
+main            json-h2       20000                     10622
+this change     json-h2       20000                     10656
+this change     json-h2       20000                     10640
+main            json-h2       20000                     10651
+this change     json-h2       20000                     10652
+main            json-h2       20000                     10648
+#
+# Means: json 6046.5 -> 6044.5 (-0.03%), json-h2 10638.5 -> 10651.0
+# (+0.12%). Runs of the same binary differ by up to 29 (0.27%): no change
+# outside the noise. The changed code runs only when a receive is armed,
+# not per request.
