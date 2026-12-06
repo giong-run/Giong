@@ -1,23 +1,32 @@
 //! Checks that ML-KEM-768, SHA-3, ML-DSA's key generation, key loading
-//! and signing, and X25519, as compiled, never branch on a secret and never use one to
-//! choose a memory address: the two ways a secret reaches the time an
-//! operation takes on today's processors. ML-DSA verification handles
-//! nothing secret and is not checked.
+//! and signing, X25519, and P-384's key generation, ECDH and signing, as
+//! compiled, never branch on a secret and never use one to choose a memory
+//! address: the two ways a secret reaches the time an operation takes on
+//! today's processors. ML-DSA and P-384 verification handle nothing secret
+//! and are not checked.
 //!
 //! The method is ctgrind's (Adam Langley, 2010), the one BoringSSL runs:
 //! under Valgrind's memcheck the secret inputs are marked *undefined*, as
 //! if never written. Memcheck follows undefinedness through every
-//! instruction of the compiled program and reports a conditional jump or
-//! move, or an address, computed from an undefined value. Arithmetic on a
-//! secret is allowed; deciding on one is not. A result that is public by
-//! design (a ciphertext, the shared secret handed to the caller, a
-//! signature) is marked defined again before the test looks at it, and
+//! instruction of the compiled program and reports a conditional jump, or
+//! an address, computed from an undefined value. Arithmetic on a secret is
+//! allowed; deciding on one is not. A conditional move (`cmov`, `csel`) on
+//! a secret is not reported: it takes the same time either way, and LLVM
+//! makes them from selects by masks (P-384's reductions on x86-64). Where
+//! LLVM could prove a mask is all ones or zero and branched on it instead
+//! (P-384's table lookups, and its reductions on aarch64), the mask goes
+//! through `p384::barrier` first. A result that is public by design (a
+//! ciphertext, the shared secret handed to the caller, a signature) is
+//! marked defined again before the test looks at it, and
 //! inside the code only [`public`] does that, at the places a comment
 //! there justifies (for ML-DSA, the list at the top of `mldsa_sign.rs`).
 //!
 //! Each check runs both copies of the code: the one compiled for AVX2
 //! (which Valgrind runs where the processor has it) and the one for any
-//! processor.
+//! processor. P-384's copy for BMI2 and ADX is the exception: Valgrind
+//! hides ADX from the program, so only the code for any processor runs
+//! here; the other differs only in the field product, inline assembly
+//! without a branch (`p384_field.rs`), around the same selects.
 //!
 //! What it does not see: an instruction whose time depends on its operands
 //! (a division: `scripts/ct.sh` looks for those in the compiled functions),
@@ -146,6 +155,7 @@ mod tests {
     use crate::pq::mldsa::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
     use crate::pq::mldsa_sign::{generate, SigningKey};
     use crate::pq::mlkem::{self, DecapsKey};
+    use crate::pq::p384::secret::SecretKey;
     use crate::pq::sha3;
     use crate::pq::x25519;
 
@@ -379,5 +389,48 @@ mod tests {
             assert!(x25519::public_key_and_agree(&secret, &[0; 32]).is_none());
         });
         assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+    }
+
+    #[test]
+    fn p384_key_generation_and_ecdh_decide_nothing_on_the_key() {
+        let peer = SecretKey::from_bytes(&[0x21; 48]).unwrap().public_key();
+        let found = reports(|| {
+            for n in 0..3u8 {
+                let bytes = std::hint::black_box([0x3c ^ n; 48]);
+                valgrind::secret(&bytes);
+                let key = SecretKey::from_bytes(&bytes).expect("a key in range");
+                // The public key is what the peer is sent.
+                let public = key.public_key();
+                assert_eq!(public[0], 4);
+                let shared = key.agree(&peer).expect("a point on the curve");
+                // The caller gets the shared secret.
+                valgrind::public(&shared);
+                assert!(shared.iter().any(|&b| b != 0));
+            }
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+    }
+
+    #[test]
+    fn p384_signing_decides_nothing_on_the_key_or_the_nonce() {
+        let bytes = [0x5d; 48];
+        let public = SecretKey::from_bytes(&bytes).unwrap().public_key();
+        let mut signatures = Vec::new();
+        let found = reports(|| {
+            let secret = std::hint::black_box(bytes);
+            valgrind::secret(&secret);
+            let key = SecretKey::from_bytes(&secret).expect("a key in range");
+            for m in 0..3u8 {
+                let entropy = std::hint::black_box([m ^ 0x6c; 32]);
+                valgrind::secret(&entropy);
+                let digest = [m; 48];
+                signatures.push((digest, key.sign(&digest, &entropy).expect("not zero")));
+            }
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+        for (digest, (r, s)) in signatures {
+            let der = crate::pq::p384::secret::encode_signature(&r, &s);
+            assert!(crate::pq::p384::verify(&public, &digest, &der));
+        }
     }
 }

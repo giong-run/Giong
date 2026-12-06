@@ -1,0 +1,6 @@
+chain	client	us_both_median	us_both_fastest	us_client_median	us_client_fastest
+p384	giong	934.5	913.1	794.1	775.9
+p384	ring	2176.1	2141.6	2029.7	2000.5
+p384	aws-lc-rs	864.1	857.5	728.1	722.5
+p256	ring	367.7	363.2	282.2	278.7
+p256	aws-lc-rs	345.5	342.1	262.3	259.6
