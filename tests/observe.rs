@@ -552,6 +552,59 @@ fn a_request_holding_the_worker_is_named_by_its_route() {
     assert!(report_route.slowest[0].longest_poll >= Duration::from_millis(30));
 }
 
+/// A request in flight when tracing is turned off is not counted, even
+/// after tracing is turned on again: the time it spent while tracing was
+/// off is time no long poll explains (#744).
+#[test]
+fn a_request_counts_only_in_the_tracing_window_it_began_in() {
+    use observe::{RequestTrace, Route};
+    static ROUTE: Route = Route::from_static("GET /window");
+    let counted = |report: &observe::RequestReport| -> u64 {
+        report
+            .routes
+            .iter()
+            .filter(|r| r.route == Some(ROUTE.clone()))
+            .map(|r| r.requests + r.abandoned)
+            .sum()
+    };
+    giong::block_on(async {
+        let h = giong::handle();
+        h.set_request_tracing(true);
+        giong::yield_now().await;
+        let _ = observe::take_requests();
+        let start = || {
+            let mut trace = RequestTrace::start("test").expect("tracing is on");
+            trace.set_route(&ROUTE);
+            trace.started();
+            trace.responded(200);
+            trace
+        };
+        // Begun and ended while tracing is on: counted.
+        start().finish();
+        assert_eq!(counted(&observe::take_requests()), 1);
+
+        // Ended after tracing was turned off.
+        let late = start();
+        let gone = start();
+        h.set_request_tracing(false);
+        late.finish();
+        drop(gone);
+        assert_eq!(counted(&observe::take_requests()), 0);
+
+        // Begun in an earlier window, ended in the next one.
+        h.set_request_tracing(true);
+        giong::yield_now().await;
+        let old = start();
+        h.set_request_tracing(false);
+        h.set_request_tracing(true);
+        giong::yield_now().await;
+        old.finish();
+        start().finish();
+        assert_eq!(counted(&observe::take_requests()), 1);
+        h.set_request_tracing(false);
+    });
+}
+
 /// What the tests above check without timing, so that Miri runs the code
 /// that finds the request being served from inside its handler.
 #[test]
