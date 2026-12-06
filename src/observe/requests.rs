@@ -325,6 +325,8 @@ struct Active {
 pub struct RequestTrace {
     protocol: &'static str,
     worker: usize,
+    /// The tracing window the request began in.
+    window: usize,
     received: Instant,
     started: Option<Instant>,
     /// When the handler's latest poll ended.
@@ -361,13 +363,13 @@ impl RequestTrace {
         // `ON` is turned on by the worker when tracing starts, and off here
         // once it has stopped, so that a worker with tracing off pays nothing
         // per batch of tasks to keep it current.
-        let worker = runtime::try_with_worker(|w| {
+        let (worker, window) = runtime::try_with_worker(|w| {
             let on = w.rt.measuring() & runtime::TRACING != 0;
             if !on {
                 w.tracing.set(false);
                 set_on(false);
             }
-            on.then_some(w.index)
+            on.then_some((w.index, w.rt.trace_window()))
         })??;
         let id = NEXT_ID
             .try_with(|n| {
@@ -379,6 +381,7 @@ impl RequestTrace {
         Some(Self {
             protocol,
             worker,
+            window,
             received: Instant::now(),
             started: None,
             polled: None,
@@ -463,7 +466,7 @@ impl RequestTrace {
     fn record(&mut self, now: Instant, complete: bool) {
         let worker = self.worker;
         let _ = runtime::try_with_worker(|w| {
-            if w.index == worker {
+            if w.index == worker && w.rt.counts_trace(self.window) {
                 if let Ok(mut requests) = w.observe.requests.try_borrow_mut() {
                     requests.add(self, now, complete);
                 }
@@ -950,7 +953,9 @@ impl fmt::Debug for Requests {
 /// Returns what was gathered about requests on the current worker since
 /// request tracing was turned on with
 /// [`Handle::set_request_tracing`](crate::Handle::set_request_tracing) (or
-/// since the last call), and starts over.
+/// since the last call), and starts over. A request counts only if it
+/// began and ended in one stretch of tracing: one still in flight when
+/// tracing is turned off is left out.
 ///
 /// # Panics
 ///
