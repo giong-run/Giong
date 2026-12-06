@@ -1,7 +1,9 @@
 //! # giong-flate
 //!
 //! deflate (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) for giong:
-//! compression and decompression in safe Rust, with no dependencies.
+//! compression and decompression in safe Rust, with no dependencies (the
+//! checksums' vector code, chosen at run time on x86-64, is the one
+//! exception).
 //!
 //! - [`inflate`], [`deflate`]: a whole raw deflate stream at once.
 //! - [`Inflate`], [`Deflate`]: in steps, the input and the output in
@@ -24,7 +26,8 @@
 //! Levels are zlib's: 0 stores, 1 is the fastest, 6 the usual balance, 9
 //! the smallest.
 
-#![forbid(unsafe_code)]
+// Only the checksums' vector copies use `unsafe` (`checksum/simd.rs`).
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod checksum;

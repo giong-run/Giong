@@ -281,6 +281,19 @@ run_miri() {
             CARGO_TARGET_DIR="$CARGO_TARGET_DIR/avx512" \
             cargo +nightly miri test --quiet -p giong-tls --lib -- pq::sha3
     fi
+    # giong-flate's checksums: the vector code, the crate's only unsafe,
+    # for PCLMULQDQ (CRC-32) and AVX2 (Adler-32), then for AVX-512
+    # (VPCLMULQDQ, AVX512-VNNI).
+    if [ "$(uname -m)" = x86_64 ]; then
+        echo "== Miri: giong-flate (checksums, the code for PCLMULQDQ and AVX2)"
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+pclmulqdq,+ssse3,+sse4.1,+avx2" \
+            CARGO_TARGET_DIR="$CARGO_TARGET_DIR/flate-avx2" \
+            cargo +nightly miri test --quiet -p giong-flate --lib -- checksum
+        echo "== Miri: giong-flate (checksums, the code for AVX-512)"
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+pclmulqdq,+ssse3,+sse4.1,+avx2,+avx512f,+avx512bw,+avx512vl,+avx512vnni,+vpclmulqdq" \
+            CARGO_TARGET_DIR="$CARGO_TARGET_DIR/flate-avx512" \
+            cargo +nightly miri test --quiet -p giong-flate --lib -- checksum
+    fi
 }
 
 run_sim() {

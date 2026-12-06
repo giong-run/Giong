@@ -215,6 +215,9 @@ struct PathFrames {
 /// PATH_RESPONSEs owed to other addresses than the path's, at most.
 const MAX_OFF_PATH_RESPONSES: usize = 4;
 
+/// PATH_RESPONSEs owed on the path, at most.
+const MAX_PATH_RESPONSES: usize = 4;
+
 /// What happened, for the endpoint and the application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -268,6 +271,10 @@ enum State {
     Draining,
     Closed,
 }
+
+/// A server keeps this many 1-RTT packets that came before its handshake
+/// completed.
+const EARLY_SHORT_KEPT: usize = 4;
 
 /// A client remembers this many of the server's last tokens.
 const NEW_TOKENS_KEPT: usize = 8;
@@ -440,6 +447,8 @@ pub struct Connection {
     original_dcid: ConnectionId,
     /// A client takes the server's Source Connection ID once.
     remote_cid_set: bool,
+    /// Client: the Source Connection ID of the server's first Initial.
+    server_scid: Option<ConnectionId>,
     /// The token every Initial carries: the one of the server's Retry
     /// after it came (RFC 9000, 17.2.5), before that the one an earlier
     /// connection got in a NEW_TOKEN frame ([`Connection::set_token`]).
@@ -467,7 +476,8 @@ pub struct Connection {
     new_tokens_due: Vec<Vec<u8>>,
     new_tokens: Vec<Vec<u8>>,
     confirmed: bool,
-    path_response: Option<[u8; 8]>,
+    /// The data of the peer's PATH_CHALLENGEs on the path not answered yet.
+    path_response: VecDeque<[u8; 8]>,
     /// The peer's address on the path in use, once known.
     remote: Option<SocketAddr>,
     /// Where the datagram being handled came from, and its length.
@@ -485,6 +495,10 @@ pub struct Connection {
     path_only: Option<PathFrames>,
     /// The packet being handled is a 0-RTT one.
     rx_zero_rtt: bool,
+    /// Server: 1-RTT packets that came before the handshake completed,
+    /// with where they came from and their ECN codepoint, read once it has
+    /// (RFC 9001, 5.7).
+    early_short: Vec<(Vec<u8>, Option<SocketAddr>, Option<EcnCodepoint>)>,
     /// Tests: the next this many packets go out with a reserved header bit
     /// set, as a broken peer's would.
     #[cfg(test)]
@@ -740,6 +754,7 @@ impl Connection {
             path_dcid: local_cid,
             original_dcid,
             remote_cid_set: false,
+            server_scid: None,
             token: Vec::new(),
             retry_scid: None,
             peer_params: None,
@@ -757,7 +772,7 @@ impl Connection {
             new_tokens_due: Vec::new(),
             new_tokens: Vec::new(),
             confirmed: false,
-            path_response: None,
+            path_response: VecDeque::new(),
             remote: None,
             rx_from: None,
             rx_len: 0,
@@ -767,6 +782,7 @@ impl Connection {
             prev_path: None,
             path_only: None,
             rx_zero_rtt: false,
+            early_short: Vec::new(),
             #[cfg(test)]
             reserved_out: 0,
             #[cfg(test)]
@@ -1363,6 +1379,27 @@ impl Connection {
     }
 
     fn handle_datagram(&mut self, now: Instant, datagram: &mut [u8]) {
+        self.read_datagram(now, datagram);
+        if self.state == State::Established && !self.early_short.is_empty() {
+            // The handshake completed: the 1-RTT packets that waited, as if
+            // they came now (counted already as they arrived).
+            let (rx_from, rx_ecn, rx_len) = (self.rx_from, self.rx_ecn, self.rx_len);
+            for (mut packet, from, ecn) in std::mem::take(&mut self.early_short) {
+                if self.state != State::Established {
+                    break;
+                }
+                (self.rx_from, self.rx_ecn, self.rx_len) = (from, ecn, packet.len());
+                if let Some(p) = Self::parse(&packet, self.local_cid.len()) {
+                    if let Err(e) = self.handle_packet(now, &mut packet, &p) {
+                        self.fail(e);
+                    }
+                }
+            }
+            (self.rx_from, self.rx_ecn, self.rx_len) = (rx_from, rx_ecn, rx_len);
+        }
+    }
+
+    fn read_datagram(&mut self, now: Instant, datagram: &mut [u8]) {
         if matches!(self.state, State::Draining | State::Closed) {
             return;
         }
@@ -1390,6 +1427,20 @@ impl Connection {
                 return;
             };
             let len = p.len;
+            if p.kind == Kind::Short
+                && self.side == Initiator::Server
+                && self.state == State::Handshaking
+            {
+                // A server reads no 1-RTT packet before the handshake is
+                // complete (RFC 9001, 5.7): acknowledged, it would tell the
+                // client its handshake was confirmed, and a client whose
+                // Finished was lost would never send it again. A few wait.
+                if self.early_short.len() < EARLY_SHORT_KEPT {
+                    self.early_short
+                        .push((rest.to_vec(), self.rx_from, self.rx_ecn));
+                }
+                return;
+            }
             let opened = self.opened;
             if let Err(e) = self.handle_packet(now, rest, &p) {
                 self.fail(e);
@@ -1651,6 +1702,14 @@ impl Connection {
         {
             return Ok(());
         }
+        if p.kind != Kind::Short && self.server_scid.is_some_and(|scid| scid != p.scid) {
+            // After the server's first Initial with handshake data, a client
+            // takes no long packet from another Source Connection ID (RFC
+            // 9000, 7.2): a server that set up a second connection for a
+            // copy of the ClientHello answers from it, and its ServerHello
+            // would bring transport parameters naming the other ID.
+            return Ok(());
+        }
         let i = sidx(space);
         let (hp, current): (
             &dyn rustls::quic::HeaderProtectionKey,
@@ -1761,7 +1820,15 @@ impl Connection {
         if self.spaces[i].is_duplicate(pn) {
             return Ok(());
         }
-        if self.side == Initiator::Client && space == SpaceId::Initial && !self.remote_cid_set {
+        // The client sends to the Source Connection ID of the server's
+        // Initials, and holds on to it from the first one that brings
+        // handshake data: msquic's server ACKs a ClientHello it cannot read
+        // yet from the client's own Destination Connection ID, then sends
+        // its ServerHello, and transport parameters, from another ID.
+        let pick_scid = self.side == Initiator::Client
+            && space == SpaceId::Initial
+            && self.server_scid.is_none();
+        if pick_scid {
             self.remote_cid = p.scid;
             self.remote_cid_set = true;
         }
@@ -1784,6 +1851,9 @@ impl Connection {
             self.path_dcid = p.dcid;
         }
         self.handle_payload(now, space, p.kind, pn, &buf[payload])?;
+        if pick_scid && self.hs.crypto_received(SpaceId::Initial) > 0 {
+            self.server_scid = Some(p.scid);
+        }
         if let Some((from, true)) = moved {
             if self.rx_non_probing && self.state == State::Established {
                 self.on_peer_migrated(now, from);
@@ -2067,7 +2137,15 @@ impl Connection {
                         self.off_path_responses.push((from, data, self.rx_len));
                     }
                 }
-                _ => self.path_response = Some(data),
+                _ => {
+                    // Every challenge gets its response (RFC 9000, 8.2.2):
+                    // ngtcp2 sends two at once on a new path. The newest
+                    // few are kept.
+                    if self.path_response.len() == MAX_PATH_RESPONSES {
+                        self.path_response.pop_front();
+                    }
+                    self.path_response.push_back(data);
+                }
             },
             Frame::PathResponse(data) => {
                 if self.challenge.is_some_and(|c| c.data == data) {
@@ -2366,7 +2444,17 @@ impl Connection {
             return;
         }
         let i = sidx(space);
-        let unacked: Vec<Retx> = self.spaces[i]
+        if !self.crypto_again(space) {
+            return;
+        }
+        self.speedups -= 1;
+        self.probes[i] = self.probes[i].max(1);
+    }
+
+    /// Queues `space`'s unacknowledged CRYPTO data to go again; `false`
+    /// when there is none.
+    fn crypto_again(&mut self, space: SpaceId) -> bool {
+        let unacked: Vec<Retx> = self.spaces[sidx(space)]
             .sent()
             .filter(|p| p.ack_eliciting)
             .filter_map(|p| self.retx.get(&p.token))
@@ -2375,13 +2463,12 @@ impl Connection {
             .cloned()
             .collect();
         if unacked.is_empty() {
-            return;
+            return false;
         }
-        self.speedups -= 1;
-        self.probes[i] = self.probes[i].max(1);
         for r in unacked {
             self.on_lost(r);
         }
+        true
     }
 
     /// A PTO fired in `space`: up to two ack-eliciting probes, carrying the
@@ -3118,7 +3205,10 @@ impl Connection {
     }
 
     fn next_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
-        if self.challenge.is_some() || !self.off_path_responses.is_empty() {
+        if self.challenge.is_some()
+            || !self.off_path_responses.is_empty()
+            || !self.path_response.is_empty()
+        {
             if let Some(t) = self.poll_path(now, out) {
                 return Some(t);
             }
@@ -3141,10 +3231,13 @@ impl Connection {
     }
 
     /// A packet of path frames alone in its datagram, when one is owed: a
-    /// PATH_RESPONSE to another address, or the path's PATH_CHALLENGE.
-    /// Both are padded to 1,200 bytes so that they also check the path
-    /// carries that much (RFC 9000, 8.2), as far as the anti-amplification
-    /// limit allows.
+    /// PATH_RESPONSE to another address, the path's PATH_CHALLENGE, or a
+    /// PATH_RESPONSE on the path. All are padded to 1,200 bytes so that
+    /// they also check the path carries that much (RFC 9000, 8.2.1 and
+    /// 8.2.2), as far as the anti-amplification limit allows. A peer that
+    /// gets its response in a smaller datagram may keep the path
+    /// unvalidated: quiche challenges again, and sends only what the
+    /// anti-amplification limit lets it, until the connection idles out.
     #[cold]
     fn poll_path(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         if self.state != State::Established || self.keys[2].is_none() {
@@ -3159,18 +3252,26 @@ impl Connection {
             };
             return self.build_path(now, &mut out[..size], frames, Some(to));
         }
-        let c = self.challenge?;
-        if now < c.next_send {
-            return None;
-        }
         let mut size = MIN_INITIAL.min(out.len());
         if !self.validated {
             let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
             size = size.min(allowed as usize);
         }
+        let Some(c) = self.challenge.filter(|c| now >= c.next_send) else {
+            // The peer's challenge alone.
+            let frames = PathFrames {
+                response: Some(*self.path_response.front()?),
+                ..PathFrames::default()
+            };
+            let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
+            self.path_response.pop_front();
+            self.bytes_out += t.len as u64;
+            self.last_sent = now;
+            return Some(t);
+        };
         let frames = PathFrames {
             challenge: Some(c.data),
-            response: self.path_response.take(),
+            response: self.path_response.pop_front(),
             off_path: false,
         };
         let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
@@ -3397,7 +3498,7 @@ impl Connection {
         }
         self.handshake_done_due
             || !self.new_tokens_due.is_empty()
-            || self.path_response.is_some()
+            || !self.path_response.is_empty()
             || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
             || self.flow.max_data_due
             || self.bidi.max_streams_due
@@ -3635,6 +3736,20 @@ impl Connection {
             if space == SpaceId::Data && !self.ack_only {
                 w = self.write_control(&mut out[..end], w, &mut records, &mut eliciting);
             }
+            // A handshake probe with nothing new to send carries the
+            // unacknowledged CRYPTO data again, so both probes of a PTO bring
+            // it, not one and a PING (RFC 9002, 6.2.4): under loss the
+            // ClientHello gets through twice as often, and msquic's server,
+            // when only the PING arrives, answers from the client's own
+            // Destination Connection ID before its ServerHello from another.
+            if space != SpaceId::Data
+                && self.probes[i] > 0
+                && !self.ack_only
+                && !self.probe_only
+                && !self.hs.has_crypto(space)
+            {
+                self.crypto_again(space);
+            }
             // CRYPTO.
             loop {
                 let avail = end - w;
@@ -3782,10 +3897,11 @@ impl Connection {
                 records.push(Retx::NewToken(token));
             }
         }
-        if let Some(d) = self.path_response {
-            if put(&mut w, Frame::PathResponse(d)) {
-                self.path_response = None;
+        while let Some(&d) = self.path_response.front() {
+            if !put(&mut w, Frame::PathResponse(d)) {
+                break;
             }
+            self.path_response.pop_front();
         }
         if self.flow.max_data_due && put(&mut w, Frame::MaxData(self.flow.recv_max)) {
             self.flow.max_data_due = false;
@@ -4419,6 +4535,47 @@ mod tests {
         );
     }
 
+    /// Both probes of a client's PTO carry the ClientHello, not one and a
+    /// PING: msquic's server, given only the PING, answered from the
+    /// client's own Destination Connection ID before its ServerHello from
+    /// another, and the interop runner counted two handshakes.
+    #[test]
+    fn both_probes_of_a_client_pto_carry_the_client_hello() {
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let h = packet::parse(&buf[..n], 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        // The first flight is lost.
+        while client.poll_transmit(now, &mut buf).is_some() {}
+        let t = client.next_timeout().unwrap();
+        client.on_timeout(t);
+        let mut probes = Vec::new();
+        while let Some(n) = client.poll_transmit(t, &mut buf) {
+            probes.push(buf[..n].to_vec());
+        }
+        assert_eq!(probes.len(), 2);
+        for mut d in probes {
+            let mut s =
+                Connection::accept(sc.clone(), Config::default(), cid(2), dcid, scid, t).unwrap();
+            s.handle(t, &mut d);
+            assert!(s.hs.crypto_received(SpaceId::Initial) > 0);
+        }
+    }
+
     /// Either half of the ClientHello lost: the client's probe timeout
     /// brings it back.
     #[test]
@@ -4757,6 +4914,218 @@ mod tests {
     }
 
     #[test]
+    fn a_client_takes_long_packets_only_from_the_first_server_id() {
+        // msquic's server in the interop runner's handshakeloss case: a
+        // copy of the ClientHello set up a second server connection, whose
+        // ServerHello the client took after the first one's Initial; its
+        // transport parameters then named the other ID ("initial_source_
+        // connection_id does not match"). RFC 9000, 7.2: after the first
+        // Initial, packets from another Source Connection ID are dropped.
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let first = buf[..n].to_vec();
+        let h = packet::parse(&first, 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        let accept = |local: u8| {
+            let mut s =
+                Connection::accept(sc.clone(), Config::default(), cid(local), dcid, scid, now)
+                    .unwrap();
+            s.handle(now, &mut first.clone());
+            s
+        };
+        let (mut a, mut b) = (accept(2), accept(3));
+        // A's Initial comes first: the client takes A's ID.
+        let n = a.poll_transmit(now, &mut buf).unwrap();
+        let mut held = Vec::new();
+        let at = packet::parse(&buf[..n], 8).unwrap().len;
+        client.handle(now, &mut buf[..at]);
+        held.push(buf[at..n].to_vec());
+        while let Some(n) = a.poll_transmit(now, &mut buf) {
+            held.push(buf[..n].to_vec());
+        }
+        assert_eq!(client.remote_cid, cid(2));
+        // B's datagrams are not read at all.
+        let opened = client.opened;
+        while let Some(n) = b.poll_transmit(now, &mut buf) {
+            client.handle(now, &mut buf[..n]);
+        }
+        assert_eq!(client.opened, opened);
+        assert!(!client.has_ended());
+        // The handshake completes with A.
+        for mut d in held {
+            client.handle(now, &mut d);
+        }
+        let mut t = now;
+        for _ in 0..400 {
+            while let Some(n) = client.poll_transmit(t, &mut buf) {
+                a.handle(t, &mut buf[..n]);
+            }
+            while let Some(n) = a.poll_transmit(t, &mut buf) {
+                client.handle(t, &mut buf[..n]);
+            }
+            if client.is_established() && a.is_established() {
+                break;
+            }
+            t += Duration::from_millis(25);
+            client.on_timeout(t);
+            a.on_timeout(t);
+        }
+        assert!(client.is_established() && a.is_established());
+        assert_eq!(client.remote_cid, cid(2));
+    }
+
+    #[test]
+    fn a_client_follows_the_server_id_until_handshake_data_comes() {
+        // msquic's server in the interop runner's handshakeloss case: it
+        // ACKs a ClientHello it cannot read yet in an Initial from the
+        // client's own Destination Connection ID, then sends its ServerHello
+        // from another ID. The client must follow it to that one.
+        let (sc, cc) = configs();
+        let now = Instant::now();
+        let mut client = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        let mut buf = vec![0; 65536];
+        let n = client.poll_transmit(now, &mut buf).unwrap();
+        let first = buf[..n].to_vec();
+        let h = packet::parse(&first, 8).unwrap();
+        let (dcid, scid) = (
+            ConnectionId::new(h.dcid).unwrap(),
+            ConnectionId::new(h.scid).unwrap(),
+        );
+        // An ACK-only Initial from the client's own DCID.
+        let mut ack = vec![0u8; 1200];
+        let keys = initial_keys(dcid.as_slice(), rustls::Side::Server);
+        let tag = keys.local.packet.tag_len();
+        let head = packet::long_header_len(Kind::Initial, 8, 8, 0, 1);
+        let (end, pn_offset) = packet::write_long(
+            &mut ack,
+            Kind::Initial,
+            1,
+            scid.as_slice(),
+            dcid.as_slice(),
+            &[],
+            0,
+            1,
+            1200 - head - tag,
+            tag,
+        )
+        .unwrap();
+        ack[end..end + 5].copy_from_slice(&[ty::ACK as u8, 0, 0, 0, 0]);
+        packet::seal(&mut ack, pn_offset, 0, &keys.local).unwrap();
+        let opened = client.opened;
+        client.handle(now, &mut ack);
+        assert_eq!(client.opened, opened + 1);
+        assert_eq!(client.remote_cid, dcid);
+        // The ServerHello from another ID: the client takes it and moves.
+        let mut a = Connection::accept(sc, Config::default(), cid(2), dcid, scid, now).unwrap();
+        a.handle(now, &mut first.clone());
+        let mut t = now;
+        for _ in 0..400 {
+            while let Some(n) = a.poll_transmit(t, &mut buf) {
+                client.handle(t, &mut buf[..n]);
+            }
+            while let Some(n) = client.poll_transmit(t, &mut buf) {
+                a.handle(t, &mut buf[..n]);
+            }
+            if client.is_established() && a.is_established() {
+                break;
+            }
+            t += Duration::from_millis(25);
+            client.on_timeout(t);
+            a.on_timeout(t);
+        }
+        assert!(client.is_established() && a.is_established());
+        assert_eq!(client.remote_cid, cid(2));
+    }
+
+    #[test]
+    fn a_server_reads_no_short_packet_before_its_handshake_completes() {
+        // msquic's client in the interop runner's handshakeloss case: its
+        // Finished was lost, its request in a 1-RTT packet was not. A server
+        // that acknowledged the request confirmed the handshake for the
+        // client (RFC 9001, 4.1.2), which dropped its Handshake keys and
+        // never sent its Finished again; the server waited for it until
+        // the idle timeout.
+        let mut p = pair(Config::default());
+        let mut buf = vec![0; 65536];
+        while let Some((n, ecn)) = p.server.poll_transmit_ecn(p.now, &mut buf) {
+            p.client.handle_ecn(p.now, &mut buf[..n], ecn);
+        }
+        assert!(p.client.is_established());
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from_static(b"GET /\r\n"));
+        p.client.finish(id);
+        // The client's Handshake packets are held back; its 1-RTT ones go.
+        let mut held = Vec::new();
+        let mut shorts = 0;
+        while let Some((n, ecn)) = p.client.poll_transmit_ecn(p.now, &mut buf) {
+            let mut at = 0;
+            while at < n {
+                let h = packet::parse(&buf[at..n], 8).unwrap();
+                if h.kind == Kind::Short {
+                    p.server.handle_ecn(p.now, &mut buf[at..n], ecn);
+                    shorts += 1;
+                    break;
+                }
+                at += h.len;
+            }
+            if at > 0 {
+                held.push(buf[..at.min(n)].to_vec());
+            }
+        }
+        assert!(shorts > 0 && !held.is_empty());
+        assert!(!p.server.is_established());
+        // The server has read none of them, so nothing it sends, its
+        // delayed ACKs included, acknowledges one (a peer would take that
+        // as confirmation).
+        for _ in 0..4 {
+            while let Some((n, ecn)) = p.server.poll_transmit_ecn(p.now, &mut buf) {
+                p.client.handle_ecn(p.now, &mut buf[..n], ecn);
+            }
+            p.now += Duration::from_millis(30);
+            p.server.on_timeout(p.now);
+        }
+        assert_eq!(
+            p.server.spaces[sidx(SpaceId::Data)].largest_received(),
+            None
+        );
+        assert_eq!(p.client.spaces[sidx(SpaceId::Data)].largest_acked(), None);
+        // The Finished arrives: the request that waited is read, with no
+        // new packet from the client.
+        for mut d in held {
+            p.server.handle(p.now, &mut d);
+        }
+        assert!(p.server.is_established());
+        assert_eq!(p.server.accept_stream(), Some(id));
+        let mut got = Vec::new();
+        p.server.read(id, |b| got.extend_from_slice(b));
+        assert_eq!(got, b"GET /\r\n");
+        p.run(|_, _| {});
+        assert!(p.client.confirmed);
+    }
+
+    #[test]
     fn requests_get_through_thirty_percent_loss() {
         // The interop runner's handshakeloss case: connections that each
         // fetch a small file through 30% loss both ways, here 2000 of them
@@ -4814,7 +5183,8 @@ mod tests {
             }
         }
         times.sort();
-        // Measured: p50 27 ms, p99 8 s of virtual time (15.4 s before).
+        // Measured: p50 27 ms, p99 5 s, slowest 27 s of virtual time (p99 8 s
+        // and slowest 88 s with one probe of a PTO a bare PING; 15.4 s before).
         assert!(times[times.len() * 99 / 100] < Duration::from_secs(10));
     }
 
@@ -5719,6 +6089,73 @@ mod tests {
                 p.client.bytes_in == before
             }
         );
+    }
+
+    #[test]
+    fn a_path_response_goes_in_a_full_size_datagram() {
+        // RFC 9000, 8.2.2: the datagram with a PATH_RESPONSE is padded to
+        // 1,200 bytes. quiche keeps a path whose response came smaller
+        // unvalidated, and the transfer stalls (interop rebind cases).
+        let mut p = addressed_pair();
+        let id = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"hello")));
+        let mut buf = vec![0; 65536];
+        let t = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+        // A NAT rebinding: the server sees the client elsewhere and
+        // challenges the new address.
+        let rebound = at("198.51.100.7:61000");
+        p.server
+            .handle_from(p.now, rebound, &mut buf[..t.len], t.ecn);
+        assert_eq!(p.server.remote_addr(), Some(rebound));
+        let c = p.server.poll_transmit_to(p.now, &mut buf).unwrap();
+        assert_eq!(c.to, Some(rebound));
+        p.client
+            .handle_from(p.now, at(SERVER_AT), &mut buf[..c.len], c.ecn);
+        let r = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+        assert!(r.len >= MIN_INITIAL, "PATH_RESPONSE in {} bytes", r.len);
+        p.server
+            .handle_from(p.now, rebound, &mut buf[..r.len], r.ecn);
+        assert!(p.server.path_validated());
+    }
+
+    #[test]
+    fn every_path_challenge_gets_its_response() {
+        // ngtcp2 sends two PATH_CHALLENGEs at once on a new path; the
+        // interop runner's rebind check wants a PATH_RESPONSE for each.
+        // Only the last one was answered.
+        let mut p = addressed_pair();
+        let mut buf = vec![0; 65536];
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let id = p.client.open(Dir::Bi).unwrap();
+            assert!(p.client.write(id, Bytes::from_static(b"hello")));
+            let t = p.client.poll_transmit_to(p.now, &mut buf).unwrap();
+            sent.push((buf[..t.len].to_vec(), t.ecn));
+        }
+        // The client moves twice before any challenge reaches it.
+        let mut challenges = Vec::new();
+        let mut held = Vec::new();
+        for ((mut d, ecn), to) in sent
+            .into_iter()
+            .zip(["198.51.100.7:61000", "198.51.100.7:61001"])
+        {
+            p.server.handle_from(p.now, at(to), &mut d, ecn);
+            challenges.push(p.server.challenge.unwrap().data);
+            while let Some(c) = p.server.poll_transmit_to(p.now, &mut buf) {
+                held.push((buf[..c.len].to_vec(), c.ecn));
+            }
+        }
+        for (mut d, ecn) in held {
+            p.client.handle_from(p.now, at(SERVER_AT), &mut d, ecn);
+        }
+        assert_ne!(challenges[0], challenges[1]);
+        assert_eq!(Vec::from(p.client.path_response.clone()), challenges);
+        let mut full = 0;
+        while let Some(t) = p.client.poll_transmit_to(p.now, &mut buf) {
+            full += usize::from(t.len >= MIN_INITIAL);
+        }
+        assert!(p.client.path_response.is_empty());
+        assert!(full >= 2, "{full} full-size datagrams");
     }
 
     #[test]

@@ -421,6 +421,141 @@ fn readers_that_stop_reading_hold_a_bounded_amount_of_memory() {
 }
 
 #[test]
+fn readers_that_stopped_get_their_data_once_they_read_again_from_a_small_pool() {
+    // Eight readers read once and stop while their peers keep sending, with a
+    // pool of four buffers: their data piles up on the heap, past the pool's
+    // size, and stream receives are held back to one buffer each. When they
+    // read again, they take what the heap holds and then need a buffer of
+    // the ring of whole buffers. Every free buffer was in the stream ring,
+    // where only a receive through that ring takes it, so every reader waited
+    // for a buffer with the whole pool free, forever (#761).
+    // The first round in a process seldom gets there (on Linux 6.18: the
+    // second did, every time).
+    for _ in 0..3 {
+        stopped_readers_read_again(8, 256 * 1024);
+    }
+}
+
+fn stopped_readers_read_again(conns: usize, len: usize) {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let clients: Vec<_> = (0..conns)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.write_all(&payload(len, 7)).unwrap();
+                s.shutdown(Shutdown::Write).unwrap();
+            })
+        })
+        .collect();
+    giong::Builder::new()
+        .recv_buffers(4, 4096)
+        .block_on(async move {
+            let l = TcpListener::from_std(std_listener);
+            let go = Rc::new(std::cell::Cell::new(false));
+            let mut readers = Vec::new();
+            for _ in 0..conns {
+                let s = l.accept().await.unwrap();
+                let go = go.clone();
+                readers.push(giong::spawn(async move {
+                    let mut got = s.recv().await.unwrap().to_vec();
+                    while !go.get() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    loop {
+                        let data = s.recv().await.unwrap();
+                        if data.is_empty() {
+                            break;
+                        }
+                        got.extend_from_slice(&data);
+                    }
+                    assert!(got == payload(len, 7), "{} bytes, not as sent", got.len());
+                }));
+            }
+            sleep(Duration::from_millis(500)).await;
+            go.set(true);
+            let all = async {
+                for r in readers {
+                    r.await.unwrap();
+                }
+            };
+            timeout(Duration::from_secs(60), all)
+                .await
+                .expect("readers that read again got their data");
+        })
+        .unwrap();
+    for c in clients {
+        c.join().unwrap();
+    }
+}
+
+#[test]
+fn a_new_reader_gets_its_data_while_stopped_readers_hold_the_heap() {
+    // Four readers read once and stop while their peers keep sending, with a
+    // pool of four buffers: their data holds the heap past the pool's size
+    // for as long as they do not read. A connection that arrives then must
+    // still get its data: it waited for a buffer of the ring of whole
+    // buffers, while every free buffer was in the stream ring (#761).
+    const IDLE: usize = 4;
+    const LEN: usize = 256 * 1024;
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let idle: Vec<_> = (0..IDLE)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_write_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                let data = vec![1u8; 64 * 1024];
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = s.write(&data);
+                }
+            })
+        })
+        .collect();
+    let got = giong::Builder::new()
+        .recv_buffers(4, 4096)
+        .block_on(async move {
+            let l = TcpListener::from_std(std_listener);
+            let mut held = Vec::new();
+            for _ in 0..IDLE {
+                let s = l.accept().await.unwrap();
+                s.recv().await.unwrap();
+                held.push(s);
+            }
+            sleep(Duration::from_millis(500)).await;
+            let writer = std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.write_all(&payload(LEN, 9)).unwrap();
+            });
+            let s = l.accept().await.unwrap();
+            let read = async {
+                let mut got = Vec::new();
+                loop {
+                    let data = s.recv().await.unwrap();
+                    if data.is_empty() {
+                        break got;
+                    }
+                    got.extend_from_slice(&data);
+                }
+            };
+            let got = timeout(Duration::from_secs(60), read).await;
+            writer.join().unwrap();
+            drop(held);
+            got
+        })
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for t in idle {
+        t.join().unwrap();
+    }
+    let got = got.expect("the new reader got its data");
+    assert!(got == payload(LEN, 9), "{} bytes, not as sent", got.len());
+}
+
+#[test]
 fn large_writes_arrive_intact_with_or_without_zero_copy() {
     // Sizes around the zero-copy threshold (16 KiB), twice on each fresh
     // connection, from buffers that can change (sent with a copy) and from

@@ -2,7 +2,7 @@
 //! under kernel TLS.
 
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use giong::error::Code;
 use giong::net::{TcpListener, TcpStream};
@@ -10,21 +10,28 @@ use giong_tls::rustls::crypto::CipherSuiteCommon;
 use giong_tls::rustls::{self, ClientConfig, ServerConfig, SupportedCipherSuite, Tls12CipherSuite};
 use giong_tls::{Ktls, TlsAcceptor, TlsConnector, TlsStream};
 
-/// TLS 1.2 ECDHE-ECDSA AES-128-GCM that may encrypt only `limit` records
-/// under one key instead of 2^24, so that a test reaches the limit.
-fn tls12_with_record_limit(limit: u64) -> SupportedCipherSuite {
+/// TLS 1.2 ECDHE-ECDSA AES-128-GCM that may encrypt only 40 records under
+/// one key instead of 2^24, so that a test reaches the limit.
+///
+/// rustls takes the suite as `&'static`. It lives in a static rather than a
+/// `Box::leak`: LeakSanitizer reports a leaked box, and the suppression that
+/// named this function failed when the unwinder left its frame out of the
+/// stack (an ASan job of soak run 47623322807), while it never reports what a
+/// static still holds.
+fn tls12_with_record_limit() -> SupportedCipherSuite {
+    static LIMITED: OnceLock<Tls12CipherSuite> = OnceLock::new();
     let SupportedCipherSuite::Tls12(suite) =
         rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
     else {
         unreachable!("a TLS 1.2 suite")
     };
-    let limited: &'static Tls12CipherSuite = Box::leak(Box::new(Tls12CipherSuite {
+    let limited = LIMITED.get_or_init(|| Tls12CipherSuite {
         common: CipherSuiteCommon {
-            confidentiality_limit: limit,
+            confidentiality_limit: 40,
             ..suite.common
         },
         ..*suite
-    }));
+    });
     SupportedCipherSuite::Tls12(limited)
 }
 
@@ -80,7 +87,7 @@ async fn drain(tls: TlsStream) -> (Vec<u8>, bool, Option<String>) {
 /// it is given. `write_all` used to report that data as sent.
 #[test]
 fn a_tls12_write_past_the_record_limit_fails_instead_of_vanishing() {
-    let (server, client) = configs(tls12_with_record_limit(40));
+    let (server, client) = configs(tls12_with_record_limit());
     let (acceptor, connector) = (
         TlsAcceptor::from_rustls(server),
         TlsConnector::from_rustls(client),

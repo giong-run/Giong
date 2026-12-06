@@ -279,16 +279,22 @@
 # perf-recv-pool-memory.md, bench/results/pool-memory/), measured on main
 # d5cdd1f and on the change, 3 rounds on a 4-vCPU cloud VM: +10.0, -5.9,
 # -8.1 and -8.0; every other row within 0.1%.
-# The oneshot, spawn and channel instruction rows: a lock-free oneshot and a
-# swap-free first poll (changelog.d/faster-oneshot-and-polls.md,
-# bench/results/core/vm-2026-12-06/), measured on main 748c635 and on the
-# change, 3 rounds on a 4-vCPU cloud VM: oneshot -130.0 (-46.7%), spawn and
-# channel +3.0 (a reference count read before each poll) on both drivers. The
-# tcp-echo and udp-echo instruction rows: main 748c635 had grown since they were
-# taken (tcp-echo +20.9 io_uring and +40.0 epoll, udp-echo +15.0 and +30.0, so
-# epoll tcp-echo stood at +0.99%); the change adds 3.0 to each, and the rows
-# hold its count, which CI's run of the change matches. Every other row within
-# 0.1%.
+# The io_uring tcp-echo and the epoll tcp-echo, udp-echo and http1
+# instruction rows: what main itself measures, from the merge-queue run that
+# put #751 on main (cb1cf4b, run 47625149217): 3218.0, 4090.4, 4470.6 and
+# 7269.8, which were +0.65%, +0.99%, +0.68% and +0.51%. No one change moved
+# them: each pull request that landed since these rows were taken stayed
+# inside the limit, and the sum did not. Epoll tcp-echo was already 4088.4
+# (+0.94%) in every queue run from 2026-12-02 to 12-04 and 4090.4 since, so a
+# change adding one instruction to it failed (#769, +1.0) though its own cost
+# was 0.02%.
+# The oneshot, spawn, channel, tcp-echo and udp-echo instruction rows: a
+# lock-free oneshot and a swap-free first poll
+# (changelog.d/faster-oneshot-and-polls.md, bench/results/core/vm-2026-12-06/),
+# measured on main 748c635 and on the change, 3 rounds on a 4-vCPU cloud VM:
+# oneshot -130.0 (-46.7%); spawn, channel, tcp-echo and udp-echo +3.0 (a
+# reference count read before each poll) on both drivers, on top of the rows
+# above. Every other row within 0.1%.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,1014.4,1
 io_uring,spawn,allocations,0.000,1
@@ -354,7 +360,7 @@ epoll,udp-echo,instructions,4473.6,1
 epoll,udp-echo,allocations,1.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
-epoll,http1,instructions,7233.0,1
+epoll,http1,instructions,7269.8,1
 epoll,http1,allocations,0.000,1
 epoll,http1-browser,instructions,14737.3,1
 epoll,http1-browser,allocations,0.000,1
