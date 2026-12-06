@@ -1,128 +1,113 @@
 //! Raw deflate compression (RFC 1951).
 //!
-//! Matches are found with hash chains over a 32 KiB window, as in zlib:
-//! greedy parsing for levels 1 to 3, lazy parsing (a match is kept only
-//! if the next position does not start a longer one) for 4 to 9, with
-//! longer chains and longer "good enough" matches as the level goes up.
-//! Each block is written with its own Huffman codes, the fixed codes or
-//! stored, whichever is smallest.
+//! Level 1 keeps two recent positions for each hash of four bytes and
+//! takes the longer match. Levels 2 to 9 find matches as libdeflate does:
+//! hash chains over a 32 KiB window keyed by four bytes, and the latest
+//! position for each three bytes for the short matches; greedy parsing
+//! for levels 2 and 3, lazy parsing (a match is kept only if the next
+//! position does not start a better one) for 4 to 7, and for 8 and 9 two
+//! positions ahead. A block ends where its symbols stop looking like the
+//! ones before, and the shortest match a block takes grows when it uses
+//! few different bytes (both libdeflate's heuristics). Each block is
+//! written with its own Huffman codes, the fixed codes or stored,
+//! whichever is smallest.
 
 use crate::inflate::{CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, WINDOW};
 
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 /// Bytes past a position that must be in the buffer before it is
-/// encoded, unless the input has ended: a whole match and the next hash.
-const LOOKAHEAD: usize = MAX_MATCH + MIN_MATCH + 1;
-const HASH_BITS: u32 = 15;
-/// No position (the chains store position + 1).
-const NIL: u32 = 0;
+/// encoded, unless the input has ended: what a block's start looks at to
+/// choose its shortest match, and what must follow a block's end. It is
+/// more than a whole match two positions on (lazy parsing looks that far)
+/// and four bytes to hash.
+const LOOKAHEAD: usize = 5120;
+/// Blocks are ended for a change in the data only once this long, and
+/// with this much input after them.
+const MIN_BLOCK: usize = 5000;
+/// Symbols between two looks at whether the data changed.
+const OBSERVATIONS_PER_CHECK: u32 = 512;
+/// The chains' heads: one per hash of four bytes.
+const HASH4_BITS: u32 = 16;
+/// The latest position for each hash of three bytes.
+const HASH3_BITS: u32 = 15;
+const HASH_MUL: u32 = 0x1e35_a7bd;
 /// The input buffer's size: the window, and three windows of new input
 /// between two slides.
 const BUF: usize = 4 * WINDOW + LOOKAHEAD;
+/// Level 1's positions start here in a stream: above the window, so that
+/// 0, the table's first content, is out of reach.
+const FIRST_BASE: u32 = 1 << 16;
+/// Past this, level 1's `base` starts again and its table is cleared:
+/// once every 4 GiB of input.
+const LAST_BASE: u32 = u32::MAX - 2 * BUF as u32;
+/// Streams that end with fewer positions added than this, before any
+/// slide, have their table slots cleared one by one; longer ones clear
+/// the whole tables. Clearing a slot is a store to a line out of cache,
+/// so filling the 192 KiB is faster past about 1.5 KiB of input (8 KiB
+/// JSON at level 6: 54 µs one by one, 37 µs filled).
+const CLEAR_ONE_BY_ONE: usize = 1 << 10;
 /// Symbols per block at most.
-const BLOCK_SYMBOLS: usize = 1 << 14;
+const BLOCK_SYMBOLS: usize = 1 << 15;
+/// Level 1's blocks: shorter, as it has no other way to follow changes in
+/// the data.
+const FAST_BLOCK_SYMBOLS: usize = 1 << 14;
+
+/// How a level parses its input into matches and literals.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parse {
+    /// Level 0.
+    Stored,
+    /// Level 1: no chains, a table of two recent positions per hash of
+    /// four bytes; matches of four bytes and more.
+    Buckets,
+    /// The longest match found at each position is taken.
+    Greedy,
+    /// A match is kept only if the next position does not start a better
+    /// one.
+    Lazy,
+    /// As `Lazy`, and then the position after that.
+    Lazy2,
+}
 
 /// What a level does.
 #[derive(Clone, Copy)]
 struct Params {
-    /// A match this long makes the next search shorter (by 4x).
-    good: usize,
-    /// Lazy parsing: look for a longer match only after one shorter than
-    /// this. Greedy parsing: insert the positions inside matches up to
-    /// this long.
-    lazy: usize,
+    parse: Parse,
+    /// Candidates looked at, at most.
+    depth: usize,
     /// A match this long ends the search.
     nice: usize,
-    /// Candidates looked at, at most.
-    chain: usize,
-    greedy: bool,
-    /// Level 1: no chains, a table of two recent positions per hash of
-    /// four bytes; matches of four bytes and more.
-    buckets: bool,
+    /// Greedy parsing: the positions inside a match are added to the
+    /// tables only if it is at most this long.
+    insert: usize,
 }
 
+const fn level(parse: Parse, depth: usize, nice: usize, insert: usize) -> Params {
+    Params {
+        parse,
+        depth,
+        nice,
+        insert,
+    }
+}
+
+/// Each level is smaller and faster than the one before this match finder
+/// on the Silesia corpus as a whole and on small JSON bodies
+/// (bench/results/flate). 2 keeps the positions inside long matches out of
+/// the tables; 3 to 5 and 7 search further than libdeflate's same level,
+/// for that; 6 is libdeflate's.
 const LEVELS: [Params; 10] = [
-    Params {
-        good: 0,
-        lazy: 0,
-        nice: 0,
-        chain: 0,
-        greedy: true,
-        buckets: false,
-    },
-    Params {
-        good: 4,
-        lazy: 4,
-        nice: 8,
-        chain: 4,
-        greedy: true,
-        buckets: true,
-    },
-    Params {
-        good: 4,
-        lazy: 5,
-        nice: 16,
-        chain: 8,
-        greedy: true,
-        buckets: false,
-    },
-    Params {
-        good: 4,
-        lazy: 258,
-        nice: 64,
-        chain: 32,
-        greedy: true,
-        buckets: false,
-    },
-    Params {
-        good: 4,
-        lazy: 16,
-        nice: 258,
-        chain: 24,
-        greedy: false,
-        buckets: false,
-    },
-    Params {
-        good: 8,
-        lazy: 16,
-        nice: 32,
-        chain: 32,
-        greedy: false,
-        buckets: false,
-    },
-    Params {
-        good: 8,
-        lazy: 32,
-        nice: 258,
-        chain: 128,
-        greedy: false,
-        buckets: false,
-    },
-    Params {
-        good: 8,
-        lazy: 32,
-        nice: 258,
-        chain: 256,
-        greedy: false,
-        buckets: false,
-    },
-    Params {
-        good: 32,
-        lazy: 128,
-        nice: 258,
-        chain: 256,
-        greedy: false,
-        buckets: false,
-    },
-    Params {
-        good: 32,
-        lazy: 128,
-        nice: 258,
-        chain: 512,
-        greedy: false,
-        buckets: false,
-    },
+    level(Parse::Stored, 0, 0, 0),
+    level(Parse::Buckets, 0, 0, 0),
+    level(Parse::Greedy, 6, 10, 16),
+    level(Parse::Greedy, 32, 64, usize::MAX),
+    level(Parse::Lazy, 16, 64, usize::MAX),
+    level(Parse::Lazy, 24, 64, usize::MAX),
+    level(Parse::Lazy, 35, 65, usize::MAX),
+    level(Parse::Lazy, 128, MAX_MATCH, usize::MAX),
+    level(Parse::Lazy2, 300, MAX_MATCH, usize::MAX),
+    level(Parse::Lazy2, 600, MAX_MATCH, usize::MAX),
 ];
 
 /// The length symbol (0 for 257) of each match length minus 3.
@@ -200,33 +185,14 @@ const DIST_SYM_HI: [u8; 256] = {
 pub struct Deflate {
     level: u8,
     p: Params,
-    /// The farthest back a match may reach: `WINDOW` unless the stream
-    /// was made for a smaller window.
-    window: usize,
     /// Input: up to `BUF` bytes; `pos` is the next to encode, the
     /// `WINDOW` bytes before it are history.
     buf: Vec<u8>,
     pos: usize,
-    /// Where the current block's bytes start in `buf`, and how many its
-    /// symbols cover so far.
+    /// Where the current block's bytes start in `buf`.
     block_start: usize,
-    block_bytes: usize,
-    head: Box<[u32; 1 << HASH_BITS]>,
-    prev: Box<[u32; WINDOW]>,
-    /// Positions in `buf` up to here are in the hash chains.
-    hashed: usize,
-    /// The block's symbols so far: `syms[..nsyms]`.
-    syms: Box<[u32; BLOCK_SYMBOLS]>,
-    nsyms: usize,
-    /// Where a block's codes are written before they go to the output.
-    scratch: Box<[u8]>,
-    lit_freq: [u32; 286],
-    dist_freq: [u32; 30],
-    /// Lazy parsing: the match found at `pos - 1`, and whether the byte
-    /// at `pos - 1` waits to be written.
-    prev_len: usize,
-    prev_dist: usize,
-    pending: bool,
+    mf: Chains,
+    blk: Block,
     bits: u64,
     nbits: u32,
     done: bool,
@@ -241,39 +207,456 @@ impl std::fmt::Debug for Deflate {
     }
 }
 
+/// A zeroed array of `N` items, on the heap.
+fn boxed<T: Copy + Default + std::fmt::Debug, const N: usize>() -> Box<[T; N]> {
+    vec![T::default(); N]
+        .into_boxed_slice()
+        .try_into()
+        .expect("the array's size")
+}
+
+/// The block being gathered: its symbols and how often each occurs.
+struct Block {
+    /// `syms[..n]`: a literal byte, or `1 << 31`, the distance minus one
+    /// from bit 8 and the length minus 3 in the low byte.
+    syms: Box<[u32; BLOCK_SYMBOLS]>,
+    n: usize,
+    lit_freq: [u32; 286],
+    dist_freq: [u32; 30],
+    /// The input bytes the symbols cover.
+    bytes: usize,
+    /// What the symbols looked like, as libdeflate sees it to end a block
+    /// when the data changes: literals by two high bits and the low one,
+    /// short and long matches. `seen` for those already compared,
+    /// `fresh` for those since.
+    seen: [u32; 10],
+    fresh: [u32; 10],
+    seen_n: u32,
+    fresh_n: u32,
+    /// Levels 2 to 9: the shortest match the block takes (0 until its
+    /// first position is reached), and where the lazy levels choose it
+    /// again.
+    min_len: usize,
+    recheck: usize,
+}
+
+impl Block {
+    /// Whether the block must be written before up to three more symbols
+    /// are added.
+    #[inline(always)]
+    fn full(&self) -> bool {
+        self.n + 3 > BLOCK_SYMBOLS
+    }
+
+    #[inline(always)]
+    fn literal(&mut self, b: u8) {
+        self.syms[self.n] = u32::from(b);
+        self.n += 1;
+        self.lit_freq[usize::from(b)] += 1;
+        self.bytes += 1;
+        self.fresh[usize::from((b >> 5) & 6 | b & 1)] += 1;
+        self.fresh_n += 1;
+    }
+
+    #[inline(always)]
+    fn matched(&mut self, len: usize, dist: usize) {
+        self.syms[self.n] = 1 << 31 | ((dist - 1) as u32) << 8 | (len - MIN_MATCH) as u32;
+        self.n += 1;
+        self.lit_freq[257 + usize::from(LEN_SYM[len - MIN_MATCH])] += 1;
+        self.dist_freq[dist_sym(dist - 1)] += 1;
+        self.bytes += len;
+        self.fresh[8 + usize::from(len >= 9)] += 1;
+        self.fresh_n += 1;
+    }
+
+    /// Whether the block, `len` bytes so far with `left` bytes of input
+    /// after it (at least), should end here because the data changed:
+    /// libdeflate's test, the sum of the differences between the
+    /// symbols' shares before and since the last look, against a bar
+    /// that is higher for short blocks.
+    #[inline(always)]
+    fn changed(&mut self, len: usize, left: usize) -> bool {
+        if self.fresh_n < OBSERVATIONS_PER_CHECK || len < MIN_BLOCK || left < MIN_BLOCK {
+            return false;
+        }
+        self.look(len)
+    }
+
+    #[inline(never)]
+    fn look(&mut self, len: usize) -> bool {
+        if self.seen_n > 0 {
+            // Shares multiplied by both counts, in whole numbers. The
+            // counts stay below 2^16 (a block has at most 2^14 symbols),
+            // so the products fit.
+            let mut delta = 0u64;
+            for (&seen, &fresh) in self.seen.iter().zip(&self.fresh) {
+                let expected = u64::from(seen) * u64::from(self.fresh_n);
+                let actual = u64::from(fresh) * u64::from(self.seen_n);
+                delta += expected.abs_diff(actual);
+            }
+            let items = u64::from(self.seen_n + self.fresh_n);
+            let mut bar = u64::from(self.fresh_n) * 200 / 512 * u64::from(self.seen_n);
+            // Short blocks cost a lot for their codes: only when clearly
+            // better.
+            if len < 10_000 && items < 8192 {
+                bar += bar * (8192 - items) / 8192;
+            }
+            if delta + (len as u64 / 4096) * u64::from(self.seen_n) >= bar {
+                return true;
+            }
+        }
+        for (seen, fresh) in self.seen.iter_mut().zip(&mut self.fresh) {
+            *seen += *fresh;
+            *fresh = 0;
+        }
+        self.seen_n += self.fresh_n;
+        self.fresh_n = 0;
+        false
+    }
+
+    /// The shortest match worth taking, from how many different literals
+    /// there are (`used`) and the search depth: libdeflate's table. With
+    /// few literals, each is cheap and a short match costs more than
+    /// them.
+    fn min_len_for(used: usize, depth: usize) -> usize {
+        const BY_USED: [u8; 80] = [
+            9, 9, 9, 9, 9, 9, 8, 8, 7, 7, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+            4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        ];
+        let Some(&m) = BY_USED.get(used) else {
+            return MIN_MATCH;
+        };
+        let m = usize::from(m);
+        // A shallow search finds long matches less often.
+        match depth {
+            0..=4 => m.min(4),
+            5..=9 => m.min(5),
+            10..=15 => m.min(7),
+            _ => m,
+        }
+    }
+
+    /// Chooses the shortest match at the block's first position, from the
+    /// bytes that follow (`ahead`, up to 4 KiB, or the rest of the input).
+    #[inline(never)]
+    fn start(&mut self, ahead: &[u8], depth: usize) {
+        self.min_len = if ahead.len() < 512 {
+            // The fixed codes may well win: short matches are cheap.
+            MIN_MATCH
+        } else {
+            let mut used = [false; 256];
+            for &b in &ahead[..ahead.len().min(4096)] {
+                used[usize::from(b)] = true;
+            }
+            Self::min_len_for(used.iter().filter(|&&u| u).count(), depth)
+        };
+        self.recheck = 10_000;
+    }
+
+    /// The lazy levels choose the shortest match again as the block goes
+    /// on (10 000 bytes in, then about each time the block doubles), from
+    /// the literals it has used, those used rarely aside.
+    #[inline(never)]
+    fn restart(&mut self, depth: usize) {
+        let total: u32 = self.lit_freq[..256].iter().sum();
+        let used = self.lit_freq[..256]
+            .iter()
+            .filter(|&&f| f > total >> 10)
+            .count();
+        self.min_len = Self::min_len_for(used, depth);
+        self.recheck += self.bytes;
+    }
+
+    fn clear(&mut self) {
+        self.n = 0;
+        self.lit_freq = [0; 286];
+        self.dist_freq = [0; 30];
+        self.bytes = 0;
+        self.seen = [0; 10];
+        self.fresh = [0; 10];
+        self.seen_n = 0;
+        self.fresh_n = 0;
+        self.min_len = 0;
+    }
+}
+
+/// The match finder's tables, laid out as libdeflate's: a position is 16
+/// bits, its index in the buffer less `zero`. Positions added are kept
+/// from 32 768 up; once they reach 65 536 every entry is lowered by
+/// 32 768 (at least to 0, out of reach) and `zero` moves up as much.
+/// Zero-filled tables are empty.
+struct Chains {
+    /// The latest position for each hash of four bytes.
+    head4: Box<[u16; 1 << HASH4_BITS]>,
+    /// The latest position for each hash of three bytes.
+    head3: Box<[u16; 1 << HASH3_BITS]>,
+    /// For each position in the window, the one before it with its hash
+    /// of four bytes. A slot is written when its position is added,
+    /// before a chain can lead to it.
+    prev: Box<[u16; WINDOW]>,
+    /// The buffer index of position 0 (wrapping: it starts below 0).
+    zero: usize,
+    /// Positions in the buffer up to here are in the tables.
+    hashed: usize,
+    /// Whether the buffer slid since the tables were last empty.
+    slid: bool,
+    /// Level 1: two recent positions for each of `1 << BUCKET_BITS`
+    /// hashes of four bytes, as `base` plus the index in the buffer.
+    buckets: Box<[u32; 2 << BUCKET_BITS]>,
+    /// The position of `buf[0]` in `buckets`: it grows as the window
+    /// slides and when a stream starts, so that what the table holds from
+    /// before is out of reach without clearing it.
+    base: u32,
+    /// The farthest back a match may reach: `WINDOW` unless the stream
+    /// was made for a smaller window.
+    window: usize,
+    /// A match this long ends the search.
+    nice: usize,
+}
+
+/// `zero` for a stream's start: its first position is 32 768.
+const FIRST_ZERO: usize = 0usize.wrapping_sub(WINDOW);
+
+impl Chains {
+    /// Empties the tables for a new stream.
+    fn reset(&mut self, buf: &[u8], parse: Parse) {
+        if parse == Parse::Stored {
+            // Nothing was added.
+        } else if parse == Parse::Buckets {
+            // Everything in the table is now before `buf[0]`: out of reach.
+            self.advance(buf.len());
+        } else if !self.slid && self.hashed <= CLEAR_ONE_BY_ONE {
+            // A short stream: the slots it wrote, from the bytes it hashed.
+            for four in buf[..(self.hashed + 3).min(buf.len())].windows(4) {
+                let cur = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+                self.head3[hash3(cur)] = 0;
+                self.head4[hash4(cur)] = 0;
+            }
+        } else {
+            self.head3.fill(0);
+            self.head4.fill(0);
+        }
+        self.zero = FIRST_ZERO;
+        self.hashed = 0;
+        self.slid = false;
+    }
+
+    /// The buffer dropped its first `shift` bytes.
+    fn slide(&mut self, shift: usize) {
+        self.zero = self.zero.wrapping_sub(shift);
+        self.hashed = self.hashed.saturating_sub(shift);
+        self.slid = true;
+        self.advance(shift);
+    }
+
+    /// Moves level 1's `base` up by `n`, or once it nears the end of `u32`
+    /// clears its table and starts it again.
+    fn advance(&mut self, n: usize) {
+        let next = u64::from(self.base) + n as u64;
+        if next <= u64::from(LAST_BASE) {
+            self.base = next as u32;
+            return;
+        }
+        // A few matches into the window are lost once every 4 GiB.
+        self.buckets.fill(0);
+        self.base = FIRST_BASE;
+    }
+
+    /// Lowers every position by 32 768, at least to 0.
+    #[cold]
+    fn rebase(&mut self) {
+        let lower = |t: &mut [u16]| {
+            for x in t {
+                *x = x.saturating_sub(WINDOW as u16);
+            }
+        };
+        lower(&mut self.head4[..]);
+        lower(&mut self.head3[..]);
+        lower(&mut self.prev[..]);
+        self.zero = self.zero.wrapping_add(WINDOW);
+    }
+
+    /// The position of buffer index `at`, lowering the tables first if it
+    /// would not fit.
+    #[inline(always)]
+    fn position(&mut self, at: usize) -> u32 {
+        let mut p = at.wrapping_sub(self.zero);
+        if p >= 2 * WINDOW {
+            self.rebase();
+            p -= WINDOW;
+        }
+        debug_assert!((WINDOW..2 * WINDOW).contains(&p));
+        p as u32
+    }
+
+    /// Adds position `p`, which has four bytes `cur` from it, to the
+    /// tables, and returns what they held for its hashes: the latest
+    /// position with the same three bytes' hash, and with the same four
+    /// bytes' hash.
+    #[inline(always)]
+    fn insert(&mut self, p: u32, cur: u32) -> (u32, u32) {
+        let c3 = std::mem::replace(&mut self.head3[hash3(cur)], p as u16);
+        let c4 = std::mem::replace(&mut self.head4[hash4(cur)], p as u16);
+        self.prev[p as usize % WINDOW] = c4;
+        (u32::from(c3), u32::from(c4))
+    }
+
+    /// Adds the positions up to `to` not in the tables yet (those inside
+    /// matches).
+    #[inline(always)]
+    fn insert_upto(&mut self, buf: &[u8], to: usize) {
+        let to = to.min(buf.len().saturating_sub(3));
+        while self.hashed < to {
+            let from = self.hashed;
+            let first = self.position(from);
+            // Up to where the positions would need lowering again.
+            let end = to.min(from + (2 * WINDOW - first as usize));
+            for (i, four) in buf[from..end + 3].windows(4).enumerate() {
+                let cur = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+                self.insert(first + i as u32, cur);
+            }
+            self.hashed = end;
+        }
+    }
+
+    /// Adds `at` (the next position not in the tables, with at least four
+    /// bytes after it) and finds the longest match for it, up to `max`
+    /// bytes, longer than `best`: libdeflate's hash chain search. Returns
+    /// the length and distance, or (0, 0).
+    #[inline(never)]
+    fn search(
+        &mut self,
+        buf: &[u8],
+        at: usize,
+        max: usize,
+        best: usize,
+        depth: usize,
+    ) -> (usize, usize) {
+        debug_assert!(at == self.hashed && max >= 4 && at + max <= buf.len());
+        let buf = &buf[..at + max];
+        let cur = load32(buf, at);
+        let p = self.position(at);
+        let (c3, cand) = self.insert(p, cur);
+        self.hashed = at + 1;
+        let nice = self.nice.min(max);
+        if best >= nice {
+            return (0, 0);
+        }
+        let prev = &*self.prev;
+        let zero = self.zero;
+        // Positions at or below this are out of reach (and 0, empty, is
+        // always at or below it).
+        let cutoff = p - self.window as u32;
+        let mut best = best;
+        let mut dist = 0;
+        let mut depth = depth;
+        let mut cand = cand;
+        if best < 4 {
+            if best < 3 && c3 > cutoff {
+                let c = zero.wrapping_add(c3 as usize);
+                if (load32(buf, c) ^ cur) & 0x00ff_ffff == 0 {
+                    best = 3;
+                    dist = (p - c3) as usize;
+                }
+            }
+            // The first candidate whose four bytes match.
+            loop {
+                if cand <= cutoff || depth == 0 {
+                    return if dist == 0 { (0, 0) } else { (best, dist) };
+                }
+                depth -= 1;
+                let c = zero.wrapping_add(cand as usize);
+                let d = p - cand;
+                cand = u32::from(prev[cand as usize % WINDOW]);
+                if load32(buf, c) == cur {
+                    best = 4 + extend(buf, c + 4, at + 4, max - 4);
+                    dist = d as usize;
+                    if best >= nice {
+                        return (best, dist);
+                    }
+                    break;
+                }
+            }
+        }
+        // A candidate can do better only if it matches at `best`: its
+        // four bytes that end there are compared first. The candidates in
+        // reach are in `win`, which starts with the farthest one (or the
+        // buffer), at position `k`.
+        let lo = at.saturating_sub(self.window);
+        let win = &buf[lo..];
+        let k = lo.wrapping_sub(zero) as u32;
+        let here = at - lo;
+        loop {
+            let ends = &win[best - 3..];
+            let tail = load32(ends, here);
+            // The next candidate that matches at its start and at `best`.
+            let i = loop {
+                if cand <= cutoff || depth == 0 {
+                    break None;
+                }
+                depth -= 1;
+                let i = (cand - k) as usize;
+                cand = u32::from(prev[cand as usize % WINDOW]);
+                if load32(ends, i) == tail && load32(win, i) == cur {
+                    break Some(i);
+                }
+            };
+            let Some(i) = i else { break };
+            let len = 4 + extend(win, i + 4, here + 4, max - 4);
+            if len > best {
+                best = len;
+                dist = here - i;
+                if best >= nice {
+                    break;
+                }
+            }
+        }
+        if dist == 0 {
+            (0, 0)
+        } else {
+            (best, dist)
+        }
+    }
+}
+
 impl Deflate {
     /// A compressor at `level`: 0 stores, 1 is the fastest, 9 the
     /// smallest; above 9 is 9.
     pub fn new(level: u8) -> Self {
         let level = level.min(9);
+        let p = LEVELS[usize::from(level)];
         Self {
             level,
-            p: LEVELS[usize::from(level)],
-            window: WINDOW,
+            p,
             buf: Vec::new(),
             pos: 0,
             block_start: 0,
-            block_bytes: 0,
-            head: vec![NIL; 1 << HASH_BITS]
-                .into_boxed_slice()
-                .try_into()
-                .expect("the table's size"),
-            prev: vec![NIL; WINDOW]
-                .into_boxed_slice()
-                .try_into()
-                .expect("the window's size"),
-            hashed: 0,
-            syms: vec![0; BLOCK_SYMBOLS]
-                .into_boxed_slice()
-                .try_into()
-                .expect("the block's size"),
-            nsyms: 0,
-            scratch: vec![0; BLOCK_SYMBOLS * 6 + 16].into_boxed_slice(),
-            lit_freq: [0; 286],
-            dist_freq: [0; 30],
-            prev_len: 0,
-            prev_dist: 0,
-            pending: false,
+            mf: Chains {
+                head4: boxed(),
+                head3: boxed(),
+                prev: boxed(),
+                zero: FIRST_ZERO,
+                hashed: 0,
+                slid: false,
+                buckets: boxed(),
+                base: FIRST_BASE,
+                window: WINDOW,
+                nice: p.nice,
+            },
+            blk: Block {
+                syms: boxed(),
+                n: 0,
+                lit_freq: [0; 286],
+                dist_freq: [0; 30],
+                bytes: 0,
+                seen: [0; 10],
+                fresh: [0; 10],
+                seen_n: 0,
+                fresh_n: 0,
+                min_len: 0,
+                recheck: 0,
+            },
             bits: 0,
             nbits: 0,
             done: false,
@@ -295,24 +678,18 @@ impl Deflate {
     /// ```
     pub fn with_window(level: u8, window_bits: u8) -> Self {
         let mut d = Self::new(level);
-        d.window = 1 << window_bits.clamp(8, 15);
+        d.mf.window = 1 << window_bits.clamp(8, 15);
         d
     }
 
     /// Back to the start of a new stream at the same level and window,
     /// keeping the memory.
     pub fn reset(&mut self) {
+        self.mf.reset(&self.buf, self.p.parse);
         self.buf.clear();
         self.pos = 0;
         self.block_start = 0;
-        self.block_bytes = 0;
-        self.head.fill(NIL);
-        self.hashed = 0;
-        self.nsyms = 0;
-        self.lit_freq = [0; 286];
-        self.dist_freq = [0; 30];
-        self.prev_len = 0;
-        self.pending = false;
+        self.blk.clear();
         self.bits = 0;
         self.nbits = 0;
         self.done = false;
@@ -375,27 +752,7 @@ impl Deflate {
             !self.done,
             "Deflate::flush after the last piece: reset it first"
         );
-        loop {
-            self.encode(true, out);
-            if self.pending {
-                // The lazy parser holds the symbol at `pos - 1` back.
-                if self.prev_len >= MIN_MATCH {
-                    let (plen, pdist) = (self.prev_len, self.prev_dist);
-                    self.matched(plen, pdist, out);
-                    let next = self.pos - 1 + plen;
-                    self.insert_upto(next);
-                    self.pos = next;
-                } else {
-                    let b = self.buf[self.pos - 1];
-                    self.literal(b, out);
-                }
-                self.pending = false;
-                self.prev_len = 0;
-            }
-            if self.pos >= self.buf.len() {
-                break;
-            }
-        }
+        self.encode(true, out);
         self.flush_block(false, out);
         let end = self.buf.len();
         self.stored(end, end, false, out);
@@ -406,115 +763,11 @@ impl Deflate {
     fn slide(&mut self, out: &mut Vec<u8>) {
         self.flush_block(false, out);
         debug_assert!(self.pos >= WINDOW && self.block_start + 1 >= self.pos);
-        // Whole windows, so that a position keeps its slot in `prev`.
-        let shift = (self.pos - WINDOW) / WINDOW * WINDOW;
+        let shift = self.pos - WINDOW;
         self.buf.drain(..shift);
         self.pos -= shift;
         self.block_start -= shift;
-        self.hashed = self.hashed.saturating_sub(shift);
-        let s = shift as u32;
-        for h in self.head.iter_mut() {
-            *h = h.saturating_sub(s);
-        }
-        if !self.p.buckets {
-            for h in self.prev.iter_mut() {
-                *h = h.saturating_sub(s);
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn hash(&self, at: usize) -> usize {
-        let b = &self.buf[at..at + 3];
-        let v = u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16;
-        (v.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize
-    }
-
-    /// Adds `at` to its hash chain: the previous position with that hash.
-    #[inline(always)]
-    fn insert(&mut self, at: usize) -> u32 {
-        let h = self.hash(at);
-        let before = self.head[h];
-        self.prev[at % WINDOW] = before;
-        self.head[h] = at as u32 + 1;
-        before
-    }
-
-    /// Hashes the positions up to `to` not hashed yet (those inside
-    /// matches).
-    fn insert_upto(&mut self, to: usize) {
-        let last = self.buf.len().saturating_sub(MIN_MATCH - 1);
-        let to = to.min(last);
-        while self.hashed < to {
-            self.insert(self.hashed);
-            self.hashed += 1;
-        }
-    }
-
-    /// The longest match for `at` (in the buffer up to `end`) longer than
-    /// `better`, starting the search at candidate `first`.
-    #[inline(always)]
-    fn longest(&self, at: usize, end: usize, mut cand: u32, better: usize) -> (usize, usize) {
-        let max = MAX_MATCH.min(end - at);
-        let mut best = better;
-        let mut best_dist = 0;
-        if best >= max {
-            return (0, 0);
-        }
-        let mut chain = if better >= self.p.good {
-            self.p.chain >> 2
-        } else {
-            self.p.chain
-        };
-        let nice = self.p.nice.min(max);
-        let low = at.saturating_sub(self.window);
-        let buf = &self.buf[..end];
-        while cand != NIL && chain > 0 {
-            let c = cand as usize - 1;
-            if c < low {
-                break;
-            }
-            chain -= 1;
-            if buf[c + best] == buf[at + best] && buf[c] == buf[at] {
-                let len = match_len(buf, c, at, max);
-                if len > best {
-                    best = len;
-                    best_dist = at - c;
-                    if len >= nice {
-                        break;
-                    }
-                }
-            }
-            cand = self.prev[c % WINDOW];
-        }
-        if best_dist == 0 {
-            (0, 0)
-        } else {
-            (best, best_dist)
-        }
-    }
-
-    #[inline(always)]
-    fn literal(&mut self, b: u8, out: &mut Vec<u8>) {
-        self.syms[self.nsyms] = u32::from(b);
-        self.nsyms += 1;
-        self.lit_freq[usize::from(b)] += 1;
-        self.block_bytes += 1;
-        if self.nsyms == BLOCK_SYMBOLS {
-            self.flush_block(false, out);
-        }
-    }
-
-    #[inline(always)]
-    fn matched(&mut self, len: usize, dist: usize, out: &mut Vec<u8>) {
-        self.syms[self.nsyms] = 1 << 31 | ((dist - 1) as u32) << 8 | (len - MIN_MATCH) as u32;
-        self.nsyms += 1;
-        self.lit_freq[257 + usize::from(LEN_SYM[len - MIN_MATCH])] += 1;
-        self.dist_freq[dist_sym(dist - 1)] += 1;
-        self.block_bytes += len;
-        if self.nsyms == BLOCK_SYMBOLS {
-            self.flush_block(false, out);
-        }
+        self.mf.slide(shift);
     }
 
     /// Encodes positions while enough input follows them (all of it with
@@ -526,168 +779,220 @@ impl Deflate {
         } else {
             len.saturating_sub(LOOKAHEAD)
         };
-        if self.level == 0 {
-            // Stored: the block ends when the buffer slides or the
-            // stream ends.
-            self.pos = self.pos.max(stop);
-            self.hashed = self.pos;
-            self.block_bytes = self.pos - self.block_start;
-            return;
-        }
-        if self.p.buckets {
-            self.encode_buckets(stop, len, out);
-        } else if self.p.greedy {
-            self.encode_greedy(stop, len, out);
-        } else {
-            self.encode_lazy(stop, len, out);
-        }
-    }
-
-    fn encode_greedy(&mut self, stop: usize, len: usize, out: &mut Vec<u8>) {
         while self.pos < stop {
-            let at = self.pos;
-            if at + MIN_MATCH > len {
-                self.literal(self.buf[at], out);
-                self.pos += 1;
-                continue;
-            }
-            self.insert_upto(at);
-            let cand = self.insert(at);
-            self.hashed = at + 1;
-            let (mlen, dist) = self.longest(at, len, cand, MIN_MATCH - 1);
-            if mlen >= MIN_MATCH {
-                self.matched(mlen, dist, out);
-                self.pos += mlen;
-                if mlen <= self.p.lazy {
-                    self.insert_upto(self.pos);
-                } else {
-                    // A long match: its positions are not worth hashing.
-                    self.hashed = self.pos;
+            let ended = match self.p.parse {
+                Parse::Stored => {
+                    // The block ends when the buffer slides or the stream
+                    // ends.
+                    self.pos = stop;
+                    self.mf.hashed = stop;
+                    self.blk.bytes = stop - self.block_start;
+                    return;
                 }
-            } else {
-                self.literal(self.buf[at], out);
-                self.pos += 1;
-            }
-        }
-    }
-
-    fn encode_buckets(&mut self, stop: usize, len: usize, out: &mut Vec<u8>) {
-        let mut at = self.pos;
-        let window = self.window;
-        while at < stop {
-            let from = at;
-            let buf = &self.buf[..len];
-            let head = &mut *self.head;
-            let syms = &mut *self.syms;
-            let lit_freq = &mut self.lit_freq;
-            let dist_freq = &mut self.dist_freq;
-            let mut n = self.nsyms;
-            while n < BLOCK_SYMBOLS && at < stop {
-                let Some(four) = buf.get(at..at + 4) else {
-                    syms[n] = u32::from(buf[at]);
-                    n += 1;
-                    lit_freq[usize::from(buf[at])] += 1;
-                    at += 1;
-                    continue;
-                };
-                let cur = u32::from_le_bytes(four.try_into().expect("4 bytes"));
-                let h = bucket(cur);
-                let (c0, c1) = (head[h], head[h + 1]);
-                head[h + 1] = c0;
-                head[h] = at as u32 + 1;
-                let max = MAX_MATCH.min(len - at);
-                // Positions are stored plus one, 0 for none.
-                let (mut best, mut dist) = (0, 0);
-                let d0 = (at + 1).wrapping_sub(c0 as usize);
-                if c0 != NIL && d0 <= window && load32(buf, at - d0) == cur {
-                    best = 4 + match_len(buf, at - d0 + 4, at + 4, max - 4);
-                    dist = d0;
-                }
-                let d1 = (at + 1).wrapping_sub(c1 as usize);
-                if best < max && c1 != NIL && d1 <= window && load32(buf, at - d1) == cur {
-                    let l = 4 + match_len(buf, at - d1 + 4, at + 4, max - 4);
-                    if l > best {
-                        best = l;
-                        dist = d1;
-                    }
-                }
-                if best >= 4 {
-                    syms[n] = 1 << 31 | ((dist - 1) as u32) << 8 | (best - MIN_MATCH) as u32;
-                    lit_freq[257 + usize::from(LEN_SYM[best - MIN_MATCH])] += 1;
-                    dist_freq[dist_sym(dist - 1)] += 1;
-                    at += best;
-                } else {
-                    syms[n] = cur & 0xff;
-                    lit_freq[(cur & 0xff) as usize] += 1;
-                    at += 1;
-                }
-                n += 1;
-            }
-            self.nsyms = n;
-            self.block_bytes += at - from;
-            if n == BLOCK_SYMBOLS {
+                Parse::Buckets => self.encode_buckets(stop),
+                Parse::Greedy => self.encode_greedy(stop),
+                Parse::Lazy => self.encode_lazy::<false>(stop),
+                Parse::Lazy2 => self.encode_lazy::<true>(stop),
+            };
+            if ended || self.blk.full() {
                 self.flush_block(false, out);
             }
         }
-        self.pos = at;
-        self.hashed = at;
     }
 
-    fn encode_lazy(&mut self, stop: usize, len: usize, out: &mut Vec<u8>) {
-        while self.pos < stop {
-            let at = self.pos;
-            let (mut mlen, mut dist) = (0, 0);
-            if at + MIN_MATCH <= len {
-                self.insert_upto(at);
-                let cand = self.insert(at);
-                self.hashed = at + 1;
-                if self.prev_len < self.p.lazy {
-                    let better = self.prev_len.max(MIN_MATCH - 1);
-                    (mlen, dist) = self.longest(at, len, cand, better);
-                    // A 3-byte match far back costs more than 3 literals.
-                    if mlen == MIN_MATCH && dist > 4096 {
-                        mlen = 0;
-                    }
-                }
+    /// Greedy parsing until `stop`, a full block or a change in the data
+    /// (then true: the block ends).
+    fn encode_greedy(&mut self, stop: usize) -> bool {
+        let depth = self.p.depth;
+        let insert = self.p.insert;
+        let buf = &self.buf[..];
+        let len = buf.len();
+        let mf = &mut self.mf;
+        let blk = &mut self.blk;
+        let mut at = self.pos;
+        let mut ended = false;
+        while at < stop && !blk.full() {
+            if blk.changed(blk.bytes, len - at) {
+                ended = true;
+                break;
             }
-            if self.prev_len >= MIN_MATCH && mlen <= self.prev_len {
-                // The match at `at - 1` stands.
-                let (plen, pdist) = (self.prev_len, self.prev_dist);
-                self.matched(plen, pdist, out);
-                let next = at - 1 + plen;
-                self.insert_upto(next);
-                self.pos = next;
-                self.prev_len = 0;
-                self.pending = false;
+            if len - at < 4 {
+                blk.literal(buf[at]);
+                at += 1;
                 continue;
             }
-            if self.pending {
-                self.literal(self.buf[at - 1], out);
+            if blk.min_len == 0 {
+                blk.start(&buf[at..len.min(at + 4096)], depth);
             }
-            if mlen >= MIN_MATCH {
-                self.prev_len = mlen;
-                self.prev_dist = dist;
-                self.pending = true;
+            mf.insert_upto(buf, at);
+            let (mlen, dist) = mf.search(buf, at, MAX_MATCH.min(len - at), blk.min_len - 1, depth);
+            // A 3-byte match far back costs more than 3 literals.
+            if mlen >= blk.min_len && (mlen > MIN_MATCH || dist <= 4096) {
+                blk.matched(mlen, dist);
+                at += mlen;
+                if mlen <= insert {
+                    mf.insert_upto(buf, at);
+                } else {
+                    // A long match: its positions are not worth the time.
+                    mf.hashed = at;
+                }
             } else {
-                self.prev_len = 0;
-                self.pending = true;
+                blk.literal(buf[at]);
+                at += 1;
             }
-            self.pos += 1;
         }
+        self.pos = at;
+        ended
+    }
+
+    /// Level 1's parsing until `stop` or a full block (then true).
+    fn encode_buckets(&mut self, stop: usize) -> bool {
+        let buf = &self.buf[..];
+        let len = buf.len();
+        let window = self.mf.window;
+        let base = self.mf.base;
+        let head = &mut *self.mf.buckets;
+        let blk = &mut self.blk;
+        let syms = &mut *blk.syms;
+        let lit_freq = &mut blk.lit_freq;
+        let dist_freq = &mut blk.dist_freq;
+        let from = self.pos;
+        let mut at = from;
+        let mut n = blk.n;
+        while n < FAST_BLOCK_SYMBOLS && at < stop {
+            let Some(four) = buf.get(at..at + 4) else {
+                syms[n] = u32::from(buf[at]);
+                n += 1;
+                lit_freq[usize::from(buf[at])] += 1;
+                at += 1;
+                continue;
+            };
+            let cur = u32::from_le_bytes(four.try_into().expect("4 bytes"));
+            let h = bucket(cur);
+            let (c0, c1) = (head[h], head[h + 1]);
+            let abs = base + at as u32;
+            head[h + 1] = c0;
+            head[h] = abs;
+            let max = MAX_MATCH.min(len - at);
+            // As far back as the window, and no further than the stream's
+            // start.
+            let reach = window.min(at);
+            let (mut best, mut dist) = (0, 0);
+            let d0 = abs.wrapping_sub(c0) as usize;
+            if d0 <= reach && load32(buf, at - d0) == cur {
+                best = 4 + match_len(buf, at - d0 + 4, at + 4, max - 4);
+                dist = d0;
+            }
+            let d1 = abs.wrapping_sub(c1) as usize;
+            if best < max && d1 <= reach && load32(buf, at - d1) == cur {
+                let l = 4 + match_len(buf, at - d1 + 4, at + 4, max - 4);
+                if l > best {
+                    best = l;
+                    dist = d1;
+                }
+            }
+            if best >= 4 {
+                syms[n] = 1 << 31 | ((dist - 1) as u32) << 8 | (best - MIN_MATCH) as u32;
+                lit_freq[257 + usize::from(LEN_SYM[best - MIN_MATCH])] += 1;
+                dist_freq[dist_sym(dist - 1)] += 1;
+                at += best;
+            } else {
+                syms[n] = cur & 0xff;
+                lit_freq[(cur & 0xff) as usize] += 1;
+                at += 1;
+            }
+            n += 1;
+        }
+        blk.n = n;
+        blk.bytes += at - from;
+        self.pos = at;
+        self.mf.hashed = at;
+        n == FAST_BLOCK_SYMBOLS
+    }
+
+    /// Lazy parsing, as libdeflate does it, until `stop`, a full block or
+    /// a change in the data (then true: the block ends): a match found at
+    /// a position is kept unless the next one (and with `TWO`, the one
+    /// after that) starts a match that is longer, or as long and nearer,
+    /// by enough.
+    fn encode_lazy<const TWO: bool>(&mut self, stop: usize) -> bool {
+        let depth = self.p.depth;
+        let nice = self.p.nice;
+        let buf = &self.buf[..];
+        let len = buf.len();
+        let mf = &mut self.mf;
+        let blk = &mut self.blk;
+        let mut at = self.pos;
+        let mut ended = false;
+        while at < stop && !blk.full() {
+            if blk.changed(blk.bytes, len - at) {
+                ended = true;
+                break;
+            }
+            if len - at < 4 {
+                blk.literal(buf[at]);
+                at += 1;
+                continue;
+            }
+            if blk.min_len == 0 {
+                blk.start(&buf[at..len.min(at + 4096)], depth);
+            } else if blk.bytes >= blk.recheck {
+                blk.restart(depth);
+            }
+            mf.insert_upto(buf, at);
+            let (mut mlen, mut dist) =
+                mf.search(buf, at, MAX_MATCH.min(len - at), blk.min_len - 1, depth);
+            if mlen < blk.min_len || (mlen == MIN_MATCH && dist > 8192) {
+                blk.literal(buf[at]);
+                at += 1;
+                continue;
+            }
+            loop {
+                // Literals go before the match: with no room for two more
+                // and the match, the match stands.
+                if mlen >= nice.min(len - at) || len - at < 5 || blk.full() {
+                    break;
+                }
+                let (next, next_dist) = mf.search(
+                    buf,
+                    at + 1,
+                    MAX_MATCH.min(len - at - 1),
+                    mlen - 1,
+                    depth >> 1,
+                );
+                if next >= mlen && better(next - mlen, dist, next_dist) > 2 {
+                    blk.literal(buf[at]);
+                    at += 1;
+                    (mlen, dist) = (next, next_dist);
+                    continue;
+                }
+                if TWO && len - at >= 6 {
+                    let (next, next_dist) = mf.search(
+                        buf,
+                        at + 2,
+                        MAX_MATCH.min(len - at - 2),
+                        mlen - 1,
+                        depth >> 2,
+                    );
+                    if next >= mlen && better(next - mlen, dist, next_dist) > 6 {
+                        blk.literal(buf[at]);
+                        blk.literal(buf[at + 1]);
+                        at += 2;
+                        (mlen, dist) = (next, next_dist);
+                        continue;
+                    }
+                }
+                break;
+            }
+            blk.matched(mlen, dist);
+            at += mlen;
+            mf.insert_upto(buf, at);
+        }
+        self.pos = at;
+        ended
     }
 
     fn finish(&mut self, out: &mut Vec<u8>) {
-        if self.pending {
-            if self.prev_len >= MIN_MATCH {
-                let (plen, pdist) = (self.prev_len, self.prev_dist);
-                self.matched(plen, pdist, out);
-            } else {
-                let b = self.buf[self.pos - 1];
-                self.literal(b, out);
-            }
-            self.pending = false;
-            self.prev_len = 0;
-        }
         self.flush_block(true, out);
         if self.nbits > 0 {
             self.put(0, (8 - self.nbits % 8) % 8, out);
@@ -714,42 +1019,44 @@ impl Deflate {
     /// Writes the symbols since the last block, and with `last` the end
     /// of the stream, as the smallest of the three block types.
     fn flush_block(&mut self, last: bool, out: &mut Vec<u8>) {
-        let end = self.block_start + self.block_bytes;
-        let raw_len = self.block_bytes;
-        if self.nsyms == 0 && raw_len == 0 && !last {
+        let end = self.block_start + self.blk.bytes;
+        let raw_len = self.blk.bytes;
+        if self.blk.n == 0 && raw_len == 0 && !last {
             return;
         }
         if self.level == 0 {
             self.stored(self.block_start, end, last, out);
             self.block_start = end;
-            self.block_bytes = 0;
+            self.blk.bytes = 0;
             return;
         }
-        self.lit_freq[256] = 1;
+        self.blk.lit_freq[256] = 1;
         let mut lit_len = [0u8; 286];
         let mut dist_len = [0u8; 30];
-        lengths(&self.lit_freq, 15, &mut lit_len);
-        lengths(&self.dist_freq, 15, &mut dist_len);
+        lengths(&self.blk.lit_freq, 15, &mut lit_len);
+        lengths(&self.blk.dist_freq, 15, &mut dist_len);
         let header = DynamicHeader::new(&lit_len, &dist_len);
         debug_assert!(
             kraft_ok(&lit_len, 15) && kraft_ok(&dist_len, 15) && kraft_ok(&header.cl_len, 7)
         );
 
         let mut extra_bits = 0u64;
-        for (i, &f) in self.lit_freq[257..].iter().enumerate() {
+        for (i, &f) in self.blk.lit_freq[257..].iter().enumerate() {
             extra_bits += u64::from(f) * u64::from(LEN_EXTRA[i]);
         }
-        for (i, &f) in self.dist_freq.iter().enumerate() {
+        for (i, &f) in self.blk.dist_freq.iter().enumerate() {
             extra_bits += u64::from(f) * u64::from(DIST_EXTRA[i]);
         }
         let cost = |lit: &[u8], dist: &[u8]| -> u64 {
             let l: u64 = self
+                .blk
                 .lit_freq
                 .iter()
                 .zip(lit)
                 .map(|(&f, &l)| u64::from(f) * u64::from(l))
                 .sum();
             let d: u64 = self
+                .blk
                 .dist_freq
                 .iter()
                 .zip(dist)
@@ -778,11 +1085,8 @@ impl Deflate {
             let dist = codes(&dist_len);
             self.symbols(&lit_len, &lit, &dist_len, &dist, out);
         }
-        self.nsyms = 0;
-        self.lit_freq = [0; 286];
-        self.dist_freq = [0; 30];
+        self.blk.clear();
         self.block_start = end;
-        self.block_bytes = 0;
     }
 
     /// Writes the block's symbols with these codes, then its end. The
@@ -813,10 +1117,12 @@ impl Deflate {
         for (ds, slot) in dists.iter_mut().enumerate() {
             *slot = (u32::from(dist[ds]), u32::from(dist_len[ds]));
         }
-        let syms = &self.syms[..self.nsyms];
+        let syms = &self.blk.syms[..self.blk.n];
         // At most 48 bits a symbol, and the end of the block, and the
         // eight bytes the last write may touch.
-        let room = &mut self.scratch[..syms.len() * 6 + 16];
+        let start = out.len();
+        out.resize(start + syms.len() * 6 + 16, 0);
+        let room = &mut out[start..];
         let mut p = 0;
         let mut bits = self.bits;
         let mut nbits = self.nbits;
@@ -862,7 +1168,7 @@ impl Deflate {
         bits |= u64::from(lit[256]) << nbits;
         nbits += u32::from(lit_len[256]);
         drain!();
-        out.extend_from_slice(&room[..p]);
+        out.truncate(start + p);
         self.bits = bits;
         self.nbits = nbits;
     }
@@ -899,8 +1205,25 @@ fn load32(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"))
 }
 
-/// Level 1's table: two slots for each of `1 << BUCKET_BITS` hashes, the
-/// start of `head`. 12 bits keep it at 32 KiB, in the L1 cache: at 14 bits
+/// How much better a match `longer` bytes longer at distance `next` is
+/// than one at `dist`: four for each byte, less one for each doubling of
+/// the distance (libdeflate's measure).
+#[inline(always)]
+fn better(longer: usize, dist: usize, next: usize) -> i32 {
+    4 * longer as i32 + (dist.ilog2() as i32 - next.ilog2() as i32)
+}
+
+#[inline(always)]
+fn hash4(four: u32) -> usize {
+    (four.wrapping_mul(HASH_MUL) >> (32 - HASH4_BITS)) as usize
+}
+
+#[inline(always)]
+fn hash3(four: u32) -> usize {
+    ((four & 0x00ff_ffff).wrapping_mul(HASH_MUL) >> (32 - HASH3_BITS)) as usize
+}
+
+/// Level 1's table: two slots for each of `1 << BUCKET_BITS` hashes. 12 bits keep it at 32 KiB, in the L1 cache: at 14 bits
 /// the ratio is 1.7% better on Silesia, but data that matches rarely, such
 /// as x-ray, compressed at half the speed.
 const BUCKET_BITS: u32 = 12;
@@ -909,6 +1232,14 @@ const BUCKET_BITS: u32 = 12;
 #[inline(always)]
 fn bucket(four: u32) -> usize {
     ((four.wrapping_mul(0x1e35_a7bd) >> (32 - BUCKET_BITS)) as usize) << 1
+}
+
+/// `match_len` out of line, for the chain search: there it runs only
+/// when a candidate may be longer, and kept apart it leaves the search's
+/// loop the registers.
+#[inline(never)]
+fn extend(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
+    match_len(buf, a, b, max)
 }
 
 /// How many bytes `buf[a..]` and `buf[b..]` have in common, up to `max`.
@@ -1226,6 +1557,25 @@ mod tests {
             let base = usize::from(DIST_BASE[s]);
             assert!(d >= base && d - base < 1 << DIST_EXTRA[s], "{d}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "compresses 400 KB: minutes under Miri")]
+    fn level_1_positions_start_again_near_the_end_of_u32() {
+        let data: Vec<u8> = (0..400_000u32)
+            .map(|i| (i % 251) as u8 ^ (i / 4093) as u8)
+            .collect();
+        let mut c = Deflate::new(1);
+        c.mf.base = LAST_BASE - 1000;
+        let mut out = Vec::new();
+        c.compress(&data, true, &mut out);
+        assert!(c.mf.base < LAST_BASE - 1000);
+        assert_eq!(crate::inflate(&out, data.len()).unwrap(), data);
+        c.mf.base = LAST_BASE - 10;
+        c.reset();
+        out.clear();
+        c.compress(&data, true, &mut out);
+        assert_eq!(out, deflate(&data, 1));
     }
 
     #[test]

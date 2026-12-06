@@ -41,6 +41,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
 
 /// Arbitrary bytes compressed at the level of the first byte, in pieces
 /// cut by the second, then decompressed: the round trip gives them back.
+/// The same compressor reset compresses them again as a new one does.
 /// Gives the stream, for the fuzz target to decode with another decoder.
 pub fn round_trip(data: &[u8]) -> Vec<u8> {
     let [level, cut, data @ ..] = data else {
@@ -57,11 +58,12 @@ pub fn round_trip(data: &[u8]) -> Vec<u8> {
     while let Some(chunk) = chunks.next() {
         c.compress(chunk, chunks.peek().is_none(), &mut packed);
     }
-    assert_eq!(
-        crate::deflate(data, level),
-        packed,
-        "pieces and whole differ"
-    );
+    let whole = crate::deflate(data, level);
+    assert_eq!(whole, packed, "pieces and whole differ");
+    c.reset();
+    let mut again = Vec::new();
+    c.compress(data, true, &mut again);
+    assert_eq!(whole, again, "a reset compressor and a new one differ");
     let back = crate::inflate(&packed, data.len()).expect("our own stream decodes");
     assert_eq!(back, data);
     packed
