@@ -26,7 +26,7 @@ checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "giong"
-version = "1.6.9"
+version = "1.6.10"
 dependencies = [
  "libc",
  "windows-sys",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "giong-compat"
-version = "1.6.9"
+version = "1.6.10"
 dependencies = [
  "futures-io",
  "giong",

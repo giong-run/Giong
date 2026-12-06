@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.10] - 2026-12-06
+
 Post-quantum TLS by default, and Gióng's own JSON and deflate. TLS 1.3 and QUIC now offer
 X25519MLKEM768 first, on every link giong makes (HTTP server and client, HTTP/3, gRPC,
 PostgreSQL, MySQL, Redis), with Gióng's own ML-KEM-768, SHA-3 and X25519: an ML-KEM-768
@@ -41,6 +43,615 @@ giong-postgres refuses an MD5 password there (`require_auth=md5` allows it). gio
 a struct sent as an array, refuses numbers too large for an `f64`, and `json()` answers `500`
 for a NaN or infinite float; giong-mcp and giong-cli refuse repeated JSON keys too. Methods
 are added; no API is removed or changed.
+
+### Added
+
+- **giong**: an effect manifest (`Builder::effects`, feature `unstable-grants`) whose
+  connect rules are all addresses and ranges now keeps the rings' connects to them from
+  start-up, by a classic BPF filter on io_uring's `connect` (Linux 7.2.11; the report's
+  `Layer::ConnectFilters`). The filter compares whole masked words, so a field the
+  kernel leaves zero fails closed. On an io_uring runtime, `sandbox::seal` then refuses
+  `connect(2)`, so the rings are the only way to connect, and the self-proof tries a
+  ring connect to an address the manifest does not list. Kernels from 7.2 to 7.2.10
+  (CVE-2026-99042) and older ones get no filter. Landlock's port rules still apply
+  there, and `Sandbox::require` does not fail for the missing filter.
+- **giong**: `Grant::parse` (feature `unstable-grants`) reads an effect manifest from text,
+  one rule per line in the words `Grant::rules` prints (`files /srv/data read-write`,
+  `listen 0.0.0.0:8080`, `connect db.internal:5432`).
+- **giong**: learning mode for the effect manifest. With `GIONG_EFFECTS_LEARN=<file>`, a
+  runtime given `Builder::effects` refuses nothing (its sandbox runs in audit mode), and
+  each effect giong checks is added to the file as a manifest line when the runtime ends:
+  directories read or changed, ports listened on, hosts and addresses connected to,
+  programs run. A connect to an address a name resolved to is the name's line.
+- **giong**: a runtime whose manifest let the start-up layers allow more file access than the
+  sandbox's `FileAccess`, and that ends without `sandbox::seal`, says on stderr that only
+  giong's own lexical check of paths kept that access to the manifest's directories.
+- **giong-cli**: `giong sandbox check <manifest> <learned>` fails (`GIONG-E5026`) for each
+  effect of a learning run that no manifest rule allows, and lists unused rules
+  (`GIONG-E5027`). A CI step catches code reaching for something the sealed service would
+  be refused.
+- **giong**: `Builder::effects(Grant)` (feature `unstable-grants`, off by default) gives the
+  process an effect manifest. At `sandbox::seal`, the grant's directories become Landlock
+  rules: read beneath a `ReadOnly` one, everything but execute beneath a `ReadWrite` one.
+  Its listen and connect ports become Landlock TCP port rules, so the kernel refuses every
+  other path and port, on io_uring's rings as well as by system call. The sandbox's
+  `FileAccess` stays what is allowed elsewhere. Before the seal, giong checks its own
+  operations by path against the manifest. The self-proof also tries a write to a file in
+  each read-only directory, and a bind and a connect on a port the manifest does not list.
+  Directories wider than the sandbox's `FileAccess` need Landlock ABI 8 (Linux 7.0):
+  `Sandbox::require` fails without it, and `Sandbox::best_effort` keeps the sandbox's
+  `FileAccess` for them.
+- **giong-json** `serde` feature (off by default): `giong_json::serde::{from_str, from_slice,
+  from_slice_with, to_string, to_string_pretty, to_vec, to_vec_pretty, write_to}` read any
+  `Deserialize` type from JSON and write any `Serialize` type, with no serde_json, as strict
+  as `parse` (new codes `GIONG-E4309` for JSON that does not fit the type, `GIONG-E4310` for
+  a NaN or infinite float). Floats are printed by giong-json's own Schubfach/Żmij printer
+  (byte for byte serde_json's text, checked on every `f32` and a billion `f64`s) and read
+  correctly rounded by its own Eisel-Lemire reader. Against serde_json on the
+  json-benchmark structs: reads 1.51x to 1.65x faster on canada and citm_catalog and ties
+  on twitter (0.99x); writes 1.04x to 1.46x faster. Untyped writes got faster too (canada
+  1.65x, was 1.27x). Raw data in `bench/results/json`.
+- **giong-json** (new crate): JSON parsing, writing and a `json!` macro
+  in safe Rust with no dependencies, to replace serde_json in giong-mcp and giong-cli. Strict
+  RFC 8259 and I-JSON: repeated keys, lone surrogates and nesting past 128 levels (by
+  default) are refused, with coded errors `GIONG-E4301` to `GIONG-E4308` that give the
+  line, column and byte. Numbers that are not 64-bit integers keep the text they were read
+  from. Against serde_json with `preserve_order`, it parses 1.41 to 1.89 times faster,
+  writes 1.12 to 1.43 times faster and the parsed value holds 1.9 to 4.1 times less heap
+  (canada, citm_catalog, twitter). Passes JSONTestSuite, checked against serde_json both
+  ways and by a fuzz target; raw data and losses in `bench/results/json`.
+- **giong-http**, **giong-tls**, **giong**: live connections handed to the next process of a
+  service on deploy, so that keep-alive clients neither connect again nor repeat a TLS
+  handshake. `Server::handoff_path(path)` binds a Unix socket at start and, at shutdown,
+  hands the server's idle HTTP/1.1 connections, plain and TLS 1.3, to the process that bound
+  it since (the socket by `SCM_RIGHTS` and about 100 bytes of TLS record state);
+  `Server::handoff_allow_exe` names the executable a receiver may run when it is not the
+  running one's; `giong_http::handoff_stats()` counts what moved. Behind the new
+  `unstable-handoff` features (off by default, Linux only; nothing is compiled without it).
+  New codes `GIONG-E0055` (receiver refused), `GIONG-E0056` (format not understood),
+  `GIONG-E0057` (broke half way) and `GIONG-E0058` (state not usable). Measured on a rolling
+  deploy with 1,000 keep-alive clients at 4,000 requests/s and a new process every 4 s: 0
+  failed requests and 0 new connections, against 3,100-5,000 failed requests and 4,400-6,100
+  new connections when only the listening socket is passed on; 102 bytes and 9-29 µs per TLS
+  connection (`docs/design/connection-handoff.md`, `bench/results/handoff/`).
+- **giong-tls**, **giong-quic**: certificates and TLS 1.3 handshakes signed with ML-DSA-44,
+  ML-DSA-65 or ML-DSA-87 (FIPS 204, RFC 9881, the 0x0904-0x0906 schemes) are verified, on the
+  client and on a server that asks for client certificates, with a verification of giong-tls'
+  own on the SHA-3 of its key exchange (*ring* has none; no new dependency, Rust 1.80 still):
+  a private PKI can issue post-quantum certificates today, for internal mTLS or a database on
+  OpenSSL 3.5. A client offers the three schemes after the others, as rustls with aws-lc-rs
+  does. Checked against all 135 pure ML-DSA sigVer cases of NIST's ACVP server, OpenSSL 3.5
+  (a chain of the three sets, and handshakes both ways), rustls on aws-lc-rs, and libcrux's
+  formally verified ML-DSA in the new fuzz target `mldsa_reference`.
+  `GIONG_TLS_SIG=classical` turns it off. An ML-DSA-65 chain makes a server's first flight
+  14,862 bytes instead of 1,364 with ECDSA P-256, and a client's side of a full handshake
+  282 µs instead of 242; one ML-DSA-65 verification takes 54 µs, 37% more than aws-lc-rs'
+  40 µs. `bench/results/mldsa`.
+- **giong-tls**, **giong-quic**: a server or client can hold an ML-DSA-44, ML-DSA-65 or
+  ML-DSA-87 certificate of its own. `Certificates::from_pem`,
+  `Certificates::from_pem_isolated`, `TlsConnector::client_auth` and giong-quic's
+  configurations take an ML-DSA private key in PKCS#8 (RFC 9881: the seed, the expanded
+  key or both, as OpenSSL 3.5 writes them) and sign the handshake with it, with giong's
+  own FIPS 204 signing (hedged), since *ring* has none. It passes every pure keyGen and
+  sigGen case of NIST's ACVP server (345), matches libcrux's ML-DSA byte for byte under
+  fuzzing, and its signatures are checked by aws-lc-rs in handshakes. One ML-DSA-65
+  signature takes 110 µs against 124 µs for aws-lc-rs (10% to 26% faster over the three
+  sets); key generation is up to 17% slower than aws-lc-rs', once per key
+  (`bench/results/mldsa-sign`). `GIONG_TLS_SIG=classical` refuses ML-DSA private keys
+  along with the verification. No new API.
+- **giong-quic**: the native QUIC engine (`unstable-native-quic`, off by default, work in
+  progress) gives each client two address validation tokens once its handshake is done
+  (NEW_TOKEN, RFC 9000 section 8.1.3) and takes one back in the first packet of a later
+  connection from the same IP address: that connection gets no Retry from a server under
+  load, and the server's first flight is not held to three times what the client sent, which
+  saves a round trip where the certificate chain is long (three flights of the client become
+  two with a 4.5 kB certificate, in memory). A token is good for a day and taken once, by a
+  log the server's workers share. The native engine is also tested with the ClientHello of two
+  datagrams that the post-quantum key exchange makes: halves in either order, lost, repeated
+  and after a Retry; it costs no round trip.
+- **giong-durable** (unpublished): `file::FileJournal`, giong's own journal and the new
+  default in the docs. One append-only log file per worker, written through giong's file
+  I/O (io_uring on Linux) with no database and no blocking threads: the appends of one
+  worker turn are one write and one `fdatasync`, records carry a CRC-32C, a batch torn by
+  a crash is cut off on open while damage before the last batch refuses to open (it was
+  acknowledged, so it is never cut), and the log is rewritten with its live records once most of
+  it is dead. Against the SQLite journal, 5-step workflows run as fast at conc 1 (within
+  noise), 1.19x at conc 8 and 1.50x at conc 64, with 7-39% less CPU
+  (`bench/results/durable-journal`).
+  Checked by cutting the log at every byte, flipping bits in every batch, and
+  `kill -9` at random moments. The `sqlite` feature stays.
+- **giong-tls**: the README says how a private PKI keeps an ML-DSA-65 server flight
+  inside one TCP window: clients trust the intermediate (`TlsConnector::with_root_pem`)
+  and the server sends its leaf alone, 9,312 bytes instead of 14,862, two signatures to
+  check instead of three. Certificate compression (RFC 8879) saves 232 bytes of an
+  ML-DSA-65 chain and does not; `bench/cert-compression.py` measures it.
+- **giong-postgres**: `Config::gather_answers(true)`, off by default. While the server
+  owes a connection two answers or more, its reader lets them gather for 20 µs before it
+  reads again, so the server no longer wakes it once per statement (40% of the server's
+  time on a shared connection). One connection shared by 64 tasks then runs 184.1k point
+  statements a second against 52.1k off and tokio-postgres's 55.6k (p99 0.56 against
+  1.61 ms), and 196.5k against Bun 1.4.4's 146.8k. The cost is the client's core, which
+  polls instead of sleeping, and more client CPU per statement at 4 tasks; it backs off
+  when gathering brings fewer than two answers, and 100-row reads and inserts stay within
+  -10% and +7% of off. Off, nothing changes (+0.09% instructions per statement).
+  Measurements in `bench/results/postgres-gather/`.
+- **giong-json** and **giong-flate** are published on crates.io, from 1.6.9, and released
+  with the other crates from now on.
+- **giong-quic**: an endpoint for the QUIC interop runner (`giong-http/examples/qns.rs`, image
+  and script in `giong-quic/interop/`) and a `QUIC interop` workflow that runs it against
+  quinn, quiche, ngtcp2 and msquic on both QUIC engines.
+- **giong**: `giong::sandbox::seal()` seals a sandboxed process once start-up is done: a
+  Landlock domain (ABI 8, every thread at once) and a seccomp filter (every thread at once)
+  refuse running a program, reading another process, new io_uring rings, mounts, namespaces,
+  modules, `bpf`, operations by path beyond the sandbox's `FileAccess` and sockets beyond its
+  new `Network` setting (`Sandbox::network`, `Network::Connect` by default, `Network::None`
+  for no new socket). Then a self-proof tries what is forbidden, by system call and on every
+  worker's ring inline and on io_uring's kernel workers, and fails with `GIONG-E0600` if
+  anything gets through. `Report::advisories` names kernel bugs that concern the sandbox
+  (CVE-2026-80713 on Linux 7.0 to 7.1.7, closed by the seal). Off unless called.
+- **giong-tls**: each worker counts the handshakes it completes by their key exchange.
+  `giong::observe::snapshot()` lists a source of kind `tls` named `key exchange` with
+  `post_quantum`, `classical` and `resumed_without` (TLS 1.2 sessions resumed), and
+  giong-mcp's `sources` tool reports it: how many of a service's connections agreed on
+  X25519MLKEM768 and how many could still be decrypted from a recording later. No new API.
+- **giong-tls**: `Certificates::from_pem_isolated(cert, key_file)`, `add_pem_isolated` and
+  `replace_pem_isolated` keep a certificate's private key out of the server. A separate
+  key process reads the key file, makes itself non-dumpable, seals itself with a seccomp
+  filter and only signs handshakes, so a bug that lets an attacker read the server's memory
+  or run code in it cannot take the key away. Linux (x86_64, aarch64); off unless used.
+  Only full handshakes sign: on a 4-vCPU VM a full handshake took 11-12 µs more with the
+  key process on the server's core (+1.5% to +2.9%), 51-66 µs more when it is woken on an
+  idle core, and a server on one core made 3.7% fewer full handshakes per second; resumed
+  handshakes cost the same (`bench/key-process.sh`). New codes `GIONG-E2030` (the key
+  process did not start) and `GIONG-E2031` (it stopped answering).
+- **giong-tls**, **giong-quic**: `GIONG_TLS_KX=post-quantum-only` in the environment makes
+  X25519MLKEM768 the only key exchange the configurations giong builds offer and accept. A
+  peer without it, or one offering TLS 1.2 alone, is refused with the new code
+  `GIONG-E2016` (`TlsNotPostQuantum`) instead of falling back to X25519, which NSA's
+  advisory of December 2026 asks of links between a service's own parts ("block fallback
+  to classical defaults"). Refused handshakes are counted as `refused_classical` in the
+  `tls` source `key exchange` that giong-mcp's `sources` tool reports. A value of
+  `GIONG_TLS_KX` giong does not know (a slip such as `post-quantum_only`) is taken as
+  `post-quantum-only`, so it refuses rather than lets classical peers through, and the
+  refusal and one line on standard error name it; an unknown `GIONG_TLS_SIG` is taken as
+  `classical`.
+- **giong-http**: WebSocket (RFC 6455) behind the new `websocket` feature, for the server
+  (`websocket::upgrade`, `websocket::is_upgrade`, `Config`, `WebSocket`, `Message`,
+  `Frame`, `CloseCode`, `CloseFrame`) and, with `client`, for the client
+  (`Client::websocket(url)` and `WebSocketBuilder`, over TCP or TLS), with
+  permessage-deflate (RFC 7692) on giong-flate (`Compression::Off`, `Shared` or
+  `Dedicated`) and no third-party crate. giong answers pings, pings quiet peers and
+  closes those that stay quiet, fails peers that break the protocol with the right close
+  code, checks the `Origin` of browsers (same host by default), limits message size and
+  the queue for slow peers, sends one encoded `Frame` to many connections without a copy
+  each, and writes the answers to a burst of messages at once. New codes `GIONG-E1125` to
+  `E1134`. Every case of the Autobahn TestSuite passes, server and client, in every
+  compression mode (`giong-http/autobahn/`); the frame parser has a fuzz target. Benchmarks
+  against Bun, fastwebsockets, tokio-tungstenite and gorilla/websocket:
+  `bench/websocket.sh`, results in `bench/results/websocket/`.
+- **giong-web**: the `websocket` feature re-exports giong-http's `websocket` module for
+  routes.
+- **giong-flate**: `Deflate::flush`, a sync flush that ends the output on a byte boundary
+  so that what was compressed so far decodes on its own (as zlib's `Z_SYNC_FLUSH`), and
+  `Deflate::with_window`, a compressor whose matches reach back at most `1 << bits` bytes,
+  for a peer with a smaller window.
+
+### Changed
+
+- **giong-flate** decompresses 1.57 times as fast: 806 MB/s against 514 before over the
+  Silesia corpus (one stream, level 6), 1.47 to 2.44 times miniz_oxide's speed on every
+  file, and 0.88 times libdeflate's (from 0.59). The decoder now follows libdeflate's
+  design in safe Rust: table entries that consume a symbol and its extra bits in one
+  step, a branchless 64-bit refill, the next entry looked up ahead, and matches copied 16
+  or 32 bytes at a time. `inflate`, `zlib::decompress` and `gzip::decompress` decode
+  straight into the result buffer (gzip sizes it from the trailer, held to 1,032 times
+  the input), and `Inflate` allocates its 32 KiB window only when a stream is decoded in
+  pieces. gzip bodies of 1 KiB to 1 MiB take 22% to 45% less time
+  (`bench/results/flate`). No API changed.
+- **giong-flate** computes CRC-32 (gzip) and Adler-32 (zlib) with the processor's vector
+  instructions on x86-64, chosen at run time: CRC-32 by carry-less multiplication
+  (VPCLMULQDQ on AVX-512, else PCLMULQDQ) and Adler-32 with AVX512-VNNI, else AVX2; the
+  table code stays for other processors. With AVX-512, CRC-32 goes from 1.7 to 74-121
+  GB/s in cache and Adler-32 from 4 to 54-113 GB/s (0.81-1.14 and 0.68-1.01 times
+  libdeflate's speed); a gzipped 1 MiB JSON body decompresses in 46% less time
+  (`bench/results/flate-checksums`). Without AVX-512 (PCLMULQDQ and AVX2 only), CRC-32
+  reaches 30.7-32.3 GB/s and Adler-32 41-49 GB/s in cache, 0.26-0.53 times libdeflate's AVX-512 code:
+  measured on the same processor with a build by Rust 1.85, which leaves the AVX-512 code
+  out, not on a processor without AVX-512. This code, in `src/checksum/simd.rs`, is the one
+  part of the crate that uses `unsafe` (each function is compiled for instructions the
+  processor is checked for first); it runs under Miri for PCLMULQDQ/AVX2 and AVX-512.
+  The AVX-512 code needs Rust 1.89 to build; older compilers build the rest the same.
+- **giong-quic**: on the native engine (`unstable-native-quic`), a receiver sends MAX_DATA and
+  MAX_STREAM_DATA once an eighth of the window was read, not half. A sender held back by a
+  small window gets new credit within a round trip: 10 MB through 16 KiB stream and 64 KiB
+  connection windows on a 10 Mbit/s, 30 ms path took 38 s, now 23 s (quinn-proto: 23.6 s).
+  Bulk transfer in memory is unchanged (1489-1561 MB/s before and after).
+- **giong-http** (client), **giong-grpc** and **giong-web** compress and decompress with
+  giong-flate, Gióng's own deflate, instead of miniz_oxide. miniz_oxide is no longer a
+  dependency of any of them; it stays only as a referee in their tests.
+  - giong-web's `Compression`: 12% to 60% less time per gzipped body than with miniz_oxide,
+    output the same size or smaller except 4 bytes (0.3%) on a 1,400-byte body that barely
+    compresses (`bench/results/web-fast-gzip/giong-flate`). `fast-gzip` (libdeflate) is
+    still faster for the bodies it takes, by 9% to 53%.
+  - giong-http's client checks the Adler-32 trailer of a `Content-Encoding: deflate` (zlib)
+    body and refuses a body whose trailer is wrong or cut short.
+  - giong-grpc refuses a gzip message with bytes after the end of its deflate stream.
+- **giong-mcp** and **giong-cli** read and write JSON with giong-json instead of serde_json.
+  giong-mcp's own dependencies go from 9 crates to 5 (serde_json, serde_core, itoa, memchr
+  and zmij leave; giong-json joins) and giong-cli's from 11 to 3. The JSON they read is now
+  read as strictly as giong-json reads it: a JSON-RPC request to giong-mcp, or a file
+  giong-cli reads such as `.mcp.json`, that repeats a key is refused with a parse error
+  where serde_json kept the last value. Objects keep their keys in the order written.
+- **giong-web**: `Req::json` and `json()` read and write with giong-json, Gióng's own JSON,
+  instead of serde_json, which is no longer a dependency of giong-web. Reading is stricter:
+  - A body whose object repeats a key gets `400` (`GIONG-E1207`, detail `GIONG-E4306`), so
+    that two programs that read the same body cannot see different values.
+  - Nesting deeper than 128 gets `400` (`GIONG-E4305`).
+  - A struct sent as an array of its fields gets `422` (`GIONG-E4309`).
+  - A number too large for an `f64` is refused.
+  - Floats are read correctly rounded. Before, a float could be one unit in the last place
+    off unless the application turned on serde_json's `float_roundtrip`.
+  - The detail of a `400` or `422` now quotes giong-json's error, with its code, line and
+    column, in place of serde_json's text.
+  - `json()` answers `500` for a NaN or infinite float, which serde_json wrote as `null`.
+  - On giong-web's own bodies, writing is 1.43 to 1.73 times as fast and reading a small
+    body 1.35 times (`bench/results/web-json`).
+- **giong-tls**, **giong-quic**: X25519, the classical half of X25519MLKEM768 and the
+  plain X25519 group, is now giong's own (`src/pq/x25519.rs`) instead of *ring*'s:
+  assembly with `mulx`/`adcx`/`adox` on x86-64 processors with BMI2, ADX and AVX2, Rust
+  elsewhere, constant time, no new dependency. A server's side of a key exchange takes
+  26.4 µs instead of 48.6 (aws-lc-rs: 26.3), a client's 28.2 instead of 49.1 (aws-lc-rs:
+  25.7, still about 10% faster than giong). A full post-quantum TLS 1.3 handshake takes
+  10% less time than before and a resumed one 16% less; against tokio-rustls on
+  aws-lc-rs giong-tls now runs 13.6% fewer instructions for a full one (it ran 2.7% more)
+  and is 19% faster (`bench/results/x25519`). It passes every Wycheproof X25519 case
+  (518), matches *ring* under fuzzing (`x25519_reference`) and in handshakes both ways
+  over TLS 1.3 and 1.2. The cost: a table of 39 KiB for public keys, built once per
+  process, so the first key exchange of a process takes about 0.35 ms more.
+  `GIONG_TLS_KX=classical` keeps *ring*'s X25519. No API change.
+- **giong-tls**, **giong-quic**: the ML-KEM-768 of the post-quantum key exchange runs
+  code for AVX2 on processors that have it (with BMI1 and BMI2; asked at run time, no
+  build option): its transforms, products, sampling and encodings and Keccak are
+  compiled a second time from the same safe text, and Keccak runs on four states at
+  once, with AVX2 intrinsics, where the matrix and the noise can be sampled side by
+  side. A key pair, an encapsulation and a decapsulation together take 44 µs and
+  555,000 instructions instead of 71 µs and 1,112,000, level with aws-lc-rs' ML-KEM-768
+  on the same machine (42 µs, 556,000). A post-quantum handshake, client and server
+  together, runs 4.56 M instructions instead of 5.12 M (−11%) and a resumed one 2.99 M
+  instead of 3.55 M (−16%); tokio-rustls with aws-lc-rs runs 4.6% and 3.6% fewer than
+  that, where it ran 15% and 19% fewer. Without AVX2, and on other architectures, the
+  code is the one of before, and a key exchange takes 3% to 5% less time there because
+  secrets are now wiped eight bytes to a volatile write instead of one. NIST's vectors,
+  Go's accumulated vectors and the fuzz target against libcrux check both codes.
+  `bench/results/tls-handshake`.
+- **giong-tls**, **giong-quic**: ML-DSA verification and ML-KEM-768 are faster than
+  aws-lc-rs' on every operation measured, where they lost before. The NTTs, the
+  products of the NTT domain and the sampling of the matrix have AVX2 code of their own
+  (intrinsics, eight or sixteen coefficients a register), ML-DSA unpacks its keys and
+  signatures at fixed widths, and Keccak on four states has a third copy compiled for
+  AVX-512VL, built by Rust 1.89 and later (`build.rs` asks the compiler's version; older
+  compilers, down to 1.80, build everything else as before) and run where the processor
+  has it. Every new kernel gives the plain code's numbers bit for bit, which unit tests
+  and Miri check. On the same VM in the same hour: one ML-DSA-65 verification takes
+  27.2 µs instead of 54.4 (aws-lc-rs 39.9; 35.6 with AVX2 but not AVX-512VL), and a
+  client's full handshake with an ML-DSA-65 chain 194 µs instead of 302, less than with
+  ECDSA P-256 (242) and than rustls on aws-lc-rs with the same chain (240). An
+  ML-KEM-768 key exchange takes 22.8 µs instead of 36.0 (aws-lc-rs 35.8; 26.5 with AVX2
+  alone): key pair 7.7, encapsulation 8.8, decapsulation 6.4 µs, where the key pair and
+  the encapsulation took 15% and 23% longer than aws-lc-rs'. A post-quantum handshake,
+  both ends, takes 337 µs full and 206 resumed instead of 359 and 219, 10% and 18% less
+  than tokio-rustls with aws-lc-rs. `bench/results/mldsa`, `bench/results/tls-handshake`,
+  and the run before this change in `bench/results/pq-avx/before`.
+- **giong**: an io_uring worker makes less of its receive buffer pool resident. The ring of
+  whole buffers now counts the buffers its readers still hold against its target, so the ring
+  and its readers together stay within it, instead of the ring being refilled to its full
+  target on top of them (the kernel takes ring entries in order, so every buffer that passes
+  through a ring becomes resident); at least a quarter of the target stays in the ring for the
+  next batch, and the target still doubles when the ring runs dry. The packed ring starts with
+  4 buffers instead of 16. The HTTP server of `bench/run.sh` holds 4.10 MB after load instead
+  of 4.65 MB on one core (Tokio: 3.93 MB), 7.85 instead of 8.52 MB at 200 connections, and
+  5.98 instead of 6.61 MB on two cores; the pool's resident pages go from 168 to 92. On a
+  Linux arm64 runner: 3.6 instead of 4.1 MB on one core (Tokio: 3.3), 5.4 instead of 6.2 MB
+  on two. Requests per second are unchanged except the `users` route, 0.25-0.36% lower on
+  arm64, and `bench/instr` counts move by at most 0.27% (udp-echo +10 instructions per
+  datagram). `bench/results/pool-memory/`.
+- **giong-postgres**, **giong-mysql**: the statement cache hashes SQL text with a hasher seeded
+  once per process that reads eight bytes at a time, instead of SipHash. A query takes 217
+  fewer instructions with PostgreSQL (2.3%) and 227 fewer with MySQL (1.7%), counting the
+  client and the benchmark's server (`bench/results/sql-hash/`). The cache is bounded by
+  `statement_cache_capacity`, so it needs no protection from chosen collisions beyond the
+  random seed.
+- **giong-tls**: a handshake no longer makes and zeroes room for a whole record (18,437
+  bytes) each time rustls has handshake data to hand over, seven times per connection for
+  client and server together; it makes the room rustls asks for, a few hundred bytes to a
+  few thousand. A new connection runs about 130,000 fewer instructions under callgrind,
+  with the post-quantum key exchange and without (5.12 M against 5.25 M for a full
+  handshake, 3.55 M against 3.68 M resumed; with X25519 3.84 M against 3.97 M and 2.18 M
+  against 2.31 M). That count overstates the gain: the processor zeroes a buffer with one
+  repeated instruction that callgrind counts once per byte, and in time the seven fills
+  are about a microsecond of a connection's 270 to 600. Requests on an open connection
+  and the memory of an idle one measure as before. With the fills gone the counts
+  compare as the handshakes do: the post-quantum exchange costs 33% and 63% more
+  instructions than X25519, and tokio-rustls with aws-lc-rs runs 15% and 19% fewer than
+  giong, not 17% and 22% (`bench/results/tls-handshake`, measured again on a slower
+  machine: times there compare with each other only).
+- **giong-tls**: a TLS 1.3 server keeps its own key schedule after the handshake (the two
+  application traffic secrets, from which a `KeyUpdate` makes the next keys with *ring*'s
+  HKDF) and drops rustls' connection state, mostly QUIC fields a TCP connection never uses:
+  664 bytes less heap per server connection. 8,000 idle HTTPS connections take 14.1 MiB of
+  resident memory instead of 19.3 (1.23 KiB each instead of 1.88, −35%), 8,000 idle HTTP/2
+  connections over TLS 32.5 MiB instead of 37.8; heap per idle HTTPS connection in
+  `bench/instr` −42% (io_uring) and −40% (epoll). Requests cost the same; a new connection
+  costs 0.14% (full handshake) to 0.23% (resumed) more instructions. Clients keep rustls'
+  state, which also takes the server's session tickets. `bench/results/tls-schedule/`.
+- **giong-http**: idle HTTP/1.1 connections of `Server::serve_tls` now park after
+  `Server::park_idle_after` (1 s by default), as those of `Server::serve` do: the connection's
+  task ends and its TLS stream, its record keys given back, waits with its receive armed until
+  the client sends again. 8,000 idle HTTPS connections take 19.3 MiB of resident memory
+  instead of 27.5 MiB (1.90 KiB each instead of 2.98, −36%); heap per idle HTTPS connection in
+  `bench/instr` −42% (io_uring) and −40% (epoll), though resident memory there, at 2,000
+  connections, goes up 7 to 8%. A request on a busy connection costs 0.1% more instructions
+  over HTTPS (+19 to +24 per request), 0.07% fewer over plain HTTP/1.1. Parked connections'
+  tasks now also give their memory back when fewer than 64 park and parking then pauses for
+  a second, instead of keeping it until the next burst.
+  `bench/results/tls-park/`.
+- **giong-http, giong-postgres, giong-mysql, giong-redis**: a pooled TLS connection that has
+  sat free for a sweep gives back its record keys (1,085 to 1,088 bytes of heap per idle
+  connection, measured for the HTTP client, PostgreSQL and Redis pools); they are built again
+  with its next record, about a microsecond. The database pools do it in their reaper task,
+  the HTTP client in its sweep (at most once a second, on a request), never on the request
+  path. `bench/results/tls-park/`.
+- **giong-tls**, **giong-quic**: TLS 1.3 and QUIC offer X25519MLKEM768 first (RFC 10024), on
+  servers and clients: X25519 combined with ML-KEM-768, so that a connection recorded today
+  stays secret from an attacker who gets a quantum computer later. Every link giong makes is
+  covered when the peer knows the group (the HTTP server and client, HTTP/3, gRPC,
+  PostgreSQL, MySQL and Redis over TLS); a peer that does not gets X25519 as before, in the
+  same round trips, and TLS 1.2 is unchanged. X25519 stays *ring*'s; ML-KEM-768 and SHA-3
+  are giong's own (`src/pq`), with no new dependency and no change to the minimum Rust
+  version, checked against NIST's ACVP vectors, the accumulated vectors Go's `crypto/mlkem`
+  uses, handshakes with aws-lc-rs both ways, and libcrux's verified ML-KEM-768 byte for
+  byte (fuzz targets `mlkem_reference` and `key_shares`).
+  A new connection costs more: the ClientHello grows by 1,222 bytes and the ServerHello by
+  1,088, and client and server together run 32% more instructions for a full handshake
+  (5.25 M against 3.97 M) and 59% more for a resumed one (3.68 M against 2.31 M); measured
+  as time, 415 µs against 341 and 291 µs against 211. tokio-rustls with aws-lc-rs' ML-KEM
+  runs 17% and 22% fewer instructions than giong for the same handshakes, in the same time
+  within noise (`bench/results/tls-handshake`). Requests on an open connection cost what
+  they did. `GIONG_TLS_KX=classical` in the environment keeps X25519 first; configurations
+  given to `from_rustls` (giong-tls) or `new` (giong-quic) keep their own provider.
+- **giong**: the `GIONG-E2004` page's example certificate uses P-384 instead of P-256:
+  Chrome and Edge stop trusting chains with a P-256 authority key on 2027-03-15, and Google
+  asks servers to move their own keys off P-256.
+
+### Fixed
+
+- **giong**: with pinned workers, giong's own threads (blocking pools, lanes' blocking
+  threads, the accept, signal and recording threads) now start with every CPU the process
+  may use. Before, a thread started from a worker took that worker's one CPU and widened
+  its CPUs only once it first ran, so on a busy machine it could wait its turn on the
+  worker's CPU before then.
+- **giong**: on macOS, a UDP send on a port the workers share could wait for ever, so a
+  server's reply was never sent. The workers' sockets of a port are duplicates of one socket
+  there, and a send that met another worker's send holding the socket's send-buffer lock
+  failed with `EAGAIN` (because giong passed `MSG_DONTWAIT`) while the socket had room; no
+  "writable" event ever follows. Sends on macOS no longer pass `MSG_DONTWAIT`, which never
+  kept a send from waiting there anyway (the socket's non-blocking mode does), UDP sockets
+  are non-blocking from the start, and a UDP send that still gets `EAGAIN` is tried again
+  on a timer (1 ms, doubling to 32 ms) until the kernel takes it.
+- **giong**: with io_uring, stream readers could wait forever for a receive buffer while every
+  buffer of the pool was free. Once readers that stopped reading had put more data on the heap
+  than the pool holds, stream receives took their buffer from the ring of whole buffers only;
+  when every free buffer had been lent to the stream ring before that, no receive could take
+  one. Readers that read again then all hung, and so did any new connection's reader while the
+  stopped readers held the heap. A stream receive now takes from the stream ring when the ring
+  of whole buffers can have none.
+- **giong**: `observe::take_requests` no longer counts a request that was still in flight when
+  request tracing was turned off (or that began in an earlier stretch of tracing). The time it
+  spent after the window was not measured, since long polls are no longer timed then, so
+  `giong-mcp`'s `slow_requests` could show it as slow for no reason, missing the task that
+  had held the worker.
+- **giong**: on io_uring, a receive (or any other operation) could fail with a raw
+  `ECANCELED` that nobody asked for, about once in a million operations under load
+  ([#724](https://github.com/giong-run/Giong/issues/724)). When a scope's deadline fired just
+  as its operation finished by itself, the kernel's deferred cancel for that deadline
+  (recent kernels, such as 6.18, run deferred task work in batches) could reach the next operation
+  that reused the same slot. Operations with a linked deadline now carry a tagged
+  `user_data` with a generation of its own, so a late cancel finds nothing.
+- **giong-quic**: on the native engine (`unstable-native-quic`), the congestion window grows
+  while the window is what holds a sender back. A transmit that found nothing it could send
+  left the connection marked application limited, so a bulk sender kept the initial window of
+  12,000 bytes. The native driver's send buffers no longer pile up: one was made for every
+  batch a shorter datagram ended and none was freed, which cost about a million page faults in
+  a 6-second bulk run. Packet records are no longer hashed with SipHash or allocated per
+  packet. Bulk throughput on loopback goes from 4.24 to 7.52 Gbit/s, level with the
+  quinn-proto engine's 7.62 (`bench/results/quic/native-engine`).
+- **giong-quic**: on the native engine (`unstable-native-quic`), a stream the peer cancels
+  with RESET_STREAM or STOP_SENDING while the application holds it gives its stream credit
+  back once the application lets it go, and so does a stream the application stops reading.
+  Such streams stayed until something read them: after as many cancelled requests as the
+  stream limit (100 by default), a client could open no more streams. The bytes they held
+  unread also come back to the connection's flow-control window. MAX_STREAMS, sent in batches
+  of an eighth of the limit, now also goes at once when the peer is that close to its limit or
+  sends STREAMS_BLOCKED: a peer that used its whole limit at once was held 4 streams short for
+  good.
+- **giong-quic**: on the native engine (`unstable-native-quic`), ECN is validated on a
+  connection whose client only downloads. The client marked its packets ECT(0) only once the
+  handshake was confirmed, and from then on sent ACKs alone, which draw no ACK back: the
+  server never acknowledged a marked packet, so it never reported ECN counts and the client
+  never validated the path (the interop runner's `ecn` case failed against every server).
+  Both sides now mark from the first packet, as RFC 9000 13.4.2 describes, so the handshake's
+  own ACKs validate the path. Only datagrams that carry an ack-eliciting packet count toward
+  the ten test packets, and testing stops at the first PTO: on a path that drops marked
+  packets the probes go unmarked, which costs each side one PTO (2 s of virtual time in the
+  new test) instead of stalling the handshake.
+- **giong-quic**: on the native engine (`unstable-native-quic`), every PATH_CHALLENGE on
+  the path gets its PATH_RESPONSE (up to the newest four owed), each in a datagram padded
+  to 1,200 bytes. Only the last one was answered, and ngtcp2, which sends two at once on a
+  new path, was left with one unanswered (the interop runner's rebind cases).
+- **giong-quic**: on the native engine (`unstable-native-quic`), a client follows the
+  Source Connection ID of the server's Initials until one brings handshake data, then
+  takes no Initial or Handshake packet from another ID (RFC 9000, 7.2). msquic's server,
+  under loss, ACKs a ClientHello it cannot read yet from the client's own Destination
+  Connection ID and sends its ServerHello from another ID: the client could fail the
+  handshake with "initial_source_connection_id does not match", or, holding on to the
+  first ID, time out.
+- **giong-quic**: on the native engine (`unstable-native-quic`), connections get through heavy
+  loss. A PTO resent the data of the two oldest packets in flight and left it in them, so the
+  same old packets (an MTU probe, a CRYPTO packet already resent) were picked at every PTO and
+  a response sent after them never went again: the connection idled out. A PTO now takes the
+  data out of the two oldest packets that still carry some. The handshake also resends its
+  CRYPTO data before the PTO, twice per connection at most, when the peer shows it lost ours
+  (RFC 9002, 6.2.3): a server that receives the client's CRYPTO data again, a client that
+  receives Handshake packets before it has the keys for them. Over 2000 simulated requests
+  through 30% loss both ways with a 60 s idle timeout (the interop runner's handshakeloss
+  case), 3 stalled for good before and none now; p99 virtual time 15.4 s, now 8 s.
+- **giong-quic**: on the native engine (`unstable-native-quic`), a connection this side closed
+  because of an error in what the peer sent says which error (`GIONG-E3602` and
+  `GIONG-E3603`: "detected an error with protocol compliance: reserved header bits set", as
+  quinn-proto words it), not only "closed". "closed" stays for a close by the application.
+- **giong-quic**: on the native engine (`unstable-native-quic`), a server reads no 1-RTT
+  packet before its handshake is complete (RFC 9001, 5.7): up to four wait and are read
+  once it is. It read and acknowledged them, and a client that takes an acknowledged 1-RTT
+  packet as handshake confirmation (msquic) dropped its Handshake keys, so a lost client
+  Finished was never sent again and the connection hung until its idle timeout (the
+  interop runner's handshakeloss and handshakecorruption cases against msquic's client).
+- **giong-quic**: on the native engine (`unstable-native-quic`), a PATH_RESPONSE goes in a
+  datagram of its own padded to 1,200 bytes, as RFC 9000 (8.2.2) requires, within the
+  anti-amplification limit. It rode in the next packet unpadded, and a peer that wants a
+  full-size response to validate the path (quiche) kept it unvalidated after a NAT
+  rebinding: it challenged again, then sent only ACKs until the connection idled out (the
+  interop runner's rebind cases against quiche).
+- **giong-quic**: on the native engine (`unstable-native-quic`), both probes of a probe
+  timeout during the handshake carry the unacknowledged CRYPTO data, where the second was a
+  bare PING (RFC 9002, 6.2.4). Through 30% loss both ways (2000 seeded runs of a small
+  request), p99 time to the response drops from 8 s to 5 s and the slowest from 88 s to 27 s.
+  msquic's server, given only the PING, answered from the client's own Destination
+  Connection ID before sending its ServerHello from another, which the interop runner counted
+  as two handshakes.
+- **giong-quic**: on the native QUIC engine (`unstable-native-quic`, off by default) a client
+  that moves to another IP address gets new address tokens for it once the server has
+  validated the new path; a token is spent only once its connection exists; and a client's
+  CONNECTION_CLOSE during the handshake is padded to 1,200 bytes even when its last packet
+  space has nothing to send.
+- **giong-quic**: on the native engine (`unstable-native-quic`), packet traces follow a
+  connection through its new connection IDs. A 1-RTT packet coalesced after an Initial in one
+  datagram (RFC 9000 allows it) is read as padding by Wireshark, so the NEW_CONNECTION_ID
+  frames a client sent with its handshake Finished were invisible, and every packet later
+  sent to one of those IDs (after a NAT rebinding, say) belonged to no connection the trace
+  knew of. The QUIC interop runner's rebind and keyupdate cases failed on it. 1-RTT packets
+  now go in a datagram of their own, one more datagram per handshake. A server whose client
+  only went through a NAT rebinding also keeps the connection ID it sends to, as RFC 9000
+  (9.5) allows when the client kept its own; a client that moves on purpose comes with a new
+  ID and still gets a new one back.
+- **giong-quic**: on the native engine, a client still waiting for HANDSHAKE_DONE puts a
+  1-RTT ACK in its Handshake probes. Its ACK-only packets never went again, and the server,
+  which no longer reads Handshake packets, heard nothing and backed its PTO off to the idle
+  timeout (found by the 30% loss scan, one stall in 2000 requests).
+- **giong-quic**: `ServerConfig::new` and `ClientConfig::new` (`unstable-rustls`) take a TLS
+  configuration whose only cipher suites are ones other than AES-128-GCM, such as ChaCha20
+  alone; Initial packets use AES-128-GCM whatever the handshake picks (RFC 9001 section 5.2).
+  They were refused with `GIONG-E3601`.
+
+### Security
+
+- **giong-postgres**, **giong-mysql**, **giong-quic**, **giong-compat**: no version
+  requirement admits a release with a RustSec advisory any more, so a service that
+  resolves its own lockfile cannot get one through giong: `ring` 0.17.14 (was 0.17,
+  which admitted the AES overflow panic of RUSTSEC-2025-0009), `bytes` 1.11.1 in
+  giong-quic (RUSTSEC-2026-0007), `tokio` 1.53.3 for giong-compat's `tokio` feature
+  (RUSTSEC-2021-0124, 2023-0001, 2023-0005, 2025-0023, 2026-0386). Cargo.lock is
+  unchanged. `scripts/advisory-floors.py` checks every requirement of the published
+  crates against every release it admits, on each dependency change and every 15
+  minutes; when an advisory applies, the supply-chain workflow repairs the requirement or
+  the lock itself and opens the pull request, so a fix can ship within the hour.
+- **giong-tls**: a test pins that a giong server answers a ClientHello that lists
+  X25519MLKEM768 first but carries only an X25519 key share with a HelloRetryRequest for
+  X25519MLKEM768, so it cannot be steered to classical key exchange the way
+  RUSTSEC-2026-0349 allowed with rustls clients.
+- **giong-tls**, **giong-quic**: the post-quantum half of X25519MLKEM768 (giong's own
+  ML-KEM-768 and SHA-3) is checked for constant time on every change, as the compiler
+  builds it with the release profile: run under Valgrind's memcheck with its secrets
+  marked undefined, it takes no branch, conditional move or memory address from a secret,
+  and contains no division instruction (`scripts/ct.sh`). Key generation, encapsulation,
+  decapsulation of valid and changed ciphertexts, and SHA-3/SHAKE pass; planted leaks (a
+  branch in the decapsulation's final selection, a division in compression) are caught.
+- **giong**: the DNS resolver sizes the records it reads by the bytes of the answer, not by the
+  count in its header: a spoofed 30-byte answer claiming 65,535 records reserved 3.2 MB before it
+  was dropped (the pattern of hickory-proto's RUSTSEC-2026-0491), now 31 KB. Duplicate addresses
+  in a large answer are dropped by a set, so an answer of 4,000 records costs 0.7 ms instead of
+  4.1 ms. Found by the new known-attack tests (`tests/attacks_dns.rs`, `docs/ATTACKS.md`), which
+  also hold forged datagrams before the answer, CNAME loops and chains, compression pointer
+  loops and answers truncated over TCP to their bounds.
+- **giong-http**: an HTTP/3 request the client cancels (`STOP_SENDING` on its stream, RFC 9114
+  section 4.1.1) drops its handler at once, as over HTTP/2. Before, the handler of a request
+  received whole ran to its end and kept the stream's credit, so a client could cancel requests
+  as fast as it sent them and leave all their work running: the rapid reset of CVE-2023-44487
+  carried over to HTTP/3, bounded only by the stream limit. Found by the new known-attack suite
+  (`giong-http/tests/attacks`, `docs/ATTACKS.md`).
+- **giong-tls**, **giong-quic**: the constant-time check (`scripts/ct.sh`) now also runs
+  ML-DSA key generation, loading an expanded key and signing with the key and the random
+  bytes marked secret: no branch, conditional move, memory address or division depends on
+  them. A planted leak (the rejection of an attempt decided on a secret) is caught.
+- **giong-mysql**: a server's RSA public key whose PEM end line overlapped its begin line
+  (`-----BEGIN X-----END X-----`) made the client panic while reading it. The key is asked of the
+  server only on a local connection without TLS, so it took a hostile local server. The end line
+  is now looked for after the begin line, and the key reader has a fuzz target of its own
+  (`giong-mysql/fuzz`, `public_key`), which found the panic within seconds before the fix. Found
+  by the new fuzz coverage report (`scripts/fuzz-coverage.sh`, `docs/FUZZ_COVERAGE.md`), which
+  showed the reader was reached by no fuzz target.
+- **giong-quic** (native engine, `unstable-native-quic`): four bounds found by the new
+  known-attack tests (`giong-quic/src/native/conn/tests/attacks.rs`, `docs/ATTACKS.md`), none
+  in a released default:
+  - Out-of-order stream and CRYPTO data is kept as joined ranges of received bytes, at most
+    1,024 gaps per stream; past that the connection closes with `INTERNAL_ERROR`, as in
+    quinn-proto's fix for RUSTSEC-2026-0185 and RUSTSEC-2026-0341. Before, 6-byte pieces with
+    1-byte gaps across the 8 MiB connection window made one connection hold 201 MB and spend
+    34.6 s of CPU; now it is refused after 1,025 pieces, 92 KB and 0.3 ms. Joining ranges copies
+    the smaller side and finding them is logarithmic, so no order of pieces costs a scan. An
+    8 MiB transfer runs 5.9% fewer instructions.
+  - Each queued DATAGRAM counts its place in the queue against `datagram_buffer`, so empty
+    ones are not free (RUSTSEC-2026-0342): 10 million empty DATAGRAM frames held 537 MB, now
+    133 KB.
+  - A stream has at most one `Readable` and one `Writable` event waiting, and MAX_DATA or
+    MAX_STREAM_DATA that raises nothing wakes no one: 4 million empty STREAM frames queued
+    168 MB of events, now 1 KB.
+  - STREAM_DATA_BLOCKED naming a stream past the limit closes with `STREAM_LIMIT_ERROR`, and
+    on a send-only stream with `STREAM_STATE_ERROR` (RFC 9000, 4.6 and 19.13).
+- **giong-tls**, **giong-quic**: the constant-time check (`scripts/ct.sh`) now also runs
+  the new X25519 (public keys, shared secrets and both together, the assembly and the
+  portable code) with the private key marked secret: no branch, memory address or
+  division depends on it.
+- **giong-postgres**: an MD5 password is no longer sent over a connection to another machine
+  without TLS, as a clear-text one already was not: the salted MD5 answer lets anyone who reads
+  it guess the password offline at one MD5 per guess (PostgreSQL 18 deprecates MD5 passwords).
+  Connecting fails with `ErrorKind::Auth` and says how to fix it; `require_auth=md5` (or
+  `Config::require_auth` naming `AuthMethod::Md5`) allows it again. Unix sockets, loopback
+  addresses and TLS connections are unchanged.
+- **giong-redis**: a password is no longer sent in clear text to another machine. With a
+  password, a `redis://` connection to anything but a loopback address or a Unix socket
+  fails as it opens (`GIONG-E3201`), before anything is sent, since anyone on the path
+  could read the `AUTH`; giong-postgres and giong-mysql already keep this promise. To
+  migrate, use `rediss://`, or, on a network you trust, add `?tls=disable` to the URL
+  (`Config::tls(Tls::Disable)` in code).
+- **giong-tls**: a peer that asks for key updates again and again (`KeyUpdate` with
+  `update_requested`) while it never reads no longer makes the connection queue an answer per
+  request: as RFC 8446 section 4.6.3 allows and rustls does, requests that arrive while an
+  answer waits and no data was sent change nothing more. Before, giong-tls' own record layer
+  queued a 27-byte record per request, without bound: 310,000 requests held 8.4 MB, now 66 KB
+  (the input not yet read). Found by the new known-attack tests
+  (`giong-tls/src/records/tests/attacks.rs`, `giong-tls/tests/attacks.rs`, `docs/ATTACKS.md`).
+- **giong-tls**: a key vault for TLS 1.3 records, off by default: `TlsAcceptor::key_vault` and
+  `TlsConnector::key_vault` with `KeyVault::Preferred` or `KeyVault::Required` (`GIONG-E2014`
+  without PKU, `GIONG-E2015` for a connection whose keys rustls keeps), or `GIONG_TLS_VAULT=on`. The
+  record keys (expanded AEAD keys, key bytes and IVs) and a server's traffic secrets move into
+  memory that an ordinary read cannot reach: pages tagged with a memory protection key (Intel
+  and AMD PKU) that the thread's PKRU register denies except while records are sealed or
+  opened, from `memfd_secret` where the kernel allows it (out of the kernel's direct map, never
+  swapped or dumped) and sealed with `mseal`. A buffer over-read or a use-after-free anywhere
+  else in the process faults instead of reading a key. Each thread has its own key and arena;
+  one PKRU gate covers every record of one read or one write. Without PKU (arm64, Valgrind)
+  the vault keeps `memfd_secret` and the sealing; without `memfd_secret` it keeps PKU on
+  ordinary pages.
 
 ## [1.6.9] - 2026-12-03
 
@@ -5097,7 +5708,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.9...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.10...HEAD
+[1.6.10]: https://github.com/giong-run/Giong/compare/v1.6.9...v1.6.10
 [1.6.9]: https://github.com/giong-run/Giong/compare/v1.6.8...v1.6.9
 [1.6.8]: https://github.com/giong-run/Giong/compare/v1.6.7...v1.6.8
 [1.6.7]: https://github.com/giong-run/Giong/compare/v1.6.6...v1.6.7
