@@ -118,6 +118,44 @@ fn every_level_round_trips_and_miniz_reads_it() {
     }
 }
 
+/// Runs of fresh bytes, each after its own pieces: the first four bytes
+/// of the run, then five from the second byte, six from the third, and
+/// so on. At each byte of the run the next byte starts a longer match,
+/// so lazy parsing writes a literal and looks again, dozens of times in
+/// a row, across block ends too.
+fn lazy_chains(r: &mut Rng, n: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n + 4096);
+    while v.len() < n {
+        let mut run: Vec<u8> = (0..=255).collect();
+        for i in (1..run.len()).rev() {
+            run.swap(i, (r.next() % (i as u64 + 1)) as usize);
+        }
+        let steps = 8 + (r.next() % 40) as usize;
+        for k in 0..steps {
+            v.extend_from_slice(&run[k..k + 4 + k]);
+            v.push(r.next() as u8);
+        }
+        v.extend_from_slice(&run[..steps + 4 + steps]);
+    }
+    v.truncate(n);
+    v
+}
+
+#[test]
+fn every_level_round_trips_long_lazy_chains() {
+    let mut r = Rng(0x2545_f491_4f6c_dd1d);
+    let data = lazy_chains(&mut r, 3_000_000);
+    for level in 0..=9 {
+        let packed = giong_flate::deflate(&data, level);
+        assert!(
+            giong_flate::inflate(&packed, data.len()).unwrap() == data,
+            "level {level}"
+        );
+        let theirs = miniz_oxide::inflate::decompress_to_vec(&packed).unwrap();
+        assert!(theirs == data, "level {level}, miniz");
+    }
+}
+
 #[test]
 fn what_miniz_writes_is_read_the_same() {
     for data in inputs() {
@@ -182,6 +220,39 @@ fn compressing_in_pieces_gives_the_same_stream() {
                 c.compress(chunk, chunks.peek().is_none(), &mut out);
             }
             assert!(out == whole, "level {level}, pieces of {cut}");
+        }
+    }
+}
+
+#[test]
+fn a_reset_compressor_writes_what_a_new_one_does() {
+    let all = inputs();
+    // Text of 1 MB first, for as long as: nothing, short (its table
+    // slots are cleared one by one), long, and past a slide. Then the
+    // input with matches far back.
+    let text = &all[25];
+    let next = &all[29];
+    assert_eq!((text.len(), next.len() / 1000), (1_000_000, 400));
+    for level in 0..=9 {
+        let fresh = giong_flate::deflate(next, level);
+        for first in [0, 10, 5000, 16_380, 16_390, 40_000, 200_000, 1_000_000] {
+            let first = &text[..first.min(text.len())];
+            for finish in [true, false] {
+                let mut c = Deflate::new(level);
+                let mut out = Vec::new();
+                c.compress(first, finish, &mut out);
+                if !finish {
+                    c.flush(&mut out);
+                }
+                c.reset();
+                out.clear();
+                c.compress(next, true, &mut out);
+                assert!(
+                    out == fresh,
+                    "level {level}, after {} bytes, finished: {finish}",
+                    first.len()
+                );
+            }
         }
     }
 }
