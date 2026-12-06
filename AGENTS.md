@@ -144,7 +144,7 @@ scripts/check.sh fallback    # the same on the ring setups of kernels older than
 scripts/check.sh epoll       # the tests on the epoll driver only
 scripts/check.sh seccomp     # io_uring blocked as in Docker (scripts/no-io-uring.py): giong picks epoll
 scripts/check.sh tsan        # ThreadSanitizer (nightly + rust-src)
-scripts/check.sh loom        # loom models of the cross-thread wake-ups (src/notify.rs)
+scripts/check.sh loom        # loom models of the cross-thread wake-ups (src/notify.rs) and of the oneshot channel
 scripts/check.sh kani        # Kani proofs of the unsafe core (docs/kani.md; needs kani-verifier 0.68.0)
 scripts/check.sh verus       # Verus proofs in verify/ (docs/verus.md; `python3 scripts/verus.py install` first)
 scripts/check.sh soak        # minutes of connection churn, plain and then over TLS, then checks for leaks

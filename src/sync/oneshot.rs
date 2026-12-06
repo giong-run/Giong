@@ -16,54 +16,175 @@
 
 use std::fmt;
 use std::future::{poll_fn, Future};
+use std::marker::PhantomData;
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::ptr::NonNull;
 use std::task::{Context, Poll, Waker};
 
-struct State<T> {
-    value: Option<T>,
-    /// The receiver, waiting for the value.
-    rx_waker: Option<Waker>,
-    /// The sender, waiting in [`Sender::closed`].
-    tx_waker: Option<Waker>,
-    tx_alive: bool,
-    rx_alive: bool,
+#[cfg(all(loom, test))]
+use loom::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex, MutexGuard,
+};
+#[cfg(not(all(loom, test)))]
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex, MutexGuard,
+};
+
+// The channel is one block shared by its two ends, with one atomic word of
+// state. The bits below say what each end has done; each end owns some of
+// the block and touches only that, so neither ever takes a lock on the way
+// a value travels. A value that is sent and received costs the two ends
+// four or five atomic operations in all, and none when the receiver finds
+// the value there at once and the sender is gone: an `Arc<Mutex<_>>` took
+// about sixteen (bench/core.sh `oneshot` and `chain`).
+//
+// Who owns what:
+// * `value`: the sender's until it sets `VALUE`, the receiver's from then
+//   on (it moves the value out once, when it receives it or is dropped). A
+//   sender that finds `RX_CLOSED` set never sets `VALUE` and takes its value
+//   back.
+// * `rx_waker`: the receiver's while `RX_WAKER` is clear. Once the bit is
+//   set the sender may wake it, between setting `TX_CLOSED` and `TX_GONE`;
+//   the receiver changes it again only after clearing the bit in an
+//   operation that shows `TX_CLOSED` clear.
+// * `tx_waker`: behind a mutex, because `Sender::closed` takes `&self` and
+//   a `Sender` is `Sync`. Only that rarely used path and a receiver dropped
+//   while it waits ever lock it.
+// * the block: freed by the end that sets the second of `RX_GONE` and
+//   `TX_GONE`, or that finds the other one set; an end that has to wake
+//   the other sets its `_CLOSED` bit first, wakes, and only then its
+//   `_GONE` bit, so the block outlives the wake-up.
+
+/// `value` holds the sent value, which now belongs to the receiver.
+const VALUE: usize = 1;
+/// `rx_waker` holds the waiting receiver's waker.
+const RX_WAKER: usize = 1 << 1;
+/// `tx_waker` may hold a waker of `Sender::closed`.
+const TX_WAKER: usize = 1 << 2;
+/// The receiver was dropped: a value can no longer be sent.
+const RX_CLOSED: usize = 1 << 3;
+/// The sender sent its value or was dropped.
+const TX_CLOSED: usize = 1 << 4;
+/// The receiver no longer touches the block.
+const RX_GONE: usize = 1 << 5;
+/// The sender no longer touches the block.
+const TX_GONE: usize = 1 << 6;
+
+/// An `UnsafeCell` with loom's access tracking under the loom models.
+#[cfg(not(all(loom, test)))]
+struct Cell<T>(std::cell::UnsafeCell<T>);
+
+#[cfg(not(all(loom, test)))]
+impl<T> Cell<T> {
+    fn new(value: T) -> Self {
+        Self(std::cell::UnsafeCell::new(value))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
+        f(self.0.get())
+    }
+
+    fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
+        f(self.0.get())
+    }
 }
 
-struct Shared<T>(Mutex<State<T>>);
+#[cfg(all(loom, test))]
+#[allow(clippy::unsafe_removed_from_name)]
+use loom::cell::UnsafeCell as Cell;
 
-impl<T> Shared<T> {
-    fn lock(&self) -> MutexGuard<'_, State<T>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+struct Inner<T> {
+    state: AtomicUsize,
+    value: Cell<MaybeUninit<T>>,
+    rx_waker: Cell<MaybeUninit<Waker>>,
+    tx_waker: Mutex<Option<Waker>>,
+}
+
+impl<T> Inner<T> {
+    fn lock_tx_waker(&self) -> MutexGuard<'_, Option<Waker>> {
+        self.tx_waker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Frees the block. Called once, by the second end to leave it, after an
+/// acquire of the state that shows the other end gone.
+///
+/// # Safety
+///
+/// Both ends are done with the block, and `value` holds nothing that is
+/// still owed a drop (the receiver drops a value it did not receive).
+unsafe fn free<T>(inner: NonNull<Inner<T>>) {
+    // SAFETY: allocated by `Box` in `channel`, and nobody else uses it now.
+    let inner = unsafe { Box::from_raw(inner.as_ptr()) };
+    if inner.state.load(Ordering::Relaxed) & RX_WAKER != 0 {
+        // SAFETY: the bit says the slot holds a waker, and nobody else can
+        // reach it any more.
+        inner
+            .rx_waker
+            .with_mut(|w| unsafe { (*w).assume_init_drop() });
     }
 }
 
 /// Creates a channel for one value.
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    let shared = Arc::new(Shared(Mutex::new(State {
-        value: None,
-        rx_waker: None,
-        tx_waker: None,
-        tx_alive: true,
-        rx_alive: true,
-    })));
+    let inner = Box::new(Inner {
+        state: AtomicUsize::new(0),
+        value: Cell::new(MaybeUninit::uninit()),
+        rx_waker: Cell::new(MaybeUninit::uninit()),
+        tx_waker: Mutex::new(None),
+    });
+    let inner = NonNull::from(Box::leak(inner));
     (
         Sender {
-            shared: shared.clone(),
+            inner,
+            _value: PhantomData,
         },
-        Receiver { shared },
+        Receiver {
+            inner,
+            received: false,
+            _value: PhantomData,
+        },
     )
 }
 
-/// Sends the value. `Send` when `T` is.
+/// Sends the value. `Send` and `Sync` when `T` is `Send`.
 pub struct Sender<T> {
-    shared: Arc<Shared<T>>,
+    inner: NonNull<Inner<T>>,
+    _value: PhantomData<T>,
 }
 
-/// Receives the value: await it. `Send` when `T` is.
+/// Receives the value: await it. `Send` and `Sync` when `T` is `Send`.
 pub struct Receiver<T> {
-    shared: Arc<Shared<T>>,
+    inner: NonNull<Inner<T>>,
+    /// The value has been moved out of the block.
+    received: bool,
+    _value: PhantomData<T>,
 }
+
+// SAFETY: the value crosses threads, so `T: Send`. Neither end hands out a
+// `&T`, and what `&Sender` and `&Receiver` reach is the atomic state and
+// the mutex around the sender's waker (`Receiver` changes anything else
+// only through `&mut`), so `Sync` needs no more than `Send` does, as with
+// the `Arc<Mutex<_>>` this used to be.
+unsafe impl<T: Send> Send for Sender<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for Sender<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Send for Receiver<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for Receiver<T> {}
+// Neither end is ever pinned in place (the block is on the heap), and a
+// panic leaves the state word consistent: as with the `Arc<Mutex<_>>`.
+impl<T> Unpin for Sender<T> {}
+impl<T> Unpin for Receiver<T> {}
+impl<T> UnwindSafe for Sender<T> {}
+impl<T> UnwindSafe for Receiver<T> {}
+impl<T> RefUnwindSafe for Sender<T> {}
+impl<T> RefUnwindSafe for Receiver<T> {}
 
 /// The sender was dropped without sending a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,28 +220,32 @@ impl fmt::Display for TryRecvError {
 impl std::error::Error for TryRecvError {}
 
 impl<T> Sender<T> {
+    fn inner(&self) -> &Inner<T> {
+        // SAFETY: the block lives until both ends have left it, and this
+        // one has not.
+        unsafe { self.inner.as_ref() }
+    }
+
     /// Sends `value`, waking the receiver. Fails, handing the value back, if
     /// the receiver is gone.
     pub fn send(self, value: T) -> Result<(), T> {
-        let waker = {
-            let mut state = self.shared.lock();
-            if !state.rx_alive {
-                return Err(value);
-            }
-            state.value = Some(value);
-            state.rx_waker.take()
-        };
-        // Woken outside the lock. `Drop` runs next and finds no waker left.
-        if let Some(waker) = waker {
-            waker.wake();
+        let this = ManuallyDrop::new(self);
+        // SAFETY: the slot is the sender's until it sets `VALUE`.
+        this.inner()
+            .value
+            .with_mut(|slot| unsafe { (*slot).write(value) });
+        // SAFETY: called once, as the sender leaves; `ManuallyDrop` keeps
+        // `Drop` from leaving a second time.
+        match unsafe { leave_tx(this.inner, true) } {
+            None => Ok(()),
+            Some(value) => Err(value),
         }
-        Ok(())
     }
 
     /// `true` once the receiver has been dropped: nobody wants the value any
     /// more, so the work that would produce it can stop.
     pub fn is_closed(&self) -> bool {
-        !self.shared.lock().rx_alive
+        self.inner().state.load(Ordering::Acquire) & RX_CLOSED != 0
     }
 
     /// Waits until the receiver is dropped. Useful to abandon work whose
@@ -129,13 +254,22 @@ impl<T> Sender<T> {
     /// Cancel safe: it changes nothing.
     pub async fn closed(&self) {
         poll_fn(|cx| {
-            let mut state = self.shared.lock();
-            if !state.rx_alive {
+            let inner = self.inner();
+            if inner.state.load(Ordering::Acquire) & RX_CLOSED != 0 {
                 return Poll::Ready(());
             }
-            match &state.tx_waker {
-                Some(w) if w.will_wake(cx.waker()) => {}
-                _ => state.tx_waker = Some(cx.waker().clone()),
+            {
+                let mut slot = inner.lock_tx_waker();
+                match &*slot {
+                    Some(w) if w.will_wake(cx.waker()) => {}
+                    _ => *slot = Some(cx.waker().clone()),
+                }
+            }
+            // A receiver dropped before this sees no waker and wakes nobody,
+            // and this sees it closed; one dropped after sees the bit and
+            // takes the waker stored above.
+            if inner.state.fetch_or(TX_WAKER, Ordering::AcqRel) & RX_CLOSED != 0 {
+                return Poll::Ready(());
             }
             Poll::Pending
         })
@@ -143,29 +277,148 @@ impl<T> Sender<T> {
     }
 }
 
+/// The sender leaves the block, having stored a value in it if `sent`: it
+/// publishes the value, wakes a waiting receiver and gives the block up.
+/// Returns the value if the receiver is gone, so that `send` can hand it
+/// back.
+///
+/// # Safety
+///
+/// Called once per channel, by its sender, which does not touch the block
+/// again; with `sent`, `value` holds the sender's value.
+unsafe fn leave_tx<T>(ptr: NonNull<Inner<T>>, sent: bool) -> Option<T> {
+    // SAFETY: the sender has not left yet, so the block is alive.
+    let inner = unsafe { ptr.as_ref() };
+    let mut state = inner.state.load(Ordering::Acquire);
+    loop {
+        if state & RX_CLOSED != 0 {
+            // Nobody will receive: the value stays the sender's.
+            let back = sent.then(|| {
+                // SAFETY: `VALUE` was never set, so the slot is still ours,
+                // and with `sent` it holds our value.
+                inner
+                    .value
+                    .with(|slot| unsafe { (*slot).assume_init_read() })
+            });
+            if state & RX_GONE != 0 {
+                // SAFETY: the receiver is gone and so are we.
+                unsafe { free(ptr) };
+            } else if inner.state.fetch_or(TX_CLOSED | TX_GONE, Ordering::AcqRel) & RX_GONE != 0 {
+                // SAFETY: as above, the receiver left in the meantime.
+                unsafe { free(ptr) };
+            }
+            return back;
+        }
+        let closed = if sent { TX_CLOSED | VALUE } else { TX_CLOSED };
+        // A receiver that waits must be woken before the sender leaves:
+        // its waker lives in the block.
+        let wake = state & RX_WAKER != 0;
+        let next = if wake {
+            state | closed
+        } else {
+            state | closed | TX_GONE
+        };
+        match inner
+            .state
+            .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            // The receiver has not left (`RX_CLOSED` was clear), so the
+            // block is not ours to free.
+            Ok(_) if !wake => return None,
+            Ok(_) => break,
+            Err(now) => state = now,
+        }
+    }
+    // SAFETY: `RX_WAKER` is set and `TX_CLOSED` now too, so the receiver
+    // leaves the waker where it is until the block is freed, which waits for
+    // `TX_GONE`.
+    inner
+        .rx_waker
+        .with(|w| unsafe { (*w).assume_init_ref() }.wake_by_ref());
+    if inner.state.fetch_or(TX_GONE, Ordering::AcqRel) & RX_GONE != 0 {
+        // SAFETY: the receiver left while we woke it.
+        unsafe { free(ptr) };
+    }
+    None
+}
+
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        let waker = {
-            let mut state = self.shared.lock();
-            state.tx_alive = false;
-            state.tx_waker = None;
-            state.rx_waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        // SAFETY: the sender leaves once, here (`send` skips this).
+        unsafe { leave_tx(self.inner, false) };
     }
 }
 
 impl<T> Receiver<T> {
+    fn inner(&self) -> &Inner<T> {
+        // SAFETY: the block lives until both ends have left it, and this
+        // one has not.
+        unsafe { self.inner.as_ref() }
+    }
+
+    /// Moves the value out of the block.
+    ///
+    /// # Safety
+    ///
+    /// `VALUE` is set and the value has not been received.
+    unsafe fn take(&mut self) -> T {
+        self.received = true;
+        // SAFETY: `VALUE` makes the slot ours, and it holds a value that
+        // nobody moved out yet.
+        self.inner()
+            .value
+            .with(|slot| unsafe { (*slot).assume_init_read() })
+    }
+
     /// Takes the value if it has arrived, without waiting.
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let mut state = self.shared.lock();
-        match state.value.take() {
-            Some(value) => Ok(value),
-            None if state.tx_alive => Err(TryRecvError::Empty),
-            None => Err(TryRecvError::Closed),
+        if self.received {
+            return Err(TryRecvError::Closed);
         }
+        let state = self.inner().state.load(Ordering::Acquire);
+        if state & VALUE != 0 {
+            // SAFETY: just checked, and not received yet.
+            Ok(unsafe { self.take() })
+        } else if state & TX_CLOSED != 0 {
+            Err(TryRecvError::Closed)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    /// Stores the task's waker for the sender, unless the sender is done.
+    /// Returns the state seen last.
+    fn register(&mut self, state: usize, waker: &Waker) -> usize {
+        let inner = self.inner();
+        if state & RX_WAKER != 0 {
+            // SAFETY: the slot holds a waker (the bit), and reading it while
+            // the sender may wake it through a shared reference is fine.
+            let same = inner
+                .rx_waker
+                .with(|w| unsafe { (*w).assume_init_ref() }.will_wake(waker));
+            if same {
+                return state;
+            }
+            let before = inner.state.fetch_and(!RX_WAKER, Ordering::AcqRel);
+            if before & TX_CLOSED != 0 {
+                // The sender is done and may be waking the old waker: leave
+                // it, and the bit, for the block's free.
+                inner.state.fetch_or(RX_WAKER, Ordering::AcqRel);
+                return before;
+            }
+            // SAFETY: the bit is clear and the sender had not closed, so it
+            // will not read the slot: it is ours, and holds the old waker.
+            inner
+                .rx_waker
+                .with_mut(|w| unsafe { (*w).assume_init_drop() });
+        }
+        // SAFETY: `RX_WAKER` is clear, so the slot is ours, and empty.
+        inner
+            .rx_waker
+            .with_mut(|w| unsafe { (*w).write(waker.clone()) });
+        // A sender that closes after this sees the bit and wakes the waker;
+        // one that closed before shows here.
+        inner.state.fetch_or(RX_WAKER, Ordering::AcqRel) | RX_WAKER
     }
 }
 
@@ -176,34 +429,81 @@ impl<T> Future for Receiver<T> {
     /// without sending one. Cancel safe: a value sent while this future is
     /// dropped is dropped with the receiver.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.shared.lock();
-        if let Some(value) = state.value.take() {
-            return Poll::Ready(Ok(value));
-        }
-        if !state.tx_alive {
+        let this = self.get_mut();
+        if this.received {
             return Poll::Ready(Err(RecvError));
         }
-        match &state.rx_waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => state.rx_waker = Some(cx.waker().clone()),
+        let mut state = this.inner().state.load(Ordering::Acquire);
+        if state & TX_CLOSED == 0 {
+            state = this.register(state, cx.waker());
         }
-        Poll::Pending
+        if state & VALUE != 0 {
+            // SAFETY: just checked, and not received yet.
+            Poll::Ready(Ok(unsafe { this.take() }))
+        } else if state & TX_CLOSED != 0 {
+            Poll::Ready(Err(RecvError))
+        } else {
+            Poll::Pending
+        }
     }
 }
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let (value, waker) = {
-            let mut state = self.shared.lock();
-            state.rx_alive = false;
-            state.rx_waker = None;
-            (state.value.take(), state.tx_waker.take())
-        };
-        // Both outside the lock: the value's destructor may use this channel.
-        drop(value);
-        if let Some(waker) = waker {
-            waker.wake();
+        let ptr = self.inner;
+        // SAFETY: the receiver has not left yet.
+        let inner = unsafe { ptr.as_ref() };
+        let mut value = None;
+        let mut state = inner.state.load(Ordering::Acquire);
+        loop {
+            if state & VALUE != 0 && !self.received {
+                // A value nobody received: dropped below, outside the block.
+                self.received = true;
+                // SAFETY: `VALUE` makes the slot ours, and it still holds
+                // the value.
+                value = Some(
+                    inner
+                        .value
+                        .with(|slot| unsafe { (*slot).assume_init_read() }),
+                );
+            }
+            if state & TX_GONE != 0 {
+                // SAFETY: the sender is gone, and so are we.
+                unsafe { free(ptr) };
+                break;
+            }
+            // A sender waiting in `closed` must be woken before we leave.
+            let wake = state & TX_WAKER != 0 && state & TX_CLOSED == 0;
+            let next = if wake {
+                state | RX_CLOSED
+            } else {
+                state | RX_CLOSED | RX_GONE
+            };
+            match inner.state.compare_exchange_weak(
+                state,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                // The sender has not left (`TX_GONE` was clear).
+                Ok(_) if !wake => break,
+                Ok(_) => {
+                    let waker = inner.lock_tx_waker().take();
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                    if inner.state.fetch_or(RX_GONE, Ordering::AcqRel) & TX_GONE != 0 {
+                        // SAFETY: the sender left while we woke it.
+                        unsafe { free(ptr) };
+                    }
+                    break;
+                }
+                Err(now) => state = now,
+            }
         }
+        // Outside the block: the value's destructor may use this channel's
+        // sender (it cannot reach the receiver).
+        drop(value);
     }
 }
 
@@ -218,5 +518,143 @@ impl<T> fmt::Debug for Sender<T> {
 impl<T> fmt::Debug for Receiver<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("oneshot::Receiver { .. }")
+    }
+}
+
+/// Every interleaving of the two ends on two threads, and every outcome of
+/// their memory orderings that loom explores: no value is lost or dropped
+/// twice, no wake-up is lost, and the block is freed once
+/// (`RUSTFLAGS="--cfg loom" cargo test --release --lib sync::oneshot`).
+#[cfg(all(loom, test))]
+mod loom_models {
+    use super::*;
+    use loom::sync::atomic::AtomicUsize;
+    use loom::sync::Arc;
+    use loom::thread;
+    use std::task::Wake;
+
+    /// Counts its wake-ups.
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn waker() -> (std::sync::Arc<Count>, Waker) {
+        let count = std::sync::Arc::new(Count(AtomicUsize::new(0)));
+        (count.clone(), Waker::from(count))
+    }
+
+    /// Counts the drops of the values it stands for.
+    struct Tracked(Arc<AtomicUsize>);
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Polls `rx` until it is ready, waiting for a wake-up between polls,
+    /// as an executor would: a lost wake-up leaves loom with a thread that
+    /// spins forever, which it reports.
+    fn wait<T>(rx: &mut Receiver<T>) -> Result<T, RecvError> {
+        let (count, waker) = waker();
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            let seen = count.0.load(Ordering::Acquire);
+            if let Poll::Ready(out) = Pin::new(&mut *rx).poll(&mut cx) {
+                return out;
+            }
+            while count.0.load(Ordering::Acquire) == seen {
+                thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_sent_from_another_thread_arrives() {
+        loom::model(|| {
+            let (tx, mut rx) = channel();
+            let t = thread::spawn(move || tx.send(7).unwrap());
+            assert_eq!(wait(&mut rx), Ok(7));
+            t.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_dropped_sender_wakes_the_receiver() {
+        loom::model(|| {
+            let (tx, mut rx) = channel::<u32>();
+            let t = thread::spawn(move || drop(tx));
+            assert_eq!(wait(&mut rx), Err(RecvError));
+            t.join().unwrap();
+        });
+    }
+
+    /// The receiver goes while the value is sent: the value is either
+    /// handed back to the sender or dropped by the receiver, once.
+    #[test]
+    fn a_value_sent_as_the_receiver_goes_is_dropped_once() {
+        loom::model(|| {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (tx, mut rx) = channel();
+            let value = Tracked(drops.clone());
+            let t = thread::spawn(move || {
+                // Handed back or not, dropped here or by the receiver.
+                let _ = tx.send(value);
+            });
+            // The receiver waits first, so the sender may have a waker to
+            // wake while the receiver leaves.
+            let (_, waker) = waker();
+            let _ = Pin::new(&mut rx).poll(&mut Context::from_waker(&waker));
+            drop(rx);
+            t.join().unwrap();
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    /// The receiver replaces its waker while the sender sends: the newer
+    /// waker, or the poll itself, sees the value.
+    #[test]
+    fn a_receiver_that_moves_to_another_waker_still_gets_the_value() {
+        loom::model(|| {
+            let (tx, mut rx) = channel();
+            let (_, first) = waker();
+            if let Poll::Ready(v) = Pin::new(&mut rx).poll(&mut Context::from_waker(&first)) {
+                // Not sent yet: the sender runs on another thread below.
+                panic!("ready before the send: {v:?}");
+            }
+            let t = thread::spawn(move || tx.send(3).unwrap());
+            assert_eq!(wait(&mut rx), Ok(3));
+            t.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn closed_wakes_when_the_receiver_goes() {
+        loom::model(|| {
+            let (tx, rx) = channel::<u32>();
+            let t = thread::spawn(move || drop(rx));
+            let (count, waker) = waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut closed = Box::pin(tx.closed());
+            loop {
+                let seen = count.0.load(Ordering::Acquire);
+                if closed.as_mut().poll(&mut cx).is_ready() {
+                    break;
+                }
+                while count.0.load(Ordering::Acquire) == seen {
+                    thread::yield_now();
+                }
+            }
+            drop(closed);
+            assert!(tx.is_closed());
+            t.join().unwrap();
+        });
     }
 }

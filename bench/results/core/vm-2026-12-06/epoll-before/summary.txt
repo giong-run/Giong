@@ -1,0 +1,28 @@
+5 rounds; ns per operation, median [min-max]
+workload   runtime          wall      min      max      cpu
+spawn      giong            57.5     56.0     60.8     57.0
+
+yield      giong            19.9     19.7     20.0     19.8
+
+pingpong   giong           153.5    151.3    155.8    153.4
+
+mpsc       giong            17.6     17.0     18.3     17.6
+
+bounded    giong            31.1     29.3     34.3     31.1
+
+oneshot    giong           195.0    194.2    202.8    194.9
+
+chain      giong           156.3    152.3    161.7    153.0
+
+timers     giong           624.2    580.9    705.3    624.2
+
+timeout    giong            23.3     23.0     23.5     23.1
+
+xthread    giong            63.9     53.0    113.2    103.1
+
+tcp-rr     giong          3079.1   3041.9   3130.0   3059.3
+
+connect    giong         10917.4  10650.5  11447.9  10740.0
+
+lookup     giong           139.1    131.0    144.0    139.0
+

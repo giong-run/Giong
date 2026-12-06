@@ -166,7 +166,14 @@ pub open spec fn worker_next(s: State, choice: bool) -> State {
             let u = s.q[0];
             let q = s.q.drop_first();
             if live(s, u) {
-                // `task.state.clear_queued()` before the poll.
+                // `task.state.start_poll()` before the poll: `begin_poll`'s
+                // swap, or, when the worker holds the only reference to the
+                // task's waker state, `begin_poll_unshared`'s plain store.
+                // Both set the flag to false in one atomic step and nothing
+                // reads what the swap returned, so under sequential
+                // consistency they are this same step; the store's ordering
+                // (an acquire fence after the count, then a relaxed store)
+                // is checked by loom (`run_flag_unshared_*` in src/notify.rs).
                 State {
                     tasks: s.tasks.insert(u, Task { queued: false, ..s.tasks[u] }),
                     q,

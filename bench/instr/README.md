@@ -46,7 +46,7 @@ instructions per request.
 |---|---|---:|---:|
 | `spawn` | spawn a task that returns at once and await it | 1,040 | 996 |
 | `yield` | `yield_now`: one trip through the run queue | 328 | 306 |
-| `oneshot` | a oneshot channel: create, send, receive | 278 | 278 |
+| `oneshot` | a oneshot channel: create, send, receive | 148 | 148 |
 | `channel` | a round trip between two tasks over two bounded channels | 1,384 | 1,342 |
 | `timeout` | a timeout around a future that is ready at once | 98 | 98 |
 | `tcp-echo` | 64 bytes to an echo task and back over TCP | 3,196 | 4,134 |
@@ -62,6 +62,12 @@ instructions per request.
 | `redis-get` | giong-redis `GET` against a fake server | 7,177 | 7,825 |
 | `postgres-query` | giong-postgres query, one parameter, one row, fake server | 9,542 | 10,368 |
 | `mysql-query` | giong-mysql query, one parameter, one row, fake server | 13,034 | 13,861 |
+
+The oneshot channel keeps its state in one atomic word instead of a mutex and two flags, and
+a task whose waker nobody else holds starts its poll with a plain store instead of an atomic
+swap (`changelog.d/faster-oneshot-and-polls.md`): `oneshot` 278 to 148 on both drivers
+(−46.7%); `spawn` and `channel` +3 (+0.3% and +0.2%, the reference count read before a
+poll, which saves an atomic swap), the other cases within 0.1% ([`bench/results/core/vm-2026-12-06/`](../results/core/vm-2026-12-06/README.md)).
 
 On io_uring, a busy worker's event loop skips the call that polls the ring when the ring has
 nothing to submit or reap (`changelog.d/perf-park-poll.md`): `spawn` −60 instructions
