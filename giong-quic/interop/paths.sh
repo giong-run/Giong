@@ -115,3 +115,20 @@ while read -r pcap; do
         2>/dev/null | awk -F'|' '{ $8 = substr($8, 1, 42); print }' OFS='|' | head -n 5
     cids "$pcap" "$keys"
 done
+
+# handshakeloss and handshakecorruption: the runner stops at the first
+# connection that fails, so the trace ends with it. Its last long-header
+# packets: time, direction, type, IDs, packet number, frame types.
+find "$1" -path '*/handshake*/sim/trace_node_left.pcap' | sort |
+while read -r pcap; do
+    run=$(dirname "$(dirname "$pcap")")
+    keys=$run/client/keys.log
+    [ -s "$keys" ] || keys=$run/server/keys.log
+    echo "== ${run#"$1"/}"
+    tshark -r "$pcap" -o "tls.keylog_file:$keys" -Y 'quic.long.packet_type' \
+        -T fields -E separator='|' -e frame.time_relative -e udp.srcport \
+        -e quic.long.packet_type -e quic.dcid -e quic.scid -e quic.packet_number \
+        -e quic.frame_type 2>/dev/null |
+        awk -F'|' '{ print "  " $1 " " (($2 == 443) ? "S>C" : "C>S") " type " $3 " dcid " $4 " scid " $5 " pn " $6 " frames " $7 }' |
+        tail -n 40
+done
