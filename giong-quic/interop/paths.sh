@@ -31,6 +31,28 @@ cids() {
     }' | head -n 30
 }
 
+# Why the trace could not read a packet: the TLS handshake as the trace saw
+# it (handshake types, cipher suite, key share groups, versions), the labels
+# of the key log, and Wireshark's own message for the first 1-RTT packets
+# it could not read.
+unread() {
+    tshark -r "$1" -o "tls.keylog_file:$2" -Y 'tls.handshake.type' \
+        -T fields -E separator='|' -e frame.time_relative -e udp.srcport \
+        -e tls.handshake.type -e tls.handshake.ciphersuite \
+        -e tls.handshake.extensions_key_share_group \
+        -e tls.handshake.extensions.supported_version 2>/dev/null |
+        awk -F'|' '{ print "  tls " $1 " " (($2 == 443) ? "S" : "C") " types " $3 " suites " substr($4, 1, 60) " groups " $5 " versions " $6 }' |
+        head -n 8
+    printf '  key log:'
+    awk '{ print $1 }' "$2" | sort | uniq -c | awk '{ printf " %s x%s", $2, $1 }'
+    echo
+    tshark -r "$1" -o "tls.keylog_file:$2" -Y 'quic.header_form == 0 && !quic.frame_type' \
+        -T fields -E separator='|' -e frame.time_relative -e udp.srcport \
+        -e quic.dcid -e _ws.expert.message 2>/dev/null |
+        awk -F'|' '{ print "  unread " $1 " " (($2 == 443) ? "S" : "C") " dcid " $3 " " $4 }' |
+        head -n 3
+}
+
 find "$1" -path '*/rebind-*/sim/trace_node_right.pcap' -o \
     -path '*/connectionmigration/sim/trace_node_right.pcap' | sort |
 while read -r pcap; do
@@ -67,6 +89,7 @@ while read -r pcap; do
         for (i = n - 9; i <= n; i++) if (i > 0) print tail[i % 10]
     }'
     cids "$pcap" "$keys"
+    unread "$pcap" "$keys"
 done
 
 # keyupdate: the runner fails a run as soon as one 1-RTT packet has no key
