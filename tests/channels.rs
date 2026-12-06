@@ -162,7 +162,7 @@ fn oneshot_receiver_moved_to_another_task_gets_the_value() {
     giong::block_on(async {
         let (tx, mut rx) = oneshot::channel();
         assert!(timeout(Duration::from_millis(1), &mut rx).await.is_err());
-        let task = giong::spawn(async move { rx.await });
+        let task = giong::spawn(rx);
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(2));
             tx.send(9).unwrap();

@@ -10,8 +10,9 @@ within this directory only.
 - `io_uring/`: giong with this change and every other runtime.
 - `io_uring-before/`: giong on main 748c6355 without it.
 - `epoll/`, `epoll-before/`: giong with `GIONG_DRIVER=epoll`, with and without it.
-- `instr-raw.csv`, `instr-main-raw.csv`: `scripts/instr.py measure` (callgrind, 3 rounds) with
-  the change and on main; `oneshot` 278.1 to 148.1 instructions on both drivers.
+- `instr-raw.csv`, `instr-main-raw.csv`, `instr-main-echo-raw.csv`: `scripts/instr.py
+  measure` (callgrind, 3 rounds) with the change and on main; `oneshot` 278.1 to 148.1
+  instructions on both drivers, `spawn`, `channel`, `tcp-echo` and `udp-echo` +3.0.
 
 | workload | giong before | giong | giong epoll before | giong epoll | tokio-ct | tokio-local | tokio-mt | monoio | glommio | compio | smol |
 |---|---|---|---|---|---|---|---|---|---|---|---|
