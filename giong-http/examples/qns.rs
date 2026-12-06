@@ -305,7 +305,11 @@ fn client_config(c: &Case) -> io::Result<ClientConfig> {
     }];
     let mut transport = TransportConfig::default().idle_timeout(Duration::from_secs(60));
     if c.small_windows {
-        transport = transport.windows(16 << 10, 64 << 10);
+        // Small next to the runner's files of a few MB, so the windows are
+        // raised many times; 16 KiB took 16 KiB per round trip, and the
+        // rebind tests' 10 MB file (also TESTCASE=transfer) ran past the
+        // sim's move to a port below 1024, which ngtcp2's server drops.
+        transport = transport.windows(128 << 10, 512 << 10);
     }
     Ok(ClientConfig::new(tls)?
         .transport(transport)
