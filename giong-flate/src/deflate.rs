@@ -91,17 +91,18 @@ const fn level(parse: Parse, depth: usize, nice: usize, insert: usize) -> Params
 }
 
 /// Each level is smaller and faster than the one before this match finder
-/// on the Silesia corpus as a whole (bench/results/flate). 2 keeps the
-/// positions inside long matches out of the tables; 3 to 7 search further
-/// than libdeflate's same level, for that.
+/// on the Silesia corpus as a whole and on small JSON bodies
+/// (bench/results/flate). 2 keeps the positions inside long matches out of
+/// the tables; 3 to 5 and 7 search further than libdeflate's same level,
+/// for that; 6 is libdeflate's.
 const LEVELS: [Params; 10] = [
     level(Parse::Stored, 0, 0, 0),
     level(Parse::Buckets, 0, 0, 0),
     level(Parse::Greedy, 6, 10, 16),
     level(Parse::Greedy, 32, 64, usize::MAX),
     level(Parse::Lazy, 16, 64, usize::MAX),
+    level(Parse::Lazy, 24, 64, usize::MAX),
     level(Parse::Lazy, 35, 65, usize::MAX),
-    level(Parse::Lazy, 64, MAX_MATCH, usize::MAX),
     level(Parse::Lazy, 128, MAX_MATCH, usize::MAX),
     level(Parse::Lazy2, 300, MAX_MATCH, usize::MAX),
     level(Parse::Lazy2, 600, MAX_MATCH, usize::MAX),
