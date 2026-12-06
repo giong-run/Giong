@@ -3,8 +3,11 @@
 deflate ([RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)), zlib
 ([RFC 1950](https://www.rfc-editor.org/rfc/rfc1950)) and gzip
 ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for [giong](https://github.com/giong-run/Giong):
-compression and decompression in safe Rust (`#![forbid(unsafe_code)]`), with no
-dependencies.
+compression and decompression in safe Rust, with no dependencies. The one exception is the
+checksums' vector code (`src/checksum/simd.rs`): CRC-32 by carry-less multiplication
+(PCLMULQDQ, or VPCLMULQDQ on AVX-512) and Adler-32 with AVX2 or AVX512-VNNI, chosen at
+run time on x86-64 processors that have the instructions, with the table code everywhere
+else. The rest of the crate is `#![deny(unsafe_code)]`.
 
 It is written to replace miniz_oxide in giong-http and giong-web.
 
@@ -75,3 +78,6 @@ times), and x-ray decompression at 0.94 times.
   pieces of every size, and damaged streams that one accepts and the other refuses.
 - Two fuzz targets (`fuzz/`): `decode` (against miniz_oxide, input in small pieces) and
   `round_trip` (every level, read back by both).
+- The checksums' vector code against the table code at every length around its block
+  sizes, from every alignment and starting value, and in pieces (`checksum` tests); under
+  Miri too, compiled for PCLMULQDQ and AVX2 (`scripts/check.sh miri`).
