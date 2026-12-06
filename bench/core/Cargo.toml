@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-giong = { path = "../.." }
+giong = { path = "../..", features = ["unstable-local-sync"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 smol = "2"
 async-channel = "2"

@@ -730,10 +730,15 @@ runtime: [bench/results/core/vm](../bench/results/core/vm/README.md), this run's
 - **giong is ahead of every Tokio flavour in every row**, except TCP round trips on epoll,
   where both make the same system calls and are level within noise.
 - **giong is ahead of Monoio and Glommio on oneshots and yields. Monoio is ahead on
-  spawning, channels within one thread and the token chain, Glommio on bouncing a value.**
-  Their tasks and channels only work within one thread, with no atomic operations; giong's
-  carry values between threads and workers as well (the "plain thread" row, where giong is
-  2.4 to 3.7 times faster than every other runtime).
+  spawning and the token chain, and on the channel rows above, Glommio on bouncing a
+  value.** Their tasks and channels only work within one thread, with no atomic operations;
+  giong's `mpsc` carries values between threads and workers as well (the "plain thread"
+  row, where giong is 2.4 to 3.7 times faster than every other runtime).
+- **With `sync::local`, giong's channels within one thread (feature
+  `unstable-local-sync`), giong is ahead of every runtime on all three channel rows**:
+  88.3, 7.0 and 11.1 ns against Monoio's 128, 11.3 and 19.3 and Glommio's 138, 20.2 and
+  36.2, measured in a run of its own the same day
+  ([bench/results/core/local-2026-12-06](../bench/results/core/local-2026-12-06/README.md)).
 - compio's 100,000 sleeping tasks (698) and giong's on io_uring (719) are level: the ranges
   overlap (giong 573 to 786).
 - `localhost` is answered from giong's cache of `/etc/hosts`; Tokio and smol call

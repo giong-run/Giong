@@ -375,6 +375,34 @@ mod giong_rt {
         LOOKUPS
     }
     workloads!();
+
+    /// giong with its channels between tasks of one thread
+    /// (`giong::sync::local`, feature `unstable-local-sync`), as monoio and
+    /// glommio use theirs; everything else, the plain thread's channel of
+    /// `xthread` included, as above.
+    pub mod local {
+        use super::*;
+        use giong::sync::local;
+        fn unbounded() -> (local::UnboundedSender<u64>, local::UnboundedReceiver<u64>) {
+            local::unbounded()
+        }
+        fn send(tx: &local::UnboundedSender<u64>, v: u64) {
+            tx.send(v).ok().unwrap();
+        }
+        async fn recv(rx: &mut local::UnboundedReceiver<u64>) -> Option<u64> {
+            rx.recv().await
+        }
+        fn bounded(n: usize) -> (local::Sender<u64>, local::Receiver<u64>) {
+            local::bounded(n)
+        }
+        async fn bsend(tx: &local::Sender<u64>, v: u64) {
+            tx.send(v).await.ok().unwrap();
+        }
+        async fn brecv(rx: &mut local::Receiver<u64>) -> Option<u64> {
+            rx.recv().await
+        }
+        workloads!();
+    }
 }
 
 /// Tokio's channels, shared by both Tokio flavours below.
@@ -982,6 +1010,7 @@ fn main() {
     let w = wl.clone();
     let ops = match rt.as_str() {
         "giong" => giong_rt::block_on(async move { giong_rt::workload(&w).await }),
+        "giong-local" => giong_rt::block_on(async move { giong_rt::local::workload(&w).await }),
         "tokio-ct" => tokio_ct::block_on(async move { tokio_ct::workload(&w).await }),
         "tokio-local" => tokio_local::block_on(async move { tokio_local::workload(&w).await }),
         "tokio-mt" => tokio_mt::block_on(async move { tokio_mt::workload(&w).await }),

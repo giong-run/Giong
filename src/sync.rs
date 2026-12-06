@@ -6,6 +6,8 @@
 //! correctly no matter which thread the message comes from.
 
 mod bounded;
+#[cfg(feature = "unstable-local-sync")]
+pub mod local;
 pub mod oneshot;
 
 pub mod mpsc {

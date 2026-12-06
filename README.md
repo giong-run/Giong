@@ -465,6 +465,7 @@ What matters at run time:
 | Files | `fs::File::open` / `create` / `options`; `read_at` / `write_at` / `write_all_at` / `sync_all` / `sync_data` / `allocate` / `metadata` / `len` / `close`; `fs::read`, `write`, `metadata`, `rename`, `remove_file`, `create_dir`, `remove_dir`, `read_dir`; `fs::Root::new(dir)` / `open` / `create` / `read` / `metadata` / `open_root` and `OpenOptions::open_in` for paths from requests or uploads: opened beneath the directory, with `..`, absolute paths and symbolic links refused by the kernel during the open (`openat2` `RESOLVE_BENEATH`, an io_uring operation) |
 | Sandbox | `Builder::sandbox(Sandbox::best_effort().files(FileAccess::ReadOnly))` (or `require`, `audit`): each worker's io_uring ring runs only the operations giong submits (`IORING_REGISTER_RESTRICTIONS`); on Linux 7.0 every ring a covered thread creates later too, and opens for writing are refused by BPF filters; operations by path the sandbox does not allow fail with `GIONG-E0051`; `sandbox::report()` says which layers a worker got. io_uring stays on, where seccomp profiles block it |
 | Time | `time::sleep`, `sleep_until`, `timeout(duration, fut)` |
+| Channels within one thread | with the `unstable-local-sync` feature, `sync::local::unbounded()` and `sync::local::bounded(n)`: the `mpsc` API for tasks of one worker, halves not `Send`, no lock and no atomic operation per value (7.0 ns a value against Monoio's 11.3, [results](bench/results/core/local-2026-12-06/README.md)) |
 | Record and replay | with the `unstable-record` feature, `Builder::record(dir)` or `GIONG_RECORD=dir` writes what each worker sees (task order, I/O results with the bytes received, clock reads) to one file per worker; `Builder::replay(file)` or `GIONG_REPLAY=file` runs the same program against it without the kernel, exactly as recorded, and stops at the first difference with `GIONG-E0042`; `record::Recording` reads, dumps and compares recordings |
 | Arenas | With the `allocator-api` feature (Rust 1.100): `arena::Arena::new()` / `with_capacity(bytes)`, a per-request bump arena that implements the standard `Allocator` trait (`Vec::new_in(arena.clone())`), its blocks reused by the worker; the database clients' `query_in(sql, params, &arena)` puts a result's rows in it |
 | Shutdown | `shutdown_signal()`, `until_shutdown(fut)`, `is_shutting_down()`, `Handle::shutdown()` |
@@ -536,7 +537,7 @@ For each job a service has, try these in order and take the first that fits:
 | Messages between processes on one host (Linux) | `giong::ipc` | `tokio::net::UnixStream` | Shared memory: 6.7 times giong's own `UnixStream` on round trips with spinning workers (1.00 against 6.73 µs) and 8.3 times without; 2.0 to 2.1 times on streams of small messages, at half the CPU; not measured against Tokio ([results](bench/results/ipc-giong/README.md)) |
 | Files | `giong::fs` | `tokio::fs` | 8 times Tokio on reads at an offset, 3.2 to 4.1 times on whole small files ([File I/O](docs/BENCHMARKS.md#file-io)) |
 | Name lookups | `giong::net::lookup_host`, `net::Resolver` | `tokio::net::lookup_host`, hickory-resolver | `localhost` from `/etc/hosts`: 171 ns against Tokio's 28.6 µs ([Core primitives](docs/BENCHMARKS.md#core-primitives)); DNS over the network not measured |
-| Tasks, timers, channels | `giong::spawn`, `giong::time`, `giong::sync` (`mpsc`, `oneshot`) | `tokio::spawn`, `tokio::time`, `tokio::sync` | 1.06 to 3.2 times Tokio; ahead of Monoio and Glommio on oneshots, Monoio ahead on spawning and channels within one thread ([Core primitives](docs/BENCHMARKS.md#core-primitives)) |
+| Tasks, timers, channels | `giong::spawn`, `giong::time`, `giong::sync` (`mpsc`, `oneshot`) | `tokio::spawn`, `tokio::time`, `tokio::sync` | 1.06 to 3.2 times Tokio; ahead of Monoio and Glommio on oneshots, and on channels within one thread with `sync::local` (`unstable-local-sync`); Monoio ahead on spawning ([Core primitives](docs/BENCHMARKS.md#core-primitives)) |
 | A gRPC server or client | [`giong-grpc`](giong-grpc/README.md), with [`giong-grpc-build`](giong-grpc-build/README.md) | tonic, prost | 1.3 to 1.5 times tonic on 100-byte unary calls, 1.2 to 1.25 times on 10 kB ones, 3.8 to 4.0 times on server streams, half the memory per open stream; a one-thread client level to 14% ahead ([giong-grpc](giong-grpc/README.md#measured-against-tonic)) |
 | Protocol Buffers | [`giong-proto`](giong-proto/README.md) | prost | Views over the receive buffer, no allocation per field; not measured on its own against prost |
 | HTTP/3, QUIC | `giong-http`, feature `http3`; [`giong-quic`](giong-quic/README.md) | quinn, h3 | The same QUIC engine (quinn-proto) on giong's UDP sockets: level with it on Tokio, 18% less CPU per request than quinn ([QUIC](docs/BENCHMARKS.md#quic)); HTTP/3 end to end not measured yet |
@@ -545,8 +546,8 @@ For each job a service has, try these in order and take the first that fits:
 Where a giong crate is not ahead, the sections linked above say so: over one shared
 connection giong-postgres is 7–9% below tokio-postgres at the median unless
 `Config::gather_answers` is on, a blocking `std`
-read of a whole small cached file beats every async one, Monoio spawns tasks and passes
-values over channels within one thread faster, and TLS handshakes cost the same on both once axum's
+read of a whole small cached file beats every async one, Monoio spawns tasks faster and
+passes values within one thread faster than giong's `mpsc` (not than `sync::local`), and TLS handshakes cost the same on both once axum's
 rustls is set to the cipher suite giong-tls prefers.
 
 What `Compat` adds is measured on its own, on one TCP stream with no protocol on top
@@ -584,7 +585,7 @@ giong 0.7.0.
 | `tokio::join!`, `tokio::select!` | `futures::join!` and `futures::select!` from the `futures` crate, which need no runtime |
 | `spawn_blocking(f).await` | `giong::spawn_blocking(f).await` for calls that wait, and `giong::spawn_compute(f).await` for work that keeps a CPU busy: compute threads run below the workers' priority, so network work keeps its latency. A worker that blocks holds up every connection it owns |
 | `Arc<Mutex<T>>` shared by handlers | state per worker in an `Rc<RefCell<T>>`, built inside `run(\|_\| async { .. })` and not borrowed across an `.await`. What every worker must see goes through atomics or a channel |
-| `tokio::sync::{Semaphore, Notify, watch, broadcast, Mutex}` | `giong::sync` has `mpsc` (unbounded and bounded) and `oneshot`. Tokio's `sync` module needs no Tokio runtime and works on giong as it is: `tokio = { version = "1", default-features = false, features = ["sync"] }` |
+| `tokio::sync::{Semaphore, Notify, watch, broadcast, Mutex}` | `giong::sync` has `mpsc` (unbounded and bounded), `oneshot` and, with `unstable-local-sync`, `local` (channels within one thread). Tokio's `sync` module needs no Tokio runtime and works on giong as it is: `tokio = { version = "1", default-features = false, features = ["sync"] }` |
 | `tokio::time::{sleep, sleep_until, timeout}` | `giong::time::{sleep, sleep_until, timeout}` |
 | `tokio::time::interval` | a loop around `sleep_until(next)` |
 | `tokio::signal::ctrl_c()` | `Builder::shutdown_on_signals(true)`, then `giong::shutdown_signal().await`, or `giong::until_shutdown(fut)` around a wait |
