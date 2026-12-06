@@ -187,7 +187,9 @@ even when every worker is stuck. To reach a service on another machine, forward 
 What it is **not**, today: faster than everything at everything. On the classic
 50-connection benchmark giong, a tuned Monoio and raw Tokio are within noise of each other,
 because the kernel's TCP stack, not the runtime, is most of the cost. Over one PostgreSQL
-connection shared by every task, giong-postgres is 7–9% behind tokio-postgres; a blocking
+connection shared by every task, giong-postgres is 7–9% behind tokio-postgres by default
+(3.3 times ahead with the opt-in `Config::gather_answers`, which keeps the client's core
+busy); a blocking
 `std` read of a cached file beats every async one, giong's included; and a TLS handshake
 costs the same as Axum's once both prefer the same cipher suite. The
 [benchmark lab](docs/BENCHMARKS.md#benchmark-lab), which drives giong, Tokio, Monoio and
@@ -226,7 +228,7 @@ Against the Tokio crate each giong crate replaces, one core each (details and lo
 |---|---|---|---|
 | HTTPS, kept-alive `/json` | giong-http + giong-tls | Axum + rustls | 146.6k against 81.2k requests/s (1.8×) |
 | gRPC, 100-byte unary calls | giong-grpc | tonic 0.14 | 1.3 to 1.5× the calls per second |
-| PostgreSQL, one row by key | giong-postgres | tokio-postgres + deadpool | 311.4k against 93.8k statements/s (3.3×); 7–9% behind on one shared connection |
+| PostgreSQL, one row by key | giong-postgres | tokio-postgres + deadpool | 311.4k against 93.8k statements/s (3.3×); 7–9% behind on one shared connection, 3.3× with `gather_answers` on |
 | MySQL, one row by key | giong-mysql | SQLx | 150.7k against 29.3k statements/s (5.1×) |
 | Redis `GET` | giong-redis | redis-rs | 640k against 492k commands/s at half the CPU per command |
 | Files, 4 KiB at an offset | `giong::fs` | `tokio::fs` | 1.33M against 163k reads/s (8×); level with blocking `std` |
@@ -528,7 +530,7 @@ For each job a service has, try these in order and take the first that fits:
 | Routing, JSON, middleware | [`giong-web`](giong-web/README.md) | axum, tower-http | 1.3 times axum on `/json` and 1.8 times on 8 KB answers; with request ids, gzip and a timeout, 1.9 and 2.3 times ([Routing](docs/BENCHMARKS.md#routing-json-and-middleware)) |
 | An HTTP client | `giong-http`, feature `client` | reqwest, hyper's client | 1.6 to 1.8 times reqwest over HTTP/1.1; over HTTP/2 2.0 to 2.2 times on small answers, 1.2 to 1.3 times on 8.5 KiB ones ([giong-http](giong-http/README.md)) |
 | TLS | [`giong-tls`](giong-tls/README.md) | tokio-rustls | The same rustls underneath. Measured with `giong-http`: 1.8 times axum + rustls on `/json`, 2.6 times on 8 KB answers, 1.18 times the new connections per second (level with axum set to prefer AES-128-GCM as giong does) ([HTTPS](docs/BENCHMARKS.md#https)) |
-| PostgreSQL | [`giong-postgres`](giong-postgres/README.md) | tokio-postgres, sqlx | 3.3 times tokio-postgres + deadpool at its best on one row by key, 2.5 times on 100 rows; 7–9% behind tokio-postgres on one shared connection ([PostgreSQL](docs/BENCHMARKS.md#postgresql)) |
+| PostgreSQL | [`giong-postgres`](giong-postgres/README.md) | tokio-postgres, sqlx | 3.3 times tokio-postgres + deadpool at its best on one row by key, 2.5 times on 100 rows; 7–9% behind tokio-postgres on one shared connection, 3.3 times with `Config::gather_answers` on ([PostgreSQL](docs/BENCHMARKS.md#postgresql)) |
 | MySQL, MariaDB | [`giong-mysql`](giong-mysql/README.md) | sqlx, mysql_async | 5.1 times SQLx at its best on one row by key, 3.7 times on 100 rows ([MySQL](docs/BENCHMARKS.md#mysql)) |
 | Redis | [`giong-redis`](giong-redis/README.md) | redis-rs, fred | 1.1 to 1.8 times redis-rs on small commands, 1.25 to 2.5 times on 8 KiB values, at half its CPU per command or less ([Redis](docs/BENCHMARKS.md#redis)) |
 | Messages between processes on one host (Linux) | `giong::ipc` | `tokio::net::UnixStream` | Shared memory: 6.7 times giong's own `UnixStream` on round trips with spinning workers (1.00 against 6.73 µs) and 8.3 times without; 2.0 to 2.1 times on streams of small messages, at half the CPU; not measured against Tokio ([results](bench/results/ipc-giong/README.md)) |
@@ -541,7 +543,8 @@ For each job a service has, try these in order and take the first that fits:
 | Runtime state for an AI agent | [`giong-mcp`](giong-mcp/README.md) | | |
 
 Where a giong crate is not ahead, the sections linked above say so: over one shared
-connection giong-postgres is 7–9% below tokio-postgres at the median, a blocking `std`
+connection giong-postgres is 7–9% below tokio-postgres at the median unless
+`Config::gather_answers` is on, a blocking `std`
 read of a whole small cached file beats every async one, Monoio and Glommio spawn tasks and
 pass values within one thread faster, and TLS handshakes cost the same on both once axum's
 rustls is set to the cipher suite giong-tls prefers.

@@ -328,6 +328,53 @@ fn tasks_sharing_a_connection_pipeline_their_statements() {
 }
 
 #[test]
+fn gathered_answers_reach_the_right_tasks() {
+    run(|s| async move {
+        let client = Rc::new(
+            Client::connect(&s.local().gather_answers(true))
+                .await
+                .unwrap(),
+        );
+        let sql = "SELECT $1::int4 * 2";
+        // Tasks that each run statements one after another, so the reader
+        // gathers while some are in flight, plus one that fails and one
+        // slow statement that keeps answers owed while nothing comes.
+        let tasks: Vec<_> = (0..32i32)
+            .map(|t| {
+                let client = client.clone();
+                giong::spawn(async move {
+                    for i in 0..50 {
+                        let n = t * 1000 + i;
+                        let row = client.query_one(sql, &[&n]).await.unwrap();
+                        assert_eq!(row.get::<i32>(0).unwrap(), n * 2);
+                    }
+                })
+            })
+            .collect();
+        let failing = giong::spawn({
+            let c = client.clone();
+            async move { c.query_one("SELECT 1/0", &[]).await.map(|_| ()) }
+        });
+        let slow = giong::spawn({
+            let c = client.clone();
+            async move { c.query_one("SELECT pg_sleep(0.05)::text", &[]).await }
+        });
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let e = failing.await.unwrap().unwrap_err();
+        assert_eq!(e.server_code(), Some("22012"));
+        slow.await.unwrap().unwrap();
+        // One statement at a time: nothing gathers, nothing waits.
+        for i in 0..20i32 {
+            let row = client.query_one(sql, &[&i]).await.unwrap();
+            assert_eq!(row.get::<i32>(0).unwrap(), i * 2);
+        }
+        assert_eq!(client.in_flight(), 0);
+    });
+}
+
+#[test]
 fn a_failing_statement_in_a_pipeline_affects_only_itself() {
     run(|s| async move {
         let client = Rc::new(connect(s).await);
