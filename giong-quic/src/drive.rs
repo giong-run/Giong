@@ -203,7 +203,7 @@ fn describe(closed: &Closed) -> (Why, String) {
                 text.push_str(": ");
                 text.push_str(&String::from_utf8_lossy(reason));
             }
-            (Why::Other, text)
+            (error::refused_by_peer(*code, Why::Other), text)
         }
         Closed::Idle => (Why::TimedOut, "timed out".into()),
         Closed::VersionMismatch(_) => (
@@ -1037,8 +1037,8 @@ impl Shared {
             if c.connected {
                 return Poll::Ready(Ok(()));
             }
-            if let Some((_, what)) = &c.lost {
-                return Poll::Ready(Err(error::connect(what)));
+            if let Some((why, what)) = &c.lost {
+                return Poll::Ready(Err(error::connect_failed(*why, what)));
             }
             add_waker(&mut c.waiters, cx.waker());
             Poll::Pending

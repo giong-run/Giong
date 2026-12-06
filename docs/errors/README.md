@@ -230,6 +230,7 @@ when it is no longer raised.
 | [GIONG-E2013](E2013.md) | `TlsConfig` | TLS setting not possible here |
 | [GIONG-E2014](E2014.md) | `TlsKeyVaultUnavailable` | the TLS key vault is not available |
 | [GIONG-E2015](E2015.md) | `TlsKeyVaultRefused` | TLS keys cannot go into the key vault |
+| [GIONG-E2016](E2016.md) | `TlsNotPostQuantum` | the peer has no post-quantum key exchange |
 | [GIONG-E2030](E2030.md) | `KeyProcessStart` | the key process did not start |
 | [GIONG-E2031](E2031.md) | `KeyProcessLost` | the key process stopped answering |
 
