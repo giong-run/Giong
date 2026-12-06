@@ -604,12 +604,26 @@ pub(crate) struct Worker {
     next_probe: Cell<u64>,
     /// What to do before the event loop sleeps, one bit each: probes to
     /// arm ([`PARK_PROBES`]: `probes` is not empty, read in the spin loop
-    /// without borrowing it), tables to trim ([`PARK_TRIM`]). One flag, so
-    /// that a worker with neither reads one byte.
+    /// without borrowing it), tables to trim ([`PARK_TRIM`]), memory to
+    /// give back after a quiet second ([`PARK_QUIET`]). One flag, so that
+    /// a worker with none reads one byte.
     park_work: Cell<u8>,
     /// When an idle sleep last cut the trims' wait short (see
     /// [`trim_tables`](Self::trim_tables)), on `observe::clock_ns`.
     idle_trim_ns: Cell<u64>,
+    /// Tasks done on this worker (see [`note_done`](Self::note_done)).
+    tasks_done: Cell<u64>,
+    /// The count of `tasks_done` that sets [`PARK_QUIET`]: [`QUIET_TASKS`]
+    /// past the last time the worker looked for a quiet second (see
+    /// [`quiet_wait`](Self::quiet_wait)).
+    quiet_from: Cell<u64>,
+    /// When the worker next looks whether it has been quiet, on
+    /// `observe::clock_ns`; 0 while it is not looking.
+    quiet_at: Cell<u64>,
+    /// The worker's task polls (`Counters::polls`) when `quiet_at` was set.
+    quiet_polls: Cell<u64>,
+    /// `tasks_done` when `quiet_at` was set.
+    quiet_done: Cell<u64>,
     /// Writes held back until the end of the turn (see [`Publish`]).
     publishers: RefCell<Vec<Rc<dyn Publish>>>,
     /// `publishers` is not empty.
@@ -727,12 +741,25 @@ fn not_in_runtime() -> ! {
 const IDLE_SLEEP: Duration = Duration::from_millis(100);
 /// How often idle sleeps may cut the trims' wait short.
 const IDLE_TRIM_EVERY: Duration = Duration::from_secs(1);
+/// How many tasks are done on a worker before it looks for a quiet second
+/// in which to give back the memory they freed (see `Worker::quiet_wait`):
+/// a burst of connections, each served by a task of its own, that ended.
+const QUIET_TASKS: u64 = 32;
+/// The second a worker looks at: it is quiet if it polled fewer than
+/// [`QUIET_POLLS`] tasks in it.
+const QUIET: Duration = Duration::from_secs(1);
+/// See [`QUIET`]: a timer or an idle connection's deadline now and then
+/// leaves a worker quiet.
+const QUIET_POLLS: u64 = 64;
 
 /// A bit of `Worker::park_work`: probes to arm before sleeping.
 const PARK_PROBES: u8 = 1;
 /// A bit of `Worker::park_work`: the task or timer table grew past a few
 /// thousand slots and may be trimmed before sleeping.
 const PARK_TRIM: u8 = 2;
+/// A bit of `Worker::park_work`: tasks were spawned since memory was last
+/// given back; look for a quiet second (see `Worker::quiet_wait`).
+const PARK_QUIET: u8 = 4;
 
 /// Polls after which a busy worker on epoll looks for I/O again.
 const IO_POLL_INTERVAL: usize = 61;
@@ -842,6 +869,11 @@ impl Worker {
             next_probe: Cell::new(0),
             park_work: Cell::new(0),
             idle_trim_ns: Cell::new(0),
+            tasks_done: Cell::new(0),
+            quiet_from: Cell::new(QUIET_TASKS),
+            quiet_at: Cell::new(0),
+            quiet_polls: Cell::new(0),
+            quiet_done: Cell::new(0),
             publishers: RefCell::new(Vec::new()),
             publish_waiting: Cell::new(false),
             shutdown_waiters: RefCell::new(Slab::new()),
@@ -1076,7 +1108,7 @@ impl Worker {
                 }
             }
 
-            let wait = match self.timers.borrow().next_deadline_ns() {
+            let mut wait = match self.timers.borrow().next_deadline_ns() {
                 None => Park::Wait(None),
                 Some(deadline) => {
                     // On the timers' own clock: no conversion to `Instant`.
@@ -1091,7 +1123,7 @@ impl Worker {
             // Announce that we are going to sleep, then re-check for injected
             // work (see `WorkerShared::inject`) and balanced jobs (see
             // `RuntimeShared::push_job`): `prepare_park` ends with the fence.
-            let mode = if (self.park_work.get() != 0 && self.before_park(&wait))
+            let mode = if (self.park_work.get() != 0 && self.before_park(&mut wait))
                 || self.shared.bell.prepare_park()
                 || self.rt.jobs_len.any()
             {
@@ -1121,6 +1153,91 @@ impl Worker {
                 bury(graveyard);
                 self.fire_timers();
             }
+        }
+    }
+
+    /// Gives the memory that a burst of tasks freed back once the worker
+    /// has been quiet for a second ([`release_free_memory`]): glibc keeps
+    /// freed memory for reuse, so the connections of a burst that came and
+    /// went would otherwise stay resident until the next one.
+    ///
+    /// Runs before a sleep while [`PARK_QUIET`] is set: once
+    /// [`QUIET_TASKS`] tasks are done since the worker last looked (see
+    /// [`note_done`](Self::note_done)). The worker then never sleeps
+    /// longer than [`QUIET`], and at the end of each such second gives the
+    /// memory back if it polled fewer than [`QUIET_POLLS`] tasks in it.
+    /// After a busy second in which fewer than [`QUIET_TASKS`] tasks were
+    /// done it stops looking until as many more are: a busy worker reuses
+    /// what its tasks freed. A worker whose tasks live
+    /// on (a fixed set of connections) never looks, and its sleeps pay
+    /// nothing; one that looks pays a comparison on the turn's clock.
+    #[inline(always)]
+    fn quiet_wait(&self, wait: &mut Park) {
+        // Not while recording: a replay has no clock to sleep by.
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return;
+        }
+        // The turn's clock (0 if the turn read none): a turn late at
+        // worst, for a one-second window.
+        let now = self.now_ns.get();
+        if now >= self.quiet_at.get() {
+            self.quiet_due(now);
+        }
+        // Woken within a second: a sleep that starts in the second looked
+        // at ends after it. A worker that has just given the memory back
+        // sleeps one second at most once more.
+        match wait {
+            Park::Wait(Some(d)) if *d <= QUIET => {}
+            Park::Wait(_) => *wait = Park::Wait(Some(QUIET)),
+            Park::Poll => {}
+        }
+    }
+
+    /// The second [`quiet_wait`](Self::quiet_wait) looked at is over (or
+    /// none was started): gives the memory back if it was quiet, else
+    /// looks at the next one.
+    #[cold]
+    #[inline(never)]
+    fn quiet_due(&self, now: u64) {
+        let now = if now == 0 { self.clock_ns() } else { now };
+        let polls = self.shared.counters.polls();
+        let done = self.tasks_done.get();
+        let look_on = if self.quiet_at.get() == 0 {
+            true
+        } else if polls.wrapping_sub(self.quiet_polls.get()) < QUIET_POLLS {
+            // A quiet second: give the memory back. If the process did
+            // less than a second ago (another worker's release), look
+            // again at the next one.
+            !release_free_memory()
+        } else {
+            // A busy second: look on while a burst of tasks is ending in
+            // it. A worker that keeps busy otherwise reuses what its tasks
+            // freed, and does not pay for looking for long.
+            done.wrapping_sub(self.quiet_done.get()) >= QUIET_TASKS
+        };
+        if look_on {
+            self.quiet_at
+                .set(now.saturating_add(QUIET.as_nanos() as u64));
+            self.quiet_polls.set(polls);
+            self.quiet_done.set(done);
+            return;
+        }
+        // Looks again once as many more tasks are done.
+        self.quiet_from.set(done.wrapping_add(QUIET_TASKS));
+        self.quiet_at.set(0);
+        self.park_work.set(self.park_work.get() & !PARK_QUIET);
+    }
+
+    /// Counts a task that is done, and sets [`PARK_QUIET`] once
+    /// [`QUIET_TASKS`] more are than when the worker last looked (see
+    /// [`quiet_wait`](Self::quiet_wait)).
+    #[inline(always)]
+    pub(crate) fn note_done(&self) {
+        let done = self.tasks_done.get().wrapping_add(1);
+        self.tasks_done.set(done);
+        if done == self.quiet_from.get() {
+            self.park_work.set(self.park_work.get() | PARK_QUIET);
         }
     }
 
@@ -1172,9 +1289,10 @@ impl Worker {
     }
 
     /// The work of `park_work` before the event loop sleeps: tables to
-    /// trim, then probes to arm. `true` if a probe woke a task.
+    /// trim, memory to give back after a quiet second (which may shorten
+    /// `wait`), then probes to arm. `true` if a probe woke a task.
     #[inline(never)]
-    fn before_park(&self, wait: &Park) -> bool {
+    fn before_park(&self, wait: &mut Park) -> bool {
         let work = self.park_work.get();
         if work & PARK_TRIM != 0 {
             // About to sleep for a while, or until woken: idle. Not while
@@ -1188,6 +1306,9 @@ impl Worker {
             #[cfg(feature = "unstable-record")]
             let idle = idle && !crate::record::on();
             self.trim_tables(idle);
+        }
+        if work & PARK_QUIET != 0 {
+            self.quiet_wait(wait);
         }
         work & PARK_PROBES != 0 && self.fire_probes(true)
     }
@@ -3668,6 +3789,66 @@ mod tests {
     /// turn: on Windows a socket alone was ignored, and stayed open (#289).
     /// A burst of tasks and timers leaves neither table behind once it is
     /// over (#292): the worker gives them back before it sleeps.
+    /// A burst of short tasks that is over gives its memory back within a
+    /// few quiet seconds; a worker that keeps busy after it stops looking
+    /// (its sleeps are its own again) until another burst is done.
+    #[test]
+    #[cfg_attr(miri, ignore = "sleeps for seconds")]
+    fn a_quiet_second_after_a_burst_gives_memory_back() {
+        use std::time::{Duration, Instant};
+        super::Builder::new()
+            .workers(1)
+            .build()
+            .unwrap()
+            .run(|_| async {
+                let looking = || super::with_worker(|w| w.park_work.get() & super::PARK_QUIET != 0);
+                let burst = || async {
+                    let tasks: Vec<_> = (0..super::QUIET_TASKS)
+                        .map(|i| crate::spawn(async move { i }))
+                        .collect();
+                    for task in tasks {
+                        task.await.unwrap();
+                    }
+                };
+                assert!(!looking(), "looking before any burst");
+                burst().await;
+                assert!(looking(), "a burst of {} tasks", super::QUIET_TASKS);
+                // Another release (a trimmed table, another test's worker)
+                // may hold off the allocator for a while: wait it out.
+                let start = Instant::now();
+                while looking() {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(70),
+                        "never gave the burst's memory back"
+                    );
+                    crate::time::sleep(Duration::from_millis(250)).await;
+                }
+                assert!(
+                    start.elapsed() >= super::QUIET,
+                    "released before a quiet second"
+                );
+
+                // Busy (a poll a millisecond) with no task done: stops
+                // looking after one second.
+                burst().await;
+                assert!(looking(), "a second burst");
+                let start = Instant::now();
+                while looking() {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "a busy worker kept looking"
+                    );
+                    crate::time::sleep(Duration::from_millis(1)).await;
+                }
+                let done = super::with_worker(|w| w.tasks_done.get());
+                assert_eq!(
+                    super::with_worker(|w| w.quiet_from.get()),
+                    done + super::QUIET_TASKS
+                );
+            })
+            .unwrap();
+    }
+
     #[test]
     #[cfg_attr(
         miri,

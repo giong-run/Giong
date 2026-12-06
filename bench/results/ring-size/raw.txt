@@ -1,0 +1,14 @@
+2026-12-06, 4 vCPU cloud VM, Linux 6.18.44, main 748c6355 + instrument.diff (XRING env = ring_entries, XSTATS prints max SQ per enter / max CQEs per drain / SQ-full / CQ-overflow).
+bench/giong, server CPU 1, wrk CPU 0, 50 conns (bench/run.sh method):
+  smaps after pipelined load: io_uring mappings 72 kB + 64 kB = 136 kB at ring 1024; not visible (<20 kB) at 128. RSS 3800 vs 3428 kB in that run.
+  max SQ per enter 82, max CQEs per drain 122-135 -> a growing ring would settle at 128 SQ / 512 CQ.
+  rounds (json users compute pipelined rss_kb): 
+    r1024 188337 81564 7039 1989115 4164 | r128 205356 79858 6996 1650776 4216
+    r1024 161859 75394 6915 1775699 4228 | r128 153800 67160 6906 1608074 4140
+    r1024 156574 69520 7039 1945164 4296 | r128 179353 70416 7061 1883371 4128
+2000 conns (server CPU 1, wrk -t3 on CPUs 0,2,3):
+  e=1024 json=67059 p99=9.40ms pipe=1968278 rss=40220 full=5 ovf=0 maxsq=1024 maxcq=1998
+  e=256  json=108667 p99=26.44ms pipe=1156558 rss=41832 full=8 ovf=10+ maxsq=256 maxcq=1024
+  e=1024 json=88074 p99=16.49ms pipe=1090469 rss=41924 full=4 ovf=0
+  e=256  json=85838 p99=50.16ms pipe=1881690 rss=44124 full=8 ovf=10+
+Verdict: the 1-core RSS gap to Tokio (0.17 MB) is the io_uring SQ/CQ (136 KiB/worker). A smaller fixed default hurts big servers (CQ overflows, p99 2-3x at 2000 conns). Growing with IORING_REGISTER_RESIZE_RINGS (6.13+) would close it, but resize had CVE-2026-23275 (task work during resize, high, fixed 6.18.19 / 6.19.9), an SQ-array copy bug (2026-06 patch) and reported unprotected ctx->rings accesses on 7.0-rc (fdinfo UAF read).
