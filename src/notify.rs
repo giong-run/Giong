@@ -54,6 +54,18 @@ impl RunFlag {
     pub(crate) fn begin_poll(&self) {
         self.0.swap(false, Ordering::AcqRel);
     }
+
+    /// [`begin_poll`](Self::begin_poll) for a task that no waker outside the
+    /// worker can reach: the caller has seen the task's waker state with no
+    /// reference but its own, then issued an acquire fence. No thread can
+    /// wake the task concurrently then, and every thread that woke it before
+    /// dropping its reference did so before the fence, so a plain store does
+    /// what the swap does, without a read-modify-write. A task's first poll
+    /// is always such a poll (no waker of it exists yet), and so is the poll
+    /// after a `yield_now`, which wakes through the borrowed waker.
+    pub(crate) fn begin_poll_unshared(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Injected-work signalling between other threads and one worker: a
@@ -325,6 +337,62 @@ mod models {
         for t in threads {
             t.join().unwrap();
         }
+    }
+
+    /// `run_flag_model` with the worker's side as `TaskWaker::clear_queued`
+    /// has it: each waker holds a reference to the task's waker state (an
+    /// `Arc`'s count, as std keeps it: a release decrement when a waker is
+    /// dropped, a relaxed load of the count), and the worker takes the plain
+    /// store of `begin_poll_unshared` when it sees only its own reference.
+    fn run_flag_unshared_model(wakers: usize) {
+        let flag = Arc::new(RunFlag::new(true));
+        let events = Arc::new(AtomicUsize::new(0));
+        let refs = Arc::new(AtomicUsize::new(1 + wakers));
+        let queue = Arc::new(RunQueue {
+            len: Mutex::new(1),
+            ready: Condvar::new(),
+        });
+        let threads: Vec<_> = (0..wakers)
+            .map(|_| {
+                let (flag, events, refs, queue) =
+                    (flag.clone(), events.clone(), refs.clone(), queue.clone());
+                thread::spawn(move || {
+                    events.fetch_add(1, Ordering::Relaxed);
+                    if flag.try_enqueue() {
+                        queue.push();
+                    }
+                    // The waker is dropped.
+                    refs.fetch_sub(1, Ordering::Release);
+                })
+            })
+            .collect();
+        loop {
+            queue.pop();
+            if refs.load(Ordering::Relaxed) == 1 {
+                fence(Ordering::Acquire);
+                flag.begin_poll_unshared();
+            } else {
+                flag.begin_poll();
+            }
+            if events.load(Ordering::Relaxed) == wakers {
+                break;
+            }
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn run_flag_unshared_one_waker() {
+        loom::model(|| run_flag_unshared_model(1));
+    }
+
+    #[test]
+    fn run_flag_unshared_two_wakers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| run_flag_unshared_model(2));
     }
 
     #[test]

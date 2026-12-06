@@ -185,7 +185,7 @@ for f in "${FILES[@]}"; do
         src/runtime.rs|src/sync/*|src/sync.rs|src/observe.rs) TSAN=1 ;;
     esac
     case "$f" in
-        src/notify.rs|src/executor.rs) LOOM=1 ;;
+        src/notify.rs|src/executor.rs|src/sync/oneshot.rs) LOOM=1 ;;
     esac
     case "$f" in
         verify/*|scripts/verus.py|src/ipc/ring.rs|giong-http/src/h2/frame.rs) VERUS=1 ;;

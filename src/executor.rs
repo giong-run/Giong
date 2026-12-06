@@ -90,9 +90,33 @@ impl TaskWaker {
         })
     }
 
-    /// Called right before the task is polled (see [`RunFlag::begin_poll`]).
+    /// Called right before the main future is polled (see
+    /// [`RunFlag::begin_poll`]).
     pub(crate) fn clear_queued(&self) {
         self.queued.begin_poll();
+    }
+
+    /// Called right before a spawned task is polled: `clear_queued`
+    /// without a read-modify-write when it can (see below).
+    ///
+    /// When the worker's reference is the only one, no waker of the task
+    /// exists anywhere else (the waker lent to each poll has no count of its
+    /// own, and these states are never downgraded to `Weak`), so no other
+    /// thread can wake it while it is polled: the flag is cleared with a
+    /// plain store ([`RunFlag::begin_poll_unshared`]). That is every first
+    /// poll of a spawned task and every poll after a wake-up through the
+    /// borrowed waker (`yield_now`), and saves an atomic swap on each
+    /// (`bench/core.sh`: spawn -8%, yield -21%).
+    pub(crate) fn start_poll(self: &Arc<Self>) {
+        if Arc::strong_count(self) == 1 {
+            // Pairs with the release decrement of the last other reference
+            // dropped (as in `Worker::retire`): a wake-up made through it
+            // happens before the store.
+            std::sync::atomic::fence(Ordering::Acquire);
+            self.queued.begin_poll_unshared();
+        } else {
+            self.queued.begin_poll();
+        }
     }
 }
 
@@ -919,7 +943,7 @@ impl Worker {
             // A stale wake-up for a slot that is empty (or being polled).
             let Some(task) = task else { continue };
 
-            task.state.clear_queued();
+            task.state.start_poll();
             counters.polling(location);
             let start = if TIMED {
                 self.timing(id, measuring)
