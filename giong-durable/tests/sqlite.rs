@@ -81,6 +81,20 @@ fn concurrent_workflows_share_commits() {
     let _ = Kind::Start;
 }
 
+/// Whether workflow 1's step 3 (the sleep's deadline in
+/// `messages_and_deadlines_survive_reopening`) is in the file.
+fn deadline_recorded(path: &std::path::Path) -> bool {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    db.query_row(
+        "SELECT count(*) FROM journal WHERE workflow = 1 AND seq = 3",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
+}
+
 fn rusqlite_count(path: &std::path::Path) -> i64 {
     // The journal's own file, read back by a fresh process-level connection.
     giong::block_on(async {
@@ -176,13 +190,25 @@ fn messages_and_deadlines_survive_reopening() {
         let mut run = d.start(1, &()).await.unwrap();
         let got: Option<u64> = run.recv("approve", Duration::from_secs(60)).await.unwrap();
         assert_eq!(got, Some(1));
-        // Crash while asleep.
-        let nap = giong::time::timeout(
-            Duration::from_millis(20),
-            run.sleep("nap", Duration::from_secs(3600)),
-        )
-        .await;
-        assert!(nap.is_err(), "still asleep: {nap:?}");
+        // Crash while asleep, once the deadline (step 3) is in the file. A
+        // step dropped before it is durable may still be written, by the
+        // blocking thread that runs it, after the next `recover` below read
+        // the file: in one process that is not a crash, and the replay then
+        // records step 3 a second time (GIONG-E0706, seen on a slow macOS
+        // runner when the 20 ms ran out before the write).
+        let mut nap = std::pin::pin!(run.sleep("nap", Duration::from_secs(3600)));
+        let give_up = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let slept = giong::time::timeout(Duration::from_millis(20), nap.as_mut()).await;
+            assert!(slept.is_err(), "still asleep: {slept:?}");
+            if deadline_recorded(&path) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the deadline was not recorded within a minute"
+            );
+        }
     });
     let db = rusqlite::Connection::open(&path).unwrap();
     let (stored, consumed): (i64, i64) = db
