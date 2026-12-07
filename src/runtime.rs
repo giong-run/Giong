@@ -208,8 +208,19 @@ pub(crate) const TRACING: u8 = 2;
 pub(crate) const MANY_TASKS: u8 = 1 << 5;
 /// The size of the task table, in slots, at which a worker sets
 /// [`MANY_TASKS`]: about where the tasks' memory outgrows the core's own
-/// caches.
+/// caches, measured per architecture (`bench/prefetch.sh`,
+/// bench/results/prefetch). On x86-64 prefetching pays from 500 tasks on; on
+/// a Neoverse N2 it cost 5 to 7% at 500 and 1,000 tasks and saved 13% at
+/// 2,000. Elsewhere [`crate::sys::prefetch`] does nothing, so the worker never
+/// sets the bit.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const MANY_TASKS_SLOTS: usize = 256;
+/// See the x86-64 value.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const MANY_TASKS_SLOTS: usize = 2048;
+/// See the x86-64 value.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) const MANY_TASKS_SLOTS: usize = usize::MAX;
 /// In `Worker::now` during a replay: the time there is the recorded one
 /// for this turn (no reading on the nanosecond clock is 1).
 #[cfg(feature = "unstable-record")]
