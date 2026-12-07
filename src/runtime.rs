@@ -2097,8 +2097,8 @@ impl Builder {
     /// The trade: under heavy load the worker's core stays busy through
     /// gaps shorter than `duration`, so it shows more CPU time than the work
     /// takes. Measured on a 4-vCPU Arm Neoverse-N2 runner with wrk on two
-    /// cores and the server on two, 100 pipelined connections: 2.77M req/s
-    /// with 50 us against 2.65M without (Tokio 2.76M), the server at 189%
+    /// cores and the server on two, 100 pipelined connections: 2.70M req/s
+    /// with 50 us against 2.60M without (Tokio 2.69M), the server at 189%
     /// CPU against 140% (bench/results/latency-options). With
     /// [`spin_before_park`](Self::spin_before_park), which always spins,
     /// this has no effect.
@@ -2126,8 +2126,9 @@ impl Builder {
     /// and the peer is woken more often (on one machine, the client's wake
     /// is paid by the server's core). Measured with wrk on its own cores,
     /// 50 connections on `/compute?n=25` (about 150 us of CPU each) on a
-    /// 4-vCPU Arm Neoverse-N2 runner, 250 us: p99 8.84 ms against 10.46
-    /// without (Tokio 8.86), and 1.5% fewer requests per second
+    /// 4-vCPU Arm Neoverse-N2 runner, 250 us: p99 8.72 ms against 10.16
+    /// without (Tokio 8.83), and 0.5% fewer requests per second (2.7% on an
+    /// Intel Xeon 6975P runner)
     /// (bench/results/latency-options). Epoll and kqueue send at once
     /// already, and ignore this. Zero turns it off; longer than a second
     /// counts as a second.

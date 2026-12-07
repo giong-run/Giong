@@ -4,7 +4,7 @@ Two opt-in worker options, both off by default, for the two arm64 results where 
 trailed Tokio in [`../arm64`](../arm64/README.md): compute p99 with one core, and pipelined
 requests on two cores.
 
-Runs: GitHub-hosted 4-vCPU runners on 2026-12-07, an Arm Neoverse-N2 (Azure, kernel 7.0,
+Runs: GitHub-hosted 4-vCPU runners on 2026-12-07 (workflow run 47843025337), an Arm Neoverse-N2 (Azure, kernel 7.0,
 `machine-arm64-neoverse-n2.txt`) and an Intel Xeon 6975P-C (`machine-x86-xeon-6975p.txt`).
 `run.sh` (7 rounds of 5 s, medians) runs the same `bench/giong` server built four ways:
 
@@ -25,16 +25,21 @@ Raw lines: `raw-*.txt`.
 
 | Neoverse-N2 | main | giong (default) | Δ |
 |---|---:|---:|---:|
-| compute1 req/s | 5,990 | 5,986 | -0.1% |
-| compute2 req/s | 11,962 | 11,978 | +0.1% |
-| users1 req/s | 54,336 | 54,118 | -0.4% |
-| users2 req/s | 107,118 | 106,864 | -0.2% |
-| json1 req/s | 160,963 | 164,028 | +1.9% |
-| pipe2 req/s | 2,652,259 | 2,645,186 | -0.3% |
+| compute1 req/s | 5,992 | 5,992 | 0.0% |
+| compute2 req/s | 11,977 | 11,981 | 0.0% |
+| users1 req/s | 52,786 | 53,363 | +1.1% |
+| users2 req/s | 107,658 | 107,534 | -0.1% |
+| json1 req/s | 157,934 | 156,697 | -0.8% |
+| json2 req/s | 304,403 | 299,878 | -1.5% |
+| pipe1 req/s | 1,326,440 | 1,303,316 | -1.7% |
+| pipe2 req/s | 2,602,868 | 2,593,978 | -0.3% |
 
-The Xeon shows the same (compute1 6,751 against 6,791, users1 74,003 against 73,272,
-pipe2 3,641,353 against 3,601,324). Instruction counts on the hot paths
-(`scripts/instr.py`) move by at most +0.62% (io_uring yield), most by under 0.3%.
+The Xeon: compute1 6,789 against 6,789, users1 73,904 against 74,631, json2 389,727
+against 389,282, pipe1 2,055,298 against 2,060,225, pipe2 3,644,683 against 3,633,016.
+The N2's json2 and pipe1 differences are within the spread of this setup between rounds
+(the default runs the same code there as main: both options only add work to a turn when
+they are on). Instruction counts on the hot paths (`scripts/instr.py`) move by at most
++0.31% against main (io_uring yield and spawn), most by under 0.1%.
 
 ## `max_send_delay(250 µs)`: compute tail
 
@@ -48,58 +53,66 @@ changed.
 
 | | Neoverse-N2: main | send | Tokio | Xeon: main | send | Tokio |
 |---|---:|---:|---:|---:|---:|---:|
-| compute1 p99 (ms) | 10.46 | **8.84** | 8.86 | 8.01 | **7.96** | 9.46 |
-| compute1 p50 (ms) | 8.32 | 8.46 | 8.80 | 7.32 | 7.57 | 9.27 |
-| compute1 req/s | 5,990 | 5,902 (-1.5%) | 5,895 | 6,751 | 6,601 (-2.2%) | 5,578 |
-| compute2 p99 (ms) | 13.14 | **9.73** | 12.77 | 12.02 | **8.31** | 13.48 |
-| compute2 req/s | 11,962 | 11,766 (-1.6%) | 11,752 | 13,312 | 13,225 (-0.7%) | 11,165 |
-| users1 req/s | 54,336 | 53,642 (-1.3%) | 50,113 | 74,003 | 73,405 (-0.8%) | 68,752 |
-| users1 p99 (ms) | 0.95 | 0.95 | 1.12 | 0.71 | 0.72 | 0.79 |
+| compute1 p99 (ms) | 10.16 | **8.72** | 8.83 | 8.01 | 8.04 | 9.50 |
+| compute1 p50 (ms) | 8.31 | 8.37 | 8.77 | 7.28 | 7.55 | 9.29 |
+| compute1 req/s | 5,992 | 5,962 (-0.5%) | 5,917 | 6,789 | 6,607 (-2.7%) | 5,565 |
+| compute2 p99 (ms) | 9.08 (8.7-13.4 by round) | **9.75** (8.8-10.3) | 12.75 | 11.32 (7.9-12.0) | **8.43** (8.1-9.2) | 13.49 |
+| compute2 req/s | 11,977 | 11,873 (-0.9%) | 11,754 | 13,365 | 13,119 (-1.8%) | 11,137 |
+| users1 req/s | 52,786 | 53,197 (+0.8%) | 49,691 | 74,631 | 74,142 (-0.7%) | 69,801 |
+| users1 p99 (ms) | 0.97 | 0.97 | 1.09 | 0.71 | 0.70 | 0.79 |
 
-**The cost, stated plainly:** 0.7-2.2% fewer compute requests per second, and 1.3% fewer
-on users on the N2 (0.8% on the Xeon, within this setup's spread). Each early hand-over
-is one more `io_uring_enter`, and it wakes the client more often: on one machine the
-client's wake is paid by the server's core. That is why it is not the default.
+**The cost, stated plainly:** 0.5-2.7% fewer compute requests per second (most on the
+Xeon), and none measurable on users. Each early hand-over is one more `io_uring_enter`,
+and it wakes the client more often: on one machine the client's wake is paid by the
+server's core. That is why it is not the default. On the Xeon, one-core p99 was already
+ahead of Tokio without it, and it changes nothing there.
 
-**Two-core compute p99 is bimodal without it.** Per round, `main` and `giong` land near
-9 ms or near 13 ms on the N2 (8 or 12 ms on the Xeon), depending on the round:
+**Two-core compute p99 is bimodal without it.** Per round, `main` and `giong` (the same
+behaviour) land near 9 ms or near 13 ms on the N2, near 8 or 12 ms on the Xeon:
 
 | compute2 p99 per round (ms) | N2 | Xeon |
 |---|---|---|
-| main | 9.9 13.5 13.1 9.3 13.4 13.3 13.1 | 12.0 11.5 12.1 12.1 10.3 12.2 12.0 |
-| giong (default) | 9.4 13.3 8.6 9.4 13.3 13.0 9.1 | 7.9 7.8 12.0 8.6 12.1 8.0 12.0 |
-| send | 9.7 9.7 9.8 9.4 10.2 9.5 9.8 | 8.0 8.6 8.2 8.3 8.1 8.7 8.7 |
-| tokio | 12.8 12.8 12.8 12.8 12.9 12.8 12.8 | 13.5 13.5 13.5 13.5 13.4 13.4 13.6 |
+| main | 11.4 8.9 13.3 8.7 13.4 8.8 9.1 | 12.0 7.9 11.3 11.0 12.0 10.6 11.7 |
+| giong (default) | 13.3 13.3 13.3 8.8 8.5 8.8 13.5 | 12.0 8.2 12.2 8.8 7.9 7.8 7.9 |
+| send | 9.7 10.0 8.8 10.3 9.1 10.0 9.6 | 8.2 8.1 8.4 8.4 8.6 9.2 8.7 |
+| tokio | 12.7 12.3 12.8 12.8 12.8 12.8 12.7 | 13.7 12.7 13.8 13.6 13.4 13.5 12.5 |
 
-So the default's two-core median (13.14 against 9.44 for two builds of the same default
-behaviour) says which mode more rounds fell in, not a difference between them. With
-`max_send_delay` every round is in the low mode.
+So the default's two-core median says which mode more rounds fell in (main 9.08 against
+13.26 for the same behaviour in this run), not a difference between builds. With
+`max_send_delay` every round stays under 10.3 ms on the N2 and 9.2 ms on the Xeon.
 
 ## `spin_when_busy(50 µs)`: pipelining
 
 With pipelined requests, wrk is the bottleneck (its cores at 100%). Gióng's server idles
-between bursts (140% of two cores on the N2, Tokio 165%), and each time a worker sleeps,
-the client's core pays to wake it. A worker that spun through every gap would cost CPU
-when idle too; `spin_when_busy` spins only after a sleep shorter than the duration, so an
-idle worker still sleeps at once.
+between bursts, and each time a worker sleeps, the client's core pays to wake it. A worker
+that spun through every gap would cost CPU when idle too; `spin_when_busy` spins only when
+the worker slept less than the duration since it last looked, so an idle worker still
+sleeps at once.
 
 | | Neoverse-N2: main | busy | Tokio | Xeon: main | busy | Tokio |
 |---|---:|---:|---:|---:|---:|---:|
-| pipe1 req/s | 1,330,590 | **1,420,773 (+6.8%)** | 1,327,293 | 2,016,084 | **2,112,007 (+4.8%)** | 2,059,276 |
-| pipe2 req/s | 2,652,259 | **2,766,792 (+4.3%)** | 2,755,626 | 3,641,353 | 3,588,631 (-1.4%) | 3,596,062 |
-| json1 req/s | 160,963 | 166,682 (+3.6%) | 161,627 | 209,549 | 213,607 (+1.9%) | 208,939 |
-| json2 req/s | 315,742 | 318,666 (+0.9%) | 313,443 | 387,074 | 385,199 (-0.5%) | 378,695 |
-| pipe2 server CPU | 140% | 189% | 165% | 148% | 197% | 171% |
+| pipe1 req/s | 1,326,440 | **1,393,342 (+5.0%)** | 1,311,160 | 2,060,225 | **2,155,888 (+4.6%)** | 2,108,078 |
+| pipe2 req/s | 2,602,868 | **2,703,085 (+3.9%)** | 2,689,516 | 3,633,016 | 3,621,773 (-0.3%) | 3,616,773 |
+| json1 req/s | 157,934 | 159,294 (+0.9%) | 156,708 | 215,762 | 219,333 (+1.7%) | 215,914 |
+| json2 req/s | 304,403 | 306,403 (+0.7%) | 302,625 | 389,282 | 391,355 (+0.5%) | 386,340 |
+| json1 p99 (ms) | 0.32 | 0.31 | 0.33 | 0.22 | 0.15 | 0.23 |
+| pipe2 server CPU | 140% | 189% | 163% | 148% | 198% | 169% |
 
-On the N2 it closes the two-core pipelining gap (default 4.0% under Tokio, with it 0.4%
-over). On the Xeon the default already leads Tokio at pipe2, and the option does not help
-there (-1.4%, within the spread of this setup). The cost is CPU: the server shows about
-50 points more CPU time on two cores than the work takes.
+On the N2 it closes the two-core pipelining gap (the default 3.2% under Tokio here, with
+it 0.5% over). On the Xeon the default already leads Tokio at pipe2 and the option does
+not change it. The cost is CPU: on two cores the server shows about 50 points more CPU
+time than the work takes.
 
 ## Why the default two-core pipelining number is lower than Tokio's on the N2
 
-It is not slower work: Gióng's server does the same requests with 140% CPU against
-Tokio's 165%. The client is the bottleneck, and a Gióng worker that runs out of work
-sleeps sooner than a Tokio worker does, so the client spends more of its CPU waking it.
-Keeping the worker awake fixes the throughput and spends server CPU instead, which is
-the wrong trade for most services, so it stays opt-in.
+It is not slower work: Gióng's server does the same requests with less CPU than Tokio's
+(140% against 163% of two cores). The client is the bottleneck, and a Gióng worker
+that runs out of work sleeps sooner than a Tokio worker does, so the client spends more of
+its CPU waking it. Keeping the worker awake fixes the throughput and spends server CPU
+instead, which is the wrong trade for most services, so it stays opt-in.
+
+## Reproduce
+
+Dispatch the Linux arm64 benchmarks workflow with `suite: latency-options` (it runs
+`run.sh` on an arm64 and an x86 runner and prints the `RES` lines), or run `run.sh` from
+`bench/` on a machine with wrk and at least four CPUs.
