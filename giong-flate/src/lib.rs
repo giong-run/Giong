@@ -2,8 +2,8 @@
 //!
 //! deflate (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) for giong:
 //! compression and decompression in safe Rust, with no dependencies (the
-//! checksums' vector code, chosen at run time on x86-64, is the one
-//! exception).
+//! checksums' vector code and the call into the decoder's BMI2 copy, both
+//! chosen at run time on x86-64, are the exceptions).
 //!
 //! - [`inflate`], [`deflate`]: a whole raw deflate stream at once.
 //! - [`Inflate`], [`Deflate`]: in steps, the input and the output in
@@ -26,7 +26,8 @@
 //! Levels are zlib's: 0 stores, 1 is the fastest, 6 the usual balance, 9
 //! the smallest.
 
-// Only the checksums' vector copies use `unsafe` (`checksum/simd.rs`).
+// Only the checksums' vector copies (`checksum/simd.rs`) and the call into
+// the decoder's fast loop compiled for BMI2 (`Inflate::fast`) use `unsafe`.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 

@@ -6,7 +6,8 @@
 //! AVX512-VNNI, 256. The AVX-512 copies need Rust 1.89 (`giong_avx512`,
 //! set by build.rs).
 //!
-//! This is the only module of the crate with `unsafe`: each function here
+//! This is the crate's only module of `unsafe` code (the other `unsafe` is
+//! one call into the decoder's BMI2 fast loop, `Inflate::fast`): each function here
 //! is compiled for instructions an x86-64 processor may lack, and is only
 //! called after the processor said it has them. The loads read arrays of
 //! 16 or 64 bytes the caller has bounds-checked, and one masked load reads
