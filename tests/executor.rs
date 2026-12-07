@@ -556,9 +556,12 @@ fn many_tasks_woken_in_any_order_run_in_the_order_of_their_wake_ups() {
             for h in extra {
                 h.await.unwrap();
             }
-            while wakers.borrow().iter().enumerate().any(|(id, w)| {
-                w.is_none() && r < 3 && (r < 2 || id % 97 != 0)
-            }) {
+            while wakers
+                .borrow()
+                .iter()
+                .enumerate()
+                .any(|(id, w)| w.is_none() && r < 3 && (r < 2 || id % 97 != 0))
+            {
                 giong::yield_now().await;
             }
         }
