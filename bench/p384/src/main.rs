@@ -19,11 +19,19 @@
 //! callgrind counts alone. Prints the microseconds one handshake took,
 //! both ends and the client alone.
 //!
-//!   bench-p384 secret <sign|ecdh|keygen|agree> <giong|ring|aws-lc-rs> <rounds>
+//!   bench-p384 secret <op> <giong|ring|aws-lc-rs> <rounds>
 //!   bench-p384 secret-count <op> <who> <n>
 //!
-//! One operation with a private key, timed like `verify` (`keygen` and
-//! `agree`, the two halves of `ecdh`, are giong's alone).
+//! One operation with a private key, timed like `verify`. `sign`, `ecdh`
+//! (a new key pair and the secret shared with a fixed peer), and its two
+//! halves `keygen` and `agree`; `ecdh-server`, the same done as a TLS
+//! server does it (giong: public key and shared point with one inversion).
+//! SecP384r1MLKEM1024, giong's group against one put together from
+//! aws-lc-rs' secp384r1 and ML-KEM-1024 as rustls exposes them:
+//! `hybrid-client` (a key share, then the secret of a server's share) and
+//! `hybrid-server` (the server's share and secret from a client's). And
+//! ML-KEM-1024 alone: `mlkem1024` (key generation, encapsulation and
+//! decapsulation).
 //!
 //!   bench-p384 server <giong|ring|aws-lc-rs> <n>
 //!
@@ -365,6 +373,8 @@ fn secret(op: &str, who: &str, count: bool, n: usize) {
     let ours = pq::p384::secret::SecretKey::from_bytes(&seed).unwrap();
     let message = [7u8; 64];
     let aws_rng = aws_lc_rs::rand::SystemRandom::new();
+    let aws_agree_key =
+        aws_lc_rs::agreement::PrivateKey::generate(&aws_lc_rs::agreement::ECDH_P384).unwrap();
     let mut once: Box<dyn FnMut()> = match (op, who) {
         ("sign", "giong") => Box::new(|| {
             let digest = ring::digest::digest(&ring::digest::SHA384, black_box(&message));
@@ -416,7 +426,57 @@ fn secret(op: &str, who: &str, count: bool, n: usize) {
             )
             .unwrap();
         }),
-        _ => panic!("sign or ecdh; giong, ring or aws-lc-rs"),
+        ("keygen", "aws-lc-rs") => Box::new(|| {
+            use aws_lc_rs::agreement::*;
+            let key = PrivateKey::generate(&ECDH_P384).unwrap();
+            black_box(key.compute_public_key().unwrap());
+        }),
+        ("agree", "aws-lc-rs") => Box::new(|| {
+            use aws_lc_rs::agreement::*;
+            agree(
+                &aws_agree_key,
+                UnparsedPublicKey::new(&ECDH_P384, black_box(&peer)),
+                (),
+                |s| Ok(black_box(s.len())),
+            )
+            .unwrap();
+        }),
+        ("ecdh-server", "giong") => Box::new(|| {
+            let mut bytes = [0u8; 48];
+            ring::rand::SecureRandom::fill(&rng, &mut bytes).unwrap();
+            let key = pq::p384::secret::SecretKey::from_bytes(&bytes).unwrap();
+            black_box(key.public_key_and_agree(black_box(&peer)).unwrap());
+        }),
+        ("hybrid-client", "giong") => {
+            let group: &dyn SupportedKxGroup = &pq::SECP384R1MLKEM1024;
+            hybrid_client(group)
+        }
+        ("hybrid-client", "aws-lc-rs") => hybrid_client(&aws_hybrid::AwsSecp384r1MlKem1024),
+        ("hybrid-server", "giong") => {
+            let group: &dyn SupportedKxGroup = &pq::SECP384R1MLKEM1024;
+            hybrid_server(group)
+        }
+        ("hybrid-server", "aws-lc-rs") => hybrid_server(&aws_hybrid::AwsSecp384r1MlKem1024),
+        ("mlkem1024", "giong") => Box::new(|| {
+            let mut seed = [0u8; 64];
+            ring::rand::SecureRandom::fill(&rng, &mut seed).unwrap();
+            let mut m = [0u8; 32];
+            ring::rand::SecureRandom::fill(&rng, &mut m).unwrap();
+            let key = pq::mlkem::DecapsKey1024::generate(seed);
+            let (c, k) = pq::mlkem::encapsulate1024(black_box(key.encaps_key()), m).unwrap();
+            assert_eq!(key.decapsulate(black_box(&c)), k);
+        }),
+        ("mlkem1024", "aws-lc-rs") => Box::new(|| {
+            use aws_lc_rs::kem::*;
+            let key = DecapsulationKey::generate(&ML_KEM_1024).unwrap();
+            let public = key.encapsulation_key().unwrap();
+            let bytes = public.key_bytes().unwrap();
+            let peer = EncapsulationKey::new(&ML_KEM_1024, black_box(bytes.as_ref())).unwrap();
+            let (c, k) = peer.encapsulate().unwrap();
+            let k2 = key.decapsulate(black_box(c.as_ref()).into()).unwrap();
+            assert_eq!(k.as_ref(), k2.as_ref());
+        }),
+        _ => panic!("see the usage at the top of main.rs"),
     };
     once();
     if count {
@@ -440,4 +500,98 @@ fn secret(op: &str, who: &str, count: bool, n: usize) {
         ns[ns.len() / 2] as f64 / 1000.0,
         ns[0] as f64 / 1000.0
     );
+}
+
+use rustls::crypto::SupportedKxGroup;
+
+/// A client's side of a hybrid exchange: a key share, then the secret of
+/// a server's share (made once, for another key pair: the work is the
+/// same, ML-KEM answering a ciphertext that is not for it with a secret
+/// all the same).
+fn hybrid_client(group: &'static dyn SupportedKxGroup) -> Box<dyn FnMut()> {
+    let other = group.start().unwrap();
+    let server = group.start_and_complete(other.pub_key()).unwrap().pub_key;
+    Box::new(move || {
+        let client = group.start().unwrap();
+        black_box(client.pub_key());
+        black_box(client.complete(black_box(&server)).unwrap());
+    })
+}
+
+/// A server's side: its share and the secret, from a client's share.
+fn hybrid_server(group: &'static dyn SupportedKxGroup) -> Box<dyn FnMut()> {
+    let client = group.start().unwrap().pub_key().to_vec();
+    Box::new(move || {
+        black_box(group.start_and_complete(black_box(&client)).unwrap());
+    })
+}
+
+/// SecP384r1MLKEM1024 from aws-lc-rs' secp384r1 and ML-KEM-1024 groups,
+/// laid out as draft-ietf-tls-ecdhe-mlkem says (the same as giong-tls'
+/// referee in src/pq_referee.rs).
+mod aws_hybrid {
+    use rustls::crypto::aws_lc_rs::kx_group::{MLKEM1024, SECP384R1};
+    use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
+    use rustls::{Error, NamedGroup};
+
+    const POINT: usize = 97;
+
+    #[derive(Debug)]
+    pub struct AwsSecp384r1MlKem1024;
+
+    fn joined(ecdh: &SharedSecret, mlkem: &SharedSecret) -> SharedSecret {
+        let mut both = ecdh.secret_bytes().to_vec();
+        both.extend_from_slice(mlkem.secret_bytes());
+        SharedSecret::from(both)
+    }
+
+    impl SupportedKxGroup for AwsSecp384r1MlKem1024 {
+        fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+            let ecdh = SECP384R1.start()?;
+            let mlkem = MLKEM1024.start()?;
+            let mut share = ecdh.pub_key().to_vec();
+            share.extend_from_slice(mlkem.pub_key());
+            Ok(Box::new(Active { ecdh, mlkem, share }))
+        }
+
+        fn start_and_complete(&self, peer: &[u8]) -> Result<CompletedKeyExchange, Error> {
+            let (point, encaps_key) = peer.split_at(POINT);
+            let ecdh = SECP384R1.start_and_complete(point)?;
+            let mlkem = MLKEM1024.start_and_complete(encaps_key)?;
+            let mut pub_key = ecdh.pub_key.clone();
+            pub_key.extend_from_slice(&mlkem.pub_key);
+            Ok(CompletedKeyExchange {
+                group: self.name(),
+                pub_key,
+                secret: joined(&ecdh.secret, &mlkem.secret),
+            })
+        }
+
+        fn name(&self) -> NamedGroup {
+            NamedGroup::Unknown(0x11ed)
+        }
+    }
+
+    struct Active {
+        ecdh: Box<dyn ActiveKeyExchange>,
+        mlkem: Box<dyn ActiveKeyExchange>,
+        share: Vec<u8>,
+    }
+
+    impl ActiveKeyExchange for Active {
+        fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+            let (point, ciphertext) = peer.split_at(POINT);
+            let ecdh = self.ecdh.complete(point)?;
+            let mlkem = self.mlkem.complete(ciphertext)?;
+            Ok(joined(&ecdh, &mlkem))
+        }
+
+        fn pub_key(&self) -> &[u8] {
+            &self.share
+        }
+
+        fn group(&self) -> NamedGroup {
+            NamedGroup::Unknown(0x11ed)
+        }
+    }
 }

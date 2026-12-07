@@ -154,7 +154,7 @@ mod tests {
     use super::valgrind;
     use crate::pq::mldsa::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
     use crate::pq::mldsa_sign::{generate, SigningKey};
-    use crate::pq::mlkem::{self, DecapsKey};
+    use crate::pq::mlkem::{self, DecapsKey, DecapsKey1024};
     use crate::pq::p384::secret::SecretKey;
     use crate::pq::sha3;
     use crate::pq::x25519;
@@ -229,6 +229,12 @@ mod tests {
             // The encapsulation key is what the peer is sent.
             valgrind::public(key.encaps_key());
             assert_eq!(key.encaps_key().len(), mlkem::ENCAPS_KEY);
+            // And ML-KEM-1024, of SecP384r1MLKEM1024.
+            let seed = self::seed(4);
+            valgrind::secret(&seed);
+            let key = DecapsKey1024::generate(seed);
+            valgrind::public(key.encaps_key());
+            assert_eq!(key.encaps_key().len(), mlkem::ENCAPS_KEY_1024);
         });
         assert_eq!(found.unwrap_or(0), 0, "see the reports above");
     }
@@ -236,6 +242,7 @@ mod tests {
     #[test]
     fn encapsulation_decides_nothing_on_its_randomness() {
         let key = DecapsKey::generate(seed(2));
+        let key1024 = DecapsKey1024::generate(seed(5));
         let found = reports(|| {
             let m = std::hint::black_box([0xa5u8; 32]);
             valgrind::secret(&m);
@@ -243,6 +250,12 @@ mod tests {
             valgrind::public(&c);
             valgrind::public(&k);
             assert_eq!(key.decapsulate(&c), k);
+            let m = std::hint::black_box([0x5au8; 32]);
+            valgrind::secret(&m);
+            let (c, k) = mlkem::encapsulate1024(key1024.encaps_key(), m).expect("a key of ours");
+            valgrind::public(&c);
+            valgrind::public(&k);
+            assert_eq!(key1024.decapsulate(&c), k);
         });
         assert_eq!(found.unwrap_or(0), 0, "see the reports above");
     }
@@ -261,6 +274,22 @@ mod tests {
                 let shared = key.decapsulate(&ciphertext);
                 // The caller gets the secret; whether it is the agreed one
                 // or the rejection's must not show in the time taken.
+                valgrind::public(&shared);
+                assert_eq!(shared == k, accepted);
+            }
+        });
+        assert_eq!(found.unwrap_or(0), 0, "see the reports above");
+
+        let mut key = DecapsKey1024::generate(seed(6));
+        let (c, k) = mlkem::encapsulate1024(key.encaps_key(), [9; 32]).expect("a key of ours");
+        let mut changed = c;
+        changed[17] ^= 1;
+        let mut tail = c;
+        tail[mlkem::CIPHERTEXT_1024 - 1] ^= 0x80;
+        let found = reports(|| {
+            key.mark_secret_for_tests();
+            for (ciphertext, accepted) in [(c, true), (changed, false), (tail, false)] {
+                let shared = key.decapsulate(&ciphertext);
                 valgrind::public(&shared);
                 assert_eq!(shared == k, accepted);
             }

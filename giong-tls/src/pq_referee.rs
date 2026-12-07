@@ -1,4 +1,5 @@
-//! This crate's ML-KEM-768 ([`crate::pq::mlkem`]) against its referees:
+//! This crate's ML-KEM-768 and ML-KEM-1024 ([`crate::pq::mlkem`]) against
+//! its referees:
 //! the test vectors of NIST's ACVP server, the accumulated vectors other
 //! implementations publish, and handshakes with aws-lc-rs. (A third, the
 //! formally verified ML-KEM-768 of libcrux, is compared byte for byte by
@@ -8,7 +9,7 @@
 //! Kept out of `src/pq`, whose files giong-quic copies: the copy is
 //! checked to be identical there, so these tests stand for both.
 
-use crate::pq::mlkem::{self, DecapsKey, CIPHERTEXT};
+use crate::pq::mlkem::{self, DecapsKey, Key, CIPHERTEXT};
 use crate::pq::sha3::{sha3_256, shake128};
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -34,7 +35,32 @@ fn the_acvp_vectors_of_nist_pass() {
 }
 
 fn acvp_vectors() {
-    let vectors = include_str!("../tests/data/mlkem768-acvp.txt");
+    acvp_vectors_of::<3, { mlkem::ENCAPS_KEY }, CIPHERTEXT>(
+        include_str!("../tests/data/mlkem768-acvp.txt"),
+        mlkem::encapsulate,
+    );
+}
+
+/// The same for ML-KEM-1024, the half of SecP384r1MLKEM1024.
+#[test]
+fn the_acvp_vectors_of_nist_pass_for_ml_kem_1024() {
+    let run = || {
+        acvp_vectors_of::<4, { mlkem::ENCAPS_KEY_1024 }, { mlkem::CIPHERTEXT_1024 }>(
+            include_str!("../tests/data/mlkem1024-acvp.txt"),
+            mlkem::encapsulate1024,
+        )
+    };
+    run();
+    crate::pq::portable(run);
+}
+
+type Encapsulate<const CT: usize> = fn(&[u8], [u8; 32]) -> Option<([u8; CT], [u8; 32])>;
+
+fn acvp_vectors_of<const K: usize, const EK: usize, const CT: usize>(
+    vectors: &str,
+    encapsulate: Encapsulate<CT>,
+) {
+    type DecapsKey<const K: usize, const EK: usize, const CT: usize> = Key<K, EK, CT>;
     let mut seen = [0; 4];
     for line in vectors.lines().filter(|l| !l.starts_with('#')) {
         let fields: Vec<&str> = line.split(' ').collect();
@@ -44,7 +70,7 @@ fn acvp_vectors() {
                 let mut seed = [0u8; 64];
                 seed[..32].copy_from_slice(&unhex(fields[2]));
                 seed[32..].copy_from_slice(&unhex(fields[3]));
-                let key = DecapsKey::generate(seed);
+                let key = DecapsKey::<K, EK, CT>::generate(seed);
                 assert_eq!(
                     sha3_256(&[key.encaps_key()]),
                     array(fields[4]),
@@ -53,23 +79,23 @@ fn acvp_vectors() {
                 let bytes = key.to_bytes();
                 assert_eq!(sha3_256(&[&bytes]), array(fields[5]), "dk of {case}");
                 // The key read back from its bytes is the same key.
-                assert_eq!(DecapsKey::from_bytes(&bytes).to_bytes(), bytes);
+                assert_eq!(DecapsKey::<K, EK, CT>::from_bytes(&bytes).to_bytes(), bytes);
                 seen[0] += 1;
             }
             "encap" => {
-                let (c, k) = mlkem::encapsulate(&unhex(fields[2]), array(fields[3])).unwrap();
+                let (c, k) = encapsulate(&unhex(fields[2]), array(fields[3])).unwrap();
                 assert_eq!(sha3_256(&[&c]), array(fields[4]), "c of {case}");
                 assert_eq!(k, array(fields[5]), "k of {case}");
                 seen[1] += 1;
             }
             "decap" => {
-                let key = DecapsKey::from_bytes(&unhex(fields[2]));
+                let key = DecapsKey::<K, EK, CT>::from_bytes(&unhex(fields[2]));
                 let k = key.decapsulate(&array(fields[3]));
                 assert_eq!(k, array(fields[4]), "k of {case}");
                 seen[2] += 1;
             }
             "ekcheck" => {
-                let taken = mlkem::encapsulate(&unhex(fields[2]), [0; 32]).is_some();
+                let taken = encapsulate(&unhex(fields[2]), [0; 32]).is_some();
                 assert_eq!(taken, fields[3] == "1", "key of {case}");
                 seen[3] += 1;
             }
@@ -431,5 +457,142 @@ mod handshakes {
         );
         assert_eq!(outcome.group, NamedGroup::X25519MLKEM768);
         assert_eq!(outcome.client_flights, 2);
+    }
+
+    /// SecP384r1MLKEM1024 put together from aws-lc-rs' own parts, as
+    /// rustls exposes them (its secp384r1 and ML-KEM-1024 groups) and laid
+    /// out as draft-ietf-tls-ecdhe-mlkem says: the curve's share first,
+    /// then ML-KEM's, and the ECDH secret before the ML-KEM secret. rustls
+    /// has no such group of its own, so this is the referee.
+    #[cfg(feature = "post-quantum")]
+    mod aws_hybrid {
+        use rustls::crypto::aws_lc_rs::kx_group::{MLKEM1024, SECP384R1};
+        use rustls::crypto::{
+            ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup,
+        };
+        use rustls::{Error, NamedGroup, ProtocolVersion};
+
+        const POINT: usize = 97;
+
+        #[derive(Debug)]
+        pub(super) struct AwsSecp384r1MlKem1024;
+
+        fn joined(ecdh: &SharedSecret, mlkem: &SharedSecret) -> SharedSecret {
+            let mut both = ecdh.secret_bytes().to_vec();
+            both.extend_from_slice(mlkem.secret_bytes());
+            SharedSecret::from(both)
+        }
+
+        impl SupportedKxGroup for AwsSecp384r1MlKem1024 {
+            fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+                let ecdh = SECP384R1.start()?;
+                let mlkem = MLKEM1024.start()?;
+                let mut share = ecdh.pub_key().to_vec();
+                share.extend_from_slice(mlkem.pub_key());
+                Ok(Box::new(Active { ecdh, mlkem, share }))
+            }
+
+            fn start_and_complete(&self, peer: &[u8]) -> Result<CompletedKeyExchange, Error> {
+                assert!(peer.len() > POINT);
+                let (point, encaps_key) = peer.split_at(POINT);
+                let ecdh = SECP384R1.start_and_complete(point)?;
+                let mlkem = MLKEM1024.start_and_complete(encaps_key)?;
+                let mut pub_key = ecdh.pub_key.clone();
+                pub_key.extend_from_slice(&mlkem.pub_key);
+                Ok(CompletedKeyExchange {
+                    group: self.name(),
+                    pub_key,
+                    secret: joined(&ecdh.secret, &mlkem.secret),
+                })
+            }
+
+            fn name(&self) -> NamedGroup {
+                NamedGroup::Unknown(0x11ed)
+            }
+
+            fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+                version == ProtocolVersion::TLSv1_3
+            }
+        }
+
+        struct Active {
+            ecdh: Box<dyn ActiveKeyExchange>,
+            mlkem: Box<dyn ActiveKeyExchange>,
+            share: Vec<u8>,
+        }
+
+        impl ActiveKeyExchange for Active {
+            fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+                assert!(peer.len() > POINT);
+                let (point, ciphertext) = peer.split_at(POINT);
+                let ecdh = self.ecdh.complete(point)?;
+                let mlkem = self.mlkem.complete(ciphertext)?;
+                Ok(joined(&ecdh, &mlkem))
+            }
+
+            fn pub_key(&self) -> &[u8] {
+                &self.share
+            }
+
+            fn group(&self) -> NamedGroup {
+                NamedGroup::Unknown(0x11ed)
+            }
+        }
+    }
+
+    /// This crate's SecP384r1MLKEM1024 and the one put together from
+    /// aws-lc-rs' P-384 and ML-KEM-1024 complete each other's handshakes,
+    /// both ways, in one round trip; and both shares have the sizes of
+    /// the draft (1,665 bytes each way).
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn our_p384_hybrid_and_aws_lc_rs_parts_complete_each_others_handshakes() {
+        static AWS: aws_hybrid::AwsSecp384r1MlKem1024 = aws_hybrid::AwsSecp384r1MlKem1024;
+        let pki = pki();
+        let aws = || {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = vec![&AWS];
+            provider
+        };
+        let ours = || {
+            let mut provider = ring_alone();
+            provider.kx_groups = vec![&crate::pq::SECP384R1MLKEM1024];
+            provider
+        };
+        for _ in 0..20 {
+            let outcome = handshake(&other_client(&pki, ours()), &other_server(&pki, aws()));
+            assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+            assert_eq!(outcome.client_flights, 2);
+            assert!(outcome.hello > 1665, "{}", outcome.hello);
+            let outcome = handshake(&other_client(&pki, aws()), &other_server(&pki, ours()));
+            assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+            assert_eq!(outcome.client_flights, 2);
+        }
+    }
+
+    /// A server giong-tls builds takes SecP384r1MLKEM1024 from a client
+    /// that sends it, in one round trip; a client giong-tls builds still
+    /// sends X25519MLKEM768 first, and names the larger group only in its
+    /// list of groups.
+    #[cfg(not(feature = "post-quantum"))]
+    #[test]
+    fn a_client_that_asks_for_p384_with_ml_kem_1024_gets_it() {
+        let pki = pki();
+        let mut provider = ring_alone();
+        provider.kx_groups = vec![
+            &crate::pq::SECP384R1MLKEM1024,
+            rustls::crypto::ring::kx_group::X25519,
+        ];
+        let outcome = handshake(&other_client(&pki, provider), &giong_server(&pki));
+        assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+        assert_eq!(outcome.client_flights, 2);
+        // And the other way: a server that has only this group asks a
+        // giong client for its share once (HelloRetryRequest), then
+        // settles on it.
+        let mut provider = ring_alone();
+        provider.kx_groups = vec![&crate::pq::SECP384R1MLKEM1024];
+        let outcome = handshake(&giong_client(&pki), &other_server(&pki, provider));
+        assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+        assert_eq!(outcome.client_flights, 3);
     }
 }

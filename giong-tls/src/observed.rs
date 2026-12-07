@@ -63,7 +63,7 @@ fn is_post_quantum(group: NamedGroup) -> bool {
             | NamedGroup::MLKEM512
             | NamedGroup::MLKEM768
             | NamedGroup::MLKEM1024
-    )
+    ) || group == crate::pq::SECP384R1_MLKEM1024
 }
 
 /// Counts a completed handshake on this worker by the group it agreed on

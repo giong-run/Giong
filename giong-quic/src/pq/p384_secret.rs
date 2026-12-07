@@ -8,7 +8,7 @@
 //! y = Y/Z), which give the right sum for every pair of points, the point
 //! at infinity (0 : 1 : 0) and doublings included: no case to test for.
 //! ECDH's doublings are Jacobian ones, which need no case either on this
-//! curve ([`double_jacobian`]).
+//! curve ([`double`]).
 //! Scalars are recoded into signed digits of 5 bits (Booth), and tables
 //! are read whole, every entry, keeping the one wanted by a mask.
 //!
@@ -33,6 +33,7 @@ pub(crate) struct Projective {
     z: Limbs,
 }
 
+#[cfg(test)]
 const IDENTITY: Projective = Projective {
     x: [0; 6],
     y: ONE,
@@ -68,10 +69,8 @@ fn b_mont() -> Limbs {
     *B_MONT.get_or_init(|| to_mont(&B, &P))
 }
 
-/// p + q, any two points (algorithm 4).
-// Inlined where it pays (release); a debug build would need megabytes
-// of stack for the inlined copies.
-#[cfg_attr(not(debug_assertions), inline(always))]
+/// p + q, any two points (algorithm 4): the tests' reference.
+#[cfg(test)]
 fn add_complete<F: Field>(p: &Projective, q: &Projective, b: &Limbs) -> Projective {
     let m = &P.m;
     let t0 = F::mul(&p.x, &q.x);
@@ -147,39 +146,9 @@ fn add_mixed<F: Field>(p: &Projective, q: &Affine, b: &Limbs) -> Projective {
     }
 }
 
-/// a^e with Montgomery products `mul` and 4-bit windows of the public
-/// exponent `e`; `one` is 1 in the same form as `a`.
-#[inline(always)]
-fn pow_public(a: &Limbs, e: &Limbs, one: &Limbs, mul: impl Fn(&Limbs, &Limbs) -> Limbs) -> Limbs {
-    let mut powers = [*one; 16];
-    for i in 1..16 {
-        powers[i] = mul(&powers[i - 1], a);
-    }
-    let mut r = *one;
-    for i in (0..96).rev() {
-        for _ in 0..4 {
-            r = mul(&r, &r);
-        }
-        // The exponent is public: indexing by it reveals nothing.
-        let nibble = (e[i / 16] >> (i % 16 * 4)) & 15;
-        r = mul(&r, &powers[nibble as usize]);
-    }
-    r
-}
-
-/// z^-1 for z in Montgomery form (zero gives zero).
-fn invert_ct<F: Field>(z: &Limbs) -> Limbs {
-    let e = wrapping_sub(&P.m, &[2, 0, 0, 0, 0, 0]);
-    pow_public(z, &e, &ONE, |a, b| F::mul(a, b))
-}
-
 /// k^-1 mod n for k in normal form (zero gives zero), in normal form.
 fn scalar_invert(k: &Limbs) -> Limbs {
-    let n = &N;
-    let one = to_mont(&[1, 0, 0, 0, 0, 0], n);
-    let e = wrapping_sub(&n.m, &[2, 0, 0, 0, 0, 0]);
-    let r = pow_public(&to_mont(k, n), &e, &one, |a, b| mont_mul(a, b, n));
-    mont_mul(&r, &[1, 0, 0, 0, 0, 0], n)
+    inverse(k, &N62)
 }
 
 /// The signed 5-bit digits of k < 2^384, least significant first, as
@@ -228,18 +197,6 @@ fn lookup_affine(table: &[Affine; 16], index: u64) -> Affine {
     out
 }
 
-#[inline(always)]
-fn lookup_projective(table: &[Projective; 16], index: u64) -> Projective {
-    let mut out = IDENTITY;
-    for (j, entry) in table.iter().enumerate() {
-        let mask = eq_mask(j as u64 + 1, index);
-        out.x = select(mask, &entry.x, &out.x);
-        out.y = select(mask, &entry.y, &out.y);
-        out.z = select(mask, &entry.z, &out.z);
-    }
-    out
-}
-
 /// y or -y, by a mask.
 #[inline(always)]
 fn negate_if(mask: u64, y: &Limbs) -> Limbs {
@@ -272,46 +229,35 @@ fn g_windows() -> &'static [[Affine; 16]] {
     })
 }
 
-/// k G for k < 2^384 in normal form.
-fn mul_base<F: Field>(k: &Limbs) -> Projective {
-    let b = b_mont();
-    let table = g_windows();
-    let mut acc = IDENTITY;
-    for (window, (negative, digit)) in table.iter().zip(booth(k)) {
-        let mut q = lookup_affine(window, digit);
-        q.y = negate_if(barrier(negative.wrapping_neg()), &q.y);
-        let sum = add_mixed::<F>(&acc, &q, &b);
-        // Digit 0 adds nothing: the sum with the zeros is thrown away.
-        let keep = eq_mask(digit, 0);
-        acc = Projective {
-            x: select(keep, &acc.x, &sum.x),
-            y: select(keep, &acc.y, &sum.y),
-            z: select(keep, &acc.z, &sum.z),
-        };
-    }
-    acc
-}
+/// Infinity in Jacobian coordinates that double to themselves.
+const JACOBIAN_INFINITY: Jacobian = Jacobian {
+    x: ONE,
+    y: ONE,
+    z: [0; 6],
+};
 
-/// 2p in Jacobian coordinates ("dbl-2001-b"), without a branch. It
-/// needs no special case on this curve: Z = 0 stays 0 (infinity doubles
-/// to infinity), and no point has order 2 (the group's order is prime).
+/// p + q for q affine, in Jacobian coordinates ("madd-2007-bl" without
+/// the doubled terms: 8 products and 3 squares), without a branch. Right
+/// when p is not infinity and p != ±q; [`add_selected`] takes care of the
+/// rest.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn double_jacobian<F: Field>(p: &Jacobian) -> Jacobian {
+fn add_affine_ct<F: Field>(p: &Jacobian, q: &Affine) -> Jacobian {
     let m = &P.m;
-    let delta = F::sqr(&p.z);
-    let gamma = F::sqr(&p.y);
-    let beta = F::mul(&p.x, &gamma);
-    let t = F::mul(&sub(&p.x, &delta, m), &add(&p.x, &delta, m));
-    let alpha = add(&add(&t, &t, m), &t, m);
-    let beta2 = add(&beta, &beta, m);
-    let beta4 = add(&beta2, &beta2, m);
-    let beta8 = add(&beta4, &beta4, m);
-    let x3 = sub(&F::sqr(&alpha), &beta8, m);
-    let z3 = sub(&sub(&F::sqr(&add(&p.y, &p.z, m)), &gamma, m), &delta, m);
-    let g2 = F::sqr(&gamma);
-    let g4 = add(&g2, &g2, m);
-    let g8 = add(&g4, &g4, m);
-    let y3 = sub(&F::mul(&alpha, &sub(&beta4, &x3, m)), &add(&g8, &g8, m), m);
+    // Independent products next to each other.
+    let z1z1 = F::sqr(&p.z);
+    let yz = F::mul(&q.y, &p.z);
+    let u2 = F::mul(&q.x, &z1z1);
+    let s2 = F::mul(&yz, &z1z1);
+    let h = sub(&u2, &p.x, m);
+    let r = sub(&s2, &p.y, m);
+    let hh = F::sqr(&h);
+    let rr = F::sqr(&r);
+    let z3 = F::mul(&p.z, &h);
+    let hhh = F::mul(&h, &hh);
+    let v = F::mul(&p.x, &hh);
+    let yhhh = F::mul(&p.y, &hhh);
+    let x3 = sub(&sub(&rr, &hhh, m), &add(&v, &v, m), m);
+    let y3 = sub(&F::mul(&r, &sub(&v, &x3, m)), &yhhh, m);
     Jacobian {
         x: x3,
         y: y3,
@@ -319,71 +265,164 @@ fn double_jacobian<F: Field>(p: &Jacobian) -> Jacobian {
     }
 }
 
-/// k q for k < 2^384 in normal form and q affine, in Montgomery form.
+/// acc + q for an entry q read from a table by `digit` (zeros for digit
+/// 0), by masks: q where acc is infinity, acc where the digit is 0, the
+/// sum of [`add_affine_ct`] otherwise. The caller makes sure acc != ±q.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn add_selected<F: Field>(acc: &Jacobian, q: &Affine, digit: u64) -> Jacobian {
+    let sum = add_affine_ct::<F>(acc, q);
+    let first = zero_mask(&acc.z);
+    let none = eq_mask(digit, 0);
+    Jacobian {
+        x: select(none, &acc.x, &select(first, &q.x, &sum.x)),
+        y: select(none, &acc.y, &select(first, &q.y, &sum.y)),
+        z: select(none, &acc.z, &select(first, &ONE, &sum.z)),
+    }
+}
+
+/// k G for 0 < k < n in normal form, in Jacobian coordinates.
 ///
-/// The doublings are Jacobian (8 products, against 11 for the complete
-/// formula); each addition goes through projective coordinates and the
-/// complete formula, so that no sum needs a case of its own:
-/// (X, Y, Z) Jacobian is (X Z, Y, Z^3) projective, and (X, Y, Z)
-/// projective is (X Z, Y Z^2, Z) Jacobian.
-fn mul_point<F: Field>(k: &Limbs, q: &Affine) -> Projective {
-    let b = b_mont();
-    let q1 = Projective {
+/// The windows are added from the lowest: before window i the sum is
+/// V G with |V| < 0.52 * 32^i, and the entry is d 32^i G with 1 <= |d|
+/// <= 16, so V = ±d 32^i (mod n) would need |V ∓ d 32^i| to be 0 or n.
+/// It is never 0, and below n for every window but the top one, where it
+/// is n only for k = 0 or k >= n. So no sum is a doubling or infinity, and
+/// the cheap formula serves; infinity (the start) and digit 0 are taken
+/// care of by masks.
+fn mul_base<F: Field>(k: &Limbs) -> Jacobian {
+    let table = g_windows();
+    let mut acc = JACOBIAN_INFINITY;
+    for (window, (negative, digit)) in table.iter().zip(booth(k)) {
+        let mut q = lookup_affine(window, digit);
+        q.y = negate_if(barrier(negative.wrapping_neg()), &q.y);
+        acc = add_selected::<F>(&acc, &q, digit);
+    }
+    acc
+}
+
+/// q, 2q, ..., 16q, affine and in Montgomery form, for a point q of the
+/// curve, with one inversion for all sixteen; q is public, so that
+/// inversion may take variable time.
+fn multiples<F: Field>(q: &Affine) -> [Affine; 16] {
+    let mut table = [Jacobian {
         x: q.x,
         y: q.y,
         z: ONE,
-    };
-    let mut table = [q1; 16];
+    }; 16];
     for j in 1..16 {
-        table[j] = add_complete::<F>(&table[j - 1], &q1, &b);
+        // Even multiples by doubling (cheaper), odd ones by adding q; no
+        // sum is a doubling or infinity (jq != ±q for 2 <= j <= 15).
+        table[j] = if j % 2 == 1 {
+            double::<F>(&table[j / 2])
+        } else {
+            add_affine_ct::<F>(&table[j - 1], q)
+        };
     }
+    // jq is not infinity for 1 <= j <= 16: the group's order is prime and
+    // far above 16.
+    to_affine::<F, 16>(&table).expect("no multiple is infinity")
+}
+
+/// k q for 0 < k < n in normal form and q a point of the curve (affine,
+/// in Montgomery form), in projective coordinates.
+///
+/// Five doublings (Jacobian, [`double`]) per window of k's
+/// signed digits, from the top, and an entry of a table of q's first 16
+/// multiples added after each, affine: 8 products and 3 squares. Before
+/// window i is added the sum is W q with W a multiple of 32 and, for
+/// every window but the last, |W| < n / 32 + 17; the entry is d q with
+/// |d| <= 16. So W = ±d (mod n) only if W = d = 0, which the masks of
+/// [`add_selected`] take care of. The last window can meet W = ±d
+/// (k = n - 2d..n - 1 and the like): it is added in projective
+/// coordinates with the complete formula, right for every pair.
+fn mul_point<F: Field>(k: &Limbs, q: &Affine) -> Projective {
+    let table = multiples::<F>(q);
     let digits = booth(k);
-    // Infinity, in Jacobian coordinates that double to themselves.
-    let mut acc = Jacobian {
-        x: ONE,
-        y: ONE,
-        z: [0; 6],
-    };
+    let mut acc = JACOBIAN_INFINITY;
     for (i, (negative, digit)) in digits.iter().enumerate().rev() {
         if i != WINDOWS - 1 {
             for _ in 0..5 {
-                acc = double_jacobian::<F>(&acc);
+                acc = double::<F>(&acc);
             }
         }
-        let mut t = lookup_projective(&table, *digit);
+        let mut t = lookup_affine(&table, *digit);
         t.y = negate_if(barrier(negative.wrapping_neg()), &t.y);
+        if i != 0 {
+            acc = add_selected::<F>(&acc, &t, *digit);
+            continue;
+        }
+        // (X, Y, Z) Jacobian is (X Z, Y, Z^3) projective; infinity is
+        // (0 : 1 : 0).
         let z2 = F::sqr(&acc.z);
+        let first = zero_mask(&acc.z);
         let projective = Projective {
             x: F::mul(&acc.x, &acc.z),
-            y: acc.y,
+            y: select(first, &ONE, &acc.y),
             z: F::mul(&z2, &acc.z),
         };
-        let sum = add_complete::<F>(&projective, &t, &b);
-        let z2 = F::sqr(&sum.z);
-        // Infinity comes back as (0, 0, 0): keep it as (1, 1, 0).
-        let infinity = zero_mask(&sum.z);
-        acc = Jacobian {
-            x: select(infinity, &ONE, &F::mul(&sum.x, &sum.z)),
-            y: select(infinity, &ONE, &F::mul(&sum.y, &z2)),
-            z: sum.z,
+        let sum = add_mixed::<F>(&projective, &t, &b_mont());
+        let none = eq_mask(*digit, 0);
+        return Projective {
+            x: select(none, &projective.x, &sum.x),
+            y: select(none, &projective.y, &sum.y),
+            z: select(none, &projective.z, &sum.z),
         };
     }
-    let z2 = F::sqr(&acc.z);
-    Projective {
-        x: F::mul(&acc.x, &acc.z),
-        y: acc.y,
-        z: F::mul(&z2, &acc.z),
-    }
+    unreachable!("the last window returns")
+}
+
+/// The affine x and y of p, in normal form, with `zi` the inverse of its
+/// z.
+fn projective_normal<F: Field>(p: &Projective, zi: &Limbs) -> (Limbs, Limbs) {
+    let one = [1, 0, 0, 0, 0, 0];
+    (
+        F::mul(&F::mul(&p.x, zi), &one),
+        F::mul(&F::mul(&p.y, zi), &one),
+    )
+}
+
+/// The affine x and y of p, in normal form, with `zi` the inverse of its
+/// z.
+fn jacobian_normal<F: Field>(p: &Jacobian, zi: &Limbs) -> (Limbs, Limbs) {
+    let one = [1, 0, 0, 0, 0, 0];
+    let zi2 = F::sqr(zi);
+    (
+        F::mul(&F::mul(&p.x, &zi2), &one),
+        F::mul(&F::mul(&F::mul(&p.y, &zi2), zi), &one),
+    )
 }
 
 /// The affine x and y of p, in normal form; zeros for infinity.
 fn to_normal<F: Field>(p: &Projective) -> (Limbs, Limbs) {
-    let zi = invert_ct::<F>(&p.z);
-    let one = [1, 0, 0, 0, 0, 0];
+    projective_normal::<F>(p, &invert::<F>(&p.z))
+}
+
+/// The affine x and y of p, in normal form; zeros for infinity.
+fn jacobian_to_normal<F: Field>(p: &Jacobian) -> (Limbs, Limbs) {
+    jacobian_normal::<F>(p, &invert::<F>(&p.z))
+}
+
+/// d G and d q at once, in normal form, with one inversion for both
+/// (Montgomery's trick): a server's side of ECDH.
+fn public_and_shared<F: Field>(d: &Limbs, q: &Affine) -> ((Limbs, Limbs), Limbs) {
+    let public = mul_base::<F>(d);
+    let shared = mul_point::<F>(d, q);
+    let both = invert::<F>(&F::mul(&public.z, &shared.z));
+    let public_zi = F::mul(&both, &shared.z);
+    let shared_zi = F::mul(&both, &public.z);
     (
-        F::mul(&F::mul(&p.x, &zi), &one),
-        F::mul(&F::mul(&p.y, &zi), &one),
+        jacobian_normal::<F>(&public, &public_zi),
+        projective_normal::<F>(&shared, &shared_zi).0,
     )
+}
+
+/// 0x04 || x || y.
+fn encode_point(x: &Limbs, y: &Limbs) -> [u8; 97] {
+    let mut out = [0; 97];
+    out[0] = 4;
+    out[1..49].copy_from_slice(&to_be(x));
+    out[49..].copy_from_slice(&to_be(y));
+    out
 }
 
 /// The big-endian bytes of a, 48 of them.
@@ -422,20 +461,30 @@ impl SecretKey {
 
     /// The public key, 0x04 || x || y.
     pub(crate) fn public_key(&self) -> [u8; 97] {
-        let p = dispatch(|f| match f {
-            Code::Adx => mul_base::<AdxOr>(&self.d),
-            Code::Portable => mul_base::<Portable>(&self.d),
-        });
         let (x, y) = dispatch(|f| match f {
-            Code::Adx => to_normal::<AdxOr>(&p),
-            Code::Portable => to_normal::<Portable>(&p),
+            Code::Adx => jacobian_to_normal::<AdxOr>(&mul_base::<AdxOr>(&self.d)),
+            Code::Portable => jacobian_to_normal::<Portable>(&mul_base::<Portable>(&self.d)),
         });
-        let mut out = [0; 97];
-        out[0] = 4;
-        out[1..49].copy_from_slice(&to_be(&x));
-        out[49..].copy_from_slice(&to_be(&y));
+        let out = encode_point(&x, &y);
         ct::public(&out);
         out
+    }
+
+    /// [`public_key`](Self::public_key) and [`agree`](Self::agree) at
+    /// once, with one inversion for both: a server's side of ECDH.
+    pub(crate) fn public_key_and_agree(&self, peer: &[u8]) -> Option<([u8; 97], [u8; 48])> {
+        let (x, y) = parse_point(peer)?;
+        let q = Affine {
+            x: to_mont(&x, &P),
+            y: to_mont(&y, &P),
+        };
+        let ((x, y), shared) = dispatch(|f| match f {
+            Code::Adx => public_and_shared::<AdxOr>(&self.d, &q),
+            Code::Portable => public_and_shared::<Portable>(&self.d, &q),
+        });
+        let public = encode_point(&x, &y);
+        ct::public(&public);
+        Some((public, to_be(&shared)))
     }
 
     /// The x-coordinate of d Q for the peer's uncompressed point Q: the
@@ -465,8 +514,8 @@ impl SecretKey {
         let n = &N;
         let k = self.nonce(digest, entropy);
         let r = dispatch(|f| match f {
-            Code::Adx => to_normal::<AdxOr>(&mul_base::<AdxOr>(&k)).0,
-            Code::Portable => to_normal::<Portable>(&mul_base::<Portable>(&k)).0,
+            Code::Adx => jacobian_to_normal::<AdxOr>(&mul_base::<AdxOr>(&k)).0,
+            Code::Portable => jacobian_to_normal::<Portable>(&mul_base::<Portable>(&k)).0,
         });
         // r is published; x is below p < 2n, so one subtraction reduces it.
         let r = reduce(r, 0, &n.m);
@@ -739,6 +788,12 @@ mod tests {
             wrapping_sub(&N.m, &[16, 0, 0, 0, 0, 0]),
             [u64::MAX, u64::MAX, u64::MAX, 0, 0, 0],
         ];
+        // Where the last window of k Q meets W = ±d (k near n), and the
+        // first sums of k G: every k in 1..=40 and n - 40..n - 1.
+        for j in 3..=40u64 {
+            out.push([j, 0, 0, 0, 0, 0]);
+            out.push(wrapping_sub(&N.m, &[j, 0, 0, 0, 0, 0]));
+        }
         for _ in 0..40 {
             let v = [next(), next(), next(), next(), next(), next()];
             out.push(reduce(v, 0, &N.m));
@@ -855,16 +910,20 @@ mod tests {
         };
         for k in scalars() {
             let want = jacobian_affine(&reference(&k));
-            assert_eq!(affine_of(&mul_base::<Portable>(&k)), want, "{k:x?}");
-            assert_eq!(affine_of(&mul_point::<Portable>(&k, &g_affine)), want);
+            assert_eq!(jacobian_affine(&mul_base::<Portable>(&k)), want, "{k:x?}");
+            assert_eq!(
+                affine_of(&mul_point::<Portable>(&k, &g_affine)),
+                want,
+                "{k:x?}"
+            );
             #[cfg(target_arch = "x86_64")]
             if has_adx() {
-                assert_eq!(affine_of(&mul_base::<Adx>(&k)), want);
+                assert_eq!(jacobian_affine(&mul_base::<Adx>(&k)), want);
                 assert_eq!(affine_of(&mul_point::<Adx>(&k, &g_affine)), want);
             }
         }
         // n G is infinity.
-        assert_eq!(affine_of(&mul_base::<Portable>(&N.m)), None);
+        assert_eq!(jacobian_affine(&mul_base::<Portable>(&N.m)), None);
     }
 
     #[test]
@@ -874,7 +933,7 @@ mod tests {
             assert_eq!(inv, inv_vartime(&k, &N.m));
             let km = to_mont(&reduce(k, 0, &P.m), &P);
             if !is_zero(&km) {
-                assert_eq!(Portable::mul(&invert_ct::<Portable>(&km), &km), ONE);
+                assert_eq!(Portable::mul(&invert::<Portable>(&km), &km), ONE);
             }
         }
     }
@@ -898,6 +957,12 @@ mod tests {
             let shared = a.agree(&pb).unwrap();
             assert_eq!(shared, b.agree(&pa).unwrap());
             assert_eq!(shared, crate::pq::portable(|| a.agree(&pb).unwrap()));
+            // The server's one step gives the same key and secret.
+            assert_eq!(a.public_key_and_agree(&pb), Some((pa, shared)));
+            assert_eq!(
+                crate::pq::portable(|| a.public_key_and_agree(&pb)),
+                Some((pa, shared))
+            );
 
             let message = [round; 100];
             let digest = ring::digest::digest(&ring::digest::SHA384, &message);
@@ -929,6 +994,7 @@ mod tests {
         let mut off = a.public_key();
         off[96] ^= 1;
         assert!(a.agree(&off).is_none());
+        assert!(a.public_key_and_agree(&off).is_none());
     }
 
     /// ring's ECDH agrees with ours, both ways.

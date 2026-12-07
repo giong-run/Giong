@@ -11,8 +11,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 giong-tls = { path = ".." }
 rcgen = "0.13"
-# The referee of `mlkem_reference`: a formally verified ML-KEM-768.
-libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+# The referee of `mlkem_reference`: a formally verified ML-KEM-768 and
+# ML-KEM-1024.
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768", "mlkem1024"] }
 # The referee of `mldsa_reference` and `mldsa_sign_reference`: a formally
 # verified ML-DSA.
 libcrux-ml-dsa = "0.0.12"

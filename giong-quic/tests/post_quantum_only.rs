@@ -1,6 +1,7 @@
 //! `GIONG_TLS_KX=post-quantum-only` over QUIC: configurations giong-quic
-//! builds offer and accept X25519MLKEM768 alone, and a client refused by
-//! a server without it fails with `GIONG-E2016`.
+//! builds offer and accept only the post-quantum hybrids (X25519MLKEM768
+//! first), and a client refused by a server without them fails with
+//! `GIONG-E2016`.
 //!
 //! The variable is read once per process, so this file is a test binary of
 //! its own and its one test sets it before any configuration is built.

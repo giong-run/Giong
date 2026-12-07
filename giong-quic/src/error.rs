@@ -29,7 +29,7 @@ pub(crate) enum Why {
     TimedOut,
     LocallyClosed,
     /// The peer refused the handshake with `handshake_failure` while
-    /// `GIONG_TLS_KX=post-quantum-only` offered X25519MLKEM768 alone.
+    /// `GIONG_TLS_KX=post-quantum-only` offered only post-quantum hybrids.
     NotPostQuantum,
     Other,
 }
@@ -77,14 +77,15 @@ pub(crate) fn connect_failed(why: Why, e: impl std::fmt::Display) -> io::Error {
     }
 }
 
-/// `GIONG-E2016`: the peer refused a ClientHello offering X25519MLKEM768
-/// alone with `handshake_failure`, `e`.
+/// `GIONG-E2016`: the peer refused a ClientHello offering only
+/// post-quantum hybrids with `handshake_failure`, `e`.
 fn not_post_quantum(e: impl std::fmt::Display) -> io::Error {
     raise(
         Code::TlsNotPostQuantum,
         format!(
-            "the peer refused the handshake ({e}) while {} offered X25519MLKEM768 alone: most \
-             likely it has no post-quantum key exchange",
+            "the peer refused the handshake ({e}) while {} offered only post-quantum hybrids \
+             (X25519MLKEM768, SecP384r1MLKEM1024): most likely it has no post-quantum key \
+             exchange",
             crate::pq::kx_setting()
         ),
         "upgrade the peer to a QUIC stack with X25519MLKEM768 (giong-quic, quinn with rustls' \
