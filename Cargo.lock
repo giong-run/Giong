@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "io-uring",
  "libc",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "giong-cli"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-json",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "giong-compat"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "bytes",
  "futures-io",
@@ -516,14 +516,14 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "miniz_oxide",
 ]
 
 [[package]]
 name = "giong-grpc"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-flate",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "giong-grpc-build"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "prost",
  "prost-types",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "giong-http"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "bytes",
  "futures-util",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "giong-mcp"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-http",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "giong-mysql"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-tls",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "giong-postgres"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-tls",
@@ -614,11 +614,11 @@ dependencies = [
 
 [[package]]
 name = "giong-proto"
-version = "1.6.11"
+version = "1.6.12"
 
 [[package]]
 name = "giong-quic"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "bytes",
  "giong",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "giong-redis"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-tls",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-tls",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "giong-web"
-version = "1.6.11"
+version = "1.6.12"
 dependencies = [
  "giong",
  "giong-flate",
