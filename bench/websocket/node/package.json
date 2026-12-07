@@ -1,0 +1,8 @@
+{
+  "name": "giong-websocket-bench-node",
+  "private": true,
+  "description": "Node + ws for bench/websocket-chat.sh (npm install here first)",
+  "dependencies": {
+    "ws": "8.23.1"
+  }
+}
