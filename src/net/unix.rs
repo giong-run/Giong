@@ -181,7 +181,7 @@ impl UnixListener {
         // SAFETY: we take over the descriptor that `listener` owned.
         let sock = unsafe { Socket::from_raw_fd(listener.into_raw_fd()) };
         Self {
-            inner: ListenSocket::new(sock),
+            inner: ListenSocket::maybe_shared(sock),
         }
     }
 

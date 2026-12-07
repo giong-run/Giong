@@ -38,6 +38,8 @@ mod inherit;
 #[cfg(all(unix, not(any(debug_assertions, feature = "dev"))))]
 #[path = "net/inherit_off.rs"]
 mod inherit;
+#[cfg(target_os = "linux")]
+mod ready_accept;
 mod sendq;
 mod share;
 mod splice;
@@ -360,7 +362,12 @@ pub(crate) struct ListenSocket {
     /// A socket handed down by `giong dev`: it stops accepting when told to
     /// (see `inherit`).
     #[cfg(unix)]
-    inherited: Option<Box<inherit::Accepting>>,
+    inherited: bool,
+    /// Set where accepts go by readiness on io_uring rather than through
+    /// io_uring's accept: an inherited socket, or one from `from_std` while
+    /// the prototype hook is on (see `ready_accept`).
+    #[cfg(target_os = "linux")]
+    ready: Option<Box<ready_accept::ReadyAccept>>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -376,7 +383,9 @@ impl ListenSocket {
             sock: ManuallyDrop::new(sock),
             accept: MultiSlot::new(MultiKind::Accept),
             #[cfg(unix)]
-            inherited: None,
+            inherited: false,
+            #[cfg(target_os = "linux")]
+            ready: None,
             _not_send: PhantomData,
         }
     }
@@ -385,7 +394,24 @@ impl ListenSocket {
     #[cfg(unix)]
     pub(crate) fn inherited(sock: Socket) -> Self {
         let mut listener = Self::new(sock);
-        listener.inherited = Some(Box::default());
+        listener.inherited = true;
+        #[cfg(target_os = "linux")]
+        {
+            listener.ready = Some(Box::default());
+        }
+        listener
+    }
+
+    /// A listener from `from_std`, which may be shared with other workers
+    /// or processes: accepts by readiness on io_uring while the prototype
+    /// hook is on (see `ready_accept`).
+    pub(crate) fn maybe_shared(sock: Socket) -> Self {
+        #[allow(unused_mut)]
+        let mut listener = Self::new(sock);
+        #[cfg(target_os = "linux")]
+        if ready_accept::for_shared() {
+            listener.ready = Some(Box::default());
+        }
         listener
     }
 
@@ -400,14 +426,17 @@ impl ListenSocket {
     /// The next accepted socket, not yet tied to this worker.
     pub(crate) fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<Socket>> {
         runtime::with_worker(|w| {
-            #[cfg(unix)]
-            if let Some(accepting) = &self.inherited {
-                #[cfg(target_os = "linux")]
+            #[cfg(target_os = "linux")]
+            if let Some(ready) = &self.ready {
                 if w.driver.borrow().kind() == crate::DriverKind::IoUring {
-                    return inherit::poll_accept_uring(&self.sock, accepting, cx);
+                    if self.inherited {
+                        return inherit::poll_accept_uring(&self.sock, ready, cx);
+                    }
+                    return ready.poll_accept(&self.sock, cx);
                 }
-                #[cfg(not(target_os = "linux"))]
-                let _ = accepting;
+            }
+            #[cfg(unix)]
+            if self.inherited {
                 let key = self.accept.key(w);
                 return inherit::poll_accept(&self.sock, key, &mut w.driver.borrow_mut(), cx);
             }
@@ -473,9 +502,9 @@ impl ListenSocket {
 
 impl Drop for ListenSocket {
     fn drop(&mut self) {
-        // An inherited listener's poll, if armed, is cancelled first.
-        #[cfg(unix)]
-        drop(self.inherited.take());
+        // A poll for readiness, if armed, is cancelled first.
+        #[cfg(target_os = "linux")]
+        drop(self.ready.take());
         close_socket(&mut self.sock, &self.accept);
     }
 }
@@ -1711,7 +1740,7 @@ impl TcpListener {
         // SAFETY: we take over the descriptor that `listener` owned.
         let sock = unsafe { Socket::from_raw_fd(listener.into_raw_fd()) };
         Self {
-            inner: ListenSocket::new(sock),
+            inner: ListenSocket::maybe_shared(sock),
             balance: None,
             held: None,
             lent: Cell::new(false),
