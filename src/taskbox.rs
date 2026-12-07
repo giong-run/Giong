@@ -280,6 +280,15 @@ impl<T> TaskBox<T> {
 impl<T: ?Sized> Unpin for TaskBox<T> {}
 
 impl<T: ?Sized> TaskBox<T> {
+    /// Starts loading the block's first two cache lines, the count and
+    /// the value's start (see [`crate::sys::prefetch`]).
+    #[inline(always)]
+    pub(crate) fn prefetch(&self) {
+        let p = self.ptr.as_ptr().cast::<u8>();
+        crate::sys::prefetch(p);
+        crate::sys::prefetch(p.wrapping_add(64));
+    }
+
     #[inline(always)]
     fn shared(&self) -> &Shared<T> {
         // SAFETY: the block holds a `Shared<T>` for as long as a reference

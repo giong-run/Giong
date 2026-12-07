@@ -1942,3 +1942,70 @@ fn a_read_or_recv_after_the_read_half_is_shut_gives_the_end_of_the_stream() {
         assert_eq!(stats.tracked_ops, 0, "{stats:?}");
     });
 }
+
+/// Hundreds of connections on one worker, answered in whatever order their
+/// data comes in: enough operations and descriptors in flight that the
+/// driver prefetches the slots of a batch's completions (events on epoll),
+/// which must not change what each connection gets.
+#[cfg(unix)]
+#[test]
+fn hundreds_of_connections_on_one_worker_each_get_their_own_answers() {
+    const CONNS: usize = 400;
+    allow_open_files(4 * CONNS as u64);
+    giong::block_on(async {
+        let (l, addr) = listener();
+        let server = giong::spawn(async move {
+            let mut echoes = Vec::new();
+            for _ in 0..CONNS {
+                let s = l.accept().await.unwrap();
+                echoes.push(giong::spawn(async move {
+                    loop {
+                        let data = s.recv().await.unwrap();
+                        if data.is_empty() {
+                            break;
+                        }
+                        let copy = data.to_vec();
+                        drop(data);
+                        s.write_all(copy).await.0.unwrap();
+                    }
+                }));
+            }
+            for e in echoes {
+                e.await.unwrap();
+            }
+        });
+        let mut conns = Vec::new();
+        for _ in 0..CONNS {
+            conns.push(Rc::new(TcpStream::connect(addr).await.unwrap()));
+        }
+        for round in 0..3u64 {
+            // Every connection sends at once, in a shuffled order, then
+            // every one reads its own answer back.
+            let mut order: Vec<usize> = (0..CONNS).collect();
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ round;
+            for i in (1..CONNS).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                order.swap(i, (seed % (i as u64 + 1)) as usize);
+            }
+            let readers: Vec<_> = order
+                .iter()
+                .map(|&i| {
+                    let c = conns[i].clone();
+                    giong::spawn(async move {
+                        let msg = payload(64 + i % 64, round * 1_000 + i as u64);
+                        let (res, msg) = c.write_all(msg).await;
+                        res.unwrap();
+                        assert_eq!(recv_exact(&c, msg.len()).await, msg, "connection {i}");
+                    })
+                })
+                .collect();
+            for r in readers {
+                r.await.unwrap();
+            }
+        }
+        drop(conns);
+        server.await.unwrap();
+    });
+}

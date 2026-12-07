@@ -64,6 +64,13 @@ const UD_LINK: u64 = u64::MAX - 3;
 /// (#724). A linked operation's `user_data` is never a plain key and carries
 /// a generation of its own, so such a cancel finds nothing.
 const LINKED: u64 = 1 << 62;
+
+/// The fewest operations in flight for which the slots of a batch of
+/// completions are prefetched (see `Uring::prefetch_ops`).
+const OPS_PREFETCH_MIN: usize = 256;
+/// The most slots of one batch of completions prefetched at once: about as
+/// many cache misses as a core keeps in flight.
+const OPS_PREFETCH_MAX: usize = 16;
 /// Bits of the generation in a [`LINKED`] `user_data`: bits 32 to 61, so
 /// that it stays clear of [`LINKED`] and of the `UD_*` values (bit 63).
 const LINK_GEN_MASK: u32 = (1 << 30) - 1;
@@ -2220,6 +2227,9 @@ impl Uring {
             if batch.is_empty() {
                 break;
             }
+            if batch.len() > 1 && self.ops.len() >= OPS_PREFETCH_MIN {
+                self.prefetch_ops(&batch);
+            }
             for &(user_data, res, flags) in batch.iter() {
                 // Out of the way of `dispatch`: a bundle's completion becomes
                 // the completion of its last piece, after the pieces before
@@ -2246,6 +2256,21 @@ impl Uring {
             self.pool.refill();
         }
         self.cqes = batch;
+    }
+
+    /// With many operations in flight (many connections), the slot of each
+    /// completion is likely cold in the cache: starts loading the slots of
+    /// a batch's completions (up to [`OPS_PREFETCH_MAX`]) before the batch is
+    /// handled, so that their misses overlap instead of coming one at a
+    /// time. Out of line, so that the usual batch pays one test for it.
+    #[inline(never)]
+    fn prefetch_ops(&self, batch: &[(u64, i32, u32)]) {
+        for &(user_data, _, _) in batch.iter().take(OPS_PREFETCH_MAX) {
+            // Plain keys only: tagged values (bit 63 or 62) are not slots.
+            if user_data < LINKED {
+                self.ops.prefetch(user_data as usize);
+            }
+        }
     }
 
     /// Cancels the multishot receives that `dispatch` found too far ahead

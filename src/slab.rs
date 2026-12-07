@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::mem;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A table smaller than this is never trimmed (see [`Slab::trim`]).
 /// Smaller under Miri, so that the tests stay seconds long there.
@@ -32,6 +33,9 @@ pub(crate) struct Slab<T> {
     /// A bit set in a flag when the table grows past [`TRIM_MIN`] (see
     /// [`watch_growth`](Slab::watch_growth)).
     on_grow: Option<(NonNull<Cell<u8>>, u8)>,
+    /// A bit set in an atomic flag while the table has at least this many
+    /// slots (see [`watch_size`](Slab::watch_size)).
+    on_size: Option<(NonNull<AtomicU8>, u8, usize)>,
 }
 
 enum Entry<T> {
@@ -50,6 +54,7 @@ impl<T> Slab<T> {
             trim_wait: 0,
             trim_backoff: 0,
             on_grow: None,
+            on_size: None,
         }
     }
 
@@ -63,6 +68,18 @@ impl<T> Slab<T> {
     /// one value that does not move (a worker, in an `Rc`).
     pub(crate) unsafe fn watch_growth(&mut self, flag: &Cell<u8>, bit: u8) {
         self.on_grow = Some((NonNull::from(flag), bit));
+    }
+
+    /// Sets `bit` in `flag` once the table grows to `mark` slots, and
+    /// clears it when a [`trim`](Slab::trim) cuts the table below that. Only
+    /// growth and trims look at it, so inserts into a table with room pay
+    /// nothing for it.
+    ///
+    /// # Safety
+    ///
+    /// `flag` outlives the slab and stays where it is.
+    pub(crate) unsafe fn watch_size(&mut self, flag: &AtomicU8, bit: u8, mark: usize) {
+        self.on_size = Some((NonNull::from(flag), bit, mark));
     }
 
     pub(crate) fn insert(&mut self, val: T) -> usize {
@@ -151,6 +168,13 @@ impl<T> Slab<T> {
     /// back. Only on growth, so `remove` and reuse pay nothing for it.
     fn grew(&mut self) {
         let n = self.entries.len();
+        if let Some((flag, bit, mark)) = self.on_size {
+            if n == mark {
+                // SAFETY: the caller of `watch_size` keeps the flag alive
+                // and in place for as long as the slab.
+                unsafe { flag.as_ref() }.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
         if n >= TRIM_MIN {
             self.trim_below = n / 4;
             self.trim_wait = 0;
@@ -207,6 +231,12 @@ impl<T> Slab<T> {
         }
         self.compact();
         let n = self.entries.len();
+        if let Some((flag, bit, mark)) = self.on_size {
+            if n < mark {
+                // SAFETY: as in `grew`.
+                unsafe { flag.as_ref() }.fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
         if n < TRIM_MIN {
             self.trim_below = 0;
             self.trim_backoff = 0;
@@ -281,6 +311,15 @@ impl<T> Slab<T> {
         self.len
     }
 
+    /// Asks the CPU to start loading slot `key` into its cache, if the
+    /// table has it. Reads nothing and changes nothing.
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, key: usize) {
+        if key < self.entries.len() {
+            crate::sys::prefetch(self.entries.as_ptr().wrapping_add(key));
+        }
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         self.entries.iter().filter_map(|e| match e {
             Entry::Occupied(val) => Some(val),
@@ -352,6 +391,33 @@ mod tests {
         assert_eq!(all, vec!["d", "e", "f", "g"]);
         assert_eq!(s.len(), 0);
         assert_eq!(s.insert("h"), 0);
+    }
+
+    #[test]
+    fn watch_size_sets_the_bit_at_the_mark_and_a_trim_below_clears_it() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let flag = AtomicU8::new(0b1);
+        let mut s = Slab::new();
+        // SAFETY: `flag` outlives `s`, in place.
+        unsafe { s.watch_size(&flag, 0b100, 300) };
+        let mut keys: Vec<usize> = (0..299).map(|i| s.insert(i)).collect();
+        assert_eq!(flag.load(Ordering::Relaxed), 0b1);
+        keys.push(s.insert(299));
+        assert_eq!(flag.load(Ordering::Relaxed), 0b101);
+        // Reusing slots does not touch it.
+        s.remove(7);
+        s.insert(7);
+        assert_eq!(flag.load(Ordering::Relaxed), 0b101);
+        // A trim that leaves the table below the mark clears it; only the
+        // watched bit changes.
+        let n = super::TRIM_MIN * 2;
+        let more: Vec<usize> = (300..n).map(|i| s.insert(i)).collect();
+        for k in keys.into_iter().chain(more).skip(10) {
+            s.remove(k);
+        }
+        trim_until_done(&mut s);
+        assert!(s.slots() < 300, "{} slots left", s.slots());
+        assert_eq!(flag.load(Ordering::Relaxed), 0b1);
     }
 
     /// Tries until a call does the work (`trim` skips calls after a try
@@ -602,6 +668,7 @@ mod proofs {
             trim_wait: 0,
             trim_backoff: kani::any(),
             on_grow: None,
+            on_size: None,
         };
         kani::assume(slab.well_formed());
         slab
