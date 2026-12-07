@@ -1,0 +1,40 @@
+# main bff304f8 (1.6.11), 4-vCPU cloud VM, server taskset -c 0 (giong WORKERS=1, bun 1.4.4, node 24.22.3 + ws 8.23.1),
+# loadgen chat on cpus 1-3 (THREADS=3), 1000 users, 64 B, 6 s measured after 2 s warm-up, one round each. cpu% includes connect + warm-up.
+node chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 199986 arrived 0.999 p50 2475 p99 48952 p999 53401 cpu% 71 rss_kb 94692
+node chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 223337 arrived 0.447 p50 1592424 p99 5864657 p999 5940882 cpu% 93 rss_kb 99044
+node chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 283574 arrived 0.284 p50 2444342 p99 6642045 p999 6987131 cpu% 93 rss_kb 115764
+node chat users 1000 rate 2000 size 64 sent/s 2000 deliveries/s 258149 arrived 0.129 p50 2393555 p99 6899799 p999 7274430 cpu% 92 rss_kb 148840
+bun chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 199999 arrived 0.999 p50 1267 p99 3089 p999 4217 cpu% 46 rss_kb 22420
+bun chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 500155 arrived 1.000 p50 3016 p99 6678 p999 8923 cpu% 92 rss_kb 24480
+bun chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 999820 arrived 1.000 p50 3419 p99 6795 p999 9375 cpu% 93 rss_kb 26756
+bun chat users 1000 rate 2000 size 64 sent/s 2001 deliveries/s 2000383 arrived 1.000 p50 3117 p99 7424 p999 9082 cpu% 93 rss_kb 26620
+bun chat users 1000 rate 4000 size 64 sent/s 3999 deliveries/s 3999972 arrived 1.000 p50 2758 p99 7323 p999 15426 cpu% 92 rss_kb 25660
+bun chat users 1000 rate 6000 size 64 sent/s 5999 deliveries/s 5995990 arrived 0.999 p50 7542 p99 32640 p999 36942 cpu% 92 rss_kb 26888
+bun chat users 1000 rate 8000 size 64 sent/s 7996 deliveries/s 7723220 arrived 0.966 p50 306416 p99 1070267 p999 1308018 cpu% 93 rss_kb 58508
+giong chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 199991 arrived 1.000 p50 1929 p99 14694 p999 18895 cpu% 56 rss_kb 6100
+giong chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 500025 arrived 1.000 p50 6966 p99 9544 p999 10105 cpu% 87 rss_kb 6432
+giong chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 999903 arrived 1.000 p50 7040 p99 11227 p999 14488 cpu% 87 rss_kb 6908
+giong chat users 1000 rate 2000 size 64 sent/s 2000 deliveries/s 2002079 arrived 1.001 p50 5361 p99 10728 p999 22876 cpu% 86 rss_kb 7408
+giong chat users 1000 rate 4000 size 64 sent/s 4001 deliveries/s 4000304 arrived 1.000 p50 8510 p99 13627 p999 17021 cpu% 87 rss_kb 8752
+giong chat users 1000 rate 6000 size 64 sent/s 6001 deliveries/s 5993197 arrived 0.999 p50 9490 p99 29634 p999 37488 cpu% 88 rss_kb 10152
+giong chat users 1000 rate 8000 size 64 sent/s 8002 deliveries/s 1407818 arrived 0.176 p50 1328223 p99 5182627 p999 5399451 cpu% 91 rss_kb 927608
+# second batch (Node vs Gióng only), same setup; /tmp/wsx.sh for echo + idle
+giong echo conns 100 size 1024 pipeline 1 msgs/s 186676 p50 523 p99 907 p999 1466 rss_kb 4780
+giong echo conns 100 size 1024 pipeline 16 msgs/s 980332 rss_kb 13136
+giong echo conns 1 size 20 pipeline 1 msgs/s 28952 p50 32 p99 60 p999 121
+giong idle conns 10000 rss_before_kb 3784 rss_after_kb 15916 bytes_per_conn 1242 alive 10000
+node echo conns 100 size 1024 pipeline 1 msgs/s 68435 p50 1436 p99 3192 p999 6873 rss_kb 74168
+node echo conns 100 size 1024 pipeline 16 msgs/s 88247 rss_kb 80828
+node echo conns 1 size 20 pipeline 1 msgs/s 24537 p50 38 p99 74 p999 230
+node idle conns 10000 rss_before_kb 64704 rss_after_kb 119128 bytes_per_conn 5573 alive 10000
+node chat users 10000 rate 10 size 64 sent/s 10 deliveries/s 106252 arrived 1.063 p50 33093 p99 230172 p999 234863 cpu% 2 rss_kb 97388
+node chat users 10000 rate 25 size 64 sent/s 25 deliveries/s 172150 arrived 0.689 p50 2398535 p99 3286732 p999 3293374 cpu% 87 rss_kb 165888
+node chat users 10000 rate 50 size 64 sent/s 50 deliveries/s 255748 arrived 0.512 p50 2844512 p99 4399585 p999 4406574 cpu% 87 rss_kb 243404
+node chat users 10000 rate 100 size 64 sent/s 100 deliveries/s 243882 arrived 0.244 p50 4153614 p99 6266848 p999 6272652 cpu% 87 rss_kb 251136
+giong chat users 10000 rate 10 size 64 sent/s 10 deliveries/s 99565 arrived 0.996 p50 18927 p99 39579 p999 41720 cpu% 6 rss_kb 16644
+giong chat users 10000 rate 25 size 64 sent/s 25 deliveries/s 250009 arrived 1.000 p50 50762 p99 95693 p999 105205 cpu% 11 rss_kb 25792
+giong chat users 10000 rate 50 size 64 sent/s 50 deliveries/s 500378 arrived 1.001 p50 38870 p99 56368 p999 61143 cpu% 79 rss_kb 26500
+giong chat users 10000 rate 100 size 64 sent/s 100 deliveries/s 1003091 arrived 1.003 p50 60197 p99 99517 p999 107294 cpu% 73 rss_kb 31960
+node chat users 1000 rate 250 size 64 sent/s 250 deliveries/s 258351 arrived 1.033 p50 482203 p99 732174 p999 738496 cpu% 93 rss_kb 90960
+node chat users 1000 rate 300 size 64 sent/s 300 deliveries/s 285980 arrived 0.953 p50 81739 p99 259013 p999 278181 cpu% 87 rss_kb 111712
+node chat users 1000 rate 400 size 64 sent/s 400 deliveries/s 267309 arrived 0.668 p50 1498957 p99 2970162 p999 3014184 cpu% 93 rss_kb 113216

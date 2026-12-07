@@ -2,6 +2,15 @@
 // to the broadcast, every message on /pub goes to every subscriber with
 // Bun's own publish (uWebSockets' pub/sub).
 const port = Number(process.argv[2] || 9103);
+// SPLIT=1: chat messages get the time the server handled them in bytes
+// 8..16 (wall-clock ns), for `loadgen chat` to split the latency.
+const split = !!process.env.SPLIT;
+function stamp(msg) {
+  const b = new Uint8Array(msg);
+  const ns = BigInt(Math.round((performance.timeOrigin + performance.now()) * 1000)) * 1000n;
+  new DataView(b.buffer, b.byteOffset, b.byteLength).setBigUint64(8, ns, true);
+  return b;
+}
 const server = Bun.serve({
   port,
   hostname: "127.0.0.1",
@@ -16,9 +25,11 @@ const server = Bun.serve({
     perMessageDeflate: false,
     open(ws) {
       if (ws.data.path === "/sub") ws.subscribe("all");
+      if (ws.data.path === "/chat") ws.subscribe("room");
     },
     message(ws, msg) {
       if (ws.data.path === "/pub") server.publish("all", msg);
+      else if (ws.data.path === "/chat") server.publish("room", split ? stamp(msg) : msg);
       else ws.send(msg);
     },
   },
