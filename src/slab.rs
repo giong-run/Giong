@@ -90,16 +90,37 @@ impl<T> Slab<T> {
         self.fill(key, val)
     }
 
-    /// [`insert`](Self::insert), always inlined: for the spawn path, where
-    /// the call costs more than the body. A copy, not a call from `insert`,
-    /// so that the driver's calls keep the compiler's own inlining choice.
+    /// The key the next insert takes, made ready for
+    /// [`fill_vacant`](Self::fill_vacant). Always inlined: for the spawn
+    /// path, which needs a task's key before it builds the value, and then
+    /// writes the value once.
     #[inline(always)]
-    pub(crate) fn insert_inline(&mut self, val: T) -> usize {
-        let mut key = self.next;
+    pub(crate) fn vacant_key(&mut self) -> usize {
+        let key = self.next;
         if key >= self.end {
-            key = self.make_room();
+            self.make_room()
+        } else {
+            key
         }
-        self.fill(key, val)
+    }
+
+    /// Puts `val` in the slot [`vacant_key`](Self::vacant_key) returned,
+    /// which must be called first, with nothing else inserted in between.
+    #[inline(always)]
+    pub(crate) fn fill_vacant(&mut self, make: impl FnOnce() -> T) -> usize {
+        let key = self.next;
+        assert!(key < self.end, "fill_vacant without vacant_key");
+        // SAFETY: `key` is below `end`, which is within the table.
+        let slot = unsafe { self.entries.get_unchecked_mut(key) };
+        let Entry::Vacant(next) = *slot else {
+            unreachable!("slab free list points at an occupied slot")
+        };
+        self.next = next;
+        self.len += 1;
+        // Written last, straight from the caller's value.
+        // SAFETY: a vacant entry owns nothing: overwriting it drops nothing.
+        unsafe { std::ptr::write(slot, Entry::Occupied(make())) };
+        key
     }
 
     /// Puts `val` in slot `key`, the free list's head, below `end` (as
@@ -111,10 +132,14 @@ impl<T> Slab<T> {
         // (`proofs` checks it). Unchecked, as the comparison with
         // `entries.len()` it replaces made it.
         let slot = unsafe { self.entries.get_unchecked_mut(key) };
-        match mem::replace(slot, Entry::Occupied(val)) {
-            Entry::Vacant(next) => self.next = next,
-            Entry::Occupied(_) => unreachable!("slab free list points at an occupied slot"),
-        }
+        let Entry::Vacant(next) = *slot else {
+            unreachable!("slab free list points at an occupied slot")
+        };
+        // SAFETY: a vacant entry owns nothing, so overwriting it without
+        // dropping it loses nothing: only its link is read, not the whole
+        // entry (as `mem::replace` did).
+        unsafe { std::ptr::write(slot, Entry::Occupied(val)) };
+        self.next = next;
         self.len += 1;
         key
     }

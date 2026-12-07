@@ -11,8 +11,8 @@ Silesia file, library and level), `totals.tsv` (the corpus as a whole), `decode-
 and `decode-6-libdeflate-stream.tsv` (decompression alone), `gzip-bodies.tsv` (gzip
 bodies decompressed whole), `small.txt` (small JSON bodies compressed).
 `decode-6-main.tsv`, `decode-6-libdeflate-stream-main.tsv` and `gzip-bodies-main.tsv`
-are the same three benchmarks run on main before the change to libdeflate 1.27's tables
-(f1dd6b0), on the same VM right after.
+are the same three benchmarks run on main before the BMI2 fast loop (6a8702b), on the
+same VM right after.
 
 Files of the compressor's run (2026-12-06, libdeflate 1.26, Rust 1.100.1):
 `raw-2026-12-06.tsv` and `small-2026-12-06.txt`, with `raw-main.tsv` and
@@ -27,15 +27,15 @@ stream (`totals.tsv`, 2026-12-07).
 
 | level | ratio: giong-flate | miniz_oxide | libdeflate | compress: giong-flate | miniz_oxide | libdeflate | decompress: giong-flate | miniz_oxide | libdeflate |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | 0.3724 | 0.4133 | **0.3468** | 226.6 | 195.7 | **249.0** | 778.0 | 324.6 | **1036.8** |
-| 2 | 0.3390 | 0.3521 | **0.3353** | 137.3 | 121.6 | **192.3** | 775.6 | 397.8 | **1065.7** |
-| 3 | **0.3256** | 0.3314 | 0.3311 | 103.2 | 75.2 | **174.0** | 809.1 | 435.8 | **1076.1** |
-| 4 | **0.3208** | 0.3289 | 0.3278 | 98.4 | 73.1 | **164.6** | 800.1 | 437.1 | **1100.8** |
-| 5 | **0.3196** | 0.3253 | 0.3216 | 90.2 | 55.2 | **142.9** | 811.1 | 447.1 | **1118.4** |
-| 6 | 0.3187 | 0.3213 | **0.3185** | 85.0 | 30.8 | **127.9** | 816.2 | 450.1 | **1108.2** |
-| 7 | **0.3167** | 0.3205 | 0.3168 | 60.5 | 23.8 | **103.7** | 804.0 | 457.7 | **1126.9** |
-| 8 | 0.3152 | 0.3201 | **0.3150** | 40.2 | 19.1 | **70.9** | 802.7 | 453.7 | **1111.9** |
-| 9 | 0.3150 | 0.3199 | **0.3148** | 33.1 | 17.1 | **60.1** | 803.3 | 455.4 | **1098.1** |
+| 1 | 0.3724 | 0.4133 | **0.3468** | 227.0 | 197.5 | **253.5** | 808.1 | 325.3 | **1057.4** |
+| 2 | 0.3390 | 0.3521 | **0.3353** | 138.5 | 122.6 | **193.9** | 812.5 | 403.1 | **1086.0** |
+| 3 | **0.3256** | 0.3314 | 0.3311 | 105.5 | 76.0 | **175.3** | 827.4 | 437.7 | **1096.7** |
+| 4 | **0.3208** | 0.3289 | 0.3278 | 99.3 | 72.3 | **163.7** | 842.3 | 434.4 | **1087.3** |
+| 5 | **0.3196** | 0.3253 | 0.3216 | 91.1 | 55.6 | **140.1** | 831.4 | 438.0 | **1089.1** |
+| 6 | 0.3187 | 0.3213 | **0.3185** | 84.0 | 31.2 | **126.9** | 853.7 | 446.9 | **1120.7** |
+| 7 | **0.3167** | 0.3205 | 0.3168 | 61.4 | 24.2 | **104.0** | 854.2 | 455.4 | **1121.0** |
+| 8 | 0.3152 | 0.3201 | **0.3150** | 41.6 | 19.3 | **70.3** | 829.1 | 453.2 | **1084.4** |
+| 9 | 0.3150 | 0.3199 | **0.3148** | 33.8 | 17.2 | **60.5** | 819.4 | 451.8 | **1093.9** |
 
 The compressor is the same as in the 2026-12-06 run further down: miniz_oxide and
 giong-flate compress 3% to 8% slower in this run than in that one, the VM's noise from
@@ -56,41 +56,39 @@ there are at most an eighth as many of them as bytes of room (libdeflate's rule 
 8 KiB alone). Up to three entries are taken per refill, the input is a slice that each
 refill moves on, matches are copied 16 bytes at a time (8 under a distance of 16, a
 repeated 16-byte pattern under 8), and the table builder has a copy for each kind of
-code. It is safe Rust.
+code. The fast loop is compiled twice on x86-64: plain, and with BMI2 (`shlx`, `shrx`,
+`bzhi`), which takes over after the processor says it has BMI1 and BMI2, as libdeflate
+does. Both are the same safe Rust; the one `unsafe` is the call into the BMI2 copy.
 
 The same stream (level 6) decoded by all three, alternated, fastest of 25 runs, MB/s.
 `inflate` does not know the size; libdeflate is given it.
 
 | | giong-flate | miniz_oxide | libdeflate 1.27 | giong-flate / libdeflate |
 |---|---|---|---|---|
-| miniz_oxide's stream, main (`decode-6-main.tsv`) | 789 | 448 | 991 | 0.80 |
-| miniz_oxide's stream, now (`decode-6.tsv`) | **859** | 450 | 937 | **0.92** |
-| libdeflate's stream, main (`decode-6-libdeflate-stream-main.tsv`) | 719 | 441 | 933 | 0.77 |
-| libdeflate's stream, now (`decode-6-libdeflate-stream.tsv`) | **850** | 442 | 920 | **0.92** |
+| miniz_oxide's stream, main (`decode-6-main.tsv`) | 882 | 454 | 967 | 0.91 |
+| miniz_oxide's stream, BMI2 (`decode-6.tsv`) | **909** | 454 | 967 | **0.94** |
+| libdeflate's stream, main (`decode-6-libdeflate-stream-main.tsv`) | 851 | 435 | 920 | 0.92 |
+| libdeflate's stream, BMI2 (`decode-6-libdeflate-stream.tsv`) | **886** | 443 | 926 | **0.96** |
 
-- The VM ran about 5% slower during the run of this branch than during main's (libdeflate
-  991 and 937 MB/s on the same stream), so the ratio to libdeflate is the fairer
-  comparison: from 0.80 to 0.92 on miniz_oxide's stream and from 0.77 to 0.92 on
-  libdeflate's, 1.15 and 1.19 times as fast.
-- On libdeflate's stream every file is between 0.86 (xml) and 0.99 (sao) times
-  libdeflate's speed; on main they were between 0.59 (samba) and 0.90.
-- 1.53 to 2.81 times miniz_oxide's speed on every file.
+- On libdeflate's stream every file is between 0.90 (nci) and 1.00 (dickens, webster)
+  times libdeflate's speed; on main they were between 0.87 and 0.98. Before libdeflate
+  1.27's table layout came in (#797), main was at 0.77 times over the corpus.
+- On mozilla the BMI2 fast loop runs 485 million instructions against 548 million for
+  the plain one and 427 million for libdeflate's (callgrind).
+- 1.58 to 3.07 times miniz_oxide's speed on every file.
 
 ### Where giong-flate loses
 
-- libdeflate 1.27 still decompresses faster: 0.92 times its speed over the corpus, per
-  file 0.86 to 0.99. On mozilla, a third of the corpus's time, giong-flate's fast loop
-  runs 548 million instructions against 427 million in libdeflate's (callgrind); the
-  difference is mostly the extra-bits extractions and the refill, which libdeflate does
-  with BMI2 (`bzhi`, `shrx`, `shlx`) after a runtime CPU check, and values spilled to the
-  stack. Built
-  with BMI2 for the whole crate (`-C target-feature=+bmi2`), giong-flate reaches about
-  0.96 times libdeflate's speed; that would need a runtime dispatch, which takes an
-  `unsafe` call, and the decoder has none.
-- nci on miniz_oxide's stream: 0.69 times libdeflate's speed (main 0.66). It inflates
+- libdeflate 1.27 still decompresses a little faster: 0.94 to 0.96 times its speed over
+  the corpus, per file 0.90 to 1.00 on its own stream (samba and xml 0.93, mozilla
+  and ooffice 0.94). What is left is values spilled to the stack in the match path and the
+  bounds checks of safe Rust.
+- nci on miniz_oxide's stream: 0.73 times libdeflate's speed (main 0.71). It inflates
   10.7 times, more than the 8 times `inflate` reserves first, and the growth zeroes room
   that is never used; decoded into a buffer of the right size, as libdeflate is, it runs
   at about 0.9 times.
+- Processors without BMI2 (x86-64 before Haswell, and every other architecture) run the
+  plain loop: about 0.92 times libdeflate's speed on this VM.
 - The table builder takes 29.9 million instructions on mozilla against 25.8 million in
   libdeflate's.
 
@@ -102,31 +100,30 @@ by libdeflate at level 6. µs per body, the fastest of 5 rounds.
 
 | body | size | main | now | libdeflate 1.27 | now / main | now / libdeflate |
 |---|---|---|---|---|---|---|
-| JSON | 1 KiB | 2.20 | 1.98 | 1.66 | 0.90 | 1.19 |
-| JSON | 8 KiB | 5.02 | 4.60 | 3.72 | 0.92 | 1.24 |
-| JSON | 64 KiB | 24.73 | 18.81 | 16.39 | 0.76 | 1.15 |
-| JSON | 1 MiB | 432.62 | 290.44 | 244.75 | 0.67 | 1.19 |
-| dickens | 1 KiB | 3.28 | 2.97 | 2.90 | 0.91 | 1.02 |
-| dickens | 8 KiB | 12.10 | 9.82 | 8.65 | 0.81 | 1.14 |
-| dickens | 64 KiB | 87.60 | 61.82 | 49.37 | 0.71 | 1.25 |
-| dickens | 1 MiB | 1,475.21 | 1,011.38 | 929.38 | 0.69 | 1.09 |
-| mozilla | 1 KiB | 1.06 | 1.07 | 1.04 | 1.01 | 1.03 |
-| mozilla | 8 KiB | 9.85 | 9.45 | 8.35 | 0.96 | 1.13 |
-| mozilla | 64 KiB | 89.11 | 74.97 | 54.45 | 0.84 | 1.38 |
-| mozilla | 1 MiB | 1,544.35 | 1,357.06 | 1,160.85 | 0.88 | 1.17 |
-| x-ray | 1 KiB | 4.44 | 3.95 | 3.86 | 0.89 | 1.02 |
-| x-ray | 8 KiB | 18.57 | 15.82 | 13.45 | 0.85 | 1.18 |
-| x-ray | 64 KiB | 156.43 | 132.63 | 99.05 | 0.85 | 1.34 |
-| x-ray | 1 MiB | 2,578.53 | 2,348.07 | 2,140.15 | 0.91 | 1.10 |
-| xml | 1 KiB | 2.88 | 2.83 | 2.28 | 0.98 | 1.24 |
-| xml | 8 KiB | 5.12 | 5.13 | 4.45 | 1.00 | 1.15 |
-| xml | 64 KiB | 20.58 | 19.12 | 16.47 | 0.93 | 1.16 |
-| xml | 1 MiB | 422.62 | 315.23 | 268.90 | 0.75 | 1.17 |
+| JSON | 1 KiB | 1.96 | 1.95 | 1.59 | 0.99 | 1.23 |
+| JSON | 8 KiB | 4.67 | 4.54 | 3.78 | 0.97 | 1.20 |
+| JSON | 64 KiB | 18.81 | 17.50 | 16.76 | 0.93 | 1.04 |
+| JSON | 1 MiB | 278.78 | 268.25 | 253.17 | 0.96 | 1.06 |
+| dickens | 1 KiB | 2.96 | 2.94 | 2.82 | 0.99 | 1.04 |
+| dickens | 8 KiB | 9.55 | 9.15 | 8.40 | 0.96 | 1.09 |
+| dickens | 64 KiB | 60.85 | 55.21 | 49.14 | 0.91 | 1.12 |
+| dickens | 1 MiB | 1,030.66 | 933.87 | 948.81 | 0.91 | 0.98 |
+| mozilla | 1 KiB | 1.04 | 1.00 | 1.03 | 0.96 | 0.97 |
+| mozilla | 8 KiB | 9.39 | 9.11 | 8.30 | 0.97 | 1.10 |
+| mozilla | 64 KiB | 75.01 | 70.26 | 53.66 | 0.94 | 1.31 |
+| mozilla | 1 MiB | 1,408.69 | 1,347.49 | 1,195.52 | 0.96 | 1.13 |
+| x-ray | 1 KiB | 4.00 | 3.83 | 3.77 | 0.96 | 1.02 |
+| x-ray | 8 KiB | 15.66 | 15.34 | 13.43 | 0.98 | 1.14 |
+| x-ray | 64 KiB | 133.27 | 126.74 | 114.64 | 0.95 | 1.11 |
+| x-ray | 1 MiB | 2,263.99 | 2,110.38 | 2,084.82 | 0.93 | 1.01 |
+| xml | 1 KiB | 2.79 | 2.69 | 2.29 | 0.96 | 1.17 |
+| xml | 8 KiB | 5.05 | 4.83 | 4.47 | 0.96 | 1.08 |
+| xml | 64 KiB | 18.59 | 18.21 | 16.08 | 0.98 | 1.13 |
+| xml | 1 MiB | 312.00 | 310.25 | 265.82 | 0.99 | 1.17 |
 
-- Every body takes less time than on main or the same: 1 KiB bodies 0.89 to 1.01 times
-  main's time (mozilla, 1.06 against 1.07 µs, is within noise), 8 KiB 0.81 to 1.00, 64
-  KiB 0.71 to 0.93, 1 MiB 0.67 to 0.91.
-- 1.02 to 1.38 times libdeflate 1.27's time. On the smallest bodies the difference is
+- Every body takes less time than on main: 0.91 to 0.99 times main's time. dickens at 1
+  MiB and mozilla at 1 KiB now take less time than libdeflate's (0.98 and 0.97 times).
+- The others take 1.01 to 1.31 times libdeflate 1.27's time. On the smallest bodies the difference is
   the setup: libdeflate's decompressor is made once and reused, `gzip::decompress` makes
   one per call (its tables are 19 KiB).
 

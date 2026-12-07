@@ -118,26 +118,83 @@ impl<T> Inner<T> {
 /// Both ends are done with the block, and `value` holds nothing that is
 /// still owed a drop (the receiver drops a value it did not receive).
 unsafe fn free<T>(inner: NonNull<Inner<T>>) {
-    // SAFETY: allocated by `Box` in `channel`, and nobody else uses it now.
-    let inner = unsafe { Box::from_raw(inner.as_ptr()) };
-    if inner.state.load(Ordering::Relaxed) & RX_WAKER != 0 {
-        // SAFETY: the bit says the slot holds a waker, and nobody else can
-        // reach it any more.
-        inner
-            .rx_waker
-            .with_mut(|w| unsafe { (*w).assume_init_drop() });
+    {
+        // SAFETY: nobody else uses the block now.
+        let inner = unsafe { inner.as_ref() };
+        if inner.state.load(Ordering::Relaxed) & RX_WAKER != 0 {
+            // SAFETY: the bit says the slot holds a waker, and nobody else
+            // can reach it any more.
+            inner
+                .rx_waker
+                .with_mut(|w| unsafe { (*w).assume_init_drop() });
+        }
+    }
+    // SAFETY: made by `block::make` in `channel`, and nobody else uses it.
+    unsafe { block::unmake(inner) };
+}
+
+/// Where a channel's block comes from: this thread's cache of task blocks
+/// (see [`crate::taskbox`]), which saves the allocator's slow path when
+/// many channels are alive at once (`bench/core.sh chain`: a chain of 1000
+/// tasks holds 1000 of them, more than glibc's per-thread cache keeps).
+/// `Box` under loom, which tracks its allocations.
+#[cfg(not(all(loom, test)))]
+mod block {
+    use std::alloc::Layout;
+    use std::ptr::NonNull;
+
+    /// Gives a block back when dropped, even while a destructor unwinds.
+    struct Give(NonNull<u8>, Layout);
+
+    impl Drop for Give {
+        fn drop(&mut self) {
+            crate::taskbox::give_known(self.0, self.1);
+        }
+    }
+
+    /// `value` in a block of its own. `T` is never zero-sized (the
+    /// channel's state is part of it).
+    pub(super) fn make<T>(value: T) -> NonNull<T> {
+        let ptr = crate::taskbox::take_shared(Layout::new::<T>()).cast::<T>();
+        // SAFETY: the block is valid for writes of a `T` and aligned for it
+        // (taken with its layout).
+        unsafe { ptr.as_ptr().write(value) };
+        ptr
+    }
+
+    /// # Safety
+    ///
+    /// `ptr` came from [`make`] and nobody uses it any more.
+    pub(super) unsafe fn unmake<T>(ptr: NonNull<T>) {
+        let _give = Give(ptr.cast(), Layout::new::<T>());
+        // SAFETY: a `T` written by `make`, dropped once (the caller's
+        // promise); `_give` hands the block back after, even on a panic.
+        unsafe { std::ptr::drop_in_place(ptr.as_ptr()) };
+    }
+}
+
+#[cfg(all(loom, test))]
+mod block {
+    use std::ptr::NonNull;
+
+    pub(super) fn make<T>(value: T) -> NonNull<T> {
+        NonNull::from(Box::leak(Box::new(value)))
+    }
+
+    pub(super) unsafe fn unmake<T>(ptr: NonNull<T>) {
+        // SAFETY: leaked from a `Box` by `make`, given back once.
+        drop(unsafe { Box::from_raw(ptr.as_ptr()) });
     }
 }
 
 /// Creates a channel for one value.
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    let inner = Box::new(Inner {
+    let inner = block::make(Inner {
         state: AtomicUsize::new(0),
         value: Cell::new(MaybeUninit::uninit()),
         rx_waker: Cell::new(MaybeUninit::uninit()),
         tx_waker: Mutex::new(None),
     });
-    let inner = NonNull::from(Box::leak(inner));
     (
         Sender {
             inner,

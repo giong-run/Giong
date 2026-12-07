@@ -11,6 +11,12 @@
 //! 64 takes 27% fewer instructions (`bench/spawn-burst.sh`, results in
 //! `bench/results/task-blocks/`).
 //!
+//! `sync::oneshot` takes its channels' blocks from the same cache
+//! ([`take_shared`] and [`give_known`]): a chain of a thousand tasks, each
+//! answering the next through a oneshot, holds a thousand of them at once,
+//! and the allocator's slow path was a quarter of each step
+//! (`bench/core.sh chain`, results in `bench/results/core/vm-2026-12-07/`).
+//!
 //! [`TaskBox`] is the reference-counted pointer that owns a block: an `Rc`
 //! without weak references, whose memory comes from [`take`] and goes back
 //! through [`give`]. (`Rc` cannot take its memory from anywhere but the
@@ -104,6 +110,95 @@ pub(crate) fn take(layout: Layout) -> NonNull<u8> {
         Some(block) => block,
         None => allocate(layout),
     }
+}
+
+/// [`take`] for a block that may be given back on another thread (see
+/// [`give_known`]): on a miss, this thread's cache learns the size, so that
+/// the block comes back here when it is freed on this thread.
+#[inline(never)]
+pub(crate) fn take_shared(layout: Layout) -> NonNull<u8> {
+    let reused = with_cache(
+        |cache| match cache.sizes.iter_mut().find(|b| b.layout == layout) {
+            Some(b) => {
+                let block = b.free.pop();
+                if block.is_some() {
+                    cache.bytes -= layout.size();
+                }
+                block
+            }
+            None => {
+                learn(cache, layout);
+                None
+            }
+        },
+    )
+    .flatten();
+    match reused {
+        Some(block) => block,
+        None => allocate(layout),
+    }
+}
+
+/// Adds an empty list for `layout` to the cache, if blocks of its size are
+/// kept at all.
+#[cold]
+#[inline(never)]
+fn learn(cache: &mut Cache, layout: Layout) {
+    if layout.size() <= KEEP_BYTES {
+        cache.sizes.push(Blocks {
+            layout,
+            keep: KEEP_BYTES / layout.size(),
+            free: Vec::new(),
+        });
+    }
+}
+
+/// [`give`] for a block from [`take_shared`], on whatever thread frees it:
+/// kept only by a thread whose cache knows the size (one that takes such
+/// blocks), and given to the allocator anywhere else. So a thread that only
+/// frees blocks others took, such as a plain thread answering through a
+/// oneshot, never fills a cache it does not use.
+#[inline(never)]
+pub(crate) fn give_known(block: NonNull<u8>, layout: Layout) {
+    let kept = with_cache(|cache| {
+        if cache.bytes + layout.size() > KEEP_TOTAL {
+            return false;
+        }
+        match cache.sizes.iter_mut().find(|b| b.layout == layout) {
+            Some(b) if b.free.len() < b.free.capacity() && b.free.len() < b.keep => {
+                b.free.push(block);
+                cache.bytes += layout.size();
+                true
+            }
+            Some(_) => grow_and_keep(cache, block, layout),
+            None => false,
+        }
+    })
+    .unwrap_or(false);
+    if !kept {
+        // SAFETY: allocated in `allocate` with exactly this layout.
+        unsafe { dealloc(block.as_ptr(), layout) };
+    }
+}
+
+/// [`give_known`] for a size whose list is full to its capacity: grows it
+/// as `give_slowly` does, up to `keep`.
+#[cold]
+#[inline(never)]
+fn grow_and_keep(cache: &mut Cache, block: NonNull<u8>, layout: Layout) -> bool {
+    let Some(blocks) = cache.sizes.iter_mut().find(|b| b.layout == layout) else {
+        return false;
+    };
+    let len = blocks.free.len();
+    if len >= blocks.keep {
+        return false;
+    }
+    if len == blocks.free.capacity() {
+        blocks.free.reserve_exact(len.max(4).min(blocks.keep - len));
+    }
+    blocks.free.push(block);
+    cache.bytes += layout.size();
+    true
 }
 
 /// A new block for `layout`, from the allocator.
@@ -461,6 +556,36 @@ mod tests {
         // And the cache works again after.
         drop(TaskBox::new([0u8; 200]));
         assert_eq!(free_blocks(layout), 1);
+    }
+
+    #[test]
+    fn shared_blocks_come_back_only_to_a_thread_that_takes_them() {
+        #[allow(dead_code)]
+        struct Odd([u8; 1912]);
+        let layout = Layout::new::<Odd>();
+        // A thread that never took a block of this size gives it to the
+        // allocator, and its cache does not learn the size.
+        struct Block(NonNull<u8>);
+        // SAFETY: a block of the global allocator, which any thread may
+        // free; nothing else holds it.
+        unsafe impl Send for Block {}
+        let block = Block(take_shared(layout));
+        std::thread::spawn(move || {
+            let block = block;
+            give_known(block.0, layout);
+            assert_eq!(free_blocks(layout), 0);
+            assert!(with_cache(|c| c.sizes.iter().all(|b| b.layout != layout)).unwrap());
+        })
+        .join()
+        .unwrap();
+        // This thread took one, so it keeps what it frees.
+        let before = free_blocks(layout);
+        give_known(take_shared(layout), layout);
+        assert_eq!(free_blocks(layout), before + 1);
+        // And hands the same block out again.
+        let again = take_shared(layout);
+        assert_eq!(free_blocks(layout), before);
+        give_known(again, layout);
     }
 
     #[test]

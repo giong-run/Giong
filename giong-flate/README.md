@@ -7,7 +7,9 @@ compression and decompression in safe Rust, with no dependencies. The one except
 checksums' vector code (`src/checksum/simd.rs`): CRC-32 by carry-less multiplication
 (PCLMULQDQ, or VPCLMULQDQ on AVX-512) and Adler-32 with AVX2 or AVX512-VNNI, chosen at
 run time on x86-64 processors that have the instructions, with the table code everywhere
-else. The rest of the crate is `#![deny(unsafe_code)]`.
+else; and the call into a copy of the decoder's fast loop compiled for BMI2, the same safe
+Rust, made only after the processor said it has BMI2 (as libdeflate does). The rest of the
+crate is `#![deny(unsafe_code)]`.
 
 It is written to replace miniz_oxide in giong-http and giong-web.
 
@@ -63,13 +65,14 @@ loss in [bench/results/flate](../bench/results/flate/README.md)):
 | level 1: size, compression speed | **37.2%**, **233 MB/s** | 41.3%, 208 MB/s |
 | level 6: size, compression speed | **31.87%**, **88.6 MB/s** | 32.13%, 32.5 MB/s |
 | level 9: size, compression speed | **31.50%**, **36.0 MB/s** | 31.99%, 18.3 MB/s |
-| decompression, same stream | **814 MB/s** | 472 MB/s |
+| decompression, same stream | **909 MB/s** | 454 MB/s |
 | 8 KiB JSON body, level 1 / level 6 | **10.3 / 39.1 µs** | 14.7 / 66.2 µs |
 
 It is not the fastest: libdeflate (C) compresses 1.1 to 1.6 times as fast over the
-corpus and decompresses 1.1 to 1.2 times as fast (814 against 924 MB/s on the same
-stream). Both the decoder and, from level 2, the compressor follow libdeflate's design,
-in safe Rust; at levels 6, 8 and 9 the output is within 0.06% of libdeflate's size.
+corpus, and libdeflate 1.27 decompresses 1.04 to 1.06 times as fast (967 against 909
+MB/s on the same stream). Both the decoder and, from level 2, the compressor follow
+libdeflate's design, in safe Rust (the decoder's fast loop has a BMI2 copy, as
+libdeflate's does); at levels 6, 8 and 9 the output is within 0.06% of libdeflate's size.
 Where giong-flate loses to miniz_oxide, per file: mr compresses at 0.87 times its speed
 at level 1, and x-ray, reymont and xml are up to 1.5% larger at some levels.
 
