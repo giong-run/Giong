@@ -359,3 +359,160 @@ fn release_child() {
     // Port 0 is not giong dev's: it binds.
     giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
 }
+
+/// A service whose worker 1 binds first, then blocks its thread for
+/// `GIONG_DEV_STUCK_MS` (a handler that calls `std::thread::sleep`), while
+/// worker 0, bound after it, is free.
+#[test]
+fn stuck_child() {
+    let Ok(addr) = std::env::var("GIONG_DEV_STUCK_ADDR") else {
+        return;
+    };
+    let stuck_ms: u64 = std::env::var("GIONG_DEV_STUCK_MS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    giong::Builder::new()
+        .workers(2)
+        .shutdown_on_signals(true)
+        .build()
+        .unwrap()
+        .run(move |worker| {
+            let addr = addr.clone();
+            async move {
+                if worker == 0 {
+                    giong::time::sleep(Duration::from_millis(300)).await;
+                }
+                let l = giong::net::TcpListener::bind(addr.as_str()).unwrap();
+                let accepting = giong::spawn(async move {
+                    while let Some(s) = giong::until_shutdown(l.accept()).await {
+                        let s = s.unwrap();
+                        s.write_all(format!("worker {worker}\n").into_bytes())
+                            .await
+                            .0
+                            .unwrap();
+                    }
+                });
+                if worker == 1 {
+                    // Long enough for the accept to be armed.
+                    giong::time::sleep(Duration::from_millis(100)).await;
+                    eprintln!("stuck_child: worker 1 blocks");
+                    std::thread::sleep(Duration::from_millis(stuck_ms));
+                    eprintln!("stuck_child: worker 1 runs again");
+                }
+                drop(accepting.await);
+            }
+        })
+        .unwrap();
+}
+
+/// A worker whose thread is blocked takes no connection from the shared
+/// socket, and does not keep the others from taking them: worker 0 answers
+/// every new connection at once while worker 1 sleeps.
+#[cfg(any(debug_assertions, feature = "dev"))]
+#[test]
+fn a_blocked_worker_leaves_new_connections_to_the_others() {
+    if std::env::var_os("GIONG_DEV_STUCK_ADDR").is_some() {
+        return;
+    }
+    let (sock, addr) = listening_socket();
+    let (mut ours, theirs) = socket_pair();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "stuck_child", "--nocapture", "--test-threads=1"])
+        .env("GIONG_DEV_STUCK_ADDR", addr.to_string())
+        .env("GIONG_DEV_STUCK_MS", "8000")
+        .env("GIONG_DEV_PARENT", std::process::id().to_string())
+        .env("GIONG_DEV_LISTEN", format!("{}={addr}", sock.as_raw_fd()))
+        .env("GIONG_DEV_READY", theirs.as_raw_fd().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let mut service = Service(spawn(&mut cmd, &[sock.as_raw_fd(), theirs.as_raw_fd()]));
+    drop(theirs);
+    ours.set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut got = [0u8; 2];
+    ours.read_exact(&mut got).unwrap();
+    // Worker 1 is blocked by now.
+    std::thread::sleep(Duration::from_millis(500));
+    let started = std::time::Instant::now();
+    for i in 0..10 {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut line = String::new();
+        c.read_to_string(&mut line).unwrap_or_else(|e| {
+            panic!(
+                "connection {i}, {:?} after the first: {e}",
+                started.elapsed()
+            )
+        });
+        assert_eq!(line, "worker 0\n", "connection {i}");
+    }
+    let _ = service.0.kill();
+    let _ = service.0.wait();
+}
+
+/// After a restart, an old build whose worker is blocked keeps the next
+/// build from nothing: once the old one was asked to stop, the new build
+/// answers every new connection at once, while the old one still runs.
+#[cfg(any(debug_assertions, feature = "dev"))]
+#[test]
+fn a_blocked_old_build_leaves_new_connections_to_the_next() {
+    if std::env::var_os("GIONG_DEV_STUCK_ADDR").is_some()
+        || std::env::var_os("GIONG_DEV_TEST_ADDR").is_some()
+    {
+        return;
+    }
+    let (sock, addr) = listening_socket();
+    let start = |child: &str, var: &str, binds: usize| {
+        let (mut ours, theirs) = socket_pair();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", child, "--nocapture", "--test-threads=1"])
+            .env(var, addr.to_string())
+            .env("GIONG_DEV_STUCK_MS", "8000")
+            .env("GIONG_DEV_PARENT", std::process::id().to_string())
+            .env("GIONG_DEV_LISTEN", format!("{}={addr}", sock.as_raw_fd()))
+            .env("GIONG_DEV_READY", theirs.as_raw_fd().to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let service = Service(spawn(&mut cmd, &[sock.as_raw_fd(), theirs.as_raw_fd()]));
+        drop(theirs);
+        ours.set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut got = vec![0u8; binds];
+        ours.read_exact(&mut got).unwrap();
+        (service, ours)
+    };
+    let (mut old, mut old_ready) = start("stuck_child", "GIONG_DEV_STUCK_ADDR", 2);
+    // The old build's worker 1 is blocked by now.
+    std::thread::sleep(Duration::from_millis(500));
+    let (mut new, _new_ready) = start("dev_child", "GIONG_DEV_TEST_ADDR", 4);
+    old_ready.write_all(b"s").unwrap();
+    // Worker 0 answers; worker 1, blocked, answers once it runs again.
+    let mut d = [0u8; 1];
+    old_ready.read_exact(&mut d).unwrap();
+    assert_eq!(&d, b"d");
+    let started = std::time::Instant::now();
+    for i in 0..10 {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut line = String::new();
+        c.read_to_string(&mut line).unwrap_or_else(|e| {
+            panic!(
+                "connection {i}, {:?} after the first: {e}",
+                started.elapsed()
+            )
+        });
+        assert!(
+            line == "worker 0\n" || line == "worker 1\n",
+            "connection {i}: {line:?}"
+        );
+    }
+    assert!(
+        old.0.try_wait().unwrap().is_none(),
+        "the old build is still running"
+    );
+    for s in [&mut old, &mut new] {
+        let _ = s.0.kill();
+        let _ = s.0.wait();
+    }
+}

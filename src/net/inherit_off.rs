@@ -46,6 +46,20 @@ fn started_by_giong_dev() -> bool {
     parent == unsafe { libc::getppid() }
 }
 
+/// Never made: no listener is inherited in this build.
+#[derive(Default)]
+pub(crate) struct Accepting;
+
+/// Never called: no listener is inherited in this build.
+#[cfg(target_os = "linux")]
+pub(crate) fn poll_accept_uring(
+    _sock: &Socket,
+    _accepting: &Accepting,
+    _cx: &mut Context<'_>,
+) -> Poll<io::Result<Socket>> {
+    unreachable!("a build without giong dev's hand-off inherits no listener")
+}
+
 /// Never called: no listener is inherited in this build.
 pub(crate) fn poll_accept(
     _sock: &Socket,
