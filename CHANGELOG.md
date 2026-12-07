@@ -8,6 +8,24 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+A WebSocket broadcast that holds under overload, and the last crypto gaps to aws-lc-rs
+closed. A giong-http server that broadcasts small frames no longer falls behind for good
+when it is pushed past what one core can write: in a 1,000-user chat room on one core,
+12,000 messages/s offered now delivers 11.9M messages/s at 16 MB, where it delivered 0.57M
+at 1.5 GB, against Bun's 8.3M at 79 MB; and a broadcast frame goes out in the same turn of
+the event loop, so the median delivery at 1,000 messages/s takes 2.9-3.5 ms instead of
+4.7-6.2 (Bun 2.9). X25519 is now level with aws-lc-rs (client 26.9 µs against 27.2,
+server 26.7 against 27.0), a TLS client's P-384 ECDH takes 151 µs (aws-lc-rs 166), and an
+ML-DSA key pair 19.3, 32.5 and 48.9 µs for ML-DSA-44, -65 and -87 (aws-lc-rs 24.4, 42.4
+and 66.9). Still slower than aws-lc-rs: the P-384 shared secret alone (124.7 µs against
+120.3) and ML-DSA-87 key generation without AVX-512 (3%). giong-flate decompresses at 0.92
+times libdeflate 1.27's speed over Silesia, up from 0.77-0.80, and gzip bodies of 8 KiB to
+1 MiB take up to 33% less time; still in safe Rust.
+
+Behaviour change to check before upgrading: giong-http's WebSocket writes a broadcast
+frame in the turn that queued it, and `max_queued_bytes` now bounds the memory a send
+queue really holds. No API is added, removed or changed.
+
 ## [1.6.12] - 2026-12-07
 
 P-384 faster than aws-lc-rs, and a second post-quantum hybrid. giong-tls' own P-384 now
