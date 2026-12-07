@@ -182,6 +182,7 @@ mod block {
     }
 
     pub(super) unsafe fn unmake<T>(ptr: NonNull<T>) {
+        // SAFETY: leaked from a `Box` by `make`, given back once.
         drop(unsafe { Box::from_raw(ptr.as_ptr()) });
     }
 }
