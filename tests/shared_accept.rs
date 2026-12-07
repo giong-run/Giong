@@ -65,7 +65,10 @@ fn shared_child() {
         c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut line = String::new();
         c.read_to_string(&mut line).unwrap_or_else(|e| {
-            panic!("connection {i}, {:?} after the first: {e}", started.elapsed())
+            panic!(
+                "connection {i}, {:?} after the first: {e}",
+                started.elapsed()
+            )
         });
         assert_eq!(line, "worker 0\n", "connection {i}");
     }

@@ -27,7 +27,9 @@ fn main() {
     let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = std_l.local_addr().unwrap();
     let copies: Vec<Option<std::net::TcpListener>> = if mode == "shared" {
-        (0..workers).map(|_| Some(std_l.try_clone().unwrap())).collect()
+        (0..workers)
+            .map(|_| Some(std_l.try_clone().unwrap()))
+            .collect()
     } else {
         drop(std_l);
         (0..workers).map(|_| None).collect()
