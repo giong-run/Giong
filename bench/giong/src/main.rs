@@ -152,6 +152,14 @@ fn main() {
     if let Some(us) = std::env::var("GIONG_SPIN_US").ok().and_then(|v| v.parse().ok()) {
         builder = builder.spin_before_park(std::time::Duration::from_micros(us));
     }
+    // GIONG_SPIN_WHEN_BUSY_US=<microseconds>: the same, only after short sleeps.
+    if let Some(us) = std::env::var("GIONG_SPIN_WHEN_BUSY_US").ok().and_then(|v| v.parse().ok()) {
+        builder = builder.spin_when_busy(std::time::Duration::from_micros(us));
+    }
+    // GIONG_MAX_SEND_DELAY_US=<microseconds>: Builder::max_send_delay.
+    if let Some(us) = std::env::var("GIONG_MAX_SEND_DELAY_US").ok().and_then(|v| v.parse().ok()) {
+        builder = builder.max_send_delay(std::time::Duration::from_micros(us));
+    }
     // GIONG_RECV_BUFS=<count>,<size> overrides the receive buffer pool.
     if let Some((count, size)) = std::env::var("GIONG_RECV_BUFS").ok().and_then(|v| {
         let (count, size) = v.split_once(',')?;
