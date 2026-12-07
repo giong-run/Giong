@@ -8,6 +8,23 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+P-384 faster than aws-lc-rs, and a second post-quantum hybrid. giong-tls' own P-384 now
+signs in 34.5 µs (aws-lc-rs 68.5), makes a key pair in 29.7 µs (42.3) and verifies in
+136 µs (165); a server's own work on a full handshake with a P-384 key and secp384r1 takes
+191 µs (212), a client's on a P-384 chain 609 µs (744). The shared secret alone is still
+6% slower than aws-lc-rs (126 µs against 119), so a client's secp384r1 exchange is 3%
+slower (164 µs against 160). New: the hybrid key exchange SecP384r1MLKEM1024 (codepoint
+0x11ED, P-384 with ML-KEM-1024, the parameters CNSA 2.0 names) on giong-tls' own code:
+client side 184 µs against 198 for the same group built from aws-lc-rs' parts, server side
+168 µs against 175, ML-KEM-1024 alone 34 µs against 48. It is checked against every
+ML-KEM-1024 case of NIST's ACVP server, against libcrux by fuzzing, by handshakes both ways
+with aws-lc-rs, and for constant time on x86-64 and arm64.
+
+Behaviour change to check before upgrading: SecP384r1MLKEM1024 is offered by default,
+after X25519MLKEM768. A client still sends only X25519MLKEM768's key share and names the
+larger group in its list; a server takes SecP384r1MLKEM1024 from a client that sends it.
+`GIONG_TLS_KX=classical` turns both hybrids off. No API is added, removed or changed.
+
 ## [1.6.11] - 2026-12-07
 
 Gióng's own P-384, faster compression, and memory given back after load. ECDSA on P-384
