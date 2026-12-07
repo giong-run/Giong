@@ -8,6 +8,27 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Gióng's own P-384, faster compression, and memory given back after load. ECDSA on P-384
+(certificates, CertificateVerify, server keys) and the secp384r1 key exchange now run on
+giong-tls' own code instead of *ring*'s: a verification takes 176 µs against 481, a
+client's full handshake with a P-384 chain 794 µs against 2,030, a signature 83 µs
+against 269 and an ECDH 258 µs against 496 (aws-lc-rs is still ahead: 163, 728, 65 and
+156), with signing and ECDH checked for constant time on x86-64 and arm64. Making an
+ML-DSA key from a seed is 10% to 18% faster, ahead of aws-lc-rs with AVX-512 and still
+11% to 13% behind it with AVX2 alone. giong-flate compresses 1.2 to 2.4 times as fast at
+levels 3-9 with slightly smaller output (level 6: 88.6 MB/s against 36.9), though a
+1 KiB body takes 9.0 µs instead of 7.8. `sync::oneshot` takes no lock: a request answered
+over one takes 118 ns instead of 191 (Monoio 149). A worker returns a burst's memory after
+a quiet second: an HTTP server holds 3.33 MB 1.5 s after its load instead of 4.17
+(Tokio 3.79). Behind the new `unstable-local-sync` feature, off by default,
+`giong::sync::local` has channels between tasks of one thread at 7.0 ns a value (Monoio
+11.3). Fixed: readers that stop reading made an io_uring worker copy up to three buffer
+pools to the heap; it is now about one (7.6 MiB instead of 23-29).
+
+Behaviour change to check before upgrading: P-384 keys, signatures and secp384r1 use
+giong-tls' own code by default; `GIONG_TLS_SIG=classical` and `GIONG_TLS_KX=classical` go
+back to *ring*'s. One API is added behind a feature; none is removed or changed.
+
 ## [1.6.10] - 2026-12-06
 
 Post-quantum TLS by default, and Gióng's own JSON and deflate. TLS 1.3 and QUIC now offer
