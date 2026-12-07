@@ -25,6 +25,8 @@ mod loadgen;
 mod procs;
 mod project;
 mod record;
+#[cfg(test)]
+mod refused;
 mod report;
 mod scaffold;
 mod selfupdate;

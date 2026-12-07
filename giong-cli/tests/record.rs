@@ -330,9 +330,17 @@ fn a_regression_is_reported_with_the_place_and_the_difference() {
 fn replay_against_nothing_stops_with_a_code() {
     let dir = temp_dir("dead");
     record_session(&dir);
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = l.local_addr().unwrap();
-    drop(l);
+    // The port stays bound without listening (no SO_REUSEADDR) while the
+    // replay runs: connections are refused, and no server of a test running
+    // in parallel can be given the port, as one freed at once can.
+    let held = {
+        use socket2::{Domain, Socket, Type};
+        let s = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        s.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        s
+    };
+    let addr = held.local_addr().unwrap().as_socket().unwrap();
     let (code, r) = giong(
         &dir,
         &["record", "replay", "--base-url", &format!("http://{addr}")],

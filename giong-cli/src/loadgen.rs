@@ -783,10 +783,10 @@ mod tests {
 
     #[test]
     fn nothing_listening_fails_every_request() {
-        let addr = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // A port freed at once was given to another test's server running
+        // in parallel, which answered 3 of the requests (merge queue run
+        // 47741898858); this one stays bound for the whole run.
+        let (_held, addr) = crate::refused::refused_port();
         let o = run(&plan(addr, Some(100.0)));
         assert_eq!(o.answered(), 0);
         assert!(o.failed > 0);
