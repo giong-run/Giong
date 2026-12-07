@@ -15,9 +15,12 @@
 //! `GIONG_DEV_READY`, if set: `giong dev` reads it as "the new build is
 //! accepting" and only then retires the old one, in two steps. First it
 //! writes `s` to the old build's socket: its inherited listeners stop taking
-//! connections from the shared queue (on io_uring, the multishot accept is
-//! cancelled and what it already took is still handed to `accept`), and each
-//! answers `d` once it holds nothing more. Then the old build gets `SIGTERM`.
+//! connections from the shared queue, and each answers `d`. A listener
+//! holds no connection it has not returned: on io_uring it waits for the
+//! socket to be readable and accepts itself rather than through io_uring's
+//! accept (see [`Accepting`]), so a worker whose thread is blocked takes
+//! nothing from the queue and keeps neither the other workers nor the next
+//! build from taking connections. Then the old build gets `SIGTERM`.
 //! A connection is thus never taken by a build that is about to close it.
 //!
 //! The variables apply only to the process `giong dev` started:
@@ -35,17 +38,25 @@
 //! build has `inherit_off.rs` instead, which refuses to run under giong dev. The variable is for `giong dev` only; in production a
 //! service binds its own sockets (or takes them from systemd).
 
+#[cfg(target_os = "linux")]
+use std::cell::{Cell, RefCell};
+#[cfg(target_os = "linux")]
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{BorrowedFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use crate::sys::socket::{SockRef, Socket, Type};
 
-use crate::driver::{Driver, DriverKind, MultiIo, MultiPoll};
+use crate::driver::{Driver, MultiIo, MultiPoll};
 use crate::error::{raise, Code};
+#[cfg(target_os = "linux")]
+use crate::{driver::Io, op::Op};
 
 /// `giong dev` asked this build to stop accepting.
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -152,11 +163,99 @@ fn started_by_giong_dev() -> bool {
     parent == unsafe { libc::getppid() }
 }
 
+/// How an inherited listener accepts on io_uring: not with io_uring's
+/// accept. The kernel queues an io_uring accept on the socket as an
+/// exclusive waiter, and a new connection wakes only the first exclusive
+/// waiter in the socket's queue, whichever worker or process it belongs to.
+/// The worker's ring runs that wake-up's work (the accept itself) only when
+/// its thread enters the ring again (`DEFER_TASKRUN`), so while that thread
+/// is blocked (a handler that calls `std::thread::sleep`) every wake-up goes
+/// to it and does nothing: connections wait in the shared queue while an
+/// idle worker, or the next build, waits behind it to be woken. Instead the
+/// listener waits until the socket is readable (a poll, which wakes every
+/// waiter) and accepts without blocking itself: a blocked worker takes no
+/// connection and keeps nobody else from taking one. This is giong dev's
+/// path only; the cost of waking every worker per connection does not
+/// matter there.
+#[derive(Default)]
+pub(crate) struct Accepting {
+    /// The poll for readability, while one is armed.
+    #[cfg(target_os = "linux")]
+    readable: RefCell<Option<Op<()>>>,
+    /// `O_NONBLOCK` is set on the socket (shared by every descriptor of it,
+    /// as the readiness drivers set it too).
+    #[cfg(target_os = "linux")]
+    nonblocking: Cell<bool>,
+}
+
 /// [`ListenSocket::poll_accept`](super::ListenSocket::poll_accept) for an
-/// inherited socket: as usual until `giong dev` asks to stop; then what the
-/// multishot accept already took is still returned, the operation is
-/// cancelled and never armed again, and `d` tells `giong dev` this listener
-/// holds nothing more.
+/// inherited socket on io_uring (see [`Accepting`]). Once `giong dev` asks
+/// to stop, the poll is cancelled, nothing more is accepted, and `d` tells
+/// `giong dev` this listener holds nothing: it never holds a connection it
+/// did not return.
+#[cfg(target_os = "linux")]
+pub(crate) fn poll_accept_uring(
+    sock: &Socket,
+    accepting: &Accepting,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<Socket>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = sock.as_raw_fd();
+    loop {
+        if STOPPING.load(Ordering::Acquire) {
+            drop(accepting.readable.borrow_mut().take());
+            stopped(fd);
+            return Poll::Pending;
+        }
+        if !accepting.nonblocking.get() {
+            if let Err(e) = sock.set_nonblocking(true) {
+                return Poll::Ready(Err(e));
+            }
+            accepting.nonblocking.set(true);
+        }
+        // Close-on-exec and blocking, as io_uring's accept gives them.
+        // SAFETY: null address pointers ask for no peer address.
+        let res = unsafe {
+            libc::accept4(
+                fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if res >= 0 {
+            // SAFETY: a fresh descriptor returned by accept.
+            return Poll::Ready(Ok(unsafe { Socket::from_raw_fd(res) }));
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EAGAIN) => {}
+            Some(libc::EINTR) => continue,
+            _ => return Poll::Ready(Err(err)),
+        }
+        let mut readable = accepting.readable.borrow_mut();
+        // SAFETY: the operation points at no memory.
+        let op = readable.get_or_insert_with(|| unsafe { Op::new(Io::Readable { fd }, ()) });
+        match Pin::new(op).poll(cx) {
+            Poll::Ready((res, _, ())) => {
+                *readable = None;
+                if res < 0 && res != -libc::EINTR {
+                    return Poll::Ready(Err(io::Error::from_raw_os_error(-res)));
+                }
+            }
+            Poll::Pending => {
+                drop(readable);
+                wait_for_stop(cx.waker());
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+/// [`ListenSocket::poll_accept`](super::ListenSocket::poll_accept) for an
+/// inherited socket on a readiness driver (epoll, kqueue), which takes a
+/// connection only when asked: nothing is held, so once `giong dev` asks to
+/// stop, the listener stops at once and answers `d`.
 pub(crate) fn poll_accept(
     sock: &Socket,
     key: usize,
@@ -164,10 +263,7 @@ pub(crate) fn poll_accept(
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<Socket>> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    let stopping = STOPPING.load(Ordering::Acquire);
-    // The readiness drivers take a connection only when asked: nothing is
-    // held, so stopping is immediate.
-    if stopping && driver.kind() != DriverKind::IoUring {
+    if STOPPING.load(Ordering::Acquire) {
         stopped(sock.as_raw_fd());
         return Poll::Pending;
     }
@@ -179,10 +275,6 @@ pub(crate) fn poll_accept(
             }
             MultiPoll::Item(res) => return Poll::Ready(Err(io::Error::from_raw_os_error(-res))),
             MultiPoll::Data(_) => unreachable!("accept never receives data"),
-            MultiPoll::NeedArm if stopping => {
-                stopped(sock.as_raw_fd());
-                return Poll::Pending;
-            }
             MultiPoll::NeedArm => {
                 driver.arm_multi(
                     key,
@@ -192,13 +284,7 @@ pub(crate) fn poll_accept(
                 );
             }
             MultiPoll::Pending => {
-                if stopping {
-                    // Its last completion wakes this task, which then finds
-                    // it unarmed.
-                    driver.restart_multi(key);
-                } else {
-                    wait_for_stop(cx.waker());
-                }
+                wait_for_stop(cx.waker());
                 return Poll::Pending;
             }
         }

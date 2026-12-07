@@ -360,7 +360,7 @@ pub(crate) struct ListenSocket {
     /// A socket handed down by `giong dev`: it stops accepting when told to
     /// (see `inherit`).
     #[cfg(unix)]
-    inherited: bool,
+    inherited: Option<Box<inherit::Accepting>>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -376,7 +376,7 @@ impl ListenSocket {
             sock: ManuallyDrop::new(sock),
             accept: MultiSlot::new(MultiKind::Accept),
             #[cfg(unix)]
-            inherited: false,
+            inherited: None,
             _not_send: PhantomData,
         }
     }
@@ -385,7 +385,7 @@ impl ListenSocket {
     #[cfg(unix)]
     pub(crate) fn inherited(sock: Socket) -> Self {
         let mut listener = Self::new(sock);
-        listener.inherited = true;
+        listener.inherited = Some(Box::default());
         listener
     }
 
@@ -400,12 +400,19 @@ impl ListenSocket {
     /// The next accepted socket, not yet tied to this worker.
     pub(crate) fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<Socket>> {
         runtime::with_worker(|w| {
+            #[cfg(unix)]
+            if let Some(accepting) = &self.inherited {
+                #[cfg(target_os = "linux")]
+                if w.driver.borrow().kind() == crate::DriverKind::IoUring {
+                    return inherit::poll_accept_uring(&self.sock, accepting, cx);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = accepting;
+                let key = self.accept.key(w);
+                return inherit::poll_accept(&self.sock, key, &mut w.driver.borrow_mut(), cx);
+            }
             let key = self.accept.key(w);
             let mut driver = w.driver.borrow_mut();
-            #[cfg(unix)]
-            if self.inherited {
-                return inherit::poll_accept(&self.sock, key, &mut driver, cx);
-            }
             loop {
                 match driver.poll_multi(key, cx.waker()) {
                     MultiPoll::Item(res) if res >= 0 => {
@@ -466,6 +473,9 @@ impl ListenSocket {
 
 impl Drop for ListenSocket {
     fn drop(&mut self) {
+        // An inherited listener's poll, if armed, is cancelled first.
+        #[cfg(unix)]
+        drop(self.inherited.take());
         close_socket(&mut self.sock, &self.accept);
     }
 }
