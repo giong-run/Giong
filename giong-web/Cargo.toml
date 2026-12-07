@@ -1,6 +1,6 @@
 [package]
 name = "giong-web"
-version = "1.6.11"
+version = "1.6.12"
 edition = "2021"
 rust-version = "1.80"
 description = "A router, middleware and JSON for HTTP services on the giong thread-per-core runtime"
@@ -36,23 +36,23 @@ fast-gzip = ["dep:libdeflater"]
 websocket = ["giong-http/websocket"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.11" }
-giong-http = { path = "../giong-http", version = "1.6.11" }
+giong = { path = "..", version = "1.6.12" }
+giong-http = { path = "../giong-http", version = "1.6.12" }
 # gzip for the Compression middleware: giong's own deflate, also the one
 # giong-http's client decodes with.
-giong-flate = { path = "../giong-flate", version = "1.6.11" }
+giong-flate = { path = "../giong-flate", version = "1.6.12" }
 # The `fast-gzip` feature: libdeflate, built from source by libdeflate-sys.
 libdeflater = { version = "1.26.1", default-features = false, optional = true }
 serde = { version = "1.0.200", optional = true }
-giong-json = { path = "../giong-json", version = "1.6.11", features = ["serde"], optional = true }
+giong-json = { path = "../giong-json", version = "1.6.12", features = ["serde"], optional = true }
 tracing = { version = "0.1.40", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
-giong-http = { path = "../giong-http", version = "1.6.11", features = ["client"] }
+giong-http = { path = "../giong-http", version = "1.6.12", features = ["client"] }
 miniz_oxide = "0.9"
 serde = { version = "1.0.200", features = ["derive"] }
 # Reads the log lines, route tables and recordings in the tests.
-giong-json = { path = "../giong-json", version = "1.6.11", features = ["serde"] }
+giong-json = { path = "../giong-json", version = "1.6.12", features = ["serde"] }
 
 [[test]]
 name = "websocket"
