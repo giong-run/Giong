@@ -1848,6 +1848,12 @@ impl Uring {
     #[cold]
     fn check_heap(&mut self) {
         let budget = self.pool.count() as usize * self.pool.buf_len();
+        // Past half the budget, the stream ring gets no more buffers: a
+        // multishot receive of a reader that stopped runs dry and is not
+        // armed again until its reader reads, and the buffers evacuating
+        // frees go to the spare ones, where the ring of whole buffers can
+        // take them once stream receives take one buffer per arm.
+        self.pool.starve_packed(self.heap_queued > budget / 2);
         if self.heap_pressure {
             self.heap_pressure = self.heap_queued > budget / 2;
             return;
@@ -2234,7 +2240,7 @@ impl Uring {
             if mem::take(&mut self.starved) && self.pool.no_spare() {
                 self.evacuate();
             }
-            if self.heap_queued != 0 || self.heap_pressure {
+            if self.heap_queued != 0 || self.heap_pressure || self.pool.packed_starved() {
                 self.check_heap();
             }
             self.pool.refill();

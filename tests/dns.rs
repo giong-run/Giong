@@ -62,7 +62,12 @@ impl FakeDns {
         // the ephemeral range: Windows also reserves blocks of ports for
         // one protocol (`netsh int ipv4 show excludedportrange`), and a
         // twin in such a block is refused with WSAEACCES; on a runner 200
-        // tries in sequence all met one.
+        // tries in sequence all met one. A fresh port can be refused too:
+        // after a few hundred runs of this suite in a row, Windows
+        // answered a bind to port 0 with WSAENOBUFS (10055) while
+        // connections of earlier runs held the ephemeral ports in
+        // TIME_WAIT. Such a refusal only ends this try, so the next one
+        // picked at random, outside the ephemeral range, still finds a pair.
         let (mut busy_tcp, mut busy_udp, mut refusal) = (Vec::new(), Vec::new(), None);
         let (udp, tcp, addr) = (0..300)
             .find_map(|i| {
@@ -73,7 +78,9 @@ impl FakeDns {
                     return pair.map_err(|err| refusal = Some(err)).ok();
                 }
                 if i % 3 == 0 {
-                    let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
+                    let tcp = StdTcpListener::bind("127.0.0.1:0")
+                        .map_err(|err| refusal = Some(err))
+                        .ok()?;
                     let addr = tcp.local_addr().unwrap();
                     match StdUdpSocket::bind(addr) {
                         Ok(udp) => Some((udp, tcp, addr)),
@@ -84,7 +91,9 @@ impl FakeDns {
                         }
                     }
                 } else {
-                    let udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+                    let udp = StdUdpSocket::bind("127.0.0.1:0")
+                        .map_err(|err| refusal = Some(err))
+                        .ok()?;
                     let addr = udp.local_addr().unwrap();
                     match StdTcpListener::bind(addr) {
                         Ok(tcp) => Some((udp, tcp, addr)),
