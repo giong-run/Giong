@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "giong-redis"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "giong",
  "giong-tls",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "giong",
  "libc",

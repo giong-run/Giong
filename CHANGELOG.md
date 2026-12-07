@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.11] - 2026-12-07
+
 Gióng's own P-384, faster compression, and memory given back after load. ECDSA on P-384
 (certificates, CertificateVerify, server keys) and the secp384r1 key exchange now run on
 giong-tls' own code instead of *ring*'s: a verification takes 176 µs against 481, a
@@ -28,6 +30,97 @@ pools to the heap; it is now about one (7.6 MiB instead of 23-29).
 Behaviour change to check before upgrading: P-384 keys, signatures and secp384r1 use
 giong-tls' own code by default; `GIONG_TLS_SIG=classical` and `GIONG_TLS_KX=classical` go
 back to *ring*'s. One API is added behind a feature; none is removed or changed.
+
+### Added
+
+- **giong**: `giong::sync::local`, channels between tasks of one worker thread, behind the
+  new `unstable-local-sync` feature (off by default; not part of the 1.0 API until
+  stabilised). `local::unbounded()` and `local::bounded(n)` have the API of
+  `sync::mpsc::unbounded` and `mpsc::bounded` (the same error types, waiting senders served
+  in arrival order, cancel-safe sends and receives, the per-task budget), but their halves
+  are not `Send`, so a send and a receive take no lock and no atomic operation.
+  `bench/core.sh 5` on io_uring, ns per value: one producer 7.0 (`mpsc` 17.8, Monoio 11.3,
+  Glommio 20.2), four producers into 128 slots 11.1 (`mpsc::bounded` 30.7, Monoio 19.3,
+  Glommio 36.2), two tasks bouncing a value 88.3 (`mpsc` 157, Monoio 128, Glommio 138)
+  ([bench/results/core/local-2026-12-06](../bench/results/core/local-2026-12-06/README.md)).
+- **giong-tls**, **giong-quic**: ECDSA signatures on P-384 (SHA-384 and SHA-256, in
+  certificates and in CertificateVerify) are verified by giong-tls' own code instead of
+  *ring*'s, which is three times slower for that curve: 176 µs per verification against
+  481 µs (aws-lc-rs: 163 µs), and a client's full handshake with a P-384 chain takes
+  794 µs instead of 2,030 µs (aws-lc-rs: 728 µs). P-384 is where PKIs are moving as
+  Chrome and Edge stop trusting P-256 authority keys on 2027-03-15. Checked against every
+  P-384 case of Project Wycheproof, against *ring*, and by the new fuzz target
+  `p384_reference`; `GIONG_TLS_SIG=classical` goes back to *ring*'s code.
+- **giong-tls**, **giong-quic**: P-384 private keys (PKCS#8 or SEC 1, through
+  `Certificates::from_pem`, `from_pem_isolated` and `TlsConnector::client_auth` as before)
+  sign with giong-tls' own constant-time ECDSA, and the secp384r1 key exchange is
+  giong-tls' own: a signature takes 83 µs instead of 269 µs on *ring* (aws-lc-rs: 65 µs),
+  an ECDH 258 µs instead of 496 µs (aws-lc-rs: 156 µs), and a server's own work on a
+  full handshake with a P-384 key and secp384r1 290 µs instead of 527 µs (aws-lc-rs:
+  203 µs). The nonce is hedged (the key, the hash and 32 random bytes); `scripts/ct.sh`
+  checks key generation, ECDH and signing for constant time; *ring* verifies the
+  signatures and interoperates on secp384r1 in TLS 1.3 and 1.2; the new fuzz target
+  `p384_private_key` compares the key reader with *ring*'s. `GIONG_TLS_SIG=classical`
+  leaves P-384 keys to *ring*, `GIONG_TLS_KX=classical` leaves secp384r1 to it.
+
+### Changed
+
+- **giong**: `sync::oneshot` no longer takes a lock: its state is one atomic word, so a
+  value sent and received costs four or five atomic operations instead of about sixteen. A
+  request answered over a oneshot by a new task takes 38% less time (`bench/core.sh`
+  `oneshot`, 191 to 118 ns on io_uring, 195 to 125 on epoll), ahead of Monoio (149) and
+  Glommio (157), and a chain of tasks passing a token along oneshots 44% less (`chain`, 152
+  to 84 ns per task; Monoio 65). `bench/instr` `oneshot`: 278 to 148 instructions. No API
+  change ([bench/results/core/vm-2026-12-06](../bench/results/core/vm-2026-12-06/README.md)).
+- **giong**: a task whose waker no other thread holds (every first poll, and every poll
+  after `yield_now`) starts its poll with a plain store instead of an atomic swap:
+  `yield_now` 22% faster (17.9 to 14.0 ns), `spawn` 5% (55.0 to 52.1 ns).
+- **giong-flate** compresses 1.2 to 2.4 times as fast at levels 3-9 over the Silesia
+  corpus (level 6: 88.6 MB/s against 36.9 before), with 0.8% to 1.9% smaller output, and
+  writes 4% less at level 2 (at 0.98 times the speed). Levels 2-9 now use libdeflate's
+  match finder (16-bit positions, 3-byte and 4-byte hash heads, chains of 16-bit links)
+  and its block heuristics (blocks end where the data changes, and the shortest match
+  worth taking follows from how many distinct bytes a block holds), in safe Rust. At
+  levels 6, 8 and 9, which use libdeflate's settings, the output is within 0.06% of
+  libdeflate's size at 0.79 to 0.90 times its speed. Through a reused compressor
+  (`Deflate::reset`), an 8 KiB JSON body at level 6 takes 39 µs instead of 40 and a
+  64 KiB one 381 instead of 510; a 1 KiB one takes 9.0 µs instead of 7.8
+  (`bench/results/flate`, with every loss). No API changed.
+- **giong-tls**, **giong-quic**: making an ML-DSA signing key from a seed (what loading a
+  PKCS#8 key with a seed does) is 10% to 18% faster, and now faster than aws-lc-rs' key
+  generation on processors with AVX-512: 22.6, 38.9 and 55.9 µs for ML-DSA-44, 65 and 87
+  against 23.6, 42.0 and 62.8 µs (it was up to 17% slower). With AVX2 alone it is still
+  11% to 13% slower. ŝ1 is kept instead of transformed twice, the expanded private key is
+  no longer encoded for a key that does not keep it, and less memory is zeroed and wiped
+  (`bench/results/mldsa-sign`). Still checked by `scripts/ct.sh`.
+- **giong**: a worker gives the memory of a burst of tasks back once it has been quiet for a
+  second. After 32 tasks have ended on it, it sleeps at most a second at a time, and at the
+  end of a second in which it polled fewer than 64 tasks it empties its caches of free task
+  blocks and wakers and asks glibc to return free pages (`malloc_trim`, still at most once a
+  second per process); a busy second in which fewer than 32 tasks ended stops the look until
+  32 more have. Before, this happened only when a burst grew the task table past 4,096 slots.
+  The HTTP server of `bench/run.sh` holds 3.33 MB instead of 4.17 MB 1.5 s after its load on
+  one core (Tokio: 3.79 MB), and 4.02 instead of 5.85 MB on two cores (Tokio: 4.71 MB).
+  `bench/instr` counts move by +1 to +6 instructions per operation (spawn +0.6%, yield +0.3%,
+  the others at most +0.08%). `bench/results/quiet-release/`.
+
+### Fixed
+
+- **giong**: under `giong dev` on io_uring, a worker whose thread was blocked (a handler
+  calling `std::thread::sleep`) no longer keeps new connections from the other workers or,
+  after a restart, from the next build. io_uring's accept waits on the shared listening
+  socket as an exclusive waiter, so each new connection woke only the blocked worker, which
+  could not take it: fresh connections timed out until the old build exited. Inherited
+  listeners now wait for the socket to be readable and accept themselves. Only `giong dev`'s
+  path changes; listeners a service binds itself are untouched.
+- **giong**: readers that stop reading make an io_uring worker copy at most about one buffer
+  pool's size to the heap again, instead of up to three or more. Since the fix for receives
+  under heap pressure, a stream receive armed while the ring of whole buffers had none took
+  buffers from the packed ring, which was still refilled, so each such receive could drain a
+  whole pool's worth from the socket onto the heap. Past half the pool's size on the heap, the
+  packed ring now gets no more buffers and the ones that come back go to the spare buffers:
+  receives of readers that stopped run dry and stay unarmed until their readers read. With 128
+  such readers and an 8 MiB pool, 7.6 MiB is copied instead of 23-29 MiB.
 
 ## [1.6.10] - 2026-12-06
 
@@ -5729,7 +5822,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.10...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.11...HEAD
+[1.6.11]: https://github.com/giong-run/Giong/compare/v1.6.10...v1.6.11
 [1.6.10]: https://github.com/giong-run/Giong/compare/v1.6.9...v1.6.10
 [1.6.9]: https://github.com/giong-run/Giong/compare/v1.6.8...v1.6.9
 [1.6.8]: https://github.com/giong-run/Giong/compare/v1.6.7...v1.6.8
