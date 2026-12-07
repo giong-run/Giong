@@ -20,6 +20,15 @@ on:
       suite:
         description: "all (core + http), or prefetch (bench/prefetch.sh against main, arm64 and x86)"
         default: "all"
+      tasks:
+        description: "prefetch suite: task counts to measure (empty: bench/prefetch.sh's default)"
+        default: ""
+      conns:
+        description: "prefetch suite: connection counts to measure (empty: the default; a space: none)"
+        default: ""
+      base:
+        description: "prefetch suite: the build to compare against"
+        default: "origin/main"
 
 permissions:
   contents: read
@@ -126,9 +135,15 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
       - run: uname -r && nproc && lscpu
       - name: Prefetch benchmark
+        env:
+          TASKS_IN: ${{ inputs.tasks }}
+          CONNS_IN: ${{ inputs.conns }}
+          BASE_IN: ${{ inputs.base || 'origin/main' }}
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=65536:65536
-          BASE=origin/main bench/prefetch.sh ${{ inputs.rounds || '5' }} "$PWD/results/prefetch"
+          [ -n "$TASKS_IN" ] && export TASKS="$TASKS_IN"
+          [ -n "$CONNS_IN" ] && export CONNS="$CONNS_IN"
+          BASE="$BASE_IN" bench/prefetch.sh ${{ inputs.rounds || '5' }} "$PWD/results/prefetch"
           lscpu > results/prefetch/machine.txt
           uname -a >> results/prefetch/machine.txt
           { echo '```'; cat results/prefetch/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
