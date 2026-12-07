@@ -348,13 +348,12 @@ impl Counters {
     /// was preempted in between) takes the bit away and gives the total
     /// without the sleep. The sleep then counts from a clock reading taken
     /// after that, so no later reading counts it from before.
-    /// Returns the clock reading the sleep counts from ([`clock_ns`]).
-    pub(crate) fn sleeping(&self) -> u64 {
+    pub(crate) fn sleeping(&self) {
         let total = self.idle_ns.load(Ordering::Relaxed);
         // Before the clock is read: a reader that does not see it yet is
         // ahead of the reading.
         self.idle_ns.store(total | OPENING, Ordering::SeqCst);
-        let mut now = clock_ns();
+        let now = clock_ns();
         #[cfg(test)]
         self.gap.wait();
         if self
@@ -369,13 +368,17 @@ impl Counters {
         {
             // A reader gave up on this sleep (see `settled`): count it from
             // a reading taken after that reader's.
-            now = clock_ns();
             self.idle_ns
-                .store(total.wrapping_sub(now) | ASLEEP, Ordering::Release);
+                .store(total.wrapping_sub(clock_ns()) | ASLEEP, Ordering::Release);
         }
         #[cfg(test)]
         self.gap.announced.store(true, Ordering::SeqCst);
-        now
+    }
+
+    /// Nanoseconds asleep so far, read by the worker itself while it is
+    /// awake: the total then holds no sleep in progress.
+    pub(crate) fn own_idle_ns(&self) -> u64 {
+        self.idle_ns.load(Ordering::Relaxed) & !(ASLEEP | OPENING)
     }
 
     /// The sleep announced with [`sleeping`](Self::sleeping) is over.

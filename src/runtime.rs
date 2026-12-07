@@ -205,6 +205,10 @@ const REPLAYED: u64 = 1;
 /// poll ([`crate::record`]), so the batch that does not costs nothing.
 #[cfg(feature = "unstable-record")]
 pub(crate) const RECORDING: u8 = 4;
+/// In [`RuntimeShared::measuring`]: a worker of the runtime has
+/// [`Builder::max_send_delay`], whose turns take the measured path, so that
+/// a runtime without it pays nothing for it.
+pub(crate) const SENDS_EARLY: u8 = 8;
 
 impl RuntimeShared {
     fn new(workers: usize, lanes: LaneConfig, by_cpu_time: bool) -> io::Result<Arc<Self>> {
@@ -606,9 +610,10 @@ pub(crate) struct Worker {
     /// `park_spin` spins only when the last sleep lasted at most this long,
     /// in nanoseconds: `u64::MAX` for `spin`, which always does.
     spin_after_ns: u64,
-    /// How long the last sleep lasted, in nanoseconds (`u64::MAX` before the
-    /// first).
-    last_sleep_ns: Cell<u64>,
+    /// [`Counters::own_idle_ns`](crate::observe::Counters::own_idle_ns)
+    /// when `park_spin` last looked (see [`slept_briefly`](Self::slept_briefly)),
+    /// `u64::MAX` before the first look.
+    idle_at_park: Cell<u64>,
     /// Work that arrives without a completion (an IPC ring another process
     /// writes), watched while the worker spins (see [`SpinProbe`]).
     probes: RefCell<Vec<Probe>>,
@@ -854,6 +859,10 @@ impl Worker {
                 let _ = shared.cpu_clock.set((clock, started));
             }
         }
+        let send_delay_ticks = send_delay_ticks(cfg.send_delay, driver_kind);
+        if send_delay_ticks.is_some() {
+            rt.set_measuring(SENDS_EARLY, true);
+        }
         let timers = Timers::new();
         let epoch = timers.epoch();
         let worker = Rc::new(Self {
@@ -861,7 +870,7 @@ impl Worker {
             shared,
             rt,
             driver_kind,
-            send_delay_ticks: send_delay_ticks(cfg.send_delay, driver_kind),
+            send_delay_ticks,
             driver: RefCell::new(driver),
             deferred: RefCell::new(Deferred::default()),
             deferred_waiting: Cell::new(false),
@@ -884,7 +893,7 @@ impl Worker {
                 (None, Some(busy)) => u64::try_from(busy.as_nanos()).unwrap_or(u64::MAX) - 1,
                 _ => u64::MAX,
             },
-            last_sleep_ns: Cell::new(u64::MAX),
+            idle_at_park: Cell::new(u64::MAX),
             probes: RefCell::new(Vec::new()),
             next_probe: Cell::new(0),
             park_work: Cell::new(0),
@@ -1121,7 +1130,7 @@ impl Worker {
             // short: then waking it again soon would cost more than watching
             // for the work.
             if let Some(spin) = self.park_spin {
-                if self.last_sleep_ns.get() <= self.spin_after_ns {
+                if self.slept_briefly() {
                     // Hand queued submissions (responses!) to the kernel
                     // first, then watch for new work without giving up the CPU.
                     let graveyard = self.driver.borrow_mut().poll();
@@ -1160,11 +1169,9 @@ impl Worker {
             // sleep, which costs a system call anyway. Said before the sleep
             // as well as after, so that a reader sees a sleep in progress.
             let sleeps = matches!(mode, Park::Wait(_));
-            let slept_from = if sleeps {
-                self.shared.counters.sleeping()
-            } else {
-                0
-            };
+            if sleeps {
+                self.shared.counters.sleeping();
+            }
             let graveyard = self.driver.borrow_mut().park(mode);
             self.polled_since_io.set(0);
             self.shared.bell.unpark();
@@ -1172,7 +1179,6 @@ impl Worker {
                 // The reading that ends the sleep is the clock of the turn
                 // that starts: the timers fire by it, with no second read.
                 let now = self.shared.counters.woke();
-                self.last_sleep_ns.set(now.wrapping_sub(slept_from));
                 // Buffers of cancelled operations: dropped outside the
                 // driver borrow.
                 bury(graveyard);
@@ -1182,6 +1188,23 @@ impl Worker {
                 self.fire_timers();
             }
         }
+    }
+
+    /// Whether `park_spin` spins before this sleep: always with
+    /// [`Builder::spin_before_park`]; with [`Builder::spin_when_busy`], when
+    /// the worker slept at most its duration since it last looked, that is
+    /// through the last sleep (or not at all, when the last spin found work).
+    /// Read from the idle total the sleeps keep anyway, so that the sleep
+    /// itself pays nothing for it.
+    #[inline]
+    fn slept_briefly(&self) -> bool {
+        if self.spin_after_ns == u64::MAX {
+            return true;
+        }
+        let idle = self.shared.counters.own_idle_ns();
+        let last = self.idle_at_park.replace(idle);
+        // `u64::MAX` before the first look: no sleep to judge by yet.
+        last != u64::MAX && idle.wrapping_sub(last) <= self.spin_after_ns
     }
 
     /// Gives the memory that a burst of tasks freed back once the worker

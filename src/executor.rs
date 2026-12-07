@@ -858,19 +858,8 @@ impl Worker {
         // per poll.
         let measuring = self.rt.measuring();
         let budget = self.queue.borrow().len();
-        // With `Builder::max_send_delay`, in a turn of several tasks a long
-        // poll may hand what the turn queued to the kernel at once (see
-        // `submit_after_long_poll`); a turn of one or two has little to gain.
-        let flush = budget > 2 && self.send_delay_ticks.is_some();
         if measuring != 0 {
-            self.set_tracing(measuring & runtime::TRACING != 0);
-            if flush {
-                self.run_batch::<true, true>(poll_main, measuring, budget);
-            } else {
-                self.run_batch::<true, false>(poll_main, measuring, budget);
-            }
-        } else if flush {
-            self.run_batch_flushing(poll_main, budget);
+            self.run_measured(poll_main, measuring, budget);
         } else {
             // Request tracing, if it was on, is turned off by the next
             // request (see `RequestTrace::start`).
@@ -879,12 +868,28 @@ impl Worker {
         self.shared.counters.between_polls();
     }
 
-    /// `run_batch` for a turn that hands long polls' work to the kernel as
-    /// it goes: out of line, so that the event loop's own copy of the usual
-    /// turn stays as it was.
+    /// A turn while the runtime measures, records, or sends early
+    /// ([`runtime::SENDS_EARLY`]): out of line, so that the usual turn pays
+    /// one test for all of them.
     #[inline(never)]
-    fn run_batch_flushing(&self, poll_main: &mut dyn FnMut(), budget: usize) {
-        self.run_batch::<false, true>(poll_main, 0, budget);
+    fn run_measured(&self, poll_main: &mut dyn FnMut(), measuring: u8, budget: usize) {
+        // With `Builder::max_send_delay`, in a turn of several tasks a long
+        // poll may hand what the turn queued to the kernel at once (see
+        // `submit_after_long_poll`); a turn of one or two has little to gain.
+        let flush = budget > 2 && self.send_delay_ticks.is_some();
+        let timed = measuring & !runtime::SENDS_EARLY;
+        if timed != 0 {
+            self.set_tracing(timed & runtime::TRACING != 0);
+            if flush {
+                self.run_batch::<true, true>(poll_main, timed, budget);
+            } else {
+                self.run_batch::<true, false>(poll_main, timed, budget);
+            }
+        } else if flush {
+            self.run_batch::<false, true>(poll_main, 0, budget);
+        } else {
+            self.run_batch::<false, false>(poll_main, 0, budget);
+        }
     }
 
     /// Tells request tracing on this thread whether it is on.
@@ -930,7 +935,10 @@ impl Worker {
         }
     }
 
-    #[cfg_attr(feature = "unstable-record", inline(always))]
+    // Inlined into each caller: the event loop's usual turn and each copy
+    // in `run_measured` are then one function each, as the usual turn was
+    // before `run_measured` had a copy of it too.
+    #[inline(always)]
     fn run_batch<const TIMED: bool, const FLUSH: bool>(
         &self,
         poll_main: &mut dyn FnMut(),
@@ -1004,17 +1012,16 @@ impl Worker {
                 self.timed(location, start, measuring);
             }
 
-            let mut tasks = self.tasks.borrow_mut();
-            let abort = tasks.get(id).map(|slot| slot.abort).unwrap_or(true);
-            if finished || abort {
-                tasks.remove(id);
-                drop(tasks);
-                self.retire(task);
-            } else {
-                if let Some(slot) = tasks.get_mut(id) {
+            {
+                let mut tasks = self.tasks.borrow_mut();
+                let abort = tasks.get(id).map(|slot| slot.abort).unwrap_or(true);
+                if finished || abort {
+                    tasks.remove(id);
+                    drop(tasks);
+                    self.retire(task);
+                } else if let Some(slot) = tasks.get_mut(id) {
                     slot.task = Some(task);
                 }
-                drop(tasks);
             }
             #[cfg(target_os = "linux")]
             if FLUSH {
