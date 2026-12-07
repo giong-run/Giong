@@ -8,6 +8,71 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.13] - 2026-12-07
+
+A WebSocket broadcast that holds under overload, and the last crypto gaps to aws-lc-rs
+closed. A giong-http server that broadcasts small frames no longer falls behind for good
+when it is pushed past what one core can write: in a 1,000-user chat room on one core,
+12,000 messages/s offered now delivers 11.9M messages/s at 16 MB, where it delivered 0.57M
+at 1.5 GB, against Bun's 8.3M at 79 MB; and a broadcast frame goes out in the same turn of
+the event loop, so the median delivery at 1,000 messages/s takes 2.9-3.5 ms instead of
+4.7-6.2 (Bun 2.9). X25519 is now level with aws-lc-rs (client 26.9 µs against 27.2,
+server 26.7 against 27.0), a TLS client's P-384 ECDH takes 151 µs (aws-lc-rs 166), and an
+ML-DSA key pair 19.3, 32.5 and 48.9 µs for ML-DSA-44, -65 and -87 (aws-lc-rs 24.4, 42.4
+and 66.9). Still slower than aws-lc-rs: the P-384 shared secret alone (124.7 µs against
+120.3) and ML-DSA-87 key generation without AVX-512 (3%). giong-flate decompresses at 0.92
+times libdeflate 1.27's speed over Silesia, up from 0.77-0.80, and gzip bodies of 8 KiB to
+1 MiB take up to 33% less time; still in safe Rust.
+
+Behaviour change to check before upgrading: giong-http's WebSocket writes a broadcast
+frame in the turn that queued it, and `max_queued_bytes` now bounds the memory a send
+queue really holds. No API is added, removed or changed.
+
+### Changed
+
+- **giong-flate** decompresses at 0.92 times the speed of libdeflate 1.27 over the Silesia
+  corpus (one stream, level 6), against 0.77 to 0.80 before: 1.15 to 1.19 times as fast,
+  measured against libdeflate in the same run, and 0.86 to 0.99 times libdeflate's speed
+  per file on its own stream. The decoder takes libdeflate
+  1.27's table layout: one entry holds two literals, or a literal and a short length, when
+  their codes fit in its 12 bits together; a block gets those entries only when it has
+  room to gain from them. gzip bodies of 8 KiB to 1 MiB take up to 33% less time, and 1
+  KiB bodies the same or less. Safe Rust, no API change
+  ([bench/results/flate](../bench/results/flate/README.md)).
+- **giong-tls**, **giong-quic**: X25519, P-384 and ML-DSA key generation are faster, and
+  close most of what was left between them and aws-lc-rs. Every inversion of X25519 and
+  P-384 runs Bernstein and Yang's division steps on one packed 64-bit word per block of
+  twenty, as s2n-bignum does (`cmov` assembly on x86-64, the same in Rust elsewhere): an
+  X25519 inversion takes 1.29 µs instead of 1.67. P-384's point doubling computes its three
+  linear combinations with one `mulx` block each and no longer waits on one of them. ML-DSA
+  draws its secret vectors sixteen half-bytes at a time with AVX2. On a 4-vCPU Xeon: a
+  client's side of X25519 takes 26.9 µs (was 28.7), level with aws-lc-rs' 27.2, and a
+  server's 26.7 µs (was 27.1; aws-lc-rs 27.0); P-384 ECDH as a TLS client does it takes 151
+  µs (was 164; aws-lc-rs 166), the SecP384r1MLKEM1024 client side 177 µs (was 186;
+  aws-lc-rs 203) and server side 167 µs (was 175; 184), a P-384 signature 33.4 µs (was
+  34.6; 68.0). An ML-DSA key pair takes 19.3, 32.5 and 48.9 µs for ML-DSA-44, -65 and -87
+  (was 23.7, 40.1 and 59.0; aws-lc-rs 24.4, 42.4 and 66.9), and 24.8, 40.1 and 68.9 µs on a
+  processor with AVX2 but not AVX-512 (was 28.9, 49.2 and 72.1). Still slower than
+  aws-lc-rs: the P-384 shared secret alone (124.7 µs against 120.3) and ML-DSA-87 key
+  generation without AVX-512 (3%). Every path stays constant time (`scripts/ct.sh`). Raw
+  data in `bench/results/crypto-gaps`.
+- **giong-http**: a frame queued by a WebSocket broadcast is written in the same turn of the
+  event loop, together with every frame the turn's other tasks queue for that connection, not
+  one turn later: the median time from a chat message to its delivery to 1,000 users at 1,000
+  messages/s goes from 4.7-6.2 ms to 2.9-3.5 ms (Bun: 2.9 ms).
+
+### Fixed
+
+- **giong-http**: a WebSocket server that broadcasts small frames with `WebSocket::queue` no
+  longer collapses when it is pushed past what one core can write. Each frame was queued on
+  every connection as a piece of its own, and each write of 64 pieces moved all the others, so
+  the further behind a connection was, the slower it was written: in a 1,000-user chat room on
+  one core, 12,000 messages/s offered delivered 0.57M messages/s at 1.5 GB RSS. Small frames
+  are now copied onto a few buffers per connection that each write takes whole, and
+  `max_queued_bytes` bounds the memory a queue really holds: the same load delivers 11.9M
+  messages/s at 16 MB, against Bun's 8.3M (69% of what was offered) at 79 MB
+  ([#793](https://github.com/giong-run/Giong/issues/793)).
+
 ## [1.6.12] - 2026-12-07
 
 P-384 faster than aws-lc-rs, and a second post-quantum hybrid. giong-tls' own P-384 now
@@ -5869,7 +5934,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.12...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.13...HEAD
+[1.6.13]: https://github.com/giong-run/Giong/compare/v1.6.12...v1.6.13
 [1.6.12]: https://github.com/giong-run/Giong/compare/v1.6.11...v1.6.12
 [1.6.11]: https://github.com/giong-run/Giong/compare/v1.6.10...v1.6.11
 [1.6.10]: https://github.com/giong-run/Giong/compare/v1.6.9...v1.6.10

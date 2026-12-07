@@ -1,6 +1,6 @@
 [package]
 name = "giong-json"
-version = "1.6.12"
+version = "1.6.13"
 edition = "2021"
 rust-version = "1.80"
 description = "JSON for giong: strict parsing with limits and coded errors, insertion-ordered objects, numbers kept exactly, in safe Rust with no dependencies"

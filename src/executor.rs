@@ -8,7 +8,7 @@
 //! through the worker's injector and its eventfd.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
@@ -212,19 +212,36 @@ impl fmt::Display for JoinError {
 impl std::error::Error for JoinError {}
 
 struct JoinState<T> {
-    result: RefCell<Option<Result<T, JoinError>>>,
-    waker: RefCell<Option<Waker>>,
+    /// Written once by [`complete`](Self::complete), moved out once by
+    /// [`take`](Self::take): plain cells, not `RefCell`s, as the task and its
+    /// handle live on one thread and neither method calls out while it
+    /// holds a reference into them. `ManuallyDrop` so that the usual drop,
+    /// of a result already taken and no waker, is two tests inlined into
+    /// the task's drop (see `Drop`).
+    result: ManuallyDrop<UnsafeCell<Option<Result<T, JoinError>>>>,
+    waker: ManuallyDrop<Cell<Option<Waker>>>,
     finished: Cell<bool>,
 }
 
 impl<T> JoinState<T> {
+    fn new() -> Self {
+        Self {
+            result: ManuallyDrop::new(UnsafeCell::new(None)),
+            waker: ManuallyDrop::new(Cell::new(None)),
+            finished: Cell::new(false),
+        }
+    }
+
+    #[inline]
     fn complete(&self, result: Result<T, JoinError>) {
         if self.finished.replace(true) {
             return;
         }
-        *self.result.borrow_mut() = Some(result);
-        let waker = self.waker.borrow_mut().take();
-        if let Some(waker) = waker {
+        // SAFETY: `finished` was false, so no result was written yet (the
+        // write drops nothing), and no reference into the cell is alive
+        // (`take` keeps none).
+        unsafe { std::ptr::write(self.result.get(), Some(result)) };
+        if let Some(waker) = self.waker.take() {
             waker.wake();
         }
     }
@@ -233,8 +250,33 @@ impl<T> JoinState<T> {
         self.finished.get()
     }
 
+    #[inline(always)]
     fn take(&self) -> Option<Result<T, JoinError>> {
-        self.result.borrow_mut().take()
+        // SAFETY: as in `complete`: one thread, no reference kept.
+        unsafe { (*self.result.get()).take() }
+    }
+}
+
+impl<T> Drop for JoinState<T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // A handle that awaited its task took the result, and a finished
+        // task's handle holds no waker: nothing to drop, and no call.
+        if self.result.get_mut().is_some() || self.waker.get_mut().is_some() {
+            self.drop_slowly();
+        }
+    }
+}
+
+impl<T> JoinState<T> {
+    #[cold]
+    #[inline(never)]
+    fn drop_slowly(&mut self) {
+        // SAFETY: called once, from `drop`; the fields are not used after.
+        unsafe {
+            ManuallyDrop::drop(&mut self.result);
+            ManuallyDrop::drop(&mut self.waker);
+        }
     }
 }
 
@@ -249,8 +291,16 @@ pub struct JoinHandle<T> {
 }
 
 impl<T> JoinHandle<T> {
+    #[inline(always)]
     fn state(&self) -> &JoinState<T> {
-        self.task.join_state()
+        let task: &dyn Joinable<T> = &*self.task;
+        // SAFETY: every `Joinable<T>` is a `LocalTask<F>` with
+        // `F::Output = T` (the trait is private and has that one impl),
+        // which is `repr(C)` with its `JoinState<T>` first: the data pointer
+        // of the trait object points at it. Read this way rather than
+        // through the trait object's vtable, which cost an indirect call on
+        // every poll of the handle.
+        unsafe { &*(task as *const dyn Joinable<T>).cast::<JoinState<T>>() }
     }
 
     /// Cancels the task: its future is dropped at the next opportunity and the
@@ -294,6 +344,7 @@ impl<T> JoinHandle<T> {
 impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(result) = self.state().take() {
             return Poll::Ready(result);
@@ -302,11 +353,13 @@ impl<T> Future for JoinHandle<T> {
             !self.state().is_finished(),
             "JoinHandle polled after completion"
         );
-        let mut waker = self.state().waker.borrow_mut();
-        match &*waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => *waker = Some(cx.waker().clone()),
-        }
+        let state = self.state();
+        let old = state.waker.take();
+        let new = match old {
+            Some(w) if w.will_wake(cx.waker()) => w,
+            _ => cx.waker().clone(),
+        };
+        state.waker.set(Some(new));
         Poll::Pending
     }
 }
@@ -486,7 +539,9 @@ impl<T> fmt::Debug for RemoteJoinHandle<T> {
 /// side by side, and every task would take twice the memory its future
 /// needs. A server holds one task per connection, so that was most of what
 /// an idle connection cost.
+#[repr(C)]
 struct LocalTask<F: Future> {
+    /// First, at the start of the value: see [`JoinHandle::state`].
     join: JoinState<F::Output>,
     /// Pinned in the `TaskBox`: never moved out, dropped in place (set to `None`)
     /// as soon as it finishes or the executor lets go of the task.
@@ -513,11 +568,21 @@ impl<F: Future> Runnable for LocalTask<F> {
         // in it is the task's panic.
         let dropped = panic::catch_unwind(AssertUnwindSafe(|| *slot = None));
         drop(slot);
-        self.join.complete(panicked_in_drop(result, dropped));
+        let result = match dropped {
+            // The usual case, without moving the result through a call.
+            Ok(()) => result,
+            Err(payload) => panicked_in_drop(result, Err(payload)),
+        };
+        self.join.complete(result);
         Poll::Ready(())
     }
 
     fn cancel(&self) {
+        // A finished task (every task the executor lets go of after its last
+        // poll) has dropped its future and told its handle already.
+        if self.join.is_finished() {
+            return;
+        }
         // Dropped in place, never moved out (see `run`): an `async` block
         // that holds a borrow of its own locals across an `.await` would
         // otherwise run its destructors against the copy it was moved from.
@@ -528,16 +593,14 @@ impl<F: Future> Runnable for LocalTask<F> {
     }
 }
 
-/// The [`JoinHandle`]'s view of a task: its result slot, whatever the future.
-trait Joinable<T> {
-    fn join_state(&self) -> &JoinState<T>;
-}
+/// The [`JoinHandle`]'s view of a task: its result slot, whatever the
+/// future. Implemented by [`LocalTask`] only, whose `JoinState` the handle
+/// finds at the start of the value (see [`JoinHandle::state`]); the trait
+/// object carries the task's size and destructor, for the handle that
+/// drops the last reference.
+trait Joinable<T> {}
 
-impl<F: Future> Joinable<F::Output> for LocalTask<F> {
-    fn join_state(&self) -> &JoinState<F::Output> {
-        &self.join
-    }
-}
+impl<F: Future> Joinable<F::Output> for LocalTask<F> {}
 
 /// The task behind a [`RemoteJoinHandle`], on its own worker. Written out by
 /// hand for the same reason as [`LocalTask`].
@@ -819,11 +882,7 @@ impl Worker {
         W: FnOnce(TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable>,
     {
         let task = TaskBox::with(|| LocalTask {
-            join: JoinState {
-                result: RefCell::new(None),
-                waker: RefCell::new(None),
-                finished: Cell::new(false),
-            },
+            join: JoinState::new(),
             fut: RefCell::new(Some(fut)),
         });
 
@@ -831,12 +890,9 @@ impl Worker {
         self.next_task_uid.set(uid + 1);
 
         let mut tasks = self.tasks.borrow_mut();
-        let slot = tasks.insert_inline(TaskSlot {
-            task: None,
-            location,
-            uid,
-            abort: false,
-        });
+        // The slot is known before the task is built, so that the task is
+        // written into it once.
+        let slot = tasks.vacant_key();
         let waker_state = self.task_waker(slot);
         // SAFETY: both casts only unsize.
         let handle_task = unsafe {
@@ -845,11 +901,19 @@ impl Worker {
         };
         // SAFETY: as above.
         let task = unsafe { task.unsize(|p| p as *mut Shared<dyn Runnable>) };
-        let task = Task {
-            state: waker_state,
-            fut: TaskRef(wrap(task)),
-        };
-        tasks.get_mut(slot).expect("slot just inserted").task = Some(task);
+        let task = TaskRef(wrap(task));
+        // Built where it is stored: a `TaskSlot` made first and then moved
+        // into the table was copied through the stack, with loads wider than
+        // the stores that wrote it (a stalled store forward on every spawn).
+        tasks.fill_vacant(move || TaskSlot {
+            task: Some(Task {
+                state: waker_state,
+                fut: task,
+            }),
+            location,
+            uid,
+            abort: false,
+        });
         drop(tasks);
         self.queue.borrow_mut().push_back(slot);
         self.shared.counters.spawned();
