@@ -1,0 +1,9 @@
+stack	key exchange	handshake	median us	fastest us
+giong	X25519MLKEM768	full	314.2	297.1
+giong	X25519MLKEM768	resumed	163.6	157.6
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	307.1	301.2
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	173.2	168.4
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	397.3	376.5
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	271.7	250.4
+tokio-rustls (ring)	X25519	full	346.5	325.7
+tokio-rustls (ring)	X25519	resumed	202.5	200.0
