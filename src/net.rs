@@ -1402,7 +1402,10 @@ impl StreamSocket {
             return None;
         }
         runtime::with_worker(|w| {
-            let others = !w.queue.borrow().is_empty();
+            // Tasks left for the end of the batch (`spawn_at_turn_end`)
+            // count as runnable: their sends go to the kernel together.
+            let others =
+                !w.queue.borrow().is_empty() || w.turn_end.get() & runtime::LATE_WAITING != 0;
             // Which tasks are runnable is the schedule's, which a replay
             // follows from the recording.
             #[cfg(feature = "unstable-record")]

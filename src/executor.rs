@@ -741,6 +741,59 @@ impl Worker {
         })
     }
 
+    /// [`spawn_local`](Self::spawn_local), with the task's first poll at the
+    /// end of the batch of tasks running now, before the turn's I/O goes to
+    /// the kernel, instead of in the next batch. Outside a batch (or while
+    /// recording), a plain spawn.
+    pub(crate) fn spawn_at_turn_end<F>(&self, fut: F, location: Location) -> JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+    {
+        let handle = self.spawn_local(fut, location);
+        if self.can_defer() {
+            let mut queue = self.queue.borrow_mut();
+            if queue.back() == Some(&handle.slot) {
+                queue.pop_back();
+                self.defer(handle.slot);
+            }
+        }
+        handle
+    }
+
+    /// Whether a task may be left for the end of the running batch: a batch
+    /// is running, and it is not that end already.
+    pub(crate) fn can_defer(&self) -> bool {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return false;
+        }
+        self.shared.counters.in_batch() && !self.late_running.get()
+    }
+
+    /// Leaves runnable task `id` for the end of the running batch.
+    pub(crate) fn defer(&self, id: usize) {
+        self.late.borrow_mut().push_back(id);
+        self.turn_end
+            .set(self.turn_end.get() | runtime::LATE_WAITING);
+    }
+
+    /// The end of a batch (from the event loop, which saw `LATE_WAITING`):
+    /// polls the tasks left for it, in the order they were left. Tasks they
+    /// spawn or wake wait for the next batch.
+    #[cold]
+    pub(crate) fn run_late(&self, poll_main: &mut dyn FnMut()) {
+        let n = self.late.borrow().len();
+        self.late_running.set(true);
+        let measuring = self.rt.measuring();
+        if measuring != 0 {
+            self.run_batch::<true, true>(poll_main, measuring, n);
+        } else {
+            self.run_batch::<false, true>(poll_main, 0, n);
+        }
+        self.late_running.set(false);
+        self.shared.counters.between_polls();
+    }
+
     /// [`spawn_local`](Self::spawn_local) for a task of a budget. The
     /// future is polled by the same code as outside budgets (a wrapper
     /// around the future would compile each spawned future's poll twice, and
@@ -857,13 +910,14 @@ impl Worker {
         // and request tracing turned off cost no clock reads and no branches
         // per poll.
         let measuring = self.rt.measuring();
+        let budget = self.queue.borrow().len();
         if measuring != 0 {
             self.set_tracing(measuring & runtime::TRACING != 0);
-            self.run_batch::<true>(poll_main, measuring);
+            self.run_batch::<true, false>(poll_main, measuring, budget);
         } else {
             // Request tracing, if it was on, is turned off by the next
             // request (see `RequestTrace::start`).
-            self.run_batch::<false>(poll_main, 0);
+            self.run_batch::<false, false>(poll_main, 0, budget);
         }
         self.shared.counters.between_polls();
     }
@@ -912,11 +966,18 @@ impl Worker {
     }
 
     #[cfg_attr(feature = "unstable-record", inline(always))]
-    fn run_batch<const TIMED: bool>(&self, poll_main: &mut dyn FnMut(), measuring: u8) {
-        let budget = self.queue.borrow().len();
+    fn run_batch<const TIMED: bool, const LATE: bool>(
+        &self,
+        poll_main: &mut dyn FnMut(),
+        measuring: u8,
+        budget: usize,
+    ) {
         let counters = &self.shared.counters;
+        // The run queue, or the tasks left for the batch's end (which never
+        // enter the run queue ahead of the tasks waiting there).
+        let source = if LATE { &self.late } else { &self.queue };
         for _ in 0..budget {
-            let Some(id) = self.queue.borrow_mut().pop_front() else {
+            let Some(id) = source.borrow_mut().pop_front() else {
                 break;
             };
             crate::driver::refill_budget();
@@ -1004,6 +1065,9 @@ impl Worker {
             }
         }
         self.queue.borrow_mut().clear();
+        self.late.borrow_mut().clear();
+        self.turn_end
+            .set(self.turn_end.get() & !runtime::LATE_WAITING);
     }
 }
 
@@ -1021,6 +1085,69 @@ where
 {
     let location = std::panic::Location::caller();
     runtime::with_worker(|w| w.spawn_local(fut, location))
+}
+
+/// Spawns a task on the current worker whose first poll comes at the end of
+/// the batch of tasks running now, before the turn's I/O is handed to the
+/// kernel: an operation it starts then goes out in this turn, not the next.
+/// Called outside a running task, a plain [`spawn`].
+///
+/// Hidden from the documentation and outside the semver promise: it exists
+/// for `giong-http`'s WebSocket writer, which a broadcast starts while the
+/// publishing task runs.
+///
+/// # Panics
+///
+/// Outside a giong runtime, as [`spawn`].
+#[doc(hidden)]
+#[track_caller]
+pub fn spawn_at_turn_end<F>(fut: F) -> JoinHandle<F::Output>
+where
+    F: Future + 'static,
+{
+    let location = std::panic::Location::caller();
+    runtime::with_worker(|w| w.spawn_at_turn_end(fut, location))
+}
+
+/// Called while the worker runs a batch of tasks, waits for the end of that
+/// batch: the task is polled again after the batch's other tasks, before
+/// the turn's I/O is handed to the kernel. Anywhere else (at the end of a
+/// batch already, or outside a task), returns at once.
+///
+/// Hidden from the documentation and outside the semver promise: it exists
+/// for `giong-http`'s WebSocket writer, which waits there for the frames
+/// that the batch's other tasks queue, to write them all at once.
+#[doc(hidden)]
+pub async fn yield_to_turn_end() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        let deferred = runtime::try_with_worker(|w| {
+            if !w.can_defer() {
+                return false;
+            }
+            let before = w.queue.borrow().len();
+            cx.waker().wake_by_ref();
+            let moved = {
+                let mut queue = w.queue.borrow_mut();
+                (queue.len() == before + 1).then(|| queue.pop_back().expect("just queued"))
+            };
+            // Our own wake-up, just queued: moved to the batch's end.
+            if let Some(id) = moved {
+                w.defer(id);
+            }
+            true
+        })
+        .unwrap_or(false);
+        if !deferred {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        Poll::Pending
+    })
+    .await
 }
 
 /// Yields to the executor, letting other tasks and pending I/O make progress.

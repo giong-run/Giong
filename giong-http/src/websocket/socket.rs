@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
@@ -29,11 +30,19 @@ pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// write), not copied after their head.
 const SEPARATE_AT: usize = 16 * 1024;
 
-/// Pieces a single write takes at most.
 /// A batch of frames up to this many bytes is copied into one buffer
 /// before it is written.
 const COALESCE_UP_TO: usize = 4096;
+/// Pieces a single write takes at most.
 const MAX_PIECES: usize = 64;
+/// A shared [`Frame`](super::Frame) up to this size is copied onto the
+/// queue's last buffer instead of being queued as a piece of its own:
+/// thousands of small broadcast frames then wait as a few buffers that
+/// each write takes whole, not as thousands of pieces that a write takes
+/// [`MAX_PIECES`] at a time.
+const SHARE_FROM: usize = 1024;
+/// The first size of a buffer that small frames are copied into.
+const START_BUFFER: usize = 512;
 
 /// The limits of a connection, from [`Config`](super::Config).
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +220,18 @@ impl Io {
 
 fn error(code: Code, message: &'static str, fix: &'static str) -> io::Error {
     Error::new(code, message, fix).into()
+}
+
+/// `GIONG-E1133`: [`Inner::queue`] refused a frame.
+#[cold]
+fn queue_full() -> io::Error {
+    error(
+        Code::WebSocketQueueFull,
+        "the peer reads slower than frames are queued for it: its send queue \
+         is at max_queued_bytes",
+        "drop the frame for this peer, or close it (a slow consumer); raise \
+         websocket::Config::max_queued_bytes for larger bursts",
+    )
 }
 
 pub(crate) fn closed() -> io::Error {
@@ -482,7 +503,10 @@ struct Rx {
 /// The frames waiting to be sent, and who sends them.
 #[derive(Default)]
 struct Tx {
-    queue: Vec<Piece>,
+    /// Taken from the front by the writer, appended to at the back: a
+    /// deque, so that a write of the first [`MAX_PIECES`] does not move
+    /// all the others.
+    queue: VecDeque<Piece>,
     /// Bytes in `queue`.
     queued: usize,
     /// A task is writing: the one whose `send` found nobody writing, or a
@@ -501,16 +525,28 @@ struct Tx {
     /// was done.
     shutdown: bool,
     shut: bool,
+    /// How many of our own bytes the last write took: the size a new
+    /// buffer for small frames starts at, so that a steady broadcast does
+    /// not grow one from a single frame each turn.
+    last_owned: u16,
 }
 
 impl Tx {
     /// Appends bytes, to the last piece if it is ours and small.
     fn push_bytes(&mut self, bytes: &[u8]) {
-        match self.queue.last_mut() {
+        match self.queue.back_mut() {
             Some(Piece::Owned(v)) if v.len() + bytes.len() <= SEPARATE_AT * 4 => {
                 v.extend_from_slice(bytes)
             }
-            _ => self.queue.push(Piece::Owned(bytes.to_vec())),
+            _ => {
+                // Room for the frames that usually follow (a broadcast
+                // queues frame after frame), instead of growing 2x from
+                // one small frame.
+                let start = START_BUFFER.max(usize::from(self.last_owned));
+                let mut v = Vec::with_capacity(bytes.len().max(start));
+                v.extend_from_slice(bytes);
+                self.queue.push_back(Piece::Owned(v));
+            }
         }
         self.queued += bytes.len();
         self.total += bytes.len() as u64;
@@ -519,7 +555,7 @@ impl Tx {
     /// Appends a buffer of ours: taken as it is when nothing small waits
     /// before it, copied onto the last piece otherwise.
     fn push_owned(&mut self, bytes: Vec<u8>) {
-        match self.queue.last() {
+        match self.queue.back() {
             Some(Piece::Owned(v)) if v.len() + bytes.len() <= SEPARATE_AT * 4 => {
                 self.push_bytes(&bytes)
             }
@@ -528,7 +564,7 @@ impl Tx {
                 if self.queue.capacity() == 0 {
                     self.queue.reserve(8);
                 }
-                self.queue.push(Piece::Owned(bytes));
+                self.queue.push_back(Piece::Owned(bytes));
                 self.queued += n;
                 self.total += n as u64;
             }
@@ -537,17 +573,17 @@ impl Tx {
 
     fn push_piece(&mut self, piece: Piece) {
         let n = piece.as_ref().len();
-        if let Piece::Owned(v) = &piece {
-            if v.len() < SEPARATE_AT {
-                return self.push_bytes(v);
-            }
+        match &piece {
+            Piece::Owned(v) if v.len() < SEPARATE_AT => return self.push_bytes(v),
+            Piece::Shared(s) if s.len() <= SHARE_FROM => return self.push_bytes(s),
+            _ => {}
         }
         if self.queue.capacity() == 0 {
             // Room for a burst at once (a broadcast queues frame after
             // frame), instead of growing 4, 8, 16.
             self.queue.reserve(8);
         }
-        self.queue.push(piece);
+        self.queue.push_back(piece);
         self.queued += n;
         self.total += n as u64;
     }
@@ -1096,18 +1132,24 @@ impl Inner {
     }
 
     pub(crate) fn queue(self: &Rc<Self>, bytes: &Rc<[u8]>) -> io::Result<()> {
-        {
-            let tx = self.tx.borrow();
-            if tx.queued + bytes.len() > self.settings.max_queued && tx.queued > 0 {
-                return Err(error(
-                    Code::WebSocketQueueFull,
-                    "the peer reads slower than frames are queued for it: its send queue \
-                     is at max_queued_bytes",
-                    "drop the frame for this peer, or close it (a slow consumer); raise \
-                     websocket::Config::max_queued_bytes for larger bursts",
-                ));
-            }
+        let mut tx = self.tx.borrow_mut();
+        if tx.queued + bytes.len() > self.settings.max_queued && tx.queued > 0 {
+            return Err(queue_full());
         }
+        if self.server && bytes.len() <= SHARE_FROM && !tx.failed && !tx.closed {
+            // The broadcast's hot path, once per subscriber and frame: one
+            // borrow, the bytes copied onto the last buffer, and a writer
+            // started only if none runs.
+            tx.push_bytes(bytes);
+            if tx.writing {
+                return Ok(());
+            }
+            tx.writing = true;
+            drop(tx);
+            self.spawn_writer();
+            return Ok(());
+        }
+        drop(tx);
         self.queue_frame(bytes)?;
         self.kick();
         Ok(())
@@ -1175,9 +1217,14 @@ impl Inner {
         self.spawn_writer();
     }
 
+    /// Starts a writer task. Its first poll comes at the end of the batch
+    /// of tasks running now: frames that other tasks of the batch queue
+    /// after this one (a broadcast's next messages) go out in the same
+    /// write, and that write reaches the kernel in this turn of the event
+    /// loop rather than the next.
     fn spawn_writer(self: &Rc<Self>) {
         let me = self.clone();
-        drop(giong::spawn(async move {
+        drop(giong::spawn_at_turn_end(async move {
             let _ = me.drive(None).await;
         }));
     }
@@ -1213,12 +1260,20 @@ impl Inner {
                 }
                 let n = tx.queue.len().min(MAX_PIECES);
                 let batch: Vec<Piece> = if n == tx.queue.len() {
-                    std::mem::take(&mut tx.queue)
+                    Vec::from(std::mem::take(&mut tx.queue))
                 } else {
                     tx.queue.drain(..n).collect()
                 };
                 let bytes: usize = batch.iter().map(|p| p.as_ref().len()).sum();
                 tx.queued -= bytes;
+                let owned: usize = batch
+                    .iter()
+                    .map(|p| match p {
+                        Piece::Owned(v) => v.len(),
+                        Piece::Shared(_) => 0,
+                    })
+                    .sum();
+                tx.last_owned = owned.min(usize::from(u16::MAX)) as u16;
                 let mut batch = batch;
                 let batch = if batch.len() == 1 {
                     Batch::One(batch.pop().expect("one"))
@@ -1247,6 +1302,15 @@ impl Inner {
                 Ok(()) => {
                     tx.written += bytes as u64;
                     tx.wake_all();
+                    if target.is_none() {
+                        // A writer task of its own, woken by the write's
+                        // result at the start of a turn: the frames that
+                        // the turn's other tasks queue (a broadcast's next
+                        // messages) go out together at its end, rather
+                        // than some now and the rest a turn later.
+                        drop(tx);
+                        giong::yield_to_turn_end().await;
+                    }
                 }
                 Err(e) => {
                     tx.failed = true;
@@ -1318,6 +1382,40 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broadcast of small frames queues a few buffers per connection,
+    /// not a piece per frame, and the writer takes them whole: a backlog
+    /// of a million frames once cost a move of every piece left per write
+    /// of 64, and the server fell behind for good (#793).
+    #[test]
+    fn small_shared_frames_wait_as_a_few_buffers() {
+        let mut bytes = vec![0x82u8, 62];
+        bytes.extend_from_slice(&[7; 62]);
+        let frame: Rc<[u8]> = bytes.into();
+        let mut tx = Tx::default();
+        let n = 100_000;
+        for _ in 0..n {
+            tx.push_piece(Piece::Shared(frame.clone()));
+        }
+        let bytes = n * frame.len();
+        assert_eq!(tx.queued, bytes);
+        assert_eq!(tx.total, bytes as u64);
+        assert!(
+            tx.queue.len() <= bytes / (SEPARATE_AT * 4) + 1,
+            "{} pieces for {n} frames",
+            tx.queue.len()
+        );
+        // Not one shared reference is held: the frames were copied.
+        assert_eq!(Rc::strong_count(&frame), 1);
+        let joined: Vec<u8> = tx.queue.iter().flat_map(|p| p.as_ref().to_vec()).collect();
+        assert!(joined.chunks(frame.len()).all(|c| c == &frame[..]));
+
+        // A large frame stays shared, behind the copies, in order.
+        let big: Rc<[u8]> = vec![1u8; SHARE_FROM + 1].into();
+        tx.push_piece(Piece::Shared(big.clone()));
+        assert_eq!(Rc::strong_count(&big), 2);
+        assert!(matches!(tx.queue.back(), Some(Piece::Shared(_))));
+    }
 
     fn client_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mask = [0x37, 0xfa, 0x21, 0x3d];
