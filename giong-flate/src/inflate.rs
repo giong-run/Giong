@@ -1734,7 +1734,7 @@ pub(crate) fn inflate_into(
 }
 
 /// Whether to keep to the plain fast loop: never, outside the tests.
-#[cfg(not(test))]
+#[cfg(all(target_arch = "x86_64", not(test)))]
 #[inline(always)]
 fn plain_only() -> bool {
     false
@@ -1742,7 +1742,7 @@ fn plain_only() -> bool {
 
 /// Whether this test thread asked for the plain fast loop, so that both
 /// copies are tested on a processor with BMI2.
-#[cfg(test)]
+#[cfg(all(target_arch = "x86_64", test))]
 fn plain_only() -> bool {
     tests::PLAIN.with(std::cell::Cell::get)
 }
