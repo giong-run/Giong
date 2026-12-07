@@ -552,9 +552,7 @@ mod tests {
 
     #[test]
     fn a_closed_port_is_a_connect_error() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        drop(l);
+        let (_held, addr) = crate::refused::refused_port();
         let base = Base::parse(&addr.to_string()).unwrap();
         let req = Outgoing {
             method: "GET".into(),

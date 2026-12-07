@@ -411,9 +411,8 @@ mod tests {
 
     #[test]
     fn nothing_listening_stops_the_replay() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = Base::parse(&l.local_addr().unwrap().to_string()).unwrap();
-        drop(l);
+        let (_held, addr) = crate::refused::refused_port();
+        let base = Base::parse(&addr.to_string()).unwrap();
         let cases = vec![case("a", "GET", "/", Body::None, 200, Body::None)];
         let (done, stop) = run(&cases, &base, Duration::from_secs(2), &no_env).unwrap_err();
         assert!(done.is_empty());
