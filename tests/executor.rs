@@ -1,6 +1,7 @@
 //! Executor behaviour: spawning, joining, panics, aborts, fairness.
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -381,5 +382,113 @@ fn a_future_that_panics_while_dropped_after_finishing_is_a_panic_not_a_cancel() 
             "spawn_on: {:?}",
             remote.as_ref().map_err(|e| e.is_panic())
         );
+    });
+}
+
+/// A value aligned to 64 bytes: the handle finds its task's result slot
+/// from the task's own alignment, not a fixed offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(align(64))]
+struct Aligned([u8; 64]);
+
+#[test]
+fn results_of_any_alignment_reach_their_handles() {
+    giong::block_on(async {
+        let small = giong::spawn(async { 7u8 });
+        let aligned = giong::spawn(async {
+            // Held across an await, so that the future itself is aligned
+            // to 64 bytes too.
+            let held = Aligned([3; 64]);
+            giong::yield_now().await;
+            held
+        });
+        let unit = giong::spawn(async {});
+        assert_eq!(aligned.await.unwrap(), Aligned([3; 64]));
+        assert_eq!(small.await.unwrap(), 7);
+        unit.await.unwrap();
+    });
+}
+
+/// Counts its drops.
+struct Counted(Rc<Cell<usize>>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+#[test]
+fn a_result_nobody_awaits_is_dropped_once() {
+    let drops = Rc::new(Cell::new(0));
+    giong::block_on({
+        let drops = drops.clone();
+        async move {
+            // The handle is dropped after the task finished, its result
+            // still in the slot.
+            let finished = giong::spawn({
+                let drops = drops.clone();
+                async move { Counted(drops) }
+            });
+            while !finished.is_finished() {
+                giong::yield_now().await;
+            }
+            drop(finished);
+            assert_eq!(drops.get(), 1);
+            // Dropped before the task finishes: the task drops it.
+            drop(giong::spawn({
+                let drops = drops.clone();
+                async move { Counted(drops) }
+            }));
+            // Awaited: dropped by whoever took it.
+            let taken = giong::spawn({
+                let drops = drops.clone();
+                async move { Counted(drops) }
+            })
+            .await
+            .unwrap();
+            drop(taken);
+            for _ in 0..4 {
+                giong::yield_now().await;
+            }
+            assert_eq!(drops.get(), 3);
+        }
+    });
+    assert_eq!(drops.get(), 3);
+}
+
+#[test]
+fn a_handle_polled_by_another_task_wakes_the_last_one() {
+    // The handle keeps one waker, replaced when another task polls it.
+    giong::block_on(async {
+        let (tx, rx) = giong::sync::oneshot::channel::<()>();
+        let target = Rc::new(RefCell::new(Some(giong::spawn(async move {
+            let _ = rx.await;
+            5u32
+        }))));
+        let first = giong::spawn({
+            let target = target.clone();
+            async move {
+                // Polls the handle once, then lets it go.
+                std::future::poll_fn(|cx| {
+                    let mut handle = target.borrow_mut();
+                    let pending = std::pin::Pin::new(handle.as_mut().unwrap()).poll(cx);
+                    assert!(pending.is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+        });
+        first.await.unwrap();
+        let second = giong::spawn({
+            let target = target.clone();
+            async move {
+                let handle = target.borrow_mut().take().unwrap();
+                handle.await.unwrap()
+            }
+        });
+        giong::yield_now().await;
+        tx.send(()).unwrap();
+        assert_eq!(second.await.unwrap(), 5);
     });
 }
