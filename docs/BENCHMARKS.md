@@ -709,38 +709,39 @@ Measured on 2026-11-17 on the same machine; the run before the page-cache path i
 `bench/core.sh 5`: tasks, channels, timers and loopback TCP against Tokio (current thread,
 `LocalSet`, multi-thread), Monoio, Glommio, compio and smol, each on its own scheduler and
 channels, pinned to two cores. Median nanoseconds per operation over five rounds, lower is
-better; giong on io_uring (epoll in parentheses). Measured on 2026-12-06; method and every
+better; giong on io_uring (epoll in parentheses). Measured on 2026-12-07; method and every
 runtime: [bench/results/core/vm](../bench/results/core/vm/README.md), this run's raw data:
-[bench/results/core/vm-2026-12-06](../bench/results/core/vm-2026-12-06/README.md).
+[bench/results/core/vm-2026-12-07](../bench/results/core/vm-2026-12-07/README.md).
 
 | ns per operation | giong | Tokio (best) | Monoio | Glommio | compio | smol |
 |---|---|---|---|---|---|---|
-| spawn and join a task | **52.1** (55.3) | 129 | 43.5 | 67.3 | 68.9 | 196 |
-| yield | **14.0** (16.1) | 44.1 | 36.7 | 36.0 | 21.2 | 99.7 |
-| two tasks bounce a value | **146** (150) | 338 | 126 | 138 | 446 | 1,300 |
-| unbounded channel, one producer | **16.8** (17.4) | 39.3 | 11.3 | 19.4 | 78.7 | 78.5 |
-| bounded channel, four producers | **29.3** (29.4) | 67.3 | 19.0 | 35.4 | 71.8 | 78.4 |
-| oneshot answered by a new task | **118** (125) | 374 | 149 | 157 | 302 | 1,206 |
-| 1,000 tasks pass a token | **84.1** (85.9) | 201 | 64.9 | 252 | 544 | 322 |
-| 100,000 sleeping tasks, per task | **719** (615) | 759 | 1,323 | 1,044 | 698 | 760 |
-| a plain thread feeds a task | **53.7** (62.9) | 172 | 136 | 129 | 174 | 198 |
-| one byte back and forth over TCP | **2,926** (3,022) | 3,003 | 3,039 | 8,975 | 3,231 | 5,150 |
-| resolve `localhost` | **133** (133) | 31,018 | | | | 31,175 |
+| spawn and join a task | **38.3** (38.5) | 137 | 44.3 | 71.4 | 72.0 | 205 |
+| yield | **14.7** (18.3) | 46.4 | 38.9 | 37.4 | 22.4 | 102 |
+| two tasks bounce a value | **157** (157) | 349 | 135 | 145 | 467 | 1,377 |
+| unbounded channel, one producer | **18.3** (18.0) | 41.2 | 12.1 | 20.2 | 82.2 | 83.2 |
+| bounded channel, four producers | **31.0** (30.9) | 69.8 | 19.3 | 36.5 | 75.1 | 82.1 |
+| oneshot answered by a new task | **103** (109) | 388 | 156 | 164 | 300 | 1,272 |
+| 1,000 tasks pass a token | **62.7** (61.5) | 212 | 72.0 | 271 | 558 | 338 |
+| 100,000 sleeping tasks, per task | **772** (679) | 972 | 1,427 | 1,323 | 859 | 911 |
+| a plain thread feeds a task | **53.9** (70.1) | 158 | 137 | 131 | 190 | 202 |
+| one byte back and forth over TCP | **3,060** (3,151) | 3,184 | 3,172 | 9,508 | 3,316 | 5,628 |
+| resolve `localhost` | **157** (143) | 31,653 | | | | 33,260 |
 
 - **giong is ahead of every Tokio flavour in every row**, except TCP round trips on epoll,
   where both make the same system calls and are level within noise.
-- **giong is ahead of Monoio and Glommio on oneshots and yields. Monoio is ahead on
-  spawning and the token chain, and on the channel rows above, Glommio on bouncing a
-  value.** Their tasks and channels only work within one thread, with no atomic operations;
-  giong's `mpsc` carries values between threads and workers as well (the "plain thread"
-  row, where giong is 2.4 to 3.7 times faster than every other runtime).
+- **giong is ahead of Monoio and Glommio on spawning, yields, oneshots and the token
+  chain** (38.3 against 44.3 ns to spawn and join, 62.7 against 72.0 per task in the
+  chain). **Monoio is ahead on the three channel rows above, Glommio on bouncing a value.**
+  Their channels only work within one thread, with no atomic operations; giong's `mpsc`
+  carries values between threads and workers as well (the "plain thread" row, where giong
+  is 2.4 to 3.7 times faster than every other runtime).
 - **With `sync::local`, giong's channels within one thread (feature
   `unstable-local-sync`), giong is ahead of every runtime on all three channel rows**:
   88.3, 7.0 and 11.1 ns against Monoio's 128, 11.3 and 19.3 and Glommio's 138, 20.2 and
-  36.2, measured in a run of its own the same day
+  36.2, measured in a run of its own on 2026-12-06
   ([bench/results/core/local-2026-12-06](../bench/results/core/local-2026-12-06/README.md)).
-- compio's 100,000 sleeping tasks (698) and giong's on io_uring (719) are level: the ranges
-  overlap (giong 573 to 786).
+- 100,000 sleeping tasks: giong's runs (623 to 852) overlap compio's (772 to 918) and the
+  best Tokio's (677 to 1,072), so those three are level.
 - `localhost` is answered from giong's cache of `/etc/hosts`; Tokio and smol call
   `getaddrinfo` on a blocking thread every time. Monoio, Glommio and compio have no resolver.
 
