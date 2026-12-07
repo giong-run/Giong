@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # What a P-384 private key costs with giong-tls' own constant-time signing
-# and ECDH (src/pq/p384_secret.rs), with *ring*'s and with aws-lc-rs'.
-# See p384/src/main.rs.
+# and ECDH (src/pq/p384_secret.rs), with *ring*'s and with aws-lc-rs'; and
+# the SecP384r1MLKEM1024 hybrid (P-384 with ML-KEM-1024) against one put
+# together from aws-lc-rs' parts. See p384/src/main.rs.
 #
 #   bench/p384-secret.sh
 #
@@ -12,7 +13,12 @@
 #     50, over 200). `sign`: ECDSA with SHA-384 of a 64-byte message,
 #     hashing and 32 random bytes included. `ecdh`: a new key pair and the
 #     secret shared with a fixed peer, what one side of a TLS key exchange
-#     does. giong's `keygen` and `agree` are the two halves of its `ecdh`.
+#     does; `keygen` and `agree` are its two halves, `ecdh-server` the
+#     same done as a TLS server does it (giong: public key and shared point
+#     with one inversion). `hybrid-client`: a SecP384r1MLKEM1024 key share,
+#     then the secret of a server's share; `hybrid-server`: a server's share
+#     and secret from a client's; `mlkem1024`: ML-KEM-1024 key generation,
+#     encapsulation and decapsulation.
 #     "giong (no ADX)" is a second build with --cfg giong_pq_portable.
 #   * server.tsv: full TLS 1.3 handshakes in memory where the server holds
 #     a P-384 key (chain of root, intermediate and leaf from rcgen) and both
@@ -65,7 +71,11 @@ echo "operations..." >&2
 printf "op\twho\tus_median\tus_fastest\tinstructions\n" > "$OUT/secret.tsv"
 for row in sign:giong sign:giong-portable sign:ring sign:aws-lc-rs \
            ecdh:giong ecdh:giong-portable ecdh:ring ecdh:aws-lc-rs \
-           keygen:giong agree:giong; do
+           keygen:giong keygen:aws-lc-rs agree:giong agree:aws-lc-rs \
+           ecdh-server:giong \
+           hybrid-client:giong hybrid-client:giong-portable hybrid-client:aws-lc-rs \
+           hybrid-server:giong hybrid-server:giong-portable hybrid-server:aws-lc-rs \
+           mlkem1024:giong mlkem1024:aws-lc-rs; do
   IFS=: read -r op who <<< "$row"
   bin=$BIN name=$who
   if [ "$who" = giong-portable ]; then bin=$PORTABLE who=giong name="giong (no ADX)"; fi

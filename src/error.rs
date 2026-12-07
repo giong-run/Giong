@@ -682,7 +682,8 @@ codes! {
     /// `GIONG_TLS_KX=post-quantum-only` is set and the peer has no
     /// post-quantum key exchange: a client that offered only classical
     /// groups (or TLS 1.2), or a server that refused a ClientHello offering
-    /// X25519MLKEM768 alone. The handshake failed.
+    /// only the post-quantum hybrids (X25519MLKEM768, SecP384r1MLKEM1024).
+    /// The handshake failed.
     TlsNotPostQuantum = 2016, Unsupported, "the peer has no post-quantum key exchange";
     /// The process that was to hold a private key apart from the server
     /// (`Certificates::from_pem_isolated`) did not start: it could not be

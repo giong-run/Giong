@@ -1,4 +1,7 @@
-//! ML-KEM-768 (FIPS 203), the post-quantum half of X25519MLKEM768.
+//! ML-KEM-768 and ML-KEM-1024 (FIPS 203), the post-quantum halves of
+//! X25519MLKEM768 and SecP384r1MLKEM1024. The two differ only in their
+//! rank `K` (three or four polynomials a vector) and in how many bits a
+//! ciphertext keeps of each coefficient; the code is the same for both.
 //!
 //! Written for one use: a key pair made for a single TLS handshake and
 //! dropped with it. Everything that touches a secret runs in constant time
@@ -21,15 +24,45 @@ use super::wipe;
 const N: usize = 256;
 /// The prime every coefficient is taken modulo.
 const Q: i16 = 3329;
-/// The rank of ML-KEM-768: polynomials per vector.
-const K: usize = 3;
+/// The bytes of an ML-KEM-768 encapsulation key: three polynomials at 12
+/// bits a coefficient, then the seed of the matrix.
+pub(crate) const ENCAPS_KEY: usize = encaps_key_bytes(3);
+/// The bytes of an ML-KEM-768 ciphertext: three polynomials at 10 bits a
+/// coefficient, then one at 4.
+pub(crate) const CIPHERTEXT: usize = ciphertext_bytes(3);
+/// The bytes of an ML-KEM-1024 encapsulation key: four polynomials at 12
+/// bits a coefficient, then the seed of the matrix.
+pub(crate) const ENCAPS_KEY_1024: usize = encaps_key_bytes(4);
+/// The bytes of an ML-KEM-1024 ciphertext: four polynomials at 11 bits a
+/// coefficient, then one at 5.
+pub(crate) const CIPHERTEXT_1024: usize = ciphertext_bytes(4);
 
-/// The bytes of an encapsulation key: three polynomials at 12 bits a
-/// coefficient, then the seed of the matrix.
-pub(crate) const ENCAPS_KEY: usize = 384 * K + 32;
-/// The bytes of a ciphertext: three polynomials at 10 bits a coefficient,
-/// then one at 4.
-pub(crate) const CIPHERTEXT: usize = 320 * K + 128;
+/// d_u of FIPS 203 (table 2): the bits a ciphertext keeps of each
+/// coefficient of u, for rank `k` (3 or 4).
+const fn bits_u(k: usize) -> u32 {
+    if k == 4 {
+        11
+    } else {
+        10
+    }
+}
+
+/// d_v of FIPS 203: those of v.
+const fn bits_v(k: usize) -> u32 {
+    if k == 4 {
+        5
+    } else {
+        4
+    }
+}
+
+const fn encaps_key_bytes(k: usize) -> usize {
+    384 * k + 32
+}
+
+const fn ciphertext_bytes(k: usize) -> usize {
+    32 * (bits_u(k) as usize * k + bits_v(k) as usize)
+}
 /// The bytes of the secret both sides arrive at.
 pub(crate) const SHARED: usize = 32;
 
@@ -37,7 +70,7 @@ pub(crate) const SHARED: usize = 32;
 /// coefficient is at most q in absolute value unless a comment says how
 /// far it may have grown.
 type Poly = [i16; N];
-type Vector = [Poly; K];
+type Vector<const K: usize> = [Poly; K];
 
 const ZERO: Poly = [0; N];
 
@@ -263,8 +296,9 @@ fn inverse_ntt_any(f: &mut Poly) {
 wide! {
 /// Adds the product of two polynomials of the NTT domain to `acc`
 /// (MultiplyNTTs, FIPS 203, algorithm 11), divided by R. Both at most q
-/// in absolute value; every call lets `acc` grow by 2q, so three calls on
-/// a polynomial that starts at zero stay within a 16-bit number.
+/// in absolute value; every call lets `acc` grow by 2q, so four calls (the
+/// rank of ML-KEM-1024) on a polynomial that starts at zero stay within a
+/// 16-bit number: 8q is 26,632.
 fn add_product(acc: &mut Poly, a: &Poly, b: &Poly) {
     let pairs = acc
         .chunks_exact_mut(2)
@@ -689,7 +723,7 @@ fn sample_uniform(rho: &[u8; 32], j: u8, i: u8) -> Poly {
 }
 
 /// The matrix Â of a seed: `a[i][j]` is its row `i`, column `j`.
-fn matrix(rho: &[u8; 32]) -> [Vector; K] {
+fn matrix<const K: usize>(rho: &[u8; 32]) -> [Vector<K>; K] {
     let mut a = [[ZERO; K]; K];
     let mut entry = 0;
     if super::has_wide() {
@@ -739,14 +773,19 @@ fn small(bytes: &[u8], out: &mut Poly) {
 }
 
 /// Polynomials with small coefficients, from SHAKE256 over a secret seed
-/// and a counter (PRF, then SamplePolyCBD): `out[n]` is that of counter
-/// `n`.
-fn noise<const M: usize>(seed: &[u8; 32], mut out: [&mut Poly; M]) {
+/// and a counter (PRF, then SamplePolyCBD): the `n`th polynomial `out`
+/// yields is that of counter `n`.
+fn noise<'a>(seed: &[u8; 32], out: impl IntoIterator<Item = &'a mut Poly>) {
+    let mut out = out.into_iter();
     let mut at = 0;
     if super::has_wide() {
         // Four at a time, on one permutation for the four; the last four
-        // may run past `M`, and those are dropped.
-        while at < M {
+        // may run past the end, and those are dropped.
+        loop {
+            let four = [out.next(), out.next(), out.next(), out.next()];
+            if four[0].is_none() {
+                return;
+            }
             let counters = [0, 1, 2, 3].map(|k| [(at + k) as u8]);
             let xof = shake256x4(
                 seed,
@@ -754,8 +793,10 @@ fn noise<const M: usize>(seed: &[u8; 32], mut out: [&mut Poly; M]) {
             );
             let mut blocks = [[0u8; 128]; 4];
             xof.read(&mut blocks);
-            for (out, block) in out[at..].iter_mut().zip(&blocks) {
-                small(block, out);
+            for (out, block) in four.into_iter().zip(&blocks) {
+                if let Some(out) = out {
+                    small(block, out);
+                }
             }
             for block in &mut blocks {
                 wipe(block);
@@ -763,7 +804,7 @@ fn noise<const M: usize>(seed: &[u8; 32], mut out: [&mut Poly; M]) {
             at += 4;
         }
     }
-    for (at, out) in out.iter_mut().enumerate().skip(at) {
+    for (at, out) in out.enumerate() {
         let mut bytes: [u8; 128] = shake256(&[seed, &[at as u8]]);
         small(&bytes, out);
         wipe(&mut bytes);
@@ -861,6 +902,104 @@ fn decompress4(bytes: &[u8]) -> Poly {
 }
 
 wide! {
+/// Compress₁₁ then ByteEncode₁₁ (ML-KEM-1024): 352 bytes for a polynomial,
+/// eight coefficients in eleven bytes.
+fn compress11(f: &Poly, out: &mut [u8]) {
+    for (eight, bytes) in f.chunks_exact(8).zip(out.chunks_exact_mut(11)) {
+        let mut bits = 0u128;
+        for (i, c) in eight.iter().enumerate() {
+            bits |= u128::from(compress(canonical(*c), 11)) << (11 * i);
+        }
+        bytes.copy_from_slice(&bits.to_le_bytes()[..11]);
+    }
+}
+}
+
+wide! {
+/// ByteDecode₁₁ then Decompress₁₁.
+fn decompress11(bytes: &[u8]) -> Poly {
+    let mut f = ZERO;
+    for (eight, b) in f.chunks_exact_mut(8).zip(bytes.chunks_exact(11)) {
+        let mut le = [0u8; 16];
+        le[..11].copy_from_slice(b);
+        let bits = u128::from_le_bytes(le);
+        for (i, c) in eight.iter_mut().enumerate() {
+            *c = decompress((bits >> (11 * i)) as u16 & 0x7ff, 11);
+        }
+    }
+    f
+}
+}
+
+wide! {
+/// Compress₅ then ByteEncode₅ (ML-KEM-1024): 160 bytes for a polynomial,
+/// eight coefficients in five bytes.
+fn compress5(f: &Poly, out: &mut [u8]) {
+    for (eight, bytes) in f.chunks_exact(8).zip(out.chunks_exact_mut(5)) {
+        let mut bits = 0u64;
+        for (i, c) in eight.iter().enumerate() {
+            bits |= u64::from(compress(canonical(*c), 5)) << (5 * i);
+        }
+        bytes.copy_from_slice(&bits.to_le_bytes()[..5]);
+    }
+}
+}
+
+wide! {
+/// ByteDecode₅ then Decompress₅.
+fn decompress5(bytes: &[u8]) -> Poly {
+    let mut f = ZERO;
+    for (eight, b) in f.chunks_exact_mut(8).zip(bytes.chunks_exact(5)) {
+        let mut le = [0u8; 8];
+        le[..5].copy_from_slice(b);
+        let bits = u64::from_le_bytes(le);
+        for (i, c) in eight.iter_mut().enumerate() {
+            *c = decompress((bits >> (5 * i)) as u16 & 0x1f, 5);
+        }
+    }
+    f
+}
+}
+
+/// u of a ciphertext for rank `K`: Compress then ByteEncode with d_u bits.
+#[inline(always)]
+fn compress_u<const K: usize>(f: &Poly, out: &mut [u8]) {
+    if bits_u(K) == 11 {
+        compress11(f, out)
+    } else {
+        compress10(f, out)
+    }
+}
+
+#[inline(always)]
+fn decompress_u<const K: usize>(bytes: &[u8]) -> Poly {
+    if bits_u(K) == 11 {
+        decompress11(bytes)
+    } else {
+        decompress10(bytes)
+    }
+}
+
+/// v of a ciphertext for rank `K`, with d_v bits.
+#[inline(always)]
+fn compress_v<const K: usize>(f: &Poly, out: &mut [u8]) {
+    if bits_v(K) == 5 {
+        compress5(f, out)
+    } else {
+        compress4(f, out)
+    }
+}
+
+#[inline(always)]
+fn decompress_v<const K: usize>(bytes: &[u8]) -> Poly {
+    if bits_v(K) == 5 {
+        decompress5(bytes)
+    } else {
+        decompress4(bytes)
+    }
+}
+
+wide! {
 /// A 32-byte message as a polynomial: each bit is 0 or ⌈q/2⌋
 /// (ByteDecode₁ then Decompress₁). The bit picks the value through a mask,
 /// not a branch.
@@ -890,7 +1029,7 @@ fn poly_message(f: &Poly) -> [u8; 32] {
 }
 }
 
-fn wipe_vector(v: &mut Vector) {
+fn wipe_vector<const K: usize>(v: &mut Vector<K>) {
     for p in v {
         wipe(p);
     }
@@ -898,17 +1037,26 @@ fn wipe_vector(v: &mut Vector) {
 
 /// K-PKE.Encrypt (FIPS 203, algorithm 14): the message `m` to the key
 /// `(t, a)` with the randomness `r`.
-fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPHERTEXT] {
+fn encrypt<const K: usize, const CT: usize>(
+    t: &Vector<K>,
+    a: &[Vector<K>; K],
+    m: &[u8; 32],
+    r: &[u8; 32],
+) -> [u8; CT] {
+    const { assert!(CT == ciphertext_bytes(K)) };
+    let ubytes = 32 * bits_u(K) as usize;
     let (mut y, mut e1, mut e2) = ([ZERO; K], [ZERO; K], ZERO);
-    {
-        // The counters of FIPS 203: y, then e₁, then e₂.
-        let ([y0, y1, y2], [e10, e11, e12]) = (&mut y, &mut e1);
-        noise(r, [y0, y1, y2, e10, e11, e12, &mut e2]);
-    }
+    // The counters of FIPS 203: y, then e₁, then e₂.
+    noise(
+        r,
+        y.iter_mut()
+            .chain(e1.iter_mut())
+            .chain(core::iter::once(&mut e2)),
+    );
     for y in &mut y {
         ntt(y);
     }
-    let mut c = [0u8; CIPHERTEXT];
+    let mut c = [0u8; CT];
     // u = NTT⁻¹(Âᵀ ∘ ŷ) + e₁
     for i in 0..K {
         let mut u = ZERO;
@@ -917,7 +1065,7 @@ fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPH
         }
         inverse_ntt(&mut u);
         add_to(&mut u, &e1[i]);
-        compress10(&u, &mut c[320 * i..320 * (i + 1)]);
+        compress_u::<K>(&u, &mut c[ubytes * i..ubytes * (i + 1)]);
         wipe(&mut u);
     }
     // v = NTT⁻¹(t̂ᵀ ∘ ŷ) + e₂ + μ
@@ -929,7 +1077,7 @@ fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPH
     add_to(&mut v, &e2);
     let mut mu = message_poly(m);
     add_to(&mut v, &mu);
-    compress4(&v, &mut c[320 * K..]);
+    compress_v::<K>(&v, &mut c[ubytes * K..]);
     wipe_vector(&mut e1);
     wipe(&mut e2);
     wipe(&mut mu);
@@ -940,45 +1088,48 @@ fn encrypt(t: &Vector, a: &[Vector; K], m: &[u8; 32], r: &[u8; 32]) -> [u8; CIPH
 
 /// A decapsulation key, with what a decapsulation needs of its
 /// encapsulation key kept ready. Wiped when dropped.
-pub(crate) struct DecapsKey {
+pub(crate) struct Key<const K: usize, const EK: usize, const CT: usize> {
     /// ŝ: the secret.
-    s: Vector,
+    s: Vector<K>,
     /// t̂ and Â: the encapsulation key, as numbers.
-    t: Vector,
-    a: [Vector; K],
+    t: Vector<K>,
+    a: [Vector<K>; K],
     /// The encapsulation key as the peer gets it, and its SHA3-256.
-    encaps_key: [u8; ENCAPS_KEY],
+    encaps_key: [u8; EK],
     hash: [u8; 32],
     /// What a ciphertext that does not decrypt is answered from.
     z: [u8; 32],
 }
 
-impl DecapsKey {
+/// An ML-KEM-768 decapsulation key.
+pub(crate) type DecapsKey = Key<3, ENCAPS_KEY, CIPHERTEXT>;
+/// An ML-KEM-1024 decapsulation key.
+pub(crate) type DecapsKey1024 = Key<4, ENCAPS_KEY_1024, CIPHERTEXT_1024>;
+
+impl<const K: usize, const EK: usize, const CT: usize> Key<K, EK, CT> {
     /// ML-KEM.KeyGen_internal (FIPS 203, algorithm 16), from 64 random
     /// bytes: `d` then `z`.
     pub(crate) fn generate(mut seed: [u8; 64]) -> Box<Self> {
+        const { assert!(EK == encaps_key_bytes(K) && CT == ciphertext_bytes(K)) };
         let mut g = sha3_512(&[&seed[..32], &[K as u8]]);
         let rho: [u8; 32] = g[..32].try_into().expect("32 of 64 bytes");
         // ρ is the last 32 bytes of the encapsulation key, sent to the
         // peer: the matrix sampled from it may take its time.
         super::ct::public(&rho);
         let mut sigma: [u8; 32] = g[32..].try_into().expect("32 of 64 bytes");
-        // On the heap from the start: about 9 KiB, and a move would leave
+        // On the heap from the start: 9 or 15 KiB, and a move would leave
         // a copy of the secret behind.
         let mut key = Box::new(Self {
             s: [ZERO; K],
             t: [ZERO; K],
             a: matrix(&rho),
-            encaps_key: [0; ENCAPS_KEY],
+            encaps_key: [0; EK],
             hash: [0; 32],
             z: seed[32..].try_into().expect("32 of 64 bytes"),
         });
         let mut e = [ZERO; K];
-        {
-            // The counters of FIPS 203: s, then e.
-            let ([s0, s1, s2], [e0, e1, e2]) = (&mut key.s, &mut e);
-            noise(&sigma, [s0, s1, s2, e0, e1, e2]);
-        }
+        // The counters of FIPS 203: s, then e.
+        noise(&sigma, key.s.iter_mut().chain(e.iter_mut()));
         for s in &mut key.s {
             ntt(s);
         }
@@ -1006,23 +1157,25 @@ impl DecapsKey {
     }
 
     /// The encapsulation key: what the peer is sent.
-    pub(crate) fn encaps_key(&self) -> &[u8; ENCAPS_KEY] {
+    pub(crate) fn encaps_key(&self) -> &[u8; EK] {
         &self.encaps_key
     }
 
     /// ML-KEM.Decaps_internal (FIPS 203, algorithm 18). A ciphertext that
     /// was not made for this key gives a secret all the same, one nobody
     /// else arrives at, in the same time.
-    pub(crate) fn decapsulate(&self, c: &[u8; CIPHERTEXT]) -> [u8; SHARED] {
+    pub(crate) fn decapsulate(&self, c: &[u8; CT]) -> [u8; SHARED] {
+        const { assert!(CT == ciphertext_bytes(K)) };
+        let ubytes = 32 * bits_u(K) as usize;
         // K-PKE.Decrypt: w = v − NTT⁻¹(ŝᵀ ∘ NTT(u))
         let mut product = ZERO;
         for i in 0..K {
-            let mut u = decompress10(&c[320 * i..320 * (i + 1)]);
+            let mut u = decompress_u::<K>(&c[ubytes * i..ubytes * (i + 1)]);
             ntt(&mut u);
             add_product(&mut product, &self.s[i], &u);
         }
         inverse_ntt(&mut product);
-        let mut w = decompress4(&c[320 * K..]);
+        let mut w = decompress_v::<K>(&c[ubytes * K..]);
         for (w, p) in w.iter_mut().zip(&product) {
             *w -= *p;
         }
@@ -1035,7 +1188,7 @@ impl DecapsKey {
         let mut rejected: [u8; SHARED] = shake256(&[&self.z, c]);
         // Encrypt again: only the ciphertext made from this message, with
         // this randomness, is taken.
-        let again = encrypt(&self.t, &self.a, &m, &r);
+        let again: [u8; CT] = encrypt(&self.t, &self.a, &m, &r);
         let mut differ = 0u8;
         for (a, b) in again.iter().zip(c) {
             differ |= a ^ b;
@@ -1063,8 +1216,8 @@ impl DecapsKey {
 /// of this file in giong-quic has them unused.)
 #[cfg(any(test, fuzzing))]
 #[allow(dead_code)]
-impl DecapsKey {
-    pub(crate) const BYTES: usize = 384 * K + ENCAPS_KEY + 64;
+impl<const K: usize, const EK: usize, const CT: usize> Key<K, EK, CT> {
+    pub(crate) const BYTES: usize = 384 * K + EK + 64;
 
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![0; 384 * K];
@@ -1080,7 +1233,7 @@ impl DecapsKey {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Box<Self> {
         assert_eq!(bytes.len(), Self::BYTES);
         let (s, rest) = bytes.split_at(384 * K);
-        let (encaps_key, rest) = rest.split_at(ENCAPS_KEY);
+        let (encaps_key, rest) = rest.split_at(EK);
         let poly = |bytes: &[u8], i: usize| decode12(&bytes[384 * i..384 * (i + 1)]).unwrap();
         let rho: [u8; 32] = encaps_key[384 * K..].try_into().unwrap();
         Box::new(Self {
@@ -1097,14 +1250,14 @@ impl DecapsKey {
 /// For the constant-time check (`ct.rs`): the secret half of the key
 /// marked secret, the rest (t̂, Â, the encapsulation key, its hash) public.
 #[cfg(test)]
-impl DecapsKey {
+impl<const K: usize, const EK: usize, const CT: usize> Key<K, EK, CT> {
     pub(crate) fn mark_secret_for_tests(&mut self) {
         super::ct::valgrind::secret(&self.s);
         super::ct::valgrind::secret(&self.z);
     }
 }
 
-impl Drop for DecapsKey {
+impl<const K: usize, const EK: usize, const CT: usize> Drop for Key<K, EK, CT> {
     fn drop(&mut self) {
         wipe_vector(&mut self.s);
         wipe(&mut self.z);
@@ -1117,9 +1270,24 @@ impl Drop for DecapsKey {
 /// coefficient that is not below q.
 pub(crate) fn encapsulate(
     encaps_key: &[u8],
-    mut m: [u8; 32],
+    m: [u8; 32],
 ) -> Option<([u8; CIPHERTEXT], [u8; SHARED])> {
-    if encaps_key.len() != ENCAPS_KEY {
+    encapsulate_rank::<3, CIPHERTEXT>(encaps_key, m)
+}
+
+/// The same with ML-KEM-1024.
+pub(crate) fn encapsulate1024(
+    encaps_key: &[u8],
+    m: [u8; 32],
+) -> Option<([u8; CIPHERTEXT_1024], [u8; SHARED])> {
+    encapsulate_rank::<4, CIPHERTEXT_1024>(encaps_key, m)
+}
+
+fn encapsulate_rank<const K: usize, const CT: usize>(
+    encaps_key: &[u8],
+    mut m: [u8; 32],
+) -> Option<([u8; CT], [u8; SHARED])> {
+    if encaps_key.len() != encaps_key_bytes(K) {
         return None;
     }
     let mut t = [ZERO; K];
@@ -1212,7 +1380,7 @@ mod tests {
     #[test]
     fn compression_is_the_rounding_of_the_standard() {
         let q = Q as u64;
-        for d in [1u32, 4, 10] {
+        for d in [1u32, 4, 5, 10, 11] {
             for x in 0..Q as u16 {
                 // ⌈(2^d / q) · x⌋ mod 2^d, halves rounding up.
                 let exact = ((2 * (u64::from(x) << d) + q) / (2 * q)) % (1 << d);
@@ -1311,7 +1479,7 @@ mod tests {
 
     /// The product in the NTT domain, brought back, is the product of the
     /// polynomials modulo X²⁵⁶ + 1, worked out the slow way; and so is the
-    /// sum of three, the most `add_product` is asked for.
+    /// sum of four, the most `add_product` is asked for.
     #[test]
     fn products_of_the_ntt_domain_are_products_of_polynomials() {
         let q = Q as u64;
@@ -1332,6 +1500,7 @@ mod tests {
         let pairs = [
             (pattern(1), pattern(2)),
             (pattern(3), [Q - 1; N]),
+            ([Q - 1; N], [Q - 1; N]),
             ([Q - 1; N], [Q - 1; N]),
         ];
         let mut sum = ZERO;
@@ -1397,6 +1566,31 @@ mod tests {
         let mut again = [0u8; 128];
         compress4(&decompress4(&c4), &mut again);
         assert_eq!(c4, again);
+
+        let mut c11 = [0u8; 352];
+        compress11(&f, &mut c11);
+        let back = decompress11(&c11);
+        let mut again = [0u8; 352];
+        compress11(&back, &mut again);
+        assert_eq!(c11, again);
+        for (a, b) in f.iter().zip(&back) {
+            let d = canonical(a - b).min(canonical(b - a));
+            assert!(d <= 1, "{a} came back as {b}");
+        }
+        // Each coefficient lands in its own eleven bits, little end first.
+        let mut one = ZERO;
+        one[1] = decompress(0x7ff, 11);
+        compress11(&one, &mut c11);
+        assert_eq!(c11[..3], [0x00, 0xf8, 0x3f]);
+        let mut c5 = [0u8; 160];
+        compress5(&f, &mut c5);
+        let mut again = [0u8; 160];
+        compress5(&decompress5(&c5), &mut again);
+        assert_eq!(c5, again);
+        let mut one = ZERO;
+        one[1] = decompress(0x1f, 5);
+        compress5(&one, &mut c5);
+        assert_eq!(c5[..2], [0xe0, 0x03]);
 
         let m: [u8; 32] = std::array::from_fn(|i| (i * 37 + 11) as u8);
         assert_eq!(poly_message(&message_poly(&m)), m);
@@ -1466,7 +1660,14 @@ mod tests {
     fn samples_four_at_a_time_are_the_samples_one_at_a_time() {
         for n in 0..if cfg!(miri) { 1 } else { 40 } {
             let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(13) ^ n);
-            let a = matrix(&seed);
+            let a: [Vector<3>; 3] = matrix(&seed);
+            let wider: [Vector<4>; 4] = matrix(&seed);
+            assert!(wider == super::super::portable(|| matrix(&seed)));
+            for (i, row) in wider.iter().enumerate() {
+                for (j, entry) in row.iter().enumerate() {
+                    assert!(entry == &sample_uniform(&seed, j as u8, i as u8));
+                }
+            }
             for (i, row) in a.iter().enumerate() {
                 for (j, entry) in row.iter().enumerate() {
                     assert!(
@@ -1475,7 +1676,7 @@ mod tests {
                     );
                 }
             }
-            assert!(a == super::super::portable(|| matrix(&seed)));
+            assert!(a == super::super::portable(|| matrix::<3>(&seed)));
             let sample = || {
                 let mut out = [ZERO; 7];
                 let [a, b, c, d, e, f, g] = &mut out;
@@ -1505,7 +1706,7 @@ mod tests {
         long.push(0);
         assert!(encapsulate(&long, [0; 32]).is_none());
         // A coefficient of 0xfff, in each of the three polynomials.
-        for poly in 0..K {
+        for poly in 0..3 {
             let mut bad = good;
             bad[384 * poly] = 0xff;
             bad[384 * poly + 1] |= 0x0f;
@@ -1515,5 +1716,54 @@ mod tests {
         let mut other = good;
         other[ENCAPS_KEY - 1] ^= 1;
         assert!(encapsulate(&other, [0; 32]).is_some());
+    }
+
+    #[test]
+    fn both_sides_arrive_at_the_same_secret_with_ml_kem_1024() {
+        assert_eq!((ENCAPS_KEY_1024, CIPHERTEXT_1024), (1568, 1568));
+        assert_eq!((ENCAPS_KEY, CIPHERTEXT), (1184, 1088));
+        for n in 0..if cfg!(miri) { 1 } else { 20 } {
+            let seed = seed64(n);
+            let key = DecapsKey1024::generate(seed);
+            let (c, shared) = encapsulate1024(key.encaps_key(), [n ^ 0x5a; 32]).unwrap();
+            assert_eq!(key.decapsulate(&c), shared);
+            let other = DecapsKey1024::generate(seed64(n + 100));
+            assert_ne!(other.decapsulate(&c), shared);
+            // The same seed makes another key at another rank.
+            assert_ne!(
+                key.encaps_key()[..1184],
+                DecapsKey::generate(seed).encaps_key()[..]
+            );
+            // Implicit rejection, in u and in v.
+            for at in [0, 351, 1407, 1408, 1567] {
+                let mut bad = c;
+                bad[at] ^= 0x02;
+                let expected: [u8; 32] = shake256(&[&seed[32..], &bad]);
+                assert_eq!(key.decapsulate(&bad), expected, "byte {at}");
+            }
+            let run = || {
+                let key = DecapsKey1024::generate(seed64(n));
+                let (c, shared) = encapsulate1024(key.encaps_key(), [n; 32]).unwrap();
+                assert_eq!(key.decapsulate(&c), shared);
+                (key.to_bytes(), c, shared)
+            };
+            assert!(run() == super::super::portable(run), "seed {n}");
+        }
+        let key = DecapsKey1024::generate(seed64(1));
+        let good = *key.encaps_key();
+        assert!(encapsulate1024(&good[..1567], [0; 32]).is_none());
+        assert!(encapsulate1024(&key.encaps_key()[..1184], [0; 32]).is_none());
+        assert!(encapsulate(&good, [0; 32]).is_none());
+        for poly in 0..4 {
+            let mut bad = good;
+            bad[384 * poly] = 0xff;
+            bad[384 * poly + 1] |= 0x0f;
+            assert!(
+                encapsulate1024(&bad, [0; 32]).is_none(),
+                "polynomial {poly}"
+            );
+        }
+        let back = DecapsKey1024::from_bytes(&key.to_bytes());
+        assert_eq!(back.encaps_key(), key.encaps_key());
     }
 }

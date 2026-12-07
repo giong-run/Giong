@@ -131,8 +131,8 @@ pub use vault::KeyVault;
 pub mod fuzzing {
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
     pub use crate::pq::{
-        check_key_shares, mldsa_signing, mldsa_verify, mlkem768, p384_signing, p384_verify,
-        x25519_fuzz as x25519,
+        check_key_shares, mldsa_signing, mldsa_verify, mlkem1024, mlkem768, p384_signing,
+        p384_verify, x25519_fuzz as x25519,
     };
     pub use crate::records::check_records;
 }
@@ -321,7 +321,8 @@ fn tls_error(e: rustls::Error) -> io::Error {
                 Code::TlsNotPostQuantum,
                 format!(
                     "the peer refused the handshake (handshake_failure alert) while {} offered \
-                     X25519MLKEM768 alone: most likely it has no post-quantum key exchange",
+                     only post-quantum hybrids (X25519MLKEM768, SecP384r1MLKEM1024): most \
+                     likely it has no post-quantum key exchange",
                     pq::kx_setting()
                 ),
                 "upgrade the peer to a TLS library with X25519MLKEM768 (OpenSSL 3.5, Go 1.24, \

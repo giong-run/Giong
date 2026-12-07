@@ -88,6 +88,13 @@ const X25519_LEN: usize = 32;
 pub(crate) const CLIENT_SHARE: usize = mlkem::ENCAPS_KEY + X25519_LEN;
 /// A server's key share: the ML-KEM ciphertext, then the X25519 public key.
 pub(crate) const SERVER_SHARE: usize = mlkem::CIPHERTEXT + X25519_LEN;
+/// An uncompressed P-384 point: 0x04, then x and y.
+const P384_POINT: usize = 97;
+/// The bytes of a client's SecP384r1MLKEM1024 key share: the P-384 point,
+/// then the ML-KEM-1024 encapsulation key.
+pub(crate) const CLIENT_SHARE_1024: usize = P384_POINT + mlkem::ENCAPS_KEY_1024;
+/// The bytes of a server's: its P-384 point, then the ciphertext.
+pub(crate) const SERVER_SHARE_1024: usize = P384_POINT + mlkem::CIPHERTEXT_1024;
 
 /// An integer type: any bytes, zeros included, are a value of it. It has
 /// no padding and no invalid bit patterns, which is what lets `wipe` see a
@@ -183,8 +190,8 @@ pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
 /// `GIONG_TLS_KX=classical` leaves the key exchange groups as they are,
 /// *ring*'s X25519 and secp384r1 included, for a network path that drops a
 /// ClientHello of two packets (the key share is 1,216 bytes);
-/// `GIONG_TLS_KX=post-quantum-only` keeps X25519MLKEM768 alone, so a peer
-/// without it is refused ([`Kx`]); `GIONG_TLS_SIG=classical` leaves the
+/// `GIONG_TLS_KX=post-quantum-only` keeps X25519MLKEM768 and
+/// SecP384r1MLKEM1024 alone, so a peer without either is refused ([`Kx`]); `GIONG_TLS_SIG=classical` leaves the
 /// signature algorithms as they are (*ring*'s, P-384 included), should a
 /// fault be found in this crate's ML-DSA or P-384 before an upgrade can be
 /// made (an ML-DSA private key is
@@ -199,9 +206,10 @@ pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
                 }
             }
             provider.kx_groups.insert(0, &X25519MLKEM768);
+            provider.kx_groups.insert(1, &SECP384R1MLKEM1024);
         }
         Kx::Classical => {}
-        Kx::PostQuantumOnly => provider.kx_groups = vec![&X25519MLKEM768],
+        Kx::PostQuantumOnly => provider.kx_groups = vec![&X25519MLKEM768, &SECP384R1MLKEM1024],
     }
     if !sig_classical() {
         provider.signature_verification_algorithms =
@@ -433,23 +441,43 @@ pub(crate) static SECP384R1: Secp384r1 = Secp384r1;
 
 impl SupportedKxGroup for Secp384r1 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        // 48 random bytes are a key but once in 2^190 (zero, or n or
-        // above): draw again then.
-        for _ in 0..4 {
-            let mut bytes = random::<48>()?;
-            let key = p384::secret::SecretKey::from_bytes(&bytes);
-            wipe(&mut bytes);
-            if let Some(key) = key {
-                let public = key.public_key();
-                return Ok(Box::new(P384Exchange { key, public }));
-            }
-        }
-        Err(Error::FailedToGetRandomBytes)
+        let key = p384_key()?;
+        let public = key.public_key();
+        Ok(Box::new(P384Exchange { key, public }))
+    }
+
+    /// The server's side, in one step: a key pair and the secret shared
+    /// with the client's share, with one inversion for both.
+    fn start_and_complete(&self, peer: &[u8]) -> Result<CompletedKeyExchange, Error> {
+        let key = p384_key()?;
+        let (public, mut secret) = key.public_key_and_agree(peer).ok_or_else(invalid_share)?;
+        let shared = SharedSecret::from(&secret[..]);
+        wipe(&mut secret);
+        Ok(CompletedKeyExchange {
+            group: self.name(),
+            pub_key: public.to_vec(),
+            secret: shared,
+        })
     }
 
     fn name(&self) -> NamedGroup {
         NamedGroup::secp384r1
     }
+}
+
+/// A fresh P-384 private key.
+fn p384_key() -> Result<p384::secret::SecretKey, Error> {
+    // 48 random bytes are a key but once in 2^190 (zero, or n or above):
+    // draw again then.
+    for _ in 0..4 {
+        let mut bytes = random::<48>()?;
+        let key = p384::secret::SecretKey::from_bytes(&bytes);
+        wipe(&mut bytes);
+        if let Some(key) = key {
+            return Ok(key);
+        }
+    }
+    Err(Error::FailedToGetRandomBytes)
 }
 
 struct P384Exchange {
@@ -480,13 +508,14 @@ impl ActiveKeyExchange for P384Exchange {
 /// `GIONG_TLS_KX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kx {
-    /// Unset or empty: X25519MLKEM768 first, the classical groups after it
-    /// for peers that lack it.
+    /// Unset or empty: X25519MLKEM768 first, then SecP384r1MLKEM1024, the
+    /// classical groups after them for peers that lack both.
     Hybrid,
     /// `classical`: the classical groups alone.
     Classical,
-    /// `post-quantum-only`: X25519MLKEM768 alone. A client without it is
-    /// refused, a server without it refuses this client, and TLS 1.2,
+    /// `post-quantum-only`: the two hybrids alone, X25519MLKEM768 first.
+    /// A client without either is refused, a server without either
+    /// refuses this client, and TLS 1.2,
     /// which has no post-quantum group, is never agreed: every connection
     /// recorded today stays secret from a quantum computer, and from an
     /// attack on X25519 alone. It is what NSA's advisory PP-26-4956 asks of
@@ -868,6 +897,118 @@ impl ActiveKeyExchange for Active {
     }
 }
 
+/// SecP384r1MLKEM1024 (draft-ietf-tls-ecdhe-mlkem, codepoint 0x11ED) on
+/// this crate's P-384 and ML-KEM-1024: the hybrid for peers that ask for
+/// the larger parameters (NSA's CNSA 2.0 names ML-KEM-1024 and P-384).
+/// Offered after X25519MLKEM768, so a client still sends that group's
+/// share first; a server takes this one when a client sends it.
+#[derive(Debug)]
+pub(crate) struct HybridP384;
+
+pub(crate) static SECP384R1MLKEM1024: HybridP384 = HybridP384;
+
+/// The codepoint of SecP384r1MLKEM1024, which rustls has no name for.
+pub(crate) const SECP384R1_MLKEM1024: NamedGroup = NamedGroup::Unknown(0x11ed);
+
+/// The secret of SecP384r1MLKEM1024: the ECDH secret (the x coordinate of
+/// the shared point), then ML-KEM's: the curve's half comes first in this
+/// group, unlike X25519MLKEM768.
+fn joined_p384(mut ecdh: [u8; 48], mut mlkem: [u8; mlkem::SHARED]) -> SharedSecret {
+    let mut both = [0u8; 48 + mlkem::SHARED];
+    both[..48].copy_from_slice(&ecdh);
+    both[48..].copy_from_slice(&mlkem);
+    let secret = SharedSecret::from(&both[..]);
+    wipe(&mut both);
+    wipe(&mut ecdh);
+    wipe(&mut mlkem);
+    secret
+}
+
+impl SupportedKxGroup for HybridP384 {
+    /// The client's side: a key pair of each kind.
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        let key = p384_key()?;
+        let mlkem = mlkem::DecapsKey1024::generate(random()?);
+        let mut share = Box::new([0u8; CLIENT_SHARE_1024]);
+        share[..P384_POINT].copy_from_slice(&key.public_key());
+        share[P384_POINT..].copy_from_slice(mlkem.encaps_key());
+        Ok(Box::new(ActiveP384 { key, mlkem, share }))
+    }
+
+    /// The server's side, in one step: encapsulate to the client's ML-KEM
+    /// key (refused unless every coefficient is below q, FIPS 203 7.2),
+    /// and ECDH with its point (refused unless on the curve), with one
+    /// inversion for the server's public key and the shared point.
+    fn start_and_complete(&self, peer: &[u8]) -> Result<CompletedKeyExchange, Error> {
+        if peer.len() != CLIENT_SHARE_1024 {
+            return Err(invalid_share());
+        }
+        let (point, encaps_key) = peer.split_at(P384_POINT);
+        let (ciphertext, mlkem_secret) =
+            mlkem::encapsulate1024(encaps_key, random()?).ok_or_else(invalid_share)?;
+        let key = p384_key()?;
+        let (public, ecdh_secret) = key.public_key_and_agree(point).ok_or_else(invalid_share)?;
+        let mut share = Vec::with_capacity(SERVER_SHARE_1024);
+        share.extend_from_slice(&public);
+        share.extend_from_slice(&ciphertext);
+        Ok(CompletedKeyExchange {
+            group: self.name(),
+            pub_key: share,
+            secret: joined_p384(ecdh_secret, mlkem_secret),
+        })
+    }
+
+    fn name(&self) -> NamedGroup {
+        SECP384R1_MLKEM1024
+    }
+
+    /// TLS 1.3 only: the group is not defined for TLS 1.2.
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
+    }
+}
+
+/// A client's half-done SecP384r1MLKEM1024 exchange.
+struct ActiveP384 {
+    key: p384::secret::SecretKey,
+    mlkem: Box<mlkem::DecapsKey1024>,
+    share: Box<[u8; CLIENT_SHARE_1024]>,
+}
+
+impl ActiveKeyExchange for ActiveP384 {
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        if peer.len() != SERVER_SHARE_1024 {
+            return Err(invalid_share());
+        }
+        let (point, ciphertext) = peer.split_at(P384_POINT);
+        let ciphertext = ciphertext.try_into().map_err(|_| invalid_share())?;
+        let ecdh_secret = self.key.agree(point).ok_or_else(invalid_share)?;
+        let mlkem_secret = self.mlkem.decapsulate(ciphertext);
+        Ok(joined_p384(ecdh_secret, mlkem_secret))
+    }
+
+    /// The P-384 half, should a client put this group first and secp384r1
+    /// among its groups: rustls then sends it as a key share of its own.
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((NamedGroup::secp384r1, &self.share[..P384_POINT]))
+    }
+
+    fn complete_hybrid_component(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        let mut secret = self.key.agree(peer).ok_or_else(invalid_share)?;
+        let shared = SharedSecret::from(&secret[..]);
+        wipe(&mut secret);
+        Ok(shared)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.share[..]
+    }
+
+    fn group(&self) -> NamedGroup {
+        SECP384R1_MLKEM1024
+    }
+}
+
 /// Plain X25519 (RFC 8446 and RFC 8422), on this crate's X25519, for TLS
 /// 1.3 and 1.2: what *ring*'s group does, with the same refusals.
 #[derive(Debug)]
@@ -997,6 +1138,88 @@ pub fn check_key_shares(input: &[u8]) {
         // X25519 refused its half: a point of small order now.
         Err(_) => assert!(!same, "an honest server's share was refused"),
     }
+    check_key_shares_1024(input);
+}
+
+/// [`check_key_shares`] for SecP384r1MLKEM1024: a server takes a share
+/// only when it has the length of one, its P-384 point is on the curve and
+/// every coefficient of its ML-KEM-1024 key is below q; a client only a
+/// share of the right length whose point is on the curve, and arrives at
+/// the server's ML-KEM secret only for the ciphertext the server sent.
+#[cfg(any(test, fuzzing))]
+fn check_key_shares_1024(input: &[u8]) {
+    let p384_takes = |point: &[u8]| p384_key().expect("a key").agree(point).is_some();
+    let coefficients_below_q = |key: &[u8]| {
+        key[..mlkem::ENCAPS_KEY_1024 - 32].chunks_exact(3).all(|c| {
+            let low = u16::from(c[0]) | (u16::from(c[1] & 0x0f) << 8);
+            let high = u16::from(c[1] >> 4) | (u16::from(c[2]) << 4);
+            low < 3329 && high < 3329
+        })
+    };
+
+    // To a server. Most inputs have the wrong length: the shares are
+    // also tried cut or padded to the right one.
+    let mut padded = input.to_vec();
+    padded.resize(CLIENT_SHARE_1024, 0);
+    for share in [input, &padded[..]] {
+        let well_formed = share.len() == CLIENT_SHARE_1024
+            && p384_takes(&share[..P384_POINT])
+            && coefficients_below_q(&share[P384_POINT..]);
+        match SECP384R1MLKEM1024.start_and_complete(share) {
+            Ok(done) => {
+                assert!(well_formed, "a server took a malformed key share");
+                assert_eq!(done.group, SECP384R1_MLKEM1024);
+                assert_eq!(done.pub_key.len(), SERVER_SHARE_1024);
+                assert_eq!(done.secret.secret_bytes().len(), 80);
+            }
+            Err(_) => assert!(!well_formed, "a server refused a well-formed key share"),
+        }
+    }
+
+    // To a client.
+    for share in [input, &padded[..]] {
+        let client = SECP384R1MLKEM1024.start().expect("a key pair");
+        assert_eq!(client.pub_key().len(), CLIENT_SHARE_1024);
+        let well_formed = share.len() == SERVER_SHARE_1024 && p384_takes(&share[..P384_POINT]);
+        match client.complete(share) {
+            Ok(secret) => {
+                assert!(well_formed, "a client took a malformed key share");
+                assert_eq!(secret.secret_bytes().len(), 80);
+            }
+            Err(_) => assert!(!well_formed, "a client refused a well-formed key share"),
+        }
+    }
+
+    // An honest exchange, the server's share changed on its way.
+    let client = SECP384R1MLKEM1024.start().expect("a key pair");
+    let server = SECP384R1MLKEM1024
+        .start_and_complete(client.pub_key())
+        .expect("an honest client's share");
+    let mut share = server.pub_key.clone();
+    for change in input.chunks_exact(3) {
+        let at = usize::from(u16::from_le_bytes([change[0], change[1]])) % SERVER_SHARE_1024;
+        share[at] ^= change[2];
+    }
+    let same = share == server.pub_key;
+    let same_point = share[..P384_POINT] == server.pub_key[..P384_POINT];
+    let same_ciphertext = share[P384_POINT..] == server.pub_key[P384_POINT..];
+    match client.complete(&share) {
+        Ok(secret) => {
+            let (ours, theirs) = (secret.secret_bytes(), server.secret.secret_bytes());
+            assert_eq!(
+                ours[48..] == theirs[48..],
+                same_ciphertext,
+                "the ML-KEM secrets agree only for the ciphertext that was sent"
+            );
+            assert!(!same_point || ours[..48] == theirs[..48]);
+            assert!(
+                !same || ours == theirs,
+                "an unchanged share, another secret"
+            );
+        }
+        // The point is no longer on the curve.
+        Err(_) => assert!(!same_point, "an honest server's point was refused"),
+    }
 }
 
 /// For the fuzz target that compares this ML-KEM-768 with another
@@ -1045,6 +1268,50 @@ pub mod mlkem768 {
     /// `m`; `None` when the key is not one (the length and modulus checks).
     pub fn encapsulate(encaps_key: &[u8], m: [u8; 32]) -> Option<([u8; 1088], [u8; 32])> {
         mlkem::encapsulate(encaps_key, m)
+    }
+}
+
+/// The same for ML-KEM-1024, the half of SecP384r1MLKEM1024.
+#[cfg(fuzzing)]
+#[allow(dead_code)]
+pub mod mlkem1024 {
+    use super::mlkem;
+
+    /// A decapsulation key.
+    pub struct Key(Box<mlkem::DecapsKey1024>);
+
+    /// The key pair of 64 random bytes (`d` then `z`).
+    pub fn generate(seed: [u8; 64]) -> Key {
+        Key(mlkem::DecapsKey1024::generate(seed))
+    }
+
+    impl Key {
+        /// The 1,568 bytes of the encapsulation key.
+        pub fn encaps_key(&self) -> &[u8] {
+            self.0.encaps_key()
+        }
+
+        /// The 3,168 bytes of the decapsulation key, as FIPS 203 lays
+        /// them out.
+        pub fn to_bytes(&self) -> Vec<u8> {
+            self.0.to_bytes()
+        }
+
+        /// The secret of a ciphertext of 1,568 bytes.
+        pub fn decapsulate(&self, ciphertext: &[u8; 1568]) -> [u8; 32] {
+            self.0.decapsulate(ciphertext)
+        }
+    }
+
+    /// Runs `f` with the code for any processor.
+    pub fn portable<R>(f: impl FnOnce() -> R) -> R {
+        super::portable(f)
+    }
+
+    /// A ciphertext for the key and its secret, from the 32 random bytes
+    /// `m`; `None` when the key is not one.
+    pub fn encapsulate(encaps_key: &[u8], m: [u8; 32]) -> Option<([u8; 1568], [u8; 32])> {
+        mlkem::encapsulate1024(encaps_key, m)
     }
 }
 
@@ -1445,5 +1712,55 @@ mod tests {
         check_key_shares(client.pub_key());
         let server = X25519MLKEM768.start_and_complete(client.pub_key()).unwrap();
         check_key_shares(&server.pub_key);
+
+        // SecP384r1MLKEM1024: honest shares, then each half spoilt.
+        let client = SECP384R1MLKEM1024.start().unwrap();
+        check_key_shares(client.pub_key());
+        let server = SECP384R1MLKEM1024
+            .start_and_complete(client.pub_key())
+            .unwrap();
+        check_key_shares(&server.pub_key);
+        let mut off_curve = client.pub_key().to_vec();
+        off_curve[50] ^= 1;
+        check_key_shares(&off_curve);
+        assert!(SECP384R1MLKEM1024.start_and_complete(&off_curve).is_err());
+        let mut compressed = client.pub_key().to_vec();
+        compressed[0] = 0x02;
+        assert!(SECP384R1MLKEM1024.start_and_complete(&compressed).is_err());
+        let mut not_below_q = client.pub_key().to_vec();
+        not_below_q[P384_POINT] = 0xff;
+        not_below_q[P384_POINT + 1] |= 0x0f;
+        check_key_shares(&not_below_q);
+        assert!(SECP384R1MLKEM1024.start_and_complete(&not_below_q).is_err());
+        let mut noise_key = client.pub_key().to_vec();
+        for b in &mut noise_key[P384_POINT..] {
+            *b = next() & 0x77;
+        }
+        check_key_shares(&noise_key);
+        assert!(SECP384R1MLKEM1024.start_and_complete(&noise_key).is_ok());
+        assert!(SECP384R1MLKEM1024
+            .start_and_complete(&client.pub_key()[..CLIENT_SHARE_1024 - 1])
+            .is_err());
+        // The two hybrids' shares are not each other's.
+        assert!(X25519MLKEM768.start_and_complete(client.pub_key()).is_err());
+        assert_eq!((CLIENT_SHARE_1024, SERVER_SHARE_1024), (1665, 1665));
+    }
+
+    /// Both sides of SecP384r1MLKEM1024 arrive at the same 80 bytes: the
+    /// P-384 secret, then the ML-KEM-1024 one.
+    #[test]
+    fn both_sides_of_the_p384_hybrid_agree() {
+        for _ in 0..10 {
+            let client = SECP384R1MLKEM1024.start().unwrap();
+            assert_eq!(client.group(), NamedGroup::Unknown(0x11ed));
+            let server = SECP384R1MLKEM1024
+                .start_and_complete(client.pub_key())
+                .unwrap();
+            let theirs = server.secret.secret_bytes().to_vec();
+            let ours = client.complete(&server.pub_key).unwrap();
+            assert_eq!(ours.secret_bytes(), &theirs[..]);
+            assert_eq!(theirs.len(), 80);
+        }
+        assert!(!SECP384R1MLKEM1024.usable_for_version(ProtocolVersion::TLSv1_2));
     }
 }

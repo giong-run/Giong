@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Writes src/pq/p384_field.rs of giong-tls and giong-quic: Montgomery
-multiplication and squaring modulo the P-384 prime as straight-line code.
+multiplication and squaring modulo the P-384 prime as straight-line code,
+and in assembly for processors with BMI2 and ADX.
 
     python3 scripts/gen-p384.py
 
@@ -116,79 +117,273 @@ e("    ([t6, t7, t8, t9, t10, t11], top)")
 e("}")
 e("")
 
-# Product with mulx/adcx/adox (two carry chains at once).
+# Product with mulx/adcx/adox (two carry chains at once), reduced below p
+# in the same block.
 A = ["r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
 asm = []
-for r in A:
-    asm.append(f"xor {r:}, {r}")
 for i in range(6):
     asm.append(f"mov rdx, [rcx + {8 * i}]")
-    asm.append("xor eax, eax")  # clears CF and OF: two empty carry chains
-    for j in range(6):
-        asm.append(f"mulx rdi, rax, [rsi + {8 * j}]")
-        asm.append(f"adcx {A[j]}, rax")
-        asm.append(f"adox {A[j + 1]}, rdi")
-    asm.append("mov eax, 0")
-    asm.append(f"adcx {A[6]}, rax")
-    asm.append(f"adox {A[7]}, rax")
-    asm.append(f"adcx {A[7]}, rax")
-    # Reduction: w = t0 (2^32 + 1); t + w p clears t0 (it becomes A[0] = 0
-    # and is rotated to the top).
-    asm.append("movq xmm0, rcx")
+    if i == 0:
+        # The first row lands in empty registers: one carry chain.
+        asm.append(f"mulx {A[1]}, {A[0]}, [rsi]")
+        asm.append(f"mulx {A[2]}, rax, [rsi + 8]")
+        asm.append(f"add {A[1]}, rax")
+        for j in range(2, 6):
+            asm.append(f"mulx {A[j + 1]}, rax, [rsi + {8 * j}]")
+            asm.append(f"adc {A[j]}, rax")
+        asm.append(f"adc {A[6]}, 0")
+        asm.append(f"xor {A[7]}, {A[7]}")
+    else:
+        asm.append("xor eax, eax")  # clears CF and OF: two empty carry chains
+        for j in range(6):
+            asm.append(f"mulx rdi, rax, [rsi + {8 * j}]")
+            asm.append(f"adcx {A[j]}, rax")
+            asm.append(f"adox {A[j + 1]}, rdi")
+        asm.append("mov eax, 0")
+        asm.append(f"adcx {A[6]}, rax")
+        asm.append(f"adox {A[7]}, rax")
+        asm.append(f"adcx {A[7]}, rax")
+    # Reduction: w = t0 (2^32 + 1) mod 2^64; adding w p clears t0. w p is
+    # w 2^384 less w (2^384 - p), and w (2^384 - p) is built from two
+    # products by its 64-bit halves in rax, A[0] and rdi.
     asm.append(f"mov rdx, {A[0]}")
     asm.append("shl rdx, 32")
     asm.append(f"add rdx, {A[0]}")
     asm.append("mov rax, 0xffffffff00000001")
     asm.append("mulx rax, rdi, rax")
-    asm.append("mov ecx, 0xffffffff")
-    asm.append("mulx rcx, rdi, rcx")
+    asm.append(f"mov {A[0]}, 0xffffffff")
+    asm.append(f"mulx {A[0]}, rdi, {A[0]}")
     asm.append("add rax, rdi")
-    asm.append("adc rcx, rdx")
-    asm.append(f"mov {A[0]}, 0")
-    asm.append(f"adc {A[0]}, 0")
+    asm.append(f"adc {A[0]}, rdx")
+    asm.append("mov edi, 0")
+    asm.append("adc rdi, 0")
     asm.append(f"sub {A[1]}, rax")
-    asm.append(f"sbb {A[2]}, rcx")
-    asm.append(f"sbb {A[3]}, {A[0]}")
+    asm.append(f"sbb {A[2]}, {A[0]}")
+    asm.append(f"sbb {A[3]}, rdi")
     asm.append(f"sbb {A[4]}, 0")
     asm.append(f"sbb {A[5]}, 0")
     asm.append("sbb rdx, 0")
     asm.append(f"add {A[6]}, rdx")
     asm.append(f"adc {A[7]}, 0")
-    asm.append(f"xor {A[0]}, {A[0]}")
-    asm.append("movq rcx, xmm0")
+    if i != 5:
+        asm.append(f"xor {A[0]}, {A[0]}")
     A = A[1:] + A[:1]
-
-e("/// [`mul`] with BMI2's `mulx` and ADX's `adcx` and `adox`, which keep two")
-e("/// carry chains at once: a third faster.")
+# The value is below 2p in [A6; A5..A0]. Adding 2^384 - p carries out of
+# 2^384 exactly when it is p or above: then the sum, less 2^384, is the
+# value less p. The pointers are no longer needed.
+T = ["rax", "rdx", "rdi", "rsi", "rcx", A[7]]
+asm.append("mov rax, 0xffffffff00000001")
+asm.append(f"add rax, {A[0]}")
+asm.append("mov edx, 0xffffffff")
+asm.append(f"adc rdx, {A[1]}")
+asm.append("mov edi, 1")
+asm.append(f"adc rdi, {A[2]}")
+asm.append(f"mov rsi, {A[3]}")
+asm.append("adc rsi, 0")
+asm.append(f"mov rcx, {A[4]}")
+asm.append("adc rcx, 0")
+asm.append(f"mov {A[7]}, {A[5]}")
+asm.append(f"adc {A[7]}, 0")
+asm.append(f"adc {A[6]}, 0")
+for k in range(6):
+    asm.append(f"cmovnz {A[k]}, {T[k]}")
+e("/// a b R^-1 mod p, below p, with BMI2's `mulx` and ADX's `adcx` and")
+e("/// `adox`, which keep two carry chains at once (the row order and")
+e("/// reduction of s2n-bignum's `bignum_montmul_p384`).")
 e("///")
 e("/// # Safety")
 e("///")
 e("/// The processor must have BMI2 and ADX.")
 e("#[cfg(target_arch = \"x86_64\")]")
 e("#[inline(always)]")
-e("pub(super) unsafe fn mul_adx(a: &Limbs, b: &Limbs) -> (Limbs, u64) {")
-e("    let mut r = [0u64; 7];")
+e("pub(super) unsafe fn mul_adx(a: &Limbs, b: &Limbs) -> Limbs {")
+e("    let mut r = [0u64; 6];")
 e("    // SAFETY: the caller checked BMI2 and ADX; the code reads the six")
 e("    // limbs of `a` and of `b` and nothing else, and writes registers only.")
 e("    unsafe {")
 e("        core::arch::asm!(")
 for line in asm:
     e(f"            \"{line}\",")
-e("            in(\"rsi\") a.as_ptr(),")
+e("            inout(\"rsi\") a.as_ptr() => _,")
 e("            inout(\"rcx\") b.as_ptr() => _,")
 e("            out(\"rax\") _,")
 e("            out(\"rdx\") _,")
 e("            out(\"rdi\") _,")
-e("            out(\"xmm0\") _,")
-for k in range(7):
+for k in range(6):
     e(f"            out(\"{A[k]}\") r[{k}],")
+e(f"            out(\"{A[6]}\") _,")
 e(f"            out(\"{A[7]}\") _,")
 e("            options(pure, readonly, nostack),")
 e("        );")
 e("    }")
-e("    ([r[0], r[1], r[2], r[3], r[4], r[5]], r[6])")
+e("    r")
 e("}")
+e("")
 
+# Square with mulx/adcx/adox: s2n-bignum's bignum_montsqr_p384 (MIT-0) in
+# its order: the off-diagonal products once, doubled while the diagonal
+# goes in, then a short reduction of the low half added to the high half,
+# and one correction. It needs 15 registers: rbx and rbp are saved on the
+# stack around it, and one value waits there during the reduction.
+asm = []
+
+
+def mulpadd(high, low, m):
+    asm.append(f"mulx rbx, rax, {m}")
+    asm.append(f"adcx {low}, rax")
+    asm.append(f"adox {high}, rbx")
+
+
+def montreds(d6, d5, d4, d3, d2, d1, d0):
+    # [d6; d5..d1] = ([d5..d0] + w p) / 2^64, w = d0 (2^32 + 1) mod 2^64.
+    asm.append(f"mov rdx, {d0}")
+    asm.append("shl rdx, 32")
+    asm.append(f"add rdx, {d0}")
+    asm.append("mov rax, 0xffffffff00000001")
+    asm.append(f"mulx rax, {d0}, rax")
+    asm.append("mov ebx, 0xffffffff")
+    asm.append(f"mulx {d0}, rbx, rbx")
+    asm.append("add rax, rbx")
+    asm.append(f"adc {d0}, rdx")
+    asm.append("mov ebx, 0")
+    asm.append("adc rbx, rbx")
+    asm.append(f"sub {d1}, rax")
+    asm.append(f"sbb {d2}, {d0}")
+    asm.append(f"sbb {d3}, rbx")
+    asm.append(f"sbb {d4}, 0")
+    asm.append(f"sbb {d5}, 0")
+    asm.append(f"mov {d6}, rdx")
+    asm.append(f"sbb {d6}, 0")
+
+
+x = "rsi"
+asm.append("push rbx")
+asm.append("push rbp")
+# [rcx; r15..r9] = a0 (a1, a3, a5) and a3 a4.
+asm.append(f"mov rdx, [{x}]")
+asm.append(f"mulx r10, r9, [{x} + 8]")
+asm.append(f"mulx r12, r11, [{x} + 24]")
+asm.append(f"mulx r14, r13, [{x} + 40]")
+asm.append(f"mov rdx, [{x} + 24]")
+asm.append(f"mulx rcx, r15, [{x} + 32]")
+asm.append("xor ebp, ebp")
+# + a0 a2, a1 (a2, a3, a4, a5).
+asm.append(f"mov rdx, [{x} + 16]")
+mulpadd("r11", "r10", f"[{x}]")
+mulpadd("r12", "r11", f"[{x} + 8]")
+asm.append(f"mov rdx, [{x} + 8]")
+mulpadd("r13", "r12", f"[{x} + 24]")
+mulpadd("r14", "r13", f"[{x} + 32]")
+mulpadd("r15", "r14", f"[{x} + 40]")
+asm.append("adcx r15, rbp")
+asm.append("adox rcx, rbp")
+asm.append("adc rcx, rbp")
+asm.append("xor ebp, ebp")
+# + a0 a4, a2 (a3, a4, a5), a5 (a3, a4): [rbp; rbx; rcx; r15..r9].
+asm.append(f"mov rdx, [{x} + 32]")
+mulpadd("r13", "r12", f"[{x}]")
+asm.append(f"mov rdx, [{x} + 16]")
+mulpadd("r14", "r13", f"[{x} + 24]")
+mulpadd("r15", "r14", f"[{x} + 32]")
+asm.append(f"mulx rdx, rax, [{x} + 40]")
+asm.append("adcx r15, rax")
+asm.append("adox rcx, rdx")
+asm.append(f"mov rdx, [{x} + 40]")
+asm.append(f"mulx rbp, rbx, [{x} + 32]")
+asm.append(f"mulx rdx, rax, [{x} + 24]")
+asm.append("adcx rcx, rax")
+asm.append("adox rbx, rdx")
+asm.append("mov eax, 0")
+asm.append("adcx rbx, rax")
+asm.append("adox rbp, rax")
+asm.append("adc rbp, rax")
+asm.append("xor rax, rax")
+# Doubled, with the squares a_i^2 added: the whole square in
+# [rsi; rbp; rbx; rcx; r15..r8].
+asm.append(f"mov rdx, [{x}]")
+asm.append(f"mulx rax, r8, [{x}]")
+asm.append("adcx r9, r9")
+asm.append("adox r9, rax")
+for i, (lo, hi) in enumerate([("r10", "r11"), ("r12", "r13"), ("r14", "r15"), ("rcx", "rbx")], start=1):
+    asm.append(f"mov rdx, [{x} + {8 * i}]")
+    asm.append("mulx rdx, rax, rdx")
+    asm.append(f"adcx {lo}, {lo}")
+    asm.append(f"adox {lo}, rax")
+    asm.append(f"adcx {hi}, {hi}")
+    asm.append(f"adox {hi}, rdx")
+asm.append(f"mov rdx, [{x} + 40]")
+asm.append("mulx rsi, rax, rdx")
+asm.append("adcx rbp, rbp")
+asm.append("adox rbp, rax")
+asm.append("mov eax, 0")
+asm.append("adcx rsi, rax")
+asm.append("adox rsi, rax")
+asm.append("push rbx")
+montreds("r8", "r13", "r12", "r11", "r10", "r9", "r8")
+montreds("r9", "r8", "r13", "r12", "r11", "r10", "r9")
+montreds("r10", "r9", "r8", "r13", "r12", "r11", "r10")
+montreds("r11", "r10", "r9", "r8", "r13", "r12", "r11")
+montreds("r12", "r11", "r10", "r9", "r8", "r13", "r12")
+montreds("r13", "r12", "r11", "r10", "r9", "r8", "r13")
+asm.append("pop rbx")
+asm.append("add r14, r8")
+asm.append("adc r15, r9")
+asm.append("adc rcx, r10")
+asm.append("adc rbx, r11")
+asm.append("adc rbp, r12")
+asm.append("adc rsi, r13")
+asm.append("mov r8d, 0")
+asm.append("adc r8, r8")
+# Below 2p in [r8; rsi; rbp; rbx; rcx; r15; r14]: corrected as in mul_adx.
+asm.append("xor r11, r11")
+asm.append("xor r12, r12")
+asm.append("xor r13, r13")
+asm.append("mov rax, 0xffffffff00000001")
+asm.append("add rax, r14")
+asm.append("mov r9d, 0xffffffff")
+asm.append("adc r9, r15")
+asm.append("mov r10d, 1")
+asm.append("adc r10, rcx")
+asm.append("adc r11, rbx")
+asm.append("adc r12, rbp")
+asm.append("adc r13, rsi")
+asm.append("adc r8, 0")
+for d, t in [("r14", "rax"), ("r15", "r9"), ("rcx", "r10"), ("rbx", "r11"), ("rbp", "r12"), ("rsi", "r13")]:
+    asm.append(f"cmovnz {d}, {t}")
+asm.append("mov rdi, rbx")
+asm.append("mov rdx, rbp")
+asm.append("pop rbp")
+asm.append("pop rbx")
+e("/// a^2 R^-1 mod p, below p, with BMI2 and ADX.")
+e("///")
+e("/// # Safety")
+e("///")
+e("/// The processor must have BMI2 and ADX.")
+e("#[cfg(target_arch = \"x86_64\")]")
+e("#[inline(always)]")
+e("pub(super) unsafe fn sqr_adx(a: &Limbs) -> Limbs {")
+e("    let mut r = [0u64; 6];")
+e("    // SAFETY: the caller checked BMI2 and ADX; the code reads the six")
+e("    // limbs of `a`, writes registers, and pushes rbx and rbp (which it")
+e("    // may not name as operands) and one value, all popped before the end.")
+e("    unsafe {")
+e("        core::arch::asm!(")
+for line in asm:
+    e(f"            \"{line}\",")
+e("            inout(\"rsi\") a.as_ptr() => r[5],")
+e("            out(\"r14\") r[0],")
+e("            out(\"r15\") r[1],")
+e("            out(\"rcx\") r[2],")
+e("            out(\"rdi\") r[3],")
+e("            out(\"rdx\") r[4],")
+e("            out(\"rax\") _,")
+for reg in ["r8", "r9", "r10", "r11", "r12", "r13"]:
+    e(f"            out(\"{reg}\") _,")
+e("            options(pure, readonly),")
+e("        );")
+e("    }")
+e("    r")
+e("}")
 text = "\n".join(o) + "\n"
 root = pathlib.Path(__file__).resolve().parent.parent
 for crate in ("giong-tls", "giong-quic"):

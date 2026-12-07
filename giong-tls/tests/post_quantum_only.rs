@@ -1,6 +1,7 @@
-//! `GIONG_TLS_KX=post-quantum-only`: X25519MLKEM768 is the only key
-//! exchange offered and accepted, and a peer without it is refused with
-//! `GIONG-E2016` on both sides.
+//! `GIONG_TLS_KX=post-quantum-only`: the post-quantum hybrids
+//! (X25519MLKEM768, SecP384r1MLKEM1024) are the only key exchanges offered
+//! and accepted, and a peer without them is refused with `GIONG-E2016` on
+//! both sides.
 //!
 //! The variable is read once per process, so this file is a test binary of
 //! its own and its one test sets it before any configuration is built.

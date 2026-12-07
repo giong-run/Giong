@@ -2543,10 +2543,10 @@ Raised by giong-tls, by `TlsAcceptor::accept` and `TlsConnector::connect`, and b
 
 ## What happened
 
-`GIONG_TLS_KX=post-quantum-only` keeps the post-quantum hybrid X25519MLKEM768 (RFC 10024) as the only key exchange this process offers and accepts, and the peer does not have it:
+`GIONG_TLS_KX=post-quantum-only` keeps the post-quantum hybrids X25519MLKEM768 (RFC 10024) and SecP384r1MLKEM1024 (draft-ietf-tls-ecdhe-mlkem) as the only key exchanges this process offers and accepts, and the peer has neither:
 
-- As a server: the client listed no X25519MLKEM768 in its ClientHello, or offered only TLS 1.2, which has no post-quantum key exchange.
-- As a client: the server answered with a `handshake_failure` alert to a ClientHello that offered X25519MLKEM768 alone. A server without it has no group in common with this client; that is the usual reason for the alert, though a server sends it for other refusals too.
+- As a server: the client listed neither hybrid in its ClientHello, or offered only TLS 1.2, which has no post-quantum key exchange.
+- As a client: the server answered with a `handshake_failure` alert to a ClientHello that offered only the two hybrids. A server without them has no group in common with this client; that is the usual reason for the alert, though a server sends it for other refusals too.
 
 `GIONG_TLS_KX` set to a value giong-tls does not know (`post-quantum_only`, `PostQuantumOnly`, a trailing space, and also `hybrid`, which is not a value: the hybrid default is the variable unset) is taken as `post-quantum-only`, and the message names that value: a setting meant to refuse classical peers does not let them through for a typing slip. Set it to `post-quantum-only` or `classical`, or leave it unset.
 
