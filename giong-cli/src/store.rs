@@ -260,7 +260,7 @@ mod lock {
     /// long when another thread is starting a process (#535). That lasted up
     /// to 20 ms on a Linux machine with 3 busy threads per core. A lock this
     /// process did not just hold (a cargo build's) is reported at once.
-    const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+    pub(super) const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 
     /// The locks this process let go of in the last [`SETTLE`], by path.
     #[cfg_attr(not(giong_file_lock), allow(dead_code))]
@@ -1837,18 +1837,43 @@ mod tests {
         // A process being started holds a copy of the descriptor, and with
         // it the lock, until its program runs (#535); a copy made here
         // stands in for it.
+        // The copy closes 30 ms after the lock is let go of, but a loaded
+        // runner can run the closing thread so late that the copy outlives
+        // the settle window (seen on macOS), and then the lock is rightly
+        // reported as held. Such a round proves nothing and is tried again;
+        // a round whose copy closed well inside the window must find the
+        // lock free.
         let t = temp("settle");
         let path = t.join(".cargo-build-lock");
         fs::write(&path, "").unwrap();
-        let held = lock::try_exclusive(&path, false).unwrap().unwrap();
-        let copy = held.file().try_clone().unwrap();
-        drop(held);
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            drop(copy);
-        });
-        assert!(lock::try_exclusive(&path, false).unwrap().is_some());
-        closer.join().unwrap();
+        let mut late = Vec::new();
+        while late.len() < 5 {
+            let held = lock::try_exclusive(&path, false).unwrap().unwrap();
+            let copy = held.file().try_clone().unwrap();
+            drop(held);
+            let released = std::time::Instant::now();
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                drop(copy);
+                std::time::Instant::now()
+            });
+            let got = lock::try_exclusive(&path, false).unwrap();
+            let closed_after = closer.join().unwrap() - released;
+            if got.is_some() {
+                break;
+            }
+            assert!(
+                closed_after + Duration::from_millis(50) >= lock::SETTLE,
+                "the lock was reported held though its last copy closed {closed_after:?} \
+                 after it was let go of, inside the {:?} window",
+                lock::SETTLE
+            );
+            late.push(closed_after);
+        }
+        assert!(
+            late.len() < 5,
+            "the copy closed after the window in every round: {late:?}"
+        );
         // A lock this process did not just hold, as a cargo build's, is
         // reported at once.
         let theirs = t.join("theirs");
