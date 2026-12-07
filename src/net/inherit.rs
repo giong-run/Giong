@@ -188,6 +188,11 @@ pub(crate) struct Accepting {
     nonblocking: Cell<bool>,
 }
 
+// A listener stays `UnwindSafe`, as it was before it held a poll: a panic
+// while one is polled leaves at worst a poll armed, which the next accept
+// polls again or the listener's drop cancels.
+impl std::panic::UnwindSafe for Accepting {}
+
 /// [`ListenSocket::poll_accept`](super::ListenSocket::poll_accept) for an
 /// inherited socket on io_uring (see [`Accepting`]). Once `giong dev` asks
 /// to stop, the poll is cancelled, nothing more is accepted, and `d` tells
