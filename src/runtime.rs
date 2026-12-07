@@ -621,6 +621,10 @@ pub(crate) struct Worker {
     /// when `park_spin` last looked (see [`slept_briefly`](Self::slept_briefly)),
     /// `u64::MAX` before the first look.
     idle_at_park: Cell<u64>,
+    /// [`Counters::polls`](crate::observe::Counters::polls) at that look:
+    /// sleeps with no task polled between them are one gap between bursts
+    /// of work.
+    polls_at_park: Cell<u64>,
     /// Work that arrives without a completion (an IPC ring another process
     /// writes), watched while the worker spins (see [`SpinProbe`]).
     probes: RefCell<Vec<Probe>>,
@@ -903,6 +907,7 @@ impl Worker {
                 _ => u64::MAX,
             },
             idle_at_park: Cell::new(u64::MAX),
+            polls_at_park: Cell::new(u64::MAX),
             probes: RefCell::new(Vec::new()),
             next_probe: Cell::new(0),
             park_work: Cell::new(0),
@@ -1217,14 +1222,24 @@ impl Worker {
 
     /// Whether `park_spin` spins before this sleep: always with
     /// [`Builder::spin_before_park`]; with [`Builder::spin_when_busy`], when
-    /// the worker slept at most its duration since it last looked, that is
-    /// through the last sleep (or not at all, when the last spin found work).
-    /// Read from the idle total the sleeps keep anyway, so that the sleep
-    /// itself pays nothing for it.
+    /// the worker slept at most its duration between its last two bursts of
+    /// work (or not at all, when the last spin found work). Read from the
+    /// idle total the sleeps keep anyway, so that the sleep itself pays
+    /// nothing for it.
+    ///
+    /// A wake that polls no task (a timer that fires a little before its
+    /// task is due, a signal, a stray bell) does not end the gap: its sleeps
+    /// add up, so that a worker idle for long does not take the short rest
+    /// of such a sleep for a sign of busy times and spin.
     #[inline]
     fn slept_briefly(&self) -> bool {
         if self.spin_after_ns == u64::MAX {
             return true;
+        }
+        let polls = self.shared.counters.polls();
+        if self.polls_at_park.replace(polls) == polls {
+            // No task since the last look: the gap goes on.
+            return false;
         }
         let idle = self.shared.counters.own_idle_ns();
         let last = self.idle_at_park.replace(idle);
@@ -2107,8 +2122,9 @@ impl Builder {
     }
 
     /// Busy-poll for up to `duration` before a worker goes to sleep, but only
-    /// while its sleeps are short: when the last one lasted less than
-    /// `duration` (default: never).
+    /// while its sleeps are short: when it slept less than `duration` between
+    /// its last two bursts of work (default: never). Wakes that find no task
+    /// to poll do not count as work.
     ///
     /// Waking a sleeping worker costs the CPU that wakes it, not only the
     /// worker: the thread that completed the I/O (a NIC interrupt, or a
@@ -4268,6 +4284,22 @@ mod tests {
     fn an_idle_worker_does_not_spin_when_busy() {
         assert_eq!(
             spun_when_busy(std::time::Duration::from_millis(5), &[20, 20, 20]),
+            0
+        );
+    }
+
+    /// A sleep that crosses a timer wheel's 64 ms boundary wakes the worker
+    /// at the boundary to move the timer down a level, with no task to
+    /// poll, and then sleeps the short rest: that rest is no sign of busy
+    /// times (it made the worker spin on Linux 5.15 CI, where the slow start
+    /// moved the second of three 20 ms sleeps across a boundary).
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_timer_cascade_does_not_make_an_idle_worker_spin_when_busy() {
+        // From the wheel's start: 40 ms, then 25 more, which wakes at 64 ms
+        // and sleeps about 1 ms more, then 20 more.
+        assert_eq!(
+            spun_when_busy(std::time::Duration::from_millis(10), &[40, 25, 20]),
             0
         );
     }

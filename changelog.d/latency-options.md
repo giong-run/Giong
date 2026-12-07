@@ -1,8 +1,8 @@
 ### Added
 
 - **giong**: `Builder::spin_when_busy(duration)`, off by default: a worker busy-polls for up
-  to `duration` before a sleep, but only when it slept less than `duration` since it last
-  looked. Waking a sleeping worker costs the CPU that wakes it (inside a virtual machine, an
+  to `duration` before a sleep, but only when it slept less than `duration` between its last
+  two bursts of work. Waking a sleeping worker costs the CPU that wakes it (inside a virtual machine, an
   exit to the hypervisor); a busy worker that sleeps between bursts microseconds apart
   watches for the next one instead, while an idle worker still sleeps at once. With 50 µs,
   two server cores and 100 pipelined connections on a 4-vCPU Arm Neoverse-N2 runner: 2.70M
