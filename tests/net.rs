@@ -405,10 +405,16 @@ fn readers_that_stop_reading_hold_a_bounded_amount_of_memory() {
         }
         sleep(Duration::from_secs(1)).await;
         let stats = giong::observe::worker_stats();
-        // The pool's size (16 KiB buffers) on the heap, plus the pool itself
-        // copied out, plus slack; without a bound this is about 0.5 MiB per
-        // connection (64 MiB here).
-        let bound = 3 * stats.recv_buffers as u64 * 16 * 1024;
+        // With a packed ring, past half the pool's size (16 KiB buffers) on
+        // the heap the stream ring gets no more buffers and these readers'
+        // receives run dry: about one pool is copied out (7.6-7.7 MiB of an
+        // 8 MiB pool, gnu and musl). Without one, receives take one buffer
+        // each under heap pressure: about one and a half (11.8 MiB). Two and
+        // a half pools leave room for what is in flight, and fail a stream
+        // ring that is refilled while the heap fills, which copied a pool
+        // more each time a receive drained it (16-30 MiB). Without any bound
+        // this is about 0.5 MiB per connection (64 MiB here).
+        let bound = 5 * stats.recv_buffers as u64 * 16 * 1024 / 2;
         assert!(stats.recv_copied <= bound, "{stats:?}");
         go.set(true);
         for r in readers {
