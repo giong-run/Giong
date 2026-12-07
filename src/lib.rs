@@ -136,6 +136,8 @@ pub mod time;
 pub use buf::{IoBuf, IoBufMut, RecvBuf};
 pub use driver::{ChosenBy, DriverChoice, DriverKind, IoUringFeature, KernelWorkaround};
 pub use executor::{spawn, yield_now, JoinError, JoinHandle, RemoteJoinHandle};
+#[doc(hidden)]
+pub use executor::{spawn_at_turn_end, yield_to_turn_end};
 pub use lane::{spawn_blocking, spawn_compute, try_spawn_compute, BlockingHandle};
 #[doc(hidden)]
 pub use runtime::release_free_memory;

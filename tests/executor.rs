@@ -383,3 +383,105 @@ fn a_future_that_panics_while_dropped_after_finishing_is_a_panic_not_a_cancel() 
         );
     });
 }
+
+/// The turn of the event loop a task runs in.
+fn tick() -> u64 {
+    giong::handle().pulse(giong::worker_id()).ticks
+}
+
+/// `spawn_at_turn_end`'s task runs in the same turn, after the batch's
+/// other tasks; a plain spawn's runs in the next turn.
+#[test]
+fn a_task_spawned_for_the_turn_end_runs_after_the_batch_in_the_same_turn() {
+    let log: Rc<RefCell<Vec<(&str, u64)>>> = Rc::default();
+    let l = log.clone();
+    giong::block_on(async move {
+        let (l1, l2) = (l.clone(), l.clone());
+        let a = giong::spawn(async move {
+            let l3 = l1.clone();
+            let late =
+                giong::spawn_at_turn_end(async move { l3.borrow_mut().push(("late", tick())) });
+            let l4 = l1.clone();
+            let plain = giong::spawn(async move { l4.borrow_mut().push(("plain", tick())) });
+            l1.borrow_mut().push(("a", tick()));
+            late.await.unwrap();
+            plain.await.unwrap();
+        });
+        let b = giong::spawn(async move { l2.borrow_mut().push(("b", tick())) });
+        a.await.unwrap();
+        b.await.unwrap();
+    });
+    let log = log.borrow();
+    let names: Vec<&str> = log.iter().map(|e| e.0).collect();
+    assert_eq!(names, ["a", "b", "late", "plain"], "{log:?}");
+    assert_eq!(log[2].1, log[0].1, "late in a's turn: {log:?}");
+    assert!(log[3].1 > log[0].1, "plain in a later turn: {log:?}");
+}
+
+/// `yield_to_turn_end` resumes after the batch's other tasks, in the same
+/// turn; at the batch's end already, or outside a task, it returns at once.
+#[test]
+fn yield_to_turn_end_resumes_after_the_batch_in_the_same_turn() {
+    let log: Rc<RefCell<Vec<(&str, u64)>>> = Rc::default();
+    let l = log.clone();
+    giong::block_on(async move {
+        let (l1, l2) = (l.clone(), l.clone());
+        let a = giong::spawn(async move {
+            l1.borrow_mut().push(("a1", tick()));
+            giong::yield_to_turn_end().await;
+            l1.borrow_mut().push(("a2", tick()));
+            // At the end already: no further wait.
+            giong::yield_to_turn_end().await;
+            l1.borrow_mut().push(("a3", tick()));
+        });
+        let b = giong::spawn(async move { l2.borrow_mut().push(("b", tick())) });
+        a.await.unwrap();
+        b.await.unwrap();
+    });
+    let log = log.borrow();
+    let names: Vec<&str> = log.iter().map(|e| e.0).collect();
+    assert_eq!(names, ["a1", "b", "a2", "a3"], "{log:?}");
+    assert!(log.iter().all(|e| e.1 == log[0].1), "one turn: {log:?}");
+}
+
+/// A task aborted while it waits for the turn's end is never polled, and
+/// what it holds is dropped; one still waiting, or parked after it ran,
+/// when the runtime ends is dropped with the rest.
+#[test]
+fn a_task_left_for_the_turn_end_can_be_aborted_or_dropped() {
+    struct SetOnDrop(Rc<Cell<bool>>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let (ran, dropped, parked) = (
+        Rc::new(Cell::new(false)),
+        Rc::new(Cell::new(false)),
+        Rc::new(Cell::new(false)),
+    );
+    let (r, d, p) = (ran.clone(), dropped.clone(), parked.clone());
+    let result = giong::block_on(async move {
+        giong::spawn(async move {
+            let guard = SetOnDrop(d);
+            let aborted = giong::spawn_at_turn_end(async move {
+                let _guard = guard;
+                r.set(true);
+            });
+            aborted.abort();
+            let guard = SetOnDrop(p);
+            // Detached: runs at the batch's end and parks for good.
+            drop(giong::spawn_at_turn_end(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }));
+            aborted.await
+        })
+        .await
+        .unwrap()
+    });
+    assert!(result.unwrap_err().is_cancelled());
+    assert!(!ran.get(), "an aborted task is not polled");
+    assert!(dropped.get());
+    assert!(parked.get(), "dropped when the runtime ends");
+}
