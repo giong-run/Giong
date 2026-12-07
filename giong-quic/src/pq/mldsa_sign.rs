@@ -152,9 +152,9 @@ fn unpack8<const BITS: usize>(bytes: &[u8], out: &mut Poly) {
 /// Four at a time where the processor runs Keccak on four states at once.
 fn expand_s(p: &Params, rho1: &[u8; 64], s: &mut [Poly]) {
     let count = s.len();
-    // Room for one coefficient more, which `take_small` writes once a
-    // polynomial is full.
-    let mut room = [[0i32; N + 1]; 4];
+    // Room for eight coefficients more, which `take_small` and
+    // `take_small_wide` write once a polynomial is full.
+    let mut room = [[0i32; ROOM]; 4];
     let mut r = 0;
     if super::has_wide() {
         let mut blocks = [[0u8; SHAKE256_RATE]; 4];
@@ -166,7 +166,7 @@ fn expand_s(p: &Params, rho1: &[u8; 64], s: &mut [Poly]) {
             loop {
                 xof.read(&mut blocks);
                 for ((room, n), block) in room.iter_mut().zip(&mut n).zip(&blocks) {
-                    *n = take_small(room, *n, block, p.eta);
+                    *n = take_small_wide(room, *n, block, p.eta);
                 }
                 if n.iter().all(|&n| n == N) {
                     break;
@@ -202,7 +202,7 @@ fn expand_s(p: &Params, rho1: &[u8; 64], s: &mut [Poly]) {
 /// now, at most 256. Every candidate is written, at `n`, and counted only
 /// if kept: no branch, which η = 4 (9 kept in 16) would mispredict often.
 #[inline(always)]
-fn take_small(f: &mut [i32; N + 1], mut n: usize, bytes: &[u8], eta: i32) -> usize {
+fn take_small(f: &mut [i32; ROOM], mut n: usize, bytes: &[u8], eta: i32) -> usize {
     for &b in bytes {
         for z in [i32::from(b & 15), i32::from(b >> 4)] {
             let (kept, c) = if eta == 2 {
@@ -217,6 +217,131 @@ fn take_small(f: &mut [i32; N + 1], mut n: usize, bytes: &[u8], eta: i32) -> usi
         }
     }
     n
+}
+
+/// A polynomial being sampled, with room for the candidates written past
+/// its end.
+const ROOM: usize = N + 8;
+
+/// [`take_small`] with AVX2 where the processor has it (the caller asks
+/// [`super::has_wide`]): eight half-bytes at a time, the kept ones moved
+/// together by a table indexed with the eight rejection bits, which are
+/// public (see the top), as [`take_small`]'s `decided` makes each of them.
+#[inline(always)]
+fn take_small_wide(f: &mut [i32; ROOM], n: usize, bytes: &[u8; SHAKE256_RATE], eta: i32) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the caller found AVX2 (`has_wide`).
+        unsafe { avx2::take_small(f, n, bytes, eta) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    take_small(f, n, bytes, eta)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::{
+        _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_ps, _mm256_cmpgt_epi32,
+        _mm256_cvtepu8_epi32, _mm256_movemask_ps, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
+        _mm256_storeu_si256, _mm256_sub_epi32, _mm_and_si128, _mm_loadl_epi64, _mm_set1_epi8,
+        _mm_srli_epi64, _mm_srli_si128, _mm_unpacklo_epi8,
+    };
+
+    use super::{public, N, ROOM, SHAKE256_RATE};
+
+    /// For each set of eight rejection bits, where the kept lanes are, in
+    /// order (the rest 0).
+    static KEPT: [[u8; 8]; 256] = {
+        let mut table = [[0u8; 8]; 256];
+        let mut mask = 0;
+        while mask < 256 {
+            let (mut lane, mut at) = (0, 0);
+            while lane < 8 {
+                if mask >> lane & 1 == 1 {
+                    table[mask][at] = lane as u8;
+                    at += 1;
+                }
+                lane += 1;
+            }
+            mask += 1;
+        }
+        table
+    };
+
+    /// See [`super::take_small_wide`].
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn take_small(
+        f: &mut [i32; ROOM],
+        mut n: usize,
+        bytes: &[u8; SHAKE256_RATE],
+        eta: i32,
+    ) -> usize {
+        let low = _mm_set1_epi8(15);
+        let (five, bound) = (
+            _mm256_set1_epi32(5),
+            _mm256_set1_epi32(if eta == 2 { 15 } else { 9 }),
+        );
+        let (four, nine, eta_v) = (
+            _mm256_set1_epi32(4),
+            _mm256_set1_epi32(9),
+            _mm256_set1_epi32(eta),
+        );
+        // 17 groups of eight bytes, sixteen half-bytes each.
+        for eight in bytes.chunks_exact(8) {
+            if n >= N {
+                break;
+            }
+            // SAFETY: `eight` is eight bytes.
+            let b = unsafe { _mm_loadl_epi64(eight.as_ptr().cast()) };
+            // Each byte's low half-byte, then its high one, as FIPS 204
+            // reads them.
+            let halves = _mm_unpacklo_epi8(
+                _mm_and_si128(b, low),
+                _mm_and_si128(_mm_srli_epi64(b, 4), low),
+            );
+            for half in [halves, _mm_srli_si128(halves, 8)] {
+                let z = _mm256_cvtepu8_epi32(half);
+                let kept = _mm256_cmpgt_epi32(bound, z);
+                // 2 − (z mod 5) for η = 2 (z mod 5 by subtracting 5 for z
+                // above 4 and again above 9), 4 − z for η = 4.
+                let c = if eta == 2 {
+                    let fives = _mm256_add_epi32(
+                        _mm256_and_si256(_mm256_cmpgt_epi32(z, four), five),
+                        _mm256_and_si256(_mm256_cmpgt_epi32(z, nine), five),
+                    );
+                    _mm256_sub_epi32(eta_v, _mm256_sub_epi32(z, fives))
+                } else {
+                    _mm256_sub_epi32(eta_v, z)
+                };
+                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(kept)) as usize & 0xff;
+                // Rejection leaks only what was thrown away (see the top).
+                public(&mask);
+                // SAFETY: a valid, aligned reference to a local. Read
+                // through memory, so the value marked public is the one
+                // used.
+                let mask = unsafe { std::ptr::read_volatile(&mask) };
+                // SAFETY: eight bytes of the table.
+                let order =
+                    _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(KEPT[mask].as_ptr().cast()) });
+                // SAFETY: n < N, so f[n..n + 8] lies in `ROOM`.
+                unsafe {
+                    _mm256_storeu_si256(
+                        f.as_mut_ptr().add(n).cast(),
+                        _mm256_permutevar8x32_epi32(c, order),
+                    )
+                };
+                n = (n + mask.count_ones() as usize).min(N);
+                if n >= N {
+                    break;
+                }
+            }
+        }
+        n
+    }
 }
 
 /// y, `l` polynomials, from ρ″ and κ (ExpandMask, FIPS 204, algorithm

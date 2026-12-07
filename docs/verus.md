@@ -88,7 +88,12 @@ gets nearer the front with each pop (entries are only ever added behind it) unti
 reads the new state. A replay (feature `unstable-record`) is outside the model: `drive`
 hands the worker to `drive_replay`, which polls the tasks a recording names in its order,
 so the wake-ups that mattered are the recorded ones; the recording hooks in `run_batch`
-and `drain_injected` touch only the worker's own thread-locals. `assumptions_are_satisfiable` builds an execution that meets every
+and `drain_injected` touch only the worker's own thread-locals. Tasks left for the end of
+a batch (`spawn_at_turn_end`, `yield_to_turn_end`, for giong-http's WebSocket writer) are
+outside the model too: only the worker's own spawns and wake-ups are left there, never a
+wake-up from another thread; they wait in a list of their own, not in the run queue, so no
+entry of the run queue is ever passed; and `drive` polls them all (`end_turn`, a batch of
+exactly that list) before the turn can end in `prepare_park`. `assumptions_are_satisfiable` builds an execution that meets every
 assumption with a task waiting, so the theorem is not vacuously true.
 
 The code it models is pinned: `verify/pins.txt` holds a hash of the tokens of each

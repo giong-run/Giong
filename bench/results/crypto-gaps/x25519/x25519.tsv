@@ -1,0 +1,13 @@
+X25519	operation	median us	fastest us
+giong	public	7.05	6.84
+giong (portable)	public	9.86	9.32
+ring	public	19.74	18.56
+aws-lc-rs	public	6.67	6.39
+giong	agree	19.85	18.92
+giong (portable)	agree	32.03	29.80
+ring	agree	30.76	29.26
+aws-lc-rs	agree	27.20	25.47
+giong	both	26.69	25.30
+giong (portable)	both	40.58	37.95
+ring	both	49.56	46.54
+aws-lc-rs	both	26.96	24.97

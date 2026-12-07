@@ -265,7 +265,7 @@ pub(crate) fn wanted(w: &runtime::Worker) -> bool {
     if crate::record::on() {
         return false;
     }
-    w.sends_waiting.get() || !w.queue.borrow().is_empty()
+    w.turn_end.get() & runtime::SENDS_WAITING != 0 || !w.queue.borrow().is_empty()
 }
 
 /// What [`send`] did.
@@ -311,7 +311,7 @@ pub(crate) async unsafe fn send(
                     state: State::Queued(cx.waker().clone()),
                 });
                 q.order.push(key);
-                w.sends_waiting.set(true);
+                w.turn_end.set(w.turn_end.get() | runtime::SENDS_WAITING);
                 guard.0 = Some(key);
                 return Poll::Pending;
             };

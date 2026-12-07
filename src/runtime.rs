@@ -578,6 +578,11 @@ pub(crate) struct Worker {
     deferred_waiting: Cell<bool>,
     pub(crate) tasks: RefCell<Slab<TaskSlot>>,
     pub(crate) queue: RefCell<VecDeque<usize>>,
+    /// Tasks left during the running batch to be polled at its end
+    /// (`spawn_at_turn_end`, `yield_to_turn_end`), and whether those are
+    /// being polled.
+    pub(crate) late: RefCell<VecDeque<usize>>,
+    pub(crate) late_running: Cell<bool>,
     /// The injector's last buffer, drained and kept for the next swap: other
     /// threads push into it without allocating, and the worker frees nothing.
     injected: Cell<Vec<Inject>>,
@@ -585,8 +590,10 @@ pub(crate) struct Worker {
     pub(crate) spare_wakers: RefCell<Vec<Arc<crate::executor::TaskWaker>>>,
     /// Datagrams sent in this turn of the loop, for one `sendmmsg` at its end.
     pub(crate) sends: RefCell<crate::net::SendQueue>,
-    /// `sends` may hold datagrams: read on every turn instead of borrowing it.
-    pub(crate) sends_waiting: Cell<bool>,
+    /// Work for the end of each turn's batch of tasks, read on every turn
+    /// as one load: [`SENDS_WAITING`] (`sends` may hold datagrams) and
+    /// [`LATE_WAITING`] (`late` holds tasks).
+    pub(crate) turn_end: Cell<u8>,
     pub(crate) timers: RefCell<Timers>,
     /// The time read in this turn of the loop, on
     /// [`clock_ns`](crate::observe::clock_ns); 0 if not read yet (see
@@ -876,10 +883,12 @@ impl Worker {
             deferred_waiting: Cell::new(false),
             tasks: RefCell::new(Slab::new()),
             queue: RefCell::new(VecDeque::with_capacity(256)),
+            late: RefCell::new(VecDeque::new()),
+            late_running: Cell::new(false),
             injected: Cell::new(Vec::new()),
             spare_wakers: RefCell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
-            sends_waiting: Cell::new(false),
+            turn_end: Cell::new(0),
             timers: RefCell::new(timers),
             now_ns: Cell::new(0),
             now: Cell::new((0, epoch.0)),
@@ -1027,6 +1036,22 @@ impl Worker {
     /// Hands the datagrams queued in this turn to the kernel (see
     /// [`crate::net::SendQueue`]) once no other task is runnable, or once
     /// they have waited a whole turn.
+    /// The end of a turn's batch of tasks, when there is work for it: the
+    /// tasks left for it first (their sends join the turn's), then the
+    /// datagrams.
+    #[inline(never)]
+    fn end_turn(&self, tick: u32, poll_main: &mut dyn FnMut()) {
+        if self.turn_end.get() & LATE_WAITING != 0 {
+            // The bit stays set while they run, so that their sends wait
+            // for one submission (see `send_now`) as the run queue's do.
+            self.run_late(poll_main);
+            self.turn_end.set(self.turn_end.get() & !LATE_WAITING);
+        }
+        if self.turn_end.get() & SENDS_WAITING != 0 {
+            self.flush_sends(tick);
+        }
+    }
+
     #[inline(never)]
     fn flush_sends(&self, tick: u32) {
         let wakers = {
@@ -1034,7 +1059,7 @@ impl Worker {
             if !q.due(tick, self.queue.borrow().is_empty()) {
                 return;
             }
-            self.sends_waiting.set(false);
+            self.turn_end.set(self.turn_end.get() & !SENDS_WAITING);
             // Behind what the ring holds, as with a send made at once.
             let mut driver = self.driver.borrow_mut();
             if driver.has_queued_submissions() {
@@ -1093,8 +1118,8 @@ impl Worker {
             if self.publish_waiting.get() {
                 self.publish_deferred();
             }
-            if self.sends_waiting.get() {
-                self.flush_sends(tick);
+            if self.turn_end.get() != 0 {
+                self.end_turn(tick, &mut || done = poll_main());
             }
             self.publish_load();
             if done || idle() {
@@ -2970,6 +2995,11 @@ pub fn release_free_memory() -> bool {
     crate::taskbox::release();
     trim_heap()
 }
+
+/// [`Worker::turn_end`]: datagrams wait in the worker's send queue.
+pub(crate) const SENDS_WAITING: u8 = 1;
+/// [`Worker::turn_end`]: tasks wait for the end of the batch.
+pub(crate) const LATE_WAITING: u8 = 2;
 
 /// The shortest time between two `malloc_trim` calls of the process.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]

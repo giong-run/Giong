@@ -489,6 +489,12 @@ impl Counters {
         Self::bump(&self.polls, 1);
     }
 
+    /// A batch of tasks is being polled.
+    #[inline]
+    pub(crate) fn in_batch(&self) -> bool {
+        !self.polling.load(Ordering::Relaxed).is_null()
+    }
+
     /// The batch of tasks is over.
     pub(crate) fn between_polls(&self) {
         self.polling.store(ptr::null_mut(), Ordering::Relaxed);

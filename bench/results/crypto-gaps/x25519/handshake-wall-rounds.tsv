@@ -1,0 +1,73 @@
+stack	key exchange	handshake	round	us per connection
+giong	X25519MLKEM768	full	1	350.0
+giong	X25519MLKEM768	resumed	1	160.7
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	1	328.8
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	1	171.2
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	1	382.6
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	1	250.4
+tokio-rustls (ring)	X25519	full	1	346.5
+tokio-rustls (ring)	X25519	resumed	1	200.0
+giong	X25519MLKEM768	full	2	299.9
+giong	X25519MLKEM768	resumed	2	157.6
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	2	301.2
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	2	170.3
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	2	402.9
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	2	277.8
+tokio-rustls (ring)	X25519	full	2	388.8
+tokio-rustls (ring)	X25519	resumed	2	210.0
+giong	X25519MLKEM768	full	3	319.2
+giong	X25519MLKEM768	resumed	3	162.7
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	3	305.9
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	3	168.4
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	3	376.5
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	3	271.7
+tokio-rustls (ring)	X25519	full	3	343.9
+tokio-rustls (ring)	X25519	resumed	3	200.2
+giong	X25519MLKEM768	full	4	329.4
+giong	X25519MLKEM768	resumed	4	201.4
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	4	349.4
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	4	216.1
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	4	397.9
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	4	286.9
+tokio-rustls (ring)	X25519	full	4	396.7
+tokio-rustls (ring)	X25519	resumed	4	216.9
+giong	X25519MLKEM768	full	5	307.2
+giong	X25519MLKEM768	resumed	5	169.0
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	5	309.0
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	5	173.4
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	5	400.2
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	5	272.1
+tokio-rustls (ring)	X25519	full	5	347.2
+tokio-rustls (ring)	X25519	resumed	5	238.4
+giong	X25519MLKEM768	full	6	316.4
+giong	X25519MLKEM768	resumed	6	168.3
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	6	326.6
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	6	193.2
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	6	397.3
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	6	273.4
+tokio-rustls (ring)	X25519	full	6	325.7
+tokio-rustls (ring)	X25519	resumed	6	201.3
+giong	X25519MLKEM768	full	7	297.1
+giong	X25519MLKEM768	resumed	7	186.9
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	7	307.1
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	7	175.8
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	7	387.8
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	7	256.2
+tokio-rustls (ring)	X25519	full	7	326.7
+tokio-rustls (ring)	X25519	resumed	7	202.5
+giong	X25519MLKEM768	full	8	314.2
+giong	X25519MLKEM768	resumed	8	163.6
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	8	305.3
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	8	172.1
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	8	376.7
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	8	254.1
+tokio-rustls (ring)	X25519	full	8	327.5
+tokio-rustls (ring)	X25519	resumed	8	202.4
+giong	X25519MLKEM768	full	9	309.1
+giong	X25519MLKEM768	resumed	9	162.4
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	full	9	304.6
+giong	X25519 (ring's: GIONG_TLS_KX=classical)	resumed	9	173.2
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	full	9	408.5
+tokio-rustls (aws-lc-rs)	X25519MLKEM768	resumed	9	258.1
+tokio-rustls (ring)	X25519	full	9	351.9
+tokio-rustls (ring)	X25519	resumed	9	213.4

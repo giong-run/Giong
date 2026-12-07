@@ -121,6 +121,28 @@ impl giong_http::Handler for App {
                     while let Ok(Some(_)) = ws.recv().await {}
                 })
             }
+            "/flood" => {
+                // As many small frames as the queue takes for a client that
+                // reads nothing yet, then the refusal.
+                let cfg = Config::new().max_queued_bytes(FLOOD_CAP);
+                websocket::upgrade(&req, &cfg, move |ws| async move {
+                    let mut queued = 0u32;
+                    let refused = loop {
+                        let mut payload = queued.to_le_bytes().to_vec();
+                        payload.resize(FLOOD_PAYLOAD, b'f');
+                        match ws.queue(&Frame::binary(&payload)) {
+                            Ok(()) => queued += 1,
+                            Err(e) => break giong::error::code(&e).map(|c| c.number()),
+                        }
+                    };
+                    let held = ws.queued_bytes();
+                    report(
+                        &log,
+                        &format!("flood {queued} {refused:?} {}", held <= FLOOD_CAP),
+                    );
+                    while let Ok(Some(_)) = ws.recv().await {}
+                })
+            }
             "/publish" => {
                 let frame = Frame::text(std::str::from_utf8(req.body()).unwrap());
                 let mut sent = 0;
@@ -165,7 +187,13 @@ fn rand_suffix() -> u64 {
 }
 
 fn read_log(log: &std::path::Path, want: usize) -> Vec<String> {
-    for _ in 0..400 {
+    read_log_within(log, want, Duration::from_secs(4))
+}
+
+/// [`read_log`] for a server with more to do first (and slow builds, such
+/// as ThreadSanitizer's).
+fn read_log_within(log: &std::path::Path, want: usize, wait: Duration) -> Vec<String> {
+    for _ in 0..wait.as_millis() / 10 {
         if let Ok(s) = std::fs::read_to_string(log) {
             let lines: Vec<String> = s.lines().map(str::to_owned).collect();
             if lines.len() >= want {
@@ -342,6 +370,32 @@ fn broadcast_frames_reach_every_subscriber() {
             assert_eq!(ws.next().await.unwrap().unwrap(), TMessage::text(body.clone()));
         }
     });
+}
+
+/// `/flood`'s send queue limit: room for a million small frames.
+const FLOOD_CAP: usize = 64 << 20;
+/// `/flood`'s payloads: 62 bytes, 64 with the frame's head.
+const FLOOD_PAYLOAD: usize = 62;
+
+/// A backlog of a million small frames for a peer that reads nothing yet
+/// is refused past `max_queued_bytes` with E1133, never held over it, and
+/// then written out whole and in order once the peer reads (#793). How
+/// the backlog waits (a few buffers, not a piece per frame) is checked by
+/// the unit test `small_shared_frames_wait_as_a_few_buffers`.
+#[test]
+fn a_backlog_of_small_frames_is_capped_then_drains_in_order() {
+    let (addr, log) = start();
+    let (raw, _) = Raw::open(addr, "/flood", "");
+    let line = read_log_within(&log, 1, Duration::from_secs(120)).remove(0);
+    let want = FLOOD_CAP / (FLOOD_PAYLOAD + 2);
+    assert_eq!(line, format!("flood {want} Some(1133) true"));
+    let mut r = std::io::BufReader::with_capacity(1 << 16, raw.0);
+    let mut frame = [0u8; FLOOD_PAYLOAD + 2];
+    for i in 0..want as u32 {
+        r.read_exact(&mut frame).unwrap();
+        assert_eq!(frame[..2], [0x82, FLOOD_PAYLOAD as u8]);
+        assert_eq!(frame[2..6], i.to_le_bytes(), "frame {i}");
+    }
 }
 
 // ------------------------------------------------------------- raw frames

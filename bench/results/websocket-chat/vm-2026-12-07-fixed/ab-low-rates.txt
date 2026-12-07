@@ -1,0 +1,20 @@
+# Low rates, main (e514b13 bench on 1.6.11) against this change, alternating, 3 rounds.
+# Fresh server per round. Columns as in raw.txt.
+main giong chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 199952 arrived 0.999 p50 1523 p99 5338 p999 7539 cpu% 51 rss_kb 5940
+main giong chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 499780 arrived 0.999 p50 5026 p99 11801 p999 18254 cpu% 86 rss_kb 6284
+main giong chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 1000354 arrived 1.000 p50 6203 p99 13108 p999 19394 cpu% 86 rss_kb 6784
+fixed giong chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 199958 arrived 0.999 p50 1409 p99 3143 p999 4491 cpu% 49 rss_kb 6508
+fixed giong chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 499907 arrived 1.000 p50 3178 p99 7367 p999 11435 cpu% 86 rss_kb 6564
+fixed giong chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 1000182 arrived 1.000 p50 2865 p99 6599 p999 16205 cpu% 87 rss_kb 6796
+main giong chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 200023 arrived 1.000 p50 1632 p99 3598 p999 12852 cpu% 52 rss_kb 6004
+main giong chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 499694 arrived 1.000 p50 5652 p99 9476 p999 11246 cpu% 86 rss_kb 6348
+main giong chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 999959 arrived 1.000 p50 4725 p99 8341 p999 10924 cpu% 87 rss_kb 6544
+fixed giong chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 199994 arrived 1.000 p50 1777 p99 3574 p999 4226 cpu% 56 rss_kb 6472
+fixed giong chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 500046 arrived 1.000 p50 2960 p99 6151 p999 8372 cpu% 87 rss_kb 6504
+fixed giong chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 999984 arrived 1.000 p50 3504 p99 7254 p999 8992 cpu% 88 rss_kb 6720
+main giong chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 200021 arrived 1.000 p50 1813 p99 8896 p999 11791 cpu% 54 rss_kb 5988
+main giong chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 500083 arrived 1.000 p50 5623 p99 11588 p999 13290 cpu% 86 rss_kb 6152
+main giong chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 1000138 arrived 1.000 p50 6044 p99 11023 p999 15973 cpu% 87 rss_kb 6884
+fixed giong chat users 1000 rate 200 size 64 sent/s 200 deliveries/s 199991 arrived 0.999 p50 1544 p99 4978 p999 7522 cpu% 52 rss_kb 6512
+fixed giong chat users 1000 rate 500 size 64 sent/s 500 deliveries/s 500047 arrived 1.000 p50 3255 p99 8206 p999 16266 cpu% 87 rss_kb 6552
+fixed giong chat users 1000 rate 1000 size 64 sent/s 1000 deliveries/s 1000404 arrived 1.001 p50 3437 p99 7255 p999 8967 cpu% 87 rss_kb 6704
