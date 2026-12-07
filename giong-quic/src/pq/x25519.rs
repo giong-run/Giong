@@ -1112,6 +1112,7 @@ const P_INV62: u64 = 0x3943_5e50_d794_35e5;
 const M62: u64 = u64::MAX >> 2;
 
 /// A matrix of four entries, each in -2^62..=2^62, times 2^62 / 2^59.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Trans {
     u: i64,
     v: i64,
@@ -1142,15 +1143,282 @@ fn from_62(a: &[i64; 5]) -> Fe {
 }
 
 /// 59 division steps on the low bits of f (odd) and g: the new zeta and
-/// the matrix that takes (f, g) to (f', g') * 2^62. Masks only: the same
-/// instructions whatever the bits.
+/// the matrix that takes (f, g) to (f', g') * 2^62.
+///
+/// The steps run in three blocks of 20, 20 and 19 on packed words, as
+/// s2n-bignum's `word_divstep59` does: a word holds the low 20 bits of f
+/// (or g) and, at bits 21 and 42, the two entries of its row of the
+/// block's matrix times -2^20. A step then changes two words where the
+/// plain form changes six (f, g and four entries), and halving g halves
+/// its row with it. After a block, its matrix is read out of the words
+/// and applied to f and g for the next block's low bits.
 #[inline(always)]
 fn divsteps_59(mut zeta: i64, f0: u64, g0: u64) -> (i64, Trans) {
+    let (mut f, mut g) = (f0 as i64, g0 as i64);
+    let m1 = block(&mut zeta, f, g, Steps::Twenty);
+    (f, g) = apply(&m1, f, g);
+    let m2 = block(&mut zeta, f, g, Steps::Twenty);
+    (f, g) = apply(&m2, f, g);
+    let m3 = block(&mut zeta, f, g, Steps::Nineteen);
+    let m = product(&m3, &product(&m2, &m1));
+    // Each block's matrix is negated, so their product is; and the 59
+    // steps' matrix is times 2^59, the caller's times 2^62.
+    (
+        zeta,
+        Trans {
+            u: m[0].wrapping_mul(-8),
+            v: m[1].wrapping_mul(-8),
+            q: m[2].wrapping_mul(-8),
+            r: m[3].wrapping_mul(-8),
+        },
+    )
+}
+
+/// How many steps a block makes.
+#[derive(Clone, Copy, PartialEq)]
+enum Steps {
+    Twenty,
+    Nineteen,
+}
+
+/// A block of division steps on the low 20 bits of f and g, packed: its
+/// matrix (by rows), negated and times 2^20 (2^19 for nineteen steps).
+#[inline(always)]
+fn block(zeta: &mut i64, f: i64, g: i64, steps: Steps) -> [i64; 4] {
+    // f's row starts as (-2^20, 0), g's as (0, -2^20).
+    let pf = (f as u64 & 0xf_ffff) | 0xffff_fe00_0000_0000;
+    let pg = (g as u64 & 0xf_ffff) | 0xc000_0000_0000_0000;
+    #[cfg(target_arch = "x86_64")]
+    let (pf, pg) = {
+        // The assembly keeps d = -2 zeta - 1, which is odd.
+        let mut d = -2 * *zeta - 1;
+        // SAFETY: registers only; any x86-64 processor.
+        let words = unsafe {
+            match steps {
+                Steps::Twenty => steps_20(&mut d, pf, pg),
+                Steps::Nineteen => steps_19(&mut d, pf, pg),
+            }
+        };
+        *zeta = (-d - 1) >> 1;
+        words
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (pf, pg) = steps_packed(zeta, pf, pg, steps);
+    // The rounded fields: for nineteen steps each holds twice the entry.
+    let (left, right) = match steps {
+        Steps::Twenty => (22, 42),
+        Steps::Nineteen => (21, 43),
+    };
+    let low = |p: u64| (p.wrapping_add(1 << 20) << left) as i64 >> 43;
+    let high = |p: u64| p.wrapping_add((1 << 41) + (1 << 20)) as i64 >> right;
+    [low(pf), high(pf), low(pg), high(pg)]
+}
+
+/// The steps of [`block`] in Rust, with masks: what processors other than
+/// x86-64 run, and what the tests check the assembly against.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+#[inline(always)]
+fn steps_packed(zeta: &mut i64, mut pf: u64, mut pg: u64, steps: Steps) -> (u64, u64) {
+    let n = if steps == Steps::Twenty { 20 } else { 19 };
+    // -1 when g is odd; the next one is read from bit 1 before g is
+    // halved, off the path from one step to the next.
+    let mut odd = (pg & 1).wrapping_neg();
+    for _ in 0..n {
+        // zeta < 0 (f and g may trade places), and g odd.
+        let negative = (*zeta >> 63) as u64;
+        let both = negative & odd;
+        // -f, f or 0, to add to g: f is odd, so flipping every bit of it
+        // but the lowest negates it.
+        let x = (pf ^ (negative & !1)) & odd;
+        pf ^= (pf ^ pg) & both;
+        pg = pg.wrapping_add(x);
+        *zeta = (*zeta ^ both as i64).wrapping_sub(1);
+        odd = ((pg << 62) as i64 >> 63) as u64;
+        pg = ((pg as i64) >> 1) as u64;
+    }
+    (pf, pg)
+}
+
+/// The low bits of (f, g) after a block of twenty steps with matrix `m`
+/// (and their sign changed, as `m` is negated).
+#[inline(always)]
+fn apply(m: &[i64; 4], f: i64, g: i64) -> (i64, i64) {
+    (
+        m[0].wrapping_mul(f).wrapping_add(m[1].wrapping_mul(g)) >> 20,
+        m[2].wrapping_mul(f).wrapping_add(m[3].wrapping_mul(g)) >> 20,
+    )
+}
+
+/// `a * b` for 2x2 matrices, by rows.
+#[inline(always)]
+fn product(a: &[i64; 4], b: &[i64; 4]) -> [i64; 4] {
+    [
+        a[0].wrapping_mul(b[0])
+            .wrapping_add(a[1].wrapping_mul(b[2])),
+        a[0].wrapping_mul(b[1])
+            .wrapping_add(a[1].wrapping_mul(b[3])),
+        a[2].wrapping_mul(b[0])
+            .wrapping_add(a[3].wrapping_mul(b[2])),
+        a[2].wrapping_mul(b[1])
+            .wrapping_add(a[3].wrapping_mul(b[3])),
+    ]
+}
+
+/// The first step of a block in assembly (s2n-bignum's): rsi = d, r9 =
+/// f's word, rcx = g's word; rax = -2, r10 = 0, r11 = 2. If d >= 0 and g
+/// is odd, f takes g's place, d becomes -d and g becomes g - f (f ^ -2 is
+/// -f, f being odd); else if g is odd g becomes g + f; d then gains 2.
+/// Choices by `cmov` only.
+#[cfg(target_arch = "x86_64")]
+macro_rules! divstep_first {
+    () => {
+        concat!(
+            "mov rdi, r9\n",
+            "mov r8, rax\n",
+            "test rsi, rsi\n",
+            "cmovs r8, r10\n",
+            "test rcx, 1\n",
+            "cmove r8, r10\n",
+            "cmove rdi, r10\n",
+            "xor rdi, r8\n",
+            "xor rsi, r8\n",
+            "bt r8, 63\n",
+            "cmovb r9, rcx\n",
+        )
+    };
+}
+
+/// The end of a step (d + 2, g + rdi, halved) and the start of the next,
+/// which reads g's bit 1 before the halving so that the two overlap.
+#[cfg(target_arch = "x86_64")]
+macro_rules! divstep_next {
+    () => {
+        concat!(
+            "mov r8, rax\n",
+            "sub rsi, rax\n",
+            "lea rcx, [rcx + rdi]\n",
+            "cmovs r8, r10\n",
+            "mov rdi, r9\n",
+            "test rcx, r11\n",
+            "cmove r8, r10\n",
+            "cmove rdi, r10\n",
+            "sar rcx, 1\n",
+            "xor rdi, r8\n",
+            "xor rsi, r8\n",
+            "bt r8, 63\n",
+            "cmovb r9, rcx\n",
+        )
+    };
+}
+
+/// The end of the last step.
+#[cfg(target_arch = "x86_64")]
+macro_rules! divstep_last {
+    () => {
+        concat!("sub rsi, rax\n", "lea rcx, [rcx + rdi]\n", "sar rcx, 1\n")
+    };
+}
+
+/// Calls `asm!` for a block of division steps: `$body` between the
+/// registers' setup and their outputs.
+#[cfg(target_arch = "x86_64")]
+macro_rules! divsteps_asm {
+    ($d:ident, $pf:ident, $pg:ident, $($body:expr),* $(,)?) => {
+        core::arch::asm!(
+            "mov rax, -2",
+            "xor r10d, r10d",
+            "mov r11d, 2",
+            $($body),*,
+            inout("rsi") *$d,
+            inout("r9") $pf,
+            inout("rcx") $pg,
+            out("rax") _, out("rdi") _, out("r8") _, out("r10") _, out("r11") _,
+            options(pure, nomem, nostack),
+        )
+    };
+}
+
+/// Twenty steps of [`block`] (d = -2 zeta - 1).
+///
+/// # Safety
+///
+/// None needed beyond x86-64: registers only, no memory.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn steps_20(d: &mut i64, mut pf: u64, mut pg: u64) -> (u64, u64) {
+    divsteps_asm!(
+        d,
+        pf,
+        pg,
+        divstep_first!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_last!(),
+    );
+    (pf, pg)
+}
+
+/// Nineteen steps of [`block`] (d = -2 zeta - 1).
+///
+/// # Safety
+///
+/// As [`steps_20`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn steps_19(d: &mut i64, mut pf: u64, mut pg: u64) -> (u64, u64) {
+    divsteps_asm!(
+        d,
+        pf,
+        pg,
+        divstep_first!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_next!(),
+        divstep_last!(),
+    );
+    (pf, pg)
+}
+
+/// The 59 steps one at a time, as libsecp256k1's `modinv64` writes them:
+/// the tests check [`divsteps_59`] against it.
+#[cfg(test)]
+fn divsteps_59_plain(mut zeta: i64, f0: u64, g0: u64) -> (i64, Trans) {
     // Starts at the identity times 8, as the caller divides by 2^62.
     let (mut u, mut v, mut q, mut r) = (8u64, 0u64, 0u64, 8u64);
     let (mut f, mut g) = (f0, g0);
     for _ in 3..62 {
-        // zeta < 0, and g odd.
         let negative = (zeta >> 63) as u64;
         let odd = (g & 1).wrapping_neg();
         let x = (f ^ negative).wrapping_sub(negative);
@@ -1168,13 +1436,14 @@ fn divsteps_59(mut zeta: i64, f0: u64, g0: u64) -> (i64, Trans) {
         u <<= 1;
         v <<= 1;
     }
+    let t = |x: u64| x as i64;
     (
         zeta,
         Trans {
-            u: u as i64,
-            v: v as i64,
-            q: q as i64,
-            r: r as i64,
+            u: t(u),
+            v: t(v),
+            q: t(q),
+            r: t(r),
         },
     )
 }
@@ -1890,6 +2159,48 @@ mod tests {
                 continue;
             }
             assert_eq!(reduce(&Portable::mul(z, &invert(z))), ONE, "{z:x?}");
+        }
+    }
+
+    /// The packed blocks (assembly on x86-64, masks elsewhere) make the
+    /// same steps as the plain form, and so do the masks on x86-64.
+    #[test]
+    fn packed_division_steps_are_the_plain_ones() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..200_000 {
+            let (f, g) = (next() | 1, next());
+            // zeta stays within -600..600 over 590 steps.
+            let zeta = (next() % 1200) as i64 - 600;
+            let g = if i % 7 == 0 { g & 0xffff } else { g };
+            assert_eq!(
+                divsteps_59(zeta, f, g),
+                divsteps_59_plain(zeta, f, g),
+                "{zeta} {f:x} {g:x}"
+            );
+            for steps in [Steps::Twenty, Steps::Nineteen] {
+                let pf = (f & 0xf_ffff) | 0xffff_fe00_0000_0000;
+                let pg = (g & 0xf_ffff) | 0xc000_0000_0000_0000;
+                let mut z = zeta;
+                let masks = steps_packed(&mut z, pf, pg, steps);
+                let mut z2 = zeta;
+                assert_eq!(block(&mut z2, f as i64, g as i64, steps), {
+                    let (left, right) = if steps == Steps::Twenty {
+                        (22, 42)
+                    } else {
+                        (21, 43)
+                    };
+                    let low = |p: u64| (p.wrapping_add(1 << 20) << left) as i64 >> 43;
+                    let high = |p: u64| p.wrapping_add((1 << 41) + (1 << 20)) as i64 >> right;
+                    [low(masks.0), high(masks.0), low(masks.1), high(masks.1)]
+                });
+                assert_eq!(z, z2);
+            }
         }
     }
 
