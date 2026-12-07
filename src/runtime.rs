@@ -497,6 +497,8 @@ struct Config {
     /// Where `driver` came from.
     chosen_by: ChosenBy,
     spin: Option<Duration>,
+    spin_busy: Option<Duration>,
+    send_delay: Option<Duration>,
     ring_entries: u32,
     buf_count: u16,
     buf_size: usize,
@@ -560,7 +562,9 @@ pub(crate) struct Worker {
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) driver: RefCell<Driver>,
     /// Which driver `driver` is, readable without borrowing it.
-    driver_kind: DriverKind,
+    pub(crate) driver_kind: DriverKind,
+    /// [`Builder::max_send_delay`] in the driver's ticks, on io_uring only.
+    pub(crate) send_delay_ticks: Option<u32>,
     /// Driver work that came up while the driver was borrowed (code a
     /// waker's `wake` or `drop` runs is inside the borrow); done at the next
     /// turn of the event loop.
@@ -596,6 +600,15 @@ pub(crate) struct Worker {
     pub(crate) next_task_uid: Cell<u64>,
     /// How long to busy-poll for new work before blocking in the kernel.
     spin: Option<Duration>,
+    /// How long to busy-poll before a sleep: `spin`, or with
+    /// [`Builder::spin_when_busy`] its time.
+    park_spin: Option<Duration>,
+    /// `park_spin` spins only when the last sleep lasted at most this long,
+    /// in nanoseconds: `u64::MAX` for `spin`, which always does.
+    spin_after_ns: u64,
+    /// How long the last sleep lasted, in nanoseconds (`u64::MAX` before the
+    /// first).
+    last_sleep_ns: Cell<u64>,
     /// Work that arrives without a completion (an IPC ring another process
     /// writes), watched while the worker spins (see [`SpinProbe`]).
     probes: RefCell<Vec<Probe>>,
@@ -848,6 +861,7 @@ impl Worker {
             shared,
             rt,
             driver_kind,
+            send_delay_ticks: send_delay_ticks(cfg.send_delay, driver_kind),
             driver: RefCell::new(driver),
             deferred: RefCell::new(Deferred::default()),
             deferred_waiting: Cell::new(false),
@@ -865,6 +879,12 @@ impl Worker {
             pool,
             next_task_uid: Cell::new(1),
             spin: cfg.spin,
+            park_spin: cfg.spin.or(cfg.spin_busy),
+            spin_after_ns: match (cfg.spin, cfg.spin_busy) {
+                (None, Some(busy)) => u64::try_from(busy.as_nanos()).unwrap_or(u64::MAX) - 1,
+                _ => u64::MAX,
+            },
+            last_sleep_ns: Cell::new(u64::MAX),
             probes: RefCell::new(Vec::new()),
             next_probe: Cell::new(0),
             park_work: Cell::new(0),
@@ -1097,14 +1117,19 @@ impl Worker {
                 continue;
             }
 
-            if let Some(spin) = self.spin {
-                // Hand queued submissions (responses!) to the kernel first, then
-                // watch for new work without giving up the CPU.
-                let graveyard = self.driver.borrow_mut().poll();
-                bury(graveyard);
-                self.fire_timers();
-                if !self.queue.borrow().is_empty() || self.spin_for_work(spin) {
-                    continue;
+            // With `spin_when_busy`, only while the worker's sleeps are
+            // short: then waking it again soon would cost more than watching
+            // for the work.
+            if let Some(spin) = self.park_spin {
+                if self.last_sleep_ns.get() <= self.spin_after_ns {
+                    // Hand queued submissions (responses!) to the kernel
+                    // first, then watch for new work without giving up the CPU.
+                    let graveyard = self.driver.borrow_mut().poll();
+                    bury(graveyard);
+                    self.fire_timers();
+                    if !self.queue.borrow().is_empty() || self.spin_for_work(spin) {
+                        continue;
+                    }
                 }
             }
 
@@ -1135,9 +1160,11 @@ impl Worker {
             // sleep, which costs a system call anyway. Said before the sleep
             // as well as after, so that a reader sees a sleep in progress.
             let sleeps = matches!(mode, Park::Wait(_));
-            if sleeps {
-                self.shared.counters.sleeping();
-            }
+            let slept_from = if sleeps {
+                self.shared.counters.sleeping()
+            } else {
+                0
+            };
             let graveyard = self.driver.borrow_mut().park(mode);
             self.polled_since_io.set(0);
             self.shared.bell.unpark();
@@ -1145,6 +1172,7 @@ impl Worker {
                 // The reading that ends the sleep is the clock of the turn
                 // that starts: the timers fire by it, with no second read.
                 let now = self.shared.counters.woke();
+                self.last_sleep_ns.set(now.wrapping_sub(slept_from));
                 // Buffers of cancelled operations: dropped outside the
                 // driver borrow.
                 bury(graveyard);
@@ -1842,6 +1870,8 @@ pub struct Builder {
     buf_size: usize,
     signals: bool,
     spin: Option<Duration>,
+    spin_busy: Option<Duration>,
+    send_delay: Option<Duration>,
     shutdown_grace: Duration,
     max_blocking_threads: usize,
     /// `None`: the CPU budget (see [`Builder::compute_threads`]).
@@ -1885,6 +1915,8 @@ impl Builder {
             buf_size: 16 * 1024,
             signals: false,
             spin: None,
+            spin_busy: None,
+            send_delay: None,
             shutdown_grace: Duration::ZERO,
             max_blocking_threads: crate::lane::DEFAULT_MAX_BLOCKING,
             compute_threads: None,
@@ -2023,6 +2055,62 @@ impl Builder {
     pub fn spin_before_park(mut self, duration: Duration) -> Self {
         let duration = duration.min(Duration::from_secs(100 * 365 * 24 * 3600));
         self.spin = (!duration.is_zero()).then_some(duration);
+        self
+    }
+
+    /// Busy-poll for up to `duration` before a worker goes to sleep, but only
+    /// while its sleeps are short: when the last one lasted less than
+    /// `duration` (default: never).
+    ///
+    /// Waking a sleeping worker costs the CPU that wakes it, not only the
+    /// worker: the thread that completed the I/O (a NIC interrupt, or a
+    /// client on the same machine) pays for the reschedule and the
+    /// interrupt to the worker's core, which inside a virtual machine is an
+    /// exit to the hypervisor. A busy worker that sleeps between bursts a
+    /// few microseconds apart pays that on every burst. With this on, such a
+    /// worker watches for the next burst instead, while an idle one, whose
+    /// sleeps are long, still sleeps at once and costs nothing.
+    ///
+    /// The trade: under heavy load the worker's core stays busy through
+    /// gaps shorter than `duration`, so it shows more CPU time than the work
+    /// takes. Measured on a 4-vCPU Arm Neoverse-N2 runner with wrk on two
+    /// cores and the server on two, 100 pipelined connections: 2.77M req/s
+    /// with 50 us against 2.65M without (Tokio 2.76M), the server at 189%
+    /// CPU against 140% (bench/results/latency-options). With
+    /// [`spin_before_park`](Self::spin_before_park), which always spins,
+    /// this has no effect.
+    pub fn spin_when_busy(mut self, duration: Duration) -> Self {
+        let duration = duration.min(Duration::from_secs(1));
+        self.spin_busy = (!duration.is_zero()).then_some(duration);
+        self
+    }
+
+    /// With io_uring, while a worker runs tasks that each take 50 us or
+    /// more of CPU, hand the I/O they queued (their responses) to the kernel
+    /// as soon as `duration` has passed since it last went, instead of at
+    /// the end of the worker's turn (default: off, at the end of the turn).
+    ///
+    /// A worker polls every task that was ready when its turn began, and
+    /// what they queue reaches the kernel together at the turn's end, in
+    /// one system call. With CPU-heavy handlers a turn can take
+    /// milliseconds, so a response made early in it waits for every task
+    /// after it, by how much depending on where in the turn it fell: that
+    /// spread shows in the tail latency. With this on, a response waits
+    /// behind CPU-heavy tasks for about `duration` plus one task at most.
+    /// Turns of short polls (I/O-bound requests) are not changed.
+    ///
+    /// The trade: one more system call each `duration` during such turns,
+    /// and the peer is woken more often (on one machine, the client's wake
+    /// is paid by the server's core). Measured with wrk on its own cores,
+    /// 50 connections on `/compute?n=25` (about 150 us of CPU each) on a
+    /// 4-vCPU Arm Neoverse-N2 runner, 250 us: p99 8.84 ms against 10.46
+    /// without (Tokio 8.86), and 1.5% fewer requests per second
+    /// (bench/results/latency-options). Epoll and kqueue send at once
+    /// already, and ignore this. Zero turns it off; longer than a second
+    /// counts as a second.
+    pub fn max_send_delay(mut self, duration: Duration) -> Self {
+        let duration = duration.min(Duration::from_secs(1));
+        self.send_delay = (!duration.is_zero()).then_some(duration);
         self
     }
 
@@ -2462,6 +2550,8 @@ impl Builder {
             driver,
             chosen_by,
             spin: self.spin,
+            spin_busy: self.spin_busy,
+            send_delay: self.send_delay,
             ring_entries: self.ring_entries,
             buf_count: self.buf_count,
             buf_size: self.buf_size,
@@ -3356,6 +3446,16 @@ pub fn worker_id() -> usize {
     with_worker(|w| w.index)
 }
 
+/// [`Builder::max_send_delay`] for a worker on `kind`, in the driver's ticks.
+fn send_delay_ticks(delay: Option<Duration>, kind: DriverKind) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if matches!(kind, DriverKind::IoUring) {
+        return delay.map(crate::driver::delay_ticks);
+    }
+    let _ = (delay, kind);
+    None
+}
+
 /// The I/O driver of the worker the current task is running on: io_uring,
 /// or epoll where io_uring is not available (see [`Builder::driver`]).
 ///
@@ -4078,5 +4178,52 @@ mod tests {
         let (spun, busy) = seen.lock().unwrap().unwrap();
         assert!(spun > 0, "the worker did not spin");
         assert_eq!(busy, CPU - spun);
+    }
+    /// Nanoseconds a worker with `spin_when_busy(spin)` spent spinning while
+    /// its main task slept `sleeps` in turn.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn spun_when_busy(spin: std::time::Duration, sleeps: &'static [u64]) -> u64 {
+        let _fake = super::fake_cpu::set(Some(|_, _| 1_000_000_000_000));
+        let rt = crate::Builder::new()
+            .workers(1)
+            .balance_by_cpu_time(true)
+            .spin_when_busy(spin)
+            .build()
+            .unwrap();
+        let shared = rt.shared.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        rt.run(move |_| {
+            let (shared, seen) = (shared.clone(), s.clone());
+            async move {
+                for &ms in sleeps {
+                    crate::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                *seen.lock().unwrap() = Some(shared.workers[0].counters.spin_ns());
+            }
+        })
+        .unwrap();
+        let spun = seen.lock().unwrap().take().unwrap();
+        spun
+    }
+
+    /// A worker whose sleeps are longer than its `spin_when_busy` time
+    /// sleeps at once, as without it.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn an_idle_worker_does_not_spin_when_busy() {
+        assert_eq!(
+            spun_when_busy(std::time::Duration::from_millis(5), &[20, 20, 20]),
+            0
+        );
+    }
+
+    /// After a sleep shorter than its `spin_when_busy` time, a worker spins
+    /// before the next one.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_worker_with_short_sleeps_spins_when_busy() {
+        let spun = spun_when_busy(std::time::Duration::from_millis(50), &[2, 2, 2]);
+        assert!(spun > 0, "the worker did not spin");
     }
 }

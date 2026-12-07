@@ -857,15 +857,34 @@ impl Worker {
         // and request tracing turned off cost no clock reads and no branches
         // per poll.
         let measuring = self.rt.measuring();
+        let budget = self.queue.borrow().len();
+        // With `Builder::max_send_delay`, in a turn of several tasks a long
+        // poll may hand what the turn queued to the kernel at once (see
+        // `submit_after_long_poll`); a turn of one or two has little to gain.
+        let flush = budget > 2 && self.send_delay_ticks.is_some();
         if measuring != 0 {
             self.set_tracing(measuring & runtime::TRACING != 0);
-            self.run_batch::<true>(poll_main, measuring);
+            if flush {
+                self.run_batch::<true, true>(poll_main, measuring, budget);
+            } else {
+                self.run_batch::<true, false>(poll_main, measuring, budget);
+            }
+        } else if flush {
+            self.run_batch_flushing(poll_main, budget);
         } else {
             // Request tracing, if it was on, is turned off by the next
             // request (see `RequestTrace::start`).
-            self.run_batch::<false>(poll_main, 0);
+            self.run_batch::<false, false>(poll_main, 0, budget);
         }
         self.shared.counters.between_polls();
+    }
+
+    /// `run_batch` for a turn that hands long polls' work to the kernel as
+    /// it goes: out of line, so that the event loop's own copy of the usual
+    /// turn stays as it was.
+    #[inline(never)]
+    fn run_batch_flushing(&self, poll_main: &mut dyn FnMut(), budget: usize) {
+        self.run_batch::<false, true>(poll_main, 0, budget);
     }
 
     /// Tells request tracing on this thread whether it is on.
@@ -912,9 +931,19 @@ impl Worker {
     }
 
     #[cfg_attr(feature = "unstable-record", inline(always))]
-    fn run_batch<const TIMED: bool>(&self, poll_main: &mut dyn FnMut(), measuring: u8) {
-        let budget = self.queue.borrow().len();
+    fn run_batch<const TIMED: bool, const FLUSH: bool>(
+        &self,
+        poll_main: &mut dyn FnMut(),
+        measuring: u8,
+        budget: usize,
+    ) {
         let counters = &self.shared.counters;
+        #[cfg(target_os = "linux")]
+        let mut marks = if FLUSH {
+            LongPolls::new(self.send_delay_ticks.unwrap_or(0))
+        } else {
+            LongPolls::default()
+        };
         for _ in 0..budget {
             let Some(id) = self.queue.borrow_mut().pop_front() else {
                 break;
@@ -931,6 +960,10 @@ impl Worker {
                 poll_main();
                 if let Some(start) = start {
                     self.timed(location, start, measuring);
+                }
+                #[cfg(target_os = "linux")]
+                if FLUSH {
+                    self.submit_after_long_poll(&mut marks);
                 }
                 continue;
             }
@@ -977,8 +1010,45 @@ impl Worker {
                 tasks.remove(id);
                 drop(tasks);
                 self.retire(task);
-            } else if let Some(slot) = tasks.get_mut(id) {
-                slot.task = Some(task);
+            } else {
+                if let Some(slot) = tasks.get_mut(id) {
+                    slot.task = Some(task);
+                }
+                drop(tasks);
+            }
+            #[cfg(target_os = "linux")]
+            if FLUSH {
+                self.submit_after_long_poll(&mut marks);
+            }
+        }
+    }
+
+    /// After a poll in a turn of several tasks, with
+    /// [`Builder::max_send_delay`](crate::Builder::max_send_delay): if the
+    /// poll was long ([`long_poll_ticks`](crate::driver::long_poll_ticks))
+    /// and the turn's queued work last went to the kernel at least that
+    /// delay ago, hands it over now instead of at the turn's end. Turns of
+    /// short polls still reach the kernel together at their end: their
+    /// responses then leave in step, which keeps their latency even.
+    #[cfg(target_os = "linux")]
+    #[inline(always)]
+    fn submit_after_long_poll(&self, marks: &mut LongPolls) {
+        let now = crate::driver::ticks();
+        if now.wrapping_sub(marks.polled_at) >= marks.long_poll
+            && now.wrapping_sub(marks.submitted_at) >= marks.gap
+        {
+            self.submit_queued_now();
+            marks.submitted_at = now;
+        }
+        marks.polled_at = now;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline(never)]
+    fn submit_queued_now(&self) {
+        if let Ok(mut driver) = self.driver.try_borrow_mut() {
+            if driver.has_queued_submissions() {
+                driver.submit_queued();
             }
         }
     }
@@ -1038,6 +1108,32 @@ pub async fn yield_now() {
         }
     })
     .await
+}
+
+/// What [`Worker::submit_after_long_poll`] keeps through a turn, in
+/// [`ticks`](crate::driver::ticks): when the last poll ended, and when the
+/// turn's queued work last went to the kernel.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LongPolls {
+    long_poll: u32,
+    gap: u32,
+    polled_at: u32,
+    submitted_at: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl LongPolls {
+    #[inline(always)]
+    fn new(gap: u32) -> Self {
+        let now = crate::driver::ticks();
+        Self {
+            long_poll: crate::driver::long_poll_ticks(),
+            gap,
+            polled_at: now,
+            submitted_at: now,
+        }
+    }
 }
 
 #[cfg(test)]

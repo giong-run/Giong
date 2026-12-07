@@ -1942,3 +1942,69 @@ fn a_read_or_recv_after_the_read_half_is_shut_gives_the_end_of_the_stream() {
         assert_eq!(stats.tracked_ops, 0, "{stats:?}");
     });
 }
+
+/// When a write made in a turn of CPU-heavy tasks reaches the peer, after
+/// `start`: three tasks that each take 100 ms follow the writer in the turn.
+#[cfg(target_os = "linux")]
+fn write_behind_cpu_heavy_tasks(builder: giong::Builder) -> Option<Duration> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        // Without io_uring the test ends without accepting: no byte comes.
+        let Ok(mut s) = std::net::TcpStream::connect(addr) else {
+            return;
+        };
+        let mut byte = [0u8; 1];
+        if s.read_exact(&mut byte).is_ok() {
+            arrived_tx.send(std::time::Instant::now()).unwrap();
+        }
+    });
+    let took = builder.block_on(async move {
+        if giong::driver_kind() != giong::DriverKind::IoUring {
+            return None;
+        }
+        let l = TcpListener::from_std(listener);
+        let s = l.accept().await.unwrap();
+        let start = std::time::Instant::now();
+        // All four run in the same turn, the writer first: its send is
+        // queued, because other tasks are runnable.
+        let writer = giong::spawn(async move {
+            s.write_all(vec![1u8]).await.0.unwrap();
+            s
+        });
+        let heavy: Vec<_> = (0..3)
+            .map(|_| {
+                giong::spawn(async {
+                    let until = std::time::Instant::now() + Duration::from_millis(100);
+                    while std::time::Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let _s = writer.await.unwrap();
+        for h in heavy {
+            h.await.unwrap();
+        }
+        Some(arrived_rx.recv().unwrap() - start)
+    });
+    peer.join().unwrap();
+    took.unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn max_send_delay_sends_during_a_turn_of_cpu_heavy_tasks() {
+    let Some(off) = write_behind_cpu_heavy_tasks(giong::Builder::new()) else {
+        return;
+    };
+    // Without it, the write waits for the turn's end, behind all three.
+    assert!(off >= Duration::from_millis(290), "arrived after {off:?}");
+    let on = write_behind_cpu_heavy_tasks(
+        giong::Builder::new().max_send_delay(Duration::from_millis(1)),
+    )
+    .unwrap();
+    // With it, it goes after the first of them.
+    assert!(on < Duration::from_millis(200), "arrived after {on:?}");
+}

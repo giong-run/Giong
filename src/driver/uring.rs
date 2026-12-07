@@ -1208,6 +1208,93 @@ fn buffer_ring_error(release: &str, e: io::Error) -> io::Error {
     io::Error::new(kind, err.with_source(e))
 }
 
+/// With [`Builder::max_send_delay`](crate::Builder::max_send_delay), a poll
+/// at least this long may hand what the tasks of the turn queued to the
+/// kernel at once instead of at the turn's end
+/// (`Worker::submit_after_long_poll`): longer than a request that does
+/// little but I/O (a few microseconds to tens), shorter than a CPU-bound
+/// one.
+const LONG_POLL_US: u64 = 50;
+
+/// A cheap counter for that limit, its low 32 bits: the time-stamp counter
+/// on x86-64, the virtual counter on AArch64, else the monotonic clock in
+/// nanoseconds. Only wrapping differences of it are used, against
+/// [`long_poll_ticks`]; they wrap after a second or more, when a poll that
+/// long is caught at the turn's end instead.
+#[inline(always)]
+pub(crate) fn ticks() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32;
+        // SAFETY: `rdtsc` reads the time-stamp counter into edx:eax and
+        // touches no memory.
+        unsafe {
+            std::arch::asm!(
+                "rdtsc",
+                out("eax") lo,
+                out("edx") _,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        lo
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let t: u64;
+        // SAFETY: Linux lets user space read the virtual counter
+        // (CNTKCTL_EL1.EL0VCTEN); the read touches no memory.
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, cntvct_el0",
+                out(reg) t,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        t as u32
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        crate::sys::instant_ns() as u32
+    }
+}
+
+/// [`LONG_POLL_US`] in [`ticks`]. The time-stamp counter's rate is not
+/// known without measuring it: this counts it at 2.1 GHz, which makes the
+/// limit 35-53 us at 3-2 GHz; it needs no precision.
+#[inline(always)]
+pub(crate) fn long_poll_ticks() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        (LONG_POLL_US * 2_100) as u32
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let freq: u64;
+        // SAFETY: Linux lets user space read the counter's frequency; the
+        // read touches no memory.
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, cntfrq_el0",
+                out(reg) freq,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        (freq * LONG_POLL_US / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        (LONG_POLL_US * 1000) as u32
+    }
+}
+
+/// `delay` in [`ticks`], from [`long_poll_ticks`]: at most a second (the
+/// caller's limit), which fits in 32 bits of every counter here.
+pub(crate) fn delay_ticks(delay: std::time::Duration) -> u32 {
+    let per_us = u64::from(long_poll_ticks()) / LONG_POLL_US;
+    let us = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
+    us.saturating_mul(per_us.max(1)).min(u64::from(u32::MAX)) as u32
+}
+
 impl Uring {
     pub(crate) fn waker(&self) -> super::WakeHandle {
         super::WakeHandle::Bell(self.wake.clone())

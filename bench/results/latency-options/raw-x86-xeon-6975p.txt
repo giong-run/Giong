@@ -1,0 +1,224 @@
+RES compute1 main rps=6698.29 p50=7276 p90=7472 p99=11336 p999=11592 max=11685 wrkcpu=3.90 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=4 nonvoluntary_ctxt_switches:=1 
+RES compute1 giong rps=6798.88 p50=7262 p90=7454 p99=8713 p999=12183 max=13400 wrkcpu=4.01 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 send rps=6634.49 p50=7526 p90=7679 p99=7957 p999=8351 max=9897 wrkcpu=5.04 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 tokio rps=5602.89 p50=9243 p90=9277 p99=9772 p999=12699 max=12747 wrkcpu=6.03 srvcpu=100 threads=2 other_ticks=621 voluntary_ctxt_switches:=31 nonvoluntary_ctxt_switches:=2 
+RES compute2 main rps=13417.92 p50=8308 p90=8362 p99=12020 p999=12249 max=18035 wrkcpu=7.71 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES compute2 giong rps=13439.41 p50=7343 p90=7591 p99=7947 p999=11996 max=17844 wrkcpu=7.50 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES compute2 send rps=13241.39 p50=7533 p90=7815 p99=8012 p999=8197 max=15171 wrkcpu=10.50 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES compute2 tokio rps=11192.83 p50=9023 p90=12407 p99=13459 p999=13621 max=14169 wrkcpu=9.74 srvcpu=200 threads=3 other_ticks=1202 voluntary_ctxt_switches:=29 nonvoluntary_ctxt_switches:=10 
+RES users1 main rps=74427.47 p50=658 p90=675 p99=698 p999=943 max=1739 wrkcpu=41.42 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 giong rps=74517.07 p50=659 p90=677 p99=698 p999=931 max=1279 wrkcpu=41.83 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 send rps=73569.87 p50=665 p90=684 p99=716 p999=1417 max=3454 wrkcpu=41.23 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 tokio rps=68329.14 p50=754 p90=776 p99=799 p999=1000 max=1992 wrkcpu=65.89 srvcpu=100 threads=2 other_ticks=609 voluntary_ctxt_switches:=71 nonvoluntary_ctxt_switches:=15 
+RES users2 main rps=132784.11 p50=741 p90=796 p99=868 p999=1270 max=3208 wrkcpu=93.85 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES users2 giong rps=134442.73 p50=723 p90=753 p99=898 p999=1566 max=3375 wrkcpu=92.30 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES users2 send rps=134323.97 p50=736 p90=892 p99=1110 p999=1565 max=3643 wrkcpu=92.92 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 tokio rps=117246.48 p50=848 p90=1174 p99=1293 p999=1373 max=3038 wrkcpu=96.99 srvcpu=199 threads=3 other_ticks=1213 voluntary_ctxt_switches:=30 nonvoluntary_ctxt_switches:=11 
+RES json1 main rps=211122.41 p50=120 p90=131 p99=224 p999=247 max=435 wrkcpu=99.99 srvcpu=88 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES json1 giong rps=208035.16 p50=121 p90=136 p99=218 p999=250 max=362 wrkcpu=99.99 srvcpu=88 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 busy rps=214106.65 p50=118 p90=133 p99=208 p999=241 max=327 wrkcpu=99.99 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 tokio rps=209909.72 p50=119 p90=131 p99=238 p999=253 max=394 wrkcpu=99.99 srvcpu=92 threads=2 other_ticks=561 voluntary_ctxt_switches:=52 nonvoluntary_ctxt_switches:=72 
+RES json2 main rps=388782.79 p50=127 p90=152 p99=263 p999=621 max=2345 wrkcpu=199.73 srvcpu=170 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 giong rps=387383.16 p50=126 p90=155 p99=266 p999=1433 max=3370 wrkcpu=197.50 srvcpu=169 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 busy rps=391248.12 p50=126 p90=149 p99=263 p999=299 max=2121 wrkcpu=199.57 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES json2 tokio rps=376013.70 p50=125 p90=252 p99=288 p999=1081 max=3339 wrkcpu=197.18 srvcpu=191 threads=3 other_ticks=1187 voluntary_ctxt_switches:=18 nonvoluntary_ctxt_switches:=27 
+RES pipe1 main rps=2018060.13  wrkcpu=99.98 srvcpu=81 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 giong rps=2014598.01  wrkcpu=99.99 srvcpu=82 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 busy rps=2138271.78  wrkcpu=99.99 srvcpu=99 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 tokio rps=2059276.32  wrkcpu=99.98 srvcpu=83 threads=2 other_ticks=511 voluntary_ctxt_switches:=58 nonvoluntary_ctxt_switches:=89 
+RES pipe2 main rps=3671546.08  wrkcpu=199.81 srvcpu=147 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe2 giong rps=3548784.85  wrkcpu=197.88 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe2 busy rps=3596831.28  wrkcpu=199.52 srvcpu=196 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES pipe2 tokio rps=3615662.07  wrkcpu=199.68 srvcpu=171 threads=3 other_ticks=1041 voluntary_ctxt_switches:=28 nonvoluntary_ctxt_switches:=14 
+RES compute1 main rps=6782.55 p50=7287 p90=7456 p99=7850 p999=10695 max=11994 wrkcpu=3.96 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 giong rps=6801.29 p50=7270 p90=7431 p99=7656 p999=10037 max=13104 wrkcpu=3.93 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES compute1 send rps=6623.70 p50=7539 p90=7594 p99=7870 p999=8084 max=8618 wrkcpu=5.10 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 tokio rps=5610.58 p50=9247 p90=9286 p99=9368 p999=9922 max=10932 wrkcpu=6.13 srvcpu=100 threads=2 other_ticks=601 voluntary_ctxt_switches:=26 nonvoluntary_ctxt_switches:=4 
+RES compute2 main rps=13392.39 p50=8746 p90=8830 p99=11498 p999=11979 max=15123 wrkcpu=7.68 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 giong rps=13412.06 p50=7434 p90=7482 p99=7842 p999=11958 max=12120 wrkcpu=7.81 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 send rps=13225.15 p50=7352 p90=8290 p99=8590 p999=11229 max=13910 wrkcpu=10.44 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES compute2 tokio rps=11215.27 p50=9054 p90=12464 p99=13477 p999=13580 max=14100 wrkcpu=9.65 srvcpu=200 threads=3 other_ticks=1219 voluntary_ctxt_switches:=32 nonvoluntary_ctxt_switches:=5 
+RES users1 main rps=74797.45 p50=655 p90=671 p99=713 p999=984 max=1855 wrkcpu=41.53 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 giong rps=74244.23 p50=660 p90=677 p99=704 p999=928 max=1297 wrkcpu=41.09 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 send rps=73425.74 p50=667 p90=685 p99=720 p999=1000 max=2329 wrkcpu=40.54 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 tokio rps=69568.11 p50=742 p90=761 p99=781 p999=848 max=1079 wrkcpu=64.46 srvcpu=100 threads=2 other_ticks=619 voluntary_ctxt_switches:=58 nonvoluntary_ctxt_switches:=53 
+RES users2 main rps=134495.48 p50=718 p90=837 p99=1043 p999=1290 max=2781 wrkcpu=94.10 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 giong rps=133788.26 p50=774 p90=900 p99=1163 p999=1523 max=3241 wrkcpu=95.11 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 send rps=132853.39 p50=735 p90=832 p99=1094 p999=1474 max=3314 wrkcpu=93.65 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users2 tokio rps=115951.63 p50=861 p90=1192 p99=1309 p999=1361 max=2005 wrkcpu=96.61 srvcpu=198 threads=3 other_ticks=1211 voluntary_ctxt_switches:=30 nonvoluntary_ctxt_switches:=5 
+RES json1 main rps=209549.48 p50=120 p90=132 p99=230 p999=250 max=446 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 giong rps=207143.88 p50=121 p90=135 p99=234 p999=254 max=368 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 busy rps=208887.82 p50=121 p90=135 p99=161 p999=250 max=443 wrkcpu=99.99 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 tokio rps=208821.91 p50=120 p90=133 p99=243 p999=259 max=748 wrkcpu=99.98 srvcpu=92 threads=2 other_ticks=562 voluntary_ctxt_switches:=54 nonvoluntary_ctxt_switches:=72 
+RES json2 main rps=387896.84 p50=127 p90=153 p99=264 p999=812 max=2523 wrkcpu=199.68 srvcpu=171 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 giong rps=386937.61 p50=126 p90=154 p99=263 p999=627 max=2691 wrkcpu=197.82 srvcpu=169 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 busy rps=385199.34 p50=128 p90=152 p99=268 p999=353 max=2106 wrkcpu=199.60 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 tokio rps=378846.36 p50=126 p90=252 p99=277 p999=1209 max=3324 wrkcpu=199.26 srvcpu=193 threads=3 other_ticks=1189 voluntary_ctxt_switches:=20 nonvoluntary_ctxt_switches:=21 
+RES pipe1 main rps=2003420.95  wrkcpu=99.97 srvcpu=81 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 giong rps=2004265.69  wrkcpu=99.99 srvcpu=83 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES pipe1 busy rps=2098287.52  wrkcpu=99.99 srvcpu=99 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 tokio rps=2044151.65  wrkcpu=99.99 srvcpu=84 threads=2 other_ticks=515 voluntary_ctxt_switches:=58 nonvoluntary_ctxt_switches:=97 
+RES pipe2 main rps=3545574.81  wrkcpu=197.84 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES pipe2 giong rps=3601324.16  wrkcpu=199.73 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES pipe2 busy rps=3588631.39  wrkcpu=199.78 srvcpu=197 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe2 tokio rps=3562551.08  wrkcpu=199.41 srvcpu=171 threads=3 other_ticks=1027 voluntary_ctxt_switches:=22 nonvoluntary_ctxt_switches:=26 
+RES compute1 main rps=6731.78 p50=7340 p90=7506 p99=7684 p999=10609 max=12285 wrkcpu=4.20 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 giong rps=6753.04 p50=7318 p90=7487 p99=8415 p999=11404 max=11615 wrkcpu=4.15 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 send rps=6551.58 p50=7617 p90=7796 p99=8070 p999=8362 max=8964 wrkcpu=5.52 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 tokio rps=5546.25 p50=9326 p90=9433 p99=9515 p999=9873 max=10519 wrkcpu=6.48 srvcpu=100 threads=2 other_ticks=611 voluntary_ctxt_switches:=28 nonvoluntary_ctxt_switches:=3 
+RES compute2 main rps=13299.60 p50=8211 p90=8340 p99=12134 p999=12303 max=18417 wrkcpu=8.16 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 giong rps=13353.18 p50=8315 p90=8436 p99=11976 p999=12385 max=15315 wrkcpu=8.00 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES compute2 send rps=13255.61 p50=7645 p90=7980 p99=8206 p999=8406 max=15188 wrkcpu=10.10 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 tokio rps=11165.34 p50=9087 p90=12511 p99=13529 p999=13698 max=14444 wrkcpu=9.78 srvcpu=200 threads=3 other_ticks=1200 voluntary_ctxt_switches:=22 nonvoluntary_ctxt_switches:=15 
+RES users1 main rps=73752.18 p50=664 p90=682 p99=707 p999=967 max=2797 wrkcpu=41.52 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES users1 giong rps=73150.74 p50=670 p90=688 p99=715 p999=1003 max=1821 wrkcpu=41.18 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 send rps=72401.39 p50=676 p90=698 p99=744 p999=1012 max=1954 wrkcpu=40.90 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 tokio rps=68752.43 p50=750 p90=772 p99=791 p999=985 max=1492 wrkcpu=64.69 srvcpu=100 threads=2 other_ticks=619 voluntary_ctxt_switches:=40 nonvoluntary_ctxt_switches:=12 
+RES users2 main rps=132574.48 p50=738 p90=764 p99=830 p999=1257 max=3215 wrkcpu=92.63 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 giong rps=131882.60 p50=865 p90=949 p99=1052 p999=1587 max=3563 wrkcpu=94.85 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES users2 send rps=132976.08 p50=732 p90=762 p99=844 p999=1273 max=2749 wrkcpu=92.53 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES users2 tokio rps=114242.18 p50=873 p90=1212 p99=1329 p999=1665 max=4596 wrkcpu=96.85 srvcpu=198 threads=3 other_ticks=1190 voluntary_ctxt_switches:=26 nonvoluntary_ctxt_switches:=11 
+RES json1 main rps=206598.17 p50=122 p90=135 p99=237 p999=258 max=425 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 giong rps=206844.45 p50=122 p90=135 p99=231 p999=253 max=375 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 busy rps=209067.28 p50=121 p90=135 p99=232 p999=259 max=592 wrkcpu=99.97 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 tokio rps=207118.38 p50=121 p90=133 p99=240 p999=256 max=365 wrkcpu=99.99 srvcpu=92 threads=2 other_ticks=563 voluntary_ctxt_switches:=57 nonvoluntary_ctxt_switches:=67 
+RES json2 main rps=391242.19 p50=126 p90=156 p99=264 p999=1181 max=3612 wrkcpu=199.65 srvcpu=170 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES json2 giong rps=388371.91 p50=127 p90=156 p99=264 p999=451 max=1978 wrkcpu=199.79 srvcpu=171 threads=3 other_ticks=0 voluntary_ctxt_switches:=4 nonvoluntary_ctxt_switches:=0 
+RES json2 busy rps=382379.65 p50=128 p90=152 p99=266 p999=326 max=2076 wrkcpu=197.61 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 tokio rps=381387.38 p50=126 p90=250 p99=272 p999=420 max=2338 wrkcpu=199.65 srvcpu=194 threads=3 other_ticks=1180 voluntary_ctxt_switches:=29 nonvoluntary_ctxt_switches:=9 
+RES pipe1 main rps=2028443.32  wrkcpu=99.99 srvcpu=79 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 giong rps=2026118.37  wrkcpu=99.99 srvcpu=78 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 busy rps=2129997.59  wrkcpu=99.99 srvcpu=98 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 tokio rps=2063147.43  wrkcpu=99.98 srvcpu=84 threads=2 other_ticks=509 voluntary_ctxt_switches:=72 nonvoluntary_ctxt_switches:=9 
+RES pipe2 main rps=3566250.43  wrkcpu=197.94 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES pipe2 giong rps=3650545.56  wrkcpu=199.85 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES pipe2 busy rps=3609391.22  wrkcpu=199.42 srvcpu=197 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=0 
+RES pipe2 tokio rps=3603253.01  wrkcpu=199.77 srvcpu=171 threads=3 other_ticks=1046 voluntary_ctxt_switches:=15 nonvoluntary_ctxt_switches:=45 
+RES compute1 main rps=6759.83 p50=7320 p90=7484 p99=7740 p999=9837 max=13208 wrkcpu=4.04 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 giong rps=6790.59 p50=7283 p90=7428 p99=7586 p999=9795 max=11180 wrkcpu=4.02 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 send rps=6601.19 p50=7568 p90=7718 p99=7945 p999=8221 max=9458 wrkcpu=5.09 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES compute1 tokio rps=5592.59 p50=9262 p90=9330 p99=9428 p999=10123 max=10585 wrkcpu=6.10 srvcpu=100 threads=2 other_ticks=611 voluntary_ctxt_switches:=13 nonvoluntary_ctxt_switches:=3 
+RES compute2 main rps=13345.44 p50=7890 p90=8021 p99=12077 p999=12201 max=18097 wrkcpu=7.77 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES compute2 giong rps=13410.14 p50=7421 p90=7616 p99=8641 p999=12170 max=14856 wrkcpu=7.59 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES compute2 send rps=13268.66 p50=7635 p90=8111 p99=8308 p999=8705 max=15817 wrkcpu=10.27 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 tokio rps=11171.80 p50=9078 p90=12484 p99=13509 p999=13696 max=14907 wrkcpu=9.67 srvcpu=200 threads=3 other_ticks=1200 voluntary_ctxt_switches:=26 nonvoluntary_ctxt_switches:=18 
+RES users1 main rps=74813.19 p50=655 p90=672 p99=699 p999=943 max=2072 wrkcpu=41.62 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 giong rps=74214.02 p50=660 p90=677 p99=704 p999=1021 max=1426 wrkcpu=41.30 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 send rps=74145.92 p50=661 p90=676 p99=702 p999=967 max=1274 wrkcpu=40.98 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 tokio rps=69720.16 p50=740 p90=759 p99=778 p999=946 max=1054 wrkcpu=64.54 srvcpu=100 threads=2 other_ticks=609 voluntary_ctxt_switches:=68 nonvoluntary_ctxt_switches:=47 
+RES users2 main rps=134537.50 p50=715 p90=849 p99=926 p999=1233 max=3428 wrkcpu=92.79 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users2 giong rps=135218.47 p50=718 p90=814 p99=953 p999=1233 max=1776 wrkcpu=91.75 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 send rps=134391.43 p50=733 p90=803 p99=1041 p999=1219 max=2118 wrkcpu=94.43 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users2 tokio rps=117000.27 p50=851 p90=1179 p99=1298 p999=1698 max=3573 wrkcpu=95.89 srvcpu=198 threads=3 other_ticks=1192 voluntary_ctxt_switches:=17 nonvoluntary_ctxt_switches:=24 
+RES json1 main rps=212570.37 p50=119 p90=130 p99=223 p999=244 max=386 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES json1 giong rps=211652.87 p50=119 p90=132 p99=231 p999=247 max=315 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 busy rps=214410.52 p50=118 p90=133 p99=164 p999=310 max=5107 wrkcpu=99.90 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 tokio rps=211163.73 p50=119 p90=129 p99=231 p999=248 max=352 wrkcpu=99.99 srvcpu=93 threads=2 other_ticks=574 voluntary_ctxt_switches:=61 nonvoluntary_ctxt_switches:=73 
+RES json2 main rps=376845.22 p50=129 p90=156 p99=269 p999=714 max=2788 wrkcpu=197.82 srvcpu=170 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES json2 giong rps=377500.36 p50=131 p90=159 p99=272 p999=965 max=2764 wrkcpu=199.70 srvcpu=172 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 busy rps=390076.47 p50=126 p90=151 p99=263 p999=843 max=3331 wrkcpu=199.26 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 tokio rps=381459.79 p50=126 p90=249 p99=272 p999=428 max=2162 wrkcpu=199.59 srvcpu=193 threads=3 other_ticks=1160 voluntary_ctxt_switches:=25 nonvoluntary_ctxt_switches:=23 
+RES pipe1 main rps=2044724.71  wrkcpu=99.99 srvcpu=79 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 giong rps=2046085.85  wrkcpu=99.97 srvcpu=79 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 busy rps=2112356.40  wrkcpu=99.99 srvcpu=99 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 tokio rps=2065304.28  wrkcpu=99.99 srvcpu=83 threads=2 other_ticks=511 voluntary_ctxt_switches:=59 nonvoluntary_ctxt_switches:=89 
+RES pipe2 main rps=3703171.46  wrkcpu=199.65 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES pipe2 giong rps=3663127.07  wrkcpu=199.65 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=0 
+RES pipe2 busy rps=3611057.30  wrkcpu=199.59 srvcpu=196 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES pipe2 tokio rps=3596061.75  wrkcpu=199.62 srvcpu=171 threads=3 other_ticks=1026 voluntary_ctxt_switches:=20 nonvoluntary_ctxt_switches:=10 
+RES compute1 main rps=6801.84 p50=7265 p90=7426 p99=8013 p999=10745 max=15628 wrkcpu=3.97 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 giong rps=6794.72 p50=7279 p90=7440 p99=7660 p999=10465 max=15485 wrkcpu=3.93 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES compute1 send rps=6623.43 p50=7534 p90=7693 p99=7890 p999=8089 max=9113 wrkcpu=5.03 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 tokio rps=5578.14 p50=9273 p90=9374 p99=9445 p999=9715 max=10748 wrkcpu=6.01 srvcpu=100 threads=2 other_ticks=620 voluntary_ctxt_switches:=37 nonvoluntary_ctxt_switches:=7 
+RES compute2 main rps=13300.02 p50=7414 p90=7848 p99=10288 p999=12133 max=17483 wrkcpu=7.81 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 giong rps=13328.79 p50=8035 p90=8181 p99=12109 p999=12286 max=14460 wrkcpu=7.97 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 send rps=13154.92 p50=7594 p90=7867 p99=8092 p999=8813 max=15306 wrkcpu=10.33 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES compute2 tokio rps=11089.48 p50=8936 p90=12195 p99=13407 p999=13750 max=14281 wrkcpu=9.74 srvcpu=200 threads=3 other_ticks=1220 voluntary_ctxt_switches:=10 nonvoluntary_ctxt_switches:=19 
+RES users1 main rps=73486.20 p50=666 p90=685 p99=713 p999=1000 max=1879 wrkcpu=41.55 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 giong rps=73252.87 p50=668 p90=689 p99=733 p999=990 max=1868 wrkcpu=40.96 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 send rps=73405.27 p50=667 p90=685 p99=709 p999=915 max=1198 wrkcpu=40.96 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 tokio rps=69892.18 p50=738 p90=758 p99=780 p999=988 max=2936 wrkcpu=63.86 srvcpu=100 threads=2 other_ticks=599 voluntary_ctxt_switches:=62 nonvoluntary_ctxt_switches:=21 
+RES users2 main rps=136283.75 p50=721 p90=776 p99=849 p999=1270 max=2993 wrkcpu=93.64 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 giong rps=133696.68 p50=725 p90=856 p99=919 p999=1260 max=2731 wrkcpu=94.37 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 send rps=134016.38 p50=734 p90=841 p99=1070 p999=1419 max=3213 wrkcpu=93.91 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=2 
+RES users2 tokio rps=117194.74 p50=850 p90=1180 p99=1294 p999=1341 max=2923 wrkcpu=96.07 srvcpu=198 threads=3 other_ticks=1191 voluntary_ctxt_switches:=18 nonvoluntary_ctxt_switches:=30 
+RES json1 main rps=213620.95 p50=118 p90=130 p99=214 p999=244 max=2000 wrkcpu=99.96 srvcpu=88 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 giong rps=211318.87 p50=119 p90=130 p99=225 p999=245 max=476 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 busy rps=216984.46 p50=117 p90=131 p99=151 p999=239 max=418 wrkcpu=99.99 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 tokio rps=212066.72 p50=118 p90=129 p99=236 p999=249 max=374 wrkcpu=99.99 srvcpu=92 threads=2 other_ticks=572 voluntary_ctxt_switches:=58 nonvoluntary_ctxt_switches:=59 
+RES json2 main rps=387073.96 p50=127 p90=161 p99=265 p999=601 max=2254 wrkcpu=199.68 srvcpu=170 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES json2 giong rps=381518.25 p50=128 p90=157 p99=266 p999=835 max=2655 wrkcpu=197.71 srvcpu=169 threads=3 other_ticks=0 voluntary_ctxt_switches:=4 nonvoluntary_ctxt_switches:=0 
+RES json2 busy rps=389074.87 p50=125 p90=151 p99=262 p999=559 max=2835 wrkcpu=197.61 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES json2 tokio rps=377847.04 p50=127 p90=251 p99=276 p999=459 max=3932 wrkcpu=199.50 srvcpu=194 threads=3 other_ticks=1180 voluntary_ctxt_switches:=20 nonvoluntary_ctxt_switches:=44 
+RES pipe1 main rps=2016083.70  wrkcpu=99.97 srvcpu=81 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 giong rps=1987934.96  wrkcpu=99.99 srvcpu=83 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 busy rps=2098549.20  wrkcpu=99.99 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 tokio rps=2060282.02  wrkcpu=99.99 srvcpu=85 threads=2 other_ticks=508 voluntary_ctxt_switches:=61 nonvoluntary_ctxt_switches:=80 
+RES pipe2 main rps=3654980.03  wrkcpu=197.83 srvcpu=146 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES pipe2 giong rps=3659286.91  wrkcpu=197.85 srvcpu=146 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe2 busy rps=3575982.53  wrkcpu=199.67 srvcpu=198 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe2 tokio rps=3601619.67  wrkcpu=199.23 srvcpu=171 threads=3 other_ticks=1055 voluntary_ctxt_switches:=17 nonvoluntary_ctxt_switches:=40 
+RES compute1 main rps=6751.29 p50=7320 p90=7540 p99=9247 p999=11159 max=12006 wrkcpu=4.05 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=1 nonvoluntary_ctxt_switches:=2 
+RES compute1 giong rps=6760.84 p50=7314 p90=7484 p99=7942 p999=10106 max=13337 wrkcpu=4.06 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 send rps=6562.10 p50=7607 p90=7795 p99=8046 p999=8174 max=9563 wrkcpu=5.32 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 tokio rps=5568.43 p50=9290 p90=9389 p99=9481 p999=9783 max=11276 wrkcpu=6.25 srvcpu=100 threads=2 other_ticks=601 voluntary_ctxt_switches:=41 nonvoluntary_ctxt_switches:=8 
+RES compute2 main rps=13305.21 p50=8046 p90=8192 p99=12158 p999=12535 max=18650 wrkcpu=7.95 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 giong rps=13360.11 p50=7424 p90=7658 p99=7982 p999=12084 max=12237 wrkcpu=7.86 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute2 send rps=13215.40 p50=7310 p90=8435 p99=8670 p999=9346 max=16489 wrkcpu=10.42 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES compute2 tokio rps=11152.82 p50=8960 p90=12335 p99=13418 p999=13672 max=13975 wrkcpu=9.72 srvcpu=200 threads=3 other_ticks=1202 voluntary_ctxt_switches:=23 nonvoluntary_ctxt_switches:=17 
+RES users1 main rps=74003.13 p50=661 p90=681 p99=717 p999=985 max=2320 wrkcpu=41.23 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 giong rps=73271.98 p50=668 p90=689 p99=733 p999=963 max=1921 wrkcpu=40.99 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 send rps=73135.45 p50=670 p90=689 p99=712 p999=971 max=1984 wrkcpu=41.28 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 tokio rps=68144.94 p50=756 p90=779 p99=801 p999=1011 max=2217 wrkcpu=66.07 srvcpu=100 threads=2 other_ticks=600 voluntary_ctxt_switches:=72 nonvoluntary_ctxt_switches:=19 
+RES users2 main rps=132820.89 p50=755 p90=863 p99=964 p999=1255 max=1899 wrkcpu=96.17 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 giong rps=132958.19 p50=830 p90=932 p99=1027 p999=1266 max=2887 wrkcpu=94.71 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users2 send rps=132707.45 p50=743 p90=777 p99=835 p999=1240 max=1806 wrkcpu=93.48 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 tokio rps=114498.34 p50=872 p90=1210 p99=1326 p999=1418 max=3228 wrkcpu=97.16 srvcpu=198 threads=3 other_ticks=1189 voluntary_ctxt_switches:=18 nonvoluntary_ctxt_switches:=19 
+RES json1 main rps=207179.06 p50=122 p90=137 p99=235 p999=254 max=332 wrkcpu=99.99 srvcpu=88 threads=2 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES json1 giong rps=206867.47 p50=122 p90=134 p99=236 p999=254 max=782 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 busy rps=211358.98 p50=120 p90=133 p99=150 p999=242 max=400 wrkcpu=99.99 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 tokio rps=208939.45 p50=120 p90=131 p99=241 p999=255 max=815 wrkcpu=99.98 srvcpu=92 threads=2 other_ticks=563 voluntary_ctxt_switches:=47 nonvoluntary_ctxt_switches:=93 
+RES json2 main rps=376901.60 p50=131 p90=159 p99=271 p999=632 max=2439 wrkcpu=199.75 srvcpu=172 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES json2 giong rps=395240.55 p50=124 p90=149 p99=258 p999=790 max=2838 wrkcpu=197.74 srvcpu=168 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 busy rps=379961.58 p50=130 p90=156 p99=270 p999=715 max=2655 wrkcpu=199.58 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES json2 tokio rps=377622.65 p50=127 p90=252 p99=277 p999=426 max=3338 wrkcpu=199.65 srvcpu=193 threads=3 other_ticks=1198 voluntary_ctxt_switches:=16 nonvoluntary_ctxt_switches:=31 
+RES pipe1 main rps=2009249.62  wrkcpu=99.99 srvcpu=82 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 giong rps=2016228.52  wrkcpu=99.99 srvcpu=79 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 busy rps=2112006.83  wrkcpu=99.99 srvcpu=99 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 tokio rps=2046526.58  wrkcpu=99.99 srvcpu=83 threads=2 other_ticks=507 voluntary_ctxt_switches:=55 nonvoluntary_ctxt_switches:=81 
+RES pipe2 main rps=3623967.46  wrkcpu=199.76 srvcpu=148 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=2 
+RES pipe2 giong rps=3600058.76  wrkcpu=199.65 srvcpu=149 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES pipe2 busy rps=3585883.77  wrkcpu=199.77 srvcpu=194 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES pipe2 tokio rps=3536979.45  wrkcpu=197.47 srvcpu=170 threads=3 other_ticks=1051 voluntary_ctxt_switches:=23 nonvoluntary_ctxt_switches:=28 
+RES compute1 main rps=6725.20 p50=7354 p90=7533 p99=8397 p999=10351 max=13032 wrkcpu=4.20 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 giong rps=6748.81 p50=7333 p90=7480 p99=7759 p999=9411 max=11539 wrkcpu=4.11 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 send rps=6568.89 p50=7617 p90=7740 p99=8008 p999=8133 max=8864 wrkcpu=5.49 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES compute1 tokio rps=5577.77 p50=9296 p90=9347 p99=9458 p999=9868 max=10688 wrkcpu=6.61 srvcpu=100 threads=2 other_ticks=601 voluntary_ctxt_switches:=31 nonvoluntary_ctxt_switches:=7 
+RES compute2 main rps=13311.54 p50=8221 p90=8297 p99=12021 p999=12290 max=14900 wrkcpu=8.97 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES compute2 giong rps=13364.33 p50=8336 p90=8408 p99=12018 p999=12265 max=15137 wrkcpu=8.41 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES compute2 send rps=13161.46 p50=7696 p90=8480 p99=8689 p999=9076 max=16607 wrkcpu=11.48 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES compute2 tokio rps=11049.82 p50=9166 p90=12647 p99=13648 p999=13892 max=14375 wrkcpu=10.63 srvcpu=200 threads=3 other_ticks=1201 voluntary_ctxt_switches:=18 nonvoluntary_ctxt_switches:=41 
+RES users1 main rps=73228.85 p50=669 p90=688 p99=724 p999=984 max=1776 wrkcpu=41.58 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 giong rps=73109.66 p50=669 p90=689 p99=764 p999=1292 max=2492 wrkcpu=41.40 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES users1 send rps=72662.91 p50=673 p90=694 p99=756 p999=1037 max=2004 wrkcpu=41.19 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users1 tokio rps=68096.37 p50=757 p90=779 p99=799 p999=992 max=1128 wrkcpu=66.22 srvcpu=100 threads=2 other_ticks=599 voluntary_ctxt_switches:=64 nonvoluntary_ctxt_switches:=35 
+RES users2 main rps=130822.19 p50=745 p90=862 p99=1061 p999=1281 max=2807 wrkcpu=95.24 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES users2 giong rps=132433.79 p50=737 p90=865 p99=1093 p999=1282 max=3129 wrkcpu=94.27 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES users2 send rps=131650.35 p50=712 p90=904 p99=1082 p999=1389 max=2775 wrkcpu=94.50 srvcpu=200 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES users2 tokio rps=115289.72 p50=864 p90=1197 p99=1316 p999=1459 max=3826 wrkcpu=97.64 srvcpu=198 threads=3 other_ticks=1211 voluntary_ctxt_switches:=33 nonvoluntary_ctxt_switches:=11 
+RES json1 main rps=206934.69 p50=122 p90=134 p99=235 p999=252 max=334 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 giong rps=209839.02 p50=120 p90=134 p99=234 p999=253 max=406 wrkcpu=99.99 srvcpu=89 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 busy rps=213607.17 p50=118 p90=133 p99=226 p999=245 max=335 wrkcpu=99.99 srvcpu=100 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json1 tokio rps=207672.10 p50=121 p90=132 p99=238 p999=255 max=398 wrkcpu=99.99 srvcpu=93 threads=2 other_ticks=569 voluntary_ctxt_switches:=59 nonvoluntary_ctxt_switches:=73 
+RES json2 main rps=386329.21 p50=127 p90=162 p99=266 p999=942 max=2634 wrkcpu=199.65 srvcpu=171 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 giong rps=377107.75 p50=129 p90=158 p99=270 p999=628 max=2433 wrkcpu=197.78 srvcpu=169 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES json2 busy rps=375956.54 p50=132 p90=158 p99=272 p999=791 max=3144 wrkcpu=199.54 srvcpu=199 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES json2 tokio rps=378694.65 p50=126 p90=252 p99=276 p999=433 max=3284 wrkcpu=199.50 srvcpu=193 threads=3 other_ticks=1179 voluntary_ctxt_switches:=18 nonvoluntary_ctxt_switches:=34 
+RES pipe1 main rps=2010944.24  wrkcpu=99.99 srvcpu=79 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 giong rps=1990762.09  wrkcpu=99.99 srvcpu=83 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 busy rps=2106158.92  wrkcpu=99.99 srvcpu=99 threads=2 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=1 
+RES pipe1 tokio rps=2046042.98  wrkcpu=99.99 srvcpu=83 threads=2 other_ticks=504 voluntary_ctxt_switches:=55 nonvoluntary_ctxt_switches:=73 
+RES pipe2 main rps=3641353.30  wrkcpu=197.85 srvcpu=147 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=2 
+RES pipe2 giong rps=3579965.94  wrkcpu=199.82 srvcpu=149 threads=3 other_ticks=0 voluntary_ctxt_switches:=2 nonvoluntary_ctxt_switches:=0 
+RES pipe2 busy rps=3499828.54  wrkcpu=197.72 srvcpu=197 threads=3 other_ticks=0 voluntary_ctxt_switches:=3 nonvoluntary_ctxt_switches:=1 
+RES pipe2 tokio rps=3563151.50  wrkcpu=197.74 srvcpu=170 threads=3 other_ticks=1051 voluntary_ctxt_switches:=38 nonvoluntary_ctxt_switches:=13 

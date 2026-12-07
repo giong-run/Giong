@@ -74,9 +74,14 @@ requests one at a time, and the x86_64 results show the same (18.2k, `../summary
   does not have) is the likely part, but it was not measured here.
 - **Tail latency under CPU-bound handlers.** For compute with one core, p99 is 10.26 ms
   against 8.86 ms, while p50 is better (8.28 against 8.80). The earlier V3 run showed the same
-  (10.44 against 8.88).
+  (10.44 against 8.88). Responses made during a long turn of CPU-heavy tasks wait for its
+  end; the opt-in `Builder::max_send_delay` closes this (8.84 against Tokio's 8.86 ms, for
+  1.5% fewer requests per second), see [`../latency-options`](../latency-options/README.md).
 - **Pipelining on two cores.** Gióng is 2.9% lower (3.6% in the V3 run). With one core it is
-  a tie (-0.6% here, +0.6% in the V3 run).
+  a tie (-0.6% here, +0.6% in the V3 run). wrk is the bottleneck, and Gióng's server uses
+  less CPU for the same requests (140% against 165%); the opt-in `Builder::spin_when_busy`
+  trades server CPU for it (+0.4% over Tokio), see
+  [`../latency-options`](../latency-options/README.md).
 
 ## Reproduce
 
