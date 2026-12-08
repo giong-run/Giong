@@ -162,8 +162,12 @@ pub(crate) mod flags {
     /// `COPY ... TO STDOUT` read to the end (with the `copy` feature).
     pub const COPY: u8 = 32;
     /// With [`COPY`]: the `CopyIn` is dropped instead of finished, and the
-    /// `CopyOut` after its first chunk.
+    /// `CopyOut` after its first chunk. With [`STREAM`]: the `RowStream` is
+    /// dropped after its first row.
     pub const COPY_DROPPED: u8 = 64;
+    /// A statement streamed with `query_stream`, its rows read to the end
+    /// (with the `stream` feature).
+    pub const STREAM: u8 = 128;
 }
 
 /// How long the fake server waits for the client's next request before it
@@ -307,6 +311,10 @@ pub(crate) async fn session_with(
         if flags & flags::COPY != 0 {
             outcomes.push(copy(&mut client, flags & flags::COPY_DROPPED != 0).await);
         }
+        #[cfg(feature = "stream")]
+        if flags & flags::STREAM != 0 {
+            outcomes.push(stream(&mut client, flags & flags::COPY_DROPPED != 0).await);
+        }
         if client.is_closed() {
             assert_eq!(
                 client.in_flight(),
@@ -346,6 +354,21 @@ async fn copy(client: &mut Client, drop_early: bool) -> Result<(), Error> {
         if drop_early {
             break;
         }
+    }
+    Ok(())
+}
+
+/// Streams a statement's rows through [`session`]'s connection, reading
+/// them slower than they come so that the reader stops for the stream.
+#[cfg(feature = "stream")]
+async fn stream(client: &mut Client, drop_early: bool) -> Result<(), Error> {
+    let mut rows = client.query_stream("SELECT a FROM big", &[]).await?;
+    while let Some(row) = rows.next().await? {
+        let _: Option<&str> = row.get(0)?;
+        if drop_early {
+            break;
+        }
+        giong::time::sleep(Duration::from_micros(10)).await;
     }
     Ok(())
 }

@@ -382,6 +382,67 @@ fn copies_settle_whatever_the_server_answers() {
     });
 }
 
+/// What a real server answers to [`session`] with the `STREAM` flag: the
+/// three statements every session runs, then the streamed one, whose rows
+/// take more than a stream keeps.
+#[cfg(feature = "stream")]
+fn stream_seed() -> (u8, Vec<Vec<u8>>) {
+    let (_, seed) = session_seed();
+    let mut answers = vec![
+        seed[0].clone(),
+        seed[1].clone(),
+        seed[2].clone(),
+        seed[4].clone(),
+        seed[5].clone(),
+    ];
+    answers.push(
+        [
+            message(b'1', b""),
+            parameters(&[]),
+            row_description(&[("a", 25)]),
+            ready(b'I'),
+        ]
+        .concat(),
+    );
+    let value = [b'v'; 200];
+    let mut run = vec![message(b'2', b"")];
+    for _ in 0..40 {
+        run.push(data_row(&[&value]));
+    }
+    run.push(done("SELECT 40"));
+    run.push(ready(b'I'));
+    answers.push(run.concat());
+    (flags::STREAM, answers)
+}
+
+#[cfg(feature = "stream")]
+#[test]
+fn the_stream_seed_is_a_conversation_that_works() {
+    let (flags, answers) = stream_seed();
+    let patience = std::time::Duration::from_secs(4);
+    let outcomes = giong::block_on(session_with(flags, answers.clone(), patience));
+    assert_eq!(outcomes.len(), 4, "{outcomes:?}");
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    let outcomes = giong::block_on(session_with(flags | flags::COPY_DROPPED, answers, patience));
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+}
+
+#[cfg(feature = "stream")]
+#[test]
+fn streams_settle_whatever_the_server_answers() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let (seed_flags, answers) = stream_seed();
+    let seed = join_answers(&answers);
+    giong::block_on(async {
+        for _ in 0..300 {
+            let mut input = seed.clone();
+            mutate(&mut rng, &mut input);
+            let flags = seed_flags | (rng.next() as u8 & !(flags::STREAM | flags::COPY));
+            session(flags, split_answers(&input)).await;
+        }
+    });
+}
+
 #[test]
 fn a_connection_settles_every_statement_whatever_the_server_answers() {
     let mut rng = Rng(0xA076_1D64_78BD_642F);

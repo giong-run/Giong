@@ -26,6 +26,10 @@ use crate::types::{ToSql, Type};
 mod copy;
 #[cfg(feature = "copy")]
 pub use copy::{CopyIn, CopyOut};
+#[cfg(feature = "stream")]
+mod stream;
+#[cfg(feature = "stream")]
+pub use stream::RowStream;
 
 /// A connection to a PostgreSQL server.
 ///
@@ -152,13 +156,13 @@ struct Conn {
     /// A `CopyIn` waiting for the writer to take `out`, full of its data.
     #[cfg(feature = "copy")]
     copy_room: Cell<Option<Waker>>,
-    /// A `CopyOut` holds as much received data as it may: the reader stops
-    /// taking messages apart until its owner takes some.
-    #[cfg(feature = "copy")]
-    copy_paused: Cell<bool>,
-    /// The reader, waiting while `copy_paused`.
-    #[cfg(feature = "copy")]
-    copy_reader: Cell<Option<Waker>>,
+    /// A `CopyOut` or a `RowStream` holds as much received data as it may:
+    /// the reader stops taking messages apart until its owner takes some.
+    #[cfg(any(feature = "copy", feature = "stream"))]
+    paused: Cell<bool>,
+    /// The reader, waiting while `paused`.
+    #[cfg(any(feature = "copy", feature = "stream"))]
+    paused_reader: Cell<Option<Waker>>,
 }
 
 /// Where a [`Transaction`] stands, as the client sees it.
@@ -361,6 +365,10 @@ struct SlotInner {
     /// another failed), or that failed because it writes: it is sent again on
     /// its own.
     alone: bool,
+    /// Its rows go to a `RowStream` as they arrive, a bounded number at a
+    /// time, rather than all at once with its outcome.
+    #[cfg(feature = "stream")]
+    streaming: bool,
     outcome: Option<Result<Response, Error>>,
 }
 
@@ -527,10 +535,10 @@ impl Client {
             inbox: RefCell::new(None),
             #[cfg(feature = "copy")]
             copy_room: Cell::new(None),
-            #[cfg(feature = "copy")]
-            copy_paused: Cell::new(false),
-            #[cfg(feature = "copy")]
-            copy_reader: Cell::new(None),
+            #[cfg(any(feature = "copy", feature = "stream"))]
+            paused: Cell::new(false),
+            #[cfg(any(feature = "copy", feature = "stream"))]
+            paused_reader: Cell::new(None),
             state: RefCell::new(State {
                 out: Vec::new(),
                 writer: None,
@@ -1278,6 +1286,10 @@ impl Conn {
         self.wake_inbox();
         #[cfg(feature = "copy")]
         self.wake_copy();
+        #[cfg(any(feature = "copy", feature = "stream"))]
+        if let Some(w) = self.paused_reader.take() {
+            w.wake();
+        }
         self.stream.shutdown(Shutdown::Both);
     }
 
@@ -1292,15 +1304,26 @@ impl Conn {
     fn process(&self, buf: &mut ReadBuf) -> Result<(), Error> {
         let limit = self.config.max_result_size.max(1 << 20);
         while let Some((tag, len)) = buf.peek()? {
-            #[cfg(feature = "copy")]
-            if self.copy_paused.get() {
+            #[cfg(any(feature = "copy", feature = "stream"))]
+            if self.paused.get() {
                 return Ok(());
             }
             if len > limit {
                 match tag {
                     // One row larger than the limit: skip it as it arrives,
                     // and fail the statement once it completes.
-                    b'D' => self.front()?.inner.borrow_mut().rows.set_overflow(),
+                    b'D' => {
+                        let slot = self.front()?;
+                        let mut inner = slot.inner.borrow_mut();
+                        #[cfg(feature = "stream")]
+                        if inner.streaming {
+                            // The rows before it are still read.
+                            stream::row_too_large(&mut inner, len, self.config.max_result_size);
+                            buf.skip(len);
+                            continue;
+                        }
+                        inner.rows.set_overflow();
+                    }
                     // A notice or a notification (nobody reads them), or
                     // COPY TO STDOUT output (thrown away, and the statement
                     // fails anyway).
@@ -1443,6 +1466,10 @@ impl Conn {
             Backend::DataRow(body) => match &slot.kind {
                 Kind::Execute { stmt } if !inner.abandoned && inner.error.is_none() => {
                     let limit = self.config.max_result_size;
+                    #[cfg(feature = "stream")]
+                    if inner.streaming {
+                        return self.stream_row(&mut inner, body, stmt.columns.len());
+                    }
                     inner.rows.push(body, stmt.columns.len(), limit)?;
                 }
                 _ => {}
@@ -1789,6 +1816,51 @@ impl Conn {
     }
 }
 
+#[cfg(any(feature = "copy", feature = "stream"))]
+impl Conn {
+    /// Wakes the reader if it stopped for a `CopyOut` or `RowStream` whose
+    /// owner took data or dropped it.
+    fn resume_reader(&self) {
+        if self.paused.get() {
+            if let Some(w) = self.paused_reader.take() {
+                w.wake();
+            }
+        }
+    }
+
+    /// Waits, in the reader, until the request at the front has room for
+    /// more data (its owner took some, or dropped it), or the connection
+    /// broke.
+    async fn wait_for_room(&self) {
+        poll_fn(|cx| {
+            if self.has_room() {
+                self.paused.set(false);
+                return Poll::Ready(());
+            }
+            self.paused_reader.set(Some(cx.waker().clone()));
+            Poll::Pending
+        })
+        .await;
+    }
+
+    fn has_room(&self) -> bool {
+        let st = self.state.borrow();
+        if st.broken.is_some() {
+            return true;
+        }
+        let Some(slot) = st.queue.front() else {
+            return true;
+        };
+        match &slot.kind {
+            #[cfg(feature = "copy")]
+            Kind::Copy(state) => state.has_room(),
+            #[cfg(feature = "stream")]
+            Kind::Execute { .. } => stream::has_room(&slot.inner.borrow()),
+            _ => true,
+        }
+    }
+}
+
 /// What a [`Listener`](crate::Listener) finds on its connection.
 #[cfg(feature = "listen")]
 pub(crate) enum Next {
@@ -1954,9 +2026,9 @@ async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
         if gather_answers {
             gathering.judge(conn.answered.get());
         }
-        #[cfg(feature = "copy")]
-        if conn.copy_paused.get() {
-            conn.copy_wait_for_room().await;
+        #[cfg(any(feature = "copy", feature = "stream"))]
+        if conn.paused.get() {
+            conn.wait_for_room().await;
             continue;
         }
         // Only with `Config::gather_answers`. `head_since` is set while

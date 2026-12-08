@@ -112,6 +112,19 @@ impl RowsBuilder {
         Ok(())
     }
 
+    /// How many rows it holds.
+    #[cfg(feature = "stream")]
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// How many bytes its rows take, as [`push`](Self::push) counts them
+    /// against the limit.
+    #[cfg(feature = "stream")]
+    pub(crate) fn bytes(&self) -> usize {
+        self.data.len() + self.values.len() * 8
+    }
+
     pub(crate) fn set_overflow(&mut self) {
         self.overflow = true;
         let store = self.store();
@@ -142,6 +155,16 @@ impl ResultSet {
             .collect()
     }
 
+    /// The rows one at a time, without a list of them.
+    #[cfg(feature = "stream")]
+    pub(crate) fn into_iter(self) -> RowIter {
+        RowIter {
+            count: self.rows,
+            set: Rc::new(self),
+            next: 0,
+        }
+    }
+
     /// [`into_rows`](Self::into_rows), with the list of rows in `arena`.
     #[cfg(feature = "allocator-api")]
     pub(crate) fn into_rows_in(self, arena: &giong::arena::Arena) -> Vec<Row, giong::arena::Arena> {
@@ -155,6 +178,37 @@ impl ResultSet {
                 index,
             }),
         )
+    }
+}
+
+/// The rows of a [`ResultSet`], one at a time.
+#[cfg(feature = "stream")]
+pub(crate) struct RowIter {
+    set: Rc<ResultSet>,
+    next: usize,
+    count: usize,
+}
+
+#[cfg(feature = "stream")]
+impl Default for RowIter {
+    fn default() -> Self {
+        RowsBuilder::default().finish(Rc::from([])).into_iter()
+    }
+}
+
+#[cfg(feature = "stream")]
+impl Iterator for RowIter {
+    type Item = Row;
+
+    fn next(&mut self) -> Option<Row> {
+        if self.next == self.count {
+            return None;
+        }
+        self.next += 1;
+        Some(Row {
+            set: self.set.clone(),
+            index: self.next - 1,
+        })
     }
 }
 

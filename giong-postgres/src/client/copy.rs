@@ -473,7 +473,7 @@ impl CopyOut {
                 let next = Vec::with_capacity(data.len().min(BUFFER));
                 let chunk = std::mem::replace(&mut *data, next);
                 drop(data);
-                self.conn.copy_resume();
+                self.conn.resume_reader();
                 return Poll::Ready(Ok(Some(chunk)));
             }
         }
@@ -535,7 +535,7 @@ impl Drop for CopyOut {
         if !known && self.slot.in_tx.is_some() {
             abandon_tx(&self.slot);
         }
-        self.conn.copy_resume();
+        self.conn.resume_reader();
     }
 }
 
@@ -616,7 +616,7 @@ impl Conn {
                             let first = data.is_empty();
                             data.extend_from_slice(body);
                             if data.len() >= BUFFER {
-                                self.copy_paused.set(true);
+                                self.paused.set(true);
                             }
                             drop(data);
                             if first {
@@ -657,50 +657,19 @@ impl Conn {
         Ok(())
     }
 
-    /// Wakes the reader if it stopped for a [`CopyOut`] whose owner took
-    /// data or dropped it.
-    fn copy_resume(&self) {
-        if self.copy_paused.get() {
-            if let Some(w) = self.copy_reader.take() {
-                w.wake();
-            }
-        }
-    }
-
-    /// Wakes whoever waits on a copy when the connection fails.
+    /// Wakes a `CopyIn` waiting for room when the connection fails.
     pub(super) fn wake_copy(&self) {
         if let Some(w) = self.copy_room.take() {
             w.wake();
         }
-        if let Some(w) = self.copy_reader.take() {
-            w.wake();
-        }
     }
+}
 
-    /// Waits, in the reader, until the [`CopyOut`] at the front has room for
-    /// more data (its owner took some, or dropped it), or the connection
-    /// broke.
-    pub(super) async fn copy_wait_for_room(&self) {
-        poll_fn(|cx| {
-            if self.copy_has_room() {
-                self.copy_paused.set(false);
-                return Poll::Ready(());
-            }
-            self.copy_reader.set(Some(cx.waker().clone()));
-            Poll::Pending
-        })
-        .await;
-    }
-
-    fn copy_has_room(&self) -> bool {
-        let st = self.state.borrow();
-        if st.broken.is_some() {
-            return true;
-        }
-        match st.queue.front().map(|slot| &slot.kind) {
-            Some(Kind::Copy(state)) => state.gone.get() || state.data.borrow().len() < BUFFER,
-            _ => true,
-        }
+impl CopyState {
+    /// Whether the reader may take in more of the copy's data: its
+    /// [`CopyOut`] took some, or was dropped.
+    pub(super) fn has_room(&self) -> bool {
+        self.gone.get() || self.data.borrow().len() < BUFFER
     }
 }
 

@@ -48,11 +48,14 @@
 //! * **`COPY`**, with the `copy` feature: `Client::copy_in` streams data
 //!   into a table (`COPY ... FROM STDIN`) and `Client::copy_out` streams it
 //!   out (`COPY ... TO STDOUT`), each in bounded memory.
+//! * **Streaming rows**, with the `stream` feature: `Client::query_stream`
+//!   returns a `RowStream` that hands out a statement's rows as they
+//!   arrive, keeping at most 256 KiB of them.
 //!
 //! ## What it does not do (yet)
 //!
-//! Streaming rows one at a time (other than as `COPY` data), arrays of more
-//! than one dimension and types beyond those listed in [`types`] (read them as
+//! Streaming rows without the `stream` feature, arrays of more than one
+//! dimension and types beyond those listed in [`types`] (read them as
 //! strings), channel
 //! binding (`SCRAM-SHA-256-PLUS`), several hosts with failover, and SASLprep
 //! normalization of non-ASCII passwords.
@@ -85,6 +88,8 @@ mod store;
 mod text;
 pub mod types;
 
+#[cfg(feature = "stream")]
+pub use client::RowStream;
 pub use client::{CancelToken, Client, Transaction};
 #[cfg(feature = "copy")]
 pub use client::{CopyIn, CopyOut};
