@@ -18,9 +18,9 @@ on:
         description: Rounds of every runtime and workload
         default: "5"
       suite:
-        description: "all: bench/core.sh and bench/run.sh; latency-options: bench/results/latency-options/run.sh on an arm64 and an x86 runner; prefetch: bench/prefetch.sh against main on an arm64 and an x86 runner"
+        description: "all: bench/core.sh and bench/run.sh; latency-options: bench/results/latency-options/run.sh on an arm64 and an x86 runner; prefetch: bench/prefetch.sh against main on an arm64 and an x86 runner; short-first: bench/results/short-first/run.sh on both"
         type: choice
-        options: [all, latency-options, prefetch]
+        options: [all, latency-options, prefetch, short-first]
         default: all
       tasks:
         description: "prefetch suite: task counts to measure (empty: bench/prefetch.sh's default)"
@@ -186,3 +186,36 @@ jobs:
         with:
           name: latency-options-${{ matrix.os }}
           path: bench/exp.log
+
+  # Builder::short_polls_first under a mixed load (short and CPU-heavy
+  # requests on one server core at once), off, on, and Tokio
+  # (bench/results/short-first).
+  short-first:
+    name: short polls first (${{ matrix.os }})
+    if: inputs.suite == 'short-first'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - name: "net: install wrk"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: wrk
+      - name: Short polls first
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=65536:65536
+          lscpu | head -20; uname -a
+          cd bench && results/short-first/run.sh ${{ inputs.rounds || '7' }} 5
+          { echo '```'; tail -12 short-first.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: short-first-${{ matrix.os }}
+          path: bench/short-first.log
