@@ -187,8 +187,11 @@ fn records_of_no_data() {
         }
     }
     feed(&mut pair.server, &mut wire).expect("the server reads");
-    // What is kept is the input not yet read: up to a record of it.
-    m.within(160 * KIB, 1_000 * MS, "a million empty records");
+    // What is kept is the input not yet read: up to a record of it. The
+    // time bound leaves room for a slow runner (a debug build on Windows took
+    // 8.05 s against 8 s in a merge queue run); a cost that grows with the
+    // records kept would still go far past it.
+    m.within(160 * KIB, 2_000 * MS, "a million empty records");
 }
 
 /// Key updates that ask for nothing back: at most 32 between two records
