@@ -120,6 +120,18 @@ pub(crate) fn overview() -> Value {
                 &["worker", "state", "driver", "driver_choice", "tasks", "runnable", "busy",
                   "polls_per_s", "blocked"],
             )),
+            "hangs": array(object(
+                json!({
+                    "worker": int(),
+                    "task": or_null(text()),
+                    "began_unix_ms": int(),
+                    "blocked_ms": int(),
+                    "ended": { "type": "boolean" },
+                    "cpu_ms": or_null(int()),
+                    "syscall": or_null(text()),
+                }),
+                &["worker", "task", "began_unix_ms", "blocked_ms", "ended", "cpu_ms", "syscall"],
+            )),
             "warnings": array(text()),
         }),
         &[
@@ -128,6 +140,7 @@ pub(crate) fn overview() -> Value {
             "limits",
             "runtime",
             "workers",
+            "hangs",
             "warnings",
         ],
     )

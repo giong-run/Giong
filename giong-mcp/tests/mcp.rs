@@ -262,7 +262,16 @@ fn open() -> Config {
 
 /// A two-worker runtime with an MCP server, until the closure returns.
 fn with_service(cfg: Config, f: impl FnOnce(SocketAddr, giong::Handle) + Send + 'static) {
-    let rt = giong::Builder::new().workers(2).build().unwrap();
+    with_service_on(giong::Builder::new(), cfg, f)
+}
+
+/// [`with_service`] on a runtime from `builder`, with two workers.
+fn with_service_on(
+    builder: giong::Builder,
+    cfg: Config,
+    f: impl FnOnce(SocketAddr, giong::Handle) + Send + 'static,
+) {
+    let rt = builder.workers(2).build().unwrap();
     let handle = rt.handle();
     let server = cfg.start(&handle).unwrap();
     let addr = server.local_addr().unwrap();
@@ -446,6 +455,40 @@ fn overview_workers_tasks_and_sources() {
         for p in parked {
             p.abort();
         }
+    });
+}
+
+#[test]
+fn hangs_the_guard_reported_are_in_the_overview() {
+    let builder = giong::Builder::new().hang_guard(Duration::from_millis(50));
+    with_service_on(builder, open(), |addr, handle| {
+        let line = line!() + 1;
+        let blocker = handle.spawn_on(1, || async {
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        giong::block_on(async { blocker.await.unwrap() });
+        // The guard looks every 12.5 ms: it has seen worker 1 move again.
+        thread::sleep(Duration::from_millis(100));
+        let o = tool(addr, "overview", json!({}));
+        let hangs = o["hangs"].as_array().unwrap();
+        assert_eq!(hangs.len(), 1, "{o}");
+        let h = &hangs[0];
+        assert_eq!(h["worker"], 1, "{o}");
+        assert_eq!(h["ended"], true, "{o}");
+        assert!(h["blocked_ms"].as_u64().unwrap() >= 200, "{o}");
+        assert!(
+            h["task"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{}:{line}:", file!())),
+            "{o}"
+        );
+        let warnings = not_about_the_driver(&o);
+        assert_eq!(warnings.len(), 1, "{o}");
+        assert!(
+            warnings[0].starts_with("the hang guard reported 1 stall(s)"),
+            "{o}"
+        );
     });
 }
 

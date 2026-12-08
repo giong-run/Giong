@@ -118,6 +118,11 @@ pub(crate) struct WorkerShared {
     /// worker starts.
     #[cfg(all(target_os = "linux", not(miri)))]
     cpu_clock: OnceLock<(libc::clockid_t, u64)>,
+    /// The worker thread's id, for the hang guard to read what it waits in
+    /// (`/proc/self/task/<tid>/syscall`); set when the worker starts under
+    /// a hang guard.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    tid: OnceLock<i32>,
 }
 
 impl WorkerShared {
@@ -135,6 +140,8 @@ impl WorkerShared {
             sandbox: OnceLock::new(),
             #[cfg(all(target_os = "linux", not(miri)))]
             cpu_clock: OnceLock::new(),
+            #[cfg(all(target_os = "linux", not(miri)))]
+            tid: OnceLock::new(),
         }))
     }
 
@@ -189,6 +196,12 @@ pub(crate) struct RuntimeShared {
     /// Balanced listeners judge workers by their recent CPU time (see
     /// [`Builder::balance_by_cpu_time`]).
     pub(crate) by_cpu_time: bool,
+    /// A hang guard watches the workers (see [`Builder::hang_guard`]): they
+    /// publish their thread's CPU clock and id when they start (Linux).
+    #[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
+    hang_guard: bool,
+    /// What the hang guard has reported (see [`Handle::hangs`]).
+    pub(crate) hangs: observe::HangReports,
 }
 
 /// In [`RuntimeShared::measuring`]: workers time every task poll for
@@ -211,7 +224,12 @@ pub(crate) const RECORDING: u8 = 4;
 pub(crate) const SENDS_EARLY: u8 = 8;
 
 impl RuntimeShared {
-    fn new(workers: usize, lanes: LaneConfig, by_cpu_time: bool) -> io::Result<Arc<Self>> {
+    fn new(
+        workers: usize,
+        lanes: LaneConfig,
+        by_cpu_time: bool,
+        hang_guard: bool,
+    ) -> io::Result<Arc<Self>> {
         let workers = (0..workers)
             .map(|_| WorkerShared::new())
             .collect::<io::Result<Vec<_>>>()?;
@@ -228,6 +246,8 @@ impl RuntimeShared {
             trace_window: AtomicUsize::new(0),
             lanes: Lanes::new(lanes),
             by_cpu_time,
+            hang_guard,
+            hangs: observe::HangReports::default(),
         }))
     }
 
@@ -332,6 +352,60 @@ impl RuntimeShared {
             load.queued.load(Ordering::Relaxed),
             load.incoming.load(Ordering::Relaxed),
         )
+    }
+
+    /// How many workers the runtime has.
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Whether worker `i` busy-polls for work right now.
+    pub(crate) fn spinning(&self, i: usize) -> bool {
+        self.workers[i].counters.spinning()
+    }
+
+    /// The thread id of worker `i`, once it has started under a hang guard.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    pub(crate) fn thread_id(&self, i: usize) -> Option<i32> {
+        self.workers[i].tid.get().copied()
+    }
+
+    /// What worker `i` is doing and has done (see [`Handle::pulse`]).
+    pub(crate) fn pulse_of(&self, worker: usize) -> Pulse {
+        let shared = &self.workers[worker];
+        let (ticks, polls, parks, idle, spawned, polling) = shared.counters.read();
+        // Idle time includes the sleep in progress, measured on this thread's
+        // clock, which may be read a moment after the sleep ended: keep the
+        // highest value given out, so that a later reading is never lower.
+        let idle = shared
+            .idle_seen
+            .fetch_max(idle, Ordering::Relaxed)
+            .max(idle);
+        let idle = Duration::from_nanos(idle);
+        let state = if shared.closed.load(Ordering::Acquire) || ticks == 0 {
+            WorkerState::Stopped
+        } else if shared.bell.looks_asleep() {
+            WorkerState::Parked
+        } else {
+            WorkerState::Running
+        };
+        Pulse {
+            worker,
+            state,
+            driver: shared.counters.driver(),
+            ticks,
+            polls,
+            parks,
+            idle,
+            spawned,
+            tasks: shared.load.tasks.load(Ordering::Relaxed),
+            runnable: shared.load.queued.load(Ordering::Relaxed),
+            polling: if state == WorkerState::Running {
+                polling
+            } else {
+                None
+            },
+        }
     }
 
     /// Task polls worker `i` has made so far.
@@ -861,7 +935,15 @@ impl Worker {
         // Miri has no CPU-time clocks, and macOS no `pthread_getcpuclockid`;
         // balanced listeners then go by counts, as they do unless asked.
         #[cfg(all(target_os = "linux", not(miri)))]
-        if rt.by_cpu_time {
+        if rt.hang_guard {
+            // SAFETY: `gettid` takes no arguments and cannot fail.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            if let Ok(tid) = i32::try_from(tid) {
+                let _ = shared.tid.set(tid);
+            }
+        }
+        #[cfg(all(target_os = "linux", not(miri)))]
+        if rt.by_cpu_time || rt.hang_guard {
             let started = observe::clock_ns();
             let mut clock: libc::clockid_t = 0;
             // SAFETY: `pthread_self` names the calling thread, which is the
@@ -1667,6 +1749,15 @@ impl Worker {
     /// Busy-polls for up to `spin`. Returns `true` as soon as there is
     /// something to do: a completion, a cross-thread wake-up or a due timer.
     fn spin_for_work(&self, spin: Duration) -> bool {
+        /// Says the worker stopped spinning, on every way out.
+        struct Spinning<'a>(&'a observe::Counters);
+        impl Drop for Spinning<'_> {
+            fn drop(&mut self) {
+                self.0.set_spinning(false);
+            }
+        }
+        self.shared.counters.set_spinning(true);
+        let _spinning = Spinning(&self.shared.counters);
         let start = Instant::now();
         let deadline = match self.timers.borrow().next_deadline() {
             Some(timer) => timer.min(start + spin),
@@ -1945,6 +2036,8 @@ pub struct Builder {
     precise_timers: bool,
     recv_bundles: bool,
     by_cpu_time: bool,
+    /// `Duration::ZERO`: no hang guard.
+    hang_guard: Duration,
     sandbox: Option<crate::sandbox::Sandbox>,
     #[cfg(feature = "unstable-grants")]
     effects: Option<crate::grant::Grant>,
@@ -1988,6 +2081,7 @@ impl Builder {
             precise_timers: false,
             recv_bundles: false,
             by_cpu_time: false,
+            hang_guard: Duration::ZERO,
             sandbox: None,
             #[cfg(feature = "unstable-grants")]
             effects: None,
@@ -2251,6 +2345,61 @@ impl Builder {
     /// [`TcpListener::bind_balanced`]: crate::net::TcpListener::bind_balanced
     pub fn balance_by_cpu_time(mut self, enable: bool) -> Self {
         self.by_cpu_time = enable;
+        self
+    }
+
+    /// Report a worker that stays awake without moving on for `after`: a
+    /// task that blocks its thread (a blocking call) or computes without
+    /// awaiting (a long loop) holds up every other task and connection on
+    /// that worker (default: off).
+    ///
+    /// A thread of the runtime's own, `giong-hang-guard`, looks at every
+    /// worker four times per `after`, through the counters the workers keep
+    /// for [`Handle::pulse`] anyway: the workers do no extra work for it.
+    /// A worker that is awake and whose turns and task polls have not moved
+    /// for `after` is reported once on stderr, as one JSON line, and once
+    /// more when it moves again:
+    ///
+    /// ```text
+    /// {"giong":"hang","code":"GIONG-E0027","worker":1,"blocked_ms":103,"task":"src/main.rs:40:9","cpu_ms":1,"syscall":"clock_nanosleep","fix":"a blocking call holds the worker: ...","docs":"..."}
+    /// {"giong":"hang-end","code":"GIONG-E0027","worker":1,"blocked_ms":2004,"task":"src/main.rs:40:9","cpu_ms":1}
+    /// ```
+    ///
+    /// `task` is where the task it is stuck in was spawned (`null` between
+    /// tasks); on Linux, `cpu_ms` is the CPU time its thread used meanwhile
+    /// (close to `blocked_ms` for a loop, near zero for a blocking call) and
+    /// `syscall` the system call it waits in. `fix` says what to do:
+    /// [`spawn_blocking`](crate::spawn_blocking) or giong's async form of the
+    /// call for a blocking call, [`spawn_compute`](crate::spawn_compute) or
+    /// [`yield_now`](crate::yield_now) in the loop for a computation
+    /// ([`GIONG-E0027`](crate::error::Code::WorkerBlocked)).
+    /// [`Handle::hangs`] lists the last hangs, and giong-mcp's `overview`
+    /// shows them.
+    ///
+    /// `after` is at least 10 ms and at most a minute; `Duration::ZERO`
+    /// turns the guard off. 100 ms suits most services: shorter stalls show
+    /// in the latency of the requests they delay, and the time a crowded
+    /// machine leaves a thread off its CPU stays well below it.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// giong::Builder::new()
+    ///     .hang_guard(Duration::from_millis(100))
+    ///     .build()?
+    ///     .run(|_| async {
+    ///         // Reported: blocks the worker for 200 ms.
+    ///         std::thread::sleep(Duration::from_millis(200));
+    ///     })
+    /// # }
+    /// ```
+    pub fn hang_guard(mut self, after: Duration) -> Self {
+        self.hang_guard = if after.is_zero() {
+            Duration::ZERO
+        } else {
+            after.clamp(observe::HANG_MIN, observe::HANG_MAX)
+        };
         self
     }
 
@@ -2643,7 +2792,12 @@ impl Builder {
             Some(crate::record::Plan::Replay(rec)) => rec.workers(),
             _ => workers,
         };
-        let shared = RuntimeShared::new(workers, self.lane_config(), self.by_cpu_time)?;
+        let shared = RuntimeShared::new(
+            workers,
+            self.lane_config(),
+            self.by_cpu_time,
+            !self.hang_guard.is_zero(),
+        )?;
         Ok(Runtime {
             builder: self,
             cfg,
@@ -2677,11 +2831,19 @@ impl Builder {
                 .into());
             }
         }
-        let rt = RuntimeShared::new(1, self.lane_config(), self.by_cpu_time)?;
+        let rt = RuntimeShared::new(
+            1,
+            self.lane_config(),
+            self.by_cpu_time,
+            !self.hang_guard.is_zero(),
+        )?;
         // Work sent through a `Handle` after the runtime is gone is cancelled
         // rather than left waiting, on every exit path.
         let _stop = Stop(rt.clone());
-        let worker = Worker::new(0, rt, &cfg)?;
+        let worker = Worker::new(0, rt.clone(), &cfg)?;
+        let _guard = (!self.hang_guard.is_zero())
+            .then(|| observe::HangGuard::start(rt, self.hang_guard))
+            .flatten();
         Ok(worker.run(fut, location))
     }
 }
@@ -2919,7 +3081,12 @@ impl Runtime {
         // A thread that ended without reporting panicked while it started:
         // then no worker runs, and its panic is raised below, now rather
         // than when the others end.
-        gate.open(first_err.is_none() && reported == threads.len());
+        let go = first_err.is_none() && reported == threads.len();
+        gate.open(go);
+        // Stopped (and joined) once the workers have ended.
+        let guard = (go && !self.builder.hang_guard.is_zero())
+            .then(|| observe::HangGuard::start(self.shared.clone(), self.builder.hang_guard))
+            .flatten();
 
         let mut panic_payload = None;
         for t in threads {
@@ -2927,6 +3094,7 @@ impl Runtime {
                 panic_payload.get_or_insert(payload);
             }
         }
+        drop(guard);
         drop(signals);
 
         if let Some(e) = first_err {
@@ -3390,7 +3558,7 @@ impl Handle {
     /// Panics with [`Code::NoSuchWorker`] if `worker` is not below
     /// [`workers`](Self::workers).
     pub fn pulse(&self, worker: usize) -> Pulse {
-        let Some(shared) = self.rt.workers.get(worker) else {
+        if worker >= self.rt.workers.len() {
             let workers = self.workers();
             panic!(
                 "{}",
@@ -3403,40 +3571,33 @@ impl Handle {
                     "pass an index below Handle::workers().",
                 )
             );
-        };
-        let (ticks, polls, parks, idle, spawned, polling) = shared.counters.read();
-        // Idle time includes the sleep in progress, measured on this thread's
-        // clock, which may be read a moment after the sleep ended: keep the
-        // highest value given out, so that a later reading is never lower.
-        let idle = shared
-            .idle_seen
-            .fetch_max(idle, Ordering::Relaxed)
-            .max(idle);
-        let idle = Duration::from_nanos(idle);
-        let state = if shared.closed.load(Ordering::Acquire) || ticks == 0 {
-            WorkerState::Stopped
-        } else if shared.bell.looks_asleep() {
-            WorkerState::Parked
-        } else {
-            WorkerState::Running
-        };
-        Pulse {
-            worker,
-            state,
-            driver: shared.counters.driver(),
-            ticks,
-            polls,
-            parks,
-            idle,
-            spawned,
-            tasks: shared.load.tasks.load(Ordering::Relaxed),
-            runnable: shared.load.queued.load(Ordering::Relaxed),
-            polling: if state == WorkerState::Running {
-                polling
-            } else {
-                None
-            },
         }
+        self.rt.pulse_of(worker)
+    }
+
+    /// The hangs the runtime's hang guard has reported (see
+    /// [`Builder::hang_guard`]), oldest first: the last 32, the one in
+    /// progress included. Empty without a hang guard.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// let rt = giong::Builder::new()
+    ///     .hang_guard(Duration::from_millis(100))
+    ///     .build()?;
+    /// let handle = rt.handle();
+    /// rt.run(|_| async {
+    ///     giong::shutdown_signal().await;
+    /// })?;
+    /// for hang in handle.hangs() {
+    ///     println!("worker {} blocked {:?} in {:?}", hang.worker, hang.blocked, hang.task);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn hangs(&self) -> Vec<observe::Hang> {
+        self.rt.hangs.list()
     }
 
     /// Turns the timing of task polls on or off on every worker. While it is
