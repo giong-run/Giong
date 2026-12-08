@@ -70,6 +70,8 @@
 //!
 //! [`middleware`] has [`RequestId`](middleware::RequestId),
 //! [`Logger`](middleware::Logger) (JSON lines, written off the worker),
+//! [`Metrics`](middleware::Metrics) (request durations for Prometheus,
+//! served by [`metrics::route`]),
 //! [`Cors`](middleware::Cors), [`Compression`](middleware::Compression)
 //! (gzip) and [`Timeout`](middleware::Timeout); with the `tracing` feature,
 //! `Trace` (a `tracing` span per request). Writing one is implementing
@@ -115,6 +117,7 @@ pub mod fuzzing;
 mod header;
 mod json;
 mod log;
+pub mod metrics;
 pub mod middleware;
 mod next;
 mod percent;

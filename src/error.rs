@@ -52,7 +52,8 @@ macro_rules! codes {
         /// A stable code for an error giong raises, shown as `GIONG-E0001`.
         ///
         /// Codes are grouped by where they come from: `E00xx` the runtime,
-        /// `E01xx` networking and name resolution, `E02xx` files, `E07xx`
+        /// `E01xx` networking and name resolution, `E02xx` files, `E03xx`
+        /// metrics, `E07xx`
         /// giong-durable, `E11xx`
         /// giong-http, `E12xx` giong-web, `E13xx` giong-mcp, `E14xx`
         /// giong-compat, `E2xxx` giong-tls, `E30xx` giong-postgres, `E31xx`
@@ -389,6 +390,13 @@ codes! {
     /// has a `..` component or goes through a symbolic link. Nothing was
     /// opened.
     OutsideRoot = 205, PermissionDenied, "the path leads outside the root";
+
+    // ------------------------------------------------------------ metrics
+    /// A [`metrics::Registry`](crate::metrics::Registry) was asked for a
+    /// metric with a name, labels or buckets that break the rules, or for a
+    /// family it already holds with another type, other label names or
+    /// other buckets. It panics with this code: a mistake in the program.
+    MetricsMisuse = 300, InvalidInput, "invalid metric name, labels or buckets";
 
     // ------------------------------------------------------ sandbox seal
     /// [`giong::sandbox::seal`](crate::sandbox::seal) sealed the process,

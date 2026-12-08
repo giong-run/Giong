@@ -314,6 +314,12 @@ impl<S> Req<S> {
         self.route.as_deref().map(|r| &*r.pattern)
     }
 
+    /// The matched route itself, shared: for middleware that keep the
+    /// pattern past the request.
+    pub(crate) fn route_info(&self) -> Option<Rc<RouteInfo>> {
+        self.route.clone()
+    }
+
     /// The request id, once the [`RequestId`](crate::middleware::RequestId)
     /// middleware or [`set_request_id`](Self::set_request_id) has set one.
     pub fn request_id(&self) -> Option<&str> {
