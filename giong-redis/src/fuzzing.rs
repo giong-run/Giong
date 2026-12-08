@@ -175,6 +175,11 @@ pub fn check_url(data: &[u8]) {
     };
     if let Ok(config) = Config::from_url(url) {
         let _ = format!("{config:?}");
+        let _ = config.target();
+    }
+    #[cfg(feature = "sentinel")]
+    for addr in url.split(',') {
+        crate::sentinel::check_addr(addr);
     }
 }
 

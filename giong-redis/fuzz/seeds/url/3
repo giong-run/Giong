@@ -1,0 +1,1 @@
+redis+sentinel://:pw@s1:26379,[::1]:26380,s3/mymaster/2?sentinel-password=sp&tls=disable

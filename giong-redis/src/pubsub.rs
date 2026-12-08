@@ -100,7 +100,7 @@ impl PubSub {
         Ok(PubSub {
             stream: startup.stream,
             buf: startup.buf,
-            config: config.clone(),
+            config: startup.at.unwrap_or_else(|| config.clone()),
             pending: VecDeque::new(),
             broken: None,
             id: startup.server.id,

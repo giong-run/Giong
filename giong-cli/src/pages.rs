@@ -3035,7 +3035,7 @@ The statement was refused before anything was sent. The pool's own methods run s
 "#),
     (3201, r#"# GIONG-E3201: invalid Redis configuration
 
-Raised by giong-redis, building a `Config`, parsing a URL, or in `Cluster::connect` (feature `cluster`). In code: `giong::error::Code::RedisConfig`.
+Raised by giong-redis, building a `Config`, parsing a URL, in `Cluster::connect` (feature `cluster`), or when the sentinels of `Config::sentinels` (feature `sentinel`) cannot be read. In code: `giong::error::Code::RedisConfig`.
 
 ## What happened
 
@@ -3044,11 +3044,13 @@ The configuration or the connection URL is not valid. The message names the sett
 ## How to fix it
 
 - The URL form is `redis://user:password@host:port/database`, `rediss://...` for TLS, and `redis+unix:///path/to/redis.sock?db=N` for a Unix socket; percent-encode special characters in the password.
-- The parameters understood are `db`, `client-name`, `connect-timeout`, `response-timeout`, `cacert` (for `rediss://` only) and `tls=disable`; any other parameter is refused rather than ignored.
+- The parameters understood are `db`, `client-name`, `connect-timeout`, `response-timeout`, `cacert` (for `rediss://` only), `tls=disable` and `sentinel-password` (for `redis+sentinel://` only); any other parameter is refused rather than ignored.
+- A `redis+sentinel://` URL (feature `sentinel`) lists the sentinels and names the master in its path: `redis+sentinel://:password@s1:26379,s2:26379,s3/mymaster/0`; the port is 26379 unless given. Without the feature, such a URL is refused with this code.
 - A password is not sent in clear text to another machine: with a password, a `redis://` connection to anything but a loopback address or a Unix socket is refused when it opens. Use `rediss://` (TLS); on a network you trust, add `?tls=disable` to the URL, or `Config::tls(Tls::Disable)` in code.
 - A user name needs a password: Redis logs in an ACL user with both.
 - A client name cannot contain spaces (Redis refuses it).
-- `Cluster::connect` needs at least one seed, reached over TCP (not a Unix socket), with database 0 (a cluster has no other), and part of a cluster: a server that answers `CLUSTER SLOTS` with an error is reached with `Client::connect` or a `Pool` instead.
+- `Config::sentinels` needs at least one sentinel, each `host:port`, `host` or `[ipv6]:port`, and the name of the master they monitor; a sentinel's password is sent in clear text to another machine only with `Tls::Disable`, as the server's.
+- `Cluster::connect` refuses a seed with sentinels (a cluster fails over by itself), and needs at least one seed, reached over TCP (not a Unix socket), with database 0 (a cluster has no other), and part of a cluster: a server that answers `CLUSTER SLOTS` with an error is reached with `Client::connect` or a `Pool` instead.
 
 [All error codes](README.md)
 "#),
@@ -3060,6 +3062,8 @@ Raised by giong-redis, opening a connection. In code: `giong::error::Code::Redis
 
 Opening the connection failed before it could be used: name resolution, the TCP or Unix socket connection, TLS, the `HELLO 3` handshake, selecting the database, or the connect timeout (10 seconds by default). The cause is in the message.
 
+With sentinels (`Config::sentinels`, feature `sentinel`), also: no sentinel monitors a master by the name given, or no primary was found within the connect timeout. The message then says what each sentinel answered: no answer, an error, or the address it named and why that was not used (it did not answer, or `ROLE` said it is a replica, as during a failover).
+
 ## How to fix it
 
 - Check the host and the port (6379 by default; the TLS port is the server's `tls-port`), and that the server accepts connections from here (`bind`, `protected-mode`, firewalls).
@@ -3067,6 +3071,7 @@ Opening the connection failed before it could be used: name resolution, the TCP 
 - giong-redis speaks RESP3, which needs Redis 6 or later, or Valkey: older servers are refused with this code.
 - A database number the server does not have (`databases` in redis.conf, 16 by default) is refused with this code.
 - If the server is slow to accept, raise `Config::connect_timeout`.
+- With sentinels: check the master name against `sentinel monitor <name> ...` in sentinel.conf (or `SENTINEL MASTERS`), and that the addresses are the sentinels' (port 26379 by default), not the servers'. During a failover a sentinel may name the old primary, now a replica, for a moment: connecting asks again until the connect timeout, so raise it if failovers take longer here (`down-after-milliseconds` plus the failover itself). A primary address that the sentinels announce must be reachable from the client (`replica-announce-ip`, `sentinel announce-hostnames`).
 
 [All error codes](README.md)
 "#),
@@ -3082,7 +3087,8 @@ The server refused the user name or the password (`WRONGPASS`), asked for a pass
 
 - Check the user name and the password; without `Config::user`, the password is the `default` user's (`requirepass`).
 - `ACL LIST` on the server shows the users, whether they are on, and their passwords' hashes.
-- An ACL user needs permission for `HELLO` (in `+@connection`) to connect, and for `SELECT` when `Config::database` is not 0.
+- An ACL user needs permission for `HELLO` (in `+@connection`) to connect, and for `SELECT` when `Config::database` is not 0. With sentinels, it also needs `ROLE`, which checks that the server the sentinels named is the primary.
+- With sentinels (`Config::sentinels`), a refusal by every sentinel is reported with this code too: their password is `Config::sentinel_password` (`?sentinel-password=` in a `redis+sentinel://` URL), the sentinels' `requirepass`, never the server's.
 
 [All error codes](README.md)
 "#),
