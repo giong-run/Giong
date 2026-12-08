@@ -1,0 +1,168 @@
+//! The hang guard (`Builder::hang_guard`): a worker held by a task that
+//! blocks or computes without awaiting is reported, with the task, and a
+//! worker that awaits, sleeps or spins for work is not.
+
+use std::time::{Duration, Instant};
+
+use giong::observe::Hang;
+
+fn here(hang: &Hang, line: u32) -> bool {
+    hang.task.is_some_and(|t| {
+        // Windows writes the path with backslashes.
+        t.file().replace('\\', "/").ends_with("tests/hang.rs") && t.line() == line
+    })
+}
+
+/// Runs `block` in a task spawned on worker 0 of a two-worker runtime with
+/// a hang guard of `after`, and returns the hangs reported, with the line
+/// the task was spawned on.
+fn run_blocking(after: Duration, block: fn()) -> (Vec<Hang>, u32) {
+    let rt = giong::Builder::new()
+        .workers(2)
+        .hang_guard(after)
+        .build()
+        .unwrap();
+    let handle = rt.handle();
+    let line = line!() + 3;
+    rt.run(move |w| async move {
+        if w == 0 {
+            giong::spawn(async move { block() }).await.unwrap();
+        }
+    })
+    .unwrap();
+    (handle.hangs(), line)
+}
+
+#[test]
+fn a_blocking_call_is_reported_with_its_task_and_system_call() {
+    let (hangs, line) = run_blocking(Duration::from_millis(50), || {
+        std::thread::sleep(Duration::from_millis(400))
+    });
+    let mine: Vec<_> = hangs.iter().filter(|h| here(h, line)).collect();
+    assert_eq!(mine.len(), 1, "one report for one stall: {hangs:#?}");
+    let hang = mine[0];
+    assert_eq!(hang.worker, 0);
+    assert!(hang.ended, "{hang:?}");
+    assert!(hang.blocked >= Duration::from_millis(200), "{hang:?}");
+    assert!(hang.blocked < Duration::from_secs(30), "{hang:?}");
+    #[cfg(target_os = "linux")]
+    {
+        let cpu = hang.cpu.expect("the worker's CPU time is read on Linux");
+        assert!(cpu * 2 < hang.blocked, "a sleep uses no CPU: {hang:?}");
+        let call = hang.syscall.as_deref().unwrap_or_default();
+        // A sleep interrupted and resumed by the kernel reads as
+        // restart_syscall: under the sandbox, io_uring's task work for a
+        // probe ring the worker closed interrupts it a few ms in.
+        assert!(
+            call.contains("sleep") || call == "restart_syscall",
+            "{hang:?}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_is_reported_as_computing() {
+    let (hangs, line) = run_blocking(Duration::from_millis(50), || {
+        let start = Instant::now();
+        let mut n = 0u64;
+        while start.elapsed() < Duration::from_millis(400) {
+            n = std::hint::black_box(n.wrapping_add(1));
+        }
+    });
+    let hang = hangs
+        .iter()
+        .find(|h| here(h, line))
+        .unwrap_or_else(|| panic!("no report: {hangs:#?}"));
+    assert!(hang.ended);
+    assert!(hang.blocked >= Duration::from_millis(200), "{hang:?}");
+    assert_eq!(
+        hang.syscall, None,
+        "the loop makes no system call: {hang:?}"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        // A crowded machine may leave the thread off its CPU for part of
+        // the loop: some CPU time, not all of it.
+        let cpu = hang.cpu.expect("the worker's CPU time is read on Linux");
+        assert!(cpu >= Duration::from_millis(100), "{hang:?}");
+    }
+}
+
+#[test]
+fn without_the_guard_nothing_is_reported() {
+    let rt = giong::Builder::new().workers(1).build().unwrap();
+    let handle = rt.handle();
+    rt.run(|_| async { std::thread::sleep(Duration::from_millis(100)) })
+        .unwrap();
+    assert!(handle.hangs().is_empty());
+}
+
+#[test]
+fn awaiting_sleeping_and_short_polls_are_not_hangs() {
+    let rt = giong::Builder::new()
+        .workers(2)
+        .hang_guard(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let handle = rt.handle();
+    rt.run(|_| async {
+        let start = Instant::now();
+        // Short polls, many of them.
+        while start.elapsed() < Duration::from_millis(600) {
+            giong::yield_now().await;
+        }
+        // Asleep in the kernel.
+        giong::time::sleep(Duration::from_millis(700)).await;
+    })
+    .unwrap();
+    assert!(handle.hangs().is_empty(), "{:#?}", handle.hangs());
+}
+
+#[test]
+fn spinning_for_work_is_not_a_hang() {
+    let rt = giong::Builder::new()
+        .workers(1)
+        .spin_before_park(Duration::from_secs(5))
+        .hang_guard(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let handle = rt.handle();
+    // The worker spins until the timer is due: 600 ms awake without a turn.
+    rt.run(|_| giong::time::sleep(Duration::from_millis(600)))
+        .unwrap();
+    assert!(handle.hangs().is_empty(), "{:#?}", handle.hangs());
+}
+
+#[test]
+fn block_on_names_its_main_future() {
+    let mut handle = None;
+    let line = line!() + 3;
+    giong::Builder::new()
+        .hang_guard(Duration::from_millis(50))
+        .block_on(async {
+            handle = Some(giong::handle());
+            std::thread::sleep(Duration::from_millis(400));
+        })
+        .unwrap();
+    let hangs = handle.unwrap().hangs();
+    let hang = hangs
+        .iter()
+        .find(|h| here(h, line))
+        .unwrap_or_else(|| panic!("no report: {hangs:#?}"));
+    assert!(hang.ended, "{hang:?}");
+}
+
+#[test]
+fn thresholds_are_bounded() {
+    // Too short to tell a hang from a busy machine: raised to 10 ms, which
+    // the 400 ms stall passes, and nothing short of it is reported.
+    let (hangs, line) = run_blocking(Duration::from_nanos(1), || {
+        std::thread::sleep(Duration::from_millis(400))
+    });
+    assert!(hangs.iter().any(|h| here(h, line)), "{hangs:#?}");
+    // Zero is off.
+    let (hangs, _) = run_blocking(Duration::ZERO, || {
+        std::thread::sleep(Duration::from_millis(100))
+    });
+    assert!(hangs.is_empty());
+}

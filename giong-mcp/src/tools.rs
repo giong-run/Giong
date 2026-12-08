@@ -87,8 +87,8 @@ pub(crate) fn list() -> Value {
             "Start here. The process (memory, threads, open descriptors, uptime), the limits a \
              container puts on it (CPUs, CPU quota, memory, pids.max, open files), the runtime \
              (workers and where their number came from, shutdown), each worker's state, I/O \
-             driver, live tasks and load over the last second, and warnings, such as a worker \
-             blocked inside one task.",
+             driver, live tasks and load over the last second, the hangs the runtime's hang \
+             guard reported, and warnings, such as a worker blocked inside one task.",
             json!({}),
             schema::overview(),
             true,
@@ -492,6 +492,20 @@ fn overview(state: &State) -> Value {
             ));
         }
     }
+    let hangs = target.hangs();
+    if !hangs.is_empty() {
+        let last = &hangs[hangs.len() - 1];
+        warnings.push(format!(
+            "the hang guard reported {} stall(s) of a worker (GIONG-E0027); the last: worker {} \
+             blocked for {} ms in {}{}: see hangs",
+            hangs.len(),
+            last.worker,
+            last.blocked.as_millis(),
+            last.task
+                .map_or("no task (the worker's own code)".to_string(), location),
+            if last.ended { "" } else { ", still blocked" },
+        ));
+    }
     json!({
         "giong_mcp": env!("CARGO_PKG_VERSION"),
         "process": process,
@@ -503,7 +517,24 @@ fn overview(state: &State) -> Value {
             "profiling": target.is_profiling(),
         },
         "workers": workers,
+        "hangs": hangs.iter().map(hang_json).collect::<Vec<_>>(),
         "warnings": warnings,
+    })
+}
+
+/// A hang the runtime's hang guard reported (`Builder::hang_guard`).
+fn hang_json(h: &giong::observe::Hang) -> Value {
+    json!({
+        "worker": h.worker,
+        "task": h.task.map(location),
+        "began_unix_ms": h
+            .began
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+        "blocked_ms": h.blocked.as_millis() as u64,
+        "ended": h.ended,
+        "cpu_ms": h.cpu.map(|c| c.as_millis() as u64),
+        "syscall": h.syscall,
     })
 }
 

@@ -195,6 +195,12 @@ codes! {
     /// [`Scope::run`](crate::task::Scope::run) was polled while another run
     /// of the same scope was going. It panics with this code.
     ScopeAlreadyRunning = 26, Other, "the scope is already running";
+    /// A worker stayed awake without moving on for the hang guard's
+    /// threshold ([`Builder::hang_guard`](crate::Builder::hang_guard)): a
+    /// task blocked its thread or computed without awaiting, and every other
+    /// task on the worker waited. Reported on stderr and in
+    /// [`Handle::hangs`](crate::Handle::hangs), never returned as an error.
+    WorkerBlocked = 27, TimedOut, "a worker was blocked";
 
     // -------------------------------------------------------------- macOS
     /// macOS had no network buffer for a send or connect (`ENOBUFS`), for

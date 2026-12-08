@@ -363,6 +363,9 @@ is loaded.
   about 100 µs holds up every connection on its worker. Put it in `giong::spawn_blocking`
   (waiting) or `giong::spawn_compute` (computing), never `std::thread::spawn` per call.
   Closures there run on plain threads: giong's I/O and timers panic in them (`GIONG-E0011`).
+  `Builder::hang_guard(Duration::from_millis(100))` reports a worker held that way on
+  stderr (`GIONG-E0027`, one JSON line with the task, its CPU time and the system call it
+  waits in) and in `Handle::hangs()`; giong-mcp's `overview` lists them.
 - **One tenant starving the others.** A server shared by tenants gives each a
   `giong::budget::Budget` and runs its requests in it (`budget.spawn`, `budget.enter`, or
   `budget.reserve` and `budget.spawn_compute` in the handler). The waiting forms are the

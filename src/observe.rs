@@ -67,12 +67,13 @@ use std::fmt;
 use std::panic;
 use std::ptr;
 use std::rc::Weak;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::runtime;
 use crate::DriverKind;
 
+mod hang;
 mod panic_hook;
 mod requests;
 
@@ -83,6 +84,10 @@ pub use requests::{
 };
 
 pub use crate::runtime::{worker_stats, WorkerStats};
+pub use hang::Hang;
+pub(crate) use hang::{
+    Guard as HangGuard, Reports as HangReports, MAX_AFTER as HANG_MAX, MIN_AFTER as HANG_MIN,
+};
 pub use panic_hook::install_panic_hook;
 
 /// Where a task was spawned: a file, a line and a column.
@@ -158,6 +163,11 @@ pub(crate) struct Counters {
     polling: AtomicPtr<panic::Location<'static>>,
     /// 0 until the worker has a driver, then 1 for io_uring, 2 for epoll.
     driver: AtomicU8,
+    /// Set while the worker busy-polls for work before a sleep (see
+    /// [`Builder::spin_before_park`](crate::Builder::spin_before_park)): the
+    /// hang guard takes it for waiting, not for a hang. Written only by
+    /// workers that spin.
+    spinning: AtomicBool,
     /// Holds a sleep between its clock reading and its announcement, so a
     /// test can read the counters there. A field, not a static, so that the
     /// workers of other tests are not touched.
@@ -290,6 +300,7 @@ impl Counters {
             spawned: AtomicU64::new(0),
             polling: AtomicPtr::new(ptr::null_mut()),
             driver: AtomicU8::new(0),
+            spinning: AtomicBool::new(false),
             #[cfg(test)]
             gap: Gap::default(),
         }
@@ -438,6 +449,16 @@ impl Counters {
     #[cfg(all(target_os = "linux", not(miri)))]
     pub(crate) fn spin_ns(&self) -> u64 {
         self.spin_ns.load(Ordering::Relaxed)
+    }
+
+    /// The worker starts (`true`) or stops busy-polling for work.
+    pub(crate) fn set_spinning(&self, on: bool) {
+        self.spinning.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the worker busy-polls for work right now.
+    pub(crate) fn spinning(&self) -> bool {
+        self.spinning.load(Ordering::Relaxed)
     }
 
     /// Task polls so far.
