@@ -620,6 +620,14 @@ codes! {
     /// parts, a field or file too large, too many header bytes in a part.
     /// Answered with `413 Content Too Large`.
     WebMultipartTooLarge = 1215, InvalidData, "multipart/form-data body over its limits";
+    /// A client sent more requests than the `RateLimit` middleware's policy
+    /// allows: answered with `429 Too Many Requests`, a `Retry-After` header
+    /// and the `RateLimit-Policy` and `RateLimit` fields.
+    WebRateLimited = 1216, Other, "too many requests";
+    /// A `RateLimit` table was full and none of its keys could be dropped,
+    /// so requests of new keys passed uncounted. Written to standard error
+    /// at most once a minute per table.
+    WebRateLimitTableFull = 1218, OutOfMemory, "rate limit table full: requests passed uncounted";
 
     // --------------------------------------------------------- giong-mcp
     /// The MCP server was asked to listen on an address other machines can

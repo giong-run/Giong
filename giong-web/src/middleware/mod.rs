@@ -4,7 +4,7 @@
 //! you use several: [`RequestId`] first, so that everything after it knows
 //! the id; [`Logger`] next (or `Trace`, with the `tracing` feature), so that
 //! it sees every response, including those the others make, and
-//! [`Metrics`] beside it for the same reason; then [`Cors`],
+//! [`Metrics`] beside it for the same reason; then [`Cors`], [`RateLimit`],
 //! [`Compression`] and [`Timeout`]. [`Record`], for development only, writes
 //! whole requests and responses so that they can become tests.
 //!
@@ -28,6 +28,7 @@ mod compression;
 mod cors;
 mod logger;
 mod metrics;
+mod ratelimit;
 // Recording is for development: a release build without the `dev` feature
 // has a `Record` that refuses to be made (record_off.rs), and none of the
 // recording code.
@@ -47,6 +48,7 @@ pub(crate) use compression::{check_round_trip, gunzip};
 pub use cors::Cors;
 pub use logger::Logger;
 pub use metrics::Metrics;
+pub use ratelimit::RateLimit;
 pub use record::Record;
 pub use request_id::RequestId;
 pub use timeout::Timeout;

@@ -2230,6 +2230,45 @@ The detail names the limit. The whole body is also bounded by the route's limit:
 
 [All error codes](README.md)
 "#),
+    (1216, r#"# GIONG-E1216: too many requests
+
+Raised by giong-web's `RateLimit` middleware, answered with `429 Too Many Requests`. In code: `giong::error::Code::WebRateLimited`.
+
+## What happened
+
+The client sent more requests than the route's rate limit allows: more than its burst at once, or more than `requests` per `per` over time. The response says when to come back and where the client stands:
+
+- `Retry-After`: whole seconds until the next request would pass;
+- `RateLimit-Policy: "<name>";q=<requests>;w=<seconds>`: the policy;
+- `RateLimit: "<name>";a=0;w=<seconds>`: nothing left for now.
+
+The two `RateLimit` fields are those of the IETF draft draft-ietf-httpapi-ratelimit-headers-12. Every response to a counted request carries `RateLimit` with what is left, so a client can slow down before it is refused.
+
+## How to fix it
+
+- As a client: wait `Retry-After` seconds before the next request, and spread requests out by watching `a` in `RateLimit`.
+- As the service: if real clients hit the limit, raise `requests` or `burst` (`RateLimit::per_ip("api", 100, Duration::from_secs(60)).burst(20)`). Behind a proxy or load balancer, every request comes from the proxy's address and all clients share one limit: count by a header the proxy sets with `RateLimit::per_key` instead of `per_ip`.
+
+[All error codes](README.md)
+"#),
+    (1218, r#"# GIONG-E1218: rate limit table full: requests passed uncounted
+
+Written to standard error by giong-web's `RateLimit` middleware, as a JSON line with `"event":"rate_limit_table_full"`, at most once a minute per table. In code: `giong::error::Code::WebRateLimitTableFull`. No request fails with it.
+
+## What happened
+
+A `RateLimit` table holds at most `max_keys` keys (100,000 by default), so that its memory is bounded. A request with a new key (a client address, an API key) found the table full. Keys whose bucket had emptied were dropped first, but none had, so the request passed without being counted. The line's `uncounted` field says how many requests passed this way since the last line.
+
+The table fails open on purpose: refusing new keys instead would let a flood of addresses lock out every client the table does not know yet.
+
+## How to fix it
+
+- If that many clients are real, raise the bound: `RateLimit::per_ip("api", 100, Duration::from_secs(60)).max_keys(1_000_000)`. Each key costs 16 bytes plus the hash table's spare room, about 25 bytes in all.
+- If not, something is sending from many addresses or with many keys at once: limit it before the service (a firewall, a load balancer), or count by a key the client cannot choose freely, such as an authenticated user with `RateLimit::per_key`.
+- A shorter window (`per`) also helps: keys empty sooner and are dropped sooner.
+
+[All error codes](README.md)
+"#),
     (1301, r#"# GIONG-E1301: the MCP server listens on this machine only
 
 Raised by giong-mcp, when the server starts. In code: `giong::error::Code::McpNotLocal`.
