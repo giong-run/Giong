@@ -90,7 +90,13 @@ hands the worker to `drive_replay`, which polls the tasks a recording names in i
 so the wake-ups that mattered are the recorded ones; the recording hooks in `run_batch`
 and `drain_injected` touch only the worker's own thread-locals. The prefetch hints in `run_batch`
 (a worker with many tasks starts loading the tasks a few places ahead in the queue) read
-the queue and the task table and change nothing. Tasks left for the end of
+the queue and the task table and change nothing. With `Builder::short_polls_first`, a
+batch moves an entry whose task's recent polls were long from the run queue to a list of
+its own instead of polling it, without `begin_poll` (its flag stays set, so a wake-up
+meanwhile adds no second entry); the same turn polls that list, one task at a time with a
+non-blocking exchange of I/O and a batch of the newly runnable tasks between them, and
+puts back on the run queue any entry left in it, so no entry is lost or passed over
+before the turn ends. Tasks left for the end of
 a batch (`spawn_at_turn_end`, `yield_to_turn_end`, for giong-http's WebSocket writer) are
 outside the model too: only the worker's own spawns and wake-ups are left there, never a
 wake-up from another thread; they wait in a list of their own, not in the run queue, so no
