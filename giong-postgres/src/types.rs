@@ -763,17 +763,23 @@ fn iso_micros(text: &str) -> Option<i64> {
     };
     let negative = offset.starts_with('-');
     let mut offset_parts = offset[1..].splitn(3, ':');
-    let mut offset_secs = number::<i64>(offset_parts.next()?)? * 3600;
-    if let Some(m) = offset_parts.next() {
-        offset_secs += number::<i64>(m)? * 60;
-    }
-    if let Some(s) = offset_parts.next() {
-        offset_secs += number::<i64>(s)?;
-    }
+    // Each part is bounded before it is multiplied, so that no text can
+    // overflow the arithmetic (PostgreSQL's offsets stay within 16 hours).
+    let part = |text: Option<&str>, max: i64| match text {
+        None => Some(0),
+        Some(t) => number::<i64>(t).filter(|n| *n <= max),
+    };
+    let mut offset_secs = part(offset_parts.next(), 24)? * 3600
+        + part(offset_parts.next(), 59)? * 60
+        + part(offset_parts.next(), 59)?;
     if negative {
         offset_secs = -offset_secs;
     }
-    if !(1..=12).contains(&month)
+    // PostgreSQL's timestamps end in 294276 AD and begin in 4713 BC; a year
+    // far outside them is not one the server sent, and would overflow the
+    // count of days.
+    if !(1..=300_000).contains(&year)
+        || !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 24
         || minute > 59
@@ -980,6 +986,12 @@ mod tests {
         assert!(e.to_string().contains("DateStyle"), "{e}");
         assert!(at("2026-13-01 00:00:00+00").is_err());
         assert!(at("2026-01-01 00:00:00.1234567+00").is_err());
+        // Found by the array fuzz target: years and offsets that would
+        // overflow are refused, not a panic.
+        assert!(at("999999999999999498-01-01 05:30:00.599+0").is_err());
+        assert!(at("2026-01-01 00:00:00+9999999999999999").is_err());
+        assert!(at("2026-01-01 00:00:00+00:9999999999999999").is_err());
+        assert!(at("200000-12-31 23:59:59+00").is_ok());
     }
 
     #[test]
