@@ -1,4 +1,5 @@
-//! `Cluster` against real Redis Clusters, each test with its own, started
+//! `Cluster` against real Redis Clusters (Linux: the nodes die with the
+//! test through `PR_SET_PDEATHSIG`), each test with its own, started
 //! from the same `redis-server` as the other tests and killed at its end.
 
 use std::path::PathBuf;
