@@ -86,7 +86,9 @@ codegen-units = 1
 inherits = "release"
 
 [target.'cfg(loom)'.dev-dependencies]
-loom = "0.7"
+# `futures` (no dependencies of its own) adds `loom::future::block_on`, which
+# the models of src/sync/loom_models.rs drive futures with.
+loom = { version = "0.7", features = ["futures"] }
 
 [dev-dependencies]
 libc = "0.2.172"

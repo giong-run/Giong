@@ -745,6 +745,38 @@ runtime: [bench/results/core/vm](../bench/results/core/vm/README.md), this run's
 - `localhost` is answered from giong's cache of `/etc/hosts`; Tokio and smol call
   `getaddrinfo` on a blocking thread every time. Monoio, Glommio and compio have no resolver.
 
+## Locks, semaphores and notifications
+
+`bench/sync.sh 5`: `giong::sync` against `tokio::sync`, each on its own runtime with one
+worker (Tokio: current thread with a `LocalSet`), pinned to two cores; the `-xthread` rows
+run two such runtimes on two threads sharing the primitive. Median nanoseconds per
+operation over five rounds, lower is better. Measured on 2026-12-08 on the 4 vCPU cloud VM;
+raw data and what each row does:
+[bench/results/sync/vm-2026-12-08](../bench/results/sync/vm-2026-12-08/README.md).
+
+| ns per operation | giong | Tokio | Tokio / giong |
+|---|---|---|---|
+| `Mutex::lock`, nobody else | **20.9** | 51.7 | 2.47x |
+| `Mutex`, 8 tasks of one worker holding it across a yield | **205.5** | 239.2 | 1.16x |
+| `Mutex`, 2 threads taking turns | 3,658 | 3,505 | 0.96x |
+| `RwLock::read`, nobody else | **24.0** | 51.2 | 2.13x |
+| `Semaphore::acquire`, nobody else | **27.4** | 51.5 | 1.88x |
+| `Semaphore`, 64 tasks for 8 permits | **153.1** | 231.9 | 1.51x |
+| `Notify` round trip, one worker | **249.0** | 396.6 | 1.59x |
+| `Notify` round trip, two threads | 28,030 | 26,583 | 0.95x |
+| `watch`, a send seen by 16 receivers | **1,809** | 2,516 | 1.39x |
+| `broadcast`, a value to each of 16 receivers | **24.5** | 39.3 | 1.60x |
+
+- **giong is ahead on every row within one worker**, 1.2 to 2.5 times: taking and giving
+  back a lock or permit with nobody waiting is one compare-and-swap each, where Tokio's
+  semaphore (under its `Mutex` and `RwLock` too) locks its waiter list on every release.
+- **The two cross-thread rows are level**: their runs overlap, and both are bound by the
+  kernel putting the other thread to sleep and waking it (about 14 µs a wake-up on this
+  VM; 78% of the time is in the scheduler), not by the primitive. A `Mutex` that two
+  threads take turns on forms a lock convoy under strict FIFO handoff; a short spin before
+  queueing (64 looks, only when the holder is on another thread and nobody waits) took it
+  from 9,430 to 3,976 ns, level with Tokio's 3,837 (A/B data in the results directory).
+
 ## UDP
 
 `bench/udp-echo.sh`: a UDP echo server on one core, 64-byte datagrams, the client in
