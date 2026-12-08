@@ -1,0 +1,13 @@
+5 rounds, medians
+tasks: ns per wake-up and poll
+    tasks   before    after  change    tokio
+     1000     25.8     24.7   -4.3%     30.2
+    16000     97.8     44.4  -54.6%     67.5
+   128000    134.8     80.1  -40.6%    102.2
+  1000000    258.7    159.9  -38.2%    181.2
+conns: echo server on one worker, per request
+    conns   build     req/s  user ns   sys ns
+     1000  before    136751      896     6204
+     1000   after    196599      684     4291
+    16000  before    110141     1319     6886
+    16000   after    130332     1102     5925
