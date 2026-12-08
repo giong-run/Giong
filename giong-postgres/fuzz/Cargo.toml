@@ -42,5 +42,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "array"
+path = "fuzz_targets/array.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

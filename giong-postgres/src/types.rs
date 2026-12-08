@@ -9,6 +9,12 @@
 //! | `&[u8]`, `Vec<u8>` | `bytea` |
 //! | `SystemTime` | `timestamptz` |
 //! | `Option<T>` | `NULL` or a value |
+//! | `&[T]`, `Vec<T>`, `[T; N]` | a one-dimensional array of what `T` converts to: `integer[]`, `text[]`, `uuid[]`...; as results, `Vec<T>` (`Vec<Option<T>>` when elements may be `NULL`) of any element type `T` reads, borrowing ones (`&str`, `&[u8]`) aside |
+//!
+//! An array parameter is how a list goes into a statement: write
+//! `WHERE id = ANY($1)` and pass `&ids` (a `Vec<i64>` or `&[i64]`); `IN ($1)`
+//! takes one value. Arrays of more than one dimension are refused with an
+//! error that says what to read instead.
 //!
 //! Integers convert between the three integer types when the value fits, and
 //! fail with an error naming the parameter or column when it does not, so a
@@ -19,6 +25,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::error::Error;
 pub use crate::protocol::Encoded;
 
+mod array;
+
 /// A PostgreSQL type, identified by its OID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Type(u32);
@@ -28,11 +36,12 @@ macro_rules! types {
         impl Type {
             $($(#[$doc])* pub const $name: Type = Type($oid);)*
 
-            /// The type's name in SQL, for the built-in types this crate knows.
+            /// The type's name in SQL, for the built-in types this crate knows
+            /// and their arrays (`integer[]`).
             pub fn name(self) -> Option<&'static str> {
                 match self.0 {
                     $($oid => Some($sql),)*
-                    _ => None,
+                    _ => array::name(self),
                 }
             }
         }
@@ -187,6 +196,9 @@ fn suggestion(ty: Type) -> &'static str {
         Type::BYTEA => "; pass a &[u8] or Vec<u8>",
         Type::TIMESTAMPTZ => "; pass a SystemTime or a string such as \"2026-01-31 12:00:00+00\"",
         t if t.is_text() => "; pass a &str or String",
+        t if matches!(array::shape(t), array::Shape::Array(_)) => {
+            "; pass a slice or Vec of the element type, such as &[i64] or Vec<String>"
+        }
         _ => "; pass the value as a &str in the type's text form, or cast the parameter in SQL",
     }
 }
@@ -374,6 +386,24 @@ impl<T: ToSql> ToSql for Option<T> {
     }
 }
 
+impl<T: ToSql> ToSql for [T] {
+    fn to_sql(&self, ty: Type, out: &mut Vec<u8>) -> Result<Encoded, Error> {
+        array::to_sql(self, ty, out)
+    }
+}
+
+impl<T: ToSql> ToSql for Vec<T> {
+    fn to_sql(&self, ty: Type, out: &mut Vec<u8>) -> Result<Encoded, Error> {
+        array::to_sql(self, ty, out)
+    }
+}
+
+impl<T: ToSql, const N: usize> ToSql for [T; N] {
+    fn to_sql(&self, ty: Type, out: &mut Vec<u8>) -> Result<Encoded, Error> {
+        array::to_sql(self, ty, out)
+    }
+}
+
 impl<T: ToSql + ?Sized> ToSql for &T {
     fn to_sql(&self, ty: Type, out: &mut Vec<u8>) -> Result<Encoded, Error> {
         (**self).to_sql(ty, out)
@@ -403,6 +433,12 @@ impl<T: ToSql + ?Sized> ToSql for Box<T> {
 /// the format it does not handle with [`Error::conversion`], rather than
 /// assume it, so that a value in another format is an error and never a
 /// wrong value.
+///
+/// **An array's elements** come to `from_sql` as text, each with the
+/// element's type (`integer` for an `integer[]`), whatever format the
+/// element type has as a column: the implementations here read the text of
+/// their types too, and one for your own type that may sit in an array should
+/// accept text.
 ///
 /// This list is part of the API: within 1.x no type moves from text to
 /// binary, so an implementation written for a type that arrives as text
@@ -453,6 +489,9 @@ fn read_as(ty: Type) -> &'static str {
         Type::FLOAT8 => "; read it as f64",
         Type::BYTEA => "; read it as Vec<u8> or &[u8]",
         Type::TIMESTAMPTZ => "; read it as SystemTime, or cast it to text in SQL",
+        t if matches!(array::shape(t), array::Shape::Array(_)) => {
+            "; read it as a Vec of the element type, such as Vec<i64> or Vec<Option<String>>"
+        }
         _ => "; read it as String or &str",
     }
 }
@@ -477,8 +516,12 @@ fn fixed<const N: usize>(raw: &[u8], ty: Type) -> Result<[u8; N], Error> {
 }
 
 fn get_int(ty: Type, format: Format, raw: &[u8]) -> Option<Result<i64, Error>> {
-    if format != Format::Binary {
-        return None;
+    if format == Format::Text {
+        // An array's element (integer columns arrive in binary).
+        return match ty {
+            Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => Some(parse_text(raw, ty)),
+            _ => None,
+        };
     }
     Some(match ty {
         Type::INT2 => fixed::<2>(raw, ty).map(|b| i64::from(i16::from_be_bytes(b))),
@@ -506,9 +549,26 @@ macro_rules! int_from_sql {
 
 int_from_sql!(i16, i32, i64);
 
+/// A number in its text form, as an array's elements arrive.
+fn parse_text<T: std::str::FromStr>(raw: &[u8], ty: Type) -> Result<T, Error> {
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| {
+            Error::conversion(format!(
+                "the server sent {:?} for {}, which does not read as one",
+                String::from_utf8_lossy(raw),
+                crate::text::a(&ty.to_string())
+            ))
+        })
+}
+
 impl<'a> FromSql<'a> for f64 {
     fn from_sql(ty: Type, format: Format, raw: &'a [u8]) -> Result<Self, Error> {
         match (ty, format) {
+            // An array's elements arrive as text: `1.5`, `NaN`, `-Infinity`.
+            (Type::FLOAT8, Format::Text) => parse_text(raw, ty),
+            (Type::FLOAT4, Format::Text) => parse_text::<f32>(raw, ty).map(f64::from),
             (Type::FLOAT8, Format::Binary) => {
                 Ok(f64::from_bits(u64::from_be_bytes(fixed(raw, ty)?)))
             }
@@ -526,6 +586,7 @@ impl<'a> FromSql<'a> for f32 {
             (Type::FLOAT4, Format::Binary) => {
                 Ok(f32::from_bits(u32::from_be_bytes(fixed(raw, ty)?)))
             }
+            (Type::FLOAT4, Format::Text) => parse_text(raw, ty),
             (Type::FLOAT8, _) => Err(Error::conversion(
                 "a double precision cannot be read as f32 without losing precision; read it as f64",
             )),
@@ -536,10 +597,14 @@ impl<'a> FromSql<'a> for f32 {
 
 impl<'a> FromSql<'a> for bool {
     fn from_sql(ty: Type, format: Format, raw: &'a [u8]) -> Result<Self, Error> {
-        if (ty, format) != (Type::BOOL, Format::Binary) {
-            return Err(wrong_column::<bool>(ty));
+        match (ty, format, raw) {
+            (Type::BOOL, Format::Binary, _) => Ok(fixed::<1>(raw, ty)?[0] != 0),
+            // An array's elements arrive as text.
+            (Type::BOOL, Format::Text, b"t") => Ok(true),
+            (Type::BOOL, Format::Text, b"f") => Ok(false),
+            (Type::BOOL, Format::Text, _) => parse_text(raw, ty),
+            _ => Err(wrong_column::<bool>(ty)),
         }
-        Ok(fixed::<1>(raw, ty)?[0] != 0)
     }
 }
 
@@ -573,16 +638,49 @@ impl<'a> FromSql<'a> for &'a [u8] {
 
 impl<'a> FromSql<'a> for Vec<u8> {
     fn from_sql(ty: Type, format: Format, raw: &'a [u8]) -> Result<Self, Error> {
+        if (ty, format) == (Type::BYTEA, Format::Text) {
+            // An array's element, in `bytea_output = hex`: `\x00ff`.
+            return bytea_hex(raw);
+        }
         <&[u8]>::from_sql(ty, format, raw).map(<[u8]>::to_vec)
     }
 }
 
+/// The bytes of a `bytea` in its hex text form, `\x00ff`.
+fn bytea_hex(raw: &[u8]) -> Result<Vec<u8>, Error> {
+    let hex = raw.strip_prefix(br"\x").ok_or_else(|| {
+        Error::conversion(
+            "the bytea is not in hex form (the session's bytea_output is escape); run SET \
+             bytea_output = hex, or Config::param(\"bytea_output\", \"hex\")",
+        )
+    })?;
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    if hex.len() % 2 != 0 {
+        return Err(Error::conversion(
+            "the bytea's hex form has an odd number of digits",
+        ));
+    }
+    hex.chunks_exact(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(|| {
+            Error::conversion("the bytea's hex form holds a character that is not a hex digit")
+        })
+}
+
 impl<'a> FromSql<'a> for SystemTime {
     fn from_sql(ty: Type, format: Format, raw: &'a [u8]) -> Result<Self, Error> {
-        if (ty, format) != (Type::TIMESTAMPTZ, Format::Binary) {
-            return Err(wrong_column::<SystemTime>(ty));
-        }
-        let micros = i64::from_be_bytes(fixed(raw, ty)?);
+        let micros = match (ty, format) {
+            (Type::TIMESTAMPTZ, Format::Binary) => i64::from_be_bytes(fixed(raw, ty)?),
+            // An array's element.
+            (Type::TIMESTAMPTZ, Format::Text) => return timestamptz_text(raw),
+            _ => return Err(wrong_column::<SystemTime>(ty)),
+        };
         if micros == i64::MAX || micros == i64::MIN {
             return Err(Error::conversion(
                 "the timestamptz is infinity or -infinity, which SystemTime cannot hold; \
@@ -599,6 +697,116 @@ impl<'a> FromSql<'a> for SystemTime {
         };
         t.ok_or_else(|| Error::conversion("the timestamptz is out of SystemTime's range"))
     }
+}
+
+/// A one-dimensional array, its elements read as `T` from their text (see
+/// the [module](self)).
+impl<'a, T: for<'b> FromSql<'b>> FromSql<'a> for Vec<T> {
+    fn from_sql(ty: Type, format: Format, raw: &'a [u8]) -> Result<Self, Error> {
+        array::from_sql(ty, format, raw)
+    }
+}
+
+/// A `timestamptz` in its text form, as an array's elements arrive, in the
+/// ISO date style: `2026-01-31 12:00:00.123456+05:30`.
+fn timestamptz_text(raw: &[u8]) -> Result<SystemTime, Error> {
+    let text = std::str::from_utf8(raw).unwrap_or("");
+    if text == "infinity" || text == "-infinity" {
+        return Err(Error::conversion(
+            "the timestamptz is infinity or -infinity, which SystemTime cannot hold; filter it \
+             out in SQL",
+        ));
+    }
+    let unix_micros = iso_micros(text).ok_or_else(|| {
+        Error::conversion(format!(
+            "the timestamptz {text:?} is not in the ISO date style this crate reads in arrays; \
+             run SET DateStyle = ISO (or Config::param(\"DateStyle\", \"ISO\")), or read \
+             the array as Vec<String>"
+        ))
+    })?;
+    let t = if unix_micros >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_micros(unix_micros as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_micros(unix_micros.unsigned_abs()))
+    };
+    t.ok_or_else(|| Error::conversion("the timestamptz is out of SystemTime's range"))
+}
+
+/// Microseconds since the Unix epoch of an ISO `timestamptz`, `None` when
+/// it is not one.
+fn iso_micros(text: &str) -> Option<i64> {
+    let (text, bc) = match text.strip_suffix(" BC") {
+        Some(t) => (t, true),
+        None => (text, false),
+    };
+    let (date, rest) = text.split_once(' ')?;
+    let mut date_parts = date.splitn(3, '-');
+    let year: i64 = number(date_parts.next()?)?;
+    let month: i64 = number(date_parts.next()?)?;
+    let day: i64 = number(date_parts.next()?)?;
+    // The offset starts at the first sign after the time.
+    let sign_at = rest.find(['+', '-'])?;
+    let (time, offset) = rest.split_at(sign_at);
+    let mut time_parts = time.splitn(3, ':');
+    let hour: i64 = number(time_parts.next()?)?;
+    let minute: i64 = number(time_parts.next()?)?;
+    let seconds = time_parts.next()?;
+    let (second, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+    let second: i64 = number(second)?;
+    let micros = if fraction.is_empty() {
+        0
+    } else {
+        if fraction.len() > 6 {
+            return None;
+        }
+        number::<i64>(fraction)? * 10i64.pow(6 - fraction.len() as u32)
+    };
+    let negative = offset.starts_with('-');
+    let mut offset_parts = offset[1..].splitn(3, ':');
+    let mut offset_secs = number::<i64>(offset_parts.next()?)? * 3600;
+    if let Some(m) = offset_parts.next() {
+        offset_secs += number::<i64>(m)? * 60;
+    }
+    if let Some(s) = offset_parts.next() {
+        offset_secs += number::<i64>(s)?;
+    }
+    if negative {
+        offset_secs = -offset_secs;
+    }
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 24
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Year 1 BC is year 0 in the proleptic Gregorian count.
+    let year = if bc { 1 - year } else { year };
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second - offset_secs)?;
+    secs.checked_mul(1_000_000)?.checked_add(micros)
+}
+
+fn number<T: std::str::FromStr>(digits: &str) -> Option<T> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar
+/// (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 impl<'a, T: FromSql<'a>> FromSql<'a> for Option<T> {
@@ -728,7 +936,55 @@ mod tests {
     }
 
     #[test]
+    fn array_elements_are_read_from_text() {
+        assert_eq!(i16::from_sql(Type::INT2, Format::Text, b"-7").unwrap(), -7);
+        assert_eq!(
+            i64::from_sql(Type::OID, Format::Text, b"4000000000").unwrap(),
+            4_000_000_000
+        );
+        assert!(i32::from_sql(Type::INT4, Format::Text, b"x").is_err());
+        assert!(i32::from_sql(Type::TEXT, Format::Text, b"7").is_err());
+        assert_eq!(
+            f32::from_sql(Type::FLOAT4, Format::Text, b"1.5").unwrap(),
+            1.5
+        );
+        assert!(bool::from_sql(Type::BOOL, Format::Text, b"x").is_err());
+        assert_eq!(
+            Vec::<u8>::from_sql(Type::BYTEA, Format::Text, b"\\x0aFF").unwrap(),
+            [10, 255]
+        );
+        assert!(Vec::<u8>::from_sql(Type::BYTEA, Format::Text, b"\\x0").is_err());
+        assert!(Vec::<u8>::from_sql(Type::BYTEA, Format::Text, b"abc").is_err());
+        assert!(<&[u8]>::from_sql(Type::BYTEA, Format::Text, b"\\x00").is_err());
+    }
+
+    #[test]
+    fn timestamptz_text_is_read_in_the_iso_style() {
+        let at =
+            |text: &str| SystemTime::from_sql(Type::TIMESTAMPTZ, Format::Text, text.as_bytes());
+        let t = UNIX_EPOCH + Duration::from_micros(1_767_225_600_123_456);
+        assert_eq!(at("2026-01-01 00:00:00.123456+00").unwrap(), t);
+        assert_eq!(at("2026-01-01 05:30:00.123456+05:30").unwrap(), t);
+        assert_eq!(at("2025-12-31 21:00:00.123456-03").unwrap(), t);
+        assert_eq!(at("1970-01-01 00:00:00+00").unwrap(), UNIX_EPOCH);
+        assert_eq!(
+            at("2000-01-01 00:00:00.5+00").unwrap(),
+            UNIX_EPOCH + Duration::from_millis(946_684_800_500)
+        );
+        assert_eq!(
+            at("1969-12-31 23:59:59+00").unwrap(),
+            UNIX_EPOCH - Duration::from_secs(1)
+        );
+        assert!(at("infinity").is_err());
+        let e = at("Thu Jan 01 00:00:00 2026 UTC").unwrap_err();
+        assert!(e.to_string().contains("DateStyle"), "{e}");
+        assert!(at("2026-13-01 00:00:00+00").is_err());
+        assert!(at("2026-01-01 00:00:00.1234567+00").is_err());
+    }
+
+    #[test]
     fn types_have_names() {
+        assert_eq!(Type::from_oid(1007).to_string(), "integer[]");
         assert_eq!(Type::INT4.to_string(), "integer");
         assert_eq!(Type::from_oid(99999).to_string(), "type with OID 99999");
     }

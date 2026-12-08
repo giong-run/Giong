@@ -35,6 +35,8 @@
 //! * **TLS** through `giong-tls` (rustls), on by default for remote hosts and
 //!   always checking the certificate. **SCRAM-SHA-256** (and MD5 and clear
 //!   text only over TLS or to this machine, unless `require_auth` allows MD5).
+//! * **Arrays**: a `Vec<T>` or `&[T]` is an array parameter
+//!   (`WHERE id = ANY($1)`), and an array column reads as a `Vec<T>`.
 //! * **Errors that say what to do**, with the server's SQLSTATE code and
 //!   fields in [`DbError`].
 //! * **Limits everywhere**, all finite and documented on [`Config`]: connect
@@ -49,8 +51,9 @@
 //!
 //! ## What it does not do (yet)
 //!
-//! Streaming rows one at a time (other than as `COPY` data), arrays and other
-//! types beyond those listed in [`types`] (read them as strings), channel
+//! Streaming rows one at a time (other than as `COPY` data), arrays of more
+//! than one dimension and types beyond those listed in [`types`] (read them as
+//! strings), channel
 //! binding (`SCRAM-SHA-256-PLUS`), several hosts with failover, and SASLprep
 //! normalization of non-ASCII passwords.
 
