@@ -8,6 +8,16 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Faster task spawns and chains, and a faster giong-flate decoder on x86-64. Spawning and
+joining a task takes 38 ns instead of 55 on a 4-vCPU VM (Monoio 44), a chain of tasks
+answering each other through `sync::oneshot` 63 ns per task instead of 89 (Monoio 72),
+and a oneshot 103 ns instead of 125 (Monoio 156); instructions per spawn drop from 1,020
+to 912. giong-flate's decoder picks a BMI2 copy of its fast loop at run time on Haswell,
+Zen and later: 0.94 to 0.96 times libdeflate 1.27's speed over Silesia, from 0.91 to
+0.92, and 1% to 9% less time on gzip bodies of 1 KiB to 1 MiB. Still slower than
+libdeflate: the decoder by 4% to 6%. No API is added, removed or changed, and no default
+changes.
+
 ## [1.6.13] - 2026-12-07
 
 A WebSocket broadcast that holds under overload, and the last crypto gaps to aws-lc-rs
