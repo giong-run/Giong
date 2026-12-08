@@ -786,6 +786,64 @@ The reservation asked for more bytes than the budget's whole memory limit (`Limi
 
 [All error codes](README.md)
 "#),
+    (82, r#"# GIONG-E0082: refused near the memory limit
+
+Sent by giong-http's servers when the runtime has a memory limit (`giong::Builder::memory_limit`) and 5% of it or less is left (the `Refuse` stage of `giong::observe::MemoryStage`). A new request gets `503 Service Unavailable` with `Retry-After: 1` and this code in its body over HTTP/1.1 (the connection stays open, unless the request's body was still to be read); over HTTP/2 its stream is reset with `REFUSED_STREAM`, over HTTP/3 with `H3_REQUEST_REJECTED`. A new connection is refused too: a plain connection gets the `503` and is closed, a TLS connection is closed before its handshake. In code: `giong::error::Code::MemoryLimitRefused`. The runtime says on stderr when it enters the stage:
+
+```text
+{"giong":"memory","code":"GIONG-E0082","stage":"refuse","was":"pause","limit":268435456,"used":256901120,"left_percent":4.3,"pressure_percent":2.1,"fix":"...","docs":"..."}
+```
+
+## What happened
+
+The runtime reads, every few milliseconds, how much memory the process uses against its limit: in a cgroup, the cgroup's use less its inactive page cache (its working set, which container runtimes go by); for a limit given in bytes, also the process's own resident memory. With 20% of the limit left it gave back the memory its workers keep for reuse, with 10% left the servers stopped reading on connections holding part of a request, and with 5% left they refuse new work, so that the process keeps serving what it has instead of being killed with all of it. Requests already admitted are served to the end. Once 7% of the limit is free again and the stage has held 100 ms, the server admits new work again, a growing share of it over one second, so that the clients refused meanwhile do not take the memory back all at once.
+
+Nothing was done for a refused request, so it is safe to send again, even when it is not idempotent.
+
+## How to fix it
+
+- If the client is yours: retry after the `Retry-After` delay, preferably at another instance.
+- Find what holds the memory: `giong::Handle::memory` and giong-mcp's `overview` show the limit, the use and the stage; `overview` and `tasks` show what the workers hold.
+- Lower what each connection may hold: `Server::max_buffered_request_bytes`, `max_body_size`, `max_connections`, the HTTP/2 stream limits.
+- If the load is legitimate: raise the limit (the container's memory, or `memory_limit`), or run more instances.
+
+[All error codes](README.md)
+"#),
+    (83, r#"# GIONG-E0083: a connection closed to stay under the memory limit
+
+Raised by giong-http's servers when the runtime has a memory limit (`giong::Builder::memory_limit`), 2% of it or less is left and use is still rising (the `Cut` stage of `giong::observe::MemoryStage`). The server closed the connection that held the most bytes of requests it was still receiving, without an answer. It does so at most every 100 ms in the whole process, and never to a connection that holds nothing. In code: `giong::error::Code::MemoryLimitCut`. Each cut is one line on stderr:
+
+```text
+giong-http: GIONG-E0083 closed the connection from 203.0.113.9:51234, which held 8388608 bytes of request data, to stay under the memory limit (2.0% left); see docs/errors/E0083.md
+```
+
+## What happened
+
+New work was already refused (`GIONG-E0082`) and the connections holding part of a request were no longer read, and memory still grew: the requests already admitted, or the handlers serving them, kept taking more. Closing the connection that held the most request bytes gives that memory back at once. The alternative is the kernel's out-of-memory killer, which ends the process and every connection with it.
+
+## How to fix it
+
+- If it happens under normal load, the limit is too low for what the service holds: raise it, or lower what each connection and request may hold (`Server::max_buffered_request_bytes`, `max_body_size`, `max_connections`).
+- If a handler allocates much more than its request (a large query result, a whole file in memory), stream the result instead, or bound it with a `giong::budget::Budget`.
+- giong-mcp's `overview` and `tasks` show the memory and where the workers' tasks were spawned.
+
+[All error codes](README.md)
+"#),
+    (84, r#"# GIONG-E0084: no cgroup memory limit to keep
+
+Raised by `giong::Builder::build` and `Builder::block_on` when `Builder::memory_limit(0)` asks for the memory limit of the process's cgroup, and the process has none: no `memory.max` or `memory.high` (cgroup v2) or `memory.limit_in_bytes` (v1) below "no limit" on its cgroup's path. In code: `giong::error::Code::MemoryLimitUnknown`. Its `io::ErrorKind` is `InvalidInput`.
+
+## What happened
+
+Without a limit there is nothing to keep the process under. macOS and Windows have no cgroups, so `memory_limit(0)` always fails there; on Linux the process runs outside a container or a service manager that limits its memory.
+
+## How to fix it
+
+- Pass the limit in bytes: `Builder::memory_limit(512 << 20)` keeps the process's own resident memory under 512 MiB.
+- Or run the process in a cgroup with a memory limit: a container's `--memory` (Docker, Podman, Kubernetes `resources.limits.memory`), or systemd's `MemoryMax=`.
+
+[All error codes](README.md)
+"#),
     (90, r#"# GIONG-E0090: IPC message too large
 
 Raised by `giong::ipc::Sender::send`. In code: `giong::error::Code::IpcMessageTooLarge`.

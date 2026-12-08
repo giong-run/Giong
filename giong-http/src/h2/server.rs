@@ -1144,7 +1144,9 @@ impl Session {
                     }
                     Built::Request(req) => {
                         let delay = self.cfg.max_queue_delay_us;
-                        if delay != 0 && !crate::overload::admit(delay) {
+                        if crate::memlimit::refusing(self.cfg.memory_exempt)
+                            || (delay != 0 && !crate::overload::admit(delay))
+                        {
                             drop(req);
                             self.refuse_overloaded(id);
                             return Ok(());
@@ -1595,7 +1597,8 @@ impl Session {
     }
 
     /// Refuses a new stream with `REFUSED_STREAM` because the worker
-    /// refuses part of its new work (`Server::max_queue_delay`). Counted
+    /// refuses part of its new work (`Server::max_queue_delay`, or the
+    /// runtime's memory limit, `giong::Builder::memory_limit`). Counted
     /// neither as a reset nor as a frame that does no work: the refusal is
     /// the server's doing, and the client is right to send the request
     /// again.

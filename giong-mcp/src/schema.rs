@@ -132,6 +132,16 @@ pub(crate) fn overview() -> Value {
                 }),
                 &["worker", "task", "began_unix_ms", "blocked_ms", "ended", "cpu_ms", "syscall"],
             )),
+            "memory": object(
+                json!({
+                    "limit_bytes": or_null(int()),
+                    "used_bytes": or_null(int()),
+                    "pressure_percent": num(),
+                    "stage": { "type": "string",
+                               "enum": ["normal", "give-back", "pause", "refuse", "cut"] },
+                }),
+                &["limit_bytes", "used_bytes", "pressure_percent", "stage"],
+            ),
             "warnings": array(text()),
         }),
         &[
@@ -141,6 +151,7 @@ pub(crate) fn overview() -> Value {
             "runtime",
             "workers",
             "hangs",
+            "memory",
             "warnings",
         ],
     )

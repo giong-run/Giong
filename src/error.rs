@@ -311,6 +311,19 @@ codes! {
     /// bytes than the budget's whole memory limit, so it could never be
     /// granted.
     BudgetTooSmall = 81, InvalidInput, "a reservation larger than the budget";
+    /// The runtime's memory limit ([`Builder::memory_limit`](crate::Builder::memory_limit))
+    /// is nearly reached (5% left or less): a server refused a new
+    /// connection or request (`503` with `Retry-After`, `REFUSED_STREAM`,
+    /// `H3_REQUEST_REJECTED`) rather than let the process be killed. The
+    /// client may retry.
+    MemoryLimitRefused = 82, OutOfMemory, "refused near the memory limit";
+    /// The runtime's memory limit is all but reached (2% left or less) and
+    /// use was still rising: a server closed the connection holding the
+    /// most request bytes.
+    MemoryLimitCut = 83, OutOfMemory, "a connection closed to stay under the memory limit";
+    /// [`Builder::memory_limit(0)`](crate::Builder::memory_limit) asks for
+    /// the limit of the process's cgroup, and the process has none.
+    MemoryLimitUnknown = 84, InvalidInput, "no cgroup memory limit to keep";
 
     // ------------------------------------------------------------ ipc
     /// An IPC message is longer than the channel takes: a quarter of its

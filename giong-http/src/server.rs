@@ -540,6 +540,9 @@ pub(crate) struct Config {
     /// give back their TLS record keys then (`Transport::idle`);
     /// `Duration::ZERO` for the others.
     pub(crate) park_after: Duration,
+    /// `Server::ignore_memory_limit`: the runtime's memory limit neither
+    /// refuses nor pauses this server's work.
+    pub(crate) memory_exempt: bool,
 }
 
 thread_local! {
@@ -682,6 +685,7 @@ impl Server {
                 qpack_table_size: 0,
                 max_queue_delay_us: 0,
                 park_after: Duration::ZERO,
+                memory_exempt: false,
                 http2_budget: 0,
                 max_buffered_request_bytes: BufferedLimit::AUTO,
                 min_body_rate: crate::body::MinRate {
@@ -1230,6 +1234,17 @@ impl Server {
         self
     }
 
+    /// Leaves this server out of the runtime's memory limit
+    /// (`giong::Builder::memory_limit`): it neither refuses nor pauses its
+    /// work near the limit. For servers that hold little and must keep
+    /// answering then, such as giong-mcp's, which an agent asks why the
+    /// service is short of memory. Not part of the API.
+    #[doc(hidden)]
+    pub fn ignore_memory_limit(mut self) -> Self {
+        self.cfg.memory_exempt = true;
+        self
+    }
+
     /// Accepts connections on `listener` and answers their requests with
     /// `handler` until the runtime is asked to shut down.
     ///
@@ -1578,6 +1593,8 @@ impl Server {
         };
         let max_per_ip = self.max_connections_per_ip;
         let queue_delay = self.cfg.max_queue_delay_us;
+        crate::memlimit::attach();
+        let memory_exempt = self.cfg.memory_exempt;
         // `None` for a connection refused before it had a slot.
         let spawn = |stream: S, slot: Option<Slot>, ip: Option<IpAddr>| {
             let Some(mut slot) = slot else {
@@ -1590,6 +1607,9 @@ impl Server {
                 drop(slot);
                 refuse(stream, LOW_MEMORY);
                 note_refused_connection(reserve);
+            } else if crate::memlimit::refusing(memory_exempt) {
+                drop(slot);
+                refuse(stream, MEMORY_REFUSED);
             } else if queue_delay != 0 && !crate::overload::admit(queue_delay) {
                 drop(slot);
                 refuse(stream, OVERLOADED);
@@ -1684,6 +1704,7 @@ impl Server {
         T: Transport,
         H: Handler,
     {
+        crate::memlimit::attach();
         Conn::new(stream, shared_config(&self.cfg), None)
             .first_request_by(first_deadline(self.first_request_timeout))
             .serve(handler)
@@ -2284,6 +2305,17 @@ const OVERLOADED: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
     GIONG-E1135: the server is overloaded: work waits longer than its max_queue_delay \
     for this worker. Retry later.\n";
 
+/// The answer to a connection refused because the runtime's memory limit
+/// is nearly reached (`giong::Builder::memory_limit`).
+const MEMORY_REFUSED: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+    retry-after: 1\r\n\
+    connection: close\r\n\
+    content-type: text/plain; charset=utf-8\r\n\
+    content-length: 84\r\n\
+    \r\n\
+    GIONG-E0082: the server is near its memory limit and refuses new work. \
+    Retry later.\n";
+
 /// The answer to a connection refused because its client's address has
 /// `max_connections_per_ip` connections open.
 const TOO_MANY_FROM_ADDRESS: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\n\
@@ -2592,6 +2624,21 @@ fn overloaded() -> Response {
         .body(
             &b"GIONG-E1135: the server is overloaded: work waits longer than its \
                max_queue_delay for this worker. Retry later.\n"[..],
+        )
+}
+
+/// The answer to a request refused because the runtime's memory limit is
+/// nearly reached (`giong::Builder::memory_limit`). Out of line, like
+/// [`overloaded`].
+#[cold]
+#[inline(never)]
+fn memory_refused() -> Response {
+    Response::new(503)
+        .header("retry-after", "1")
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(
+            &b"GIONG-E0082: the server is near its memory limit and refuses new work. \
+               Retry later.\n"[..],
         )
 }
 
@@ -3114,7 +3161,11 @@ impl<T: Transport> Conn<T> {
             // across more than one `.await` has its room in every state of
             // this future, waiting for the next request included.
             let delay = self.cfg.max_queue_delay_us;
-            let (resp, body_read) = if delay != 0 && !crate::overload::admit(delay) {
+            let (resp, body_read) = if crate::memlimit::refusing(self.cfg.memory_exempt) {
+                // Refused without running the handler, as below.
+                drop(req);
+                (memory_refused(), streamed.is_none())
+            } else if delay != 0 && !crate::overload::admit(delay) {
                 // Refused without running the handler. A body read in full
                 // leaves the connection usable; one still to be read
                 // closes it.
@@ -3499,6 +3550,12 @@ impl<T: Transport> Conn<T> {
     /// timeout, and within `min_body_rate` when it is on (`clock` counts
     /// what the body has received and waited for).
     async fn recv_body(&self, clock: &mut RateClock) -> Result<T::Chunk, Failure> {
+        if crate::memlimit::pausing(self.cfg.memory_exempt) {
+            let deadline = Instant::now() + self.cfg.request_timeout;
+            if Box::pin(self.pause_for_memory(deadline)).await.is_err() {
+                return Err(Failure::Cut);
+            }
+        }
         let rate = self.cfg.min_body_rate;
         if !rate.is_on() {
             return match timeout(self.cfg.request_timeout, self.stream.recv()).await {
@@ -3790,6 +3847,9 @@ impl<T: Transport> Conn<T> {
             .deadline
             .get_or_insert_with(|| Instant::now() + request_timeout);
         while self.buf.len() < want {
+            if crate::memlimit::pausing(self.cfg.memory_exempt) {
+                Box::pin(self.pause_for_memory(deadline)).await?;
+            }
             let Some(buf) = Rc::get_mut(&mut self.buf) else {
                 return Ok(());
             };
@@ -3821,6 +3881,28 @@ impl<T: Transport> Conn<T> {
             self.account(0)?;
         }
         Ok(())
+    }
+
+    /// Waits while the runtime's memory limit pauses connections that hold
+    /// part of a request (see `crate::memlimit`), until `deadline`. `Err`
+    /// if this connection is the one closed to stay under the limit.
+    /// [`pause_for_memory`](Self::pause_for_memory) until the request's
+    /// deadline, boxed and out of line.
+    #[cold]
+    #[inline(never)]
+    fn pause_here(&mut self) -> Pin<Box<dyn Future<Output = Result<(), End>> + '_>> {
+        let request_timeout = self.cfg.request_timeout;
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + request_timeout);
+        Box::pin(self.pause_for_memory(deadline))
+    }
+
+    async fn pause_for_memory(&self, deadline: Instant) -> Result<(), End> {
+        match crate::memlimit::pause(self.buf.capacity() as u64, deadline).await {
+            crate::memlimit::Resumed::Go => Ok(()),
+            crate::memlimit::Resumed::Cut => Err(End::Close),
+        }
     }
 
     /// Answers `Expect: 100-continue` once, before waiting for the body.
@@ -3895,6 +3977,11 @@ impl<T: Transport> Conn<T> {
                 Waited::Park(reserved) => return Err(End::Park(reserved)),
             }
         } else {
+            if crate::memlimit::pausing(self.cfg.memory_exempt) {
+                // Out of line, so that it adds nothing to the state every
+                // waiting connection keeps.
+                self.pause_here().await?;
+            }
             let request_timeout = self.cfg.request_timeout;
             let deadline = *self
                 .deadline
@@ -4400,6 +4487,20 @@ mod tests {
         assert!(body.starts_with("GIONG-E1135"));
     }
 
+    #[test]
+    fn the_memory_refusal_announces_its_length() {
+        let text = std::str::from_utf8(MEMORY_REFUSED).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .unwrap();
+        assert_eq!(length.parse::<usize>().unwrap(), body.len());
+        assert!(head.starts_with("HTTP/1.1 503 "));
+        assert!(head.contains("\r\nretry-after: 1\r\n"));
+        assert!(body.starts_with("GIONG-E0082"));
+    }
+
     /// The fixed refusal under `max_connections_per_ip` announces its own
     /// length.
     #[test]
@@ -4431,6 +4532,95 @@ mod tests {
         assert_ne!(key("0.0.0.0"), key("::"));
         // The /64 an IPv4 key would stand for is multicast.
         assert_eq!(key("203.0.113.7") >> 56, 0xff);
+    }
+
+    /// Near the memory limit, a connection that holds part of a request
+    /// stops receiving until the stage is lower again, and in the `Cut`
+    /// stage the paused connection holding the most is closed.
+    #[test]
+    fn near_the_memory_limit_partial_requests_wait_and_the_biggest_is_cut() {
+        use giong::observe::MemoryStage;
+        use std::io::{Read, Write};
+        use std::net::TcpStream as StdStream;
+
+        fn set(stage: Option<MemoryStage>) {
+            crate::memlimit::FORCED.with(|f| f.set(stage));
+        }
+        async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+            giong::spawn_blocking(f).await.expect("blocking task")
+        }
+        giong::Builder::new()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let addr = listener.local_addr().expect("address");
+                let _server = giong::spawn(async move {
+                    Server::new()
+                        .serve(listener, |_req: Request| async { Response::new(200) })
+                        .await
+                });
+                // B: a large body on its way.
+                let b = blocking(move || {
+                    let mut s = StdStream::connect(addr).unwrap();
+                    s.write_all(b"POST / HTTP/1.1\r\nhost: t\r\ncontent-length: 900000\r\n\r\n")
+                        .unwrap();
+                    s.write_all(&vec![b'x'; 512 * 1024]).unwrap();
+                    s
+                })
+                .await;
+                giong::time::sleep(Duration::from_millis(200)).await;
+                set(Some(MemoryStage::Pause));
+                // B receives one more piece, then pauses holding what it has.
+                let b = blocking(move || {
+                    let mut b = b;
+                    b.write_all(b"x").unwrap();
+                    b
+                })
+                .await;
+                // A: a head in two parts; the second waits unread.
+                let a = blocking(move || {
+                    let mut s = StdStream::connect(addr).unwrap();
+                    s.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+                    s
+                })
+                .await;
+                giong::time::sleep(Duration::from_millis(100)).await;
+                let (a, early) = blocking(move || {
+                    let mut a = a;
+                    a.write_all(b"host: t\r\n\r\n").unwrap();
+                    a.set_read_timeout(Some(Duration::from_millis(300)))
+                        .unwrap();
+                    let early = a.read(&mut [0u8; 64]).ok();
+                    (a, early)
+                })
+                .await;
+                assert_eq!(early, None, "no answer while paused");
+                set(Some(MemoryStage::Cut));
+                let b_closed = blocking(move || {
+                    let mut b = b;
+                    b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut got = Vec::new();
+                    match b.read_to_end(&mut got) {
+                        Ok(_) => got.is_empty(),
+                        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+                    }
+                })
+                .await;
+                assert!(
+                    b_closed,
+                    "the biggest paused connection is closed without an answer"
+                );
+                set(None);
+                let answer = blocking(move || {
+                    let mut a = a;
+                    a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut got = [0u8; 64];
+                    let n = a.read(&mut got).unwrap();
+                    String::from_utf8_lossy(&got[..n]).into_owned()
+                })
+                .await;
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            })
+            .expect("runtime");
     }
 
     /// What an idle connection costs is mostly its task, the connection's

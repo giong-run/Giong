@@ -88,7 +88,8 @@ pub(crate) fn list() -> Value {
              container puts on it (CPUs, CPU quota, memory, pids.max, open files), the runtime \
              (workers and where their number came from, shutdown), each worker's state, I/O \
              driver, live tasks and load over the last second, the hangs the runtime's hang \
-             guard reported, and warnings, such as a worker blocked inside one task.",
+             guard reported, its memory limit and stage, and warnings, such as a worker \
+             blocked inside one task.",
             json!({}),
             schema::overview(),
             true,
@@ -506,6 +507,30 @@ fn overview(state: &State) -> Value {
             if last.ended { "" } else { ", still blocked" },
         ));
     }
+    let memory = target.memory();
+    if memory.stage > giong::observe::MemoryStage::Normal {
+        if let Some(limit) = memory.limit {
+            warnings.push(format!(
+                "the process uses {} of its {limit}-byte memory limit (pressure {:.1}%): the \
+                 runtime is at stage {}{}",
+                memory.used,
+                memory.pressure_percent,
+                memory.stage.as_str(),
+                match memory.stage {
+                    giong::observe::MemoryStage::Refuse => {
+                        ", refusing new connections and requests (GIONG-E0082)"
+                    }
+                    giong::observe::MemoryStage::Cut => {
+                        ", closing the connections holding the most request bytes (GIONG-E0083)"
+                    }
+                    giong::observe::MemoryStage::Pause => {
+                        ", pausing connections that hold part of a request"
+                    }
+                    _ => ", giving back the memory its workers keep",
+                },
+            ));
+        }
+    }
     json!({
         "giong_mcp": env!("CARGO_PKG_VERSION"),
         "process": process,
@@ -518,6 +543,12 @@ fn overview(state: &State) -> Value {
         },
         "workers": workers,
         "hangs": hangs.iter().map(hang_json).collect::<Vec<_>>(),
+        "memory": {
+            "limit_bytes": memory.limit,
+            "used_bytes": memory.limit.map(|_| memory.used),
+            "pressure_percent": round(f64::from(memory.pressure_percent), 1),
+            "stage": memory.stage.as_str(),
+        },
         "warnings": warnings,
     })
 }

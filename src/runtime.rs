@@ -207,6 +207,8 @@ pub(crate) struct RuntimeShared {
     hang_guard: bool,
     /// What the hang guard has reported (see [`Handle::hangs`]).
     pub(crate) hangs: observe::HangReports,
+    /// The memory limit (see [`Builder::memory_limit`]); `None` without one.
+    pub(crate) memory: Option<Arc<observe::MemoryState>>,
 }
 
 /// In [`RuntimeShared::measuring`]: workers time every task poll for
@@ -257,6 +259,7 @@ impl RuntimeShared {
         lanes: LaneConfig,
         by_cpu_time: bool,
         hang_guard: bool,
+        memory: Option<Arc<observe::MemoryState>>,
     ) -> io::Result<Arc<Self>> {
         let workers = (0..workers)
             .map(|_| WorkerShared::new())
@@ -276,6 +279,7 @@ impl RuntimeShared {
             by_cpu_time,
             hang_guard,
             hangs: observe::HangReports::default(),
+            memory,
         }))
     }
 
@@ -505,6 +509,17 @@ impl RuntimeShared {
             .load
             .incoming
             .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Runs `f` once on every worker, from any thread: a worker that has
+    /// stopped skips it.
+    pub(crate) fn run_on_each(&self, f: fn()) {
+        for (i, worker) in self.workers.iter().enumerate() {
+            self.sending(i);
+            if !worker.inject(Inject::Run(Box::new(f))) {
+                self.received(i);
+            }
+        }
     }
 
     /// Counts one more task on `worker`, which must be the current thread's
@@ -2130,6 +2145,8 @@ pub struct Builder {
     by_cpu_time: bool,
     /// `Duration::ZERO`: no hang guard.
     hang_guard: Duration,
+    /// `None`: no memory limit; `Some(0)`: the cgroup's.
+    memory_limit: Option<u64>,
     sandbox: Option<crate::sandbox::Sandbox>,
     #[cfg(feature = "unstable-grants")]
     effects: Option<crate::grant::Grant>,
@@ -2175,6 +2192,7 @@ impl Builder {
             recv_bundles: false,
             by_cpu_time: false,
             hang_guard: Duration::ZERO,
+            memory_limit: None,
             sandbox: None,
             #[cfg(feature = "unstable-grants")]
             effects: None,
@@ -2515,6 +2533,85 @@ impl Builder {
             after.clamp(observe::HANG_MIN, observe::HANG_MAX)
         };
         self
+    }
+
+    /// Keeps the process under a memory limit of `bytes`, or under its
+    /// cgroup's limit for `0` (a container's `--memory`, systemd's
+    /// `MemoryMax=`). Off by default.
+    ///
+    /// A thread of the runtime, `giong-memory`, reads how much of the limit
+    /// is left (every 50 ms, every 5 ms once half of it is used, every millisecond
+    /// within 10%) and walks a ladder of reactions as it
+    /// shrinks, so that the process slows down and refuses work instead
+    /// of being killed by the kernel with every connection it holds.
+    /// Nothing is counted per allocation: what is read is what the kernel
+    /// keeps anyway, and the workers pay nothing for it.
+    ///
+    /// - What is used: in a cgroup, the cgroup's use less its inactive page
+    ///   cache (the "working set" container runtimes go by: the active page
+    ///   cache, the program's code among it, is what the kernel would have
+    ///   to read again and again before it kills); for a limit given in
+    ///   bytes, also the process's resident memory not mapped from files. With both, whichever leaves the
+    ///   smaller share of its limit counts, so a limit above the cgroup's is
+    ///   the cgroup's.
+    /// - The stages ([`observe::MemoryStage`]), by the share of the limit
+    ///   left: at 20% or under, or when the kernel reports memory pressure
+    ///   (PSI) of 10% or more, every worker gives back the memory it keeps
+    ///   for reuse and the heap is trimmed; at 10%, giong-http's servers
+    ///   stop reading on connections that hold part of a request; at 5%
+    ///   they refuse new connections and requests (`503` with
+    ///   `Retry-After`, `REFUSED_STREAM`, `H3_REQUEST_REJECTED`;
+    ///   [`GIONG-E0082`](crate::error::Code::MemoryLimitRefused)); at 2% and
+    ///   rising they close the connection holding the most request bytes,
+    ///   at most every 100 ms
+    ///   ([`GIONG-E0083`](crate::error::Code::MemoryLimitCut)). A stage is
+    ///   left once 2% more is free and it has held 100 ms, one stage at a
+    ///   time, and after refusing, servers admit new work again over a
+    ///   second, so that the clients refused meanwhile do not take the
+    ///   memory back at once. The thresholds may change.
+    /// - Bursts: what counts as left is what is left less twice the largest
+    ///   growth seen within 20 ms lately (it halves every 5 s), so a service
+    ///   whose requests each take a large share of the limit refuses early
+    ///   enough for what one instant admits. Work admitted all in one
+    ///   instant before any growth was seen (requests that together take
+    ///   more than what is left, arriving at once) is past the limit before
+    ///   any reading sees it: bound such work where it is made, with a
+    ///   [`Budget`](crate::budget::Budget).
+    /// - Each change of stage is one JSON line on stderr:
+    ///
+    /// ```text
+    /// {"giong":"memory","code":"GIONG-E0082","stage":"refuse","was":"pause","limit":268435456,"used":256901120,"left_percent":4.3,"pressure_percent":2.1,"fix":"...","docs":"..."}
+    /// ```
+    ///
+    /// [`Handle::memory`] says where the process stands, and giong-mcp's
+    /// `overview` shows it.
+    ///
+    /// `memory_limit(0)` in a process without a cgroup memory limit makes
+    /// [`build`](Self::build) and [`block_on`](Self::block_on) fail with
+    /// [`GIONG-E0084`](crate::error::Code::MemoryLimitUnknown). Pressure is
+    /// read on Linux only; macOS and Windows go by the process's resident
+    /// (macOS) or private committed (Windows) memory against a limit given
+    /// in bytes.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// giong::Builder::new()
+    ///     // The container's limit.
+    ///     .memory_limit(0)
+    ///     .build()?
+    ///     .run(|_| async {
+    ///         giong::shutdown_signal().await;
+    ///     })
+    /// # }
+    /// ```
+    pub fn memory_limit(mut self, bytes: u64) -> Self {
+        self.memory_limit = Some(bytes);
+        self
+    }
+
+    /// The state of [`memory_limit`](Self::memory_limit), its files open.
+    fn memory_state(&self) -> io::Result<Option<Arc<observe::MemoryState>>> {
+        self.memory_limit.map(observe::MemoryState::new).transpose()
     }
 
     /// Request a runtime shutdown when the process receives SIGINT or SIGTERM
@@ -2912,6 +3009,7 @@ impl Builder {
             self.lane_config(),
             self.by_cpu_time,
             !self.hang_guard.is_zero(),
+            self.memory_state()?,
         )?;
         Ok(Runtime {
             builder: self,
@@ -2951,11 +3049,16 @@ impl Builder {
             self.lane_config(),
             self.by_cpu_time,
             !self.hang_guard.is_zero(),
+            self.memory_state()?,
         )?;
         // Work sent through a `Handle` after the runtime is gone is cancelled
         // rather than left waiting, on every exit path.
         let _stop = Stop(rt.clone());
         let worker = Worker::new(0, rt.clone(), &cfg)?;
+        let _memory = rt
+            .memory
+            .clone()
+            .and_then(|state| observe::MemoryWatcher::start(rt.clone(), state));
         let _guard = (!self.hang_guard.is_zero())
             .then(|| observe::HangGuard::start(rt, self.hang_guard))
             .flatten();
@@ -3202,6 +3305,12 @@ impl Runtime {
         let guard = (go && !self.builder.hang_guard.is_zero())
             .then(|| observe::HangGuard::start(self.shared.clone(), self.builder.hang_guard))
             .flatten();
+        let memory = self
+            .shared
+            .memory
+            .clone()
+            .filter(|_| go)
+            .and_then(|state| observe::MemoryWatcher::start(self.shared.clone(), state));
 
         let mut panic_payload = None;
         for t in threads {
@@ -3209,6 +3318,7 @@ impl Runtime {
                 panic_payload.get_or_insert(payload);
             }
         }
+        drop(memory);
         drop(guard);
         drop(signals);
 
@@ -3713,6 +3823,32 @@ impl Handle {
     /// ```
     pub fn hangs(&self) -> Vec<observe::Hang> {
         self.rt.hangs.list()
+    }
+
+    /// The runtime's memory limit, what is used against it, the kernel's
+    /// memory pressure and the stage giong is at (see
+    /// [`Builder::memory_limit`]), as the runtime last read them: at most
+    /// 50 ms old. Without a memory limit: no limit, nothing used, stage
+    /// [`Normal`](observe::MemoryStage::Normal).
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// let rt = giong::Builder::new().memory_limit(256 << 20).build()?;
+    /// let handle = rt.handle();
+    /// rt.run(move |_| {
+    ///     let handle = handle.clone();
+    ///     async move {
+    ///         let m = handle.memory();
+    ///         println!("{} of {:?} bytes used, {:?}", m.used, m.limit, m.stage);
+    ///     }
+    /// })
+    /// # }
+    /// ```
+    pub fn memory(&self) -> observe::Memory {
+        self.rt
+            .memory
+            .as_ref()
+            .map_or(observe::Memory::OFF, |m| m.memory())
     }
 
     /// Turns the timing of task polls on or off on every worker. While it is
