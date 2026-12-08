@@ -135,6 +135,7 @@ jobs:
           { "crate": "giong-web", "target": "routes" }
           { "crate": "giong-web", "target": "request" }
           { "crate": "giong-web", "target": "gzip" }
+          { "crate": "giong-web", "target": "multipart" }
           { "crate": "giong-tls", "target": "ktls_records" }
           { "crate": "giong-tls", "target": "records" }
           { "crate": "giong-tls", "target": "key_shares" }

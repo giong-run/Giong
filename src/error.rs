@@ -612,6 +612,14 @@ codes! {
     /// A giong-web middleware was given settings that cannot work together.
     /// It panics with this code when the middleware is built.
     WebConfig = 1213, InvalidInput, "invalid giong-web setting";
+    /// A `multipart/form-data` body is not a well-formed form: no closing
+    /// boundary, a part without a `Content-Disposition` that names it,
+    /// header fields that do not parse. Answered with `400 Bad Request`.
+    WebBadMultipart = 1214, InvalidData, "malformed multipart/form-data body";
+    /// A `multipart/form-data` body passed one of its limits: too many
+    /// parts, a field or file too large, too many header bytes in a part.
+    /// Answered with `413 Content Too Large`.
+    WebMultipartTooLarge = 1215, InvalidData, "multipart/form-data body over its limits";
 
     // --------------------------------------------------------- giong-mcp
     /// The MCP server was asked to listen on an address other machines can

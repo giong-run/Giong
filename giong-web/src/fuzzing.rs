@@ -13,6 +13,10 @@
 //!   decompresses to the same bytes, with both compressors when the
 //!   `fast-gzip` feature is on.
 //!
+//! * [`check_multipart`]: the input as a `multipart/form-data` body, read
+//!   whole and in pieces of sizes the input picks: both reads agree, part
+//!   for part, error for error, and every file name is a bare name.
+//!
 //! [`Compression`]: crate::middleware::Compression
 
 use std::future::Future;
@@ -320,5 +324,73 @@ pub(crate) mod app {
         );
         let err = Error::of(resp).unwrap_or_else(|| panic!("{what}: no Error"));
         assert_eq!((err.status(), err.code()), (status, code), "{what}");
+    }
+}
+
+/// The bytes after the first two as a `multipart/form-data` body with the
+/// boundary `B0undary`; the first two bytes pick the piece sizes it is read
+/// in. Panics unless reading it whole and in pieces gives the same parts
+/// (or the same kind of error), and every file name is a bare name.
+pub fn check_multipart(data: &[u8]) {
+    use crate::multipart::{parse_all, MultipartLimits, Problem};
+    let Some((&[a, b], body)) = data.split_first_chunk::<2>() else {
+        return;
+    };
+    let limits = MultipartLimits::new()
+        .max_parts(64)
+        .max_field_bytes(4096)
+        .max_header_bytes(1024);
+    let whole = parse_all("B0undary", &[body], limits);
+    // Pieces of 1 to 256 bytes, sizes cycling through a pattern from a, b.
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    let mut k = 0u32;
+    while at < body.len() {
+        let n = 1 + ((u32::from(a) * (k + 1) + u32::from(b) * k * k) % 256) as usize;
+        let end = (at + n).min(body.len());
+        pieces.push(&body[at..end]);
+        at = end;
+        k += 1;
+    }
+    let split = parse_all("B0undary", &pieces, limits);
+    match (&whole, &split) {
+        (Ok(x), Ok(y)) => assert_eq!(x, y, "whole and split reads differ"),
+        (Err(Problem::Malformed(_)), Err(Problem::Malformed(_)))
+        | (Err(Problem::TooLarge(_)), Err(Problem::TooLarge(_))) => {}
+        _ => panic!("whole read {whole:?}, split read {split:?}"),
+    }
+    if let Ok(parts) = whole {
+        assert!(parts.len() <= 64);
+        for (head, data) in parts {
+            if let Some(name) = head.file_name {
+                assert!(
+                    !name.contains(['/', '\\']) && name != "." && name != "..",
+                    "{name:?}"
+                );
+            } else {
+                assert!(data.len() <= 4096);
+            }
+        }
+    }
+}
+
+/// Reads a whole form from `pieces` and returns the data bytes seen; for
+/// the speed comparison in `bench/results/web-multipart`.
+pub fn bench_multipart(boundary: &str, pieces: &[&[u8]]) -> usize {
+    use crate::multipart::{Event, MultipartLimits, Parser};
+    let mut parser = Parser::new(boundary, MultipartLimits::new());
+    let mut pieces = pieces.iter();
+    let mut total = 0;
+    let mut eof = false;
+    loop {
+        match parser.next(eof).expect("a valid form") {
+            Some(Event::Data(d)) => total += d.len(),
+            Some(Event::Done) => return total,
+            Some(_) => {}
+            None => match pieces.next() {
+                Some(p) => parser.push(p),
+                None => eof = true,
+            },
+        }
     }
 }

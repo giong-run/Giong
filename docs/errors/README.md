@@ -199,6 +199,8 @@ when it is no longer raised.
 | [GIONG-E1211](E1211.md) | `WebUnavailable` | a service the handler needs is unavailable |
 | [GIONG-E1212](E1212.md) | `WebCorsRejected` | cross-origin request refused |
 | [GIONG-E1213](E1213.md) | `WebConfig` | invalid giong-web setting |
+| [GIONG-E1214](E1214.md) | `WebBadMultipart` | malformed multipart/form-data body |
+| [GIONG-E1215](E1215.md) | `WebMultipartTooLarge` | multipart/form-data body over its limits |
 
 ## giong-mcp
 

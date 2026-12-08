@@ -1,0 +1,11 @@
+--B0undary
+Content-Disposition: form-data; name="a"
+
+hello
+--B0undary
+Content-Disposition: form-data; name="f"; filename="x.txt"
+Content-Type: text/plain
+
+line1
+line2
+--B0undary--

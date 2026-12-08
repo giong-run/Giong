@@ -1,0 +1,5 @@
+# RUSTFLAGS="--cfg fuzzing" cargo run --release   (in bench/results/web-multipart)
+# 2026-12-08, 4-vCPU cloud VM, Intel Xeon @ 2.30GHz, Linux 6.18.44, rustc 1.100.1
+# 100 MiB file + one text field, fed in 64 KiB pieces; 7 runs each, MB/s
+giong-web 4059 MB/s (runs [4059.0, 4121.0, 3167.0, 4080.0, 4022.0, 4070.0, 3996.0])
+multer    1720 MB/s (runs [1639.0, 1378.0, 1733.0, 1728.0, 1720.0, 1732.0, 1707.0])

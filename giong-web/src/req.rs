@@ -405,6 +405,27 @@ impl<S> Req<S> {
         self.http.body_stream()
     }
 
+    /// The body as a `multipart/form-data` form (file uploads, HTML forms
+    /// with files), read one part at a time with the default
+    /// [`MultipartLimits`](crate::multipart::MultipartLimits): see
+    /// [`multipart`](crate::multipart).
+    ///
+    /// # Errors
+    ///
+    /// `415` (`GIONG-E1208`) when the request is not `multipart/form-data`;
+    /// `400` (`GIONG-E1214`) when its `boundary` is missing or invalid.
+    pub fn multipart(&self) -> Result<crate::multipart::Multipart<'_>, Error> {
+        self.multipart_with(crate::multipart::MultipartLimits::new())
+    }
+
+    /// As [`multipart`](Self::multipart), with other limits.
+    pub fn multipart_with(
+        &self,
+        limits: crate::multipart::MultipartLimits,
+    ) -> Result<crate::multipart::Multipart<'_>, Error> {
+        crate::multipart::Multipart::new(self, limits)
+    }
+
     /// The client's address; `None` over a Unix socket.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.http.peer_addr()

@@ -2184,6 +2184,52 @@ A setting is out of range or contradicts another, so the middleware could never 
 
 [All error codes](README.md)
 "#),
+    (1214, r#"# GIONG-E1214: malformed multipart/form-data body
+
+Raised by giong-web's `Req::multipart`, answered with `400 Bad Request`. In code: `giong::error::Code::WebBadMultipart`.
+
+## What happened
+
+The request said it carries a form (`Content-Type: multipart/form-data`), but the body is not one that RFC 7578 allows:
+
+- the `boundary` parameter is missing, empty, longer than 70 characters or has characters a boundary cannot have;
+- the body has no boundary in its first 8 KiB, or ends before the closing boundary (`--boundary--`), often because the upload was cut short;
+- a part has no `Content-Disposition: form-data; name="..."` header, has two of them, or has header lines that do not parse (folded lines, no `:`, control characters, not UTF-8);
+- a boundary inside the body is followed by something other than a line break or `--`, which happens when the boundary also occurs in the data;
+- a field read with `Field::text` is not UTF-8.
+
+The detail says which.
+
+## How to fix it
+
+- On the client, let the HTTP library build the form (browsers, `FormData`, curl's `-F`, giong-http's client with a multipart body): it picks a boundary that does not occur in the data and writes every header a part needs.
+- Send the whole body: a proxy or client that stops early leaves the form without its closing boundary.
+- Read file parts with `Field::chunk` or `Field::bytes`, not `Field::text`.
+
+[All error codes](README.md)
+"#),
+    (1215, r#"# GIONG-E1215: multipart/form-data body over its limits
+
+Raised by giong-web's `Req::multipart`, answered with `413 Content Too Large`. In code: `giong::error::Code::WebMultipartTooLarge`.
+
+## What happened
+
+A form passed one of the limits of `MultipartLimits`, which keep an upload from holding a worker's memory or time without end:
+
+- more parts than `max_parts` (1,000 by default);
+- a field without a file name larger than `max_field_bytes` (1 MiB by default);
+- a file larger than `max_file_bytes` (by default only the route's body limit applies);
+- more than `max_header_bytes` (8 KiB) or 16 header fields in one part.
+
+The detail names the limit. The whole body is also bounded by the route's limit: the server's `max_body_size`, or `Router::stream_bodies(max)` on a streaming route (`GIONG-E1111` past it).
+
+## How to fix it
+
+- If the form is meant to be that large, raise the limit for the route: `req.multipart_with(MultipartLimits::new().max_file_bytes(500 << 20))`, and serve the route from a router with `stream_bodies` so the upload is read as it arrives instead of held in memory.
+- Otherwise the client sent more than the service accepts; tell its users the limit.
+
+[All error codes](README.md)
+"#),
     (1301, r#"# GIONG-E1301: the MCP server listens on this machine only
 
 Raised by giong-mcp, when the server starts. In code: `giong::error::Code::McpNotLocal`.
