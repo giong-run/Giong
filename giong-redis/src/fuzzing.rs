@@ -177,3 +177,19 @@ pub fn check_url(data: &[u8]) {
         let _ = format!("{config:?}");
     }
 }
+
+/// Fuzz entry: the replies in `data`, each read as a `COMMAND` table and as
+/// a `CLUSTER SLOTS` slot map, and the words of `data` as a command whose
+/// keys are found and as a redirection: what is read is valid (keys are
+/// arguments of the command, slots in range), and nothing panics.
+#[cfg(feature = "cluster")]
+pub fn check_cluster(data: &[u8]) {
+    let split = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    let (replies, args) = data.split_at(split);
+    let (read, _) = read_replies(replies, 1 << 20, || usize::MAX);
+    let args = args.get(1..).unwrap_or_default();
+    for reply in read.into_iter().flatten() {
+        crate::cluster::check_parsers(&reply.0, args);
+    }
+    crate::cluster::check_parsers(&Value::Nil, args);
+}

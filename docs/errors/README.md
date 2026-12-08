@@ -282,6 +282,8 @@ when it is no longer raised.
 | [GIONG-E3209](E3209.md) | `RedisPoolTimeout` | Redis pool wait timed out |
 | [GIONG-E3210](E3210.md) | `RedisProtocol` | Redis protocol error |
 | [GIONG-E3211](E3211.md) | `RedisTimeout` | Redis reply timed out |
+| [GIONG-E3212](E3212.md) | `RedisCrossSlot` | keys in different cluster slots |
+| [GIONG-E3213](E3213.md) | `RedisCluster` | Redis Cluster unavailable |
 | [GIONG-E3601](E3601.md) | `QuicConfig` | invalid QUIC configuration |
 | [GIONG-E3602](E3602.md) | `QuicConnect` | cannot set up the QUIC connection |
 | [GIONG-E3603](E3603.md) | `QuicConnectionLost` | the QUIC connection was lost |

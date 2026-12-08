@@ -226,3 +226,106 @@ fn urls_parse_or_fail_without_panicking() {
         }
     }
 }
+
+/// Command tables of the shape Redis 7 sends, with any numbers and
+/// keywords in their key specifications, and random command lines: keys
+/// found are arguments, and nothing panics or loops.
+#[cfg(feature = "cluster")]
+#[test]
+fn cluster_parsers_take_any_table_and_command() {
+    let mut rng = Rng(0x0000_c105_73e5);
+    let words = [
+        "get",
+        "eval",
+        "xread",
+        "STREAMS",
+        "STORE",
+        "k",
+        "0",
+        "1",
+        "2",
+        "3",
+        "-1",
+        "-5",
+        "9223372036854775807",
+        "",
+        "{t}a",
+    ];
+    let num = |rng: &mut Rng| -> Value {
+        let n = match rng.below(4) {
+            0 => i64::MAX - rng.below(3) as i64,
+            1 => i64::MIN + rng.below(3) as i64,
+            _ => rng.below(9) as i64 - 4,
+        };
+        Value::Int(n)
+    };
+    let text = |s: &str| Value::Bulk(s.as_bytes().to_vec());
+    let map = |pairs: Vec<(&str, Value)>| {
+        Value::Map(pairs.into_iter().map(|(k, v)| (text(k), v)).collect())
+    };
+    for _ in 0..20_000 {
+        let mut table = Vec::new();
+        for name in ["get", "eval", "xread"] {
+            let begin = if rng.below(2) == 0 {
+                map(vec![
+                    ("type", text("index")),
+                    ("spec", map(vec![("index", num(&mut rng))])),
+                ])
+            } else {
+                let kw = words[rng.below(words.len() as u64) as usize];
+                map(vec![
+                    ("type", text("keyword")),
+                    (
+                        "spec",
+                        map(vec![("keyword", text(kw)), ("startfrom", num(&mut rng))]),
+                    ),
+                ])
+            };
+            let find = if rng.below(2) == 0 {
+                map(vec![
+                    ("type", text("range")),
+                    (
+                        "spec",
+                        map(vec![
+                            ("lastkey", num(&mut rng)),
+                            ("keystep", num(&mut rng)),
+                            ("limit", num(&mut rng)),
+                        ]),
+                    ),
+                ])
+            } else {
+                map(vec![
+                    ("type", text("keynum")),
+                    (
+                        "spec",
+                        map(vec![
+                            ("keynumidx", num(&mut rng)),
+                            ("firstkey", num(&mut rng)),
+                            ("keystep", num(&mut rng)),
+                        ]),
+                    ),
+                ])
+            };
+            table.push(Value::Array(vec![
+                text(name),
+                Value::Int(-2),
+                Value::Set(vec![]),
+                num(&mut rng),
+                num(&mut rng),
+                num(&mut rng),
+                Value::Set(vec![]),
+                Value::Set(vec![]),
+                Value::Array(vec![map(vec![
+                    ("begin_search", begin),
+                    ("find_keys", find),
+                ])]),
+            ]));
+        }
+        let line: Vec<&str> = (0..1 + rng.below(8))
+            .map(|_| words[rng.below(words.len() as u64) as usize])
+            .collect();
+        crate::cluster::check_parsers(&Value::Array(table), line.join(" ").as_bytes());
+        // And any value at all.
+        crate::cluster::check_parsers(&value(&mut rng, 0), line.join(" ").as_bytes());
+    }
+}

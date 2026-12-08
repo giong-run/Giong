@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-giong-redis = { path = ".." }
+giong-redis = { path = "..", features = ["cluster"] }
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]
@@ -31,6 +31,13 @@ bench = false
 [[bin]]
 name = "url"
 path = "fuzz_targets/url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cluster"
+path = "fuzz_targets/cluster.rs"
 test = false
 doc = false
 bench = false

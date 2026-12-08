@@ -12,6 +12,8 @@ keywords = ["redis", "valkey", "io-uring", "async", "cache"]
 categories = ["database", "network-programming", "asynchronous"]
 
 [features]
+# `Cluster`: a Redis Cluster, each command sent to the node serving its keys.
+cluster = []
 # `Config::password_secret`: the password as a capability grant's secret,
 # revealed only to the server it is bound to (giong's `unstable-grants`).
 unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]

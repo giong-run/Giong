@@ -339,6 +339,12 @@ impl Pipeline {
         self.atomic
     }
 
+    /// Its commands, in order.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn commands(&self) -> &[Cmd] {
+        &self.cmds
+    }
+
     /// Checks every command (see [`Cmd::check`]).
     pub(crate) fn check(&self, atomic: bool) -> Result<(), Error> {
         for (i, c) in self.cmds.iter().enumerate() {

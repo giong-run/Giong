@@ -2094,7 +2094,7 @@ Raised by giong-web when a handler returns, with `?`, an error that means a depe
 
 ## What happened
 
-A database, cache or other HTTP service the handler needs did not answer in time or could not be reached: giong's codes for a failed connection, a closed connection, a pool with no free connection, or a timeout (`GIONG-E1102`, `E1103`, `E3002`, `E3008`, `E3009`, `E3102`, `E3108`, `E3109`, `E3202`, `E3208`, `E3209`, `E3211`). The same request may well work moments later, so the client is told to retry. The cause goes to the log, never to the client.
+A database, cache or other HTTP service the handler needs did not answer in time or could not be reached: giong's codes for a failed connection, a closed connection, a pool with no free connection, or a timeout (`GIONG-E1102`, `E1103`, `E3002`, `E3008`, `E3009`, `E3102`, `E3108`, `E3109`, `E3202`, `E3208`, `E3209`, `E3211`, `E3213`). The same request may well work moments later, so the client is told to retry. The cause goes to the log, never to the client.
 
 ## How to fix it
 
@@ -3013,7 +3013,7 @@ The statement was refused before anything was sent. The pool's own methods run s
 "#),
     (3201, r#"# GIONG-E3201: invalid Redis configuration
 
-Raised by giong-redis, building a `Config` or parsing a URL. In code: `giong::error::Code::RedisConfig`.
+Raised by giong-redis, building a `Config`, parsing a URL, or in `Cluster::connect` (feature `cluster`). In code: `giong::error::Code::RedisConfig`.
 
 ## What happened
 
@@ -3026,6 +3026,7 @@ The configuration or the connection URL is not valid. The message names the sett
 - A password is not sent in clear text to another machine: with a password, a `redis://` connection to anything but a loopback address or a Unix socket is refused when it opens. Use `rediss://` (TLS); on a network you trust, add `?tls=disable` to the URL, or `Config::tls(Tls::Disable)` in code.
 - A user name needs a password: Redis logs in an ACL user with both.
 - A client name cannot contain spaces (Redis refuses it).
+- `Cluster::connect` needs at least one seed, reached over TCP (not a Unix socket), with database 0 (a cluster has no other), and part of a cluster: a server that answers `CLUSTER SLOTS` with an error is reached with `Client::connect` or a `Pool` instead.
 
 [All error codes](README.md)
 "#),
@@ -3078,7 +3079,7 @@ It is also the error of an atomic pipeline (`Pipeline::atomic`) that the server 
 - Match on `Error::server_code()` in code, not on the message.
 - "the transaction did not run": nothing in the pipeline ran. Use `client.watch(&keys)` for optimistic transactions, and run the pipeline with `watch.exec`, which returns `None` in this case.
 - `WRONGTYPE`: the key holds another type than the command works on; `TYPE key` says which.
-- `MOVED` and `ASK` come from Redis Cluster, which giong-redis does not support yet. `READONLY`: the server is a replica; connect to the primary. `NOSCRIPT`: load the script with `SCRIPT LOAD`, or send it with `EVAL`.
+- `MOVED` and `ASK` come from Redis Cluster: connect with `Cluster::connect` (feature `cluster`), which sends each command to the node that serves its keys. `READONLY`: the server is a replica; connect to the primary. `NOSCRIPT`: load the script with `SCRIPT LOAD`, or send it with `EVAL`.
 - `Error::is_transient()` is true for `LOADING`, `BUSY`, `TRYAGAIN`, `MASTERDOWN` and `CLUSTERDOWN`, which can be retried after a pause.
 
 [All error codes](README.md)
@@ -3190,6 +3191,44 @@ The reply did not arrive within `Config::response_timeout` (30 seconds by defaul
 - Look for slow commands on the server (`SLOWLOG GET`), such as `KEYS` or a large `SORT`, and for the server being busy (`LATENCY DOCTOR`).
 - Set the timeout near what the caller can wait, such as 500 ms for a cache.
 - Blocking commands sent with `Client::query_blocking` are not bound by it.
+
+[All error codes](README.md)
+"#),
+    (3212, r#"# GIONG-E3212: keys in different cluster slots
+
+Raised by giong-redis's `Cluster` (feature `cluster`), before sending a command. In code: `giong::error::Code::RedisCrossSlot`.
+
+## What happened
+
+The keys of one command (`MGET a b`, `MSET`, `SUNIONSTORE`, `EVAL` with several keys), or of a pipeline made atomic with `.atomic()`, are in different hash slots of the Redis Cluster. One node serves each slot, and a command, or a transaction, runs on one node only, so no node could run it. Nothing was sent. The message names two of the keys and their slots.
+
+## How to fix it
+
+- Give keys that are used together a common hash tag: only the part between the first `{` and the next `}` is hashed, so `{user:42}:cart` and `{user:42}:orders` are in one slot.
+- Without a transaction, send one command per key in a `Pipeline` (not atomic): a pipeline may span slots and nodes, and `Cluster::pipeline` sends each part to its node at once and returns the replies in order.
+- `CLUSTER KEYSLOT key` tells the slot of a key.
+
+[All error codes](README.md)
+"#),
+    (3213, r#"# GIONG-E3213: Redis Cluster unavailable
+
+Raised by giong-redis's `Cluster` (feature `cluster`). In code: `giong::error::Code::RedisCluster`.
+
+## What happened
+
+The Redis Cluster could not serve the command, for one of these reasons, which the message names:
+
+- no node serves the command's hash slot, even after the slot map was read again (the cluster is down, or a slot has no primary: `CLUSTERDOWN`);
+- the command was redirected (`MOVED`, `ASK`) or tried again (`TRYAGAIN`, `CLUSTERDOWN`) six times without being served, as while slots are being moved;
+- no node, and no seed, gave the cluster's slot map (`CLUSTER SLOTS`).
+
+The error is transient (`Error::is_transient`). The command was not run; one in flight when a node's connection broke fails with `GIONG-E3208` instead, since it may have run.
+
+## How to fix it
+
+- Try again a little later; `Cluster` reads the slot map again by itself and follows failovers and resharding.
+- `CLUSTER INFO` on a node shows the cluster's state (`cluster_state:ok`) and `CLUSTER SLOTS` which node serves which slots.
+- `Cluster::connect` refuses a seed that is not part of a cluster with `GIONG-E3201`: reach such a server with `Client::connect` or a `Pool`.
 
 [All error codes](README.md)
 "#),
