@@ -4,8 +4,8 @@ A PostgreSQL client and connection pool for the [giong](../README.md) runtime. I
 
 ```toml
 [dependencies]
-giong = "1.6.14"
-giong-postgres = "1.6.14"
+giong = "1.6.15"
+giong-postgres = "1.6.15"
 ```
 
 ```rust,no_run
@@ -144,6 +144,9 @@ A `Client` belongs to the worker that opened it (it is not `Send`, like everythi
 | `&[u8]`, `Vec<u8>` | `bytea` |
 | `SystemTime` | `timestamptz` |
 | `Option<T>` | `NULL` or a value |
+| `&[T]`, `Vec<T>`, `[T; N]` | a one-dimensional array of what `T` converts to (`integer[]`, `text[]`, `uuid[]`...); as results, `Vec<T>`, or `Vec<Option<T>>` when elements may be `NULL` |
+
+A list goes into a statement as an array: write `WHERE id = ANY($1)` and pass `&ids`; `IN ($1)` takes one value, and passing a list there fails with an error that says so. Array columns arrive as text, like every type the table does not list as binary, and are taken apart into a `Vec`; a `timestamptz[]` needs the ISO date style (the server's default), and an array of more than one dimension is refused with what to read instead (`String`).
 
 Integers convert between the three integer types when the value fits and fail when it does not, with an error that names the parameter or column, so a conversion never loses anything silently. Implement `ToSql` and `FromSql` for your own types.
 
@@ -277,7 +280,7 @@ while let Some(chunk) = out.chunk().await? {
 
 ## Not there yet
 
-`COPY` without the `copy` feature, streaming a result one row at a time (a result is collected in full, up to `max_result_size`), arrays, `numeric`, `uuid`, `date` and the other types not listed above in binary form (read them as strings), channel binding (`SCRAM-SHA-256-PLUS`), client certificates in the URL (`sslcert` and `sslkey` are refused; in code, give the connector one with `TlsConnector::client_auth`), several hosts with failover, running through PgBouncer without `max_prepared_statements`, and SASLprep normalization of non-ASCII passwords. The crate has had one independent review before 1.0, whose findings are fixed, but no security audit.
+`COPY` without the `copy` feature, streaming a result one row at a time (a result is collected in full, up to `max_result_size`), arrays of more than one dimension, `numeric`, `uuid`, `date` and the other types not listed above in binary form (read them as strings), channel binding (`SCRAM-SHA-256-PLUS`), client certificates in the URL (`sslcert` and `sslkey` are refused; in code, give the connector one with `TlsConnector::client_auth`), several hosts with failover, running through PgBouncer without `max_prepared_statements`, and SASLprep normalization of non-ASCII passwords. The crate has had one independent review before 1.0, whose findings are fixed, but no security audit.
 
 ## Tests
 

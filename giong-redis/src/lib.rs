@@ -48,17 +48,24 @@
 //!   usable.
 //! * **Errors that say what to do**, with the server's error code
 //!   (`WRONGTYPE`, `NOSCRIPT`...) in [`Error::server_code`].
+//! * **Redis Cluster**, with the `cluster` feature (off by default):
+//!   `Cluster` sends each command to the primary that serves its keys, a
+//!   pipeline to every node it spans at once, and follows resharding and
+//!   failovers by itself.
 //!
 //! ## What it does not do (yet)
 //!
-//! Redis Cluster and Sentinel, client-side caching (`CLIENT TRACKING` can be
-//! turned on with [`Client::query`], but a client passes over the
-//! invalidations it brings), sharded Pub/Sub (`SSUBSCRIBE`), RESP2-only
-//! servers (Redis 5 and older), and streaming a large reply in pieces.
+//! Sentinel, reading from a cluster's replicas, client-side caching
+//! (`CLIENT TRACKING` can be turned on with [`Client::query`], but a client
+//! passes over the invalidations it brings), sharded Pub/Sub
+//! (`SSUBSCRIBE`), RESP2-only servers (Redis 5 and older), and streaming a
+//! large reply in pieces.
 
 #![warn(missing_docs)]
 
 mod client;
+#[cfg(feature = "cluster")]
+mod cluster;
 mod cmd;
 mod commands;
 mod config;
@@ -78,6 +85,8 @@ mod secret;
 mod value;
 
 pub use client::{Client, Watch};
+#[cfg(feature = "cluster")]
+pub use cluster::Cluster;
 pub use cmd::{cmd, Cmd, Pipeline};
 pub use config::{Config, Tls};
 pub use error::{Error, ErrorKind, ServerError};

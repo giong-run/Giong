@@ -81,6 +81,46 @@ pub fn check_url(data: &[u8]) {
     }
 }
 
+/// Fuzz entry: the text of an array column. The first byte picks the array
+/// type; the rest is the text. Reading never panics, and text read as
+/// strings goes back in as a literal that reads the same.
+pub fn check_array(data: &[u8]) {
+    use crate::types::{Format, FromSql, ToSql, Type};
+    use std::time::SystemTime;
+    let [pick, text @ ..] = data else {
+        return;
+    };
+    // bool[], bytea[], int8[], float8[], timestamptz[], text[], box[], an
+    // enum's array.
+    const TYPES: [u32; 8] = [1000, 1001, 1016, 1022, 1185, 1009, 1020, 90_000];
+    let ty = Type::from_oid(TYPES[usize::from(*pick) % TYPES.len()]);
+    let _ = <Vec<Option<bool>>>::from_sql(ty, Format::Text, text);
+    let _ = <Vec<Option<Vec<u8>>>>::from_sql(ty, Format::Text, text);
+    let _ = <Vec<Option<i64>>>::from_sql(ty, Format::Text, text);
+    let _ = <Vec<Option<f64>>>::from_sql(ty, Format::Text, text);
+    let _ = <Vec<Option<SystemTime>>>::from_sql(ty, Format::Text, text);
+    let Ok(strings) = <Vec<Option<String>>>::from_sql(ty, Format::Text, text) else {
+        return;
+    };
+    // An enum's array goes in as a literal, which must read back the same.
+    let enum_array = Type::from_oid(90_000);
+    let mut literal = Vec::new();
+    if strings.iter().flatten().any(|s| s.contains('\0')) {
+        return;
+    }
+    strings
+        .to_sql(enum_array, &mut literal)
+        .expect("strings without NUL encode");
+    let again = <Vec<Option<String>>>::from_sql(enum_array, Format::Text, &literal)
+        .expect("a literal this crate wrote reads back");
+    assert_eq!(
+        again,
+        strings,
+        "literal {:?}",
+        String::from_utf8_lossy(&literal)
+    );
+}
+
 /// Runs a SCRAM exchange against a server's first and final messages.
 pub(crate) fn scram(server_first: &[u8], server_final: &[u8]) {
     // Keep the key derivation cheap: the iteration limit itself is tested

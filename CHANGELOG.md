@@ -8,6 +8,55 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.15] - 2026-12-08
+
+A worker with many tasks no longer falls behind Tokio, and two opt-in latency options for
+busy servers on Arm. A worker woken in random order across 1,000,000 tasks takes 192 ns per
+wake-up and poll on x86-64 instead of 349 (Tokio 344), and 336 instead of 609 on a Neoverse
+N2 (Tokio 547): the executor and both Linux drivers start loading the tasks and completions
+they handle next, so the cache misses overlap. Below 256 tasks (2,048 on aarch64) nothing
+changes. `Builder::spin_when_busy` lets a busy worker watch for its next burst instead of
+sleeping between bursts microseconds apart (2.70M against 2.60M pipelined req/s on two
+N2 cores, Tokio 2.69M, at more CPU), and `Builder::max_send_delay` hands the responses of
+CPU-heavy turns to the kernel sooner (p99 8.72 ms against 10.16, Tokio 8.83, at 0.5-2.7%
+fewer req/s on such handlers). Both are off by default; no default changes.
+
+### Added
+
+- **giong**: `Builder::spin_when_busy(duration)`, off by default: a worker busy-polls for up
+  to `duration` before a sleep, but only when it slept less than `duration` between its last
+  two bursts of work. Waking a sleeping worker costs the CPU that wakes it (inside a virtual machine, an
+  exit to the hypervisor); a busy worker that sleeps between bursts microseconds apart
+  watches for the next one instead, while an idle worker still sleeps at once. With 50 µs,
+  two server cores and 100 pipelined connections on a 4-vCPU Arm Neoverse-N2 runner: 2.70M
+  req/s against 2.60M without it (Tokio 2.69M), the server at 189% CPU against 140%. On an
+  Intel Xeon 6975P runner it gains 4.6% with one core and nothing with two. Raw data in
+  `bench/results/latency-options`.
+- **giong**: `Builder::max_send_delay(duration)`, off by default: with io_uring, while a
+  worker runs tasks that each take 50 µs or more of CPU, what they queued (their responses)
+  goes to the kernel once `duration` has passed since it last did, instead of at the end of
+  the worker's turn. On the same N2 runner with 250 µs, 50 connections on
+  `/compute?n=25`: p99 8.72 ms against 10.16 ms without it (Tokio 8.83); on two cores every
+  round stays under 10.3 ms, where without it p99 lands near 9 or 13 ms by round. It costs
+  0.5-2.7% of requests per second on such handlers. Raw data in
+  `bench/results/latency-options`.
+
+### Changed
+
+- **giong**: a worker with many live tasks or connections hides the cache misses of the
+  ones it handles next: the executor starts loading the table slot, waker state and future
+  of the tasks a few places ahead in its run queue, and the io_uring and epoll drivers the
+  slots of a batch's completions or events, so that the misses overlap instead of coming
+  one at a time. One worker woken in random order, on GitHub's runners: 1,000,000 tasks
+  349 -> 192 ns per wake-up and poll on x86-64 (Tokio 344) and 609 -> 336 ns on a
+  Neoverse N2 (Tokio 547);
+  128,000 tasks 222 -> 91 and 378 -> 148 (Tokio 179 and 326): Gióng was slower than Tokio
+  from about 100,000 tasks and is now faster there. An echo server with 16,000 connections
+  uses 26% (x86-64) and 12% (arm64) less user CPU per request. Workers with fewer than 256
+  tasks (2,048 on aarch64, where prefetching smaller tables cost 5 to 7%) run exactly as
+  before, with no instruction more in any `bench/instr` case. No API change
+  ([bench/results/prefetch](../bench/results/prefetch/README.md)).
+
 ## [1.6.14] - 2026-12-08
 
 Faster task spawns and chains, and a faster giong-flate decoder on x86-64. Spawning and
@@ -5967,7 +6016,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.14...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.15...HEAD
+[1.6.15]: https://github.com/giong-run/Giong/compare/v1.6.14...v1.6.15
 [1.6.14]: https://github.com/giong-run/Giong/compare/v1.6.13...v1.6.14
 [1.6.13]: https://github.com/giong-run/Giong/compare/v1.6.12...v1.6.13
 [1.6.12]: https://github.com/giong-run/Giong/compare/v1.6.11...v1.6.12

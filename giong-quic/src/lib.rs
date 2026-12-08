@@ -7,11 +7,13 @@
 //! spreads clients over the workers by their address. A connection then
 //! lives on one worker for its whole life, with no lock anywhere.
 //!
-//! The engine underneath is quinn-proto today. A native engine built for
-//! io_uring and thread-per-core (encryption in place in the receive and send
-//! buffers, whole flights in one GSO send) grows in this crate and replaces
-//! it behind this same API once it passes the QUIC interop runner. Nothing
-//! of quinn-proto appears in this API, so the swap is invisible to users.
+//! The engine underneath is quinn-proto by default. A native engine built
+//! for io_uring and thread-per-core (encryption in place in the receive and
+//! send buffers, whole flights in one GSO send) lives in this crate behind
+//! this same API: with the `unstable-native-quic` feature, setting
+//! `GIONG_QUIC_ENGINE=native` runs it instead. Nothing of quinn-proto
+//! appears in this API, so making the native engine the default is
+//! invisible to users.
 //!
 //! ```no_run
 //! # fn main() -> std::io::Result<()> {

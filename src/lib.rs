@@ -117,6 +117,7 @@ pub mod grant;
 #[cfg(target_os = "linux")]
 pub mod ipc;
 pub mod lane;
+pub mod metrics;
 pub mod net;
 pub mod observe;
 #[cfg(target_os = "linux")]

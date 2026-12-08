@@ -90,7 +90,7 @@ impl Server {
     }
 }
 
-fn find_bin() -> Option<PathBuf> {
+pub fn find_bin() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("GIONG_REDIS_BIN") {
         let bin = PathBuf::from(dir).join(exe("redis-server"));
         return bin.exists().then_some(bin);

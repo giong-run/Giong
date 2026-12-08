@@ -30,7 +30,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "giong"
-version = "1.6.14"
+version = "1.6.15"
 dependencies = [
  "libc",
  "windows-sys",
@@ -38,11 +38,11 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.14"
+version = "1.6.15"
 
 [[package]]
 name = "giong-http"
-version = "1.6.14"
+version = "1.6.15"
 dependencies = [
  "giong",
  "libc",
@@ -51,14 +51,14 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
-version = "1.6.14"
+version = "1.6.15"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "giong-web"
-version = "1.6.14"
+version = "1.6.15"
 dependencies = [
  "giong",
  "giong-flate",
