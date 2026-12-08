@@ -48,6 +48,10 @@
 //!   usable.
 //! * **Errors that say what to do**, with the server's error code
 //!   (`WRONGTYPE`, `NOSCRIPT`...) in [`Error::server_code`].
+//! * **Redis Sentinel**, with the `sentinel` feature (off by default):
+//!   `Config::sentinels` (or a `redis+sentinel://` URL) has every
+//!   connection ask the sentinels where the primary is, and a [`Pool`]
+//!   leaves the old primary as soon as a failover is announced.
 //! * **Redis Cluster**, with the `cluster` feature (off by default):
 //!   `Cluster` sends each command to the primary that serves its keys, a
 //!   pipeline to every node it spans at once, and follows resharding and
@@ -55,9 +59,9 @@
 //!
 //! ## What it does not do (yet)
 //!
-//! Sentinel, reading from a cluster's replicas, client-side caching
-//! (`CLIENT TRACKING` can be turned on with [`Client::query`], but a client
-//! passes over the invalidations it brings), sharded Pub/Sub
+//! Reading from replicas (of a cluster, or through Sentinel), client-side
+//! caching (`CLIENT TRACKING` can be turned on with [`Client::query`], but
+//! a client passes over the invalidations it brings), sharded Pub/Sub
 //! (`SSUBSCRIBE`), RESP2-only servers (Redis 5 and older), and streaming a
 //! large reply in pieces.
 
@@ -82,6 +86,8 @@ mod pool;
 mod pubsub;
 mod resp;
 mod secret;
+#[cfg(feature = "sentinel")]
+mod sentinel;
 mod value;
 
 pub use client::{Client, Watch};

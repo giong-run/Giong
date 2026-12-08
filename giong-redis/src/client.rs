@@ -213,7 +213,10 @@ impl Client {
             stream,
             buf,
             server,
+            at,
         } = startup;
+        // With sentinels, the primary they named, for messages.
+        let config = at.unwrap_or(config);
         let conn = Rc::new(Conn {
             stream,
             head_since: Cell::new(None),

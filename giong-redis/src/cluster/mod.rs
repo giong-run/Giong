@@ -304,6 +304,14 @@ impl Cluster {
             ));
         };
         for seed in seeds {
+            #[cfg(feature = "sentinel")]
+            if seed.sentinel.is_some() {
+                return Err(Error::config(format!(
+                    "a Redis Cluster fails over by itself, without sentinels, but the seed {} \
+                     names sentinels; give the host and port of one of its nodes instead",
+                    seed.target()
+                )));
+            }
             if matches!(seed.host, Host::Unix(_)) {
                 return Err(Error::config(format!(
                     "a Redis Cluster is reached over TCP, but the seed {} is a Unix socket; give \

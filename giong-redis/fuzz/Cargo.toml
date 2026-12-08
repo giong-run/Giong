@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-giong-redis = { path = "..", features = ["cluster"] }
+giong-redis = { path = "..", features = ["cluster", "sentinel"] }
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]

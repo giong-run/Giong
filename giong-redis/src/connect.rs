@@ -134,6 +134,9 @@ pub(crate) struct Startup {
     pub stream: Stream,
     pub buf: ReadBuf,
     pub server: Server,
+    /// Where the connection went when that is not the configuration's own
+    /// host: the primary that the sentinels named.
+    pub at: Option<Config>,
 }
 
 /// What `HELLO` told about the server.
@@ -147,7 +150,11 @@ pub(crate) struct Server {
     pub mode: String,
 }
 
-fn connect_error(config: &Config, message: impl std::fmt::Display, e: io::Error) -> Error {
+pub(crate) fn connect_error(
+    config: &Config,
+    message: impl std::fmt::Display,
+    e: io::Error,
+) -> Error {
     Error::io(
         ErrorKind::Connect,
         format!("cannot connect to {}: {message}", config.target()),
@@ -171,8 +178,13 @@ fn tune(tcp: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens a connection and logs in, within the connect timeout.
+/// Opens a connection and logs in, within the connect timeout. With
+/// sentinels, to the primary they name.
 pub(crate) async fn connect(config: &Config) -> Result<Startup, Error> {
+    #[cfg(feature = "sentinel")]
+    if let Some(sentinels) = &config.sentinel {
+        return crate::sentinel::connect(config, sentinels).await;
+    }
     match giong::time::timeout(config.connect_timeout, open(config)).await {
         Ok(result) => result,
         Err(_) => Err(Error::new(
@@ -187,8 +199,14 @@ pub(crate) async fn connect(config: &Config) -> Result<Startup, Error> {
     }
 }
 
-async fn open(config: &Config) -> Result<Startup, Error> {
-    let stream = match &config.host {
+pub(crate) async fn open(config: &Config) -> Result<Startup, Error> {
+    let stream = open_stream(config).await?;
+    handshake(config, stream).await
+}
+
+/// The socket, and TLS over it, without logging in.
+pub(crate) async fn open_stream(config: &Config) -> Result<Stream, Error> {
+    Ok(match &config.host {
         Host::Unix(path) => {
             let stream = UnixStream::connect(path).await.map_err(|e| {
                 connect_error(
@@ -220,15 +238,14 @@ async fn open(config: &Config) -> Result<Startup, Error> {
                 }
             }
         }
-    };
-    handshake(config, stream).await
+    })
 }
 
 /// The bytes of `HELLO 3` (with the credentials and the client name) and
 /// `SELECT`. The password is in them: each buffer it goes through is sized
 /// so that it never moves (which would leave a copy behind), the command's
 /// own is wiped here, and the caller wipes the one returned once written.
-fn hello(config: &Config, password: Option<&str>) -> Result<Vec<u8>, Error> {
+pub(crate) fn hello(config: &Config, password: Option<&str>) -> Result<Vec<u8>, Error> {
     // Checked before the password is in a buffer that would then need wiping.
     if let Some(name) = &config.client_name {
         if name.is_empty() || name.bytes().any(|b| b <= b' ' || b > b'~') {
@@ -368,11 +385,16 @@ async fn handshake(config: &Config, stream: Stream) -> Result<Startup, Error> {
         stream,
         buf,
         server,
+        at: None,
     })
 }
 
 /// Reads one reply during the handshake.
-async fn read(config: &Config, stream: &Stream, buf: &mut ReadBuf) -> Result<Value, Error> {
+pub(crate) async fn read(
+    config: &Config,
+    stream: &Stream,
+    buf: &mut ReadBuf,
+) -> Result<Value, Error> {
     loop {
         match buf.next(SETUP_LIMIT)? {
             Next::Ready(n) => {
@@ -410,7 +432,7 @@ async fn read(config: &Config, stream: &Stream, buf: &mut ReadBuf) -> Result<Val
 }
 
 /// Turns the server's refusal of `HELLO` into an error that says what to do.
-fn hello_error(config: &Config, e: ServerError) -> Error {
+pub(crate) fn hello_error(config: &Config, e: ServerError) -> Error {
     let target = config.target();
     match e.code() {
         "WRONGPASS" => Error::with_server(
@@ -452,7 +474,7 @@ fn hello_error(config: &Config, e: ServerError) -> Error {
     }
 }
 
-fn server_info(fields: Vec<(Value, Value)>) -> Server {
+pub(crate) fn server_info(fields: Vec<(Value, Value)>) -> Server {
     let mut server = Server::default();
     for (k, v) in fields {
         let text = || v.as_str().unwrap_or_default().to_owned();

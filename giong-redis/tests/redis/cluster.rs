@@ -3,13 +3,13 @@
 //! from the same `redis-server` as the other tests and killed at its end.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use giong_redis::{cmd, Client, Cluster, Config, ErrorKind, Pipeline, Value};
 
 use crate::key;
+use crate::nodes::{free_port as node_port, kill, spawn, wait_until};
 
 /// One `redis-server` of a test cluster.
 struct Node {
@@ -35,72 +35,27 @@ impl Drop for TestCluster {
     }
 }
 
-fn kill(pid: i32) {
-    if pid > 0 {
-        // SAFETY: plain system calls on a child process the test started.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-        }
-    }
-}
-
-/// A port for a node: below the ephemeral range, with its cluster bus port
-/// (`port + 10000`) free too.
-fn node_port(taken: &[u16]) -> u16 {
-    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|r| r.split_whitespace().next()?.parse::<u16>().ok())
-        .unwrap_or(32768);
-    let to = low.saturating_sub(10_000).max(11_000);
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos()
-        ^ std::process::id().wrapping_mul(2_654_435_761);
-    loop {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let port = 10_000 + (seed % u32::from(to - 10_000)) as u16;
-        let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
-        if !taken.contains(&port) && free(port) && free(port + 10_000) {
-            return port;
-        }
-    }
-}
-
 fn launch(bin: &std::path::Path, dir: &std::path::Path, port: u16) -> i32 {
-    let log = std::fs::File::create(dir.join(format!("{port}.log"))).unwrap();
-    let mut cmd = Command::new(bin);
-    cmd.args(["--port", &port.to_string()])
-        .args(["--bind", "127.0.0.1"])
-        .args(["--cluster-enabled", "yes"])
-        .arg("--cluster-config-file")
-        .arg(dir.join(format!("nodes-{port}.conf")))
-        .args(["--cluster-node-timeout", "2000"])
-        .arg("--dir")
-        .arg(dir)
-        .args(["--save", ""])
-        .args(["--appendonly", "no"])
-        .stdout(Stdio::from(log.try_clone().unwrap()))
-        .stderr(Stdio::from(log));
-    let (tx, rx) = std::sync::mpsc::channel();
-    // The node dies with the thread that started it, which waits for it.
-    std::thread::spawn(move || {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: prctl is async-signal-safe and touches only this process.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().expect("start redis-server");
-        tx.send(child.id()).unwrap();
-        let _ = child.wait();
-    });
-    rx.recv().unwrap() as i32
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    for a in ["--port", &port.to_string(), "--bind", "127.0.0.1"] {
+        args.push(a.into());
+    }
+    args.extend(["--cluster-enabled".into(), "yes".into()]);
+    args.push("--cluster-config-file".into());
+    args.push(dir.join(format!("nodes-{port}.conf")).into());
+    for a in [
+        "--cluster-node-timeout",
+        "2000",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+    ] {
+        args.push(a.into());
+    }
+    args.push("--dir".into());
+    args.push(dir.into());
+    spawn(bin, &dir.join(format!("{port}.log")), &args)
 }
 
 fn config(port: u16) -> Config {
@@ -118,19 +73,6 @@ async fn connect(port: u16) -> Client {
             }
             Err(e) => panic!("node {port} did not start: {e}"),
         }
-    }
-}
-
-/// Polls `check` until it holds, for at most 30 s.
-async fn wait_until<F, Fut>(what: &str, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !check().await {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        giong::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -273,11 +215,7 @@ where
     F: FnOnce(Rc<TestCluster>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    if crate::server::find_bin().is_none() {
-        if std::env::var_os("GIONG_REDIS_REQUIRED").is_some_and(|v| v == "1") {
-            panic!("GIONG_REDIS_REQUIRED=1 but redis-server was not found");
-        }
-        eprintln!("skipping: redis-server not found");
+    if !crate::nodes::have_redis() {
         return;
     }
     giong::block_on(async move {

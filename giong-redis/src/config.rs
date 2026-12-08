@@ -115,6 +115,12 @@ pub struct Config {
     pub(crate) connect_timeout: Duration,
     pub(crate) response_timeout: Duration,
     pub(crate) max_reply_size: usize,
+    /// The sentinels to ask where the primary is, instead of `host`.
+    #[cfg(feature = "sentinel")]
+    pub(crate) sentinel: Option<Arc<crate::sentinel::Sentinels>>,
+    /// The password the sentinels ask for, if any.
+    #[cfg(feature = "sentinel")]
+    pub(crate) sentinel_password: Option<Password>,
 }
 
 impl Default for Config {
@@ -134,6 +140,10 @@ impl Config {
     /// The server and database, without user or password, for diagnostics:
     /// `cache.internal:6379/0`.
     pub(crate) fn describe(&self) -> String {
+        #[cfg(feature = "sentinel")]
+        if let Some(s) = &self.sentinel {
+            return format!("{}/{}", s.describe(), self.database);
+        }
         let server = match &self.host {
             Host::Tcp(host) if host.contains(':') => format!("[{host}]:{}", self.port),
             Host::Tcp(host) => format!("{host}:{}", self.port),
@@ -159,6 +169,10 @@ impl Config {
             connect_timeout: Duration::from_secs(10),
             response_timeout: Duration::from_secs(30),
             max_reply_size: 64 << 20,
+            #[cfg(feature = "sentinel")]
+            sentinel: None,
+            #[cfg(feature = "sentinel")]
+            sentinel_password: None,
         }
     }
 
@@ -271,6 +285,98 @@ impl Config {
         self
     }
 
+    /// Finds the server through Redis Sentinel: every connection opened
+    /// with this configuration (by [`Client::connect`](crate::Client::connect),
+    /// a [`Pool`](crate::Pool) or [`PubSub::connect`](crate::PubSub::connect))
+    /// first asks the sentinels where the primary named `master` is, then
+    /// connects to it and checks that it is a primary (`ROLE`). So after a
+    /// failover each new connection goes to the new primary, and a
+    /// [`Pool`](crate::Pool) leaves its connections to the old one as soon
+    /// as a sentinel announces the failover. A [`Client`](crate::Client)
+    /// stays connected to the server it opened: after a failover its
+    /// commands fail (the old primary closes its clients, or answers
+    /// `READONLY`), and a new one reaches the new primary.
+    ///
+    /// Each sentinel is `host:port`, `host` (port 26379) or `[ipv6]:port`,
+    /// asked in turn, starting with the one that answered last. The host
+    /// and port set otherwise are not used; the user, password, database,
+    /// TLS and limits are the primary's. The sentinels are reached with the
+    /// same TLS (checked against each sentinel's host name) and logged in
+    /// to with [`sentinel_password`](Self::sentinel_password) only.
+    ///
+    /// The whole search, the primary's handshake included, takes at most
+    /// [`connect_timeout`](Self::connect_timeout); a sentinel that does not
+    /// answer is given its share of it before the next is asked. While a
+    /// failover is under way (the address given is not a primary yet, or
+    /// does not answer), the search is tried again until the timeout.
+    /// Connecting fails with [`ErrorKind::Connect`](crate::ErrorKind) when
+    /// no primary is found, saying what each sentinel answered, and with
+    /// [`ErrorKind::Config`](crate::ErrorKind) when a sentinel's address
+    /// cannot be read.
+    ///
+    /// ```
+    /// use giong_redis::Config;
+    ///
+    /// let config = Config::from_url("rediss://app:secret@cache")?
+    ///     .sentinels("mymaster", &["10.0.0.1:26379", "10.0.0.2:26379", "10.0.0.3"]);
+    /// // The same, as a URL:
+    /// let same = Config::from_url(
+    ///     "rediss+sentinel://app:secret@10.0.0.1:26379,10.0.0.2:26379,10.0.0.3/mymaster",
+    /// )?;
+    /// # Ok::<_, giong_redis::Error>(())
+    /// ```
+    #[cfg(feature = "sentinel")]
+    pub fn sentinels(mut self, master: &str, sentinels: &[&str]) -> Self {
+        self.sentinel = Some(Arc::new(crate::sentinel::Sentinels::new(
+            master,
+            sentinels.iter().map(|s| (*s).to_owned()).collect(),
+        )));
+        self
+    }
+
+    /// The password the sentinels ask for (their `requirepass`), sent as
+    /// the `default` user's. Without one, the sentinels are asked without
+    /// logging in: the primary's password is never sent to them.
+    ///
+    /// As with the primary's, it is not sent in clear text to another
+    /// machine unless [`Tls::Disable`] says the network is trusted, and it
+    /// is wiped from memory when dropped.
+    #[cfg(feature = "sentinel")]
+    pub fn sentinel_password(mut self, password: &str) -> Self {
+        self.sentinel_password = Some(Password(Wiped::new(password.to_owned())));
+        self
+    }
+
+    /// The settings for one sentinel: its host and port, its password and
+    /// no user or database; TLS and limits as for the primary.
+    #[cfg(feature = "sentinel")]
+    pub(crate) fn for_sentinel(&self, host: &str, port: u16) -> Config {
+        let mut c = self.clone();
+        c.host = Host::Tcp(host.to_owned());
+        c.port = port;
+        c.user = None;
+        c.password = self.sentinel_password.clone();
+        #[cfg(feature = "unstable-grants")]
+        {
+            c.password_secret = None;
+        }
+        c.database = 0;
+        c.sentinel = None;
+        c.sentinel_password = None;
+        c
+    }
+
+    /// The settings for the primary a sentinel named.
+    #[cfg(feature = "sentinel")]
+    pub(crate) fn for_primary(&self, host: &str, port: u16) -> Config {
+        let mut c = self.clone();
+        c.host = Host::Tcp(host.to_owned());
+        c.port = port;
+        c.sentinel = None;
+        c.sentinel_password = None;
+        c
+    }
+
     /// Reads a connection URL:
     ///
     /// ```text
@@ -278,6 +384,8 @@ impl Config {
     /// rediss://...                       (the same, over TLS)
     /// redis+unix:///path/to/redis.sock[?db=N&...]
     /// unix:///path/to/redis.sock[?db=N&...]
+    /// redis+sentinel://[[user]:password@]host[:port][,host[:port]...]/master[/database][?...]
+    /// rediss+sentinel://...              (the same, over TLS)
     /// ```
     ///
     /// User and password are percent-decoded; `redis://:secret@host` gives
@@ -290,6 +398,12 @@ impl Config {
     /// `tls=disable` (no TLS on purpose, which lets a `redis://` URL send its
     /// password to another machine in clear text); any other is an error
     /// rather than being ignored.
+    ///
+    /// A `redis+sentinel://` URL (with the `sentinel` feature) lists the
+    /// sentinels, port 26379 unless given, and names the master they watch
+    /// in its path; it is the same as [`sentinels`](Self::sentinels). The
+    /// user and password are the primary's; the sentinels' own goes in the
+    /// `sentinel-password` parameter.
     pub fn from_url(url: &str) -> Result<Self, Error> {
         parse_url(url)
     }
@@ -306,6 +420,10 @@ impl Config {
 
     /// Where the server is, for messages.
     pub(crate) fn target(&self) -> String {
+        #[cfg(feature = "sentinel")]
+        if let Some(s) = &self.sentinel {
+            return s.describe();
+        }
         match &self.host {
             Host::Tcp(h) if h.contains(':') => format!("[{h}]:{}", self.port),
             Host::Tcp(h) => format!("{h}:{}", self.port),
@@ -373,8 +491,8 @@ impl Config {
 
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Config")
-            .field("host", &self.host)
+        let mut d = f.debug_struct("Config");
+        d.field("host", &self.host)
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "<hidden>"))
@@ -383,8 +501,13 @@ impl fmt::Debug for Config {
             .field("tls", &self.tls)
             .field("connect_timeout", &self.connect_timeout)
             .field("response_timeout", &self.response_timeout)
-            .field("max_reply_size", &self.max_reply_size)
-            .finish()
+            .field("max_reply_size", &self.max_reply_size);
+        #[cfg(feature = "sentinel")]
+        d.field("sentinels", &self.sentinel).field(
+            "sentinel_password",
+            &self.sentinel_password.as_ref().map(|_| "<hidden>"),
+        );
+        d.finish()
     }
 }
 
@@ -451,7 +574,11 @@ fn parse_url(url: &str) -> Result<Config, Error> {
             return e;
         };
         let cut = rest.find(['/', '?']);
-        if matches!(scheme, "redis" | "rediss") && cut.is_some_and(|i| rest[i..].contains('@')) {
+        if matches!(
+            scheme,
+            "redis" | "rediss" | "redis+sentinel" | "rediss+sentinel"
+        ) && cut.is_some_and(|i| rest[i..].contains('@'))
+        {
             Error::config(
                 "the URL could not be read, and it has an @ after a / or ?: if the password (or \
                  the user name) holds one of them, percent-encode it (/ as %2F, ? as %3F, @ as \
@@ -461,6 +588,42 @@ fn parse_url(url: &str) -> Result<Config, Error> {
             e
         }
     })
+}
+
+/// `host[:port]` or `[ipv6][:port]`, the host lowercased and the port
+/// `default` when not given.
+fn host_port(hostport: &str, default: u16) -> Result<(String, u16), Error> {
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (host, after) = v6
+            .split_once(']')
+            .ok_or_else(|| Error::config("an IPv6 address in the URL is missing its closing ]"))?;
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or_else(|| {
+                Error::config("after an IPv6 address in brackets comes :port or nothing")
+            })?),
+        };
+        (host, port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(Error::config(
+            "the URL has no host; for a Unix socket write redis+unix:///path/to/redis.sock",
+        ));
+    }
+    let port = match port {
+        None => default,
+        Some(p) => p.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
+            Error::config(format!(
+                "the port {p:?} in the URL is not a number from 1 to 65535"
+            ))
+        })?,
+    };
+    Ok((host.to_ascii_lowercase(), port))
 }
 
 fn parse(url: &str) -> Result<Config, Error> {
@@ -477,8 +640,15 @@ fn parse(url: &str) -> Result<Config, Error> {
     let mut config = Config::new();
     let mut tls = false;
     match scheme {
-        "redis" | "rediss" => {
-            tls = scheme == "rediss";
+        "redis" | "rediss" | "redis+sentinel" | "rediss+sentinel" => {
+            tls = scheme.starts_with("rediss");
+            let sentinel = scheme.ends_with("+sentinel");
+            if sentinel && cfg!(not(feature = "sentinel")) {
+                return Err(Error::config(format!(
+                    "a {scheme}:// URL needs giong-redis's `sentinel` feature: add \
+                     features = [\"sentinel\"] to its line in Cargo.toml"
+                )));
+            }
             let (authority, path) = match rest.split_once('/') {
                 Some((a, p)) => (a, p),
                 None => (rest, ""),
@@ -506,43 +676,53 @@ fn parse(url: &str) -> Result<Config, Error> {
                 }
                 None => authority,
             };
-            let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-                let (host, after) = v6.split_once(']').ok_or_else(|| {
-                    Error::config("an IPv6 address in the URL is missing its closing ]")
-                })?;
-                let port = match after {
-                    "" => None,
-                    p => Some(p.strip_prefix(':').ok_or_else(|| {
-                        Error::config("after an IPv6 address in brackets comes :port or nothing")
-                    })?),
-                };
-                (host, port)
-            } else {
-                match hostport.rsplit_once(':') {
-                    Some((h, p)) => (h, Some(p)),
-                    None => (hostport, None),
+            if sentinel {
+                #[cfg(feature = "sentinel")]
+                {
+                    let mut sentinels = Vec::new();
+                    for one in hostport.split(',') {
+                        let (host, port) = host_port(one, 26379)?;
+                        sentinels.push(if host.contains(':') {
+                            format!("[{host}]:{port}")
+                        } else {
+                            format!("{host}:{port}")
+                        });
+                    }
+                    let path = path.trim_end_matches('/');
+                    let (master, database) = match path.split_once('/') {
+                        Some((m, d)) => (m, Some(d)),
+                        None => (path, None),
+                    };
+                    if master.is_empty() {
+                        return Err(Error::config(
+                            "the path of a redis+sentinel:// URL is the name of the master the \
+                             sentinels watch, as in redis+sentinel://s1:26379,s2:26379/mymaster",
+                        ));
+                    }
+                    let master = percent_decode(master, "master name")?;
+                    let sentinels: Vec<&str> = sentinels.iter().map(String::as_str).collect();
+                    config = config.sentinels(&master, &sentinels);
+                    if let Some(d) = database {
+                        config.database = d.parse().map_err(|_| {
+                            Error::config(format!(
+                                "after the master's name, the path of a redis+sentinel:// URL \
+                                 is the database number, not {d:?}"
+                            ))
+                        })?;
+                    }
                 }
-            };
-            if host.is_empty() {
-                return Err(Error::config(
-                    "the URL has no host; for a Unix socket write redis+unix:///path/to/redis.sock",
-                ));
-            }
-            config.host = Host::Tcp(host.to_ascii_lowercase());
-            if let Some(p) = port {
-                config.port = p.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
-                    Error::config(format!(
-                        "the port {p:?} in the URL is not a number from 1 to 65535"
-                    ))
-                })?;
-            }
-            let path = path.trim_end_matches('/');
-            if !path.is_empty() {
-                config.database = path.parse().map_err(|_| {
-                    Error::config(format!(
-                        "the path of the URL is the database number, not {path:?}"
-                    ))
-                })?;
+            } else {
+                let (host, port) = host_port(hostport, config.port)?;
+                config.host = Host::Tcp(host);
+                config.port = port;
+                let path = path.trim_end_matches('/');
+                if !path.is_empty() {
+                    config.database = path.parse().map_err(|_| {
+                        Error::config(format!(
+                            "the path of the URL is the database number, not {path:?}"
+                        ))
+                    })?;
+                }
             }
         }
         "redis+unix" | "unix" => {
@@ -563,8 +743,8 @@ fn parse(url: &str) -> Result<Config, Error> {
         }
         other => {
             return Err(Error::config(format!(
-                "the URL scheme {other}:// is not one giong-redis knows; use redis://, rediss:// \
-                 or redis+unix://"
+                "the URL scheme {other}:// is not one giong-redis knows; use redis://, rediss://, \
+                 redis+unix:// or redis+sentinel://"
             )))
         }
     }
@@ -583,6 +763,16 @@ fn parse(url: &str) -> Result<Config, Error> {
             "connect-timeout" => config.connect_timeout = seconds(&value, name)?,
             "response-timeout" => config.response_timeout = seconds(&value, name)?,
             "cacert" => cacert = Some(value),
+            #[cfg(feature = "sentinel")]
+            "sentinel-password" if config.sentinel.is_some() => {
+                config.sentinel_password = Some(Password(Wiped::new(value)))
+            }
+            "sentinel-password" => {
+                return Err(Error::config(
+                    "sentinel-password is for a redis+sentinel:// URL (and giong-redis's \
+                     `sentinel` feature)",
+                ))
+            }
             "tls" if value == "disable" => disable = true,
             "tls" => {
                 return Err(Error::config(format!(
@@ -593,7 +783,7 @@ fn parse(url: &str) -> Result<Config, Error> {
             other => {
                 return Err(Error::config(format!(
                     "the URL parameter {other:?} is not one giong-redis knows (db, client-name, \
-                     connect-timeout, response-timeout, cacert, tls)"
+                     connect-timeout, response-timeout, cacert, tls, sentinel-password)"
                 )))
             }
         }

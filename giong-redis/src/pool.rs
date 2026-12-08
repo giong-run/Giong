@@ -71,6 +71,16 @@ const STALLED: Duration = Duration::from_millis(5);
 /// continuously. So is a connection whose server answers `READONLY`: it
 /// became a replica, as the old primary does after a failover, and a new
 /// connection (with the name resolved again) reaches the new primary.
+///
+/// **With sentinels** ([`Config::sentinels`], the `sentinel` feature), each
+/// new connection goes to the primary the sentinels name, and the pool
+/// also listens to one sentinel at a time for failovers (`+switch-master`):
+/// when one is announced, the connections to the old primary take no new
+/// command and close once the commands already on them are answered, so
+/// the next command goes to the new primary. Without this, the old
+/// primary, if still up, would take writes until the sentinels turn it
+/// into a replica (about 10 s in the tests), and those writes would be
+/// lost.
 #[derive(Clone)]
 pub struct Pool {
     inner: Rc<Inner>,
@@ -91,12 +101,16 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         // The task that closes idle connections ends with the pool.
-        let reaper = {
+        let (reaper, watcher) = {
             let mut st = self.state.borrow_mut();
             st.stopped = true;
-            st.reaper_waker.take()
+            #[cfg(feature = "sentinel")]
+            let watcher = st.watcher_waker.take();
+            #[cfg(not(feature = "sentinel"))]
+            let watcher: Option<Waker> = None;
+            (st.reaper_waker.take(), watcher)
         };
-        if let Some(w) = reaper {
+        for w in reaper.into_iter().chain(watcher) {
             w.wake();
         }
     }
@@ -184,6 +198,14 @@ struct State {
     /// The task that closes idle and old connections is running.
     reaper: bool,
     reaper_waker: Option<Waker>,
+    /// Counts the failovers seen (with sentinels): connections opened
+    /// before the last one go to the old primary, and are left behind.
+    generation: u64,
+    /// The task that watches the sentinels for failovers is running.
+    #[cfg(feature = "sentinel")]
+    watcher: bool,
+    #[cfg(feature = "sentinel")]
+    watcher_waker: Option<Waker>,
     /// The pool was dropped.
     stopped: bool,
 }
@@ -201,8 +223,11 @@ struct Member {
     used: Instant,
     /// When it is to be closed, however busy it is.
     expires: Instant,
-    /// Past its lifetime: takes no new shared command, and closes once free.
+    /// Past its lifetime, or opened before a failover: takes no new shared
+    /// command, and closes once free.
     retiring: bool,
+    /// The pool's `generation` when it was opened.
+    generation: u64,
 }
 
 impl Member {
@@ -339,9 +364,24 @@ impl State {
         returned
     }
 
+    /// A failover: the open connections go to the old primary. They take no
+    /// new command, and close once the commands on them are answered; those
+    /// taken close when they come back.
+    #[cfg(feature = "sentinel")]
+    fn failed_over(&mut self) {
+        self.generation += 1;
+        for m in self.shared.iter_mut().chain(&mut self.draining) {
+            m.retiring = true;
+        }
+    }
+
     /// Hands a connection no command is using to the task taking it.
-    fn take_idle(&mut self) -> Option<(Client, Instant)> {
-        let idle = |v: &Vec<Member>| v.iter().position(|m| Rc::strong_count(&m.client) == 1);
+    fn take_idle(&mut self) -> Option<(Client, Instant, u64)> {
+        let current = self.generation;
+        let idle = |v: &Vec<Member>| {
+            v.iter()
+                .position(|m| Rc::strong_count(&m.client) == 1 && m.generation == current)
+        };
         let m = if let Some(i) = idle(&self.draining) {
             self.draining.swap_remove(i)
         } else {
@@ -350,7 +390,7 @@ impl State {
         };
         self.taken += 1;
         match Rc::try_unwrap(m.client) {
-            Ok(client) => Some((client, m.expires)),
+            Ok(client) => Some((client, m.expires, m.generation)),
             Err(_) => unreachable!("checked: nobody else holds it"),
         }
     }
@@ -563,16 +603,17 @@ impl Pool {
             })
             .await?;
         drop(ticket);
-        let (client, expires) = match client {
+        let (client, expires, generation) = match client {
             Ok(c) => c,
-            Err(new) => {
+            Err((new, generation)) => {
                 self.inner.state.borrow_mut().taken += 1;
-                (new, self.expiry())
+                (new, self.expiry(), generation)
             }
         };
         Ok(PooledClient {
             client: Some(client),
             expires,
+            generation,
             pool: self.clone(),
         })
     }
@@ -610,6 +651,36 @@ impl Pool {
         let period = (self.inner.idle_timeout.min(self.inner.max_lifetime) / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(30));
         giong::spawn(reap(state, idle_timeout, period));
+    }
+
+    /// Starts the task that watches the sentinels for failovers, once.
+    #[cfg(feature = "sentinel")]
+    fn start_watcher(&self, st: &mut State) {
+        if st.watcher || self.inner.config.sentinel.is_none() {
+            return;
+        }
+        st.watcher = true;
+        let state = Rc::downgrade(&self.inner.state);
+        let same = state.clone();
+        // Ends with the pool, which wakes it when dropped.
+        let alive = move |waker: &Waker| {
+            let Some(state) = state.upgrade() else {
+                return false;
+            };
+            let mut st = state.borrow_mut();
+            st.watcher_waker = Some(waker.clone());
+            !st.stopped
+        };
+        let failed_over = move || {
+            if let Some(state) = same.upgrade() {
+                state.borrow_mut().failed_over();
+            }
+        };
+        giong::spawn(crate::sentinel::watch(
+            self.inner.config.clone(),
+            alive,
+            failed_over,
+        ));
     }
 
     /// The least busy shared connection, or a new one if every open one is
@@ -673,14 +744,19 @@ impl Pool {
             .await?;
         let client = match client {
             Ok(c) => c,
-            Err(new) => {
+            Err((new, generation)) => {
                 let c = Rc::new(new);
-                self.inner.state.borrow_mut().shared.push(Member {
+                let mut st = self.inner.state.borrow_mut();
+                // Opened to the primary of before a failover seen meanwhile:
+                // used for this command, then left behind.
+                let retiring = generation != st.generation;
+                st.shared.push(Member {
                     client: c.clone(),
                     lent: false,
                     used: Instant::now(),
                     expires: self.expiry(),
-                    retiring: false,
+                    retiring,
+                    generation,
                 });
                 c
             }
@@ -704,7 +780,7 @@ impl Pool {
     async fn acquire<T>(
         &self,
         mut decide: impl FnMut(&mut State, usize) -> Decision<T>,
-    ) -> Result<Result<T, Client>, Error> {
+    ) -> Result<Result<T, (Client, u64)>, Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Pool, "redis");
         // A timeout too long for the clock (`Duration::MAX`) means none.
         let deadline = Instant::now().checked_add(self.inner.wait_timeout);
@@ -745,6 +821,7 @@ impl Pool {
                 Decision::Ready(c) => return Ok(Ok(c)),
                 Decision::Connect => {
                     let _connecting = Connecting(self);
+                    let generation = self.inner.state.borrow().generation;
                     let result = Client::connect(&self.inner.config).await;
                     let mut st = self.inner.state.borrow_mut();
                     return match result {
@@ -754,7 +831,9 @@ impl Pool {
                             st.failures_in_row = 0;
                             st.retry_at = None;
                             self.start_reaper(&mut st);
-                            Ok(Err(client))
+                            #[cfg(feature = "sentinel")]
+                            self.start_watcher(&mut st);
+                            Ok(Err((client, generation)))
                         }
                         Err(e) => {
                             st.connect_errors += 1;
@@ -894,6 +973,9 @@ pub struct PooledClient {
     client: Option<Client>,
     /// When the connection is to be closed rather than go back.
     expires: Instant,
+    /// The pool's `generation` when the connection was opened: from before
+    /// a failover, it is closed rather than go back.
+    generation: u64,
     pool: Pool,
 }
 
@@ -925,13 +1007,14 @@ impl Drop for PooledClient {
                     // Past its lifetime: closed (dropped) instead of going
                     // back.
                     st.recycled += 1;
-                } else {
+                } else if self.generation == st.generation {
                     st.shared.push(Member {
                         client: Rc::new(client),
                         lent: false,
                         used: now,
                         expires: self.expires,
                         retiring: false,
+                        generation: self.generation,
                     });
                 }
             }

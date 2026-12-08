@@ -7,8 +7,12 @@ mod cluster;
 mod connect;
 #[cfg(feature = "unstable-grants")]
 mod grants;
+#[cfg(all(any(feature = "cluster", feature = "sentinel"), target_os = "linux"))]
+mod nodes;
 mod pool;
 mod pubsub;
+#[cfg(all(feature = "sentinel", target_os = "linux"))]
+mod sentinel;
 mod server;
 
 /// Runs `f` on a giong runtime, or skips the test when there is no server.
