@@ -594,3 +594,106 @@ fn a_task_left_for_the_turn_end_can_be_aborted_or_dropped() {
     assert!(dropped.get());
     assert!(parked.get(), "dropped when the runtime ends");
 }
+
+/// Many live tasks, woken in a shuffled order (as their I/O completes): a
+/// worker with this many tasks prefetches the ones it polls next, which
+/// must not change what runs or in which order. Some tasks end, some are
+/// aborted, and new ones take their slots while wake-ups for them wait in
+/// the queue.
+#[test]
+fn many_tasks_woken_in_any_order_run_in_the_order_of_their_wake_ups() {
+    wake_many_tasks_in_a_shuffled_order(giong::Builder::new());
+}
+
+/// The same with [`giong::Builder::max_send_delay`], whose turns watch for
+/// long polls in a copy of the batch loop of their own.
+#[test]
+fn many_tasks_woken_in_any_order_keep_their_order_with_max_send_delay() {
+    wake_many_tasks_in_a_shuffled_order(
+        giong::Builder::new().max_send_delay(std::time::Duration::from_millis(1)),
+    );
+}
+
+fn wake_many_tasks_in_a_shuffled_order(builder: giong::Builder) {
+    const TASKS: usize = 3_000;
+    let polls = builder.block_on(async {
+        let wakers: Rc<RefCell<Vec<Option<std::task::Waker>>>> =
+            Rc::new(RefCell::new(vec![None; TASKS]));
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let round = Rc::new(Cell::new(0u32));
+        let mut handles = Vec::new();
+        for id in 0..TASKS {
+            let (wakers, order, round) = (wakers.clone(), order.clone(), round.clone());
+            handles.push(giong::spawn(async move {
+                for r in 1..=3u32 {
+                    std::future::poll_fn(|cx| {
+                        if round.get() >= r {
+                            return std::task::Poll::Ready(());
+                        }
+                        wakers.borrow_mut()[id] = Some(cx.waker().clone());
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                    order.borrow_mut().push(id);
+                }
+            }));
+        }
+        while wakers.borrow().iter().any(Option::is_none) {
+            giong::yield_now().await;
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut expected = Vec::new();
+        for r in 1..=3u32 {
+            let mut ids: Vec<usize> = (0..TASKS).collect();
+            for i in (1..TASKS).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ids.swap(i, (seed % (i as u64 + 1)) as usize);
+            }
+            // Abort every 97th task before it runs, while its wake-up
+            // waits in the queue.
+            round.set(r);
+            for &id in &ids {
+                if let Some(w) = wakers.borrow_mut()[id].take() {
+                    w.wake();
+                }
+            }
+            for &id in &ids {
+                if id % 97 == 0 && r == 2 {
+                    handles[id].abort();
+                } else if r < 2 || id % 97 != 0 {
+                    expected.push(id);
+                }
+            }
+            // Tasks spawned now take the aborted ones' slots once those go.
+            let extra: Vec<_> = (0..50).map(|_| giong::spawn(async {})).collect();
+            order.borrow_mut().clear();
+            let want = expected.len();
+            while order.borrow().len() < want {
+                giong::yield_now().await;
+            }
+            assert_eq!(*order.borrow(), expected, "round {r}");
+            expected.clear();
+            for h in extra {
+                h.await.unwrap();
+            }
+            while wakers
+                .borrow()
+                .iter()
+                .enumerate()
+                .any(|(id, w)| w.is_none() && r < 3 && (r < 2 || id % 97 != 0))
+            {
+                giong::yield_now().await;
+            }
+        }
+        let mut done = 0;
+        for h in handles {
+            if h.await.is_ok() {
+                done += 1;
+            }
+        }
+        done
+    });
+    assert_eq!(polls.unwrap(), TASKS - TASKS.div_ceil(97));
+}

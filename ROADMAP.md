@@ -509,6 +509,8 @@ protobuf of its own, and a simulation driver that tests every service determinis
       the pool's and each request's numbers (waiting, dialing, reused, time to first
       byte) to the service's own metrics. One dial shared by the requests that start
       together for an origin is #156, outside this list.
+      *Status (1.6.14):* `Client::preconnect` and `Client::ping_idle_http2` shipped
+      in 1.1.0; the metrics hooks are still to do.
 - [ ] A simulation driver: a service, its clients and the network run in one thread, in
       simulated time, from a seed. Packets are lost, reordered and delayed, connections
       reset, disks fail and clocks jump as the seed decides, and a failing run replays
@@ -575,18 +577,31 @@ handlers.
       1.x. Then TLS 1.3 through rustls's
       QUIC support (RFC 9001), loss recovery and congestion control (RFC 9002), connection
       migration, and 0-RTT off by default.
+      *Status (1.6.14):* the native engine runs behind the public API with the
+      `unstable-native-quic` feature and `GIONG_QUIC_ENGINE=native`: h3spec 86 of 86, 169
+      interop cases passed against quinn-proto's 151 ([results](giong-quic/interop/RESULTS.md)),
+      fuzzed, and held to the attack suite. quinn-proto stays the default until a soak and
+      a bare-metal QUIC run back the switch.
 - [ ] UDP for QUIC in `giong::net`: segmentation offload on send (GSO) and receive (GRO),
       ECN, the local address of each datagram, path MTU probing, and many datagrams per
       system call. A connection's packets reach the worker that owns it by connection ID,
       not by the sender's address, which changes when a client moves between networks.
-- [ ] HTTP/3 and QPACK (RFC 9204) in the server and the client, advertised with `Alt-Svc`,
-      with the same limits and coded errors as HTTP/2. Frames, QPACK and packets fuzzed.
+      *Status (1.6.14):* GSO, GRO, ECN and the local address of each datagram
+      shipped in 1.3.0 behind `unstable-udp-offload`, which is still unstable.
+- [x] HTTP/3 and QPACK (RFC 9204) in the server and the client, advertised with `Alt-Svc`,
+      with the same limits and coded errors as HTTP/2. Frames, QPACK and packets fuzzed
+      (1.3.0; the QPACK dynamic table in 1.6.0; fuzz targets `h3`, `h3_client`,
+      `h3_server` and giong-quic's `packet`, `frame`, `conn`).
 - [ ] Automatic HTTPS: certificates from Let's Encrypt or any ACME server (RFC 8555,
       TLS-ALPN-01), renewed in the background, and one call that serves HTTP/1.1, HTTP/2
       and HTTP/3 for a domain. Tested against Pebble, Let's Encrypt's test server.
 - [ ] Tested with h3spec, the QUIC interop runner and browsers (Chromium and Firefox in
       CI), with packet loss and reordering injected; benchmarked on bare metal against
       HTTP/2 on giong and against quinn with h3 on Tokio.
+      *Status (1.6.14):* h3spec and Chrome and aioquic (both ways) run in CI, the
+      interop runner as a workflow, loss in the QUIC scan tests, and HTTP/3 on bare metal
+      against quinn (`bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/`). Firefox in CI
+      is still to do.
 
 **Exit criteria:** browsers load pages from a giong server over HTTP/3, the interop
 runner's core test cases pass, and the bare-metal benchmark is published with its method.
@@ -610,11 +625,15 @@ platform it is tuned for.
 - [ ] What Windows does differently: no Unix domain sockets or file modes at first, workers
       share one listening socket instead of `SO_REUSEPORT`, Ctrl+C, Ctrl+Break and closing
       the console stop the runtime, and CPU pinning goes through processor groups.
-- [ ] Trust roots for `giong-tls` from the Windows certificate store, and DNS servers from
+      *Status (1.6.14):* all of it shipped (Unix sockets on Windows 10 1803 and
+      later) except processor groups: CPUs beyond 64 are not used.
+- [x] Trust roots for `giong-tls` from the Windows certificate store, and DNS servers from
       the network adapters.
 - [ ] CI on Windows: the test suite and the examples. Speed measured against Tokio on the
       same Windows machine, and published as it comes out. Tokio emulates readiness on top
       of I/O completion ports; a driver that uses completions directly does not have to.
+      *Status (1.6.14):* every crate's tests and the examples run on Windows Server
+      2022 and 2025 in CI; no speed against Tokio on Windows is published yet.
 - [ ] Registered I/O (RIO), Windows' registered-buffer interface, closest to io_uring,
       where a benchmark shows it beats plain completion ports.
 - [ ] `giong-mcp` answers "why is this slow, why is it stuck" on every system: the slowest
@@ -654,6 +673,8 @@ hold to it.
       1.9 parked on `main` after 1.6.9;
       nginx with OpenSSL 15), an idle HTTP/2 connection under 3 KiB (4.5 in 1.5.1, 2.5 in 1.5.2), and HTTP/2 requests with
       at most 4 heap allocations each (22).
+      *Status (1.6.14):* the two idle targets are met; the allocations per HTTP/2
+      request are still to be measured against the target.
 - [ ] Proven under attack: slow uploads, slow heads, slow readers, floods of HTTP/2 streams
       and of new connections, handlers that allocate more than they declared, alone and
       mixed, in containers of 64, 128 and 256 MiB, in CI, under the simulation driver and on
@@ -707,17 +728,20 @@ simulator, so its kit can do what tools working from outside a process cannot. O
 binary, `giong`, one command per job, `--json` on every command and an MCP server of its
 own, so an agent drives it as easily as a person. The whole kit ships in 1.5.0.
 
-- [ ] **The first hour:** one-command install on every system; `giong new` from templates
+- [x] **The first hour:** one-command install on every system; `giong new` from templates
       tested in CI; `giong ai init` (AGENTS.md, the skill, the MCP settings for the
       agent); `giong doctor` for the machine; `giong check --json` with each compiler
       error explained; `giong clean` for old build output; and `giong dev`, which restarts
       the service on every change without dropping a request: the new process takes the
       listening sockets, the old one finishes what it was answering.
-- [ ] **The daily loop:** `giong fix` for mechanical fixes, `giong test`, databases started
+- [x] **The daily loop:** `giong fix` for mechanical fixes, `giong test`, databases started
       and migrated (`giong db`), configuration from the environment, a local dashboard
       built on giong-mcp, and an OpenAPI description of the routes and their errors.
-- [ ] **Ship and tune:** `giong top` for a running service, `giong bench` on the benchmark
+- [x] **Ship and tune:** `giong top` for a running service, `giong bench` on the benchmark
       lab, real requests recorded as tests, and a container image built without Docker.
+
+The kit shipped in 1.5.0 (crate `giong-cli`; install scripts for Linux, macOS and Windows,
+or `cargo install giong-cli`).
 
 HTTP/3 is hardened in the same release, on its way to dropping `unstable`:
 
@@ -725,6 +749,9 @@ HTTP/3 is hardened in the same release, on its way to dropping `unstable`:
       frames, connection ID churn, 0-RTT replay) with memory shown to stay bounded; packet
       input fuzzed; h3spec at 86 of 86; the interop runner's core cases and browsers
       against the example server.
+      *Status (1.6.14):* h3spec 86 of 86, the interop runner, Chrome and aioquic in
+      CI, and the HTTP/3 and QUIC rows of [docs/ATTACKS.md](docs/ATTACKS.md) are done; memory
+      bounds under handshake floods and connection ID churn are still to be shown.
 
 **Exit criteria:** no out-of-memory kill in any case of the attack matrix, well-behaved
 clients mixed into it keep at least 90% of their requests per second, the limit costs at
@@ -769,23 +796,29 @@ its proposal is accepted.
       rustls types (rustls' own behind its `unstable-rustls`). giong-quic keeps its own
       minimum Rust version (1.85), set by quinn-proto. `unstable-udp-offload` stays
       unstable until it is ready.
-- [ ] Structured concurrency from [Runtime core](#runtime-core-track-r-after-10): scopes
+- [x] Structured concurrency from [Runtime core](#runtime-core-track-r-after-10): scopes
       whose child tasks never outlive them, task groups, and a deadline per scope that the
-      kernel enforces on every operation inside it.
+      kernel enforces on every operation inside it (`giong::task`, 1.6.0).
 
 **Exit criteria:** HTTP/3 needs no unstable feature, and the semver checks pass.
 
 ## 1.7 — Work inside the kernel
 
-Proposed. The io_uring features that let the kernel do the work a process would, from
+There is no 1.7.0: these items ship in 1.6.x patch releases, opt-in, and releases stay on
+1.6.x. Proposed at first. The io_uring features that let the kernel do the work a process would, from
 [Runtime core](#runtime-core-track-r-after-10), each only with a benchmark that shows what
 it buys and no regression anywhere else.
 
-- [ ] `splice` between sockets, so a proxy moves bytes without copying them through the
-      process.
+- [x] `splice` between sockets, so a proxy moves bytes without copying them through the
+      process (`TcpStream::splice_to`, `UnixStream::splice_to`, 1.6.2;
+      `bench/results/pipelines-splice/`).
 - [ ] Wake-ups and descriptors sent between workers' rings (`MSG_RING`) instead of through
       an eventfd.
+      *Status:* measured and not kept: 5% less CPU per round trip with spreads that overlap,
+      HTTP level (`bench/results/pipelines-msgring/`).
 - [ ] Receive bundles (several buffers per completion) and registered buffers.
+      *Status:* receive bundles shipped in 1.6.3 behind `Builder::recv_bundles(true)`
+      (`bench/results/pipelines-bundles/`); registered buffers are still to do.
 
 **Exit criteria:** each item ships with its benchmark and raw data; none costs an existing
 case more than 1%.
@@ -801,19 +834,22 @@ Like the rest of 1.x, it stays on branches until 1.0.0.
 
 First wave, needing nothing else:
 
-- [ ] Blocking and compute work: `spawn_blocking` on a bounded pool, and a compute pool
+- [x] Blocking and compute work: `spawn_blocking` on a bounded pool, and a compute pool
       sized from the same CPU budget as the workers (the container's quota), with a bounded
-      queue, so a blocking call or a CPU-heavy job never stalls a worker.
-- [ ] Processes and signals: child processes waited for through the ring (`waitid`, or a
+      queue, so a blocking call or a CPU-heavy job never stalls a worker (`giong::lane`, 1.5.0).
+- [x] Processes and signals: child processes waited for through the ring (`waitid`, or a
       pidfd), their standard input and output as streams, the process's own stdin and
       stdout, pipes, any signal as a stream, Unix datagram sockets, passing descriptors
-      between processes, and listeners taken from systemd.
-- [ ] Structured concurrency: scopes whose child tasks never outlive them, task groups,
+      between processes, and listeners taken from systemd (`giong::process`,
+      `giong::signal`, `net::UnixDatagram`, `send_with_fds`, `net::activated_sockets`).
+- [x] Structured concurrency: scopes whose child tasks never outlive them, task groups,
       values local to a task, and a deadline per scope that the kernel enforces on every
       operation inside it (a linked timeout in io_uring, the timer wheel on epoll), with
-      the reason for a cancellation as a coded error.
+      the reason for a cancellation as a coded error (`giong::task`, 1.6.0).
 - [ ] Work done inside the kernel: `splice` between sockets, wake-ups and descriptors sent
       between workers' rings (`MSG_RING`), registered buffers, receive bundles.
+      *Status:* as in [1.7](#17--work-inside-the-kernel): splice and receive bundles
+      shipped, `MSG_RING` measured and not kept, registered buffers to do.
 
 Second wave, after the first:
 
@@ -823,10 +859,14 @@ Second wave, after the first:
 - [ ] Restarts that drop nothing: the new process takes the listeners from the old one,
       which drains; later, idle connections are handed over too, kernel TLS ones included.
       Needs descriptor passing.
+      *Status:* `giong dev` restarts this way (1.5.0); handing over live connections is a
+      prototype behind `unstable-handoff`.
 - [ ] Record and replay: a bounded recording of everything nondeterministic a worker sees
       (completions, timers, wake-ups from other threads, received bytes), which the
       simulation driver replays exactly, so a failure in production becomes a test an
       agent can run. Needs the simulation driver.
+      *Status:* recording and replay of one worker shipped in 1.6.4 behind
+      `unstable-record`, replayed by the runtime itself rather than a simulation driver.
 
 Third wave, measured on bare metal:
 

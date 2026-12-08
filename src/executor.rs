@@ -9,6 +9,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
@@ -76,6 +77,20 @@ pub(crate) struct TaskWaker {
 /// Run-queue id of the worker's main future, which lives on the stack of
 /// `Worker::run` rather than in the task table.
 pub(crate) const MAIN_TASK: usize = usize::MAX;
+
+/// How far ahead in the run queue (counted from the task after the one
+/// being polled) [`Worker::prefetch_ahead`] starts loading a task's table
+/// slot, and its waker state and future. Tuned on 16k to 1M tasks
+/// (bench/results/prefetch): nearer leaves part of each miss exposed, as a
+/// short poll takes less time than a miss.
+const PREFETCH_SLOT_AHEAD: usize = 6;
+const PREFETCH_TASK_AHEAD: usize = 3;
+
+/// A batch of tasks prefetches ([`Worker::prefetch_ahead`]) when it has at
+/// least this many tasks to poll, and the worker at least
+/// [`runtime::MANY_TASKS_SLOTS`] live tasks: below that, the tasks are likely
+/// in the cache already, and a short batch has little to look ahead at.
+const PREFETCH_MIN_BATCH: usize = 4;
 
 /// Retired waker states a worker keeps for reuse (about 64 bytes each).
 const SPARE_WAKERS: usize = 1024;
@@ -851,9 +866,9 @@ impl Worker {
         // does not need it.
         let measuring = self.rt.measuring() & !runtime::SENDS_EARLY;
         if measuring != 0 {
-            self.run_batch::<true, true, false>(poll_main, measuring, n);
+            self.run_batch::<true, true, false, false>(poll_main, measuring, n);
         } else {
-            self.run_batch::<false, true, false>(poll_main, 0, n);
+            self.run_batch::<false, true, false, false>(poll_main, 0, n);
         }
         self.late_running.set(false);
         self.shared.counters.between_polls();
@@ -975,39 +990,48 @@ impl Worker {
         // Read once per batch, and two copies of the loop, so that profiling
         // and request tracing turned off cost no clock reads and no branches
         // per poll.
-        let measuring = self.rt.measuring();
+        let mode = self.shared.mode.load(Ordering::Relaxed);
         let budget = self.queue.borrow().len();
-        if measuring != 0 {
-            self.run_measured(poll_main, measuring, budget);
+        if mode != 0 {
+            self.run_long_or_measured(poll_main, mode, budget);
         } else {
             // Request tracing, if it was on, is turned off by the next
             // request (see `RequestTrace::start`).
-            self.run_batch::<false, false, false>(poll_main, 0, budget);
+            self.run_batch::<false, false, false, false>(poll_main, 0, budget);
         }
         self.shared.counters.between_polls();
     }
 
     /// A turn while the runtime measures, records, or sends early
-    /// ([`runtime::SENDS_EARLY`]): out of line, so that the usual turn pays
-    /// one test for all of them.
+    /// ([`runtime::SENDS_EARLY`]), or on a worker with many tasks
+    /// ([`runtime::MANY_TASKS`]): out of line, so that the usual turn pays one
+    /// test for all of them.
     #[inline(never)]
-    fn run_measured(&self, poll_main: &mut dyn FnMut(), measuring: u8, budget: usize) {
+    fn run_long_or_measured(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
         // With `Builder::max_send_delay`, in a turn of several tasks a long
         // poll may hand what the turn queued to the kernel at once (see
         // `submit_after_long_poll`); a turn of one or two has little to gain.
         let flush = budget > 2 && self.send_delay_ticks.is_some();
-        let timed = measuring & !runtime::SENDS_EARLY;
+        let timed = mode & !(runtime::SENDS_EARLY | runtime::MANY_TASKS);
         if timed != 0 {
             self.set_tracing(timed & runtime::TRACING != 0);
             if flush {
-                self.run_batch::<true, false, true>(poll_main, timed, budget);
+                self.run_batch::<true, false, true, false>(poll_main, timed, budget);
             } else {
-                self.run_batch::<true, false, false>(poll_main, timed, budget);
+                self.run_batch::<true, false, false, false>(poll_main, timed, budget);
             }
-        } else if flush {
-            self.run_batch::<false, false, true>(poll_main, 0, budget);
-        } else {
-            self.run_batch::<false, false, false>(poll_main, 0, budget);
+            return;
+        }
+        // Many runnable tasks among many live ones: each is likely cold in
+        // the cache (see `prefetch_ahead`).
+        let prefetch = mode & runtime::MANY_TASKS != 0
+            && budget >= PREFETCH_MIN_BATCH
+            && self.tasks.borrow().len() >= runtime::MANY_TASKS_SLOTS;
+        match (flush, prefetch) {
+            (true, true) => self.run_batch::<false, false, true, true>(poll_main, 0, budget),
+            (true, false) => self.run_batch::<false, false, true, false>(poll_main, 0, budget),
+            (false, true) => self.run_batch::<false, false, false, true>(poll_main, 0, budget),
+            (false, false) => self.run_batch::<false, false, false, false>(poll_main, 0, budget),
         }
     }
 
@@ -1055,10 +1079,10 @@ impl Worker {
     }
 
     // Inlined into each caller: the event loop's usual turn and each copy
-    // in `run_measured` are then one function each, as the usual turn was
-    // before `run_measured` had a copy of it too.
+    // in `run_long_or_measured` are then one function each, as the usual
+    // turn was before `run_long_or_measured` had a copy of it too.
     #[inline(always)]
-    fn run_batch<const TIMED: bool, const LATE: bool, const FLUSH: bool>(
+    fn run_batch<const TIMED: bool, const LATE: bool, const FLUSH: bool, const PREFETCH: bool>(
         &self,
         poll_main: &mut dyn FnMut(),
         measuring: u8,
@@ -1079,6 +1103,9 @@ impl Worker {
                 break;
             };
             crate::driver::refill_budget();
+            if PREFETCH {
+                self.prefetch_ahead(source);
+            }
             if id == MAIN_TASK {
                 let location = self.main_location();
                 counters.polling(location);
@@ -1179,6 +1206,34 @@ impl Worker {
             if driver.has_queued_submissions() {
                 driver.submit_queued();
             }
+        }
+    }
+
+    /// Hides the cache misses of the tasks polled next, for a worker with
+    /// many live tasks woken in the order their I/O completes, which finds
+    /// each one cold in the cache otherwise: starts loading the table slot
+    /// of the task [`PREFETCH_SLOT_AHEAD`] places ahead in the queue, and
+    /// the waker state and first two cache lines of the future of the task
+    /// [`PREFETCH_TASK_AHEAD`] places ahead (whose slot an earlier call
+    /// started loading). Software pipelining of a pointer chase, as in
+    /// group prefetching for hash joins (Chen et al., ICDE 2004) and
+    /// interleaved coroutines (CoroBase, VLDB 2021): the misses of several
+    /// tasks overlap instead of coming one at a time.
+    #[inline(always)]
+    fn prefetch_ahead(&self, source: &RefCell<VecDeque<usize>>) {
+        let queue = source.borrow();
+        let tasks = self.tasks.borrow();
+        if let Some(&next) = queue.get(PREFETCH_TASK_AHEAD) {
+            if let Some(TaskSlot {
+                task: Some(task), ..
+            }) = tasks.get(next)
+            {
+                crate::sys::prefetch(Arc::as_ptr(&task.state));
+                task.fut.0.prefetch();
+            }
+        }
+        if let Some(&later) = queue.get(PREFETCH_SLOT_AHEAD) {
+            tasks.prefetch(later);
         }
     }
 

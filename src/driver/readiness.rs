@@ -119,6 +119,13 @@ pub(crate) const WAKE: u64 = u64::MAX;
 /// Token of the bell the blocking threads ring.
 pub(crate) const DONE: u64 = u64::MAX - 1;
 
+/// The fewest descriptor slots for which the slots of a wait's events are
+/// prefetched (see `Readiness::prefetch_fds`).
+const FDS_PREFETCH_MIN: usize = 256;
+/// The most slots of one wait's events prefetched at once: about as many
+/// cache misses as a core keeps in flight.
+const FDS_PREFETCH_MAX: usize = 16;
+
 /// Datagrams a socket receives while in the poller's set before it leaves
 /// it, once no task waits on it (see [`Registration::armed`]): a socket that
 /// stays busy pays for no wake-ups, and one that is not pays at most two
@@ -1675,6 +1682,9 @@ impl<P: Poller> Readiness<P> {
 
     /// Wakes the tasks waiting for the descriptors in the first `n` events.
     fn dispatch(&mut self, n: usize) {
+        if n > 1 && self.fds.len() >= FDS_PREFETCH_MIN {
+            self.prefetch_fds(n);
+        }
         for i in 0..n {
             let (token, readable, writable) = self.poller.event(i);
             match token {
@@ -1704,6 +1714,24 @@ impl<P: Poller> Readiness<P> {
                             waker.wake();
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// With many descriptors registered (many connections), the slot of
+    /// each event's descriptor is likely cold in the cache: starts loading
+    /// the slots of the first events (up to [`FDS_PREFETCH_MAX`]) before
+    /// they are handled, so that their misses overlap instead of coming one
+    /// at a time. Out of line, so that the usual wait pays one test for it.
+    #[inline(never)]
+    fn prefetch_fds(&self, n: usize) {
+        for i in 0..n.min(FDS_PREFETCH_MAX) {
+            let (token, _, _) = self.poller.event(i);
+            if token != WAKE && token != DONE {
+                let fd = token as u32 as usize;
+                if fd < self.fds.len() {
+                    crate::sys::prefetch(self.fds.as_ptr().wrapping_add(fd));
                 }
             }
         }

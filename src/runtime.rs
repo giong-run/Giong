@@ -95,6 +95,10 @@ pub(crate) struct WorkerShared {
     pub(crate) load: Load,
     /// What the worker publishes for [`Handle::pulse`].
     pub(crate) counters: Counters,
+    /// What the worker's batches of tasks do besides polling, read once per
+    /// batch: [`RuntimeShared::measuring`]'s bits, copied here by
+    /// `set_measuring`, and [`MANY_TASKS`], which the worker sets itself.
+    pub(crate) mode: AtomicU8,
     injector: Mutex<Vec<Inject>>,
     /// Tells the worker that `injector` has items, and wakes it if it sleeps.
     bell: Doorbell,
@@ -131,6 +135,7 @@ impl WorkerShared {
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
             load: Load::new(),
             counters: Counters::new(),
+            mode: AtomicU8::new(0),
             injector: Mutex::new(Vec::new()),
             bell: Doorbell::new(),
             closed: AtomicBool::new(false),
@@ -210,6 +215,25 @@ pub(crate) const PROFILING: u8 = 1;
 /// In [`RuntimeShared::measuring`]: workers trace requests for
 /// [`observe::take_requests`], and time every task poll to find long ones.
 pub(crate) const TRACING: u8 = 2;
+/// In [`WorkerShared::mode`]: the worker's task table has grown to
+/// [`MANY_TASKS_SLOTS`] slots, so a long batch of tasks prefetches the
+/// tasks it polls next (see `Worker::prefetch_ahead`).
+pub(crate) const MANY_TASKS: u8 = 1 << 5;
+/// The size of the task table, in slots, at which a worker sets
+/// [`MANY_TASKS`]: about where the tasks' memory outgrows the core's own
+/// caches, measured per architecture (`bench/prefetch.sh`,
+/// bench/results/prefetch). On x86-64 prefetching pays from 500 tasks on; on
+/// a Neoverse N2 it cost 5 to 7% at 500 and 1,000 tasks and saved 13% at
+/// 2,000. Elsewhere [`crate::sys::prefetch`] does nothing, so the worker never
+/// sets the bit.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const MANY_TASKS_SLOTS: usize = 256;
+/// See the x86-64 value.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const MANY_TASKS_SLOTS: usize = 2048;
+/// See the x86-64 value.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) const MANY_TASKS_SLOTS: usize = usize::MAX;
 /// In `Worker::now` during a replay: the time there is the recorded one
 /// for this turn (no reading on the nanosecond clock is 1).
 #[cfg(feature = "unstable-record")]
@@ -320,6 +344,14 @@ impl RuntimeShared {
             self.measuring.fetch_or(what, Ordering::Relaxed);
         } else {
             self.measuring.fetch_and(!what, Ordering::Relaxed);
+        }
+        // Each worker reads its own copy, next to its other bits.
+        for worker in &self.workers {
+            if on {
+                worker.mode.fetch_or(what, Ordering::Relaxed);
+            } else {
+                worker.mode.fetch_and(!what, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1016,6 +1048,10 @@ impl Worker {
             let flag = &worker.park_work;
             worker.tasks.borrow_mut().watch_growth(flag, PARK_TRIM);
             worker.timers.borrow_mut().watch_growth(flag, PARK_TRIM);
+            worker
+                .tasks
+                .borrow_mut()
+                .watch_size(&worker.shared.mode, MANY_TASKS, MANY_TASKS_SLOTS);
         }
         Ok(worker)
     }

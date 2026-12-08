@@ -16,13 +16,13 @@ crate from 1.5). Linux is the platform it is tuned and measured on. It aims to b
 async runtime on technical merit, replaces the Tokio ecosystem with crates of its own, and
 is built for code that agents write: strict types, coded errors with the cause and the
 fix, and an API that stays on major version 1 for many years. One Cargo
-workspace, thirteen crates and three examples:
+workspace, seventeen crates (sixteen published, `giong-durable` not yet) and three examples:
 
 | Path | Crate | What it is |
 |---|---|---|
 | `.` | `giong` | the runtime: executor, io_uring and epoll drivers, TCP/UDP/Unix sockets, files, timers, channels, child processes, pipes, signals |
 | `giong-http/` | `giong-http` | a strict HTTP/1.1 and HTTP/2 server library (bodies whole or streamed both ways; HTTP/2 through ALPN or prior knowledge, `src/h2/`), HTTPS behind the `tls` feature; an HTTP/1.1 and HTTP/2 client (proxies, gzip, streamed bodies; HTTP/2 in `src/client/h2.rs`) behind `client`; HTTP/3 for both behind `http3` (Rust 1.85; `unstable-http3` is its old name); WebSocket for both behind `websocket` (`src/websocket/`, `src/client/websocket.rs`; Autobahn in `autobahn/`) |
-| `giong-tls/` | `giong-tls` | TLS on rustls |
+| `giong-tls/` | `giong-tls` | TLS on rustls' handshake, with its own TLS 1.3 record layer and its own ML-KEM, ML-DSA, X25519 and P-384 (`src/pq/`) beside *ring*; post-quantum key exchange on by default |
 | `giong-postgres/` | `giong-postgres` | a PostgreSQL client and per-worker pool |
 | `giong-mysql/` | `giong-mysql` | a MySQL and MariaDB client and per-worker pool |
 | `giong-redis/` | `giong-redis` | a Redis client (RESP3) with Pub/Sub and a per-worker pool |
@@ -33,9 +33,13 @@ workspace, thirteen crates and three examples:
 | `giong-proto/` | `giong-proto` (new in 1.1) | Protocol Buffers decoded as views over the receive buffer (no copy, no allocation); message structs for encoding; codes `GIONG-E4001`-`E4008`. `conformance/` holds Google's conformance testee and the differential tests against prost |
 | `giong-grpc-build/` | `giong-grpc-build` (new in 1.1) | generates giong-proto messages and giong-grpc service traits, servers and clients from `.proto` files at build time, parsed in Rust by protox (no `protoc`) |
 | `giong-grpc/` | `giong-grpc` (new in 1.1) | gRPC servers and clients on giong-http's HTTP/2: the four kinds of call, deadlines, cancellation, metadata, gzip, health and reflection; codes `GIONG-E4101`-`E4110`. `interop/run.sh` runs gRPC's interoperability cases against grpc-go (needs Go); `tests/generated/` and `src/generated/` hold generated code that `tests/generated.rs` keeps current (`GIONG_GRPC_REGENERATE=1` rewrites it) |
-| `giong-quic/` | `giong-quic` (new in 1.3) | QUIC on giong's UDP sockets, one endpoint per worker, TLS 1.3 from rustls, the engine underneath quinn-proto; codes `GIONG-E3601`-`E3605`. Needs Rust 1.85, the one crate above giong's 1.80 |
+| `giong-quic/` | `giong-quic` (new in 1.3) | QUIC on giong's UDP sockets, one endpoint per worker, TLS 1.3 from rustls, the engine underneath quinn-proto by default; its own engine in `src/native/` behind `unstable-native-quic` and `GIONG_QUIC_ENGINE=native`; codes `GIONG-E3601`-`E3605`. Needs Rust 1.85, the one crate above giong's 1.80 |
 | `examples/proto-hello/` | `proto-hello` (not published) | giong-grpc-build and giong-proto in one small program |
 | `examples/grpc-hello/` | `grpc-hello` (not published) | a gRPC server and client: a unary method and a server stream, health and reflection |
+| `giong-cli/` | `giong-cli` (new in 1.5) | the `giong` command (`new`, `dev`, `check`, `test`, `db`, `top`, `bench`, `mcp` and the rest in `src/cmd/`); project templates in `templates/` |
+| `giong-json/` | `giong-json` (new in 1.6.9) | strict JSON with limits and coded errors, insertion-ordered objects, exact numbers, safe Rust, no dependencies |
+| `giong-flate/` | `giong-flate` (new in 1.6.9) | deflate, zlib and gzip, compression and decompression in safe Rust (vector checksums and a BMI2 decode loop aside), limits against decompression bombs |
+| `giong-durable/` | `giong-durable` (not published) | durable workflows journaled in SQLite, in its own file journal or in the application's PostgreSQL transactions; codes `GIONG-E0700`-`E0719` |
 
 `bench/` holds separate workspaces (the servers giong is compared with). Do not build them
 unless the task is about benchmarks.
