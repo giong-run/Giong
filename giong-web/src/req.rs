@@ -483,6 +483,15 @@ impl<S> Req<S> {
         self.extension::<crate::jwt::Claims>()?.0.sub.as_deref()
     }
 
+    /// The request's trace context, once the
+    /// [`Otlp`](crate::middleware::Otlp) middleware ran: the trace and span
+    /// ids, and the `traceparent` to send on calls to other services
+    /// (feature `otlp`).
+    #[cfg(feature = "otlp")]
+    pub fn trace(&self) -> Option<&crate::otlp::TraceContext> {
+        self.extension::<crate::otlp::TraceContext>()
+    }
+
     /// The client's address; `None` over a Unix socket.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.http.peer_addr()

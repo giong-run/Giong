@@ -195,6 +195,7 @@ impl<S: 'static> Middleware<S> for RequireAuth {
 | `Timeout::new(d)` | answers `503` (`GIONG-E1209`) when the handler takes longer than `d` | not for routes that stream their request body |
 | `Record::new(Sink::Stdout)` | for development: one `exchange` JSON line per answered request with both sides, headers and bodies (up to 64 KiB each, `.max_body(n)`), so that `giong test record` can turn real requests into tests | secret headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and any named like a secret, such as `X-Session-Token`) and query parameters, form fields (urlencoded and multipart) and JSON keys named like secrets (`password`, `token`, `api_key`, `card`, ...) written as `[redacted]`, more with `.redact_header(..)` and `.redact_field(..)`, fewer with `.keep_field(..)`; add it only when you want recordings, such as when `GIONG_RECORD` is set; in a release build only with the `dev` feature (otherwise `Record::new` panics with `GIONG-E1213`) |
 | `Metrics::new(&registry)` | times every request into `http_server_request_duration_seconds` of a `giong::metrics::Registry`, by method, route pattern and status (OpenTelemetry's stable HTTP server metric); serve it with `.get("/metrics", metrics::route(&registry))`, OpenMetrics or the older Prometheus text as the scraper asks | OpenTelemetry's buckets, 5 ms to 10 s (`.buckets(..)`); about 430 instructions per request |
+| `Otlp::from_env()` or `Otlp::new(endpoint, service)` (feature `otlp`) | one OpenTelemetry span per request, sent to a collector as OTLP over HTTP (protobuf); W3C `traceparent` and `tracestate` read and continued, `req.trace()` for the ids (see [below](#traces-to-opentelemetry)) | every request recorded; `.sample_ratio(r)` keeps a share of new traces and follows the caller's choice; spans sent every 5 s or 512 at a time, never waited for |
 | `Trace::new()` (feature `tracing`) | runs each request in a `tracing` span with OpenTelemetry's field names (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`, `client.address`) plus `request_id` and `worker`, ended by one event; a `5xx` at `ERROR` with its code and cause | instead of `Logger`, or beside it |
 
 `Compression` compresses with giong-flate, Gióng's own deflate in Rust. It
@@ -223,6 +224,59 @@ A log line:
 A request dropped before its response is ready (the client reset its HTTP/2 stream, or a `Timeout` layered outside the logger gave up) gets a line too, at the drop, with `"event":"request cancelled"`, `"status":null` and the time until then; `Trace` ends its span with a `request cancelled` event.
 
 The log thread batches lines every 10 ms. When it falls behind by more than 1 MiB per worker, lines are dropped and counted in a `log_dropped` line, instead of the workers waiting or memory growing. Once written, a worker's buffer shrinks back to 64 KiB, and a thread's buffer goes when the thread ends. A path or query string longer than 4 KiB is cut, ending `...(+N bytes)`. `giong_web::flush_logs()` waits for what is queued (up to 2 s); dropping an `App` calls it.
+
+## Traces to OpenTelemetry
+
+With the `otlp` feature, `middleware::Otlp` makes one span per request and
+sends it to an OpenTelemetry collector (or Jaeger, Tempo, Honeycomb and
+others that take OTLP) over HTTP with protobuf, through giong-http's own
+client. It reads the standard `OTEL_*` variables:
+
+```rust,ignore
+use giong_web::middleware::Otlp;
+
+// OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 OTEL_SERVICE_NAME=users
+let mut router = Router::new().get("/users/{id}", user);
+if let Some(otlp) = Otlp::from_env() {
+    router = router.layer(otlp);
+}
+
+async fn user(req: Req) -> Result<Response, Error> {
+    let trace = req.trace().expect("Otlp runs first");
+    // Pass the context on, so the next service's span joins this trace.
+    let upstream = client.get("http://orders/list")
+        .header("traceparent", trace.traceparent());
+    // ...
+}
+```
+
+The span is named `"GET /users/{id}"` and carries OpenTelemetry's HTTP
+attributes (method, route, path without the query, status, protocol
+version, client address). A `5xx` marks it as an error with the giong code,
+such as `GIONG-E1210`, as `error.type`; a request dropped before its answer
+gets `error.type` `cancelled`. A request with a valid `traceparent` becomes
+the caller's child; one without starts a new trace.
+
+`Otlp::from_env()` reads `OTEL_EXPORTER_OTLP_(TRACES_)ENDPOINT`, `_HEADERS`
+and `_TIMEOUT`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_TRACES_SAMPLER` and `_ARG`, and the batch settings
+`OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_QUEUE_SIZE` and
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE`. It returns `None` when no endpoint is set,
+with `OTEL_SDK_DISABLED=true`, and for the gRPC protocol, which giong-web
+does not speak; a variable it cannot use is logged once with `GIONG-E1221`.
+
+Spans are encoded when the request ends and queued on its worker; one task
+per worker sends them. A request never waits for the collector: past 2,048
+queued spans on a worker, new ones are dropped, and a batch the collector
+refuses or cannot take is dropped, not retried, with `GIONG-E1219` on
+standard error at most once a minute. `.metrics(&registry)` counts what was
+sent, dropped and failed in a `giong::metrics::Registry`.
+
+Cost, from the `bench/instr` web case (instructions per request on
+io_uring, the collector unreachable so each batch of 512 fails to connect):
+a no-op middleware 9,822 and 3 allocations; `Otlp` with the request not
+sampled 10,946 and 5 (the trace context still made for `req.trace()`);
+sampled 15,514 and 6.1.
 
 ## Streaming
 
@@ -385,6 +439,7 @@ HTTPS and a database behind the handlers are measured with the [example REST API
 | `websocket` | `giong_web::websocket`, giong-http's WebSocket: a route answers with `websocket::upgrade(req.http(), &config, \|ws\| ...)` (see [its section](../giong-http/README.md#websocket)) |
 | `tracing` | `middleware::Trace`, through `tracing` 0.1 |
 | `jwt` | `middleware::Jwt`, `giong_web::jwt::JwtKeys`, `req.claims::<T>()` and `req.subject()`: bearer tokens checked with ring and giong-tls's own P-384 (implies `serde`) |
+| `otlp` | `middleware::Otlp` and `giong_web::otlp::TraceContext`: OpenTelemetry traces over OTLP/HTTP, through giong-http's client and giong-proto |
 
 Apps are served over HTTP/2 as well as HTTP/1.1, with nothing to change: giong-http turns each HTTP/2 stream into the request a handler already knows (see [its HTTP/2 section](../giong-http/README.md#http2)). Over TLS, ALPN picks the protocol; without TLS, a client that knows the server speaks HTTP/2 (prior knowledge) gets it on the same port.
 
@@ -396,4 +451,4 @@ Cookies and sessions, serving static files, and compressions other than gzip. Th
 
 `cargo test -p giong-web --all-features`: 8 tests of `Jwt` (tokens signed with all 13 algorithm names pass, keys in PEM, PKCS #1 and a JWK Set; refused: no token, `alg: none`, HMAC with an RSA public key, a token claiming another key's algorithm, expired, not yet valid, issued in the future, another issuer or audience, `crit`, an unknown `kid`, encrypted and malformed tokens, one changed byte, claims that do not fit; keys too weak or of the wrong kind; optional logins), 4 tests of `RateLimit` (the `429`, `Retry-After` and both `RateLimit` fields, one count per IPv4 address and per IPv6 /64, keys from a header, requests without a key left alone, two routers and two workers sharing one table) and 4 tests of `Req::multipart` (fields and files from a body received whole, unread parts skipped, every refusal with its status and code, a 5 MB upload on a streaming route past the server's 4 KiB limit) and 36 tests without a socket, most through `App::handle`: text beating parameters beating catch-alls, `HEAD`, `404` with its hint, `405` and `OPTIONS` with `Allow` (the union of every route that matches the path), parameters that do not parse and a parameter the route lacks, `..`, `.`, NUL and `%2F` refused in parameters, query strings, errors from `?`, state and nested routers, the order middleware run in and which routes they see, the router's own `404`, `405` and `OPTIONS` answers passing through a nested router's middleware, a middleware answering by itself and passing values to the handler, closures, the startup panics for bad and duplicate routes; a panicking handler or middleware answered `500` and logged once; request ids (made, trusted only when asked, sent back), log lines and their fields, long paths cut in them, a line for a request dropped before its response, timeouts, CORS preflights allowed and refused and simple requests, on the outermost router and a nested one, every middleware setting that cannot work, gzip and when not to use it, `HEAD` with the headers of `GET`; JSON bodies in and out, `415`, `400` and `422`, escaped strings and the `500` for a `&str` field that cannot borrow, typed queries, a repeated key and a bad escape refused by both query APIs. 4 tests over real TCP with giong-http's client, over HTTP/1.1 and HTTP/2: gzip on the wire for `GET` and `HEAD`, CORS, `405`, 50 requests on one kept-alive connection; a panic that leaves the connection, and the other HTTP/2 streams, alone. 5 tests of streamed bodies over real TCP: uploads past the server's body limit on a streaming route, `413` with its code for one past the route's limit, a slow upload that the timeout leaves alone, `req.json()` on a streaming route, a streamed response that passes through every middleware untouched. 8 tests of the route list: order, nested prefixes and parameters, catch-alls, streaming limits and middleware counts, the JSON form, the apps alive on a thread (another thread's and dropped ones left out, 10,000 built and dropped apps not kept) and on each worker of a runtime. 14 tests of `Record`: both sides with every secret header redacted, secrets in queries, form bodies and JSON bodies (request and response) redacted, also in bodies that are not UTF-8, binary bodies in base64 that decode back, every byte value and non-UTF-8 header values still giving valid JSON, bodies cut at `max_body` and its limit, custom redaction, `404`s and panics recorded without the panic's message, streamed responses and request bodies marked (over real TCP, the handler still reading the body), no line for a request a timeout further out cancelled; 2 more in a release build without `dev`, where `Record::new` refuses with its code. 3 tests of `Trace` with a recording subscriber: the span's fields, the code and cause of errors, and the event for a request dropped before its response. 91 unit tests, among them 30,000 random route sets matched against a slow reference matcher (which works out `Allow` its own way), the rate limiter against a reference model over 60,000 random request times, strict base64url, JWT claims checks and 3,000 random and altered tokens, its full table dropping empty buckets then failing open, 4,000 random requests through every middleware with the checks below, bodies around the 64 KiB compression slice, giong codes found down an error's `source()` chain, a cause said once when an error already shows its source, and the log writer giving back memory and the slot of a thread that ended. 21 documentation examples.
 
-Fuzz targets in `fuzz/` (`cargo +nightly fuzz run request`, or `routes`, `gzip`, `multipart`, `jwt`); `jwt` reads its input as a token, then signs a token carrying it and checks that the token passes and that the same token changed at one byte does not (2.5 million inputs clean when it was added); `multipart` reads its input as a form whole and in pieces of sizes the input picks and checks that both reads give the same parts or the same kind of error (1.9 million inputs clean when it was added). Of the others: `routes` checks that the route table finds the route a slow reference finds, with the same parameters, or the same `404`, `405` or `OPTIONS` answer; `request` sends any bytes as a request to an app with every middleware and checks that the answer is well formed: a valid status and headers, a problem+json body with a code for every error, gzip only when asked and decoding to what the handler wrote, one log line that is JSON and agrees with the response, and the request id sent back. 5.4 million inputs ran without a failure when the crate was added; CI fuzzes both every night.
+Fuzz targets in `fuzz/` (`cargo +nightly fuzz run request`, or `routes`, `gzip`, `multipart`, `jwt`); `jwt` reads its input as a token, then signs a token carrying it and checks that the token passes and that the same token changed at one byte does not (2.5 million inputs clean when it was added); `multipart` reads its input as a form whole and in pieces of sizes the input picks and checks that both reads give the same parts or the same kind of error (1.9 million inputs clean when it was added). Of the others: `routes` checks that the route table finds the route a slow reference finds, with the same parameters, or the same `404`, `405` or `OPTIONS` answer; `request` sends any bytes as a request to an app with every middleware and checks that the answer is well formed: a valid status and headers, a problem+json body with a code for every error, gzip only when asked and decoding to what the handler wrote, one log line that is JSON and agrees with the response, and the request id sent back. 5.4 million inputs ran without a failure when the crate was added; CI fuzzes both every night. `trace_context` (feature `otlp`) reads any bytes as a `traceparent`, a `tracestate` and a span's strings, and checks that the trace context follows a valid caller exactly and starts a new trace otherwise, and that the span's protobuf decodes to what went in at the length worked out beforehand: 6.2 million inputs clean when it was added. With the `otlp` feature, 2 tests over real TCP send spans to a collector written in the test and decode them, check context, parents, sampling, a `503`'s `error.type` and the counts, and that a collector that is down costs requests nothing.

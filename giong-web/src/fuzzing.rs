@@ -16,6 +16,10 @@
 //! * [`check_multipart`]: the input as a `multipart/form-data` body, read
 //!   whole and in pieces of sizes the input picks: both reads agree, part
 //!   for part, error for error, and every file name is a bare name.
+//! * [`check_trace_context`] (feature `otlp`): the input as a
+//!   `traceparent`, a `tracestate` and a span's strings. The trace context
+//!   follows a valid caller exactly and starts a new trace otherwise, and
+//!   the span encodes to protobuf that decodes to what went in.
 //!
 //! * [`check_jwt`] (feature `jwt`): the input as a token, and in the
 //!   claims of a token signed here, then changed at a byte the input
@@ -44,6 +48,13 @@ pub fn check_gzip(data: &[u8]) {
     let level = 1 + (pick & 0x0f) % 9;
     let body = bytes.repeat(1 << (pick >> 5));
     run(crate::middleware::check_round_trip(&body, level));
+}
+
+/// `data` as a trace context and a span (see the module's notes); panics
+/// if they do not hold.
+#[cfg(feature = "otlp")]
+pub fn check_trace_context(data: &[u8]) {
+    crate::otlp::check(data);
 }
 
 /// Runs `fut` to the end without a runtime: nothing it is given waits for

@@ -10,8 +10,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 # fast-gzip: the gzip target checks libdeflate as well as giong-flate;
-# jwt: the jwt target.
-giong-web = { path = "..", features = ["serde", "fast-gzip", "jwt"] }
+# jwt: the jwt target; otlp: the trace_context target.
+giong-web = { path = "..", features = ["serde", "fast-gzip", "jwt", "otlp"] }
 # The app in giong-web's src/fuzzing.rs derives its types.
 serde = { version = "1", features = ["derive"] }
 
@@ -55,3 +55,10 @@ bench = false
 
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "trace_context"
+path = "fuzz_targets/trace_context.rs"
+test = false
+doc = false
+bench = false

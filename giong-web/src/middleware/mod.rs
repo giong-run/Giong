@@ -30,6 +30,8 @@ mod cors;
 mod jwt;
 mod logger;
 mod metrics;
+#[cfg(feature = "otlp")]
+mod otlp;
 mod ratelimit;
 // Recording is for development: a release build without the `dev` feature
 // has a `Record` that refuses to be made (record_off.rs), and none of the
@@ -52,6 +54,8 @@ pub use cors::Cors;
 pub use jwt::Jwt;
 pub use logger::Logger;
 pub use metrics::Metrics;
+#[cfg(feature = "otlp")]
+pub use otlp::Otlp;
 pub use ratelimit::RateLimit;
 pub use record::Record;
 pub use request_id::RequestId;

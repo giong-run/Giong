@@ -123,6 +123,8 @@ pub mod metrics;
 pub mod middleware;
 pub mod multipart;
 mod next;
+#[cfg(feature = "otlp")]
+pub mod otlp;
 mod percent;
 mod req;
 mod route;

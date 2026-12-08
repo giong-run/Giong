@@ -71,6 +71,8 @@ name = "giong-http"
 version = "1.6.15"
 dependencies = [
  "giong",
+ "giong-flate",
+ "giong-tls",
  "libc",
  "windows-sys 0.61.2",
 ]
@@ -81,6 +83,10 @@ version = "1.6.15"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "giong-proto"
+version = "1.6.15"
 
 [[package]]
 name = "giong-tls"
@@ -103,6 +109,7 @@ dependencies = [
  "giong-flate",
  "giong-http",
  "giong-json",
+ "giong-proto",
  "giong-tls",
  "libdeflater",
  "ring",
