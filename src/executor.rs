@@ -1212,7 +1212,11 @@ impl Worker {
             // A stale wake-up for a slot that is empty (or being polled).
             let Some(task) = task else { continue };
             #[cfg(target_os = "linux")]
-            let polled_at = if SHORT != 0 { crate::driver::ticks() } else { 0 };
+            let polled_at = if SHORT != 0 {
+                crate::driver::ticks()
+            } else {
+                0
+            };
 
             task.state.start_poll();
             counters.polling(location);
