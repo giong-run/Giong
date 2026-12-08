@@ -33,11 +33,11 @@ fn main() -> std::io::Result<()> {
 
 Errors are `io::Error`s carrying a giong error code (`GIONG-E3601` to `GIONG-E3605`) that says what happened and how to fix it; see [docs/errors](https://github.com/giong-run/Giong/tree/main/docs/errors).
 
-The engine underneath is quinn-proto. Nothing of it appears in the API, so a native engine built for io_uring can replace it later without a change for users.
+The engine underneath is quinn-proto by default. Nothing of it appears in the API, so giong-quic's own engine, built for io_uring and one core per connection, can replace it without a change for users. That engine is here already, opt-in: build with the `unstable-native-quic` feature and set `GIONG_QUIC_ENGINE=native`. It passes h3spec (86 of 86) and 169 of the QUIC interop runner's cases where the quinn-proto engine passes 151 ([results](interop/RESULTS.md)); it stays outside the 1.x stability promise until it becomes the default.
 
 The configurations giong-quic builds itself (`ServerConfig::with_single_cert`, `ClientConfig::with_roots` and the others that take certificates) offer X25519MLKEM768 first: the post-quantum key exchange of [giong-tls](https://github.com/giong-run/Giong/tree/main/giong-tls#post-quantum-key-exchange), on the same ML-KEM-768 (a copy of giong-tls' `src/pq`, checked to be identical), and SecP384r1MLKEM1024 (P-384 with ML-KEM-1024) after it for peers that ask for that one. A ClientHello then takes two Initial packets. Peers without the group agree on X25519 in the same round trips, `GIONG_TLS_KX=classical` in the environment keeps X25519 first, `GIONG_TLS_KX=post-quantum-only` refuses peers with neither hybrid (`GIONG-E2016`), and configurations given to `new` keep their own provider. The same configurations verify certificates and handshakes signed with ML-DSA, and sign with an ML-DSA private key given in PKCS#8 ([giong-tls](https://github.com/giong-run/Giong/tree/main/giong-tls#post-quantum-certificates)), and verify, sign and agree keys on P-384 with giong-tls' own code, faster than *ring*'s and, but for a client's ECDH (3% slower), aws-lc-rs' ([giong-tls](https://github.com/giong-run/Giong/tree/main/giong-tls#p-384)); `GIONG_TLS_SIG=classical` turns the signatures off, `GIONG_TLS_KX=classical` the key exchange.
 
-Linux and macOS, like giong. Minimum Rust version 1.85, above giong's 1.80: the fixed quinn-proto needs it.
+Linux, macOS and Windows, like giong. Minimum Rust version 1.85, above giong's 1.80: the fixed quinn-proto needs it.
 
 ## License
 
