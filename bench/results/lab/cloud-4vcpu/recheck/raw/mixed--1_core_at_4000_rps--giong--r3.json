@@ -1,0 +1,56 @@
+{
+ "conns": 64,
+ "threads": 3,
+ "rate": 4000,
+ "duration_s": 8,
+ "requests": 31998,
+ "rps": 3999.8,
+ "goodput_rps": 4000.0,
+ "errors": 0,
+ "connect_errors": 0,
+ "unfinished": 0,
+ "non_2xx": 0,
+ "mb_in_per_s": 0.57,
+ "latency": {
+  "count": 30454,
+  "p50_us": 173.6,
+  "p90_us": 665.6,
+  "p99_us": 2367.5,
+  "p999_us": 6340.6,
+  "p9999_us": 8880.1,
+  "max_us": 9068.5
+ },
+ "paths": [
+  {
+   "path": "/json",
+   "requests": 30454,
+   "latency": {
+    "count": 30454,
+    "p50_us": 173.6,
+    "p90_us": 665.6,
+    "p99_us": 2367.5,
+    "p999_us": 6340.6,
+    "p9999_us": 8880.1,
+    "max_us": 9068.5
+   }
+  },
+  {
+   "path": "/compute?n=27",
+   "requests": 1544,
+   "latency": {
+    "count": 1544,
+    "p50_us": 1017.9,
+    "p90_us": 1658.9,
+    "p99_us": 3301.4,
+    "p999_us": 7749.6,
+    "p9999_us": 8673.2,
+    "max_us": 8673.2
+   }
+  }
+ ],
+ "server_cpu_s": 2.24,
+ "server_rss_kib": 3524,
+ "server_hwm_kib": 3524,
+ "cpu_us_per_req": 70.0,
+ "extra": "json p99 2367.5 us, p99.9 6340.6 us"
+}

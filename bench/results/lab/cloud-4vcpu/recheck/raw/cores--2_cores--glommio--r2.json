@@ -1,0 +1,42 @@
+{
+ "conns": 128,
+ "threads": 2,
+ "rate": 0,
+ "duration_s": 6,
+ "requests": 1191190,
+ "rps": 198531.7,
+ "goodput_rps": 198553.0,
+ "errors": 0,
+ "connect_errors": 0,
+ "unfinished": 108,
+ "non_2xx": 0,
+ "mb_in_per_s": 29.8,
+ "latency": {
+  "count": 1191190,
+  "p50_us": 571.4,
+  "p90_us": 1009.7,
+  "p99_us": 1527.8,
+  "p999_us": 2793.5,
+  "p9999_us": 5292.0,
+  "max_us": 5907.0
+ },
+ "paths": [
+  {
+   "path": "/json",
+   "requests": 1191190,
+   "latency": {
+    "count": 1191190,
+    "p50_us": 571.4,
+    "p90_us": 1009.7,
+    "p99_us": 1527.8,
+    "p999_us": 2793.5,
+    "p9999_us": 5292.0,
+    "max_us": 5907.0
+   }
+  }
+ ],
+ "server_cpu_s": 11.84,
+ "server_rss_kib": 26104,
+ "server_hwm_kib": 26104,
+ "cpu_us_per_req": 9.939
+}

@@ -820,31 +820,46 @@ five rounds of 5 s, 2026-11-15, before giong-quic's API existed
 server program and a load generator built on none of them (raw epoll, open loop for
 latency, corrected for coordinated omission), in interleaved rounds, and marks each row
 ahead, level (within 3%) or behind the best of the others. Run on a 4-vCPU cloud VM on
-2026-11-21, three rounds of 6 s, at commit 6c163cd (the runtime as of 1.0); the tables
-for every scenario and the raw data are in
-[`bench/results/lab/cloud-4vcpu/`](../bench/results/lab/cloud-4vcpu/summary.md).
+2026-12-08, three rounds of 6 s, at commit aae1ad2 (the code of 1.6.15); the tables for
+every scenario and the raw data are in
+[`bench/results/lab/cloud-4vcpu/`](../bench/results/lab/cloud-4vcpu/summary.md), and a
+second run of the cores, connections, payload and mixed scenarios an hour later, which
+moves no row below from ahead to behind or back, in [`recheck/`](../bench/results/lab/cloud-4vcpu/recheck/summary.md).
+This VM was slower and noisier than the one of the first run (2026-11-21, at 1.0): every
+runtime's numbers moved, so compare the ratios between runs, not the absolute numbers.
 
-| Scenario | Metric | giong | Best of the others | | |
-|---|---|---:|---|---:|---|
-| 1 core | requests/s | 156,741 | Monoio 177,325 | 0.88 | behind |
-| 1 core | CPU µs per request | 6.3 | Monoio 5.6 | 1.13 | behind |
-| 2 cores | requests/s | **386,377** | Monoio 361,477 | 1.07 | ahead |
-| 2 cores | CPU µs per request | **5.0** | Monoio 5.5 | 0.91 | ahead |
-| 1,000 connections at 20,000 req/s | p99 | **253 µs** | Tokio 265 µs | 0.96 | ahead |
-| 8,000 connections at 20,000 req/s | p99 | 278 µs | Tokio 245 µs | 1.13 | behind |
-| 8,000 idle connections | KiB per connection | **9.1** | Monoio 12.9 | 0.71 | ahead |
-| answers of 1 MB | MB/s | 2,848 | Monoio 2,837 | 1.00 | level |
-| uploads of 64 KB | MB/s | 3,013 | Tokio 3,471 | 0.87 | behind |
-| uploads of 1 MB | MB/s | 4,408 | Tokio 7,621 | 0.58 | behind |
-| 1 request in 20 computes for 1 ms, 2 cores | p99 of the short requests | 1,290 µs | Tokio 780 µs | 1.65 | behind |
-| 1% packet loss | p99 | 2.08 s | Tokio 1.76 s | 1.19 | behind |
-| 1,000 connections offered 600,000 req/s | answers/s | **147,892** | Monoio 129,376 | 1.14 | ahead |
-| the same overload | peak memory | **11.9 MiB** | Monoio 14.9 MiB | 0.80 | ahead |
+| Scenario | Metric | giong | Best of the others | | | 1.0 (2026-11-21) |
+|---|---|---:|---|---:|---|---:|
+| 1 core | requests/s | 126,551 | Monoio 145,776 | 0.87 | behind | 0.88 |
+| 1 core | CPU µs per request | 7.9 | Monoio 6.8 | 1.16 | behind | 1.13 |
+| 2 cores | requests/s | **311,037** | Tokio 289,001 | 1.08 | ahead | 1.07 |
+| 2 cores | CPU µs per request | **6.1** | Tokio 6.6 | 0.92 | ahead | 0.91 |
+| 1,000 connections at 20,000 req/s | p99 | **604 µs** | Tokio 707 µs | 0.86 | ahead | 0.96 |
+| 8,000 connections at 20,000 req/s | p99 | 1,569 µs | Tokio 1,110 µs | 1.41 | behind | 1.13 |
+| 8,000 idle connections | KiB per connection | **9.0** | Monoio 12.9 | 0.70 | ahead | 0.71 |
+| answers of 1 KB | MB/s | 82.7 | Monoio 91.2 | 0.91 | behind | 0.95 |
+| answers of 1 MB | MB/s | 1,483 | Monoio 1,456 | 1.02 | level | 1.00 |
+| uploads of 64 KB | MB/s | 2,592 | Tokio 2,587 | 1.00 | level | 0.87 |
+| uploads of 1 MB | MB/s | **4,963** | Tokio 4,826 | 1.03 | level | 0.58 |
+| 1 request in 20 computes for 1 ms, 2 cores | p99 of the short requests | 2,368 µs | Tokio 1,290 µs | 1.83 | behind | 1.65 |
+| 1% packet loss | p99 | 1.87 s | Monoio 1.71 s | 1.10 | behind | 1.19 |
+| 1,000 connections offered 600,000 req/s | answers/s | 100,608 | Monoio 100,130 | 1.00 | level | 1.14 |
+| the same overload | peak memory | **13.0 MiB** | Monoio 14.9 MiB | 0.88 | ahead | 0.80 |
 
-- **Ahead** with two cores, on idle-connection memory and under overload; **behind** Monoio
-  on one core, behind Tokio on large uploads and on short requests mixed with long ones,
-  where Tokio's work stealing moves a short request to another core while a long one
-  computes and a thread-per-core runtime makes it wait.
+- **Closed since 1.0: uploads.** 1 MB uploads went from 0.58 of Tokio to level (1.03,
+  and 1.00 in the second run), 64 KB uploads from 0.87 to level (1.00, and 1.13 ahead in
+  the second run).
+- **Still ahead** with two cores, on idle-connection memory and on peak memory under
+  overload; level on answers of 64 KB and 1 MB.
+- **Still behind**: Monoio on one core (0.87, 0.84 in the second run) and on small answers
+  of 1 to 16 KB (0.85 to 0.91); Tokio on short requests mixed with long ones (p99 1.83 and
+  1.68 times Tokio's on two cores), where its work stealing moves a short request to another
+  core while a long one computes and a thread-per-core runtime makes it wait
+  (`Builder::max_send_delay` narrows this on arm64, off by default and not used here); and
+  the p99 at 8,000 connections (1.41 and 1.55), where giong on its epoll driver did better
+  than on io_uring in both runs (1,034 and 870 µs).
+- **Overload**: level with Monoio this time (1.00, rounds from 98,752 to 155,070 answers/s);
+  it was 1.14 ahead at 1.0.
 - On a shared cloud VM the tails (p99.9) move several times between rounds; the full
   summary lists them, but decide on a bare-metal run.
 

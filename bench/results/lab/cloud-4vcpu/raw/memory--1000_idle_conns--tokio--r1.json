@@ -1,7 +1,7 @@
 {
  "conns": 1000,
  "held": 1000,
- "rss_before_kib": 3008,
- "rss_held_kib": 16080,
+ "rss_before_kib": 2912,
+ "rss_held_kib": 15984,
  "kib_per_conn": 13.072
 }
