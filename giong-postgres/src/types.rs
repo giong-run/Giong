@@ -991,7 +991,9 @@ mod tests {
         assert!(at("999999999999999498-01-01 05:30:00.599+0").is_err());
         assert!(at("2026-01-01 00:00:00+9999999999999999").is_err());
         assert!(at("2026-01-01 00:00:00+00:9999999999999999").is_err());
-        assert!(at("200000-12-31 23:59:59+00").is_ok());
+        // A year far ahead still reads; one every platform's SystemTime
+        // holds (Windows' ends in 30828).
+        assert!(at("9999-12-31 23:59:59+00").is_ok());
     }
 
     #[test]
