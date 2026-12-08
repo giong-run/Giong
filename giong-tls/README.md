@@ -1,6 +1,6 @@
 # giong-tls
 
-TLS for the [giong](../README.md) runtime, built on [rustls](https://github.com/rustls/rustls) (TLS 1.2 and 1.3, cryptography from `ring`, no OpenSSL): `TlsAcceptor` for servers, `TlsConnector` for clients.
+TLS for the [giong](../README.md) runtime, built on [rustls](https://github.com/rustls/rustls)' handshake (TLS 1.2 and 1.3, no OpenSSL), with its own TLS 1.3 record layer and its own ML-KEM, ML-DSA, X25519 and P-384 beside the rest of *ring*'s cryptography: `TlsAcceptor` for servers, `TlsConnector` for clients.
 
 ```rust,no_run
 use giong::net::TcpListener;

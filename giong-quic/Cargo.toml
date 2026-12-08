@@ -16,9 +16,10 @@ keywords = ["quic", "http3", "udp", "thread-per-core", "async"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-# The engine behind the public API. Today only quinn-proto is complete; the
-# native engine (src/native) grows behind the same API and replaces it once it
-# passes the interop runner's core cases (plan for 1.1-1.4, section 11).
+# The engine behind the public API is quinn-proto by default. The native
+# engine (src/native) runs behind the same API with `unstable-native-quic` and
+# GIONG_QUIC_ENGINE=native, and replaces quinn-proto once it is made the
+# default (plan for 1.1-1.4, section 11).
 default = []
 # `ServerConfig::new` and `ClientConfig::new`, which take rustls'
 # configurations, and the `rustls` re-export: for what the rest of the API
@@ -26,10 +27,10 @@ default = []
 # of its own). Outside the semver promise: these follow the rustls version
 # giong-quic uses, which a minor release may raise (see docs/STABILITY.md).
 unstable-rustls = []
-# The native engine's connection state machine (`native::conn` and what it
-# builds on), work in progress and not behind the public API yet, which
-# still runs on quinn-proto. Off by default, outside the semver promise; it
-# exists so that its tests, fuzz targets and interop runs build it.
+# The native engine (`native` and the engine switch in src/engine.rs): with
+# it, GIONG_QUIC_ENGINE=native runs the public API on the native engine
+# instead of quinn-proto. Off by default, outside the semver promise; its
+# tests, fuzz targets, attack suite and interop runs build it.
 unstable-native-quic = []
 
 [dependencies]

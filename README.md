@@ -240,7 +240,7 @@ Against the Tokio crate each giong crate replaces, one core each (details and lo
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Driver | io_uring on 6.0 or newer (6.1+ recommended); epoll elsewhere, tested down to 5.15 | kqueue | I/O completion ports (IOCP) |
-| Crates | all thirteen | all thirteen | all thirteen (the runtime from 1.4, the others from 1.5) |
+| Crates | all sixteen | all sixteen | all sixteen (the runtime from 1.4, the others from 1.5 or their first release) |
 | Tested in CI on | 6.18, real 5.15, 6.0, 6.1, 6.12 and Ubuntu 24.04 kernels, Docker's default seccomp profile | macOS 15 and 26, Apple Silicon | Windows Server 2022 and 2025 |
 | Tuned and measured | yes: every published number | correct, not tuned, no speed claim | correct, not tuned, no speed claim yet |
 | Not there | | kernel TLS; CPU pinning; GSO/GRO | kernel TLS; processor groups beyond 64 CPUs; Unix sockets before Windows 10 1803 |
@@ -540,7 +540,7 @@ For each job a service has, try these in order and take the first that fits:
 | Tasks, timers, channels | `giong::spawn`, `giong::time`, `giong::sync` (`mpsc`, `oneshot`) | `tokio::spawn`, `tokio::time`, `tokio::sync` | 1.3 to 3.8 times Tokio; ahead of Monoio and Glommio on spawning, oneshots and chains of tasks, and on channels within one thread with `sync::local` (`unstable-local-sync`) ([Core primitives](docs/BENCHMARKS.md#core-primitives)) |
 | A gRPC server or client | [`giong-grpc`](giong-grpc/README.md), with [`giong-grpc-build`](giong-grpc-build/README.md) | tonic, prost | 1.3 to 1.5 times tonic on 100-byte unary calls, 1.2 to 1.25 times on 10 kB ones, 3.8 to 4.0 times on server streams, half the memory per open stream; a one-thread client level to 14% ahead ([giong-grpc](giong-grpc/README.md#measured-against-tonic)) |
 | Protocol Buffers | [`giong-proto`](giong-proto/README.md) | prost | Views over the receive buffer, no allocation per field; not measured on its own against prost |
-| HTTP/3, QUIC | `giong-http`, feature `http3`; [`giong-quic`](giong-quic/README.md) | quinn, h3 | The same QUIC engine (quinn-proto) on giong's UDP sockets: level with it on Tokio, 18% less CPU per request than quinn ([QUIC](docs/BENCHMARKS.md#quic)); HTTP/3 end to end not measured yet |
+| HTTP/3, QUIC | `giong-http`, feature `http3`; [`giong-quic`](giong-quic/README.md) | quinn, h3 | By default the same QUIC engine (quinn-proto) on giong's UDP sockets: level with it on Tokio, 18% less CPU per request than quinn ([QUIC](docs/BENCHMARKS.md#quic)); HTTP/3 end to end not measured yet. Gióng's own engine (opt-in, `unstable-native-quic`) passes 169 of the interop runner's cases where quinn-proto's passes 151 ([results](giong-quic/interop/RESULTS.md)) |
 | Runtime state for an AI agent | [`giong-mcp`](giong-mcp/README.md) | | |
 
 Where a giong crate is not ahead, the sections linked above say so: over one shared
@@ -700,10 +700,10 @@ change that makes any of them cost 1% more fails.
 
 ## Testing and safety
 
-More than 1,400 tests across the thirteen crates and the examples (`cargo test --workspace
+More than 3,000 tests across the workspace's crates and the examples (`cargo test --workspace
 --all-features`, documentation examples included), run in release mode on all three
-io_uring setups and on the epoll driver without a failure, every crate's on macOS and the
-runtime's on Windows. The Rust samples of the READMEs are compiled (and run where they need
+io_uring setups and on the epoll driver without a failure, every crate's on macOS and
+Windows. The Rust samples of the READMEs are compiled (and run where they need
 no server) as doctests of the example API. The runtime's, HTTP's and TLS's main suites are
 below; the other crates and the example API describe theirs in their READMEs.
 
@@ -900,7 +900,10 @@ younger than both, and one service runs on it so far.
   system calls can make a replay differ, which it reports. Not on Windows yet.
 - **The UDP offloads may still change.** They are behind the `unstable-udp-offload`
   feature, outside the 1.x stability promise until it is stabilised. HTTP/3 (feature
-  `http3`) is stable from 1.6.0; giong-quic runs on quinn-proto's engine for now.
+  `http3`) is stable from 1.6.0. giong-quic runs on quinn-proto's engine by default; its own
+  engine, behind the `unstable-native-quic` feature and `GIONG_QUIC_ENGINE=native`, passes
+  h3spec (86 of 86) and more interop cases than quinn-proto's, but is outside the 1.x
+  stability promise until it becomes the default.
 - **Name resolution reads files and DNS only.** `connect` and `lookup_host` resolve names
   without blocking, from `/etc/hosts` and the DNS servers in `/etc/resolv.conf`; other
   Name Service Switch sources (mDNS, LDAP) are not used. `bind` takes IP addresses only,
@@ -908,8 +911,8 @@ younger than both, and one service runs on it so far.
   entries with a direct system call on the worker (io_uring cannot read directories):
   quick on a local disk, a network round trip on NFS. On the epoll driver, file
   operations run on a pool of blocking threads, and one that is cancelled while running
-  finishes there. Also missing: Unix datagram
-  sockets, multicast, `set_len`, file locks, `O_DIRECT` with registered buffers.
+  finishes there. Also missing: multicast,
+  `set_len`, file locks, `O_DIRECT` with registered buffers.
 - **`giong-tls` has had no independent audit** (see the
   [self-review](docs/reviews/2026-11-giong-tls.md)).
 - **The Tokio ecosystem only through I/O traits.** Crates that are generic over the
