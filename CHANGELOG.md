@@ -8,6 +8,17 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+A worker with many tasks no longer falls behind Tokio, and two opt-in latency options for
+busy servers on Arm. A worker woken in random order across 1,000,000 tasks takes 192 ns per
+wake-up and poll on x86-64 instead of 349 (Tokio 344), and 336 instead of 609 on a Neoverse
+N2 (Tokio 547): the executor and both Linux drivers start loading the tasks and completions
+they handle next, so the cache misses overlap. Below 256 tasks (2,048 on aarch64) nothing
+changes. `Builder::spin_when_busy` lets a busy worker watch for its next burst instead of
+sleeping between bursts microseconds apart (2.70M against 2.60M pipelined req/s on two
+N2 cores, Tokio 2.69M, at more CPU), and `Builder::max_send_delay` hands the responses of
+CPU-heavy turns to the kernel sooner (p99 8.72 ms against 10.16, Tokio 8.83, at 0.5-2.7%
+fewer req/s on such handlers). Both are off by default; no default changes.
+
 ## [1.6.14] - 2026-12-08
 
 Faster task spawns and chains, and a faster giong-flate decoder on x86-64. Spawning and
