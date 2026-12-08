@@ -3,40 +3,41 @@
  "threads": 3,
  "rate": 0,
  "duration_s": 6,
- "requests": 458640,
- "rps": 76440.0,
+ "requests": 315163,
+ "rps": 52527.2,
+ "goodput_rps": 52529.8,
  "errors": 0,
  "connect_errors": 0,
- "unfinished": 8,
+ "unfinished": 11,
  "non_2xx": 0,
- "mb_in_per_s": 1691.37,
+ "mb_in_per_s": 1159.82,
  "latency": {
-  "count": 458640,
-  "p50_us": 202.2,
-  "p90_us": 247.3,
-  "p99_us": 355.3,
-  "p999_us": 759.8,
-  "p9999_us": 2002.9,
-  "max_us": 4299.9
+  "count": 315163,
+  "p50_us": 298.0,
+  "p90_us": 377.9,
+  "p99_us": 511.0,
+  "p999_us": 1470.5,
+  "p9999_us": 3399.7,
+  "max_us": 4562.5
  },
  "paths": [
   {
    "path": "/bytes?n=16384",
-   "requests": 458640,
+   "requests": 315163,
    "latency": {
-    "count": 458640,
-    "p50_us": 202.2,
-    "p90_us": 247.3,
-    "p99_us": 355.3,
-    "p999_us": 759.8,
-    "p9999_us": 2002.9,
-    "max_us": 4299.9
+    "count": 315163,
+    "p50_us": 298.0,
+    "p90_us": 377.9,
+    "p99_us": 511.0,
+    "p999_us": 1470.5,
+    "p9999_us": 3399.7,
+    "max_us": 4562.5
    }
   }
  ],
- "server_cpu_s": 5.98,
- "server_rss_kib": 14304,
- "server_hwm_kib": 14304,
- "cpu_us_per_req": 13.039,
- "payload_mb_s": 1252.4
+ "server_cpu_s": 5.95,
+ "server_rss_kib": 14236,
+ "server_hwm_kib": 14236,
+ "cpu_us_per_req": 18.878,
+ "payload_mb_s": 860.6
 }

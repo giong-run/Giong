@@ -38,6 +38,7 @@ import platform
 import resource
 import socket
 import statistics
+import shutil
 import subprocess
 import sys
 import threading
@@ -366,6 +367,9 @@ class Lab:
             self.each("loss", f"{prob * 100:g}% loss at {self.a.conns_rate} rps", 1, run)
 
     def latency(self):
+        if shutil.which("tc") is None:
+            print("  latency: tc is not installed here (iproute2)")
+            return
         ok = subprocess.run(["tc", "qdisc", "add", "dev", "lo", "root", "netem", "delay", "1ms"],
                             capture_output=True).returncode == 0
         if not ok:

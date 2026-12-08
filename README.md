@@ -194,10 +194,11 @@ busy); a blocking
 costs the same as Axum's once both prefer the same cipher suite. The
 [benchmark lab](docs/BENCHMARKS.md#benchmark-lab), which drives giong, Tokio, Monoio and
 Glommio with the same program and a neutral load generator, also finds giong behind: Monoio
-serves 13% more requests on one core; Tokio receives 1 MiB uploads 1.7 times as fast on the
-bare runtime; and with one request in twenty computing for a millisecond, the short
-requests' p99 on giong is 1.3 to 1.7 times the best runtime's (Tokio's work stealing, on two
-cores). macOS and Windows are correct but not tuned,
+serves 15 to 19% more requests on one core and 10 to 17% more small answers of 1 to 16 KB;
+at 8,000 connections giong's p99 is 1.4 to 1.6 times the best runtime's; and with one
+request in twenty computing for a millisecond, the short requests' p99 on giong is 1.7 to
+1.8 times the best runtime's (Tokio's work stealing, on two cores). Uploads, 1.7 times as
+fast on Tokio at 1.0, are level now. macOS and Windows are correct but not tuned,
 and have no published speed numbers yet. The numbers below say where the design pays off
 and where it does not.
 
@@ -546,8 +547,9 @@ For each job a service has, try these in order and take the first that fits:
 Where a giong crate is not ahead, the sections linked above say so: over one shared
 connection giong-postgres is 7–9% below tokio-postgres at the median unless
 `Config::gather_answers` is on, a blocking `std`
-read of a whole small cached file beats every async one, Monoio spawns tasks faster and
-passes values within one thread faster than giong's `mpsc` (not than `sync::local`), and TLS handshakes cost the same on both once axum's
+read of a whole small cached file beats every async one, Monoio passes values within one
+thread faster than giong's `mpsc` (not than `sync::local`) and Glommio bounces a value
+between two tasks faster, and TLS handshakes cost the same on both once axum's
 rustls is set to the cipher suite giong-tls prefers.
 
 What `Compat` adds is measured on its own, on one TCP stream with no protocol on top

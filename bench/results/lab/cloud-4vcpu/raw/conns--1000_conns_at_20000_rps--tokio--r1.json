@@ -5,6 +5,7 @@
  "duration_s": 8,
  "requests": 160000,
  "rps": 20000.0,
+ "goodput_rps": 20000.1,
  "errors": 0,
  "connect_errors": 0,
  "unfinished": 0,
@@ -12,12 +13,12 @@
  "mb_in_per_s": 3.42,
  "latency": {
   "count": 160000,
-  "p50_us": 76.0,
-  "p90_us": 129.8,
-  "p99_us": 706.6,
-  "p999_us": 3072.0,
-  "p9999_us": 5292.0,
-  "max_us": 5858.1
+  "p50_us": 112.4,
+  "p90_us": 190.0,
+  "p99_us": 571.4,
+  "p999_us": 2547.7,
+  "p9999_us": 5259.3,
+  "max_us": 7172.0
  },
  "paths": [
   {
@@ -25,17 +26,17 @@
    "requests": 160000,
    "latency": {
     "count": 160000,
-    "p50_us": 76.0,
-    "p90_us": 129.8,
-    "p99_us": 706.6,
-    "p999_us": 3072.0,
-    "p9999_us": 5292.0,
-    "max_us": 5858.1
+    "p50_us": 112.4,
+    "p90_us": 190.0,
+    "p99_us": 571.4,
+    "p999_us": 2547.7,
+    "p9999_us": 5259.3,
+    "max_us": 7172.0
    }
   }
  ],
- "server_cpu_s": 2.53,
- "server_rss_kib": 16080,
- "server_hwm_kib": 16080,
- "cpu_us_per_req": 15.812
+ "server_cpu_s": 3.02,
+ "server_rss_kib": 16076,
+ "server_hwm_kib": 16076,
+ "cpu_us_per_req": 18.875
 }
