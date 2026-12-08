@@ -116,6 +116,8 @@ impl Setup {
         setup.pids.push(pid);
         let primary = direct(plain(setup.primary)).await;
         let replica = direct(plain(setup.replica)).await;
+        crate::nodes::assert_ours(&primary, setup.pids[0]).await;
+        crate::nodes::assert_ours(&replica, setup.pids[1]).await;
         wait_until("the replica to sync", || async {
             let info: String = replica
                 .query(&cmd("INFO").arg("replication"))
@@ -154,6 +156,8 @@ impl Setup {
                 config = config.password(pw);
             }
             let s = direct(config).await;
+            let pid = setup.pids[2 + setup.sentinels.iter().position(|p| *p == port).unwrap()];
+            crate::nodes::assert_ours(&s, pid).await;
             wait_until("the sentinels to find each other", || async {
                 let replicas: Vec<giong_redis::Value> = s
                     .query(&cmd("SENTINEL").arg("REPLICAS").arg(MASTER))

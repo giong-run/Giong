@@ -19,7 +19,8 @@ pub fn kill(pid: i32) {
 }
 
 /// A port for a server: below the ephemeral range, with `port + 10000`
-/// (a cluster node's bus port) free too.
+/// (a cluster node's bus port) free too, both reserved for this test
+/// binary (`server::reserve`).
 pub fn free_port(taken: &[u16]) -> u16 {
     let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()
@@ -36,8 +37,7 @@ pub fn free_port(taken: &[u16]) -> u16 {
         seed ^= seed >> 17;
         seed ^= seed << 5;
         let port = 10_000 + (seed % u32::from(to - 10_000)) as u16;
-        let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
-        if !taken.contains(&port) && free(port) && free(port + 10_000) {
+        if !taken.contains(&port) && crate::server::reserve(&[port, port + 10_000]) {
             return port;
         }
     }
@@ -66,6 +66,24 @@ pub fn spawn(bin: &Path, log: &Path, args: &[OsString]) -> i32 {
         let _ = child.wait();
     });
     rx.recv().unwrap() as i32
+}
+
+/// Checks that `client` is connected to the process `pid` the test started,
+/// not to another test's server that took the port first.
+pub async fn assert_ours(client: &giong_redis::Client, pid: i32) {
+    let info: String = client
+        .query(&giong_redis::cmd("INFO").arg("server"))
+        .await
+        .unwrap();
+    let serving = info
+        .lines()
+        .find_map(|l| l.strip_prefix("process_id:"))
+        .and_then(|p| p.trim().parse::<i32>().ok());
+    assert_eq!(
+        serving,
+        Some(pid),
+        "the port is served by another process than the one this test started"
+    );
 }
 
 /// Polls `check` until it holds, for at most 30 s.

@@ -165,6 +165,27 @@ pub fn closed_port() -> (socket2::Socket, u16) {
 /// the machine: Valkey 8.0 then failed to bind its TLS port and aborted, in
 /// a merge-queue run. Ports below the range are given out only on request,
 /// and the server is started again on other ports if one is taken anyway.
+/// The ports given out to the servers this test binary starts (the shared
+/// server, and the clusters and sentinels of single tests), so that tests
+/// picking ports at the same moment never pick the same one: the second
+/// server would fail to bind it, and that test would set up the first
+/// one's server (a merge-queue run saw a cluster node that already knew
+/// other nodes refuse `CLUSTER SET-CONFIG-EPOCH`).
+static RESERVED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// Reserves every port of `ports` for this test binary, if none is
+/// reserved already and each can be bound now.
+pub fn reserve(ports: &[u16]) -> bool {
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let free = ports
+        .iter()
+        .all(|p| !reserved.contains(p) && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok());
+    if free {
+        reserved.extend_from_slice(ports);
+    }
+    free
+}
+
 fn server_port(taken: &[u16]) -> u16 {
     let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()
@@ -182,7 +203,7 @@ fn server_port(taken: &[u16]) -> u16 {
         seed ^= seed >> 17;
         seed ^= seed << 5;
         let port = from + (seed % u32::from(to - from)) as u16;
-        if !taken.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if !taken.contains(&port) && reserve(&[port]) {
             return port;
         }
     }

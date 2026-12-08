@@ -107,6 +107,7 @@ impl TestCluster {
         let mut clients = Vec::new();
         for n in &mut tc.nodes {
             let c = connect(n.port).await;
+            crate::nodes::assert_ours(&c, n.pid).await;
             n.id = c.query(&cmd("CLUSTER").arg("MYID")).await.unwrap();
             clients.push(c);
         }
