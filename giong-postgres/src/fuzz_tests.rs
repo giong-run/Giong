@@ -119,6 +119,24 @@ fn the_url_parser_never_panics() {
 }
 
 #[test]
+fn the_array_parser_never_panics() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let seeds: [&[u8]; 6] = [
+        b"\x05{a,\"b c\",NULL,\"say \\\"hi\\\"\"}",
+        b"\x02{1,-2,NULL}",
+        b"\x04{\"2026-01-01 05:30:00.5+05:30\",NULL}",
+        b"\x01{\"\\\\x00ff\"}",
+        b"\x06{(1,1),(0,0);(3,3),(2,2)}",
+        b"\x02[0:1]={7,8}",
+    ];
+    for _ in 0..20_000 {
+        let mut input = seeds[rng.below(seeds.len())].to_vec();
+        mutate(&mut rng, &mut input);
+        crate::fuzzing::check_array(&input);
+    }
+}
+
+#[test]
 fn scram_never_panics_on_server_messages() {
     let mut rng = Rng(0x94D0_49BB_1331_11EB);
     let seed = b"r=abcdefXYZ,s=QUJDREVGR0g=,i=16".to_vec();

@@ -3,6 +3,7 @@
 
 #[cfg(feature = "allocator-api")]
 mod arena;
+mod arrays;
 mod auth;
 mod client;
 #[cfg(feature = "copy")]
