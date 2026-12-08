@@ -1,4 +1,4 @@
-//! Timers: [`sleep`], [`sleep_until`] and [`timeout`].
+//! Timers: [`sleep`], [`sleep_until`], [`timeout`] and [`interval`].
 //!
 //! Timers live in user space, in a per-worker hierarchical timing wheel. The
 //! event loop passes the nearest deadline to `io_uring_enter` as its wait
@@ -23,6 +23,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 pub use std::time::Instant;
+
+mod interval;
+pub use interval::{interval, interval_at, Interval, MissedTickBehavior};
 
 use crate::observe::clock_ns;
 use crate::runtime;

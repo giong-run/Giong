@@ -58,9 +58,11 @@ fn main() -> std::io::Result<()> {
 - **Per worker: `Rc<RefCell<T>>`**, built inside the worker's future. Never hold a
   `borrow_mut()` across an `.await`: another task on the same worker would panic on it.
 - **Across workers: immutable data in an `Arc`, atomics, or channels.** `giong::sync` has
-  `mpsc` (unbounded and bounded) and `oneshot`. Tokio's `sync` module (`Semaphore`,
-  `Notify`, `watch`, `broadcast`) needs no Tokio runtime and works on giong:
-  `tokio = { version = "1", default-features = false, features = ["sync"] }`.
+  `mpsc` (unbounded and bounded), `oneshot`, `broadcast` (every receiver gets every value)
+  and `watch` (the latest value, for configuration and state). For waiting on each other:
+  `Semaphore` to limit how many tasks do something at once, `Notify` to wake tasks without
+  data, and `Mutex` or `RwLock` only for data a task must hold across an `.await`; data
+  touched between awaits only is cheaper behind `std::sync::Mutex`.
 - **Work for another worker** goes through `Handle::spawn_on(worker, || async { .. })`, or
   `Handle::spawn_balanced(|| async { .. })` for the first idle one. A task never moves once
   it has started.

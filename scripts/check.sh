@@ -27,7 +27,8 @@
 #                               LeakSanitizer (needs nightly with the rust-src
 #                               component): reads and writes out of bounds or
 #                               after free, double frees, leaks
-#   scripts/check.sh loom       model-check the wake-up handshakes (src/notify.rs)
+#   scripts/check.sh loom       model-check the wake-up handshakes (src/notify.rs,
+#                               the oneshot channel and the waiting primitives of giong::sync)
 #                               with loom, then run the same race on this CPU
 #   scripts/check.sh kani       prove the unsafe core with the Kani model checker
 #                               (`cargo install --locked kani-verifier --version
@@ -203,6 +204,8 @@ run_loom() {
         cargo test --release --quiet --lib notify
     RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loom" \
         cargo test --release --quiet --lib sync::oneshot
+    RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loom" \
+        cargo test --release --quiet --lib sync::loom_models
     echo "== lost wake-up race on real hardware"
     cargo test --release --quiet --test wake -- --ignored
 }
@@ -234,7 +237,7 @@ run_miri() {
     # are marked `#[cfg_attr(miri, ignore = "why")]`. Miri has no sendmsg,
     # SO_REUSEPORT or Unix sockets, so the network tests stay out, except for
     # the file test in cancel.rs.
-    local files=(fs executor channels observe time multi task)
+    local files=(fs executor channels sync_wait observe time multi task)
     for file in "${files[@]}"; do
         echo "== Miri: tests/$file.rs"
         cargo +nightly miri test --quiet --test "$file"

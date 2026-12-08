@@ -1,14 +1,42 @@
-//! Message passing between tasks — on the same worker, across workers, or
-//! from threads outside the runtime.
+//! Message passing and waiting between tasks — on the same worker, across
+//! workers, or from threads outside the runtime.
 //!
 //! Workers share nothing by default; when they do need to talk, they send
 //! messages. giong's wakers are thread-safe, so the receiving task is woken
 //! correctly no matter which thread the message comes from.
+//!
+//! * Channels: [`mpsc`] (many senders, one receiver), [`oneshot`] (one
+//!   value), [`broadcast`] (every receiver gets every value) and [`watch`]
+//!   (the latest value).
+//! * Waiting for each other: [`Mutex`] and [`RwLock`] for data a task holds
+//!   across an `.await`, [`Semaphore`] to limit how many tasks do something
+//!   at once, and [`Notify`] to wake tasks without passing data.
+//!
+//! The types here are `Send` and `Sync` and serve tasks of every worker:
+//! waiters are queued in order, inside their own futures (waiting
+//! allocates nothing), and taking or giving back a lock or a permit with
+//! nobody waiting is a single atomic compare-and-swap. Each `async fn` says
+//! whether it is cancel safe.
 
 mod bounded;
+pub mod broadcast;
 #[cfg(feature = "unstable-local-sync")]
 pub mod local;
+#[cfg(all(loom, test))]
+mod loom_models;
+mod mutex;
+mod notify;
 pub mod oneshot;
+mod rwlock;
+mod semaphore;
+mod shim;
+mod wait;
+pub mod watch;
+
+pub use mutex::{Mutex, MutexGuard, OwnedMutexGuard, TryLockError};
+pub use notify::{Notified, Notify};
+pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+pub use semaphore::{AcquireError, OwnedPermit, Permit, Semaphore, TryAcquireError};
 
 pub mod mpsc {
     //! Multi-producer, single-consumer channels: [`unbounded`] takes every
