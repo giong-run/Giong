@@ -927,8 +927,12 @@ impl Worker {
         let send_delay_ticks = send_delay_ticks(cfg.send_delay, driver_kind);
         #[cfg(target_os = "linux")]
         let short_first_ticks = cfg.short_first.then(crate::driver::long_poll_ticks);
+        // Off the driver's tick clock (Linux only), the option does nothing.
         #[cfg(not(target_os = "linux"))]
-        let short_first_ticks: Option<u32> = None;
+        let short_first_ticks: Option<u32> = {
+            let _ = cfg.short_first;
+            None
+        };
         if short_first_ticks.is_some() {
             shared.mode.fetch_or(SHORT_FIRST, Ordering::Relaxed);
         }
