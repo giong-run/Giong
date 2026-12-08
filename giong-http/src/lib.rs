@@ -105,6 +105,7 @@ mod heap;
 #[cfg(any(test, fuzzing))]
 mod invariants;
 mod memory;
+mod overload;
 mod park;
 mod parse;
 mod priority;

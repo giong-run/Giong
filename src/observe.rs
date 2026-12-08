@@ -168,6 +168,10 @@ pub(crate) struct Counters {
     /// hang guard takes it for waiting, not for a hang. Written only by
     /// workers that spin.
     spinning: AtomicBool,
+    /// Times the worker ran out of work: it went to sleep, or to busy-poll
+    /// for work, with nothing known to be waiting for it (see
+    /// [`rests`]). Written only by the worker.
+    rests: AtomicU64,
     /// Holds a sleep between its clock reading and its announcement, so a
     /// test can read the counters there. A field, not a static, so that the
     /// workers of other tests are not touched.
@@ -301,6 +305,7 @@ impl Counters {
             polling: AtomicPtr::new(ptr::null_mut()),
             driver: AtomicU8::new(0),
             spinning: AtomicBool::new(false),
+            rests: AtomicU64::new(0),
             #[cfg(test)]
             gap: Gap::default(),
         }
@@ -449,6 +454,12 @@ impl Counters {
     #[cfg(all(target_os = "linux", not(miri)))]
     pub(crate) fn spin_ns(&self) -> u64 {
         self.spin_ns.load(Ordering::Relaxed)
+    }
+
+    /// The worker ran out of work (see [`rests`]).
+    #[inline]
+    pub(crate) fn rested(&self) {
+        Self::bump(&self.rests, 1);
     }
 
     /// The worker starts (`true`) or stops busy-polling for work.
@@ -706,6 +717,29 @@ impl fmt::Debug for Local {
             .field("sources", &self.sources.borrow().len())
             .finish()
     }
+}
+
+/// How many times the calling worker has run out of work: it had no task
+/// to run and went to sleep, or to busy-poll for work, with nothing known
+/// to be waiting for it (on io_uring: nothing in the completion queue and
+/// no deferred task work in the kernel, which an `io_uring_enter` only
+/// turns into a part of its completions at a time). `None` outside a
+/// worker.
+///
+/// Between two readings that differ, nothing waited for the worker longer
+/// than the time between them: everything that had arrived was taken.
+/// For the crates of this workspace (giong-http's `max_queue_delay`); not
+/// part of the API.
+///
+/// The first call on a worker starts the count: from then on, before each
+/// sleep, the worker looks whether the driver has anything (a system call
+/// on epoll and kqueue, a memory read on io_uring).
+#[doc(hidden)]
+pub fn rests() -> Option<u64> {
+    runtime::try_with_worker(|w| {
+        w.rests_watched.set(true);
+        w.shared.counters.rests.load(Ordering::Relaxed)
+    })
 }
 
 /// Describes the current worker in detail.

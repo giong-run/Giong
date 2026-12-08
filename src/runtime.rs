@@ -731,6 +731,10 @@ pub(crate) struct Worker {
     /// How long to busy-poll before a sleep: `spin`, or with
     /// [`Builder::spin_when_busy`] its time.
     park_spin: Option<Duration>,
+    /// Whether the worker counts its rests (`observe::rests`): set by the
+    /// first reading, since telling one costs a look at the driver before
+    /// each sleep (a system call on a readiness driver).
+    pub(crate) rests_watched: Cell<bool>,
     /// `park_spin` spins only when the last sleep lasted at most this long,
     /// in nanoseconds: `u64::MAX` for `spin`, which always does.
     spin_after_ns: u64,
@@ -1051,6 +1055,7 @@ impl Worker {
             next_task_uid: Cell::new(1),
             spin: cfg.spin,
             park_spin: cfg.spin.or(cfg.spin_busy),
+            rests_watched: Cell::new(false),
             spin_after_ns: match (cfg.spin, cfg.spin_busy) {
                 (None, Some(busy)) => u64::try_from(busy.as_nanos()).unwrap_or(u64::MAX) - 1,
                 _ => u64::MAX,
@@ -1353,6 +1358,9 @@ impl Worker {
             // as well as after, so that a reader sees a sleep in progress.
             let sleeps = matches!(mode, Park::Wait(_));
             if sleeps {
+                if self.rests_watched.get() {
+                    self.note_rest();
+                }
                 self.shared.counters.sleeping();
             }
             let graveyard = self.driver.borrow_mut().park(mode);
@@ -1819,6 +1827,19 @@ impl Worker {
 
     /// Busy-polls for up to `spin`. Returns `true` as soon as there is
     /// something to do: a completion, a cross-thread wake-up or a due timer.
+    /// With no task to run, before a sleep or a spin: counts a rest
+    /// (`observe::rests`) if the driver has nothing either, not even what
+    /// the kernel holds back (io_uring's deferred task work, a readiness
+    /// driver's events not yet asked for). What it finds is kept for the
+    /// park that follows.
+    #[cold]
+    #[inline(never)]
+    fn note_rest(&self) {
+        if !self.driver.borrow_mut().has_completions() {
+            self.shared.counters.rested();
+        }
+    }
+
     fn spin_for_work(&self, spin: Duration) -> bool {
         /// Says the worker stopped spinning, on every way out.
         struct Spinning<'a>(&'a observe::Counters);
@@ -1829,6 +1850,9 @@ impl Worker {
         }
         self.shared.counters.set_spinning(true);
         let _spinning = Spinning(&self.shared.counters);
+        if self.rests_watched.get() {
+            self.note_rest();
+        }
         let start = Instant::now();
         let deadline = match self.timers.borrow().next_deadline() {
             Some(timer) => timer.min(start + spin),
@@ -1836,9 +1860,9 @@ impl Worker {
         };
         // Spinning uses the CPU but is not work: balanced listeners that go
         // by CPU time take it off the thread's CPU time when they tell how
-        // busy a worker is. It
-        // is counted at every clock read, so that a long spin shows while
-        // it lasts.
+        // busy a worker is, and giong-http's overload control counts it as
+        // idle (`observe::idle_time`). It is counted at every clock read, so
+        // that a long spin shows while it lasts.
         let mut counted = start;
         loop {
             // Reading the clock costs about as much as the checks, so look at
@@ -1849,18 +1873,14 @@ impl Worker {
                     || self.driver.borrow_mut().has_completions()
                     || (self.park_work.get() & PARK_PROBES != 0 && self.fire_probes(false))
                 {
-                    if self.rt.by_cpu_time {
-                        self.shared.counters.spun(counted.elapsed());
-                    }
+                    self.shared.counters.spun(counted.elapsed());
                     return true;
                 }
                 std::hint::spin_loop();
             }
             let now = Instant::now();
-            if self.rt.by_cpu_time {
-                self.shared.counters.spun(now - counted);
-                counted = now;
-            }
+            self.shared.counters.spun(now - counted);
+            counted = now;
             if now >= deadline {
                 // A due timer is work; an expired spin budget is not.
                 return self

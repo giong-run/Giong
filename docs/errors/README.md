@@ -181,6 +181,7 @@ when it is no longer raised.
 | [GIONG-E1132](E1132.md) | `WebSocketCompression` | cannot decompress WebSocket message |
 | [GIONG-E1133](E1133.md) | `WebSocketQueueFull` | WebSocket send queue full |
 | [GIONG-E1134](E1134.md) | `WebSocketConnect` | WebSocket upgrade refused |
+| [GIONG-E1135](E1135.md) | `HttpServerOverloaded` | the server is overloaded |
 
 ## giong-web
 

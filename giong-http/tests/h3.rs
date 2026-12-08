@@ -70,6 +70,23 @@ impl Handler for App {
                     .header("content-type", "text/event-stream")
                     .body(body)
             }
+            "/hog" => {
+                // 64 tasks that each compute 1 ms per turn for 1.5 s: ready
+                // work waits about 64 ms for the worker.
+                let until = std::time::Instant::now() + Duration::from_millis(1500);
+                for _ in 0..64 {
+                    drop(giong::spawn(async move {
+                        while std::time::Instant::now() < until {
+                            let turn = std::time::Instant::now();
+                            while turn.elapsed() < Duration::from_millis(1) {
+                                std::hint::spin_loop();
+                            }
+                            giong::yield_now().await;
+                        }
+                    }));
+                }
+                Response::text("hogging")
+            }
             _ => Response::new(404),
         }
     }
@@ -271,4 +288,89 @@ fn a_client_without_credit_for_the_control_stream_is_closed() {
             other => panic!("{other}"),
         }
     });
+}
+
+/// With `max_queue_delay`, a worker that ready work waits for longer than
+/// that rejects part of the new request streams with H3_REQUEST_REJECTED
+/// (which tells the client nothing was done), and the connection goes on.
+#[test]
+fn an_overloaded_worker_rejects_part_of_the_new_requests() {
+    let (server_tls, client_tls) = tls();
+    let (tx, rx) = std::sync::mpsc::channel::<SocketAddr>();
+    let server = std::thread::spawn(move || {
+        giong::Builder::new()
+            .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+            .block_on(async move {
+                let endpoint = giong_quic::Endpoint::server(
+                    "127.0.0.1:0".parse().unwrap(),
+                    giong_quic::ServerConfig::new(server_tls).unwrap(),
+                )
+                .unwrap();
+                tx.send(endpoint.local_addr().unwrap()).unwrap();
+                let server = Server::new().max_queue_delay(Duration::from_millis(5));
+                let serve = server.serve_h3(endpoint, App);
+                let _ = giong::time::timeout(Duration::from_secs(30), serve).await;
+            })
+            .unwrap();
+    });
+    let addr = rx.recv().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+        let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        let drive = tokio::spawn(async move {
+            let end = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            end.to_string()
+        });
+        let (status, _, body) = fetch(sender.clone(), "GET", "/hog", None).await;
+        assert_eq!((status, &body[..]), (200, &b"hogging"[..]));
+
+        let (mut served, mut rejected) = (0, 0);
+        let until = std::time::Instant::now() + Duration::from_millis(1400);
+        while std::time::Instant::now() < until {
+            let mut sender = sender.clone();
+            let request = http::Request::get("https://localhost/").body(()).unwrap();
+            let mut stream = sender.send_request(request).await.unwrap();
+            let _ = stream.finish().await;
+            match stream.recv_response().await {
+                Ok(response) => {
+                    assert_eq!(response.status(), 200);
+                    while stream.recv_data().await.unwrap().is_some() {}
+                    served += 1;
+                }
+                Err(e) => {
+                    let text = e.to_string();
+                    assert!(text.contains("H3_REQUEST_REJECTED"), "{text}");
+                    rejected += 1;
+                }
+            }
+        }
+        assert!(rejected > 0, "served {served}, rejected none");
+
+        // Once the worker keeps up, requests are served again.
+        let start = std::time::Instant::now();
+        loop {
+            let mut sender = sender.clone();
+            let request = http::Request::get("https://localhost/").body(()).unwrap();
+            let mut stream = sender.send_request(request).await.unwrap();
+            let _ = stream.finish().await;
+            if stream.recv_response().await.is_ok() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "still rejected");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!drive.is_finished(), "the connection was closed");
+        drop(sender);
+        endpoint.close(0u32.into(), b"done");
+    });
+    drop(server);
 }
