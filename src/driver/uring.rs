@@ -1224,13 +1224,13 @@ fn buffer_ring_error(release: &str, e: io::Error) -> io::Error {
 const LONG_POLL_US: u64 = 50;
 
 /// A cheap counter for that limit, its low 32 bits: the time-stamp counter
-/// on x86-64, the virtual counter on AArch64, else the monotonic clock in
-/// nanoseconds. Only wrapping differences of it are used, against
+/// on x86-64, the virtual counter on AArch64, else (and under Miri, which
+/// runs no inline assembly) the monotonic clock in nanoseconds. Only wrapping differences of it are used, against
 /// [`long_poll_ticks`]; they wrap after a second or more, when a poll that
 /// long is caught at the turn's end instead.
 #[inline(always)]
 pub(crate) fn ticks() -> u32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let lo: u32;
         // SAFETY: `rdtsc` reads the time-stamp counter into edx:eax and
@@ -1245,7 +1245,7 @@ pub(crate) fn ticks() -> u32 {
         }
         lo
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         let t: u64;
         // SAFETY: Linux lets user space read the virtual counter
@@ -1259,7 +1259,7 @@ pub(crate) fn ticks() -> u32 {
         }
         t as u32
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         crate::sys::instant_ns() as u32
     }
@@ -1270,11 +1270,11 @@ pub(crate) fn ticks() -> u32 {
 /// limit 35-53 us at 3-2 GHz; it needs no precision.
 #[inline(always)]
 pub(crate) fn long_poll_ticks() -> u32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         (LONG_POLL_US * 2_100) as u32
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         let freq: u64;
         // SAFETY: Linux lets user space read the counter's frequency; the
@@ -1288,7 +1288,7 @@ pub(crate) fn long_poll_ticks() -> u32 {
         }
         (freq * LONG_POLL_US / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         (LONG_POLL_US * 1000) as u32
     }
