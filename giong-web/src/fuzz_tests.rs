@@ -83,6 +83,47 @@ fn the_gzip_fuzz_seeds_round_trip() {
     assert!(n >= 4, "{n} seeds");
 }
 
+#[test]
+fn multipart_bodies_read_the_same_whole_and_in_pieces() {
+    let mut rng = Rng(0x510e_527f_ade6_82d1);
+    // Pieces a form is made of, so that random ones are often nearly valid.
+    let words: [&[u8]; 12] = [
+        b"--B0undary",
+        b"\r\n",
+        b"--",
+        b"Content-Disposition: form-data; name=\"a\"",
+        b"; filename=\"../x\\y.bin\"",
+        b"Content-Type: text/plain",
+        b"data",
+        b"\r\n--B0undar",
+        b" ",
+        b"\xff\x00",
+        b"name=",
+        b";",
+    ];
+    for _ in 0..3_000 {
+        let mut data = vec![rng.below(256) as u8, rng.below(256) as u8];
+        for _ in 0..rng.below(40) {
+            data.extend_from_slice(words[rng.below(words.len() as u64) as usize]);
+        }
+        crate::fuzzing::check_multipart(&data);
+    }
+}
+
+#[test]
+fn the_multipart_fuzz_seeds_read_the_same_whole_and_in_pieces() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/seeds/multipart");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return; // The published crate leaves fuzz/ out.
+    };
+    let mut n = 0;
+    for entry in entries {
+        crate::fuzzing::check_multipart(&std::fs::read(entry.unwrap().path()).unwrap());
+        n += 1;
+    }
+    assert!(n >= 5, "{n} seeds");
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn every_request_gets_a_well_formed_answer() {

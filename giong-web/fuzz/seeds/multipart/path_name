@@ -1,0 +1,5 @@
+!--B0undary
+Content-Disposition: form-data; name="f"; filename="../a\\b/c"; filename*=UTF-8''%2E%2E
+
+x
+--B0undary--

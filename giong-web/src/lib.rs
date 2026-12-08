@@ -119,6 +119,7 @@ mod json;
 mod log;
 pub mod metrics;
 pub mod middleware;
+pub mod multipart;
 mod next;
 mod percent;
 mod req;

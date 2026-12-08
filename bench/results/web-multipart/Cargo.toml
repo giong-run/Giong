@@ -1,0 +1,13 @@
+[package]
+name = "mpbench"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+giong-web = { path = "../../../giong-web" }
+multer = "3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-executor = "0.3"
+bytes = "1"
+[workspace]
+[profile.release]
+debug = 1
