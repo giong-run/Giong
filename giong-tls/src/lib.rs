@@ -137,6 +137,19 @@ pub mod fuzzing {
     pub use crate::records::check_records;
 }
 
+/// What giong's other crates use of giong-tls's own cryptography: ECDSA
+/// P-384 verification for giong-web's `jwt` feature (`ES384` tokens). Not
+/// part of the API: hidden from the documentation, outside the semver
+/// promise, and it may change in any release.
+#[doc(hidden)]
+pub mod sibling {
+    /// Whether `signature` (DER) is an ECDSA signature by `public_key` (an
+    /// uncompressed P-384 point) of the message whose hash is `digest`.
+    pub fn p384_verify(public_key: &[u8], digest: &[u8], signature: &[u8]) -> bool {
+        crate::pq::p384::verify(public_key, digest, signature)
+    }
+}
+
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashSet;
 use std::ffi::OsStr;

@@ -1,0 +1,15 @@
+[package]
+name = "jwtbench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+giong-web = { path = "../../../giong-web", features = ["jwt"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+debug = 1

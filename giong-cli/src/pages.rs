@@ -2251,6 +2251,31 @@ The two `RateLimit` fields are those of the IETF draft draft-ietf-httpapi-rateli
 
 [All error codes](README.md)
 "#),
+    (1217, r#"# GIONG-E1217: missing or invalid bearer token
+
+Raised by giong-web's `Jwt` middleware and `Req::claims` (feature `jwt`), answered with `401 Unauthorized` and `WWW-Authenticate: Bearer`. In code: `giong::error::Code::WebUnauthorized`.
+
+## What happened
+
+The route needs a JSON Web Token in `Authorization: Bearer <token>`, and the request had none, or one that did not pass. The detail says which check failed:
+
+- no token: `WWW-Authenticate: Bearer`, with no error code (RFC 6750);
+- a token that is not a signed JWT, is over 8 KiB, or has `crit` header extensions;
+- no key for the token's `alg` (or for its `kid`): the key decides the algorithm, so `alg: none` and a token signed with HMAC using a public key are refused here;
+- a signature that does not match;
+- no `exp`, or one that has passed; an `nbf` or `iat` in the future (each give or take the leeway, 60 s by default);
+- another `iss` than `Jwt::issuer`; an `aud` that does not name `Jwt::audience`, or an `aud` when no audience is set;
+- from `Req::claims`: no verified token on this request (no `Jwt` on the route, or `Jwt::optional` and no token sent), or claims that do not fit the type asked for.
+
+Every refusal but the first carries `WWW-Authenticate: Bearer error="invalid_token"`.
+
+## How to fix it
+
+- As a client: get a fresh token from the issuer and send it as `Authorization: Bearer <token>`. An expired token is refused however good its signature.
+- As the service: check that `JwtKeys` holds the issuer's current keys (its JWK Set, or the public key in PEM), that `issuer` and `audience` are spelled as the tokens spell them, and that the machine's clock is right. A handler that reads claims a token may lack should make those fields `Option` or `#[serde(default)]`.
+
+[All error codes](README.md)
+"#),
     (1218, r#"# GIONG-E1218: rate limit table full: requests passed uncounted
 
 Written to standard error by giong-web's `RateLimit` middleware, as a JSON line with `"event":"rate_limit_table_full"`, at most once a minute per table. In code: `giong::error::Code::WebRateLimitTableFull`. No request fails with it.
@@ -2266,6 +2291,28 @@ The table fails open on purpose: refusing new keys instead would let a flood of 
 - If that many clients are real, raise the bound: `RateLimit::per_ip("api", 100, Duration::from_secs(60)).max_keys(1_000_000)`. Each key costs 16 bytes plus the hash table's spare room, about 25 bytes in all.
 - If not, something is sending from many addresses or with many keys at once: limit it before the service (a firewall, a load balancer), or count by a key the client cannot choose freely, such as an authenticated user with `RateLimit::per_key`.
 - A shorter window (`per`) also helps: keys empty sooner and are dropped sooner.
+
+[All error codes](README.md)
+"#),
+    (1220, r#"# GIONG-E1220: invalid key for checking tokens
+
+Raised by giong-web's `JwtKeys` (feature `jwt`) when a key is added: `ed25519_pem`, `ec_pem`, `rsa_pem` and `jwks` return it as an error. In code: `giong::error::Code::WebJwtKey`.
+
+## What happened
+
+The key given cannot be used to check tokens. The message says why:
+
+- the text holds no PEM block, or not a public one: a `PRIVATE KEY` or a `CERTIFICATE` was given where the public key belongs;
+- the PEM holds another kind of key than the method is for (`ec_pem` given an RSA key);
+- a kind of key giong-web does not check tokens with: EC keys on curves other than P-256 and P-384 (`ES512` is not supported);
+- an RSA key under 2,048 bits;
+- a JWK Set that is not JSON or has no `"keys"` array, a key in it that is malformed (a coordinate of the wrong length, an `"oct"` key without an HMAC `"alg"` or under 32 bytes), an `"alg"` that does not fit its key, or no key that can be used at all.
+
+## How to fix it
+
+- Give the issuer's public key: `openssl pkey -in key.pem -pubout` writes it from a private key, and identity providers publish theirs as a JWK Set at the `jwks_uri` of their `/.well-known/openid-configuration`.
+- Use the method for the key's kind, or `jwks` for a set of keys of any kinds.
+- Replace keys that are too weak: RSA of 2,048 bits or more, HMAC secrets of 32 random bytes or more.
 
 [All error codes](README.md)
 "#),

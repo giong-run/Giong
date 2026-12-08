@@ -343,3 +343,33 @@ fn the_fuzz_seeds_are_valid_requests() {
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 200, 200, 200, 201, 204, 405]);
 }
+
+/// Random tokens, and signed tokens changed at a random byte.
+#[cfg(feature = "jwt")]
+#[test]
+fn random_tokens_are_checked_without_panics() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let parts: [&[u8]; 8] = [
+        b"eyJhbGciOiJIUzI1NiJ9",
+        b".",
+        b"e30",
+        b"eyJleHAiOjF9",
+        b"AAAA",
+        b"-_",
+        b"\xff",
+        b"=",
+    ];
+    for _ in 0..3000 {
+        let mut data = vec![(next() & 0xff) as u8];
+        for _ in 0..next() % 12 {
+            data.extend_from_slice(parts[(next() % 8) as usize]);
+        }
+        crate::fuzzing::check_jwt(&data);
+    }
+}

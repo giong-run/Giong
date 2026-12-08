@@ -116,6 +116,8 @@ mod fuzz_tests;
 pub mod fuzzing;
 mod header;
 mod json;
+#[cfg(feature = "jwt")]
+pub mod jwt;
 mod log;
 pub mod metrics;
 pub mod middleware;

@@ -17,6 +17,10 @@
 //!   whole and in pieces of sizes the input picks: both reads agree, part
 //!   for part, error for error, and every file name is a bare name.
 //!
+//! * [`check_jwt`] (feature `jwt`): the input as a token, and in the
+//!   claims of a token signed here, then changed at a byte the input
+//!   picks: no panic, the signed token passes, the changed one does not.
+//!
 //! [`Compression`]: crate::middleware::Compression
 
 use std::future::Future;
@@ -393,4 +397,84 @@ pub fn bench_multipart(boundary: &str, pieces: &[&[u8]]) -> usize {
             },
         }
     }
+}
+
+/// The HMAC secret of [`check_jwt`]'s tokens.
+#[cfg(feature = "jwt")]
+const JWT_SECRET: &[u8] = b"the fuzz target's secret, 32 bytes or more";
+
+/// `data` as a token; then a token whose claims carry `data` (after its
+/// first byte), signed here, and the same token changed at the byte
+/// `data`'s first byte picks. Panics if the signed token is refused or
+/// the changed one passes.
+#[cfg(feature = "jwt")]
+pub fn check_jwt(data: &[u8]) {
+    use crate::jwt::{Hmac, JwtKeys, Rules};
+    let keys = JwtKeys::new().hmac(None, Hmac::Hs256, JWT_SECRET);
+    let rules = Rules {
+        issuer: None,
+        audience: None,
+        leeway: 0.0,
+    };
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = keys.verify(text, 0.0, &rules);
+    }
+    // A token over the input's claims, valid until the end of time.
+    let (at, claims) = match data.split_first() {
+        Some((&at, rest)) => (usize::from(at), rest),
+        None => return,
+    };
+    let encode = |b: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for c in b.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..=c.len() {
+                out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
+            }
+        }
+        out
+    };
+    // Short enough that the token stays under the 8 KiB limit.
+    let claims = &claims[..claims.len().min(2000)];
+    let hex: String = claims.iter().map(|b| format!("{b:02x}")).collect();
+    let claims = format!(r#"{{"exp":9999999999,"d":"{hex}"}}"#);
+    let message = format!(
+        "{}.{}",
+        encode(br#"{"alg":"HS256"}"#),
+        encode(claims.as_bytes())
+    );
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, JWT_SECRET);
+    let sig = ring::hmac::sign(&key, message.as_bytes());
+    let token = format!("{message}.{}", encode(sig.as_ref()));
+    if let Err(why) = keys.verify(&token, 0.0, &rules) {
+        panic!("a token signed here was refused: {why:?}: {token}");
+    }
+    let mut changed = token.clone().into_bytes();
+    let at = at % changed.len();
+    changed[at] = match changed[at] {
+        b'.' => b'A',
+        b'A' => b'B',
+        _ => b'A',
+    };
+    if let Ok(changed) = String::from_utf8(changed) {
+        assert!(
+            keys.verify(&changed, 0.0, &rules).is_err(),
+            "a changed token passed: {changed}"
+        );
+    }
+}
+
+/// Verifies `token` with `keys` at `now` (seconds), with no issuer or
+/// audience: for benchmarks.
+#[cfg(feature = "jwt")]
+pub fn bench_jwt(keys: &crate::jwt::JwtKeys, token: &str, now: f64) -> bool {
+    let rules = crate::jwt::Rules {
+        issuer: None,
+        audience: None,
+        leeway: 0.0,
+    };
+    keys.verify(token, now, &rules).is_ok()
 }
