@@ -494,10 +494,10 @@ mod tests {
                 libc::SYS_futex
             );
             assert_eq!(parse_syscall(&futex).as_deref(), Some("futex"));
+            let resumed = format!("{} 0x0 0x0", libc::SYS_restart_syscall);
+            assert_eq!(parse_syscall(&resumed).as_deref(), Some("restart_syscall"));
         }
         assert_eq!(parse_syscall("running\n"), None);
-        let resumed = format!("{} 0x0 0x0", libc::SYS_restart_syscall);
-        assert_eq!(parse_syscall(&resumed).as_deref(), Some("restart_syscall"));
         assert_eq!(parse_syscall("-1 0x7ffd 0x7f00\n"), None);
         assert_eq!(parse_syscall("").as_deref(), None);
         assert_eq!(
