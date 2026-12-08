@@ -739,10 +739,7 @@ fn many_tasks_woken_in_any_order_keep_their_order_with_short_polls_first() {
 /// per turn.
 #[cfg(target_os = "linux")]
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "times polls against 50 us; under Miri every poll takes longer than that"
-)]
+#[cfg_attr(miri, ignore = "every poll takes longer than 50 us under Miri")]
 fn short_polls_first_polls_a_long_task_after_the_short_ones() {
     fn log(builder: giong::Builder) -> Vec<usize> {
         builder
