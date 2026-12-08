@@ -50,7 +50,13 @@ fn a_blocking_call_is_reported_with_its_task_and_system_call() {
         let cpu = hang.cpu.expect("the worker's CPU time is read on Linux");
         assert!(cpu * 2 < hang.blocked, "a sleep uses no CPU: {hang:?}");
         let call = hang.syscall.as_deref().unwrap_or_default();
-        assert!(call.contains("sleep"), "{hang:?}");
+        // A sleep interrupted and resumed by the kernel reads as
+        // restart_syscall: under the sandbox, io_uring's task work for a
+        // probe ring the worker closed interrupts it a few ms in.
+        assert!(
+            call.contains("sleep") || call == "restart_syscall",
+            "{hang:?}"
+        );
     }
 }
 

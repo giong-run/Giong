@@ -58,6 +58,9 @@ pub struct Hang {
     /// `"clock_nanosleep"` (`std::thread::sleep`), read from `/proc`
     /// (Linux); `None` when it was running its own code or where that cannot
     /// be read. A call without a name here reads as `"syscall 123"`.
+    /// `"restart_syscall"` is a sleep, poll or futex wait with a timeout
+    /// that the kernel interrupted and resumed, which hides the original
+    /// call.
     pub syscall: Option<String>,
 }
 
@@ -422,6 +425,11 @@ fn syscall_name(n: i64) -> Option<&'static str> {
         (SYS_io_uring_enter, "io_uring_enter"),
         (SYS_sched_yield, "sched_yield"),
         (SYS_getrandom, "getrandom"),
+        // A sleep, poll or futex wait with a timeout that was interrupted
+        // (by a stop, a signal without a handler, or io_uring task work
+        // after a ring the thread used was closed) and that the kernel
+        // resumed: the original call's number is gone.
+        (SYS_restart_syscall, "restart_syscall"),
     ];
     names.iter().find(|(s, _)| *s == n).map(|(_, name)| *name)
 }
@@ -488,6 +496,8 @@ mod tests {
             assert_eq!(parse_syscall(&futex).as_deref(), Some("futex"));
         }
         assert_eq!(parse_syscall("running\n"), None);
+        let resumed = format!("{} 0x0 0x0", libc::SYS_restart_syscall);
+        assert_eq!(parse_syscall(&resumed).as_deref(), Some("restart_syscall"));
         assert_eq!(parse_syscall("-1 0x7ffd 0x7f00\n"), None);
         assert_eq!(parse_syscall("").as_deref(), None);
         assert_eq!(
