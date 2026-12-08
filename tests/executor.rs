@@ -602,7 +602,7 @@ fn a_task_left_for_the_turn_end_can_be_aborted_or_dropped() {
 /// the queue.
 #[test]
 fn many_tasks_woken_in_any_order_run_in_the_order_of_their_wake_ups() {
-    wake_many_tasks_in_a_shuffled_order(giong::Builder::new());
+    wake_many_tasks_in_a_shuffled_order(giong::Builder::new(), true);
 }
 
 /// The same with [`giong::Builder::max_send_delay`], whose turns watch for
@@ -611,10 +611,16 @@ fn many_tasks_woken_in_any_order_run_in_the_order_of_their_wake_ups() {
 fn many_tasks_woken_in_any_order_keep_their_order_with_max_send_delay() {
     wake_many_tasks_in_a_shuffled_order(
         giong::Builder::new().max_send_delay(std::time::Duration::from_millis(1)),
+        true,
     );
 }
 
-fn wake_many_tasks_in_a_shuffled_order(builder: giong::Builder) {
+/// `exact`: the tasks must run in the order of their wake-ups. Without it,
+/// some may be left to the end of the turn (`short_polls_first` leaves a
+/// task there when a poll of it measured long, as one interrupted on a busy
+/// machine can): each task still runs once a round, and those that were not
+/// left keep their order, as do those that were.
+fn wake_many_tasks_in_a_shuffled_order(builder: giong::Builder, exact: bool) {
     const TASKS: usize = 3_000;
     let polls = builder.block_on(async {
         let wakers: Rc<RefCell<Vec<Option<std::task::Waker>>>> =
@@ -673,7 +679,24 @@ fn wake_many_tasks_in_a_shuffled_order(builder: giong::Builder) {
             while order.borrow().len() < want {
                 giong::yield_now().await;
             }
-            assert_eq!(*order.borrow(), expected, "round {r}");
+            if exact {
+                assert_eq!(*order.borrow(), expected, "round {r}");
+            } else {
+                let place: std::collections::HashMap<usize, usize> = expected
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| (id, i))
+                    .collect();
+                let got: Vec<usize> = order.borrow().iter().map(|id| place[id]).collect();
+                let mut sorted = got.clone();
+                sorted.sort_unstable();
+                assert!(
+                    sorted.iter().copied().eq(0..want),
+                    "round {r}: lost or repeated tasks"
+                );
+                let descents = got.windows(2).filter(|w| w[0] > w[1]).count();
+                assert!(descents <= 1, "round {r}: {descents} places out of order");
+            }
             expected.clear();
             for h in extra {
                 h.await.unwrap();
@@ -696,4 +719,68 @@ fn wake_many_tasks_in_a_shuffled_order(builder: giong::Builder) {
         done
     });
     assert_eq!(polls.unwrap(), TASKS - TASKS.div_ceil(97));
+}
+
+/// With `short_polls_first`, many tasks with short polls keep the order of
+/// their wake-ups: only a poll measured long moves a task, to the end of the
+/// turn.
+#[test]
+fn many_tasks_woken_in_any_order_keep_their_order_with_short_polls_first() {
+    wake_many_tasks_in_a_shuffled_order(giong::Builder::new().short_polls_first(true), false);
+}
+
+/// One task that takes 300 us of CPU per poll and three that take almost
+/// none, each yielding after every poll, six times. Without
+/// `short_polls_first` each turn polls them in order of spawn, so the short
+/// ones finish together with the long one, after its sixth poll. With it,
+/// the long one waits for the short ones once its first poll has been
+/// measured, and the short ones that woke during a long poll run before
+/// the next: they are done before its fourth poll, and it still runs once
+/// per turn.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore = "every poll takes longer than 50 us under Miri")]
+fn short_polls_first_polls_a_long_task_after_the_short_ones() {
+    fn log(builder: giong::Builder) -> Vec<usize> {
+        builder
+            .block_on(async {
+                let log = Rc::new(RefCell::new(Vec::new()));
+                let mut handles = Vec::new();
+                for id in 0..4usize {
+                    let log = log.clone();
+                    handles.push(giong::spawn(async move {
+                        for _ in 0..6 {
+                            if id == 0 {
+                                let t = std::time::Instant::now();
+                                while t.elapsed() < std::time::Duration::from_micros(300) {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            log.borrow_mut().push(id);
+                            giong::yield_now().await;
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.await.unwrap();
+                }
+                let log = log.borrow().clone();
+                log
+            })
+            .unwrap()
+    }
+    let fifo = log(giong::Builder::new());
+    assert!(fifo.chunks(4).all(|t| t == [0, 1, 2, 3]), "{fifo:?}");
+    let short = log(giong::Builder::new().short_polls_first(true));
+    assert_eq!(short.len(), 24, "{short:?}");
+    assert_eq!(short[..4], [0, 1, 2, 3], "{short:?}");
+    let fourth_long = short
+        .iter()
+        .enumerate()
+        .filter(|&(_, &id)| id == 0)
+        .nth(3)
+        .unwrap()
+        .0;
+    let last_short = short.iter().rposition(|&id| id != 0).unwrap();
+    assert!(last_short < fourth_long, "{short:?}");
 }

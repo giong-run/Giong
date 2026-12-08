@@ -160,6 +160,10 @@ fn main() {
     if let Some(us) = std::env::var("GIONG_MAX_SEND_DELAY_US").ok().and_then(|v| v.parse().ok()) {
         builder = builder.max_send_delay(std::time::Duration::from_micros(us));
     }
+    // GIONG_SHORT_POLLS_FIRST=1: Builder::short_polls_first.
+    if std::env::var("GIONG_SHORT_POLLS_FIRST").is_ok_and(|v| v == "1") {
+        builder = builder.short_polls_first(true);
+    }
     // GIONG_RECV_BUFS=<count>,<size> overrides the receive buffer pool.
     if let Some((count, size)) = std::env::var("GIONG_RECV_BUFS").ok().and_then(|v| {
         let (count, size) = v.split_once(',')?;

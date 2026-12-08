@@ -90,6 +90,10 @@ const SKIP: &[(&str, &str)] = &[
         "fs::metadata_describes_files_directories_and_links",
         "compares the virtual wall clock with a real file's time",
     ),
+    (
+        "executor::short_polls_first_polls_a_long_task_after_the_short_ones",
+        "times polls with the CPU's cycle counter, which runs on real time",
+    ),
 ];
 
 fn main() {

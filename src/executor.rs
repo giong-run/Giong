@@ -34,6 +34,10 @@ pub(crate) struct TaskSlot {
     uid: u64,
     /// Abort requested while the task was being polled.
     abort: bool,
+    /// With [`Builder::short_polls_first`](crate::Builder::short_polls_first):
+    /// the task's recent poll time, in the driver's ticks, halved at each
+    /// poll (see `Worker::run_short_first`).
+    service: u32,
 }
 
 struct Task {
@@ -91,6 +95,13 @@ const PREFETCH_TASK_AHEAD: usize = 3;
 /// [`runtime::MANY_TASKS_SLOTS`] live tasks: below that, the tasks are likely
 /// in the cache already, and a short batch has little to look ahead at.
 const PREFETCH_MIN_BATCH: usize = 4;
+
+/// `run_batch`'s `SHORT`: the first pass of a turn with
+/// [`Builder::short_polls_first`](crate::Builder::short_polls_first), which
+/// leaves tasks with long recent polls to the second, [`HEAVY_PASS`].
+const SHORT_PASS: u8 = 1;
+/// `run_batch`'s `SHORT`: the second pass, over those tasks.
+const HEAVY_PASS: u8 = 2;
 
 /// Retired waker states a worker keeps for reuse (about 64 bytes each).
 const SPARE_WAKERS: usize = 1024;
@@ -866,9 +877,9 @@ impl Worker {
         // does not need it.
         let measuring = self.rt.measuring() & !runtime::SENDS_EARLY;
         if measuring != 0 {
-            self.run_batch::<true, true, false, false>(poll_main, measuring, n);
+            self.run_batch::<true, true, false, false, 0>(poll_main, measuring, n);
         } else {
-            self.run_batch::<false, true, false, false>(poll_main, 0, n);
+            self.run_batch::<false, true, false, false, 0>(poll_main, 0, n);
         }
         self.late_running.set(false);
         self.shared.counters.between_polls();
@@ -928,6 +939,7 @@ impl Worker {
             location,
             uid,
             abort: false,
+            service: 0,
         });
         drop(tasks);
         self.queue.borrow_mut().push_back(slot);
@@ -997,7 +1009,7 @@ impl Worker {
         } else {
             // Request tracing, if it was on, is turned off by the next
             // request (see `RequestTrace::start`).
-            self.run_batch::<false, false, false, false>(poll_main, 0, budget);
+            self.run_batch::<false, false, false, false, 0>(poll_main, 0, budget);
         }
         self.shared.counters.between_polls();
     }
@@ -1012,14 +1024,18 @@ impl Worker {
         // poll may hand what the turn queued to the kernel at once (see
         // `submit_after_long_poll`); a turn of one or two has little to gain.
         let flush = budget > 2 && self.send_delay_ticks.is_some();
-        let timed = mode & !(runtime::SENDS_EARLY | runtime::MANY_TASKS);
+        let timed = mode & !(runtime::SENDS_EARLY | runtime::MANY_TASKS | runtime::SHORT_FIRST);
         if timed != 0 {
             self.set_tracing(timed & runtime::TRACING != 0);
             if flush {
-                self.run_batch::<true, false, true, false>(poll_main, timed, budget);
+                self.run_batch::<true, false, true, false, 0>(poll_main, timed, budget);
             } else {
-                self.run_batch::<true, false, false, false>(poll_main, timed, budget);
+                self.run_batch::<true, false, false, false, 0>(poll_main, timed, budget);
             }
+            return;
+        }
+        if mode & runtime::SHORT_FIRST != 0 {
+            self.run_short_first(poll_main, budget, flush);
             return;
         }
         // Many runnable tasks among many live ones: each is likely cold in
@@ -1028,10 +1044,49 @@ impl Worker {
             && budget >= PREFETCH_MIN_BATCH
             && self.tasks.borrow().len() >= runtime::MANY_TASKS_SLOTS;
         match (flush, prefetch) {
-            (true, true) => self.run_batch::<false, false, true, true>(poll_main, 0, budget),
-            (true, false) => self.run_batch::<false, false, true, false>(poll_main, 0, budget),
-            (false, true) => self.run_batch::<false, false, false, true>(poll_main, 0, budget),
-            (false, false) => self.run_batch::<false, false, false, false>(poll_main, 0, budget),
+            (true, true) => self.run_batch::<false, false, true, true, 0>(poll_main, 0, budget),
+            (true, false) => self.run_batch::<false, false, true, false, 0>(poll_main, 0, budget),
+            (false, true) => self.run_batch::<false, false, false, true, 0>(poll_main, 0, budget),
+            (false, false) => self.run_batch::<false, false, false, false, 0>(poll_main, 0, budget),
+        }
+    }
+
+    /// A turn with [`Builder::short_polls_first`](crate::Builder::short_polls_first):
+    /// the tasks whose recent polls were short, in the order they were
+    /// woken, then the others (`heavy`), one at a time. Each poll is timed,
+    /// and a task's recent poll time halves at each poll before that poll's
+    /// time is added, so a task that turns short again counts as short
+    /// after a few polls (least attained service, with an ageing of the
+    /// service a task attained long ago).
+    ///
+    /// After each long task the worker exchanges work with the kernel and
+    /// polls the short tasks that woke meanwhile (new requests), before the
+    /// next long task: a short request waits for one long poll at most, not
+    /// for the rest of the turn. Long tasks woken meanwhile wait for the
+    /// next turn, so each long task is polled once per turn and none
+    /// starves.
+    #[inline(never)]
+    fn run_short_first(&self, poll_main: &mut dyn FnMut(), budget: usize, flush: bool) {
+        if flush {
+            self.run_batch::<false, false, true, false, SHORT_PASS>(poll_main, 0, budget);
+        } else {
+            self.run_batch::<false, false, false, false, SHORT_PASS>(poll_main, 0, budget);
+        }
+        let mut heavy = self.heavy.borrow().len();
+        while heavy > 0 {
+            heavy -= 1;
+            self.run_batch::<false, false, false, false, HEAVY_PASS>(poll_main, 0, 1);
+            self.exchange_io();
+            let woken = self.queue.borrow().len();
+            if woken > 0 {
+                // Long tasks among them go to `heavy`, behind this turn's.
+                self.run_batch::<false, false, false, false, SHORT_PASS>(poll_main, 0, woken);
+            }
+        }
+        // Long tasks woken during the long ones: the next turn's.
+        let mut left = self.heavy.borrow_mut();
+        if !left.is_empty() {
+            self.queue.borrow_mut().extend(left.drain(..));
         }
     }
 
@@ -1082,7 +1137,13 @@ impl Worker {
     // in `run_long_or_measured` are then one function each, as the usual
     // turn was before `run_long_or_measured` had a copy of it too.
     #[inline(always)]
-    fn run_batch<const TIMED: bool, const LATE: bool, const FLUSH: bool, const PREFETCH: bool>(
+    fn run_batch<
+        const TIMED: bool,
+        const LATE: bool,
+        const FLUSH: bool,
+        const PREFETCH: bool,
+        const SHORT: u8,
+    >(
         &self,
         poll_main: &mut dyn FnMut(),
         measuring: u8,
@@ -1091,7 +1152,18 @@ impl Worker {
         let counters = &self.shared.counters;
         // The run queue, or the tasks left for the batch's end (which never
         // enter the run queue ahead of the tasks waiting there).
-        let source = if LATE { &self.late } else { &self.queue };
+        let source = if LATE {
+            &self.late
+        } else if SHORT == HEAVY_PASS {
+            &self.heavy
+        } else {
+            &self.queue
+        };
+        let heavy_from = if SHORT != 0 {
+            self.short_first_ticks.unwrap_or(u32::MAX)
+        } else {
+            u32::MAX
+        };
         #[cfg(target_os = "linux")]
         let mut marks = if FLUSH {
             LongPolls::new(self.send_delay_ticks.unwrap_or(0))
@@ -1129,10 +1201,22 @@ impl Worker {
                 let Some(slot) = tasks.get_mut(id) else {
                     continue;
                 };
+                if SHORT == SHORT_PASS && slot.service >= heavy_from && slot.task.is_some() {
+                    // Long recent polls: after the short ones (`run_short_first`).
+                    drop(tasks);
+                    self.heavy.borrow_mut().push_back(id);
+                    continue;
+                }
                 (slot.task.take(), slot.location)
             };
             // A stale wake-up for a slot that is empty (or being polled).
             let Some(task) = task else { continue };
+            #[cfg(target_os = "linux")]
+            let polled_at = if SHORT != 0 {
+                crate::driver::ticks()
+            } else {
+                0
+            };
 
             task.state.start_poll();
             counters.polling(location);
@@ -1160,6 +1244,14 @@ impl Worker {
             if let Some(start) = start {
                 self.timed(location, start, measuring);
             }
+            #[cfg(target_os = "linux")]
+            let took = if SHORT != 0 {
+                crate::driver::ticks().wrapping_sub(polled_at)
+            } else {
+                0
+            };
+            #[cfg(not(target_os = "linux"))]
+            let took = 0u32;
 
             {
                 let mut tasks = self.tasks.borrow_mut();
@@ -1170,6 +1262,9 @@ impl Worker {
                     self.retire(task);
                 } else if let Some(slot) = tasks.get_mut(id) {
                     slot.task = Some(task);
+                    if SHORT != 0 {
+                        slot.service = slot.service / 2 + took / 2;
+                    }
                 }
             }
             #[cfg(target_os = "linux")]
