@@ -72,11 +72,21 @@ pub enum ErrorKind {
     /// [`Config::response_timeout`](crate::Config::response_timeout). The
     /// command may still have run.
     Timeout,
+    /// The keys of a command, or of an atomic pipeline, sent to a Redis
+    /// Cluster are in different hash slots, and nothing was sent. Keys that
+    /// share a hash tag (`{user:42}:cart`, `{user:42}:orders`) share a slot;
+    /// a pipeline that is not atomic may span slots.
+    CrossSlot,
+    /// A Redis Cluster could not serve the command: no node serves its
+    /// slot (`CLUSTERDOWN`), it was redirected more times than the limit,
+    /// or no node gave the cluster's slot map. The command may have run if
+    /// a node's connection broke while it was in flight.
+    Cluster,
 }
 
 impl ErrorKind {
     /// The giong error code for errors of this kind, `GIONG-E3201` to
-    /// `GIONG-E3211`.
+    /// `GIONG-E3213`.
     pub fn giong_code(self) -> Code {
         match self {
             ErrorKind::Config => Code::RedisConfig,
@@ -90,6 +100,8 @@ impl ErrorKind {
             ErrorKind::PoolTimeout => Code::RedisPoolTimeout,
             ErrorKind::Protocol => Code::RedisProtocol,
             ErrorKind::Timeout => Code::RedisTimeout,
+            ErrorKind::CrossSlot => Code::RedisCrossSlot,
+            ErrorKind::Cluster => Code::RedisCluster,
         }
     }
 }
@@ -179,9 +191,11 @@ impl Error {
 
     /// Whether trying again later may succeed: the connection failed or
     /// closed, a timeout passed, the server is busy or not ready
-    /// (`LOADING`, `BUSY`, `TRYAGAIN`, `MASTERDOWN`, `CLUSTERDOWN`), or it
+    /// (`LOADING`, `BUSY`, `TRYAGAIN`, `MASTERDOWN`, `CLUSTERDOWN`), it
     /// became a replica (`READONLY`, after a failover: a
-    /// [`Pool`](crate::Pool) opens a new connection for the next try).
+    /// [`Pool`](crate::Pool) opens a new connection for the next try), or a
+    /// Redis Cluster could not serve the command
+    /// ([`Cluster`](ErrorKind::Cluster)).
     ///
     /// A command that is not idempotent (`INCR`, `LPUSH`) may have run
     /// before a [`Closed`](ErrorKind::Closed) or
@@ -191,7 +205,8 @@ impl Error {
             ErrorKind::Connect
             | ErrorKind::Closed
             | ErrorKind::Timeout
-            | ErrorKind::PoolTimeout => true,
+            | ErrorKind::PoolTimeout
+            | ErrorKind::Cluster => true,
             ErrorKind::Server => matches!(
                 self.server_code(),
                 Some("LOADING" | "BUSY" | "TRYAGAIN" | "MASTERDOWN" | "CLUSTERDOWN" | "READONLY")

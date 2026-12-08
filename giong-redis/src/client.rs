@@ -409,6 +409,51 @@ impl Client {
         Ok(guard)
     }
 
+    /// Sends a command, after `ASKING` when `asking`, and returns its
+    /// reply as it came; for a Redis Cluster, which checked it.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn query_routed(&self, cmd: &Cmd, asking: bool) -> Result<Value, Error> {
+        self.conn
+            .send_with(cmd.name(), Shape::One, true, asking, |out| cmd.encode(out))
+            .await
+    }
+
+    /// A command the crate builds itself, after `ASKING` when `asking`.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn query_raw_routed(
+        &self,
+        name: &'static str,
+        args: &[&dyn ToArg],
+        asking: bool,
+    ) -> Result<Value, Error> {
+        self.conn
+            .send_with(name, Shape::One, true, asking, |out| {
+                crate::cmd::encode_raw(out, name, args)
+            })
+            .await
+    }
+
+    /// A pipeline that is not empty, checked, after `ASKING` when
+    /// `asking`: the array of its replies, or `EXEC`'s.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn pipeline_routed(
+        &self,
+        pipe: &Pipeline,
+        asking: bool,
+    ) -> Result<Value, Error> {
+        let atomic = pipe.is_atomic();
+        let shape = if atomic {
+            Shape::Atomic(pipe.len())
+        } else {
+            Shape::Pipeline(pipe.len())
+        };
+        self.conn
+            .send_with("the pipeline", shape, true, asking, |out| {
+                pipe.encode(out, atomic)
+            })
+            .await
+    }
+
     /// The server's version, from its answer to `HELLO`.
     pub fn server_version(&self) -> &str {
         &self.conn.server.version
@@ -494,9 +539,31 @@ impl Conn {
         timed: bool,
         encode: impl FnOnce(&mut Vec<u8>),
     ) -> Result<Value, Error> {
+        self.send_with(what, shape, timed, false, encode).await
+    }
+
+    /// [`send`](Self::send), after `ASKING` when `asking`: a Redis Cluster
+    /// node serves a slot it is importing to the next command after
+    /// `ASKING` only, so the two are queued together, with nothing of
+    /// another task in between.
+    async fn send_with(
+        &self,
+        what: &str,
+        shape: Shape,
+        timed: bool,
+        asking: bool,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<Value, Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "redis");
         if self.state.borrow().out.len() >= MAX_UNWRITTEN {
             self.wait_for_room(what).await?;
+        }
+        if asking {
+            // Its `OK` is thrown away; queued with no await before the
+            // command, so no other task's command comes in between.
+            self.enqueue(Shape::Discard(1), false, |out| {
+                out.extend_from_slice(b"*1\r\n$6\r\nASKING\r\n")
+            })?;
         }
         let slot = self.enqueue(shape, !timed, encode)?;
         match (Wait { slot }).await {
@@ -811,8 +878,9 @@ impl Drop for Rewind<'_> {
 pub(crate) fn server_error(e: ServerError) -> Error {
     let hint = match e.code() {
         "MOVED" | "ASK" => {
-            "the key is served by another node of a Redis Cluster, which giong-redis does not \
-             support yet; connect to a server that is not part of a cluster"
+            "the key is served by another node of a Redis Cluster: connect with Cluster::connect \
+             (feature `cluster` of giong-redis), which sends each command to the node serving \
+             its keys"
         }
         "READONLY" => {
             "the server is a replica, as the old primary becomes after a failover; a Pool \

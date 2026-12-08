@@ -438,6 +438,7 @@ fn is_unavailable(code: Code) -> bool {
             | Code::RedisClosed
             | Code::RedisPoolTimeout
             | Code::RedisTimeout
+            | Code::RedisCluster
     )
 }
 

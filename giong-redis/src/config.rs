@@ -294,6 +294,16 @@ impl Config {
         parse_url(url)
     }
 
+    /// The same settings for another server of a Redis Cluster: a node
+    /// that the cluster announced. TLS names the node's host.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn for_node(&self, host: &str, port: u16) -> Config {
+        let mut c = self.clone();
+        c.host = Host::Tcp(host.to_owned());
+        c.port = port;
+        c
+    }
+
     /// Where the server is, for messages.
     pub(crate) fn target(&self) -> String {
         match &self.host {

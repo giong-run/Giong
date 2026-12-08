@@ -127,6 +127,7 @@ jobs:
           { "crate": "giong-mysql", "target": "url" }
           { "crate": "giong-mysql", "target": "session" }
           { "crate": "giong-mysql", "target": "public_key" }
+          { "crate": "giong-redis", "target": "cluster" }
           { "crate": "giong-redis", "target": "connection" }
           { "crate": "giong-redis", "target": "replies" }
           { "crate": "giong-redis", "target": "url" }

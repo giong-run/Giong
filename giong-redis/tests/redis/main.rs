@@ -2,6 +2,8 @@
 //! started).
 
 mod client;
+#[cfg(all(feature = "cluster", unix))]
+mod cluster;
 mod connect;
 #[cfg(feature = "unstable-grants")]
 mod grants;
