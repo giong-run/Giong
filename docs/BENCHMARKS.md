@@ -770,9 +770,10 @@ raw data and what each row does:
 - **giong is ahead on every row within one worker**, 1.2 to 2.5 times: taking and giving
   back a lock or permit with nobody waiting is one compare-and-swap each, where Tokio's
   semaphore (under its `Mutex` and `RwLock` too) locks its waiter list on every release.
-- **The two cross-thread rows are level**: their runs overlap, and both are bound by the
-  kernel putting the other thread to sleep and waking it (about 14 µs a wake-up on this
-  VM; 78% of the time is in the scheduler), not by the primitive. A `Mutex` that two
+- **The two cross-thread rows are behind, at 0.96x (`Mutex`) and 0.95x (`Notify`)**, within
+  noise: their runs overlap, and both are bound by the kernel putting the other thread to
+  sleep and waking it (about 14 µs a wake-up on this VM; 78% of the time is in the
+  scheduler), not by the primitive. A `Mutex` that two
   threads take turns on forms a lock convoy under strict FIFO handoff; a short spin before
   queueing (64 looks, only when the holder is on another thread and nobody waits) took it
   from 9,430 to 3,976 ns, level with Tokio's 3,837 (A/B data in the results directory).

@@ -32,7 +32,7 @@ What the numbers say:
   giong 3,333-4,989 and Tokio 3,090-4,929 for `mutex-xthread`). Both are bound by the
   kernel's sleep and wake-up of the other thread, about 14 µs a wake-up on this VM, not by
   the primitive: `perf` puts 78% of `mutex-xthread`'s time in the scheduler's context
-  switch. Not a win; recorded as level.
+  switch. Not a win: 0.96x and 0.95x, within noise.
 - `mutex-xthread` with strict FIFO handoff forms a lock convoy: the lock goes to a waiter
   that is asleep, and every turn costs a wake-up. A `lock` that finds the mutex held on
   another thread with nobody queued now watches it for 64 spins before it queues.
