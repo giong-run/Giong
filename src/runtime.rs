@@ -206,6 +206,10 @@ pub(crate) const TRACING: u8 = 2;
 /// [`MANY_TASKS_SLOTS`] slots, so a long batch of tasks prefetches the
 /// tasks it polls next (see `Worker::prefetch_ahead`).
 pub(crate) const MANY_TASKS: u8 = 1 << 5;
+/// In [`WorkerShared::mode`]: [`Builder::short_polls_first`] is on, so each
+/// turn polls the tasks whose recent polls were short before the others
+/// (see `Worker::run_short_first`).
+pub(crate) const SHORT_FIRST: u8 = 1 << 6;
 /// The size of the task table, in slots, at which a worker sets
 /// [`MANY_TASKS`]: about where the tasks' memory outgrows the core's own
 /// caches, measured per architecture (`bench/prefetch.sh`,
@@ -535,6 +539,7 @@ struct Config {
     spin: Option<Duration>,
     spin_busy: Option<Duration>,
     send_delay: Option<Duration>,
+    short_first: bool,
     ring_entries: u32,
     buf_count: u16,
     buf_size: usize,
@@ -601,6 +606,12 @@ pub(crate) struct Worker {
     pub(crate) driver_kind: DriverKind,
     /// [`Builder::max_send_delay`] in the driver's ticks, on io_uring only.
     pub(crate) send_delay_ticks: Option<u32>,
+    /// With [`Builder::short_polls_first`]: the recent poll time, in the
+    /// driver's ticks, from which a task waits for the end of the turn.
+    pub(crate) short_first_ticks: Option<u32>,
+    /// With [`Builder::short_polls_first`]: the tasks of the running turn
+    /// whose recent polls were long, polled after the others.
+    pub(crate) heavy: RefCell<VecDeque<usize>>,
     /// Driver work that came up while the driver was borrowed (code a
     /// waker's `wake` or `drop` runs is inside the borrow); done at the next
     /// turn of the event loop.
@@ -781,6 +792,17 @@ fn bury_now(graveyard: Vec<Box<dyn Any>>) {
     drop(graveyard);
 }
 
+impl Worker {
+    /// Exchanges work with the kernel in the middle of a turn, as the event
+    /// loop does between turns: what the turn queued is submitted and what
+    /// completed wakes its tasks, without waiting. With
+    /// [`Builder::short_polls_first`], between long polls.
+    pub(crate) fn exchange_io(&self) {
+        let graveyard = self.driver.borrow_mut().poll();
+        bury(graveyard);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn not_in_runtime() -> ! {
@@ -903,6 +925,13 @@ impl Worker {
             }
         }
         let send_delay_ticks = send_delay_ticks(cfg.send_delay, driver_kind);
+        #[cfg(target_os = "linux")]
+        let short_first_ticks = cfg.short_first.then(crate::driver::long_poll_ticks);
+        #[cfg(not(target_os = "linux"))]
+        let short_first_ticks: Option<u32> = None;
+        if short_first_ticks.is_some() {
+            shared.mode.fetch_or(SHORT_FIRST, Ordering::Relaxed);
+        }
         if send_delay_ticks.is_some() {
             rt.set_measuring(SENDS_EARLY, true);
         }
@@ -914,6 +943,8 @@ impl Worker {
             rt,
             driver_kind,
             send_delay_ticks,
+            short_first_ticks,
+            heavy: RefCell::new(VecDeque::new()),
             driver: RefCell::new(driver),
             deferred: RefCell::new(Deferred::default()),
             deferred_waiting: Cell::new(false),
@@ -1971,6 +2002,7 @@ pub struct Builder {
     spin: Option<Duration>,
     spin_busy: Option<Duration>,
     send_delay: Option<Duration>,
+    short_first: bool,
     shutdown_grace: Duration,
     max_blocking_threads: usize,
     /// `None`: the CPU budget (see [`Builder::compute_threads`]).
@@ -2016,6 +2048,7 @@ impl Builder {
             spin: None,
             spin_busy: None,
             send_delay: None,
+            short_first: false,
             shutdown_grace: Duration::ZERO,
             max_blocking_threads: crate::lane::DEFAULT_MAX_BLOCKING,
             compute_threads: None,
@@ -2182,6 +2215,27 @@ impl Builder {
     pub fn spin_when_busy(mut self, duration: Duration) -> Self {
         let duration = duration.min(Duration::from_secs(1));
         self.spin_busy = (!duration.is_zero()).then_some(duration);
+        self
+    }
+
+    /// Poll the tasks whose recent polls were short before those whose
+    /// polls were long, in each turn of a worker (default: `false`, every
+    /// task in the order it was woken).
+    ///
+    /// A worker polls every task that was ready when its turn began. A task
+    /// that takes 50 us or more of CPU per poll (a CPU-heavy handler, a
+    /// large body to compress or encrypt) delays every short request queued
+    /// behind it in the turn. With this on, a worker keeps a decaying
+    /// measure of each task's recent poll time and leaves the tasks above
+    /// 50 us to the end of the turn, as least-attained-service scheduling
+    /// does: short requests are answered first, and long ones still run in
+    /// the same turn, so none starves. New tasks count as short.
+    ///
+    /// The trade: two reads of a cycle counter per poll, and long tasks
+    /// finish later when short ones keep arriving. Linux only; elsewhere
+    /// this is ignored.
+    pub fn short_polls_first(mut self, on: bool) -> Self {
+        self.short_first = on;
         self
     }
 
@@ -2653,6 +2707,7 @@ impl Builder {
             spin: self.spin,
             spin_busy: self.spin_busy,
             send_delay: self.send_delay,
+            short_first: self.short_first,
             ring_entries: self.ring_entries,
             buf_count: self.buf_count,
             buf_size: self.buf_size,
