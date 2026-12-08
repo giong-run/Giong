@@ -108,6 +108,8 @@ fn the_url_parser_never_panics() {
         "postgresql://u@[::1]:5433/db?connect_timeout=3",
         "postgres:///shop?host=/var/run/postgresql&user=u",
         "postgres://u%40x:p%3A@h/d%20b",
+        "postgres://u@a:5432,[::1]:5433,b/db?target_session_attrs=read-write",
+        "postgres://u@/db?host=a,/run/pg&port=1,2&target_session_attrs=prefer-standby",
     ];
     for _ in 0..20_000 {
         let mut input = seeds[rng.below(seeds.len())].as_bytes().to_vec();

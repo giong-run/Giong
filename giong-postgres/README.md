@@ -77,7 +77,9 @@ fn configs() -> Result<(), Error> {
 }
 ```
 
-A URL is `postgres://user:password@host:port/dbname?param=value` (`postgresql://` too). The host can be an IPv6 address in brackets, or, as with libpq, empty with the socket directory in a `host` parameter: `postgres:///shop?host=/var/run/postgresql`. The parameters understood are `sslmode`, `sslrootcert`, `host`, `port`, `user`, `password`, `dbname`, `application_name`, `connect_timeout` (seconds) and `require_auth`. Any other parameter is an error, not silently ignored.
+A URL is `postgres://user:password@host:port/dbname?param=value` (`postgresql://` too). The host can be an IPv6 address in brackets, or, as with libpq, empty with the socket directory in a `host` parameter: `postgres:///shop?host=/var/run/postgresql`. The parameters understood are `sslmode`, `sslrootcert`, `host`, `port`, `user`, `password`, `dbname`, `application_name`, `connect_timeout` (seconds), `require_auth` and `target_session_attrs`. Any other parameter is an error, not silently ignored.
+
+**Several hosts.** A primary and its standbys, or any list of servers to try in turn, go in the URL as libpq writes them, `postgres://app@db-a:5432,db-b:5432/shop?target_session_attrs=read-write` (or `host=a,b&port=5432,5433`), or in code with `Config::fallback_host(host, port)` after `host`. Each connection tries the hosts in order, each within the connect timeout, and uses the first that fits `target_session_attrs` (`TargetSessionAttrs` in code): `any` (the default, the first that answers), `read-write`, `read-only`, `primary`, `standby` or `prefer-standby`. The kind is read from what PostgreSQL 14 and later report when a connection opens (`in_hot_standby`, `default_transaction_read_only`), or asked with one query of an older server. When no host fits, the error names every host and why it was passed over. Cancel requests go to the host the connection reached. A `Pool` opens every new connection this way, so once a failover has happened, the connections that replace the broken ones reach the new primary; with `read-write`, a connection on a server that turned into a standby is retired at its first refused write (`25006`). With one host and `any`, connecting is as it always was.
 
 **TLS.** Unless `Config::tls` or `sslmode` says otherwise:
 
@@ -304,7 +306,7 @@ println!("{} rows", rows.rows_affected().unwrap_or(0));
 
 ## Not there yet
 
-`COPY` without the `copy` feature, streaming a result one row at a time without the `stream` feature (a result is then collected in full, up to `max_result_size`), arrays of more than one dimension, `numeric`, `uuid`, `date` and the other types not listed above in binary form (read them as strings), channel binding (`SCRAM-SHA-256-PLUS`), client certificates in the URL (`sslcert` and `sslkey` are refused; in code, give the connector one with `TlsConnector::client_auth`), several hosts with failover, running through PgBouncer without `max_prepared_statements`, and SASLprep normalization of non-ASCII passwords. The crate has had one independent review before 1.0, whose findings are fixed, but no security audit.
+`COPY` without the `copy` feature, streaming a result one row at a time without the `stream` feature (a result is then collected in full, up to `max_result_size`), arrays of more than one dimension, `numeric`, `uuid`, `date` and the other types not listed above in binary form (read them as strings), channel binding (`SCRAM-SHA-256-PLUS`), client certificates in the URL (`sslcert` and `sslkey` are refused; in code, give the connector one with `TlsConnector::client_auth`), spreading connections over several hosts (`load_balance_hosts`: the hosts are tried in order), running through PgBouncer without `max_prepared_statements`, and SASLprep normalization of non-ASCII passwords. The crate has had one independent review before 1.0, whose findings are fixed, but no security audit.
 
 ## Tests
 

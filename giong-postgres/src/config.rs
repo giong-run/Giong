@@ -67,6 +67,62 @@ impl fmt::Debug for Tls {
     }
 }
 
+/// Which server of several a connection must reach, for
+/// [`Config::target_session_attrs`]: libpq's `target_session_attrs`.
+///
+/// Non-exhaustive, so that more kinds of server can be added without
+/// breaking a `match`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum TargetSessionAttrs {
+    /// Any server that lets the client in: the first host that answers.
+    #[default]
+    Any,
+    /// A server where the session can write: not a standby, and
+    /// `default_transaction_read_only` off.
+    ReadWrite,
+    /// A server where the session cannot write: a standby, or
+    /// `default_transaction_read_only` on.
+    ReadOnly,
+    /// A server that is not a standby (not in recovery).
+    Primary,
+    /// A standby (in recovery).
+    Standby,
+    /// A standby if one of the hosts is, otherwise any server.
+    PreferStandby,
+}
+
+impl TargetSessionAttrs {
+    /// The name in libpq's `target_session_attrs`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            TargetSessionAttrs::Any => "any",
+            TargetSessionAttrs::ReadWrite => "read-write",
+            TargetSessionAttrs::ReadOnly => "read-only",
+            TargetSessionAttrs::Primary => "primary",
+            TargetSessionAttrs::Standby => "standby",
+            TargetSessionAttrs::PreferStandby => "prefer-standby",
+        }
+    }
+
+    fn parse(name: &str) -> Result<Self, Error> {
+        let all = [
+            TargetSessionAttrs::Any,
+            TargetSessionAttrs::ReadWrite,
+            TargetSessionAttrs::ReadOnly,
+            TargetSessionAttrs::Primary,
+            TargetSessionAttrs::Standby,
+            TargetSessionAttrs::PreferStandby,
+        ];
+        all.into_iter().find(|a| a.name() == name).ok_or_else(|| {
+            Error::config(format!(
+                "target_session_attrs={name} is not known; use any, read-write, read-only, \
+                 primary, standby or prefer-standby"
+            ))
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Host {
     /// A DNS name or an IP address.
@@ -126,6 +182,9 @@ impl std::ops::Deref for Password {
 pub struct Config {
     pub(crate) host: Host,
     pub(crate) port: u16,
+    /// More servers, tried in order after `host` (`fallback_host`).
+    pub(crate) fallback: Vec<(Host, u16)>,
+    pub(crate) target_session_attrs: TargetSessionAttrs,
     pub(crate) user: Option<String>,
     pub(crate) password: Option<Password>,
     /// The password as a capability grant's secret, revealed only to a
@@ -152,6 +211,19 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A host as [`Config::host`] takes it.
+fn host_of(host: &str) -> Host {
+    if is_socket_path(host) {
+        Host::Unix(PathBuf::from(host))
+    } else {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        Host::Tcp(host.to_owned())
     }
 }
 
@@ -183,6 +255,8 @@ impl Config {
         Self {
             host: Host::Tcp("localhost".to_owned()),
             port: 5432,
+            fallback: Vec::new(),
+            target_session_attrs: TargetSessionAttrs::Any,
             user: None,
             password: None,
             #[cfg(feature = "unstable-grants")]
@@ -208,16 +282,70 @@ impl Config {
     /// `/var/run/postgresql`, or on Windows `C:\pgsql\run`: PostgreSQL 13
     /// and later listen on Unix sockets there too).
     pub fn host(mut self, host: &str) -> Self {
-        self.host = if is_socket_path(host) {
-            Host::Unix(PathBuf::from(host))
-        } else {
-            let host = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(host);
-            Host::Tcp(host.to_owned())
-        };
+        self.host = host_of(host);
         self
+    }
+
+    /// Adds a server to try when the ones before it (the [`host`](Self::host)
+    /// and earlier fallback hosts) cannot be reached, refuse the login, or
+    /// are not the kind [`target_session_attrs`](Self::target_session_attrs)
+    /// asks for: a standby and its primary, say. `host` is written as for
+    /// [`host`](Self::host).
+    ///
+    /// ```
+    /// use giong_postgres::{Config, TargetSessionAttrs};
+    ///
+    /// let config = Config::new()
+    ///     .host("db-a.internal")
+    ///     .fallback_host("db-b.internal", 5432)
+    ///     .target_session_attrs(TargetSessionAttrs::ReadWrite);
+    /// // The same, as a URL:
+    /// let same = Config::from_url(
+    ///     "postgres://app@db-a.internal,db-b.internal/shop?target_session_attrs=read-write",
+    /// )?;
+    /// # Ok::<_, giong_postgres::Error>(())
+    /// ```
+    ///
+    /// Each connection tries the hosts in order, each within the
+    /// [connect timeout](Self::connect_timeout), and uses the first that
+    /// fits; when none does, the error names every host and why it was not
+    /// used. Cancel requests go to the host the connection reached. A
+    /// [`Pool`](crate::Pool) opens each new connection this way, so after a
+    /// failover the connections that replace broken ones reach the new
+    /// primary. With one host and the default `target_session_attrs`,
+    /// connecting is as it always was.
+    pub fn fallback_host(mut self, host: &str, port: u16) -> Self {
+        self.fallback.push((host_of(host), port));
+        self
+    }
+
+    /// Which kind of server a connection must reach, among the
+    /// [fallback hosts](Self::fallback_host): [`TargetSessionAttrs::Any`]
+    /// by default, the first that lets the client in.
+    ///
+    /// The kind is read from what the server reports when the connection
+    /// opens (`in_hot_standby` and `default_transaction_read_only`, from
+    /// PostgreSQL 14); an older server is asked with one query
+    /// (`SHOW transaction_read_only`, or `pg_is_in_recovery()`). Kept as
+    /// `target_session_attrs` in the URL.
+    pub fn target_session_attrs(mut self, attrs: TargetSessionAttrs) -> Self {
+        self.target_session_attrs = attrs;
+        self
+    }
+
+    /// Every server, in the order they are tried.
+    pub(crate) fn hosts(&self) -> impl Iterator<Item = (&Host, u16)> {
+        std::iter::once((&self.host, self.port)).chain(self.fallback.iter().map(|(h, p)| (h, *p)))
+    }
+
+    /// These settings for one of the servers: the fallback hosts gone.
+    pub(crate) fn at(&self, host: &Host, port: u16) -> Config {
+        Config {
+            host: host.clone(),
+            port,
+            fallback: Vec::new(),
+            ..self.clone()
+        }
     }
 
     /// The server's port, 5432 by default. For a Unix socket it picks the
@@ -576,6 +704,8 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("fallback_hosts", &self.fallback)
+            .field("target_session_attrs", &self.target_session_attrs)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "<hidden>"))
             .field("dbname", &self.dbname)
@@ -702,33 +832,10 @@ fn parse(url: &str) -> Result<Config, Error> {
         }
         None => authority,
     };
-    if hostport.contains(',') {
-        return Err(Error::config(
-            "the URL names several hosts; giong-postgres connects to one, so give one host",
-        ));
-    }
-    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-        let (addr, after) = v6.split_once(']').ok_or_else(|| {
-            Error::config("an IPv6 address in the URL is missing its closing ']'")
-        })?;
-        let port = match after {
-            "" => None,
-            p => Some(p.strip_prefix(':').ok_or_else(|| {
-                Error::config("an IPv6 address in the URL must be followed by :port or nothing")
-            })?),
-        };
-        (format!("[{addr}]"), port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((h, p)) => (percent_decode(h, "host")?, Some(p)),
-            None => (percent_decode(hostport, "host")?, None),
-        }
-    };
-    if !host.is_empty() {
-        config = config.host(&host);
-    }
-    if let Some(port) = port {
-        config.port = parse_port(port)?;
+    // Several hosts, `h1:5432,h2:5433`, are tried in order (libpq's form).
+    let mut hosts = Vec::new();
+    for entry in hostport.split(',') {
+        hosts.push(parse_host_port(entry)?);
     }
     if let Some(db) = path.filter(|p| !p.is_empty()) {
         config.dbname = Some(percent_decode(db, "database name")?);
@@ -736,6 +843,8 @@ fn parse(url: &str) -> Result<Config, Error> {
 
     let mut sslmode = None;
     let mut sslrootcert = None;
+    let mut host_param = None;
+    let mut port_param = None;
     for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').ok_or_else(|| {
             Error::config(format!(
@@ -746,8 +855,11 @@ fn parse(url: &str) -> Result<Config, Error> {
         match key {
             "sslmode" => sslmode = Some(value),
             "sslrootcert" => sslrootcert = Some(value),
-            "host" => config = config.host(&value),
-            "port" => config.port = parse_port(&value)?,
+            "host" => host_param = Some(value),
+            "port" => port_param = Some(value),
+            "target_session_attrs" => {
+                config.target_session_attrs = TargetSessionAttrs::parse(&value)?;
+            }
             "user" => config.user = Some(value),
             "password" => config.password = Some(Password(Wiped::new(value))),
             "require_auth" => config.require_auth = Some(parse_auth_methods(&value)?),
@@ -765,10 +877,56 @@ fn parse(url: &str) -> Result<Config, Error> {
                 return Err(Error::config(format!(
                     "the URL parameter {other:?} is not supported; the supported ones are \
                      sslmode, sslrootcert, host, port, user, password, dbname, \
-                     application_name, connect_timeout and require_auth"
+                     application_name, connect_timeout, require_auth and \
+                     target_session_attrs"
                 )))
             }
         }
+    }
+
+    // `host=` and `port=` take the place of the hosts and ports before them,
+    // one for each, or one port for every host.
+    if let Some(list) = host_param {
+        let port = match hosts.as_slice() {
+            [(_, port)] => *port,
+            _ => None,
+        };
+        hosts = list.split(',').map(|h| (h.to_owned(), port)).collect();
+    }
+    if let Some(list) = port_param {
+        let ports = list
+            .split(',')
+            .map(parse_port)
+            .collect::<Result<Vec<_>, _>>()?;
+        match ports.len() {
+            1 => hosts.iter_mut().for_each(|h| h.1 = Some(ports[0])),
+            n if n == hosts.len() => hosts.iter_mut().zip(ports).for_each(|(h, p)| h.1 = Some(p)),
+            n => {
+                return Err(Error::config(format!(
+                    "the URL names {} hosts and {n} ports; give one port for every host, or one \
+                     for each",
+                    hosts.len()
+                )))
+            }
+        }
+    }
+    if hosts.len() > 1 && hosts.iter().any(|(h, _)| h.is_empty()) {
+        return Err(Error::config(
+            "the URL's list of hosts has an empty one; write each host, as in \
+             postgres://user@db-a:5432,db-b:5432/dbname",
+        ));
+    }
+    let mut hosts = hosts.into_iter();
+    if let Some((host, port)) = hosts.next() {
+        if !host.is_empty() {
+            config = config.host(&host);
+        }
+        if let Some(port) = port {
+            config.port = port;
+        }
+    }
+    for (host, port) in hosts {
+        config = config.fallback_host(&host, port.unwrap_or(5432));
     }
 
     let verify = || -> Result<Tls, Error> {
@@ -847,6 +1005,29 @@ fn parse_auth_methods(list: &str) -> Result<Vec<AuthMethod>, Error> {
         .collect()
 }
 
+/// One host of the URL, with its port if it has one: `db:5432`,
+/// `[::1]:5433`, `db`, or nothing.
+fn parse_host_port(hostport: &str) -> Result<(String, Option<u16>), Error> {
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (addr, after) = v6.split_once(']').ok_or_else(|| {
+            Error::config("an IPv6 address in the URL is missing its closing ']'")
+        })?;
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or_else(|| {
+                Error::config("an IPv6 address in the URL must be followed by :port or nothing")
+            })?),
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (percent_decode(h, "host")?, Some(p)),
+            None => (percent_decode(hostport, "host")?, None),
+        }
+    };
+    Ok((host, port.map(parse_port).transpose()?))
+}
+
 fn parse_port(port: &str) -> Result<u16, Error> {
     port.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
         Error::config(format!(
@@ -858,6 +1039,46 @@ fn parse_port(port: &str) -> Result<u16, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_hosts_are_tried_in_order() {
+        let hosts =
+            |c: &Config| -> Vec<(Host, u16)> { c.hosts().map(|(h, p)| (h.clone(), p)).collect() };
+        let tcp = |h: &str, p| (Host::Tcp(h.to_owned()), p);
+        let c = Config::from_url(
+            "postgres://u@db-a:5433,[::1],db-c:6000/shop?target_session_attrs=read-write",
+        )
+        .unwrap();
+        assert_eq!(
+            hosts(&c),
+            [tcp("db-a", 5433), tcp("::1", 5432), tcp("db-c", 6000)]
+        );
+        assert_eq!(c.target_session_attrs, TargetSessionAttrs::ReadWrite);
+        assert_eq!(c.dbname.as_deref(), Some("shop"));
+
+        let c = Config::from_url("postgres://u@/shop?host=a,b&port=7000").unwrap();
+        assert_eq!(hosts(&c), [tcp("a", 7000), tcp("b", 7000)]);
+        let c = Config::from_url("postgres://u@/shop?host=a,/run/pg&port=1,2").unwrap();
+        assert_eq!(
+            hosts(&c),
+            [tcp("a", 1), (Host::Unix(PathBuf::from("/run/pg")), 2)]
+        );
+        // One host, as always.
+        let c = Config::from_url("postgres://u@:5433/shop?host=/run/pg").unwrap();
+        assert_eq!(hosts(&c), [(Host::Unix(PathBuf::from("/run/pg")), 5433)]);
+        let c = Config::from_url("postgres://u@db/shop").unwrap();
+        assert_eq!(hosts(&c), [tcp("db", 5432)]);
+        assert_eq!(c.target_session_attrs, TargetSessionAttrs::Any);
+
+        let c = Config::new()
+            .host("a")
+            .fallback_host("b", 5433)
+            .target_session_attrs(TargetSessionAttrs::PreferStandby);
+        assert_eq!(hosts(&c), [tcp("a", 5432), tcp("b", 5433)]);
+        let one = c.at(&Host::Tcp("b".into()), 5433);
+        assert_eq!(hosts(&one), [tcp("b", 5433)]);
+        assert_eq!(one.target_session_attrs, TargetSessionAttrs::PreferStandby);
+    }
 
     #[test]
     fn a_config_without_its_password_keeps_everything_else() {
@@ -957,7 +1178,9 @@ mod tests {
         assert!(err("postgres://u@h/db?sslmode=bogus").contains("not a known mode"));
         assert!(err("postgres://u@h/db?sslcert=x").contains("not supported"));
         assert!(err("postgres://u@h:99999/db").contains("1 to 65535"));
-        assert!(err("postgres://u@h1,h2/db").contains("several hosts"));
+        assert!(err("postgres://u@h1,,h2/db").contains("empty one"));
+        assert!(err("postgres://u@h1,h2/db?port=1,2,3").contains("2 hosts and 3 ports"));
+        assert!(err("postgres://u@h/db?target_session_attrs=writer").contains("read-write"));
         assert!(err("postgres://u@[::1/db").contains("closing"));
         assert!(err("postgres://u:%zz@h/db").contains("%25"));
         // A sign is not a hex digit (u8::from_str_radix takes "+5").

@@ -279,7 +279,7 @@ impl Error {
 impl Error {
     /// What happened: the message, the server's error and the cause, without
     /// the code and the link.
-    fn what(&self) -> String {
+    pub(crate) fn what(&self) -> String {
         let inner = &self.0;
         let mut parts = Vec::with_capacity(3);
         if !inner.message.is_empty() {

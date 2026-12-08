@@ -12,7 +12,7 @@ use giong::RecvBuf;
 use giong_tls::TlsStream;
 
 use crate::auth::{md5_password, Scram};
-use crate::config::{AuthMethod, Config, Host};
+use crate::config::{AuthMethod, Config, Host, TargetSessionAttrs};
 use crate::error::{DbError, Error, ErrorKind};
 use crate::protocol::{self, frame, parse_backend, Backend};
 
@@ -727,20 +727,240 @@ pub(crate) async fn startup(stream: Stream, config: &Config) -> Result<Startup, 
     }
 }
 
-/// Opens a connection and logs in, within the connect timeout.
-pub(crate) async fn connect(config: &Config) -> Result<Startup, Error> {
+/// Opens a connection and logs in, within the connect timeout. With
+/// fallback hosts or a [`TargetSessionAttrs`] other than `Any`, tries each
+/// host in order until one fits. Returns the settings of the host reached,
+/// which its cancel requests go to.
+pub(crate) async fn connect(config: &Config) -> Result<(Startup, Config), Error> {
+    let attrs = config.target_session_attrs;
+    if config.fallback.is_empty() && attrs == TargetSessionAttrs::Any {
+        return match connect_to(config, attrs).await {
+            Ok(startup) => Ok((startup, config.clone())),
+            Err(Attempt::Failed(e)) => Err(e),
+            Err(Attempt::WrongKind(_)) => unreachable!("any server fits"),
+        };
+    }
+    connect_any(config, attrs).await
+}
+
+/// [`connect`] through the list of hosts.
+#[cold]
+#[inline(never)]
+async fn connect_any(
+    config: &Config,
+    attrs: TargetSessionAttrs,
+) -> Result<(Startup, Config), Error> {
+    let first = match attrs {
+        TargetSessionAttrs::PreferStandby => TargetSessionAttrs::Standby,
+        other => other,
+    };
+    let mut failures = Vec::new();
+    let mut not_standby = Vec::new();
+    for (host, port) in config.hosts() {
+        let one = config.at(host, port);
+        match connect_to(&one, first).await {
+            Ok(startup) => return Ok((startup, one)),
+            Err(Attempt::WrongKind(why)) => {
+                failures.push((one.target(), why));
+                not_standby.push(one);
+            }
+            Err(Attempt::Failed(e)) => failures.push((one.target(), Err(e))),
+        }
+    }
+    // No standby: any of the servers that answered will do, in order.
+    if attrs == TargetSessionAttrs::PreferStandby {
+        for one in not_standby {
+            match connect_to(&one, TargetSessionAttrs::Any).await {
+                Ok(startup) => return Ok((startup, one)),
+                Err(Attempt::Failed(e)) => {
+                    let target = one.target();
+                    if let Some(f) = failures.iter_mut().find(|f| f.0 == target) {
+                        f.1 = Err(e);
+                    }
+                }
+                Err(Attempt::WrongKind(_)) => unreachable!("any server fits"),
+            }
+        }
+    }
+    Err(no_host(attrs, failures))
+}
+
+/// Why a host was not used.
+enum Attempt {
+    /// It could not be reached, or refused the login.
+    Failed(Error),
+    /// It works, but is not the kind of server asked for: why.
+    WrongKind(Result<&'static str, Error>),
+}
+
+impl From<Error> for Attempt {
+    fn from(e: Error) -> Self {
+        Attempt::Failed(e)
+    }
+}
+
+/// The error when no host fits: every host and why it was not used. Of the
+/// kind of the hosts' errors when they all have the same one (all refused
+/// the password, say), [`ErrorKind::Connect`] otherwise.
+fn no_host(
+    attrs: TargetSessionAttrs,
+    failures: Vec<(String, Result<&'static str, Error>)>,
+) -> Error {
+    let mut kinds = failures.iter().map(|(_, f)| match f {
+        Ok(_) => ErrorKind::Connect,
+        Err(e) => e.kind(),
+    });
+    let first = kinds.next().unwrap_or(ErrorKind::Connect);
+    let kind = if kinds.all(|k| k == first) {
+        first
+    } else {
+        ErrorKind::Connect
+    };
+    let reasons: Vec<String> = failures
+        .iter()
+        .map(|(host, f)| match f {
+            Ok(why) => format!("{host}: {why}"),
+            Err(e) => format!("{host}: {}", e.what()),
+        })
+        .collect();
+    let what = match attrs {
+        TargetSessionAttrs::Any => String::from("no host could be connected to"),
+        other => format!(
+            "no host is a server for target_session_attrs={}",
+            other.name()
+        ),
+    };
+    Error::new(
+        kind,
+        format!(
+            "{what} ({}); check that the servers are up, or change the hosts or \
+             target_session_attrs",
+            reasons.join("; ")
+        ),
+    )
+}
+
+/// Opens a connection to the one host of `config` and logs in, within the
+/// connect timeout, then checks that the server is the kind `attrs` asks
+/// for.
+async fn connect_to(config: &Config, attrs: TargetSessionAttrs) -> Result<Startup, Attempt> {
     let limit = config.connect_timeout;
-    let attempt = async { startup(open(config).await?, config).await };
+    let attempt = async {
+        let mut startup = startup(open(config).await?, config).await?;
+        match session_kind(&mut startup, attrs).await {
+            Ok(None) => Ok(startup),
+            Ok(Some(why)) => Err(Attempt::WrongKind(Ok(why))),
+            Err(e) => Err(Attempt::WrongKind(Err(e))),
+        }
+    };
     match giong::time::timeout(limit, attempt).await {
         Ok(result) => result,
-        Err(_) => Err(Error::new(
+        Err(_) => Err(Attempt::Failed(Error::new(
             ErrorKind::Connect,
             format!(
                 "connecting to {} took longer than the connect timeout ({limit:?}); check that \
                  the server is up and reachable, or raise Config::connect_timeout",
                 config.target()
             ),
-        )),
+        ))),
+    }
+}
+
+/// Whether the server of a connection just opened is the kind `attrs` asks
+/// for: `None` if it is, or why not. Read from what the server reported
+/// (PostgreSQL 14 and later), or asked with one query.
+async fn session_kind(
+    startup: &mut Startup,
+    attrs: TargetSessionAttrs,
+) -> Result<Option<&'static str>, Error> {
+    let reported = |name: &str| {
+        startup
+            .params
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v == "on")
+    };
+    let hot_standby = reported("in_hot_standby");
+    let read_only_default = reported("default_transaction_read_only");
+    Ok(match attrs {
+        TargetSessionAttrs::Any => None,
+        TargetSessionAttrs::ReadWrite | TargetSessionAttrs::ReadOnly => {
+            let read_only = match (hot_standby, read_only_default) {
+                (Some(standby), Some(read_only)) => standby || read_only,
+                _ => ask(startup, "SHOW transaction_read_only").await? == "on",
+            };
+            match (attrs, read_only) {
+                (TargetSessionAttrs::ReadWrite, true) => {
+                    Some("its sessions are read-only (a standby, or default_transaction_read_only)")
+                }
+                (TargetSessionAttrs::ReadOnly, false) => Some("its sessions can write"),
+                _ => None,
+            }
+        }
+        _ => {
+            let standby = match hot_standby {
+                Some(standby) => standby,
+                None => ask(startup, "SELECT pg_catalog.pg_is_in_recovery()").await? == "t",
+            };
+            match (attrs, standby) {
+                (TargetSessionAttrs::Primary, true) => Some("it is a standby"),
+                (TargetSessionAttrs::Standby | TargetSessionAttrs::PreferStandby, false) => {
+                    Some("it is not a standby")
+                }
+                _ => None,
+            }
+        }
+    })
+}
+
+/// Runs `sql`, one statement returning one row of one column, on a
+/// connection just opened, and returns the value as text.
+async fn ask(startup: &mut Startup, sql: &str) -> Result<String, Error> {
+    let mut out = Vec::new();
+    protocol::query(&mut out, sql)?;
+    send(&startup.stream, out).await?;
+    let mut value = None;
+    let mut error = None;
+    loop {
+        let (tag, range) = next_message(&startup.stream, &mut startup.buf).await?;
+        let body = startup.buf.bytes(range);
+        match parse_backend(tag, body)? {
+            Backend::DataRow(row) => {
+                let mut first = None;
+                protocol::data_row(row, 1, |v| first = v)?;
+                value = first.and_then(|r| std::str::from_utf8(&row[r]).ok().map(str::to_owned));
+            }
+            Backend::ErrorResponse(fields) => {
+                error = Some(Error::from_db(DbError::parse(fields)?, None));
+            }
+            Backend::ParameterStatus { name, value } => {
+                match startup.params.iter_mut().find(|(n, _)| n == name) {
+                    Some(entry) => entry.1 = value.to_owned(),
+                    None => startup.params.push((name.to_owned(), value.to_owned())),
+                }
+            }
+            Backend::ReadyForQuery(status) => {
+                startup.status = status;
+                break;
+            }
+            Backend::RowDescription(_)
+            | Backend::CommandComplete(_)
+            | Backend::NoticeResponse
+            | Backend::NotificationResponse => {}
+            _ => {
+                return Err(Error::protocol(format!(
+                    "the server sent an unexpected {:?} message to {sql:?}",
+                    tag as char
+                )))
+            }
+        }
+    }
+    match (error, value) {
+        (Some(e), _) => Err(e),
+        (None, Some(v)) => Ok(v),
+        (None, None) => Err(Error::protocol(format!(
+            "the server sent no value for {sql:?}"
+        ))),
     }
 }
 
@@ -776,6 +996,85 @@ pub(crate) async fn cancel(config: &Config, key: (i32, i32)) -> Result<(), Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn framed_message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![tag];
+        m.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// What a server answers to a query of one text value.
+    fn one_value(value: &str) -> Vec<u8> {
+        let mut columns = 1i16.to_be_bytes().to_vec();
+        columns.extend_from_slice(b"v\0");
+        columns.extend_from_slice(&0i32.to_be_bytes());
+        columns.extend_from_slice(&0i16.to_be_bytes());
+        columns.extend_from_slice(&25i32.to_be_bytes());
+        columns.extend_from_slice(&(-1i16).to_be_bytes());
+        columns.extend_from_slice(&(-1i32).to_be_bytes());
+        columns.extend_from_slice(&0i16.to_be_bytes());
+        let mut row = 1i16.to_be_bytes().to_vec();
+        row.extend_from_slice(&(value.len() as i32).to_be_bytes());
+        row.extend_from_slice(value.as_bytes());
+        [
+            framed_message(b'T', &columns),
+            framed_message(b'D', &row),
+            framed_message(b'C', b"SELECT 1\0"),
+            framed_message(b'Z', b"I"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_server_before_postgresql_14_is_asked_what_it_is() {
+        use TargetSessionAttrs::*;
+        giong::block_on(async {
+            for (attrs, answer, fits) in [
+                (ReadWrite, "on", false),
+                (ReadWrite, "off", true),
+                (ReadOnly, "on", true),
+                (Standby, "t", true),
+                (Primary, "t", false),
+                (PreferStandby, "f", false),
+            ] {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                let reply = one_value(answer);
+                let server = giong::spawn(async move {
+                    let query = theirs.recv().await.unwrap();
+                    assert_eq!(query.first(), Some(&b'Q'));
+                    theirs.write_all(reply).await.0.unwrap();
+                });
+                let mut startup = Startup {
+                    stream: Stream::Unix(ours),
+                    buf: ReadBuf::new(),
+                    params: vec![("server_version".into(), "13.9".into())],
+                    key: None,
+                    status: b'I',
+                };
+                let kind = session_kind(&mut startup, attrs).await.unwrap();
+                assert_eq!(kind.is_none(), fits, "{attrs:?} {answer}");
+                server.await.unwrap();
+            }
+            // A server of PostgreSQL 14 or later says, and is not asked.
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let mut startup = Startup {
+                stream: Stream::Unix(ours),
+                buf: ReadBuf::new(),
+                params: vec![
+                    ("in_hot_standby".into(), "on".into()),
+                    ("default_transaction_read_only".into(), "off".into()),
+                ],
+                key: None,
+                status: b'I',
+            };
+            assert!(session_kind(&mut startup, ReadWrite)
+                .await
+                .unwrap()
+                .is_some());
+            assert!(session_kind(&mut startup, Standby).await.unwrap().is_none());
+        });
+    }
 
     /// Feeds `chunk` the way a receive into lent storage does: the kernel
     /// writes up to the room it is given, so a chunk may take several.
