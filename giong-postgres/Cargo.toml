@@ -26,6 +26,10 @@ listen = []
 # `COPY ... TO STDOUT`, streamed with bounded memory. Off by default; without
 # it, nothing of it is compiled and COPY is refused as before.
 copy = []
+# `Client::query_stream`: a statement's rows one at a time as they arrive,
+# with bounded memory, as a `RowStream`. Off by default; without it, nothing
+# of it is compiled.
+stream = []
 
 [dependencies]
 giong = { path = "..", version = "1.6.15" }
