@@ -462,8 +462,10 @@ mod tests {
     fn the_report_is_one_json_line() {
         let line = hang_line(&hang(true, 205, Some(3), Some("clock_nanosleep")));
         assert!(!line.contains('\n'));
+        // Windows writes the path with backslashes, escaped in JSON.
+        let line_unix = line.replace("\\\\", "/");
         assert!(
-            line.starts_with("{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":3,\"blocked_ms\":205,\"task\":\"src/observe/hang.rs:"),
+            line_unix.starts_with("{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":3,\"blocked_ms\":205,\"task\":\"src/observe/hang.rs:"),
             "{line}"
         );
         assert!(
