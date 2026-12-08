@@ -375,6 +375,12 @@ impl Counters {
         self.gap.announced.store(true, Ordering::SeqCst);
     }
 
+    /// Nanoseconds asleep so far, read by the worker itself while it is
+    /// awake: the total then holds no sleep in progress.
+    pub(crate) fn own_idle_ns(&self) -> u64 {
+        self.idle_ns.load(Ordering::Relaxed) & !(ASLEEP | OPENING)
+    }
+
     /// The sleep announced with [`sleeping`](Self::sleeping) is over.
     /// Returns the clock reading that ended it ([`clock_ns`]), which the
     /// worker goes on with as its clock of the turn.

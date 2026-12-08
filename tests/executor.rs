@@ -602,8 +602,21 @@ fn a_task_left_for_the_turn_end_can_be_aborted_or_dropped() {
 /// the queue.
 #[test]
 fn many_tasks_woken_in_any_order_run_in_the_order_of_their_wake_ups() {
+    wake_many_tasks_in_a_shuffled_order(giong::Builder::new());
+}
+
+/// The same with [`giong::Builder::max_send_delay`], whose turns watch for
+/// long polls in a copy of the batch loop of their own.
+#[test]
+fn many_tasks_woken_in_any_order_keep_their_order_with_max_send_delay() {
+    wake_many_tasks_in_a_shuffled_order(
+        giong::Builder::new().max_send_delay(std::time::Duration::from_millis(1)),
+    );
+}
+
+fn wake_many_tasks_in_a_shuffled_order(builder: giong::Builder) {
     const TASKS: usize = 3_000;
-    let polls = giong::block_on(async {
+    let polls = builder.block_on(async {
         let wakers: Rc<RefCell<Vec<Option<std::task::Waker>>>> =
             Rc::new(RefCell::new(vec![None; TASKS]));
         let order = Rc::new(RefCell::new(Vec::new()));
@@ -682,5 +695,5 @@ fn many_tasks_woken_in_any_order_run_in_the_order_of_their_wake_ups() {
         }
         done
     });
-    assert_eq!(polls, TASKS - TASKS.div_ceil(97));
+    assert_eq!(polls.unwrap(), TASKS - TASKS.div_ceil(97));
 }

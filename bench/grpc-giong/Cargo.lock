@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -74,11 +74,11 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.13"
+version = "1.6.14"
 
 [[package]]
 name = "giong-grpc"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "giong",
  "giong-flate",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "giong-grpc-build"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "prost",
  "prost-types",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "giong-http"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "giong",
  "giong-flate",
@@ -108,11 +108,11 @@ dependencies = [
 
 [[package]]
 name = "giong-proto"
-version = "1.6.13"
+version = "1.6.14"
 
 [[package]]
 name = "giong-tls"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "giong",
  "libc",

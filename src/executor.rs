@@ -862,11 +862,13 @@ impl Worker {
     pub(crate) fn run_late(&self, poll_main: &mut dyn FnMut()) {
         let n = self.late.borrow().len();
         self.late_running.set(true);
-        let measuring = self.rt.measuring();
+        // Without `SENDS_EARLY`, which these tasks do not use: a turn's end
+        // does not need it.
+        let measuring = self.rt.measuring() & !runtime::SENDS_EARLY;
         if measuring != 0 {
-            self.run_batch::<true, true, false>(poll_main, measuring, n);
+            self.run_batch::<true, true, false, false>(poll_main, measuring, n);
         } else {
-            self.run_batch::<false, true, false>(poll_main, 0, n);
+            self.run_batch::<false, true, false, false>(poll_main, 0, n);
         }
         self.late_running.set(false);
         self.shared.counters.between_polls();
@@ -995,28 +997,41 @@ impl Worker {
         } else {
             // Request tracing, if it was on, is turned off by the next
             // request (see `RequestTrace::start`).
-            self.run_batch::<false, false, false>(poll_main, 0, budget);
+            self.run_batch::<false, false, false, false>(poll_main, 0, budget);
         }
         self.shared.counters.between_polls();
     }
 
-    /// [`run_tasks`](Self::run_tasks) on a worker that measures its polls,
-    /// or has many tasks: out of line, so that a worker that does neither
-    /// pays one test for both.
+    /// A turn while the runtime measures, records, or sends early
+    /// ([`runtime::SENDS_EARLY`]), or on a worker with many tasks
+    /// ([`runtime::MANY_TASKS`]): out of line, so that the usual turn pays one
+    /// test for all of them.
     #[inline(never)]
     fn run_long_or_measured(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
-        let measuring = mode & !runtime::MANY_TASKS;
-        if measuring != 0 {
-            self.set_tracing(measuring & runtime::TRACING != 0);
-            self.run_batch::<true, false, false>(poll_main, measuring, budget);
-        } else if budget >= PREFETCH_MIN_BATCH
-            && self.tasks.borrow().len() >= runtime::MANY_TASKS_SLOTS
-        {
-            // Many runnable tasks among many live ones: each is likely cold
-            // in the cache (see `prefetch_ahead`).
-            self.run_batch::<false, false, true>(poll_main, 0, budget);
-        } else {
-            self.run_batch::<false, false, false>(poll_main, 0, budget);
+        // With `Builder::max_send_delay`, in a turn of several tasks a long
+        // poll may hand what the turn queued to the kernel at once (see
+        // `submit_after_long_poll`); a turn of one or two has little to gain.
+        let flush = budget > 2 && self.send_delay_ticks.is_some();
+        let timed = mode & !(runtime::SENDS_EARLY | runtime::MANY_TASKS);
+        if timed != 0 {
+            self.set_tracing(timed & runtime::TRACING != 0);
+            if flush {
+                self.run_batch::<true, false, true, false>(poll_main, timed, budget);
+            } else {
+                self.run_batch::<true, false, false, false>(poll_main, timed, budget);
+            }
+            return;
+        }
+        // Many runnable tasks among many live ones: each is likely cold in
+        // the cache (see `prefetch_ahead`).
+        let prefetch = mode & runtime::MANY_TASKS != 0
+            && budget >= PREFETCH_MIN_BATCH
+            && self.tasks.borrow().len() >= runtime::MANY_TASKS_SLOTS;
+        match (flush, prefetch) {
+            (true, true) => self.run_batch::<false, false, true, true>(poll_main, 0, budget),
+            (true, false) => self.run_batch::<false, false, true, false>(poll_main, 0, budget),
+            (false, true) => self.run_batch::<false, false, false, true>(poll_main, 0, budget),
+            (false, false) => self.run_batch::<false, false, false, false>(poll_main, 0, budget),
         }
     }
 
@@ -1063,10 +1078,11 @@ impl Worker {
         }
     }
 
-    // Always inlined: the plain batch has two callers (`run_tasks` and
-    // `run_long_or_measured`), and an outlined call costs every batch.
+    // Inlined into each caller: the event loop's usual turn and each copy
+    // in `run_long_or_measured` are then one function each, as the usual
+    // turn was before `run_long_or_measured` had a copy of it too.
     #[inline(always)]
-    fn run_batch<const TIMED: bool, const LATE: bool, const PREFETCH: bool>(
+    fn run_batch<const TIMED: bool, const LATE: bool, const FLUSH: bool, const PREFETCH: bool>(
         &self,
         poll_main: &mut dyn FnMut(),
         measuring: u8,
@@ -1076,6 +1092,12 @@ impl Worker {
         // The run queue, or the tasks left for the batch's end (which never
         // enter the run queue ahead of the tasks waiting there).
         let source = if LATE { &self.late } else { &self.queue };
+        #[cfg(target_os = "linux")]
+        let mut marks = if FLUSH {
+            LongPolls::new(self.send_delay_ticks.unwrap_or(0))
+        } else {
+            LongPolls::default()
+        };
         for _ in 0..budget {
             let Some(id) = source.borrow_mut().pop_front() else {
                 break;
@@ -1095,6 +1117,10 @@ impl Worker {
                 poll_main();
                 if let Some(start) = start {
                     self.timed(location, start, measuring);
+                }
+                #[cfg(target_os = "linux")]
+                if FLUSH {
+                    self.submit_after_long_poll(&mut marks);
                 }
                 continue;
             }
@@ -1135,14 +1161,50 @@ impl Worker {
                 self.timed(location, start, measuring);
             }
 
-            let mut tasks = self.tasks.borrow_mut();
-            let abort = tasks.get(id).map(|slot| slot.abort).unwrap_or(true);
-            if finished || abort {
-                tasks.remove(id);
-                drop(tasks);
-                self.retire(task);
-            } else if let Some(slot) = tasks.get_mut(id) {
-                slot.task = Some(task);
+            {
+                let mut tasks = self.tasks.borrow_mut();
+                let abort = tasks.get(id).map(|slot| slot.abort).unwrap_or(true);
+                if finished || abort {
+                    tasks.remove(id);
+                    drop(tasks);
+                    self.retire(task);
+                } else if let Some(slot) = tasks.get_mut(id) {
+                    slot.task = Some(task);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if FLUSH {
+                self.submit_after_long_poll(&mut marks);
+            }
+        }
+    }
+
+    /// After a poll in a turn of several tasks, with
+    /// [`Builder::max_send_delay`](crate::Builder::max_send_delay): if the
+    /// poll was long ([`long_poll_ticks`](crate::driver::long_poll_ticks))
+    /// and the turn's queued work last went to the kernel at least that
+    /// delay ago, hands it over now instead of at the turn's end. Turns of
+    /// short polls still reach the kernel together at their end: their
+    /// responses then leave in step, which keeps their latency even.
+    #[cfg(target_os = "linux")]
+    #[inline(always)]
+    fn submit_after_long_poll(&self, marks: &mut LongPolls) {
+        let now = crate::driver::ticks();
+        if now.wrapping_sub(marks.polled_at) >= marks.long_poll
+            && now.wrapping_sub(marks.submitted_at) >= marks.gap
+        {
+            self.submit_queued_now();
+            marks.submitted_at = now;
+        }
+        marks.polled_at = now;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline(never)]
+    fn submit_queued_now(&self) {
+        if let Ok(mut driver) = self.driver.try_borrow_mut() {
+            if driver.has_queued_submissions() {
+                driver.submit_queued();
             }
         }
     }
@@ -1296,6 +1358,32 @@ pub async fn yield_now() {
         }
     })
     .await
+}
+
+/// What [`Worker::submit_after_long_poll`] keeps through a turn, in
+/// [`ticks`](crate::driver::ticks): when the last poll ended, and when the
+/// turn's queued work last went to the kernel.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LongPolls {
+    long_poll: u32,
+    gap: u32,
+    polled_at: u32,
+    submitted_at: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl LongPolls {
+    #[inline(always)]
+    fn new(gap: u32) -> Self {
+        let now = crate::driver::ticks();
+        Self {
+            long_poll: crate::driver::long_poll_ticks(),
+            gap,
+            polled_at: now,
+            submitted_at: now,
+        }
+    }
 }
 
 #[cfg(test)]
