@@ -224,6 +224,12 @@ fn session_scripts() -> Vec<(&'static str, [u8; 2], Vec<u8>)> {
         ]),
     ));
 
+    out.push((
+        "sets",
+        [0x00, 0x08],
+        as_reads(&[prepare.clone(), sets_answer()]),
+    ));
+
     let mut wide = Vec::new();
     server::result(&mut wide, &[0xFD, 0x70, 0x11, 0x01], 1);
     out.push((
@@ -252,6 +258,32 @@ fn a_scripted_server_is_read_like_a_real_one() {
         let written = output.borrow();
         assert_eq!(written[4], 0x16);
         assert_eq!(written[4 + 4 + "SELECT ?".len() + 1], 0x17);
+    });
+}
+
+/// What a server answers a procedure that runs two `SELECT`s: two sets,
+/// then the procedure's own OK.
+fn sets_answer() -> Vec<u8> {
+    let more = status::AUTOCOMMIT | status::MORE_RESULTS_EXISTS;
+    let mut out = Vec::new();
+    server::set(&mut out, 1, 7, more);
+    server::set(&mut out, 5, 8, more);
+    server::packet(&mut out, 9, &server::ok(status::AUTOCOMMIT));
+    out
+}
+
+#[test]
+fn every_result_set_is_kept_for_query_sets() {
+    giong::block_on(async {
+        let mut prepare = Vec::new();
+        server::prepared(&mut prepare, 1, 1);
+        let script = as_reads(&[prepare, sets_answer()]);
+        let memory = Memory::new(reads(&script), Rc::new(RefCell::new(Vec::new())));
+        let client = Client::over_memory(memory, Config::new().host("m").user("u"), false);
+        let sets = client.query_sets("CALL p(?)", &[&5i64]).await.unwrap();
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0][0].get::<i64>(0).unwrap(), 7);
+        assert_eq!(sets[1][0].get::<i64>("c").unwrap(), 8);
     });
 }
 

@@ -232,8 +232,8 @@ async fn join_all(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + '_>>>) {
 
 /// What a session asks of the server, as the bits of two bytes choose:
 /// statements from several tasks at once (pipelined), one given up after
-/// it was sent, a batch, a reset of the session, the connection shared as
-/// in a pool, then a transaction. Returns what the client wrote.
+/// it was sent, a batch, a reset of the session, every result set of a
+/// procedure, the connection shared as in a pool, then a transaction. Returns what the client wrote.
 pub(crate) async fn session(ops: [u8; 2], server: VecDeque<Vec<u8>>) -> Vec<u8> {
     let [ops, tx] = ops;
     let output = Rc::new(RefCell::new(Vec::new()));
@@ -283,6 +283,16 @@ pub(crate) async fn session(ops: [u8; 2], server: VecDeque<Vec<u8>>) -> Vec<u8> 
                     Poll::Ready(())
                 })
                 .await;
+            }));
+        }
+        if tx & 0x08 != 0 {
+            // Every result set, as of a stored procedure.
+            work.push(Box::pin(async move {
+                if let Ok(sets) = c.query_sets("CALL p(?)", &[&5i64]).await {
+                    for row in sets.iter().flatten() {
+                        let _ = row.get::<i64>(0);
+                    }
+                }
             }));
         }
         join_all(work).await;
@@ -467,6 +477,17 @@ pub(crate) mod server {
         row.extend_from_slice(&value.to_le_bytes());
         packet(out, 3, &row);
         packet(out, 4, &end_of_rows(protocol::status::AUTOCOMMIT));
+    }
+
+    /// A result set of one `BIGINT` column and one row holding `value`,
+    /// from packet number `first`, ending with `status`.
+    pub fn set(out: &mut Vec<u8>, first: u8, value: i64, status: u16) {
+        packet(out, first, &[1]);
+        packet(out, first + 1, &column());
+        let mut row = vec![0, 0];
+        row.extend_from_slice(&value.to_le_bytes());
+        packet(out, first + 2, &row);
+        packet(out, first + 3, &end_of_rows(status));
     }
 
     /// One answer: a single packet.

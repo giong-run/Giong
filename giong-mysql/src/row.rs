@@ -221,6 +221,12 @@ impl RowsBuilder {
 }
 
 impl ResultSet {
+    /// Bytes it holds, as [`RowsBuilder::push`] counts them against the
+    /// limit.
+    pub(crate) fn size(&self) -> usize {
+        self.data.len() + self.values.len() * 8
+    }
+
     fn count(&self) -> usize {
         if self.columns.is_empty() {
             0

@@ -10,6 +10,7 @@ mod grants;
 mod odd;
 mod pool;
 mod server;
+mod sets;
 
 use std::rc::Rc;
 
