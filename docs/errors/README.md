@@ -124,6 +124,12 @@ when it is no longer raised.
 | [GIONG-E0204](E0204.md) | `FileTooLarge` | file too large to read into memory |
 | [GIONG-E0205](E0205.md) | `OutsideRoot` | the path leads outside the root |
 
+## Metrics
+
+| Code | `Code::` | Meaning |
+|---|---|---|
+| [GIONG-E0300](E0300.md) | `MetricsMisuse` | invalid metric name, labels or buckets |
+
 ## giong-durable
 
 | Code | `Code::` | Meaning |
