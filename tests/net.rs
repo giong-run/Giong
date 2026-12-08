@@ -2012,56 +2012,61 @@ fn hundreds_of_connections_on_one_worker_each_get_their_own_answers() {
 
 /// A write made in a turn of CPU-heavy tasks: when it reached the peer, and
 /// when the last of the three tasks that each take 100 ms, which run in the
-/// same turn, ended.
+/// same turn, ended. `None` without io_uring, before any peer connects: a
+/// peer that connected while the listener closed could be left on a
+/// half-open connection (the kernel drops the half-made connection without
+/// a reset), whose read would wait forever.
 #[cfg(target_os = "linux")]
 fn write_behind_cpu_heavy_tasks(
     builder: giong::Builder,
 ) -> Option<(std::time::Instant, std::time::Instant)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
-    let peer = std::thread::spawn(move || {
-        // Without io_uring the test ends without accepting: no byte comes.
-        let Ok(mut s) = std::net::TcpStream::connect(addr) else {
-            return;
-        };
-        let mut byte = [0u8; 1];
-        if s.read_exact(&mut byte).is_ok() {
-            arrived_tx.send(std::time::Instant::now()).unwrap();
-        }
-    });
-    let times = builder.block_on(async move {
-        if giong::driver_kind() != giong::DriverKind::IoUring {
-            return None;
-        }
-        let l = TcpListener::from_std(listener);
-        let s = l.accept().await.unwrap();
-        // All four run in the same turn: the writer's send is queued,
-        // because other tasks are runnable.
-        let writer = giong::spawn(async move {
-            s.write_all(vec![1u8]).await.0.unwrap();
-            s
-        });
-        let heavy: Vec<_> = (0..3)
-            .map(|_| {
-                giong::spawn(async {
-                    let until = std::time::Instant::now() + Duration::from_millis(100);
-                    while std::time::Instant::now() < until {
-                        std::hint::spin_loop();
-                    }
-                    std::time::Instant::now()
+    let (peer, times) = builder
+        .block_on(async move {
+            if giong::driver_kind() != giong::DriverKind::IoUring {
+                return None;
+            }
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                // A failure, not a hang, if the byte never comes.
+                s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                let mut byte = [0u8; 1];
+                s.read_exact(&mut byte).unwrap();
+                arrived_tx.send(std::time::Instant::now()).unwrap();
+            });
+            let l = TcpListener::from_std(listener);
+            let s = l.accept().await.unwrap();
+            // All four run in the same turn: the writer's send is queued,
+            // because other tasks are runnable.
+            let writer = giong::spawn(async move {
+                s.write_all(vec![1u8]).await.0.unwrap();
+                s
+            });
+            let heavy: Vec<_> = (0..3)
+                .map(|_| {
+                    giong::spawn(async {
+                        let until = std::time::Instant::now() + Duration::from_millis(100);
+                        while std::time::Instant::now() < until {
+                            std::hint::spin_loop();
+                        }
+                        std::time::Instant::now()
+                    })
                 })
-            })
-            .collect();
-        let _s = writer.await.unwrap();
-        let mut last = None;
-        for h in heavy {
-            last = last.max(Some(h.await.unwrap()));
-        }
-        Some((arrived_rx.recv().unwrap(), last.unwrap()))
-    });
+                .collect();
+            let _s = writer.await.unwrap();
+            let mut last = None;
+            for h in heavy {
+                last = last.max(Some(h.await.unwrap()));
+            }
+            // An error (not a hang) if the peer failed: it drops the sender.
+            let arrived = arrived_rx.recv().unwrap();
+            Some((peer, (arrived, last.unwrap())))
+        })
+        .unwrap()?;
     peer.join().unwrap();
-    times.unwrap()
+    Some(times)
 }
 
 #[cfg(target_os = "linux")]

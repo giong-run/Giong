@@ -8,6 +8,39 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.14] - 2026-12-08
+
+Faster task spawns and chains, and a faster giong-flate decoder on x86-64. Spawning and
+joining a task takes 38 ns instead of 55 on a 4-vCPU VM (Monoio 44), a chain of tasks
+answering each other through `sync::oneshot` 63 ns per task instead of 89 (Monoio 72),
+and a oneshot 103 ns instead of 125 (Monoio 156); instructions per spawn drop from 1,020
+to 912. giong-flate's decoder picks a BMI2 copy of its fast loop at run time on Haswell,
+Zen and later: 0.94 to 0.96 times libdeflate 1.27's speed over Silesia, from 0.91 to
+0.92, and 1% to 9% less time on gzip bodies of 1 KiB to 1 MiB. Still slower than
+libdeflate: the decoder by 4% to 6%. No API is added, removed or changed, and no default
+changes.
+
+### Changed
+
+- **giong**: spawning and joining a task is cheaper, and a chain of tasks answering each
+  other through `sync::oneshot` is faster than on Monoio. A spawn writes its task into the
+  task table once, in place (it was built on the stack and copied, with loads wider than
+  the stores that wrote it, which stalled every spawn), the result slot is a plain cell
+  instead of two `RefCell`s (16 bytes less per task, so per idle connection), a
+  `JoinHandle` finds that slot without a virtual call, and a finished task's last drop
+  does no work. `sync::oneshot` takes its shared block from the worker's cache of task
+  blocks instead of the allocator. `bench/core.sh` on a 4-vCPU VM: `spawn` 55 to 38 ns
+  (Monoio 44), `chain` 89 to 63 ns per task (Monoio 72), `oneshot` 125 to 103 ns (Monoio
+  156). Instructions per spawn 1,020 to 912 (`scripts/instr.py`). No API change.
+- **giong-flate** decompresses 3% to 4% faster on x86-64 processors with BMI2 (Haswell and
+  later, Zen): the decoder's fast loop has a second copy compiled with BMI2, chosen at run
+  time as libdeflate chooses its own. Over the Silesia corpus that is 0.94 to 0.96 times
+  libdeflate 1.27's speed, from 0.91 to 0.92, and 0.90 to 1.00 times per file on
+  libdeflate's stream; gzip bodies of 1 KiB to 1 MiB take 1% to 9% less time. Both copies
+  are the same safe Rust; the call into the BMI2 copy is giong-flate's one `unsafe`
+  outside the checksums. No API change
+  ([bench/results/flate](../bench/results/flate/README.md)).
+
 ## [1.6.13] - 2026-12-07
 
 A WebSocket broadcast that holds under overload, and the last crypto gaps to aws-lc-rs
@@ -5934,7 +5967,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.13...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.14...HEAD
+[1.6.14]: https://github.com/giong-run/Giong/compare/v1.6.13...v1.6.14
 [1.6.13]: https://github.com/giong-run/Giong/compare/v1.6.12...v1.6.13
 [1.6.12]: https://github.com/giong-run/Giong/compare/v1.6.11...v1.6.12
 [1.6.11]: https://github.com/giong-run/Giong/compare/v1.6.10...v1.6.11

@@ -1,0 +1,10 @@
+load   server     req/s   p50 us   p90 us   p99 us  p99.9 us
+alone  off       250192      194      211      317      2678
+alone  short     246542      197      214      428      2862
+alone  tokio     235088      216      230      724      2864
+heavy  off         2582     3084     3130     4691      5828
+heavy  short       2390     3343     3727     3845      3915
+heavy  tokio       2152     4136     4217     4661      4999
+short  off         2699     6110     6295     6413      6579
+short  short      21523      804      911     1034      1229
+short  tokio       4083     4038     4317     4717      4922
