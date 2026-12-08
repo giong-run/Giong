@@ -23,6 +23,11 @@ use crate::sql_hash::SqlHash;
 use crate::store::Store;
 use crate::types::{ColumnType, ToSql};
 
+#[cfg(feature = "stream")]
+mod stream;
+#[cfg(feature = "stream")]
+pub use stream::RowStream;
+
 /// The most parameters a statement can have.
 const MAX_PARAMS: usize = 65_535;
 
@@ -193,6 +198,13 @@ struct Conn {
     turn: Turn,
     /// When a prepare last succeeded in its turn.
     turn_progress: Cell<Option<giong::time::Instant>>,
+    /// A `RowStream` holds as many rows as it may: the reader stops taking
+    /// messages apart until its owner takes some.
+    #[cfg(feature = "stream")]
+    paused: Cell<bool>,
+    /// The reader, waiting while `paused`.
+    #[cfg(feature = "stream")]
+    paused_reader: Cell<Option<Waker>>,
 }
 
 /// How long prepares at the server's `max_prepared_stmt_count` keep trying
@@ -447,6 +459,10 @@ struct SlotInner {
     session_changed: bool,
     /// Bytes of column definitions received, bounded like rows.
     meta_bytes: usize,
+    /// Its rows go to a `RowStream` as they arrive, a bounded number at a
+    /// time, rather than all at once with its outcome.
+    #[cfg(feature = "stream")]
+    streaming: bool,
     ok: protocol::Ok,
     outcome: Option<Result<Response, Error>>,
 }
@@ -620,6 +636,10 @@ impl Client {
             idle_wakers: RefCell::new(Vec::new()),
             turn: Turn::default(),
             turn_progress: Cell::new(None),
+            #[cfg(feature = "stream")]
+            paused: Cell::new(false),
+            #[cfg(feature = "stream")]
+            paused_reader: Cell::new(None),
             state: RefCell::new(State {
                 out: Vec::new(),
                 writer: None,
@@ -1466,6 +1486,10 @@ impl Conn {
             inner.wakers.wake_all();
         }
         self.wake_idle();
+        #[cfg(feature = "stream")]
+        if let Some(w) = self.paused_reader.take() {
+            w.wake();
+        }
         self.stream.shutdown(Shutdown::Both);
     }
 
@@ -1492,6 +1516,12 @@ impl Conn {
                         "the server sent packet number {got} where {expected} was due"
                     )))
                 }
+            }
+            // A stream's owner has not taken its rows: the rest waits in
+            // `buf`, and the reader stops reading.
+            #[cfg(feature = "stream")]
+            if self.paused.get() {
+                break;
             }
         }
         Ok(())
@@ -1528,6 +1558,12 @@ impl Conn {
             return Err(Error::protocol(
                 "the server sent a message larger than max_result_size that is not a row",
             ));
+        }
+        #[cfg(feature = "stream")]
+        if inner.streaming && !inner.first_done {
+            // The rows before it are still handed out.
+            stream::row_too_large(&mut inner, self.config.max_result_size);
+            return Ok(());
         }
         // Only a result that is kept can be too large: `execute` counts the
         // rows and throws them away.
@@ -1660,6 +1696,11 @@ impl Conn {
                             }
                         };
                         inner.result_columns = Some(columns);
+                        // `query_stream` returns once the columns are known.
+                        #[cfg(feature = "stream")]
+                        if inner.streaming {
+                            inner.wakers.wake_all();
+                        }
                     } else if every_set(&slot.kind) {
                         inner.result_columns = Some(inner.columns.as_slice().into());
                     }
@@ -1689,6 +1730,12 @@ impl Conn {
                         && (!inner.first_done || every_set(&slot.kind));
                     if !inner.first_done {
                         inner.row_count += 1;
+                    }
+                    #[cfg(feature = "stream")]
+                    if keep && inner.streaming {
+                        let columns = inner.result_columns.clone().unwrap_or_default();
+                        self.stream_row(&mut inner, payload, &columns)?;
+                        return Ok(());
                     }
                     if keep {
                         let columns = inner.result_columns.clone().unwrap_or_default();
@@ -2011,6 +2058,11 @@ async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
     let err = loop {
         if let Err(e) = conn.process(&mut buf) {
             break e;
+        }
+        #[cfg(feature = "stream")]
+        if conn.paused.get() {
+            conn.wait_for_room().await;
+            continue;
         }
         match conn.stream.read_into(&mut buf).await {
             Ok(0) => {

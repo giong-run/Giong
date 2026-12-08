@@ -44,6 +44,9 @@
 //!   [`Transaction::commit`] fail instead of running outside it.
 //! * **Every result set of a stored procedure** with
 //!   [`Client::query_sets`].
+//! * **Streaming rows**, with the `stream` feature: `Client::query_stream`
+//!   returns a `RowStream` that hands out a statement's rows as they
+//!   arrive, keeping at most 256 KiB of them.
 //! * **Errors that say what to do**, with the server's error number and
 //!   SQLSTATE in [`DbError`].
 //! * **Limits everywhere**, all finite and documented on [`Config`]: connect
@@ -53,7 +56,8 @@
 //! ## What it does not do (yet)
 //!
 //! `LOAD DATA LOCAL INFILE` (refused, so the server cannot read client
-//! files), cursors and streaming rows one at a time, compression, MariaDB's own extensions (its
+//! files), cursors, streaming rows without the `stream` feature,
+//! compression, MariaDB's own extensions (its
 //! `client_ed25519` login among them), several hosts with failover, and
 //! authentication plugins other than those above (LDAP, Kerberos, PAM).
 
@@ -85,6 +89,8 @@ mod text;
 mod tls;
 pub mod types;
 
+#[cfg(feature = "stream")]
+pub use client::RowStream;
 pub use client::{CancelToken, Client, Transaction};
 pub use config::{Config, Tls};
 pub use error::{DbError, Error, ErrorKind};

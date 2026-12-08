@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-giong-mysql = { path = ".." }
+giong-mysql = { path = "..", features = ["stream"] }
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]

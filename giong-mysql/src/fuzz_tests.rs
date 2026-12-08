@@ -229,6 +229,22 @@ fn session_scripts() -> Vec<(&'static str, [u8; 2], Vec<u8>)> {
         [0x00, 0x08],
         as_reads(&[prepare.clone(), sets_answer()]),
     ));
+    #[cfg(feature = "stream")]
+    {
+        // More rows than a stream keeps when fuzzing: the reader pauses.
+        let mut many = Vec::new();
+        server::many(&mut many, 1000);
+        out.push((
+            "stream",
+            [0x00, 0x10],
+            as_reads(&[prepare.clone(), many.clone()]),
+        ));
+        out.push((
+            "stream dropped",
+            [0x00, 0x30],
+            as_reads(&[prepare.clone(), many]),
+        ));
+    }
 
     let mut wide = Vec::new();
     server::result(&mut wide, &[0xFD, 0x70, 0x11, 0x01], 1);
@@ -284,6 +300,32 @@ fn every_result_set_is_kept_for_query_sets() {
         assert_eq!(sets.len(), 2);
         assert_eq!(sets[0][0].get::<i64>(0).unwrap(), 7);
         assert_eq!(sets[1][0].get::<i64>("c").unwrap(), 8);
+    });
+}
+
+#[cfg(feature = "stream")]
+#[test]
+fn a_stream_pauses_the_reader_and_hands_out_every_row() {
+    giong::block_on(async {
+        let mut prepare = Vec::new();
+        server::prepared(&mut prepare, 1, 1);
+        let mut many = Vec::new();
+        server::many(&mut many, 1000);
+        let script = as_reads(&[prepare, many]);
+        // The answer comes in one read: every row is there at once, and
+        // only the pause keeps the client from taking them all in.
+        let memory = Memory::new(reads(&script), Rc::new(RefCell::new(Vec::new())));
+        let mut client = Client::over_memory(memory, Config::new().host("m").user("u"), false);
+        let mut rows = client.query_stream("SELECT ?", &[&1i64]).await.unwrap();
+        let first = rows.next().await.unwrap().unwrap();
+        assert_eq!(first.get::<i64>(0).unwrap(), 1);
+        let mut last = 1;
+        while let Some(row) = rows.next().await.unwrap() {
+            last += 1;
+            assert_eq!(row.get::<i64>(0).unwrap(), last);
+        }
+        assert_eq!(last, 1000);
+        assert_eq!(rows.rows_affected(), Some(1000));
     });
 }
 

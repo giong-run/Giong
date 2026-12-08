@@ -233,7 +233,8 @@ async fn join_all(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + '_>>>) {
 /// What a session asks of the server, as the bits of two bytes choose:
 /// statements from several tasks at once (pipelined), one given up after
 /// it was sent, a batch, a reset of the session, every result set of a
-/// procedure, the connection shared as in a pool, then a transaction. Returns what the client wrote.
+/// procedure, the connection shared as in a pool, a stream of rows (with
+/// the `stream` feature), then a transaction. Returns what the client wrote.
 pub(crate) async fn session(ops: [u8; 2], server: VecDeque<Vec<u8>>) -> Vec<u8> {
     let [ops, tx] = ops;
     let output = Rc::new(RefCell::new(Vec::new()));
@@ -297,6 +298,10 @@ pub(crate) async fn session(ops: [u8; 2], server: VecDeque<Vec<u8>>) -> Vec<u8> 
         }
         join_all(work).await;
     }
+    #[cfg(feature = "stream")]
+    if tx & 0x10 != 0 {
+        stream(&mut client, tx & 0x20 != 0).await;
+    }
     if tx & 0x03 != 0 {
         if let Ok(t) = client.transaction().await {
             let _ = t.execute("DELETE FROM t WHERE a = ?", &[&3i32]).await;
@@ -325,6 +330,22 @@ pub(crate) async fn session(ops: [u8; 2], server: VecDeque<Vec<u8>>) -> Vec<u8> 
     let written = output.take();
     check_commands(&written);
     written
+}
+
+/// Streams a statement's rows, or gives the stream up after its first row.
+#[cfg(feature = "stream")]
+async fn stream(client: &mut Client, drop_early: bool) {
+    let Ok(mut rows) = client.query_stream("SELECT ?", &[&6i64]).await else {
+        return;
+    };
+    let _ = rows.columns();
+    while let Ok(Some(row)) = rows.next().await {
+        let _ = row.get::<i64>(0);
+        if drop_early {
+            break;
+        }
+    }
+    let _ = rows.rows_affected();
 }
 
 /// What the client wrote is a sequence of whole command packets, each the
@@ -488,6 +509,22 @@ pub(crate) mod server {
         row.extend_from_slice(&value.to_le_bytes());
         packet(out, first + 2, &row);
         packet(out, first + 3, &end_of_rows(status));
+    }
+
+    /// The answer to `COM_STMT_EXECUTE`: a result of one `BIGINT` column
+    /// and `count` rows holding 1, 2, 3...
+    #[cfg(feature = "stream")]
+    pub fn many(out: &mut Vec<u8>, count: u64) {
+        packet(out, 1, &[1]);
+        packet(out, 2, &column());
+        let mut seq = 3u8;
+        for value in 1..=count as i64 {
+            let mut row = vec![0, 0];
+            row.extend_from_slice(&value.to_le_bytes());
+            packet(out, seq, &row);
+            seq = seq.wrapping_add(1);
+        }
+        packet(out, seq, &end_of_rows(protocol::status::AUTOCOMMIT));
     }
 
     /// One answer: a single packet.
