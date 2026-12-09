@@ -305,7 +305,12 @@ fn an_answer_of_thousands_of_records() {
     let (result, heap, cpu) = lookup(addr, "many.example", Duration::from_secs(5));
     assert_eq!(result.unwrap().len(), 4_000);
     assert!(heap <= 1024 * KIB, "held {heap} bytes");
-    assert!(cpu <= cpu_bound(Duration::from_millis(5)), "{cpu:?}");
+    // 0.5 to 2.7 ms with the other tests of this file running beside it
+    // (ten runs on a 4-core x86-64 container), and more inside the kernel
+    // test VMs, where time the host takes from the vCPU counts as the
+    // thread's: 5 ms failed there once. Reading 4,000 records in time that
+    // grows with their square would take seconds.
+    assert!(cpu <= cpu_bound(Duration::from_millis(15)), "{cpu:?}");
 }
 
 /// CNAME records that loop, and a chain longer than any resolver follows:
