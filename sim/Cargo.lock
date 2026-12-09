@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.16"
+version = "1.6.17"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -57,11 +57,11 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.16"
+version = "1.6.17"
 
 [[package]]
 name = "giong-http"
-version = "1.6.16"
+version = "1.6.17"
 dependencies = [
  "giong",
  "giong-flate",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "giong-postgres"
-version = "1.6.16"
+version = "1.6.17"
 dependencies = [
  "giong",
  "giong-tls",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "giong-redis"
-version = "1.6.16"
+version = "1.6.17"
 dependencies = [
  "giong",
  "giong-tls",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.16"
+version = "1.6.17"
 dependencies = [
  "giong",
  "libc",

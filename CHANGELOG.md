@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.17] - 2026-12-09
+
 A service can now stay under its container's memory limit instead of being killed, and
 three more Tokio-ecosystem pieces are built in. `Builder::memory_limit` (off by default)
 watches the cgroup's working set and memory pressure and backs off step by step: under
@@ -21,6 +23,55 @@ instructions per unsampled request, 15,514 sampled, against 9,822 with an empty
 middleware), and giong-mysql gains `Client::query_sets` for every result set of a stored
 procedure and, with the `stream` feature, rows streamed in about 256 KiB of memory. No
 default changes.
+
+### Added
+
+- **giong**: `Builder::memory_limit(bytes)`, off by default: the runtime keeps the process
+  under a memory limit (`0`: its cgroup's, a container's `--memory`) by pressure, without
+  counting allocations. A thread of the runtime reads the cgroup's working set (use less
+  inactive page cache; for a limit in bytes, also the process's resident memory) and PSI
+  memory pressure, every 50 ms, every 5 ms once half the limit is used and every millisecond within 10% of it, and walks a ladder: at 20%
+  left or 10% pressure the workers give back the memory they keep for reuse, at 10% servers
+  pause connections that hold part of a request, at 5% they refuse new work (`GIONG-E0082`),
+  at 2% and rising they close the connection holding the most request bytes (`GIONG-E0083`).
+  The thresholds keep twice the largest recent burst of growth in reserve, so requests that
+  each take a large share of the limit are refused early enough.
+  Each change of stage is one JSON line on stderr. `Handle::memory()` returns
+  `observe::Memory` (limit, use, pressure, `observe::MemoryStage`). `memory_limit(0)`
+  without a cgroup limit fails with `GIONG-E0084`.
+- **giong-http**: under the runtime's memory limit, servers refuse new connections and
+  requests (`503` with `Retry-After: 1`, `REFUSED_STREAM`, `H3_REQUEST_REJECTED`), pause
+  HTTP/1.1 connections that hold part of a request, and close the paused connection holding
+  the most, at most every 100 ms in the process.
+- **giong-mcp**: `overview` shows the memory limit, use, pressure and stage, and warns past
+  `normal`; its own server keeps answering near the limit.
+- **giong-mysql**: `Client::query_sets` returns every result set of a statement, in order,
+  as `Vec<Vec<Row>>`: the `SELECT`s of a stored procedure, which `query` reduces to the
+  first. A set with no rows is an empty list, so the sets keep their positions; statements
+  that return no rows give no set. `max_result_size` bounds all the sets together. From a
+  pool, run it on a connection of the task's own (`pool.get().await?.query_sets(..)`),
+  since the pool's shared connections refuse `CALL`.
+- **giong-mysql**: with the new `stream` feature (off by default), `Client::query_stream`
+  and `Transaction::query_stream` return a `RowStream` that hands out a statement's rows
+  as they arrive, instead of collecting them all up to `max_result_size`. The client keeps
+  at most about 256 KiB of rows not yet taken and stops reading from the server until they
+  are, so memory stays bounded and a slow consumer holds the server back. Errors while the
+  statement runs come after the rows before them; a stream dropped early leaves the
+  connection usable, and inside a transaction stops the commit. The session fuzz harness
+  streams too.
+- **giong-web**: feature `otlp`, `middleware::Otlp`: one OpenTelemetry span per request
+  (OpenTelemetry's HTTP server attributes, `5xx` and dropped requests marked as errors with
+  their giong code), sent to a collector as OTLP over HTTP with protobuf through giong-http's
+  own client. W3C `traceparent` and `tracestate` are read strictly and continued, and
+  `Req::trace` gives the handler the ids and the `traceparent` to pass on. `Otlp::from_env`
+  reads the standard `OTEL_*` variables (endpoint, headers, timeout, service name, resource
+  attributes, sampler, batch settings). Spans queue per worker and are sent every 5 s or 512
+  at a time; a request never waits for the collector, and spans past the queue or in a batch
+  the collector refuses are dropped, counted with `.metrics(&registry)` and logged with the
+  new code `GIONG-E1219` at most once a minute. A setting that cannot work is
+  `GIONG-E1221`. Off by default. Cost in the `bench/instr` web case: 10,946 instructions
+  per unsampled request and 15,514 per sampled one, against 9,822 with a middleware that
+  does nothing.
 
 ## [1.6.16] - 2026-12-09
 
@@ -6177,7 +6228,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.16...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.17...HEAD
+[1.6.17]: https://github.com/giong-run/Giong/compare/v1.6.16...v1.6.17
 [1.6.16]: https://github.com/giong-run/Giong/compare/v1.6.15...v1.6.16
 [1.6.15]: https://github.com/giong-run/Giong/compare/v1.6.14...v1.6.15
 [1.6.14]: https://github.com/giong-run/Giong/compare/v1.6.13...v1.6.14
