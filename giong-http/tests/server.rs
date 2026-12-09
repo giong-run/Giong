@@ -30,8 +30,16 @@ impl TestServer {
     where
         H: Handler + Clone + Send + Sync,
     {
+        Self::start_on(giong::Builder::new(), server, handler)
+    }
+
+    /// [`start`](Self::start) on a runtime built by `builder`.
+    fn start_on<H>(builder: giong::Builder, server: Server, handler: H) -> Self
+    where
+        H: Handler + Clone + Send + Sync,
+    {
         quiet_expected_panics();
-        let rt = giong::Builder::new()
+        let rt = builder
             .workers(1)
             .shutdown_grace(Duration::from_secs(20))
             .build()
@@ -1364,6 +1372,31 @@ async fn hogging(req: Request) -> Response {
 /// refuses part of the new requests with a `503` that names the code and
 /// keeps the connection, and refuses new connections in the same share
 /// (closing them); once it keeps up again, everything is served.
+#[test]
+fn past_the_memory_limit_new_work_is_refused() {
+    // One page: less than the process holds, so the runtime refuses as soon
+    // as it has read its memory.
+    let server = TestServer::start_on(
+        giong::Builder::new().memory_limit(4096),
+        Server::new(),
+        echo,
+    );
+    let start = Instant::now();
+    loop {
+        let mut c = server.client();
+        c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        let r = c.reply();
+        if r.status == 503 {
+            assert_eq!(r.header("retry-after"), Some("1"));
+            assert!(r.text().starts_with("GIONG-E0082"), "{}", r.text());
+            break;
+        }
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(start.elapsed() < Duration::from_secs(10), "never refused");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn an_overloaded_worker_refuses_part_of_the_requests() {
     let server = TestServer::start(

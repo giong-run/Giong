@@ -49,7 +49,10 @@ pub(crate) async fn serve(listener: Listener, target: Handle, settings: Settings
         .max_connections(MAX_CONNECTIONS)
         .idle_timeout(Duration::from_secs(60))
         .request_timeout(Duration::from_secs(10))
-        .max_body_size(MAX_BODY);
+        .max_body_size(MAX_BODY)
+        // An agent asks it why the service is short of memory: it holds
+        // little (the bounds above) and answers then too.
+        .ignore_memory_limit();
     match listener {
         Listener::Tcp(l) => server.serve(l, handler).await,
         Listener::Unix(l) => server.serve_unix(l, handler).await,

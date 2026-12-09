@@ -60,6 +60,16 @@ async fn handler(req: Request) -> Response {
             giong::time::sleep(std::time::Duration::from_millis(query_ms(req.query().unwrap_or("")))).await;
             Response::json(r#"{"message":"Hello, World!"}"#)
         }
+        // `/hog-memory?mb=N&ms=M`: a handler that takes N MiB (at most 64),
+        // touched, and holds it M ms before it answers: the handler that
+        // allocates more than it should of bench/memory-limit.sh.
+        "/hog-memory" => {
+            let q = req.query().unwrap_or("");
+            let mb = q.split('&').find_map(|kv| kv.strip_prefix("mb=")).and_then(|v| v.parse().ok()).unwrap_or(1usize).min(64);
+            let held = vec![1u8; mb << 20];
+            giong::time::sleep(std::time::Duration::from_millis(query_ms(q))).await;
+            Response::json(format!(r#"{{"held":{}}}"#, black_box(&held).len()))
+        }
         "/bytes" => {
             // One buffer for every response, so that the server's time goes
             // to sending (and encrypting) rather than to filling memory.
@@ -175,6 +185,11 @@ fn main() -> std::io::Result<()> {
     let mut builder = giong::Builder::new();
     if let Some(n) = std::env::var("GIONG_WORKERS").ok().and_then(|v| v.parse().ok()) {
         builder = builder.workers(n);
+    }
+    // GIONG_MEMORY_LIMIT=BYTES: Builder::memory_limit (0: the cgroup's)
+    // (bench/memory-limit.sh).
+    if let Some(n) = std::env::var("GIONG_MEMORY_LIMIT").ok().and_then(|v| v.parse().ok()) {
+        builder = builder.memory_limit(n);
     }
     // GIONG_RECV_BUFS=COUNT,SIZE: the receive buffer pool of each worker.
     if let Some((count, size)) = std::env::var("GIONG_RECV_BUFS").ok().and_then(|v| {

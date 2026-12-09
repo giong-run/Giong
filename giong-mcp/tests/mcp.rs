@@ -493,6 +493,36 @@ fn hangs_the_guard_reported_are_in_the_overview() {
 }
 
 #[test]
+fn the_memory_limit_and_its_stage_are_in_the_overview() {
+    // One page: less than the process holds, so the runtime refuses new
+    // work at once; giong-mcp's own server keeps answering.
+    let builder = giong::Builder::new().memory_limit(4096);
+    with_service_on(builder, open(), |addr, _handle| {
+        let start = std::time::Instant::now();
+        let o = loop {
+            let o = tool(addr, "overview", json!({}));
+            if o["memory"]["stage"] != "normal" {
+                break o;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{o}");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let m = &o["memory"];
+        assert!(m["limit_bytes"].as_u64().unwrap() <= 4096, "{o}");
+        assert!(m["used_bytes"].as_u64().unwrap() > 4096, "{o}");
+        assert!(
+            ["refuse", "cut"].contains(&m["stage"].as_str().unwrap()),
+            "{o}"
+        );
+        let warnings = not_about_the_driver(&o);
+        assert!(
+            warnings.iter().any(|w| w.starts_with("the process uses")),
+            "{o}"
+        );
+    });
+}
+
+#[test]
 fn a_blocked_worker_is_reported_with_its_task() {
     // Every worker gets the snapshot timeout, the healthy one too: 200 ms
     // was too little for it on a loaded Windows runner (#606). Worker 1

@@ -510,7 +510,9 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
     let take = |mut send: SendStream, mut recv: RecvStream, next_id: &mut u64| {
         *next_id = send.id() + 4;
         let delay = conn.cfg.max_queue_delay_us;
-        if delay != 0 && !crate::overload::admit(delay) {
+        if crate::memlimit::refusing(conn.cfg.memory_exempt)
+            || (delay != 0 && !crate::overload::admit(delay))
+        {
             // Not processed: the client may send it again (RFC 9114,
             // section 4.1.1).
             send.reset(Code::RequestRejected as u32);

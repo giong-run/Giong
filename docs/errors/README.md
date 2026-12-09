@@ -68,6 +68,9 @@ when it is no longer raised.
 | [GIONG-E0058](E0058.md) | `HandoffState` | a connection's hand-over state is not usable |
 | [GIONG-E0080](E0080.md) | `BudgetFull` | the budget is at its limit |
 | [GIONG-E0081](E0081.md) | `BudgetTooSmall` | a reservation larger than the budget |
+| [GIONG-E0082](E0082.md) | `MemoryLimitRefused` | refused near the memory limit |
+| [GIONG-E0083](E0083.md) | `MemoryLimitCut` | a connection closed to stay under the memory limit |
+| [GIONG-E0084](E0084.md) | `MemoryLimitUnknown` | no cgroup memory limit to keep |
 | [GIONG-E0600](E0600.md) | `SandboxProofFailed` | the sandbox's self-proof found an open door |
 | [GIONG-E0601](E0601.md) | `SandboxNotConfigured` | there is no sandbox to seal |
 

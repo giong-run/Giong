@@ -156,6 +156,11 @@ impl App {
                 sleep(Duration::from_millis(query_number(&req, "ms") as u64)).await;
                 Response::text("slept")
             }
+            "/refuse-for-memory" => {
+                // As if the runtime's memory limit were nearly reached.
+                crate::memlimit::FORCED.with(|f| f.set(Some(giong::observe::MemoryStage::Refuse)));
+                Response::text("refusing")
+            }
             "/hog" => {
                 // 64 tasks that each compute 1 ms per turn for `ms`: ready
                 // work waits about 64 ms for the worker.
@@ -1176,6 +1181,21 @@ fn streams_beyond_the_limit_are_refused() {
     server.state.released.store(true, Ordering::SeqCst);
     assert_eq!(c.reply(a).unwrap().text(), "released");
     assert_eq!(c.reply(b).unwrap().text(), "released");
+}
+
+#[test]
+fn near_the_memory_limit_new_streams_are_refused() {
+    let server = TestServer::start(Server::new());
+    let mut c = server.client();
+    let id = c.get("/refuse-for-memory");
+    assert_eq!(c.reply(id).unwrap().text(), "refusing");
+    for _ in 0..3 {
+        let id = c.get("/");
+        assert_eq!(
+            c.reply(id).unwrap_err(),
+            Ended::Reset(Reason::RefusedStream as u32)
+        );
+    }
 }
 
 #[test]

@@ -320,7 +320,7 @@
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,912.4,1
 io_uring,spawn,allocations,0.000,1
-io_uring,yield,instructions,321.2,1
+io_uring,yield,instructions,314.2,1
 io_uring,yield,allocations,0.000,1
 io_uring,oneshot,instructions,190.1,1
 io_uring,oneshot,allocations,0.000,1
@@ -366,13 +366,13 @@ io_uring,idle-https,allocations,125.580,1
 io_uring,idle-h2-tls,heap_bytes,3282.2,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,143.500,1
-epoll,spawn,instructions,878.7,1
+epoll,spawn,instructions,868.6,1
 epoll,spawn,allocations,0.000,1
-epoll,yield,instructions,304.2,1
+epoll,yield,instructions,295.3,1
 epoll,yield,allocations,0.000,1
 epoll,oneshot,instructions,190.1,1
 epoll,oneshot,allocations,0.000,1
-epoll,channel,instructions,1344.5,1
+epoll,channel,instructions,1327.6,1
 epoll,channel,allocations,0.000,1
 epoll,timeout,instructions,98.1,1
 epoll,timeout,allocations,0.000,1

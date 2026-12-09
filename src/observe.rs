@@ -74,6 +74,7 @@ use crate::runtime;
 use crate::DriverKind;
 
 mod hang;
+mod memory;
 mod panic_hook;
 mod requests;
 
@@ -88,6 +89,10 @@ pub use hang::Hang;
 pub(crate) use hang::{
     Guard as HangGuard, Reports as HangReports, MAX_AFTER as HANG_MAX, MIN_AFTER as HANG_MIN,
 };
+#[doc(hidden)]
+pub use memory::MemoryGauge;
+pub use memory::{Memory, MemoryStage};
+pub(crate) use memory::{State as MemoryState, Watcher as MemoryWatcher};
 pub use panic_hook::install_panic_hook;
 
 /// Where a task was spawned: a file, a line and a column.
@@ -740,6 +745,16 @@ pub fn rests() -> Option<u64> {
         w.rests_watched.set(true);
         w.shared.counters.rests.load(Ordering::Relaxed)
     })
+}
+
+/// The memory limit of the runtime the calling worker runs in, cheap to
+/// read on every request: `None` outside a worker, or when the runtime has
+/// no [`Builder::memory_limit`](crate::Builder::memory_limit). For the
+/// crates of this workspace (giong-http refuses, pauses and cuts by its
+/// stage); not part of the API.
+#[doc(hidden)]
+pub fn memory_gauge() -> Option<MemoryGauge> {
+    runtime::try_with_worker(|w| w.rt.memory.clone().map(MemoryGauge)).flatten()
 }
 
 /// Describes the current worker in detail.
