@@ -8,6 +8,20 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+A service can now stay under its container's memory limit instead of being killed, and
+three more Tokio-ecosystem pieces are built in. `Builder::memory_limit` (off by default)
+watches the cgroup's working set and memory pressure and backs off step by step: under
+allocation attacks in 64-256 MiB containers, 42 of 54 runs survived with it against 23 of
+54 without (ramps and mixed loads 36/36 against 23/36), floods survived 24/24 both ways.
+Bursts that take 1.5 times the limit at the same instant still kill 12 of 18 runs, well
+behaved clients get about 1% of their rate during an allocation attack, and an io_uring
+connection flood at 64 MiB keeps 0.27 of the normal rate against 0.65 without the limit.
+giong-web's `otlp` feature sends one OpenTelemetry span per request over OTLP/HTTP (10,946
+instructions per unsampled request, 15,514 sampled, against 9,822 with an empty
+middleware), and giong-mysql gains `Client::query_sets` for every result set of a stored
+procedure and, with the `stream` feature, rows streamed in about 256 KiB of memory. No
+default changes.
+
 ## [1.6.16] - 2026-12-09
 
 Services that move off Tokio no longer need `tokio::sync`, a metrics crate, a multipart
