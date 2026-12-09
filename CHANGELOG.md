@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+Services that move off Tokio no longer need `tokio::sync`, a metrics crate, a multipart
+parser, a JWT crate or a Redis Cluster client, and a stuck or overloaded worker now says
+so. New, all off by default or opt-in: `sync::Mutex`, `RwLock`, `Semaphore`, `Notify`,
+`watch` and `broadcast` (1.2 to 2.5 times `tokio::sync` within a worker; across two
+threads `Mutex` is 0.96x and `Notify` 0.95x), `giong::metrics` with a giong-web `/metrics`
+route (about 430 instructions per request), `Req::multipart` (4,059 MB/s, 2.36 times
+multer), `middleware::RateLimit` (1,319 instructions and one allocation per counted
+request) and `middleware::Jwt` (1.4 to 1.7 times jsonwebtoken with HMAC and 1.24 to 1.35
+with `ES384`, 0% to 17% slower with Ed25519, P-256 and RSA), PostgreSQL arrays, streamed
+results and multi-host failover, Redis Cluster and Sentinel (a pool on the new primary
+under a millisecond after a failover instead of 10 s on the old one), `Builder::hang_guard`,
+`Server::max_queue_delay`, and `Builder::short_polls_first`, which cuts short requests' p50
+from 6.1 to 0.80 ms beside CPU-heavy ones for 7 to 11% of the heavy requests' rate. No
+default changes.
+
 ## [1.6.15] - 2026-12-08
 
 A worker with many tasks no longer falls behind Tokio, and two opt-in latency options for
