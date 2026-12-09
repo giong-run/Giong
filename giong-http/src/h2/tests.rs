@@ -156,6 +156,24 @@ impl App {
                 sleep(Duration::from_millis(query_number(&req, "ms") as u64)).await;
                 Response::text("slept")
             }
+            "/hog" => {
+                // 64 tasks that each compute 1 ms per turn for `ms`: ready
+                // work waits about 64 ms for the worker.
+                let until = std::time::Instant::now()
+                    + Duration::from_millis(query_number(&req, "ms") as u64);
+                for _ in 0..64 {
+                    drop(giong::spawn(async move {
+                        while std::time::Instant::now() < until {
+                            let turn = std::time::Instant::now();
+                            while turn.elapsed() < Duration::from_millis(1) {
+                                std::hint::spin_loop();
+                            }
+                            giong::yield_now().await;
+                        }
+                    }));
+                }
+                Response::text("hogging")
+            }
             "/sleep-bytes" => {
                 sleep(Duration::from_millis(query_number(&req, "ms") as u64)).await;
                 Response::new(200).body(pattern(query_number(&req, "n")))
@@ -1158,6 +1176,44 @@ fn streams_beyond_the_limit_are_refused() {
     server.state.released.store(true, Ordering::SeqCst);
     assert_eq!(c.reply(a).unwrap().text(), "released");
     assert_eq!(c.reply(b).unwrap().text(), "released");
+}
+
+#[test]
+fn an_overloaded_worker_refuses_part_of_the_new_streams() {
+    let server = TestServer::start(Server::new().max_queue_delay(Duration::from_millis(5)));
+    let mut c = server.client();
+    let hog = c.get("/hog?ms=1500");
+    assert_eq!(c.reply(hog).unwrap().text(), "hogging");
+    let (mut served, mut refused) = (0, 0);
+    let until = std::time::Instant::now() + Duration::from_millis(1400);
+    while std::time::Instant::now() < until {
+        let id = c.get("/");
+        match c.reply(id) {
+            Ok(reply) => {
+                assert_eq!(reply.text(), "hello");
+                served += 1;
+            }
+            Err(ended) => {
+                assert_eq!(ended, Ended::Reset(Reason::RefusedStream as u32));
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0, "served {served}, refused none");
+    // Refusals are not resets the client caused: the connection goes on,
+    // and once the worker keeps up again, every stream is served.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let id = c.get("/");
+        if c.reply(id).is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "streams never served again"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

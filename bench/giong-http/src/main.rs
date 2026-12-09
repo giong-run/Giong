@@ -221,6 +221,12 @@ fn main() -> std::io::Result<()> {
                 if let Some(n) = std::env::var("GIONG_MAX_CONNS").ok().and_then(|v| v.parse().ok()) {
                     server = server.max_connections(n);
                 }
+                // GIONG_MAX_QUEUE_DELAY_MS=N: refuse part of the new requests
+                // while work waits longer than N ms for a worker
+                // (bench/overload.sh).
+                if let Some(ms) = std::env::var("GIONG_MAX_QUEUE_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
+                    server = server.max_queue_delay(std::time::Duration::from_millis(ms));
+                }
                 // GIONG_MAX_BODY=N: the largest request body instead of the
                 // default 1 MiB (bench/results/upload-recv-into uploads 3 MiB).
                 if let Some(n) = std::env::var("GIONG_MAX_BODY").ok().and_then(|v| v.parse().ok()) {

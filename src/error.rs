@@ -569,6 +569,13 @@ codes! {
     /// `Sec-WebSocket-Accept`, a subprotocol or an extension that was not
     /// offered).
     WebSocketConnect = 1134, ConnectionRefused, "WebSocket upgrade refused";
+    /// A giong-http server refused a request or a connection without
+    /// running its handler: ready work waited longer than the server's
+    /// `max_queue_delay` for its worker, and the worker admits only part of
+    /// its new work until the wait is back below it. Answered with `503`
+    /// and `Retry-After` over HTTP/1.1, `REFUSED_STREAM` over HTTP/2 and
+    /// `H3_REQUEST_REJECTED` over HTTP/3.
+    HttpServerOverloaded = 1135, ConnectionRefused, "the server is overloaded";
 
     // --------------------------------------------------------- giong-web
     /// A route pattern given to the router is not valid. It panics with

@@ -34,6 +34,12 @@ struct Hist {
     max: u64,
 }
 
+impl Default for Hist {
+    fn default() -> Self {
+        Hist::new()
+    }
+}
+
 impl Hist {
     fn new() -> Self {
         Hist { counts: vec![0; BUCKETS], n: 0, max: 0 }
@@ -106,6 +112,9 @@ struct Args {
     duration: f64,
     warmup: f64,
     rate: f64,
+    /// `--slo-ms`: an answer counts as in time if it is a 2xx that came
+    /// within this many milliseconds of when its request fell due; 0 for off.
+    slo_ms: f64,
     mix: Vec<(String, u32)>,
     body: usize,
     src_ips: u32,
@@ -116,7 +125,7 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "usage: lab-loadgen --addr 127.0.0.1:3006 [--conns 50] [--threads 1] [--duration 10] [--warmup 2]\n\
-         \x20                  [--rate 0] [--mix /json@9,/compute?n=27@1] [--body 0] [--src-ips 1] [--hold]\n\
+         \x20                  [--rate 0] [--slo-ms 0] [--mix /json@9,/compute?n=27@1] [--body 0] [--src-ips 1] [--hold]\n\
          \x20                  [--header 'Accept-Encoding: gzip' ...]\n\
          Paths starting with /upload are POSTs carrying --body bytes."
     );
@@ -131,6 +140,7 @@ fn parse_args() -> Args {
         duration: 10.0,
         warmup: 2.0,
         rate: 0.0,
+        slo_ms: 0.0,
         mix: vec![("/json".into(), 1)],
         body: 0,
         src_ips: 1,
@@ -151,6 +161,7 @@ fn parse_args() -> Args {
             "--duration" => a.duration = v.parse().unwrap_or_else(|_| usage()),
             "--warmup" => a.warmup = v.parse().unwrap_or_else(|_| usage()),
             "--rate" => a.rate = v.parse().unwrap_or_else(|_| usage()),
+            "--slo-ms" => a.slo_ms = v.parse().unwrap_or_else(|_| usage()),
             "--body" => a.body = v.parse().unwrap_or_else(|_| usage()),
             "--src-ips" => a.src_ips = v.parse().unwrap_or_else(|_| usage()),
             "--header" => {
@@ -204,6 +215,10 @@ struct Conn {
     head: Vec<u8>,
     body_left: usize,
     held: bool,
+    /// The status of the answer being read.
+    status: u16,
+    /// The answer being read said `Connection: close`.
+    close: bool,
 }
 
 struct Shared {
@@ -228,6 +243,13 @@ struct Totals {
     /// Answers that arrived inside the measurement, whenever their request fell due.
     answered: u64,
     hists: Vec<Hist>,
+    /// 2xx answers to requests due inside the measurement, and their latency.
+    ok_2xx: u64,
+    hist_2xx: Hist,
+    /// Of those, the ones within `--slo-ms`.
+    in_slo: u64,
+    /// Answers other than 2xx to requests due inside the measurement.
+    non_2xx_measured: u64,
 }
 
 fn cvt(r: i32) -> std::io::Result<i32> {
@@ -288,16 +310,20 @@ fn epoll_add(ep: i32, fd: i32, token: u64) {
 }
 
 /// Parses an HTTP/1.1 response head: status and Content-Length.
-fn parse_head(head: &[u8]) -> Option<(u16, usize)> {
+fn parse_head(head: &[u8]) -> Option<(u16, usize, bool)> {
     let status = head.get(9..12)?;
     let status = std::str::from_utf8(status).ok()?.parse().ok()?;
     let mut len = 0;
+    let mut close = false;
     for line in head.split(|&c| c == b'\n') {
         if line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
             len = std::str::from_utf8(&line[15..]).ok()?.trim().parse().ok()?;
         }
+        if line.len() >= 17 && line[..11].eq_ignore_ascii_case(b"connection:") {
+            close = line[11..].trim_ascii().eq_ignore_ascii_case(b"close");
+        }
     }
-    Some((status, len))
+    Some((status, len, close))
 }
 
 struct Worker<'a> {
@@ -476,7 +502,7 @@ impl Worker<'_> {
                             }
                             continue;
                         };
-                        let Some((status, len)) = parse_head(&c.head[..end + 4]) else {
+                        let Some((status, len, close)) = parse_head(&c.head[..end + 4]) else {
                             return self.fail(i);
                         };
                         off += end + 4 - before;
@@ -484,6 +510,8 @@ impl Worker<'_> {
                         if !(200..300).contains(&status) {
                             self.t.non_2xx += 1;
                         }
+                        c.status = status;
+                        c.close = close;
                         c.body_left = len;
                         c.state = State::Body;
                         if len == 0 {
@@ -519,8 +547,31 @@ impl Worker<'_> {
             self.t.answered += 1;
         }
         if due >= self.sh.measure_from && now <= self.sh.measure_to {
+            let latency = now.saturating_sub(due);
             self.t.ok[c.req] += 1;
-            self.t.hists[c.req].add(now.saturating_sub(due));
+            self.t.hists[c.req].add(latency);
+            if (200..300).contains(&c.status) {
+                self.t.ok_2xx += 1;
+                self.t.hist_2xx.add(latency);
+                if self.sh.args.slo_ms > 0.0 && (latency as f64) <= self.sh.args.slo_ms * 1e6 {
+                    self.t.in_slo += 1;
+                }
+            } else {
+                self.t.non_2xx_measured += 1;
+            }
+        }
+        if c.close {
+            // The server closes after this answer (a refusal): open the
+            // connection again, keeping its schedule.
+            c.close = false;
+            unsafe { libc::close(c.fd) };
+            c.head.clear();
+            if !self.sh.stop.load(Ordering::Relaxed) {
+                self.connect(i);
+            } else {
+                c.state = State::Dead;
+            }
+            return;
         }
         if !self.sh.stop.load(Ordering::Relaxed) {
             self.schedule(i, now);
@@ -719,6 +770,8 @@ fn main() {
                             head: Vec::new(),
                             body_left: 0,
                             held: false,
+                            status: 0,
+                            close: false,
                         }
                     })
                     .collect(),
@@ -772,6 +825,10 @@ fn main() {
         total.non_2xx += t.non_2xx;
         total.bytes_in += t.bytes_in;
         total.answered += t.answered;
+        total.ok_2xx += t.ok_2xx;
+        total.hist_2xx.merge(&t.hist_2xx);
+        total.in_slo += t.in_slo;
+        total.non_2xx_measured += t.non_2xx_measured;
     }
     let mut all = Hist::new();
     for h in &total.hists {
@@ -794,7 +851,7 @@ fn main() {
         })
         .collect();
     println!(
-        "{{\"conns\":{},\"threads\":{},\"rate\":{},\"duration_s\":{},\"requests\":{},\"rps\":{:.1},\"goodput_rps\":{:.1},\"errors\":{},\"connect_errors\":{},\"unfinished\":{},\"non_2xx\":{},\"mb_in_per_s\":{:.2},\"latency\":{},\"paths\":[{}]}}",
+        "{{\"conns\":{},\"threads\":{},\"rate\":{},\"duration_s\":{},\"requests\":{},\"rps\":{:.1},\"goodput_rps\":{:.1},\"errors\":{},\"connect_errors\":{},\"unfinished\":{},\"non_2xx\":{},\"mb_in_per_s\":{:.2},\"latency\":{},\"ok_2xx\":{},\"non_2xx_measured\":{},\"slo_ms\":{},\"in_slo_rps\":{:.1},\"latency_2xx\":{},\"paths\":[{}]}}",
         s.args.conns,
         s.args.threads,
         s.args.rate,
@@ -808,6 +865,11 @@ fn main() {
         total.non_2xx,
         total.bytes_in as f64 / secs / 1e6,
         all.json(),
+        total.ok_2xx,
+        total.non_2xx_measured,
+        s.args.slo_ms,
+        total.in_slo as f64 / secs,
+        total.hist_2xx.json(),
         per_path.join(",")
     );
 }
