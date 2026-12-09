@@ -13,9 +13,24 @@ use ring::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
 
 const SECRET: &[u8] = b"a shared secret of more than thirty-two bytes";
 
+/// A test key from `tests/jwt-keys/`, built into the test binary: the
+/// kernel matrix runs the binaries in a guest without the source tree.
 fn key_file(name: &str) -> String {
-    let path = format!("{}/tests/jwt-keys/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    match name {
+        "ed25519.pk8.pem" => include_str!("jwt-keys/ed25519.pk8.pem"),
+        "ed25519.pub.pem" => include_str!("jwt-keys/ed25519.pub.pem"),
+        "p256.pk8.pem" => include_str!("jwt-keys/p256.pk8.pem"),
+        "p256.pub.pem" => include_str!("jwt-keys/p256.pub.pem"),
+        "p384.pk8.pem" => include_str!("jwt-keys/p384.pk8.pem"),
+        "p384.pub.pem" => include_str!("jwt-keys/p384.pub.pem"),
+        "p521.pub.pem" => include_str!("jwt-keys/p521.pub.pem"),
+        "rsa1024.pub.pem" => include_str!("jwt-keys/rsa1024.pub.pem"),
+        "rsa2048.pk8.pem" => include_str!("jwt-keys/rsa2048.pk8.pem"),
+        "rsa2048.pkcs1.pem" => include_str!("jwt-keys/rsa2048.pkcs1.pem"),
+        "rsa2048.pub.pem" => include_str!("jwt-keys/rsa2048.pub.pem"),
+        _ => panic!("no test key {name}"),
+    }
+    .to_owned()
 }
 
 /// The DER inside a PEM block.
