@@ -640,10 +640,19 @@ codes! {
     /// so requests of new keys passed uncounted. Written to standard error
     /// at most once a minute per table.
     WebRateLimitTableFull = 1218, OutOfMemory, "rate limit table full: requests passed uncounted";
+    /// The `Otlp` middleware could not export a batch of spans: the
+    /// collector cannot be reached, timed out or refused it. The spans are
+    /// dropped; no request fails. Written to standard error at most once a
+    /// minute.
+    WebOtlpExport = 1219, Other, "cannot export traces to the collector";
     /// A key given to `JwtKeys` cannot be used: not a PEM public key or a
     /// JWK Set, a kind of key giong-web does not check tokens with, or one
     /// too weak (RSA under 2,048 bits, an HMAC secret under 32 bytes).
     WebJwtKey = 1220, InvalidInput, "invalid key for checking tokens";
+    /// An `OTEL_*` environment variable that `Otlp::from_env` reads does
+    /// not parse: its default is used, or no traces are exported for an
+    /// endpoint or protocol that cannot work. Written to standard error.
+    WebOtlpConfig = 1221, InvalidInput, "invalid OpenTelemetry setting";
 
     // --------------------------------------------------------- giong-mcp
     /// The MCP server was asked to listen on an address other machines can

@@ -34,6 +34,9 @@ fast-gzip = ["dep:libdeflater"]
 # `middleware::Jwt`: bearer tokens (JSON Web Tokens) verified with ring,
 # the claims read with `Req::claims`. Off by default.
 jwt = ["serde", "dep:ring", "dep:giong-tls"]
+# `middleware::Otlp`: an OpenTelemetry span per request, sent to a
+# collector as OTLP/HTTP protobuf with giong-http's client. Off by default.
+otlp = ["giong-http/client", "dep:giong-proto"]
 # WebSocket routes: `giong_web::websocket`, giong-http's (RFC 6455, with
 # permessage-deflate). Off by default.
 websocket = ["giong-http/websocket"]
@@ -48,6 +51,8 @@ giong-flate = { path = "../giong-flate", version = "1.6.16" }
 libdeflater = { version = "1.26.1", default-features = false, optional = true }
 serde = { version = "1.0.200", optional = true }
 giong-json = { path = "../giong-json", version = "1.6.16", features = ["serde"], optional = true }
+# The `otlp` feature: the protobuf wire writer for the spans.
+giong-proto = { path = "../giong-proto", version = "1.6.16", optional = true }
 # The `jwt` feature: ES384 tokens checked with giong-tls's own P-384, three
 # times as fast as ring's.
 giong-tls = { path = "../giong-tls", version = "1.6.16", optional = true }
@@ -72,6 +77,10 @@ required-features = ["websocket"]
 [[test]]
 name = "jwt"
 required-features = ["jwt"]
+
+[[test]]
+name = "otlp"
+required-features = ["otlp"]
 
 [[test]]
 name = "serde"

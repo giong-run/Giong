@@ -666,6 +666,7 @@ dependencies = [
  "giong-flate",
  "giong-http",
  "giong-json",
+ "giong-proto",
  "giong-tls",
  "libdeflater",
  "miniz_oxide",

@@ -23,6 +23,32 @@ impl Rng {
     }
 }
 
+#[cfg(feature = "otlp")]
+#[test]
+fn trace_contexts_and_spans_hold_for_random_inputs() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let good = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    for i in 0..20_000 {
+        let mut data: Vec<u8> = if i % 2 == 0 {
+            // A valid traceparent with a byte or two changed.
+            let mut tp = good.to_vec();
+            for _ in 0..rng.below(3) {
+                let at = rng.below(tp.len() as u64) as usize;
+                tp[at] = rng.pick(&["0", "f", "-", "A", " ", "1"]).as_bytes()[0];
+            }
+            tp
+        } else {
+            (0..rng.below(64)).map(|_| rng.next() as u8).collect()
+        };
+        for _ in 0..rng.below(10) {
+            data.push(0);
+            let len = rng.below(24);
+            data.extend((0..len).map(|_| b' ' + (rng.next() % 95) as u8));
+        }
+        crate::fuzzing::check_trace_context(&data);
+    }
+}
+
 #[test]
 fn the_route_table_finds_what_the_reference_finds() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);

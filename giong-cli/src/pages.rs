@@ -2320,6 +2320,25 @@ The table fails open on purpose: refusing new keys instead would let a flood of 
 
 [All error codes](README.md)
 "#),
+    (1219, r#"# GIONG-E1219: cannot export traces to the collector
+
+Written to standard error by giong-web's `Otlp` middleware (feature `otlp`), as a JSON line with `"event":"otlp"`, at most once a minute for the process. In code: `giong::error::Code::WebOtlpExport`. No request fails with it.
+
+## What happened
+
+A worker's exporter could not deliver a batch of spans to the OpenTelemetry collector: the connection failed or timed out (10 s by default, `OTEL_EXPORTER_OTLP_TIMEOUT`), or the collector answered with a status other than `2xx`. The message names the collector's URL and the cause, such as giong-http's `GIONG-E1102` for a refused connection.
+
+The batch is dropped, not retried: the exporter never holds memory or slows requests for a collector that is away. With `Otlp::metrics`, `giong_otlp_export_failures_total` and `giong_otlp_spans_dropped_total` count what was lost.
+
+## How to fix it
+
+- Check that the collector runs and listens for OTLP over HTTP at the URL in the message (port 4318 by default; 4317 is OTLP over gRPC, which giong-web does not speak).
+- A `401` or `403`: set the header the collector or vendor wants, with `Otlp::header("authorization", ..)` or `OTEL_EXPORTER_OTLP_HEADERS`.
+- A `413`: lower the batch size, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`.
+- If traces are not wanted, unset `OTEL_EXPORTER_OTLP_ENDPOINT` so that `Otlp::from_env` returns `None`.
+
+[All error codes](README.md)
+"#),
     (1220, r#"# GIONG-E1220: invalid key for checking tokens
 
 Raised by giong-web's `JwtKeys` (feature `jwt`) when a key is added: `ed25519_pem`, `ec_pem`, `rsa_pem` and `jwks` return it as an error. In code: `giong::error::Code::WebJwtKey`.
@@ -2339,6 +2358,24 @@ The key given cannot be used to check tokens. The message says why:
 - Give the issuer's public key: `openssl pkey -in key.pem -pubout` writes it from a private key, and identity providers publish theirs as a JWK Set at the `jwks_uri` of their `/.well-known/openid-configuration`.
 - Use the method for the key's kind, or `jwks` for a set of keys of any kinds.
 - Replace keys that are too weak: RSA of 2,048 bits or more, HMAC secrets of 32 random bytes or more.
+
+[All error codes](README.md)
+"#),
+    (1221, r#"# GIONG-E1221: invalid OpenTelemetry setting
+
+Written to standard error by giong-web's `Otlp::from_env` (feature `otlp`), as a JSON line with `"event":"otlp"`, when an `OTEL_*` environment variable it reads does not parse. In code: `giong::error::Code::WebOtlpConfig`.
+
+## What happened
+
+The message names the variable. Depending on which one:
+
+- a number (`OTEL_BSP_SCHEDULE_DELAY`, `OTEL_EXPORTER_OTLP_TIMEOUT`, ...) or `OTEL_TRACES_SAMPLER_ARG` that does not parse, or an unknown `OTEL_TRACES_SAMPLER`: its default is used;
+- a pair in `OTEL_RESOURCE_ATTRIBUTES` or `OTEL_EXPORTER_OTLP_HEADERS` that is not `name=value`, or a header that is not valid: it is left out;
+- an endpoint that is not an `http` or `https` URL, or a protocol other than `http/protobuf`: `from_env` returns `None` and no traces are exported.
+
+## How to fix it
+
+Correct the variable as the OpenTelemetry specification describes it (<https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/>). giong-web speaks OTLP over HTTP with protobuf only: set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` or leave it unset, and point the endpoint at the collector's HTTP port (4318 by default).
 
 [All error codes](README.md)
 "#),
