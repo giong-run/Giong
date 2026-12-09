@@ -771,16 +771,29 @@ fn short_polls_first_polls_a_long_task_after_the_short_ones() {
     }
     let fifo = log(giong::Builder::new());
     assert!(fifo.chunks(4).all(|t| t == [0, 1, 2, 3]), "{fifo:?}");
-    let short = log(giong::Builder::new().short_polls_first(true));
-    assert_eq!(short.len(), 24, "{short:?}");
-    assert_eq!(short[..4], [0, 1, 2, 3], "{short:?}");
-    let fourth_long = short
-        .iter()
-        .enumerate()
-        .filter(|&(_, &id)| id == 0)
-        .nth(3)
-        .unwrap()
-        .0;
-    let last_short = short.iter().rposition(|&id| id != 0).unwrap();
-    assert!(last_short < fourth_long, "{short:?}");
+    // A short task's poll that the thread spends preempted (a busy runner,
+    // ThreadSanitizer on arm64) takes over 50 us and is ranked long, as it
+    // should be, and then waits behind the long task: once seen in the merge
+    // queue as [0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 0, 1, 3, 1, 3, 2, 0,
+    // 2, 0, 0]. So the order has to hold in one of three runs; FIFO order,
+    // the failure this test is for, holds it in none.
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        let short = log(giong::Builder::new().short_polls_first(true));
+        assert_eq!(short.len(), 24, "{short:?}");
+        assert_eq!(short[..4], [0, 1, 2, 3], "{short:?}");
+        let fourth_long = short
+            .iter()
+            .enumerate()
+            .filter(|&(_, &id)| id == 0)
+            .nth(3)
+            .unwrap()
+            .0;
+        let last_short = short.iter().rposition(|&id| id != 0).unwrap();
+        if last_short < fourth_long {
+            return;
+        }
+        runs.push(short);
+    }
+    panic!("short polls did not come first in any of three runs: {runs:?}");
 }
