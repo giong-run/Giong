@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.15"
+version = "1.6.16"
 dependencies = [
  "libc",
  "windows-sys",
@@ -79,11 +79,11 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.15"
+version = "1.6.16"
 
 [[package]]
 name = "giong-http"
-version = "1.6.15"
+version = "1.6.16"
 dependencies = [
  "giong",
  "libc",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "giong-web"
-version = "1.6.15"
+version = "1.6.16"
 dependencies = [
  "giong",
  "giong-flate",
