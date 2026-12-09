@@ -653,6 +653,10 @@ fn waits_and_routes_reach_the_request_being_served() {
 /// times a worker ran out of work: sleeps count, and a worker kept busy by
 /// a task that computes and yields counts none, even with its timers due.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "timing: under Miri a 5 ms sleep is due before the worker parks"
+)]
 fn rests_count_the_times_a_worker_ran_out_of_work() {
     assert_eq!(observe::rests(), None, "outside a worker");
     giong::block_on(async {
