@@ -505,8 +505,8 @@ impl Client {
     /// Cancel safe: if the future is dropped, the connection being opened is
     /// closed.
     pub async fn connect(config: &Config) -> Result<Client, Error> {
-        let startup = connect::connect(config).await?;
-        Ok(Self::start(startup, config.clone()))
+        let (startup, reached) = connect::connect(config).await?;
+        Ok(Self::start(startup, reached))
     }
 
     pub(crate) fn start(startup: Startup, config: Config) -> Client {

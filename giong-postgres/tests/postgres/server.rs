@@ -39,6 +39,18 @@ pub const TLS_USER: (&str, &str) = ("tls_user", "tls-secret");
 
 static SERVER: OnceLock<Option<Server>> = OnceLock::new();
 static PID: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
+static STANDBY_PID: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
+static STANDBY: OnceLock<Standby> = OnceLock::new();
+
+/// A hot standby of the [`Server`], streaming from it, on a Unix socket of
+/// its own (no TCP), started the first time a test asks for it.
+#[cfg(unix)]
+pub struct Standby {
+    pub port: u16,
+    pub socket_dir: PathBuf,
+}
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The server, or `None` (after saying why) when PostgreSQL is not installed.
@@ -114,6 +126,96 @@ impl Server {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The standby, started from a base backup of this server the first
+    /// time it is asked for.
+    #[cfg(unix)]
+    pub fn standby(&self) -> &'static Standby {
+        STANDBY.get_or_init(|| self.start_standby())
+    }
+
+    #[cfg(unix)]
+    fn start_standby(&self) -> Standby {
+        let owner = run_as();
+        let bin = find_bin().expect("found before");
+        let dir = DIR.get().expect("the server started").join("standby");
+        let data = dir.join("data");
+        let socket_dir = dir.join("socket");
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        chown_tree(&dir, owner);
+        let out = self
+            .command("pg_basebackup")
+            .arg("-D")
+            .arg(&data)
+            .arg("-h")
+            .arg(&self.socket_dir)
+            .args([
+                "-p",
+                &self.port.to_string(),
+                "-U",
+                "postgres",
+                "-R",
+                "--no-sync",
+                // A spread checkpoint can take most of checkpoint_timeout
+                // (minutes) while other tests write.
+                "--checkpoint=fast",
+            ])
+            .output()
+            .expect("run pg_basebackup");
+        assert!(
+            out.status.success(),
+            "pg_basebackup failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let port = free_port();
+        let mut conf = std::fs::OpenOptions::new()
+            .append(true)
+            .open(data.join("postgresql.conf"))
+            .unwrap();
+        writeln!(
+            conf,
+            "\nlisten_addresses = ''\nport = {port}\nunix_socket_directories = '{}'\n",
+            socket_dir.display()
+        )
+        .unwrap();
+        // Started from a thread that never ends, as the server is: the
+        // parent-death signal follows the thread that started the process,
+        // and a test's thread ends with the test.
+        let log = std::fs::File::create(dir.join("server.log")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (bin2, data2) = (bin.clone(), data.clone());
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(bin2.join(exe("postgres")));
+            cmd.arg("-D")
+                .arg(&data2)
+                .stdin(Stdio::null())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log);
+            as_owner(&mut cmd, owner);
+            #[cfg(target_os = "linux")]
+            // SAFETY: prctl is async-signal-safe and touches only this process.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().expect("start the standby");
+            tx.send(child.id()).unwrap();
+            let _ = child.wait();
+        });
+        STANDBY_PID.store(rx.recv().unwrap() as i32, Ordering::SeqCst);
+        let started = Instant::now();
+        while !ready(&bin, &socket_dir, port, owner) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the standby did not start within 30 s:\n{}",
+                std::fs::read_to_string(dir.join("server.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Standby { port, socket_dir }
     }
 
     fn command(&self, name: &str) -> Command {
@@ -249,6 +351,13 @@ pub fn chown_tree(path: &Path, owner: Option<(u32, u32)>) {
 }
 
 extern "C" fn stop_server() {
+    #[cfg(unix)]
+    {
+        let standby = STANDBY_PID.load(Ordering::SeqCst);
+        if standby > 0 {
+            kill(standby);
+        }
+    }
     let pid = PID.load(Ordering::SeqCst);
     if pid > 0 {
         kill(pid);
@@ -372,6 +481,7 @@ fn start(bin: &Path) -> Server {
     std::fs::write(
         data.join("pg_hba.conf"),
         "local all all trust\n\
+         local replication all trust\n\
          host all postgres 127.0.0.0/8 trust\n\
          host all md5_user 127.0.0.0/8 md5\n\
          host all clear_user 127.0.0.0/8 password\n\

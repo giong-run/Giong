@@ -8,6 +8,8 @@ mod auth;
 mod client;
 #[cfg(feature = "copy")]
 mod copy;
+#[cfg(unix)]
+mod failover;
 #[cfg(feature = "unstable-grants")]
 mod grants;
 #[cfg(feature = "listen")]

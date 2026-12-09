@@ -37,6 +37,9 @@
 //!   text only over TLS or to this machine, unless `require_auth` allows MD5).
 //! * **Arrays**: a `Vec<T>` or `&[T]` is an array parameter
 //!   (`WHERE id = ANY($1)`), and an array column reads as a `Vec<T>`.
+//! * **Several hosts**, tried in order, and `target_session_attrs` to reach
+//!   the primary or a standby ([`Config::fallback_host`],
+//!   [`TargetSessionAttrs`]).
 //! * **Errors that say what to do**, with the server's SQLSTATE code and
 //!   fields in [`DbError`].
 //! * **Limits everywhere**, all finite and documented on [`Config`]: connect
@@ -56,8 +59,8 @@
 //!
 //! Streaming rows without the `stream` feature, arrays of more than one
 //! dimension and types beyond those listed in [`types`] (read them as
-//! strings), channel
-//! binding (`SCRAM-SHA-256-PLUS`), several hosts with failover, and SASLprep
+//! strings), channel binding (`SCRAM-SHA-256-PLUS`), spreading connections
+//! over several hosts (they are tried in order), and SASLprep
 //! normalization of non-ASCII passwords.
 
 #![warn(missing_docs)]
@@ -93,7 +96,7 @@ pub use client::RowStream;
 pub use client::{CancelToken, Client, Transaction};
 #[cfg(feature = "copy")]
 pub use client::{CopyIn, CopyOut};
-pub use config::{AuthMethod, Config, Tls};
+pub use config::{AuthMethod, Config, TargetSessionAttrs, Tls};
 pub use error::{DbError, Error, ErrorKind};
 #[cfg(feature = "listen")]
 pub use listen::{Listener, Notification};
