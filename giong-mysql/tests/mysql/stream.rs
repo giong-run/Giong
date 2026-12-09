@@ -22,11 +22,11 @@ fn numbers(count: u64, select: &str) -> String {
     )
 }
 
-/// The process's resident memory, in bytes.
-fn resident() -> u64 {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: u64 = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
-    pages * 4096
+/// The process's resident memory, in bytes, where `/proc` tells it (Linux).
+fn resident() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * 4096)
 }
 
 #[test]
@@ -72,11 +72,13 @@ fn a_slow_reader_holds_the_server_back() {
         // would take in hundreds of megabytes a second meanwhile.
         let before = resident();
         sleep(Duration::from_secs(2)).await;
-        let grown = resident().saturating_sub(before);
-        assert!(
-            grown < 64 << 20,
-            "the client took in {grown} bytes while paused"
-        );
+        if let (Some(before), Some(after)) = (before, resident()) {
+            let grown = after.saturating_sub(before);
+            assert!(
+                grown < 64 << 20,
+                "the client took in {grown} bytes while paused"
+            );
+        }
         // It still reads on when asked.
         for _ in 0..10_000 {
             assert!(rows.next().await.unwrap().is_some());
