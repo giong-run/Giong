@@ -1825,8 +1825,6 @@ impl Worker {
             .store(self.tasks.borrow().len(), Ordering::Relaxed);
     }
 
-    /// Busy-polls for up to `spin`. Returns `true` as soon as there is
-    /// something to do: a completion, a cross-thread wake-up or a due timer.
     /// With no task to run, before a sleep or a spin: counts a rest
     /// (`observe::rests`) if the driver has nothing either, not even what
     /// the kernel holds back (io_uring's deferred task work, a readiness
@@ -1840,6 +1838,8 @@ impl Worker {
         }
     }
 
+    /// Busy-polls for up to `spin`. Returns `true` as soon as there is
+    /// something to do: a completion, a cross-thread wake-up or a due timer.
     fn spin_for_work(&self, spin: Duration) -> bool {
         /// Says the worker stopped spinning, on every way out.
         struct Spinning<'a>(&'a observe::Counters);
