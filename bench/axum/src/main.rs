@@ -75,6 +75,21 @@ async fn main() {
             .layer(PropagateRequestIdLayer::new(id.clone()))
             .layer(SetRequestIdLayer::new(id, MakeRequestUuid));
     }
+    // LOAD_SHED=N: Tokio's usual overload protection, tower's
+    // `ConcurrencyLimit` behind `LoadShed`: past N requests in progress, new
+    // ones get 503 at once (bench/overload.sh).
+    if let Some(n) = std::env::var("LOAD_SHED").ok().and_then(|v| v.parse::<usize>().ok()) {
+        use axum::{error_handling::HandleErrorLayer, BoxError};
+        use tower::ServiceBuilder;
+        app = app.layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(|_: BoxError| async {
+                    (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], "overloaded")
+                }))
+                .load_shed()
+                .concurrency_limit(n),
+        );
+    }
     let l = tokio::net::TcpListener::bind(bench_addr(3003)).await.unwrap();
     // TCP_NODELAY=1 (bench/h2.sh): set it on each connection, as giong does.
     // Without it, over HTTP/2 the first answer on a new connection waits

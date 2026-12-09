@@ -1143,6 +1143,12 @@ impl Session {
                         self.answer_status(slot, status)
                     }
                     Built::Request(req) => {
+                        let delay = self.cfg.max_queue_delay_us;
+                        if delay != 0 && !crate::overload::admit(delay) {
+                            drop(req);
+                            self.refuse_overloaded(id);
+                            return Ok(());
+                        }
                         self.open_request(id, end_stream, req, handler);
                         Ok(())
                     }
@@ -1586,6 +1592,17 @@ impl Session {
         frame::write_rst(&mut self.out, id, Reason::RefusedStream);
         self.remember_closed(id, true);
         self.cheap()
+    }
+
+    /// Refuses a new stream with `REFUSED_STREAM` because the worker
+    /// refuses part of its new work (`Server::max_queue_delay`). Counted
+    /// neither as a reset nor as a frame that does no work: the refusal is
+    /// the server's doing, and the client is right to send the request
+    /// again.
+    fn refuse_overloaded(&mut self, id: u32) {
+        self.reserve_out();
+        frame::write_rst(&mut self.out, id, Reason::RefusedStream);
+        self.remember_closed(id, true);
     }
 
     /// Resets a stream that has no slot (refused, or closed already).
