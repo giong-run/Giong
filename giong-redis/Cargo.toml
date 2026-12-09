@@ -1,6 +1,6 @@
 [package]
 name = "giong-redis"
-version = "1.6.15"
+version = "1.6.16"
 edition = "2021"
 rust-version = "1.80"
 description = "A Redis client, pipelining across tasks, with Pub/Sub and a pool, for the giong thread-per-core runtime"
@@ -22,8 +22,8 @@ sentinel = []
 unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.15" }
-giong-tls = { path = "../giong-tls", version = "1.6.15" }
+giong = { path = "..", version = "1.6.16" }
+giong-tls = { path = "../giong-tls", version = "1.6.16" }
 
 [dev-dependencies]
 # Test sockets made by another implementation than giong's.

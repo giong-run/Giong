@@ -11,6 +11,8 @@ serde_json = "1"
 # MIDDLEWARE=1 only: the counterparts of giong-web's RequestId, Compression
 # and Timeout (bench/web.sh).
 tower-http = { version = "0.6", features = ["compression-gzip", "request-id", "timeout"] }
+# LOAD_SHED=N only: ConcurrencyLimit behind LoadShed (bench/overload.sh).
+tower = { version = "0.5", features = ["limit", "load-shed", "util"] }
 
 [features]
 # HTTP/2 as well (bench/h2.sh): built separately, so that the HTTP/1.1

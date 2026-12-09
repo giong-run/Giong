@@ -1333,6 +1333,115 @@ fn new_connections_are_refused_while_memory_is_low() {
     assert_eq!(c.reply().status, 200);
 }
 
+/// Echoes, and on `/hog?ms=N` starts 64 tasks that each compute 1 ms per
+/// turn for N ms: ready work waits about 64 ms for the worker.
+async fn hogging(req: Request) -> Response {
+    if req.path() == "/hog" {
+        let ms: u64 = req
+            .query()
+            .unwrap_or("")
+            .trim_start_matches("ms=")
+            .parse()
+            .unwrap();
+        let until = Instant::now() + Duration::from_millis(ms);
+        for _ in 0..64 {
+            drop(giong::spawn(async move {
+                while std::time::Instant::now() < until {
+                    let turn = std::time::Instant::now();
+                    while turn.elapsed() < Duration::from_millis(1) {
+                        std::hint::spin_loop();
+                    }
+                    giong::yield_now().await;
+                }
+            }));
+        }
+        return Response::text("hogging");
+    }
+    echo(req).await
+}
+
+/// With `max_queue_delay`, a worker that work waits for longer than that
+/// refuses part of the new requests with a `503` that names the code and
+/// keeps the connection, and refuses new connections in the same share
+/// (closing them); once it keeps up again, everything is served.
+#[test]
+fn an_overloaded_worker_refuses_part_of_the_requests() {
+    let server = TestServer::start(
+        Server::new().max_queue_delay(Duration::from_millis(5)),
+        hogging,
+    );
+    let mut c = server.client();
+    c.send("GET /hog?ms=1500 HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert_eq!(c.reply().text(), "hogging");
+    let (mut served, mut refused, mut closed) = (0, 0, 0);
+    let until = Instant::now() + Duration::from_millis(1400);
+    while Instant::now() < until {
+        c.send("POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\r\nhi");
+        let r = c.reply();
+        match r.status {
+            200 => served += 1,
+            503 => {
+                assert_eq!(r.header("retry-after"), Some("1"));
+                assert_eq!(r.header("connection"), None);
+                assert!(r.text().starts_with("GIONG-E1135"), "{}", r.text());
+                refused += 1;
+            }
+            other => panic!("{other}: {}", r.text()),
+        }
+        if (served + refused) % 8 == 0 {
+            let mut fresh = server.client();
+            fresh.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            let r = fresh.reply();
+            if r.status == 503 {
+                // Refused at the accept (closed), or admitted and then its
+                // request refused (kept).
+                assert!(r.text().starts_with("GIONG-E1135"), "{}", r.text());
+                if r.header("connection") == Some("close") {
+                    fresh.expect_closed();
+                    closed += 1;
+                }
+            } else {
+                assert_eq!(r.status, 200, "{}", r.text());
+            }
+        }
+    }
+    assert!(refused > 0, "served {served}, refused none");
+    assert!(served > 0, "refused all {refused}");
+    eprintln!("served {served}, refused {refused}, connections refused {closed}");
+
+    let start = Instant::now();
+    loop {
+        c.send("GET /again HTTP/1.1\r\nHost: t\r\n\r\n");
+        if c.reply().status == 200 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "still refused");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A worker that keeps up refuses nothing, bursts included.
+#[test]
+fn a_worker_that_keeps_up_refuses_nothing() {
+    let server = TestServer::start(
+        Server::new().max_queue_delay(Duration::from_millis(5)),
+        echo,
+    );
+    let mut clients: Vec<Client> = (0..4).map(|_| server.client()).collect();
+    for round in 0..300 {
+        for c in &mut clients {
+            // A pipelined burst of 8.
+            for i in 0..8 {
+                c.send(format!("GET /{round}/{i} HTTP/1.1\r\nHost: t\r\n\r\n"));
+            }
+            for _ in 0..8 {
+                let r = c.reply();
+                assert_eq!(r.status, 200, "{}", r.text());
+            }
+        }
+    }
+}
+
 #[test]
 fn file_bodies_are_copied_over_a_unix_socket() {
     use crate::BlockingUnix as UnixStream;

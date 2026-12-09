@@ -648,3 +648,41 @@ fn waits_and_routes_reach_the_request_being_served() {
     let unnamed = report.routes.iter().find(|r| r.route.is_none()).unwrap();
     assert_eq!((unnamed.requests, unnamed.abandoned), (0, 1));
 }
+
+/// `observe::rests` (hidden, for giong-http's overload control) counts the
+/// times a worker ran out of work: sleeps count, and a worker kept busy by
+/// a task that computes and yields counts none, even with its timers due.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "timing: under Miri a 5 ms sleep is due before the worker parks"
+)]
+fn rests_count_the_times_a_worker_ran_out_of_work() {
+    assert_eq!(observe::rests(), None, "outside a worker");
+    giong::block_on(async {
+        let first = observe::rests().unwrap();
+        for _ in 0..3 {
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rested = observe::rests().unwrap();
+        assert!(rested >= first + 3, "{first} -> {rested}");
+
+        // Busy: a task that computes 1 ms per turn for 50 ms, and a timer
+        // due meanwhile, which fires late without a rest in between.
+        let until = Instant::now() + Duration::from_millis(50);
+        let busy = giong::spawn(async move {
+            while Instant::now() < until {
+                let turn = Instant::now();
+                while turn.elapsed() < Duration::from_millis(1) {
+                    std::hint::spin_loop();
+                }
+                giong::yield_now().await;
+            }
+        });
+        giong::yield_now().await;
+        let before = observe::rests().unwrap();
+        giong::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(observe::rests().unwrap(), before, "a busy worker rested");
+        busy.await.unwrap();
+    });
+}

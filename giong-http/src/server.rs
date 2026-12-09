@@ -525,6 +525,9 @@ pub(crate) struct Config {
     /// The QPACK dynamic table HTTP/3 clients may fill, in bytes; 0 for
     /// none.
     pub(crate) qpack_table_size: u32,
+    /// `Server::max_queue_delay` in microseconds; 0 for off (see
+    /// `crate::overload`).
+    pub(crate) max_queue_delay_us: u32,
     /// What an HTTP/2 connection may hold of request bodies and of
     /// responses not sent yet, instead of the larger of `max_body_size`
     /// and 1 MiB: for the fuzz harness, which needs a small one. `0` for
@@ -677,6 +680,7 @@ impl Server {
                 http2_prior_knowledge: true,
                 max_concurrent_streams: 100,
                 qpack_table_size: 0,
+                max_queue_delay_us: 0,
                 park_after: Duration::ZERO,
                 http2_budget: 0,
                 max_buffered_request_bytes: BufferedLimit::AUTO,
@@ -1160,6 +1164,72 @@ impl Server {
         self
     }
 
+    /// Refuse part of the new requests while ready work waits longer than
+    /// `delay` for its worker (default: off). Refused requests are answered
+    /// without running their handler, so that the requests admitted are
+    /// served in time instead of every request being late.
+    ///
+    /// Under more load than a worker can serve, every request waits behind
+    /// the others: latency climbs for everyone long before any fixed limit
+    /// such as [`max_connections`](Self::max_connections) trips, and past
+    /// the clients' timeouts the server spends its time on answers nobody
+    /// waits for. With this on, each worker measures how long work waits
+    /// for it, with a timer that asks to run every few milliseconds (a
+    /// quarter of `delay`, at most 5 ms) while the worker is given requests:
+    /// the wait is how late the timer ran, or, if longer, how long the
+    /// worker has gone without running out of work (requests that wait in
+    /// the kernel, unseen by a timer, wait no longer than that). When the
+    /// wait has stayed above `delay` for 100 ms (a standing queue, not a
+    /// burst), the worker admits a smaller share of new requests, the faster
+    /// the longer the wait; time below `delay` admits more again, all of
+    /// them within half a second after the wait is back below it. Requests
+    /// already admitted always finish. The shape is CoDel's (a target on
+    /// queueing delay, over an interval) with Breakwater's admission
+    /// (additive increase, multiplicative decrease).
+    ///
+    /// A refused request gets `503 Service Unavailable` with `Retry-After:
+    /// 1` and `GIONG-E1135` in the body over HTTP/1.1 (the connection stays
+    /// open unless the request's body was still to be read),
+    /// `REFUSED_STREAM` over HTTP/2 and `H3_REQUEST_REJECTED` over HTTP/3:
+    /// each tells the client that nothing was done and the request may be
+    /// sent again. While a worker refuses requests, it refuses the same
+    /// share of new connections at once (plain: `503`, then close; TLS:
+    /// closed before the handshake, the costly part). Each worker says on
+    /// stderr, at most once a minute, how many it refused, and giong-mcp's
+    /// `sources` shows each worker's wait, the share it admits and how many
+    /// it refused (`giong-http overload control`).
+    ///
+    /// Off, it costs nothing; on, one comparison per request while the
+    /// worker keeps up, a timer every few milliseconds while it serves
+    /// requests (none on an idle worker), and a look at the driver before
+    /// the worker sleeps (a system call on epoll and kqueue). `delay` is at least 5 ms (timers
+    /// fire within a millisecond) and at most a minute; `Duration::ZERO`
+    /// turns it off. Pick it below the clients' timeout and above the
+    /// longest a worker normally takes over one turn of its ready tasks:
+    /// 10 to 50 ms suits most APIs. The state is per worker; with several
+    /// servers on one worker, the shortest `delay` of those that set one
+    /// applies.
+    ///
+    /// ```no_run
+    /// # async fn run(listener: giong::net::TcpListener) {
+    /// use std::time::Duration;
+    /// use giong_http::{Request, Response, Server};
+    ///
+    /// async fn hello(_: Request) -> Response {
+    ///     Response::text("hello")
+    /// }
+    ///
+    /// Server::new()
+    ///     .max_queue_delay(Duration::from_millis(20))
+    ///     .serve(listener, hello)
+    ///     .await;
+    /// # }
+    /// ```
+    pub fn max_queue_delay(mut self, delay: Duration) -> Self {
+        self.cfg.max_queue_delay_us = crate::overload::target_us(delay);
+        self
+    }
+
     /// Accepts connections on `listener` and answers their requests with
     /// `handler` until the runtime is asked to shut down.
     ///
@@ -1507,6 +1577,7 @@ impl Server {
             bytes => bytes,
         };
         let max_per_ip = self.max_connections_per_ip;
+        let queue_delay = self.cfg.max_queue_delay_us;
         // `None` for a connection refused before it had a slot.
         let spawn = |stream: S, slot: Option<Slot>, ip: Option<IpAddr>| {
             let Some(mut slot) = slot else {
@@ -1519,6 +1590,9 @@ impl Server {
                 drop(slot);
                 refuse(stream, LOW_MEMORY);
                 note_refused_connection(reserve);
+            } else if queue_delay != 0 && !crate::overload::admit(queue_delay) {
+                drop(slot);
+                refuse(stream, OVERLOADED);
             } else if !slot.count_ip(ip) {
                 drop(slot);
                 refuse(stream, TOO_MANY_FROM_ADDRESS);
@@ -2199,6 +2273,17 @@ const LOW_MEMORY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
     GIONG-E1121: the server is low on memory and takes no new connections \
     (min_free_memory). Retry later.\n";
 
+/// The answer to a connection refused because its worker refuses part of
+/// its new work (`max_queue_delay`).
+const OVERLOADED: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+    retry-after: 1\r\n\
+    connection: close\r\n\
+    content-type: text/plain; charset=utf-8\r\n\
+    content-length: 112\r\n\
+    \r\n\
+    GIONG-E1135: the server is overloaded: work waits longer than its max_queue_delay \
+    for this worker. Retry later.\n";
+
 /// The answer to a connection refused because its client's address has
 /// `max_connections_per_ip` connections open.
 const TOO_MANY_FROM_ADDRESS: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\n\
@@ -2492,6 +2577,21 @@ fn busy() -> Response {
         .body(
             &b"GIONG-E1120: the server is receiving as many requests as its memory budget \
                allows (max_buffered_request_bytes). Retry later.\n"[..],
+        )
+}
+
+/// The answer to a request refused because its worker refuses part of its
+/// new work (`max_queue_delay`). Out of line: a `Response` built in `run`
+/// would be kept in every connection's future.
+#[cold]
+#[inline(never)]
+fn overloaded() -> Response {
+    Response::new(503)
+        .header("retry-after", "1")
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(
+            &b"GIONG-E1135: the server is overloaded: work waits longer than its \
+               max_queue_delay for this worker. Retry later.\n"[..],
         )
 }
 
@@ -3013,70 +3113,79 @@ impl<T: Transport> Conn<T> {
             // Only small values cross an `.await` from here on: a local kept
             // across more than one `.await` has its room in every state of
             // this future, waiting for the next request included.
-            let (resp, body_read) = match streamed {
-                None => {
-                    // Poll the handler once before deciding what to do with
-                    // responses that are waiting: if it answers at once (the
-                    // common case), they all go out in one write; if it has
-                    // to wait, they go out first.
-                    //
-                    // The handler's future lives on the heap for the length
-                    // of one request. Kept inside the connection's own
-                    // future, it would make every connection as large as the
-                    // largest handler future (a database query, a call to
-                    // another service) even while idle.
-                    let made = {
-                        let mut trace = if traced { self.trace_handler() } else { None };
-                        let made = catching(|| {
-                            HeapFuture::with(|| Caught {
-                                fut: handler.call(req),
-                                trace: trace.take(),
-                            })
-                        });
-                        if traced && made.is_err() {
-                            self.trace_back(trace);
-                        }
-                        made
-                    };
-                    let answer = match made {
-                        Ok(mut fut) => {
-                            let first =
-                                poll_fn(|cx| Poll::Ready(Pin::new(&mut fut).poll(cx))).await;
-                            match first {
-                                Poll::Ready(answer) => answer,
-                                Poll::Pending => {
-                                    // Moved whole: matched and left in place,
-                                    // it would be kept across the waits.
-                                    drop(first);
-                                    if self.flush().await.is_err() {
-                                        return Ran::Done;
+            let delay = self.cfg.max_queue_delay_us;
+            let (resp, body_read) = if delay != 0 && !crate::overload::admit(delay) {
+                // Refused without running the handler. A body read in full
+                // leaves the connection usable; one still to be read
+                // closes it.
+                drop(req);
+                (overloaded(), streamed.is_none())
+            } else {
+                match streamed {
+                    None => {
+                        // Poll the handler once before deciding what to do with
+                        // responses that are waiting: if it answers at once (the
+                        // common case), they all go out in one write; if it has
+                        // to wait, they go out first.
+                        //
+                        // The handler's future lives on the heap for the length
+                        // of one request. Kept inside the connection's own
+                        // future, it would make every connection as large as the
+                        // largest handler future (a database query, a call to
+                        // another service) even while idle.
+                        let made = {
+                            let mut trace = if traced { self.trace_handler() } else { None };
+                            let made = catching(|| {
+                                HeapFuture::with(|| Caught {
+                                    fut: handler.call(req),
+                                    trace: trace.take(),
+                                })
+                            });
+                            if traced && made.is_err() {
+                                self.trace_back(trace);
+                            }
+                            made
+                        };
+                        let answer = match made {
+                            Ok(mut fut) => {
+                                let first =
+                                    poll_fn(|cx| Poll::Ready(Pin::new(&mut fut).poll(cx))).await;
+                                match first {
+                                    Poll::Ready(answer) => answer,
+                                    Poll::Pending => {
+                                        // Moved whole: matched and left in place,
+                                        // it would be kept across the waits.
+                                        drop(first);
+                                        if self.flush().await.is_err() {
+                                            return Ran::Done;
+                                        }
+                                        fut.await
                                     }
-                                    fut.await
                                 }
                             }
+                            Err(()) => Err(()),
+                        };
+                        match answer {
+                            Ok(resp) => (resp, true),
+                            // The connection closes after the answer, as after
+                            // a body that was not read: requests behind it are
+                            // dropped, and the client still reads the `500`.
+                            Err(()) => (panicked(), false),
                         }
-                        Err(()) => Err(()),
-                    };
-                    match answer {
-                        Ok(resp) => (resp, true),
-                        // The connection closes after the answer, as after
-                        // a body that was not read: requests behind it are
-                        // dropped, and the client still reads the `500`.
-                        Err(()) => (panicked(), false),
                     }
-                }
-                Some(body) => {
-                    // The body may take long to arrive: answers to earlier
-                    // requests go out first. On the heap like the handler's
-                    // future, so that the rarer streaming paths do not make
-                    // every connection larger.
-                    let answer = HeapFuture::with(|| async {
-                        self.flush().await?;
-                        Ok::<_, End>(self.answer_streaming(handler, req, body).await)
-                    });
-                    match answer.await {
-                        Ok(answered) => answered,
-                        Err(_) => return Ran::Done,
+                    Some(body) => {
+                        // The body may take long to arrive: answers to earlier
+                        // requests go out first. On the heap like the handler's
+                        // future, so that the rarer streaming paths do not make
+                        // every connection larger.
+                        let answer = HeapFuture::with(|| async {
+                            self.flush().await?;
+                            Ok::<_, End>(self.answer_streaming(handler, req, body).await)
+                        });
+                        match answer.await {
+                            Ok(answered) => answered,
+                            Err(_) => return Ran::Done,
+                        }
                     }
                 }
             };
@@ -4274,6 +4383,21 @@ mod tests {
             .unwrap();
         assert_eq!(length.parse::<usize>().unwrap(), body.len());
         assert!(body.starts_with("GIONG-E1121"));
+    }
+
+    /// The fixed refusal under `max_queue_delay` announces its own length.
+    #[test]
+    fn the_overloaded_answer_announces_its_length() {
+        let text = std::str::from_utf8(OVERLOADED).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .unwrap();
+        assert_eq!(length.parse::<usize>().unwrap(), body.len());
+        assert!(head.starts_with("HTTP/1.1 503 "));
+        assert!(head.contains("\r\nretry-after: 1\r\n"));
+        assert!(body.starts_with("GIONG-E1135"));
     }
 
     /// The fixed refusal under `max_connections_per_ip` announces its own

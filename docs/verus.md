@@ -101,7 +101,11 @@ a batch (`spawn_at_turn_end`, `yield_to_turn_end`, for giong-http's WebSocket wr
 outside the model too: only the worker's own spawns and wake-ups are left there, never a
 wake-up from another thread; they wait in a list of their own, not in the run queue, so no
 entry of the run queue is ever passed; and `drive` polls them all (`end_turn`, a batch of
-exactly that list) before the turn can end in `prepare_park`. `assumptions_are_satisfiable` builds an execution that meets every
+exactly that list) before the turn can end in `prepare_park`. The look at the driver that a
+worker counting its rests takes between `prepare_park` and the sleep (`note_rest`, for
+giong-http's overload control) changes nothing the model tracks: it does not wait, and what
+it finds, the eventfd's wake-up included, stays for the park that follows, which then
+returns at once. `assumptions_are_satisfiable` builds an execution that meets every
 assumption with a task waiting, so the theorem is not vacuously true.
 
 The code it models is pinned: `verify/pins.txt` holds a hash of the tokens of each

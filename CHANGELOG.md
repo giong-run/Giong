@@ -8,6 +8,153 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.16] - 2026-12-09
+
+Services that move off Tokio no longer need `tokio::sync`, a metrics crate, a multipart
+parser, a JWT crate or a Redis Cluster client, and a stuck or overloaded worker now says
+so. New, all off by default or opt-in: `sync::Mutex`, `RwLock`, `Semaphore`, `Notify`,
+`watch` and `broadcast` (1.2 to 2.5 times `tokio::sync` within a worker; across two
+threads `Mutex` is 0.96x and `Notify` 0.95x), `giong::metrics` with a giong-web `/metrics`
+route (about 430 instructions per request), `Req::multipart` (4,059 MB/s, 2.36 times
+multer), `middleware::RateLimit` (1,319 instructions and one allocation per counted
+request) and `middleware::Jwt` (1.4 to 1.7 times jsonwebtoken with HMAC and 1.24 to 1.35
+with `ES384`, 0% to 17% slower with Ed25519, P-256 and RSA), PostgreSQL arrays, streamed
+results and multi-host failover, Redis Cluster and Sentinel (a pool on the new primary
+under a millisecond after a failover instead of 10 s on the old one), `Builder::hang_guard`,
+`Server::max_queue_delay`, and `Builder::short_polls_first`, which cuts short requests' p50
+from 6.1 to 0.80 ms beside CPU-heavy ones for 7 to 11% of the heavy requests' rate. No
+default changes.
+
+### Added
+
+- **giong**: `Builder::hang_guard(Duration)`, off by default: a thread of the runtime's own
+  reports a worker that stays awake without moving on for the given time (a task that
+  blocks its thread or computes without awaiting), on stderr as one JSON line with the task
+  that holds it, the CPU time its thread used, the system call it waits in (Linux) and the
+  fix (`GIONG-E0027`), and again when it moves on. `Handle::hangs()` returns the last 32
+  as `observe::Hang`. Workers do no extra work for it: it reads the counters `Handle::pulse`
+  reads.
+- **giong-mcp**: `overview` lists the hangs the runtime's hang guard reported, so an agent
+  sees stalls that ended before it looked.
+- **giong**: `giong::metrics`, metrics in the OpenMetrics 1.0 text format with no new
+  dependency. A `Registry` holds the program's own counters, gauges and histograms (one set
+  of cells per CPU, so workers never write to the same cache line) and, with
+  `Registry::with_runtime`, each worker's counters (`giong_worker_*`, read from
+  `Handle::pulse`, so a stuck worker still reports) and, on Linux, the `process_*` families
+  Prometheus' client libraries export. `Registry::encode` writes OpenMetrics text;
+  `encode_as(Format::Prometheus)` the older text format. A bad name, labels or buckets panic
+  with the new code `GIONG-E0300`. Opt-in: nothing runs until a program makes a registry.
+- **giong-web**: `middleware::Metrics`, OpenTelemetry's stable HTTP server metric
+  `http_server_request_duration_seconds` (by method, route pattern and status) counted into
+  a registry, and `metrics::route`, a `/metrics` handler that answers OpenMetrics or the older
+  text format as the scraper asks. The middleware adds about 430 instructions to a request
+  (`bench/instr` web case: 10,249 with it, 9,822 with a middleware that does nothing).
+- **giong-http**: `Server::max_queue_delay(Duration)`, off by default: each worker measures
+  how long work waits for it (how late a short timer runs, or how long the worker has gone
+  without running out of work, which also covers requests the kernel still holds), and when
+  that wait stays above the given delay for 100 ms it admits only part of the new requests
+  until it keeps up again (CoDel's target and interval, Breakwater's additive increase and
+  multiplicative decrease). Refused requests get `503` with `Retry-After: 1` over HTTP/1.1,
+  `REFUSED_STREAM` over HTTP/2 and `H3_REQUEST_REJECTED` over HTTP/3, all safe to retry
+  (`GIONG-E1135`); new connections are refused in the same share, TLS ones before their
+  handshake. giong-mcp's `sources` shows each worker's wait, the share it admits and its
+  refusals.
+- **giong-postgres**: one-dimensional arrays. `&[T]`, `Vec<T>` and `[T; N]` are array
+  parameters of whatever `T` converts to, so a list goes into a statement as
+  `WHERE id = ANY($1)` with `&ids`; they travel in binary, or as an array literal when
+  the elements are text the server parses (`&str` for a `uuid[]`). An array column reads
+  as `Vec<T>` (`Vec<Option<T>>` when elements may be `NULL`), taken apart from the text
+  form array columns have always arrived in, so no column changes format. Arrays of
+  enums and other types this crate does not know read as `Vec<String>` and go in as
+  literals. Arrays of more than one dimension, and a list passed to `IN ($1)`, fail with
+  an error that says what to do instead. The built-in `FromSql` implementations read
+  their type's text too, which is how an array's elements reach them, and `Type::name`
+  names the built-in array types (`integer[]`). New fuzz target `array`.
+- **giong-postgres**: several hosts with failover. A URL may list hosts as libpq does
+  (`postgres://app@db-a:5432,db-b:5432/shop`, or `host=a,b&port=5432,5433`), and
+  `Config::fallback_host(host, port)` adds one in code; each connection tries them in
+  order, each within the connect timeout. `target_session_attrs` (URL) and
+  `Config::target_session_attrs` with the new `TargetSessionAttrs` (`Any`, `ReadWrite`,
+  `ReadOnly`, `Primary`, `Standby`, `PreferStandby`) choose which kind of server a
+  connection must reach, read from what PostgreSQL 14 and later report when a connection
+  opens, or asked with one query of an older server. When no host fits, the error names
+  every host and why it was passed over; cancel requests go to the host reached. A URL
+  with several hosts was refused before; one host connects as it always did.
+- **giong-postgres**: `Client::query_stream` and `Transaction::query_stream`, with the new
+  `stream` feature (off by default): a statement's rows one at a time as they arrive, as a
+  `RowStream` (`next`, `columns`, `rows_affected`), instead of all of them at the end. The
+  client keeps at most about 256 KiB of rows not yet taken and stops reading until they
+  are, so a result of any size streams in bounded memory and a slow consumer holds the
+  server back; `max_result_size` limits each row of a stream. Errors while the statement
+  runs come after the rows before them, and a stream dropped early leaves the connection
+  usable. The `session` fuzz target streams too.
+- **giong-redis**: Redis Cluster, with the new `cluster` feature (off by default). `Cluster::connect(&[seed, ..])` reads the slot map and the server's command table from one seed; `query`, `pipeline` and the command methods send each command to the primary that serves its keys (found from the key specifications of Redis 7 and Valkey, or `COMMAND GETKEYS` on Redis 6), over one connection per primary shared by every task of the worker; a pipeline that spans nodes is sent to all of them at once and its replies come back in order. `MOVED`, `ASK`, `TRYAGAIN` and `CLUSTERDOWN` are followed by themselves, up to five times, and the slot map is read again after resharding and failovers. `query_all` sends a command to every primary, `client_for(key)` opens a connection of its own for `WATCH` and blocking commands. New error kinds `ErrorKind::CrossSlot` (`GIONG-E3212`: keys in different slots, refused before sending) and `ErrorKind::Cluster` (`GIONG-E3213`: no node could serve the command, transient), and a `cluster` fuzz target.
+- **giong-redis**: Redis Sentinel, with the new `sentinel` feature (off by default). `Config::sentinels(master, &[addr, ..])` and `Config::sentinel_password(..)`, or a `redis+sentinel://` / `rediss+sentinel://` URL (`?sentinel-password=`), make `Client::connect`, `Pool` and `PubSub::connect` ask the sentinels where the primary is before each connection, and check with `ROLE` that the server named is the primary (during a failover it asks again, until the connect timeout). A `Pool` also listens to one sentinel at a time for `+switch-master`, and leaves its connections to the old primary as soon as a failover is announced: in the tests it was on the new primary under a millisecond after the sentinels named it, instead of writing to the old primary for 10 s until the sentinels turned it into a replica. No new error code: no primary found is `GIONG-E3202` with what each sentinel answered, every sentinel refusing the password `GIONG-E3203`, an address that cannot be read `GIONG-E3201`.
+- **giong**: `Builder::short_polls_first(bool)`, off by default: a worker polls the
+  tasks whose recent polls were short before those that take 50 us or more of CPU,
+  and between long polls takes in and answers the short requests that arrived
+  meanwhile (least attained service per turn; no task starves). One server core with
+  short and CPU-heavy requests at once: short requests' p50 6.1 ms -> 0.80 ms on
+  x86-64 and 2.7 -> 0.38 ms on arm64, 6 to 8 times as many answered; the heavy
+  requests lose 7 to 11% of their rate. Off, nothing changes
+  ([bench/results/short-first](../bench/results/short-first/README.md)).
+- **giong**: `sync::Mutex`, `sync::RwLock`, `sync::Semaphore` and `sync::Notify`, and the
+  `sync::watch` and `sync::broadcast` channels: the waiting primitives that Tokio services
+  reach for, now without pulling in `tokio::sync`. They serve tasks of every worker and plain
+  threads, queue waiters in order inside their own futures (waiting allocates nothing), and
+  take or give back a lock or permit with nobody waiting in one atomic compare-and-swap,
+  where Tokio's `Semaphore` and `MutexGuard` take a lock on every release. Every wait is
+  cancel safe, and each cross-thread handshake has a loom model. Two differences from Tokio
+  on purpose: `watch` hands out `Arc<T>` snapshots, so a receiver never holds up a sender on
+  another worker, and `watch::Sender::send` always stores the value, even with no receiver.
+  Measured against `tokio::sync` (`bench/sync.sh`): 1.2 to 2.5 times within one worker;
+  across two threads `Mutex` is 0.96x and `Notify` 0.95x, within noise, both bound by
+  kernel wake-ups rather than the primitive.
+- **giong**: `time::interval` and `time::interval_at` with `Interval::tick` and
+  `MissedTickBehavior`. Missed ticks are skipped by default (Tokio fires them all at once),
+  so a periodic job runs once after a stalled worker, not once per period it missed.
+- **giong-web**: feature `jwt`: `middleware::Jwt` checks the bearer token (a JSON Web
+  Token, RFC 7519) of every request and answers `401` with `GIONG-E1217` and
+  `WWW-Authenticate: Bearer` when it is missing or not valid; handlers read the verified
+  claims with `Req::claims::<T>()` and `Req::subject()`. `jwt::JwtKeys` takes the issuer's
+  keys as PEM (Ed25519, P-256, P-384, RSA of 2,048 bits or more), as a JWK Set, or as HMAC
+  secrets of 32 bytes or more; keys that cannot be used are refused when added
+  (`GIONG-E1220`). The key decides the algorithm, never the token, so `alg: none` and HMAC
+  signed with a public key are refused. Tokens must carry an unexpired `exp` and match
+  `issuer` and `audience` when set (a token with an `aud` is refused by a service with
+  none set, as RFC 7519 asks); `nbf` and `iat` are checked with 60 s of leeway; tokens over
+  8 KiB, with `crit` extensions or encrypted (JWE) are refused. `optional()` lets requests
+  without a token through. Signatures are checked with ring, already in the tree for
+  giong-tls, and `ES384` with giong-tls's own P-384.
+  Against jsonwebtoken 12 (aws-lc-rs) on the same tokens: 1.4 to 1.7 times as fast with
+  HMAC, 1.24 to 1.35 times as fast with `ES384` (checked with giong-tls's own P-384), and
+  0% to 17% slower with Ed25519, P-256 and RSA (ring), measured in `bench/results/web-jwt`.
+- **giong-web**: `Req::multipart` and `Req::multipart_with` read a `multipart/form-data`
+  body (RFC 7578: file uploads, forms) one part at a time, and each part's data as it
+  arrives: on a route of a router with `stream_bodies` the upload comes off the connection as
+  the handler asks for it, so a large file is never held in memory whole. `Field` gives the
+  name, the file name (only its last component, so it cannot name another directory), the
+  content type and any header, and the data by `chunk`, `bytes` or `text`. Every size is
+  bounded (`MultipartLimits`: 1,000 parts, 1 MiB per field, 8 KiB of headers per part by
+  default; files by the route's body limit). New codes `GIONG-E1214` (malformed form, `400`)
+  and `GIONG-E1215` (over a limit, `413`). A new fuzz target, `multipart`, checks that reading
+  a body whole and in pieces gives the same parts.
+  It parses a 100 MiB upload at 4,059 MB/s, 2.36 times multer's 1,720 MB/s (the parser axum
+  uses), measured in `bench/results/web-multipart`.
+- **giong-web**: `middleware::RateLimit` answers `429 Too Many Requests` (`GIONG-E1216`,
+  with `Retry-After`) to a client past its limit. `RateLimit::per_ip(name, requests, per)`
+  counts by the client's address (an IPv6 address by its /64); `RateLimit::per_key` counts
+  by anything the request carries, such as an API key. It is a generic cell rate algorithm:
+  one 64-bit time per key, no timer, bursts of `requests` by default (`.burst(n)`). One
+  table per name serves the whole process, so every worker and router counts a client
+  once. Every counted response carries the `RateLimit` field of the IETF draft
+  (draft-ietf-httpapi-ratelimit-headers-12), and a `429` also `RateLimit-Policy`. The table
+  holds at most 100,000 keys (`.max_keys(n)`); when it is full and no bucket has emptied, a
+  new key passes uncounted, so a flood of addresses cannot lock real clients out, and
+  `GIONG-E1218` says so on standard error once a minute. Cost on a request it counts:
+  1,319 instructions and one allocation more than an empty middleware (measured with
+  `scripts/instr.py`, web case).
+
 ## [1.6.15] - 2026-12-08
 
 A worker with many tasks no longer falls behind Tokio, and two opt-in latency options for
@@ -6016,7 +6163,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.15...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.16...HEAD
+[1.6.16]: https://github.com/giong-run/Giong/compare/v1.6.15...v1.6.16
 [1.6.15]: https://github.com/giong-run/Giong/compare/v1.6.14...v1.6.15
 [1.6.14]: https://github.com/giong-run/Giong/compare/v1.6.13...v1.6.14
 [1.6.13]: https://github.com/giong-run/Giong/compare/v1.6.12...v1.6.13

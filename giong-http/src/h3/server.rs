@@ -507,8 +507,16 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
 
     // The lowest request stream not accepted yet: what GOAWAY announces.
     let mut next_id = 0;
-    let take = |send: SendStream, recv: RecvStream, next_id: &mut u64| {
+    let take = |mut send: SendStream, mut recv: RecvStream, next_id: &mut u64| {
         *next_id = send.id() + 4;
+        let delay = conn.cfg.max_queue_delay_us;
+        if delay != 0 && !crate::overload::admit(delay) {
+            // Not processed: the client may send it again (RFC 9114,
+            // section 4.1.1).
+            send.reset(Code::RequestRejected as u32);
+            recv.stop(Code::RequestRejected as u32);
+            return;
+        }
         conn.active.set(conn.active.get() + 1);
         let active = Active(conn.clone());
         drop(giong::spawn(request(active, send, recv, handler.clone())));
