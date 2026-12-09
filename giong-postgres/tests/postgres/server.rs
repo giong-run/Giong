@@ -157,6 +157,9 @@ impl Server {
                 "postgres",
                 "-R",
                 "--no-sync",
+                // A spread checkpoint can take most of checkpoint_timeout
+                // (minutes) while other tests write.
+                "--checkpoint=fast",
             ])
             .output()
             .expect("run pg_basebackup");
