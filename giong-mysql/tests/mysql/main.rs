@@ -10,6 +10,9 @@ mod grants;
 mod odd;
 mod pool;
 mod server;
+mod sets;
+#[cfg(feature = "stream")]
+mod stream;
 
 use std::rc::Rc;
 

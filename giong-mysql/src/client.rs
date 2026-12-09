@@ -23,6 +23,11 @@ use crate::sql_hash::SqlHash;
 use crate::store::Store;
 use crate::types::{ColumnType, ToSql};
 
+#[cfg(feature = "stream")]
+mod stream;
+#[cfg(feature = "stream")]
+pub use stream::RowStream;
+
 /// The most parameters a statement can have.
 const MAX_PARAMS: usize = 65_535;
 
@@ -193,6 +198,13 @@ struct Conn {
     turn: Turn,
     /// When a prepare last succeeded in its turn.
     turn_progress: Cell<Option<giong::time::Instant>>,
+    /// A `RowStream` holds as many rows as it may: the reader stops taking
+    /// messages apart until its owner takes some.
+    #[cfg(feature = "stream")]
+    paused: Cell<bool>,
+    /// The reader, waiting while `paused`.
+    #[cfg(feature = "stream")]
+    paused_reader: Cell<Option<Waker>>,
 }
 
 /// How long prepares at the server's `max_prepared_stmt_count` keep trying
@@ -360,6 +372,9 @@ enum Kind {
     Execute {
         stmt: Rc<Statement>,
         keep_rows: bool,
+        /// Every result set is kept ([`Client::query_sets`]), not only the
+        /// first.
+        every_set: bool,
     },
     Simple,
     /// The pool's own: a reset of the session, or setting it up again. It
@@ -433,12 +448,21 @@ struct SlotInner {
     rows: RowsBuilder,
     row_count: u64,
     /// The first result set has ended: later ones (from a stored
-    /// procedure) are read and thrown away.
+    /// procedure) are read and thrown away, unless the request keeps every
+    /// set.
     first_done: bool,
+    /// The result sets that ended, for a request that keeps every set.
+    sets: Vec<ResultSet>,
+    /// Bytes of `sets`, counted against the result size limit.
+    sets_bytes: usize,
     /// The server said the statement changed the session.
     session_changed: bool,
     /// Bytes of column definitions received, bounded like rows.
     meta_bytes: usize,
+    /// Its rows go to a `RowStream` as they arrive, a bounded number at a
+    /// time, rather than all at once with its outcome.
+    #[cfg(feature = "stream")]
+    streaming: bool,
     ok: protocol::Ok,
     outcome: Option<Result<Response, Error>>,
 }
@@ -446,6 +470,8 @@ struct SlotInner {
 enum Response {
     Statement(Rc<Statement>),
     Rows(ResultSet, protocol::Ok, u64),
+    /// Every result set, for [`Client::query_sets`].
+    Sets(Vec<ResultSet>),
     Done,
 }
 
@@ -610,6 +636,10 @@ impl Client {
             idle_wakers: RefCell::new(Vec::new()),
             turn: Turn::default(),
             turn_progress: Cell::new(None),
+            #[cfg(feature = "stream")]
+            paused: Cell::new(false),
+            #[cfg(feature = "stream")]
+            paused_reader: Cell::new(None),
             state: RefCell::new(State {
                 out: Vec::new(),
                 writer: None,
@@ -644,7 +674,7 @@ impl Client {
     ///
     /// See the [`types`](crate::types) module for which Rust types fit
     /// which. A stored procedure that returns several result sets gives the
-    /// rows of the first.
+    /// rows of the first; [`query_sets`](Self::query_sets) gives them all.
     ///
     /// Not cancel safe: if the future is dropped, the statement may still run
     /// on the server, and what it changes stays; the connection stays usable.
@@ -686,6 +716,58 @@ impl Client {
     ) -> Result<Vec<Row, giong::arena::Arena>, Error> {
         let (set, _, _) = self.run(sql, params, true, Store::arena(arena)).await?;
         Ok(set.into_rows_in(arena))
+    }
+
+    /// Runs a statement and returns every result set it gives, in order,
+    /// each with its rows: for a stored procedure (`CALL`) that runs several
+    /// `SELECT`s.
+    ///
+    /// ```no_run
+    /// # async fn f(client: &giong_mysql::Client) -> Result<(), giong_mysql::Error> {
+    /// let sets = client.query_sets("CALL order_details(?)", &[&7i64]).await?;
+    /// let (order, lines) = (&sets[0], &sets[1]);
+    /// for line in lines {
+    ///     let sku: &str = line.get("sku")?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// A `SELECT` gives one set, and a statement or procedure that returns
+    /// no rows at all (an `UPDATE`, a `CALL` that only writes) gives none. A
+    /// set with no rows is an empty list, so the sets keep their positions.
+    /// Each row has the columns of its own set.
+    /// [`Config::max_result_size`](crate::Config::max_result_size) bounds
+    /// all the sets together. Inside the procedure, statements that return
+    /// no rows give no set.
+    ///
+    /// When a statement of the procedure fails, the whole call fails with
+    /// its error, and the sets before it are not returned.
+    ///
+    /// From a [`Pool`](crate::Pool), run it on a connection of the task's
+    /// own, `pool.get().await?.query_sets(sql, params)`: the pool's shared
+    /// connections refuse `CALL`, since a procedure may change the session.
+    ///
+    /// Not cancel safe, like [`query`](Self::query).
+    pub async fn query_sets(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Vec<Vec<Row>>, Error> {
+        let _wait = giong::observe::wait(giong::observe::Wait::Query, "mysql");
+        let stmt = self.ready(sql, params).await?;
+        let slot = self.conn.enqueue(
+            Kind::Execute {
+                stmt: stmt.clone(),
+                keep_rows: true,
+                every_set: true,
+            },
+            |out| encode_execute(out, stmt.id, params),
+        )?;
+        drop(stmt);
+        match Wait::new(slot).await? {
+            Response::Sets(sets) => Ok(sets.into_iter().map(ResultSet::into_rows).collect()),
+            _ => unreachable!("an execute slot that keeps every set ends with sets"),
+        }
     }
 
     /// Runs a statement that must return exactly one row, and returns it.
@@ -994,6 +1076,31 @@ impl Client {
         store: Store,
     ) -> Result<(ResultSet, protocol::Ok, u64), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "mysql");
+        let stmt = self.ready(sql, params).await?;
+        let slot = self.conn.enqueue(
+            Kind::Execute {
+                stmt: stmt.clone(),
+                keep_rows,
+                every_set: false,
+            },
+            |out| encode_execute(out, stmt.id, params),
+        )?;
+        #[cfg(feature = "allocator-api")]
+        if store.is_arena() {
+            // Before the reader can see it: it runs only once this task
+            // waits.
+            slot.inner.borrow_mut().rows = RowsBuilder::new_in(store);
+        }
+        drop(stmt);
+        match Wait::new(slot).await? {
+            Response::Rows(set, ok, rows) => Ok((set, ok, rows)),
+            _ => unreachable!("an execute slot ends with rows"),
+        }
+    }
+
+    /// The prepared statement to run `sql` with `params`, once the
+    /// transaction allows it and the parameters fit.
+    async fn ready(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Rc<Statement>, Error> {
         self.conn.check_tx().await?;
         if params.len() > MAX_PARAMS {
             return Err(Error::conversion(format!(
@@ -1017,24 +1124,7 @@ impl Client {
                 params.len()
             )));
         }
-        let slot = self.conn.enqueue(
-            Kind::Execute {
-                stmt: stmt.clone(),
-                keep_rows,
-            },
-            |out| encode_execute(out, stmt.id, params),
-        )?;
-        #[cfg(feature = "allocator-api")]
-        if store.is_arena() {
-            // Before the reader can see it: it runs only once this task
-            // waits.
-            slot.inner.borrow_mut().rows = RowsBuilder::new_in(store);
-        }
-        drop(stmt);
-        match Wait::new(slot).await? {
-            Response::Rows(set, ok, rows) => Ok((set, ok, rows)),
-            _ => unreachable!("an execute slot ends with rows"),
-        }
+        Ok(stmt)
     }
 }
 
@@ -1396,6 +1486,10 @@ impl Conn {
             inner.wakers.wake_all();
         }
         self.wake_idle();
+        #[cfg(feature = "stream")]
+        if let Some(w) = self.paused_reader.take() {
+            w.wake();
+        }
         self.stream.shutdown(Shutdown::Both);
     }
 
@@ -1422,6 +1516,12 @@ impl Conn {
                         "the server sent packet number {got} where {expected} was due"
                     )))
                 }
+            }
+            // A stream's owner has not taken its rows: the rest waits in
+            // `buf`, and the reader stops reading.
+            #[cfg(feature = "stream")]
+            if self.paused.get() {
+                break;
             }
         }
         Ok(())
@@ -1458,6 +1558,12 @@ impl Conn {
             return Err(Error::protocol(
                 "the server sent a message larger than max_result_size that is not a row",
             ));
+        }
+        #[cfg(feature = "stream")]
+        if inner.streaming && !inner.first_done {
+            // The rows before it are still handed out.
+            stream::row_too_large(&mut inner, self.config.max_result_size);
+            return Ok(());
         }
         // Only a result that is kept can be too large: `execute` counts the
         // rows and throws them away.
@@ -1590,6 +1696,13 @@ impl Conn {
                             }
                         };
                         inner.result_columns = Some(columns);
+                        // `query_stream` returns once the columns are known.
+                        #[cfg(feature = "stream")]
+                        if inner.streaming {
+                            inner.wakers.wake_all();
+                        }
+                    } else if every_set(&slot.kind) {
+                        inner.result_columns = Some(inner.columns.as_slice().into());
                     }
                 }
                 false
@@ -1600,6 +1713,9 @@ impl Conn {
                     true
                 } else if protocol::is_end_of_rows(payload) {
                     inner.first_done = true;
+                    if every_set(&slot.kind) {
+                        end_set(&mut inner);
+                    }
                     self.record_ok(&slot.kind, &mut inner, payload)?
                 } else {
                     inner.phase = Phase::Rows;
@@ -1611,13 +1727,21 @@ impl Conn {
                         }
                     ) && !inner.abandoned
                         && inner.error.is_none()
-                        && !inner.first_done;
+                        && (!inner.first_done || every_set(&slot.kind));
                     if !inner.first_done {
                         inner.row_count += 1;
                     }
+                    #[cfg(feature = "stream")]
+                    if keep && inner.streaming {
+                        let columns = inner.result_columns.clone().unwrap_or_default();
+                        self.stream_row(&mut inner, payload, &columns)?;
+                        return Ok(());
+                    }
                     if keep {
                         let columns = inner.result_columns.clone().unwrap_or_default();
-                        let limit = self.config.max_result_size;
+                        // The sets kept before this one count against the
+                        // limit: it bounds the whole answer.
+                        let limit = self.config.max_result_size.saturating_sub(inner.sets_bytes);
                         inner.rows.push(payload, &columns, limit)?;
                     }
                     false
@@ -1800,6 +1924,9 @@ impl Conn {
                         self.config.max_result_size
                     ),
                 )),
+                None if every_set(&slot.kind) => {
+                    Ok(Response::Sets(std::mem::take(&mut inner.sets)))
+                }
                 None => {
                     let rows = std::mem::take(&mut inner.rows);
                     let columns = inner
@@ -1898,10 +2025,44 @@ impl Conn {
     }
 }
 
+/// The request keeps every result set ([`Client::query_sets`]).
+fn every_set(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Execute {
+            every_set: true,
+            ..
+        }
+    )
+}
+
+/// A result set of a request that keeps every set has ended: its rows join
+/// the sets. Once the answer outgrew the limit, the rows stay where they
+/// are, marked, and the request fails with [`ErrorKind::TooLarge`].
+#[cold]
+fn end_set(inner: &mut SlotInner) {
+    if inner.abandoned || inner.error.is_some() || inner.rows.overflow {
+        return;
+    }
+    let rows = std::mem::take(&mut inner.rows);
+    let columns = inner
+        .result_columns
+        .take()
+        .unwrap_or_else(|| Rc::from(Vec::new()));
+    let set = rows.finish(columns);
+    inner.sets_bytes += set.size();
+    inner.sets.push(set);
+}
+
 async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
     let err = loop {
         if let Err(e) = conn.process(&mut buf) {
             break e;
+        }
+        #[cfg(feature = "stream")]
+        if conn.paused.get() {
+            conn.wait_for_room().await;
+            continue;
         }
         match conn.stream.read_into(&mut buf).await {
             Ok(0) => {

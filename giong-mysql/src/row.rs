@@ -204,6 +204,19 @@ impl RowsBuilder {
         Ok(())
     }
 
+    /// Bytes held, as [`push`](Self::push) counts them against its limit.
+    #[cfg(feature = "stream")]
+    pub(crate) fn bytes(&self) -> usize {
+        self.data.len() + self.values.len() * 8
+    }
+
+    /// No row was pushed since the builder was made.
+    #[cfg(feature = "stream")]
+    pub(crate) fn is_empty(&self) -> bool {
+        // Every row's packet has at least its header byte.
+        self.data.is_empty()
+    }
+
     pub(crate) fn set_overflow(&mut self) {
         self.overflow = true;
         let store = self.store();
@@ -221,6 +234,12 @@ impl RowsBuilder {
 }
 
 impl ResultSet {
+    /// Bytes it holds, as [`RowsBuilder::push`] counts them against the
+    /// limit.
+    pub(crate) fn size(&self) -> usize {
+        self.data.len() + self.values.len() * 8
+    }
+
     fn count(&self) -> usize {
         if self.columns.is_empty() {
             0
@@ -240,6 +259,22 @@ impl ResultSet {
             .collect()
     }
 
+    /// The columns of its rows.
+    #[cfg(feature = "stream")]
+    pub(crate) fn columns(&self) -> &Rc<[Column]> {
+        &self.columns
+    }
+
+    /// Its rows, one at a time.
+    #[cfg(feature = "stream")]
+    pub(crate) fn into_iter(self) -> RowIter {
+        RowIter {
+            count: self.count(),
+            next: 0,
+            set: Some(Rc::new(self)),
+        }
+    }
+
     /// [`into_rows`](Self::into_rows), with the list of rows in `arena`.
     #[cfg(feature = "allocator-api")]
     pub(crate) fn into_rows_in(self, arena: &giong::arena::Arena) -> Vec<Row, giong::arena::Arena> {
@@ -253,6 +288,30 @@ impl ResultSet {
                 index,
             }),
         )
+    }
+}
+
+/// The rows of a result, handed out one at a time (by a `RowStream`).
+#[cfg(feature = "stream")]
+#[derive(Default)]
+pub(crate) struct RowIter {
+    set: Option<Rc<ResultSet>>,
+    next: usize,
+    count: usize,
+}
+
+#[cfg(feature = "stream")]
+impl Iterator for RowIter {
+    type Item = Row;
+
+    fn next(&mut self) -> Option<Row> {
+        if self.next >= self.count {
+            return None;
+        }
+        let set = self.set.clone()?;
+        let index = self.next;
+        self.next += 1;
+        Some(Row { set, index })
     }
 }
 

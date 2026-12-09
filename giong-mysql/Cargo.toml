@@ -15,6 +15,9 @@ categories = ["database", "network-programming", "asynchronous"]
 # `Client::query_in` and `Pool::query_in`: a result's rows in a
 # `giong::arena::Arena`. Needs Rust 1.100 (the stable `Allocator` API).
 allocator-api = ["giong/allocator-api"]
+# `Client::query_stream` and `Transaction::query_stream`: a result's rows
+# one at a time as they arrive, with bounded memory.
+stream = []
 # `Config::password_secret`: the password as a capability grant's secret,
 # revealed only to the server it is bound to (giong's `unstable-grants`).
 unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
