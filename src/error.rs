@@ -624,10 +624,19 @@ codes! {
     /// allows: answered with `429 Too Many Requests`, a `Retry-After` header
     /// and the `RateLimit-Policy` and `RateLimit` fields.
     WebRateLimited = 1216, Other, "too many requests";
+    /// A request to a route behind the `Jwt` middleware has no bearer
+    /// token, or one that is not valid (signature, expiry, issuer,
+    /// audience): answered with `401 Unauthorized` and `WWW-Authenticate:
+    /// Bearer`.
+    WebUnauthorized = 1217, PermissionDenied, "missing or invalid bearer token";
     /// A `RateLimit` table was full and none of its keys could be dropped,
     /// so requests of new keys passed uncounted. Written to standard error
     /// at most once a minute per table.
     WebRateLimitTableFull = 1218, OutOfMemory, "rate limit table full: requests passed uncounted";
+    /// A key given to `JwtKeys` cannot be used: not a PEM public key or a
+    /// JWK Set, a kind of key giong-web does not check tokens with, or one
+    /// too weak (RSA under 2,048 bits, an HMAC secret under 32 bytes).
+    WebJwtKey = 1220, InvalidInput, "invalid key for checking tokens";
 
     // --------------------------------------------------------- giong-mcp
     /// The MCP server was asked to listen on an address other machines can

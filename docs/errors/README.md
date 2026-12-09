@@ -202,7 +202,9 @@ when it is no longer raised.
 | [GIONG-E1214](E1214.md) | `WebBadMultipart` | malformed multipart/form-data body |
 | [GIONG-E1215](E1215.md) | `WebMultipartTooLarge` | multipart/form-data body over its limits |
 | [GIONG-E1216](E1216.md) | `WebRateLimited` | too many requests |
+| [GIONG-E1217](E1217.md) | `WebUnauthorized` | missing or invalid bearer token |
 | [GIONG-E1218](E1218.md) | `WebRateLimitTableFull` | rate limit table full: requests passed uncounted |
+| [GIONG-E1220](E1220.md) | `WebJwtKey` | invalid key for checking tokens |
 
 ## giong-mcp
 

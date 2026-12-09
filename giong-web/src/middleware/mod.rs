@@ -26,6 +26,8 @@
 
 mod compression;
 mod cors;
+#[cfg(feature = "jwt")]
+mod jwt;
 mod logger;
 mod metrics;
 mod ratelimit;
@@ -46,6 +48,8 @@ pub use compression::Compression;
 #[cfg(any(test, fuzzing))]
 pub(crate) use compression::{check_round_trip, gunzip};
 pub use cors::Cors;
+#[cfg(feature = "jwt")]
+pub use jwt::Jwt;
 pub use logger::Logger;
 pub use metrics::Metrics;
 pub use ratelimit::RateLimit;

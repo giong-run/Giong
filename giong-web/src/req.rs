@@ -426,6 +426,63 @@ impl<S> Req<S> {
         crate::multipart::Multipart::new(self, limits)
     }
 
+    /// The claims of the request's bearer token, which the
+    /// [`Jwt`](crate::middleware::Jwt) middleware verified, read as JSON
+    /// into `T` (feature `jwt`).
+    ///
+    /// ```
+    /// use giong_web::{Error, Req, Response};
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct Claims {
+    ///     sub: String,
+    ///     #[serde(default)]
+    ///     admin: bool,
+    /// }
+    ///
+    /// async fn delete_user(req: Req) -> Result<Response, Error> {
+    ///     let claims: Claims = req.claims()?;
+    ///     if !claims.admin {
+    ///         return Err(Error::forbidden("not_admin", format!("{} is not an admin", claims.sub)));
+    ///     }
+    ///     Ok(Response::new(204))
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `401` (`GIONG-E1217`) when no token was verified (no `Jwt` on the
+    /// route, or [`Jwt::optional`](crate::middleware::Jwt::optional) and
+    /// no token sent), or when the claims do not fit `T` (a claim `T`
+    /// needs is missing or of another type).
+    #[cfg(feature = "jwt")]
+    pub fn claims<T: serde::de::DeserializeOwned>(&self) -> Result<T, Error> {
+        let Some(crate::jwt::Claims(verified)) = self.extension::<crate::jwt::Claims>() else {
+            return Err(Error::coded(
+                401,
+                giong::error::Code::WebUnauthorized,
+                "this request has no verified bearer token",
+            )
+            .with_header("WWW-Authenticate", "Bearer"));
+        };
+        giong_json::serde::from_slice(&verified.claims).map_err(|e| {
+            Error::coded(
+                401,
+                giong::error::Code::WebUnauthorized,
+                format!("the bearer token's claims do not fit: {e}"),
+            )
+            .with_header("WWW-Authenticate", "Bearer error=\"invalid_token\"")
+        })
+    }
+
+    /// The `sub` claim of the request's verified bearer token: who the
+    /// token is for (feature `jwt`). `None` when no token was verified or
+    /// it has no `sub`.
+    #[cfg(feature = "jwt")]
+    pub fn subject(&self) -> Option<&str> {
+        self.extension::<crate::jwt::Claims>()?.0.sub.as_deref()
+    }
+
     /// The client's address; `None` over a Unix socket.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.http.peer_addr()

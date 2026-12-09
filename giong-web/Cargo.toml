@@ -31,6 +31,9 @@ dev = ["giong/dev"]
 # (bench/results/web-fast-gzip/giong-flate). Larger bodies and other levels
 # keep giong-flate. libdeflate is C: building needs a C compiler.
 fast-gzip = ["dep:libdeflater"]
+# `middleware::Jwt`: bearer tokens (JSON Web Tokens) verified with ring,
+# the claims read with `Req::claims`. Off by default.
+jwt = ["serde", "dep:ring", "dep:giong-tls"]
 # WebSocket routes: `giong_web::websocket`, giong-http's (RFC 6455, with
 # permessage-deflate). Off by default.
 websocket = ["giong-http/websocket"]
@@ -45,11 +48,19 @@ giong-flate = { path = "../giong-flate", version = "1.6.15" }
 libdeflater = { version = "1.26.1", default-features = false, optional = true }
 serde = { version = "1.0.200", optional = true }
 giong-json = { path = "../giong-json", version = "1.6.15", features = ["serde"], optional = true }
+# The `jwt` feature: ES384 tokens checked with giong-tls's own P-384, three
+# times as fast as ring's.
+giong-tls = { path = "../giong-tls", version = "1.6.15", optional = true }
+# The `jwt` feature: signature checks (Ed25519, P-256, RSA, HMAC). ring is
+# already in the tree for giong-tls.
+ring = { version = "0.17.14", default-features = false, features = ["alloc"], optional = true }
 tracing = { version = "0.1.40", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 giong-http = { path = "../giong-http", version = "1.6.15", features = ["client"] }
 miniz_oxide = "0.9"
+# Signs the tokens the `jwt` tests verify.
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.200", features = ["derive"] }
 # Reads the log lines, route tables and recordings in the tests.
 giong-json = { path = "../giong-json", version = "1.6.15", features = ["serde"] }
@@ -57,6 +68,10 @@ giong-json = { path = "../giong-json", version = "1.6.15", features = ["serde"] 
 [[test]]
 name = "websocket"
 required-features = ["websocket"]
+
+[[test]]
+name = "jwt"
+required-features = ["jwt"]
 
 [[test]]
 name = "serde"
