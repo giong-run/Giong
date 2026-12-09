@@ -89,7 +89,8 @@ fn mark() -> Mark {
 
 impl Mark {
     /// Asserts the thread held at most `bytes` more than at the mark, and
-    /// spent at most `optimised` (eight times that in a debug build).
+    /// spent at most `optimised` (eight times that in a debug build, and
+    /// three times again off Linux).
     fn within(&self, bytes: i64, optimised: Duration, what: &str) {
         let peak = PEAK.with(Cell::get) - self.live;
         let took = self.start.elapsed();
@@ -102,6 +103,17 @@ impl Mark {
             optimised * 8
         } else {
             optimised
+        };
+        // The bounds were measured on Linux runners. The macOS and Windows
+        // runners have fewer and slower cores for the same parallel tests
+        // (merge-queue runs, debug builds: 3.6 s against 1.6 s and 26 s
+        // against 16 s on macos-26 for giong-quic, 11.6 s against 8 s and
+        // 25 s against 24 s for giong-tls), while a cost that grows with
+        // the input goes far past any small factor.
+        let bound = if cfg!(target_os = "linux") {
+            bound
+        } else {
+            bound * 3
         };
         assert!(took <= bound, "{what}: took {took:?}, bound {bound:?}");
     }
