@@ -1270,7 +1270,9 @@ fn routes_answer_text_is_unchanged() {
                     .unwrap()
                     .to_owned();
                 assert!(at.starts_with(&format!("{}:", file!())), "{at}");
-                at
+                // As the answer's JSON text writes it: a Windows path's
+                // backslashes are escaped there.
+                at.replace('\\', "\\\\")
             };
             let (get_at, put_at) = (at(0), at(1));
             let expected = format!(
