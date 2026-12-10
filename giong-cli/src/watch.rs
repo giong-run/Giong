@@ -411,21 +411,31 @@ impl Watcher {
 
     /// Waits at most about `wait` for a change; when one comes, waits for
     /// the files to settle and says what changed since the last change.
+    #[cfg(test)]
     pub fn next(&mut self, wait: Duration) -> Option<Changes> {
-        #[cfg(target_os = "linux")]
-        if self.events.is_some() {
-            return self.next_event(wait);
-        }
-        self.next_poll(wait)
+        self.next_with(wait, &mut || {})
     }
 
-    fn next_poll(&mut self, wait: Duration) -> Option<Changes> {
+    /// [`Watcher::next`], calling `seen` as soon as a change is seen, before
+    /// waiting for the files to settle (which can take up to
+    /// [`MAX_SETTLE`] while a file is being written): a change seen always
+    /// comes back as [`Changes`].
+    pub fn next_with(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
+        #[cfg(target_os = "linux")]
+        if self.events.is_some() {
+            return self.next_event(wait, seen);
+        }
+        self.next_poll(wait, seen)
+    }
+
+    fn next_poll(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
         std::thread::sleep(wait);
         let now = Snapshot::take(&self.roots);
         let mut changed = now.changed_since(&self.seen);
         if changed.is_empty() {
             return None;
         }
+        seen();
         let seen_at = Instant::now();
         let deadline = seen_at + MAX_SETTLE;
         let mut settled = now;
@@ -628,7 +638,7 @@ impl Watcher {
         }
     }
 
-    fn next_event(&mut self, wait: Duration) -> Option<Changes> {
+    fn next_event(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
         let relevant = self.read_events(wait);
         let rescan = self
             .events
@@ -643,6 +653,7 @@ impl Watcher {
         if changed.is_empty() {
             return None;
         }
+        seen();
         // Until no event for a moment: a short one once every file written
         // was closed, a longer one while one may still be being written.
         let deadline = seen_at + MAX_SETTLE;
@@ -688,6 +699,61 @@ pub fn classify(changed: &[PathBuf]) -> Option<Change> {
         .iter()
         .all(|p| p.file_name().is_some_and(|n| n == ".env"));
     Some(if env_only { Change::Env } else { Change::Code })
+}
+
+/// Whether a changed file at `path`, under `root`, can matter to a running
+/// service only through its build: the code (`*.rs`), cargo's and the
+/// tools' settings, documentation (`*.md` at the top of the project or
+/// under `docs/`), and the tests, benchmarks,
+/// examples and CI files no service reads. When such a change builds a
+/// binary identical to the one that serves, `giong dev` keeps it serving.
+/// Anything else (`.env`, a template, a static file, a migration read at
+/// start-up) may be read by the service while it starts: it restarts.
+pub fn build_only(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = rel.components();
+    let first = parts.next().and_then(|c| c.as_os_str().to_str());
+    let nested = parts.next().is_some();
+    if nested
+        && first.is_some_and(|d| {
+            matches!(
+                d,
+                "tests" | "benches" | "examples" | ".github" | ".cargo" | ".claude" | ".cursor"
+            )
+        })
+    {
+        return true;
+    }
+    let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".rs") {
+        return true;
+    }
+    // Markdown at the top or under docs/ is documentation; elsewhere
+    // (content/, templates/, static/) a service may read it at start-up.
+    if name.ends_with(".md") {
+        return !nested || first == Some("docs");
+    }
+    matches!(
+        name,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+            | "rustfmt.toml"
+            | ".rustfmt.toml"
+            | "clippy.toml"
+            | ".clippy.toml"
+            | "deny.toml"
+            | ".dockerignore"
+            | ".gitignore"
+            | ".env.example"
+            | ".mcp.json"
+    ) || name.starts_with("Dockerfile")
+        || name.starts_with("LICENSE")
 }
 
 #[cfg(test)]
@@ -890,6 +956,112 @@ mod tests {
             assert_eq!(next_change(&mut w).files, [d.join("src/a.rs")]);
             fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    /// A change is told the moment it is seen, before the watcher waits
+    /// for the files to settle: `giong dev status` says `building` from
+    /// then on, not after a file still being written settles.
+    #[test]
+    fn a_change_is_told_before_the_files_settle() {
+        for events in [true, false] {
+            let d = std::env::temp_dir()
+                .join(format!("giong-cli-seen-{}-{events}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(d.join("src")).unwrap();
+            fs::write(d.join("src/main.rs"), "fn main() {}").unwrap();
+            let mut w = if events {
+                Watcher::new(vec![d.clone()])
+            } else {
+                Watcher::polling(vec![d.clone()])
+            };
+            // A file written for 1 s, held open: the watcher waits for it.
+            let path = d.join("notes.md");
+            let writer = std::thread::spawn(move || {
+                use std::io::Write;
+                let mut f = fs::File::create(&path).unwrap();
+                for _ in 0..20 {
+                    f.write_all(b"line\n").unwrap();
+                    f.flush().unwrap();
+                    // NTFS shows a file's new size and time to a stat only
+                    // once its handle closes: there it is written in steps
+                    // that each close.
+                    #[cfg(windows)]
+                    {
+                        drop(f);
+                        f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let start = Instant::now();
+            let mut told = None;
+            let changes = loop {
+                if let Some(c) = w.next_with(POLL, &mut || {
+                    told.get_or_insert_with(Instant::now);
+                }) {
+                    break c;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "no change seen");
+            };
+            let returned = Instant::now();
+            writer.join().unwrap();
+            assert_eq!(changes.files, [d.join("notes.md")]);
+            let told = told.expect("the change was not told before it settled");
+            // Told within a poll of the first write, not once the 1 s of
+            // writing settles. (How long before the end it was told
+            // depends on the writer thread's sleeps, which a loaded
+            // runner stretches past the settle time.)
+            assert!(
+                told.duration_since(start) < Duration::from_millis(600),
+                "told {:?} after the writing began, {:?} before the end ({})",
+                told.duration_since(start),
+                returned.duration_since(told),
+                w.mode()
+            );
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn only_files_no_service_reads_are_build_only() {
+        let root = Path::new("/p");
+        for rel in [
+            "README.md",
+            "docs/notes.md",
+            "docs/guide/setup.md",
+            "examples/basic/README.md",
+            "src/main.rs",
+            "src/api/users.rs",
+            "build.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "tests/service.rs",
+            "tests/recorded/users.json",
+            "benches/b.rs",
+            ".github/workflows/ci.yml",
+            "Dockerfile",
+            ".gitignore",
+            ".env.example",
+            "LICENSE-MIT",
+        ] {
+            assert!(build_only(root, &root.join(rel)), "{rel}");
+        }
+        for rel in [
+            ".env",
+            "static/index.html",
+            "migrations/0002_add_age.sql",
+            "config.toml",
+            "templates/page.html",
+            "proto/service.proto",
+            "tests",
+            "content/post.md",
+            "templates/prompt.md",
+            "static/about.md",
+        ] {
+            assert!(!build_only(root, &root.join(rel)), "{rel}");
+        }
+        // Outside the project: nothing is assumed.
+        assert!(!build_only(root, Path::new("/elsewhere/README.md")));
     }
 
     #[test]

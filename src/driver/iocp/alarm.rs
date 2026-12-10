@@ -309,16 +309,20 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(40));
         alarm.rang();
         // An earlier deadline arms again, and so does the old one once
-        // its packet has come.
-        assert_eq!(alarm.set(port, Duration::from_millis(30)), Set::Armed);
+        // its packet has come. The two deadlines lie far apart, so that a
+        // runner that stalls the test thread for tens of milliseconds (seen
+        // on CI's Windows virtual machines: a 10 ms alarm taken after 51 ms)
+        // still tells the earlier alarm from the replaced one.
+        assert_eq!(alarm.set(port, Duration::from_millis(300)), Set::Armed);
         assert_eq!(alarm.set(port, Duration::from_millis(10)), Set::Armed);
         assert_eq!(alarm.arms.get(), 3);
         let start = Instant::now();
         assert_eq!(next_key(port, 1_000), Some(KEY));
         let took = start.elapsed();
-        assert!(took < Duration::from_millis(25), "rang after {took:?}");
-        // The replaced alarm's packet never comes.
-        assert_eq!(next_key(port, 100), None);
+        assert!(took < Duration::from_millis(200), "rang after {took:?}");
+        // The replaced alarm's packet never comes, not even past its own
+        // deadline.
+        assert_eq!(next_key(port, 400), None);
         // SAFETY: our port, closed once.
         unsafe { CloseHandle(port) };
     }

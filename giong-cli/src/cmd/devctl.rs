@@ -7,7 +7,8 @@
 //! file, `.giong/stop`, which it looks for on each poll; it then stops its
 //! service gracefully and removes its state. Only a runner that does not
 //! react gets a signal. `stop` then stops what giong started for the project
-//! besides (`.giong/processes.json`: a database container, its data kept).
+//! besides (`.giong/processes.json`: a database container, its data kept),
+//! which the next `giong dev` starts again.
 //!
 //! `--all` reads `~/.giong/run/<pid>.json` (or `$GIONG_HOME/run`): each runner
 //! writes its file when it starts and removes it when it stops; a file whose
@@ -300,19 +301,26 @@ fn status_lines(p: &Value) -> Vec<String> {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        let at = if urls.is_empty() {
-            "at the address the service chose (see giong dev logs)".to_string()
+        // Without an address giong dev knows (a worker that serves nothing,
+        // or a service that chooses its own), it runs rather than serves.
+        let serves = if urls.is_empty() {
+            "runs".to_string()
         } else {
-            format!("on {}", urls.join(", "))
+            format!("serves on {}", urls.join(", "))
         };
         let how = match p["state"].as_str() {
-            Some("serving") => format!("serves {at}"),
+            Some("serving") if urls.is_empty() => {
+                "runs the service (no address known to giong dev: giong dev logs shows its \
+                 output)"
+                    .to_string()
+            }
+            Some("serving") => serves,
             Some("building") if p["service_pid"].is_u64() => {
-                format!("is building; the previous build serves {at}")
+                format!("is building; the previous build {serves}")
             }
             Some("building") => "is building".to_string(),
             Some("starting") if p["service_pid"].is_u64() => {
-                format!("is starting the new build; the previous build serves {at}")
+                format!("is starting the new build; the previous build {serves}")
             }
             Some("starting") => "is starting the service".to_string(),
             _ => match p["failure"]["stage"].as_str() {
@@ -405,8 +413,8 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
     let root = root_here()?;
     let path = state::dir(&root).join("dev.log");
     let mut report = Report::new("dev");
-    let text = match state::read(&path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let text = match log_text(&path, n) {
+        Ok(text) => text,
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(Failure::new(
                 Code::USAGE,
@@ -426,12 +434,46 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
     };
     let all: Vec<&str> = text.lines().collect();
     let tail = &all[all.len().saturating_sub(n)..];
-    for l in tail {
-        report.line(*l);
+    // For people, backtraces keep the project's own frames (the panic's
+    // message would otherwise scroll away under a hundred frames of the
+    // standard library); the JSON has every line as it is.
+    let owned: Vec<String> = all.iter().map(|l| l.to_string()).collect();
+    let shown = super::dev::trim_backtraces(&owned, Some(&root));
+    for l in &shown[shown.len().saturating_sub(n)..] {
+        report.line(l.clone());
     }
     report.data("log", json!(path.display().to_string()));
     report.data("lines", json!(tail));
+    // A build that failed wrote nothing to the service's output: its
+    // errors come as the finding giong dev status gives.
+    let (p, _) = project_status(&root);
+    if p["state"] == "failed" && p["failure"]["stage"] == "build" {
+        if let Some(f) = finding_from_json(&p["failure"]) {
+            report.push(f);
+        }
+    }
     Ok(report)
+}
+
+/// The text of the log at `path`, with the end of its older part
+/// (`dev.log.1`, [`super::dev::rotated`]) before it when it has fewer than
+/// `n` lines.
+fn log_text(path: &Path, n: usize) -> std::io::Result<String> {
+    let text = String::from_utf8_lossy(&state::read(path)?).into_owned();
+    if text.lines().count() >= n {
+        return Ok(text);
+    }
+    match state::read(&super::dev::rotated(path)) {
+        Ok(older) => {
+            let mut all = String::from_utf8_lossy(&older).into_owned();
+            if !all.is_empty() && !all.ends_with('\n') {
+                all.push('\n');
+            }
+            all.push_str(&text);
+            Ok(all)
+        }
+        Err(_) => Ok(text),
+    }
 }
 
 /// `giong dev stop [--all]`.
@@ -503,6 +545,7 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
         // from a dead runner's file is signalled.
         let _ = fs::remove_file(state_dir.join("dev.json"));
     }
+    let already = procs::stopped_by_dev(root);
     for e in procs::list(root) {
         if e.kind != "db" {
             continue;
@@ -511,16 +554,21 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
             report.push(unsafe_entry(&e));
             continue;
         }
+        // Stopped by an earlier giong dev stop, and not started since.
+        if already.contains(&e.name) && container_running(&e.engine, &e.name) != Some(true) {
+            continue;
+        }
         let out = Process::new(&e.engine)
             .args(["stop", &e.name])
             .stdin(Stdio::null())
             .output();
         match out {
             Ok(o) if o.status.success() || container_running(&e.engine, &e.name) == Some(false) => {
-                let _ = procs::remove(root, &e.kind, &e.name);
+                // Kept in the list: the next giong dev starts it again.
+                let _ = procs::mark_stopped(root, &e.name, true);
                 report.line(format!(
-                    "Stopped the database container {} (its data is kept; giong db up starts it \
-                     again)",
+                    "Stopped the database container {} (its data is kept; the next giong dev, \
+                     or giong db up, starts it again)",
                     e.name
                 ));
                 stopped.push(json!({"kind": "db", "name": e.name, "engine": e.engine,
@@ -1062,6 +1110,53 @@ mod tests {
             runner_argv(&v("dev --json --background -- --background x")),
             v("dev --json -- --background x")
         );
+    }
+
+    #[test]
+    fn a_service_without_an_address_is_said_to_run_not_to_serve() {
+        let p = |state: &str, urls: Value, service: Value| {
+            json!({"root": "/p", "running": true, "pid": 7, "service_pid": service,
+                   "state": state, "urls": urls, "restarts": 0, "background": true,
+                   "failure": null, "processes": []})
+        };
+        let first = |v: Value| status_lines(&v)[0].clone();
+        let line = first(p("serving", json!([]), json!(8)));
+        assert!(
+            line.starts_with("giong dev runs the service (no address known"),
+            "{line}"
+        );
+        assert!(!line.contains("serves"), "{line}");
+        let line = first(p("building", json!([]), json!(8)));
+        assert!(line.contains("the previous build runs"), "{line}");
+        let line = first(p("starting", json!([]), json!(8)));
+        assert!(line.contains("the previous build runs"), "{line}");
+        let line = first(p("serving", json!(["http://127.0.0.1:8080"]), json!(8)));
+        assert!(
+            line.starts_with("giong dev serves on http://127.0.0.1:8080"),
+            "{line}"
+        );
+        let line = first(p("building", json!(["http://127.0.0.1:8080"]), json!(8)));
+        assert!(
+            line.contains("the previous build serves on http://127.0.0.1:8080"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn logs_reach_into_the_older_part_of_the_log() {
+        let dir = std::env::temp_dir().join(format!("giong-devctl-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("dev.log");
+        fs::write(&log, "c\nd\n").unwrap();
+        assert_eq!(log_text(&log, 2).unwrap(), "c\nd\n");
+        assert_eq!(log_text(&log, 50).unwrap(), "c\nd\n");
+        fs::write(dir.join("dev.log.1"), "a\nb").unwrap();
+        assert_eq!(log_text(&log, 2).unwrap(), "c\nd\n");
+        assert_eq!(log_text(&log, 3).unwrap(), "a\nb\nc\nd\n");
+        fs::remove_file(&log).unwrap();
+        assert!(log_text(&log, 3).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
