@@ -406,8 +406,8 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
     let root = root_here()?;
     let path = state::dir(&root).join("dev.log");
     let mut report = Report::new("dev");
-    let text = match state::read(&path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let text = match log_text(&path, n) {
+        Ok(text) => text,
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(Failure::new(
                 Code::USAGE,
@@ -446,6 +446,27 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
         }
     }
     Ok(report)
+}
+
+/// The text of the log at `path`, with the end of its older part
+/// (`dev.log.1`, [`super::dev::rotated`]) before it when it has fewer than
+/// `n` lines.
+fn log_text(path: &Path, n: usize) -> std::io::Result<String> {
+    let text = String::from_utf8_lossy(&state::read(path)?).into_owned();
+    if text.lines().count() >= n {
+        return Ok(text);
+    }
+    match state::read(&super::dev::rotated(path)) {
+        Ok(older) => {
+            let mut all = String::from_utf8_lossy(&older).into_owned();
+            if !all.is_empty() && !all.ends_with('\n') {
+                all.push('\n');
+            }
+            all.push_str(&text);
+            Ok(all)
+        }
+        Err(_) => Ok(text),
+    }
 }
 
 /// `giong dev stop [--all]`.
@@ -1082,6 +1103,23 @@ mod tests {
             runner_argv(&v("dev --json --background -- --background x")),
             v("dev --json -- --background x")
         );
+    }
+
+    #[test]
+    fn logs_reach_into_the_older_part_of_the_log() {
+        let dir = std::env::temp_dir().join(format!("giong-devctl-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("dev.log");
+        fs::write(&log, "c\nd\n").unwrap();
+        assert_eq!(log_text(&log, 2).unwrap(), "c\nd\n");
+        assert_eq!(log_text(&log, 50).unwrap(), "c\nd\n");
+        fs::write(dir.join("dev.log.1"), "a\nb").unwrap();
+        assert_eq!(log_text(&log, 2).unwrap(), "c\nd\n");
+        assert_eq!(log_text(&log, 3).unwrap(), "a\nb\nc\nd\n");
+        fs::remove_file(&log).unwrap();
+        assert!(log_text(&log, 3).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

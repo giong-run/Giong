@@ -24,3 +24,7 @@
   the project's own frames of a backtrace (`.giong/dev.log` and `logs --json` keep every
   line), so the message no longer scrolls away under a hundred frames. `giong dev logs`
   also gives the compiler's errors when the last build failed, as `giong dev status` does.
+- **giong-cli**: `.giong/dev.log` grew without bound while `giong dev` ran (60 MB after a
+  5 s `giong bench` against it), and everything that reads it slowed down with it. Past
+  16 MB its older part now moves to `.giong/dev.log.1`, replacing the one before, and
+  `giong dev logs` reads into it when the new file has fewer lines than asked for.

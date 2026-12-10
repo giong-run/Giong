@@ -304,7 +304,7 @@ struct Dev {
     listeners: Vec<std::os::fd::OwnedFd>,
     exe: Option<PathBuf>,
     log_path: PathBuf,
-    log: Arc<Mutex<File>>,
+    log: Arc<Mutex<DevLog>>,
     current: Option<Service>,
     retiring: Vec<Retiring>,
     /// Builds started after the first one that served.
@@ -330,6 +330,61 @@ struct Dev {
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
+}
+
+/// How large `.giong/dev.log` grows before its older part moves to
+/// `dev.log.1` (replacing the one before): a service under load writes
+/// tens of MB a minute, and `giong dev logs`, `giong record` and the
+/// dashboard read the file.
+const LOG_CAP: u64 = 16 << 20;
+
+/// `.giong/dev.log`: the services' output, its last [`LOG_CAP`] bytes and
+/// up to as many before them in `dev.log.1`.
+struct DevLog {
+    file: File,
+    path: PathBuf,
+    written: u64,
+    cap: u64,
+}
+
+impl DevLog {
+    /// A new log for this session (the last session's is removed).
+    fn create(path: &Path, cap: u64) -> std::io::Result<DevLog> {
+        let _ = fs::remove_file(rotated(path));
+        Ok(DevLog {
+            file: state::create(path)?,
+            path: path.to_path_buf(),
+            written: 0,
+            cap,
+        })
+    }
+
+    fn write_line(&mut self, line: &[u8]) {
+        if self.written >= self.cap {
+            // Moved aside whole, then a new file: a reader that holds the
+            // old one reads it to its end. Where the move fails, the file
+            // starts again empty.
+            let _ = fs::rename(&self.path, rotated(&self.path));
+            match state::create(&self.path) {
+                Ok(f) => {
+                    self.file = f;
+                    self.written = 0;
+                }
+                // Not writable now: stop counting until it is.
+                Err(_) => self.written = 0,
+            }
+        }
+        if self.file.write_all(line).is_ok() {
+            self.written += line.len() as u64;
+        }
+    }
+}
+
+/// Where the older part of a log goes: `dev.log.1`.
+pub(crate) fn rotated(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".1");
+    path.with_file_name(name)
 }
 
 /// "shop", or "shop and 2 other projects".
@@ -475,7 +530,7 @@ impl Dev {
         }
         let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
         let log_path = state_dir.join("dev.log");
-        let log = state::create(&log_path).map_err(|e| {
+        let log = DevLog::create(&log_path, LOG_CAP).map_err(|e| {
             Failure::new(
                 Code::USAGE,
                 format!("{} cannot be written: {e}", log_path.display()),
@@ -1489,7 +1544,7 @@ impl Dev {
                         line.push(b'\n');
                     }
                     if let Ok(mut f) = log.lock() {
-                        let _ = f.write_all(&line);
+                        f.write_line(&line);
                     }
                     if echo {
                         let _ = if is_err {
@@ -3094,6 +3149,37 @@ mod tests {
         // Lines that only look like a backtrace's are kept.
         let plain = lines("stack backtrace:\nnot a frame\n12: also kept");
         assert_eq!(trim_backtraces(&plain, None), plain);
+    }
+
+    #[test]
+    fn the_log_keeps_its_last_part_within_the_cap() {
+        let dir = std::env::temp_dir().join(format!("giong-dev-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dev.log");
+        let mut log = DevLog::create(&path, 100).unwrap();
+        for n in 0..30 {
+            log.write_line(format!("line {n:02}\n").as_bytes());
+        }
+        // 8 bytes a line: a file is at most 100 bytes past one line, the
+        // older part in dev.log.1 and nothing older than that.
+        let now = fs::read_to_string(&path).unwrap();
+        let before = fs::read_to_string(dir.join("dev.log.1")).unwrap();
+        assert!(
+            now.len() <= 108 && before.len() <= 108,
+            "{now:?} {before:?}"
+        );
+        assert!(now.ends_with("line 29\n"), "{now:?}");
+        let both = format!("{before}{now}");
+        let numbers: Vec<u32> = both.lines().map(|l| l[5..].parse().unwrap()).collect();
+        assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1), "{both}");
+        assert!(numbers[0] > 0, "{both}");
+        // A new session starts both afresh.
+        let mut log = DevLog::create(&path, 100).unwrap();
+        log.write_line(b"new\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(!dir.join("dev.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
