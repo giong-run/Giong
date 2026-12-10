@@ -581,6 +581,20 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     assert_eq!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
     assert_eq!(v["data"]["restarts"], 0, "{v:#}");
     assert!(answers(port));
+    // Whoever follows the events after a save gets `ready` either way: the
+    // first start's and this build's, kept.
+    wait_for("the kept build's ready", Duration::from_secs(10), || {
+        events(&dir, "ready") == 2
+    });
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    let ready: Vec<giong_json::Value> = log
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == "ready")
+        .collect();
+    assert_eq!(ready[0]["kept"], false, "{log}");
+    assert_eq!(ready[1]["kept"], true, "{log}");
+    assert_eq!(ready[1]["pid"].as_u64(), Some(first), "{log}");
 
     // A file outside the code that the service could read when it starts.
     dir.write("static/page.html", "<p>hello</p>\n");

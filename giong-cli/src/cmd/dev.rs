@@ -866,9 +866,39 @@ impl Dev {
                 ),
                 json!({"pid": pid}),
             );
+            // The files as they are now serve: whoever follows the events
+            // after a save gets `ready`, whether or not it restarted.
+            self.say_ready(changed_at, pid, true);
             return;
         }
         self.restart(changed_at);
+    }
+
+    /// The `ready` event: the build of the files as they are now serves,
+    /// a new one (`kept` false) or the one that served, kept because the
+    /// new build came out the same.
+    fn say_ready(&self, changed_at: Instant, pid: u32, kept: bool) {
+        let took = changed_at.elapsed();
+        let addrs: Vec<String> = self.listen.iter().map(|a| a.to_string()).collect();
+        self.say(
+            "ready",
+            format!(
+                "ready in {:.1} s{}{}",
+                took.as_secs_f64(),
+                if addrs.is_empty() {
+                    String::new()
+                } else {
+                    format!(", on http://{}", addrs.join(", http://"))
+                },
+                if kept {
+                    " (the build that served is kept)"
+                } else {
+                    ""
+                }
+            ),
+            json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs,
+                   "restarts": self.restarts, "kept": kept}),
+        );
     }
 
     /// The pid of the build that serves, when `changed` holds only files a
@@ -1098,21 +1128,7 @@ impl Dev {
                 self.served = true;
                 self.failure = None;
                 self.write_state();
-                let took = changed_at.elapsed();
-                let addrs: Vec<String> = self.listen.iter().map(|a| a.to_string()).collect();
-                self.say(
-                    "ready",
-                    format!(
-                        "ready in {:.1} s{}",
-                        took.as_secs_f64(),
-                        if addrs.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", on http://{}", addrs.join(", http://"))
-                        }
-                    ),
-                    json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs, "restarts": self.restarts}),
-                );
+                self.say_ready(changed_at, pid, false);
                 // After "ready", so clients do not wait for it; before any
                 // next build, which runs on this thread.
                 if let Some(s) = self.current.as_mut() {
