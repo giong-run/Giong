@@ -89,6 +89,7 @@ fn init_then_check_then_fill_in() {
     let (code, v) = p.giong(&["env", "init"], &[]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["data"]["written"], true);
+    assert!(v["data"].get("reason").is_none(), "{v}");
     let gitignore = std::fs::read_to_string(p.dir.join(".gitignore")).unwrap();
     assert!(gitignore.lines().any(|l| l == ".env"), "{gitignore}");
     #[cfg(unix)]
@@ -100,10 +101,12 @@ fn init_then_check_then_fill_in() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    // A second init keeps what is there.
+    // A second init keeps what is there, and says why it wrote nothing.
     p.write(".env", "PORT=9000\n");
-    let (_, v) = p.giong(&["env", "init"], &[]);
+    let (code, v) = p.giong(&["env", "init"], &[]);
+    assert_eq!(code, 0, "{v}");
     assert_eq!(v["data"]["written"], false);
+    assert_eq!(v["data"]["reason"], "exists", "{v}");
     assert_eq!(
         std::fs::read_to_string(p.dir.join(".env")).unwrap(),
         "PORT=9000\n"
