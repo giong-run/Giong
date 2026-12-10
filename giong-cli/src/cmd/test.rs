@@ -188,6 +188,25 @@ pub fn parse_output(out: &str) -> RunResult {
             None => r.failures.push((name, short)),
         }
     }
+    // With --nocapture there are no sections: the panic is printed where it
+    // happened, on the test's own thread.
+    for (name, text) in r.failures.iter_mut().filter(|(_, t)| t.is_empty()) {
+        let start = format!("thread '{name}'");
+        let mut lines = out
+            .lines()
+            .skip_while(|l| !(l.starts_with(&start) && l.contains(" panicked at ")));
+        if let Some(first) = lines.next() {
+            let mut found = vec![first];
+            found.extend(lines.take_while(|l| {
+                !l.trim().is_empty()
+                    && !l.starts_with("stack backtrace:")
+                    && !l.starts_with("note: ")
+                    && !l.starts_with("test ")
+                    && !l.starts_with("thread '")
+            }));
+            *text = found.join("\n");
+        }
+    }
     r
 }
 
@@ -297,14 +316,91 @@ fn stop_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Runs the suite once; streams its output to stderr when `echo`.
+/// What a run streams to stderr while it runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Echo {
+    Nothing,
+    All,
+    /// The lines [`echo_again`] keeps.
+    Progress,
+}
+
+/// Whether a line of a second run is shown as it comes: libtest's and
+/// nextest's progress and results, not a failure's output and backtrace,
+/// which the first run showed and the findings carry.
+fn echo_again(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("running ")
+        || t.starts_with("Running ")
+        || t.starts_with("Doc-tests ")
+        || (t.starts_with("test ") && !line.starts_with(' '))
+        || ["PASS [", "FAIL [", "SIGSEGV [", "TIMEOUT [", "Summary ["]
+            .iter()
+            .any(|p| t.starts_with(p))
+}
+
+/// A failing test as a finding: where it panicked, what it printed, and how
+/// to run it again through giong (with `.env`, as this run had).
+/// `only_here`: it passed on the other driver.
+fn failure_finding(name: &str, text: &str, driver: &str, only_here: bool) -> Finding {
+    let mut f = Finding::new(
+        Code::TEST_FAILED,
+        Severity::Error,
+        format!("{name} failed on the {driver} driver"),
+    )
+    .detail(if text.is_empty() {
+        "it printed nothing".to_string()
+    } else {
+        text.to_string()
+    })
+    .fix(if only_here {
+        format!(
+            "it passes on the other driver: run GIONG_DRIVER={driver} giong test --quick -- \
+             {name} -- --nocapture; a test that takes one recv() for one message is a common \
+             cause (TCP keeps no message boundaries)"
+        )
+    } else {
+        format!(
+            "giong test --quick -- {name} -- --nocapture runs it alone and shows all it printed"
+        )
+    });
+    if let Some((file, line, column)) = panic_place(text) {
+        f = f.at(file, line, column);
+    }
+    f
+}
+
+/// The place of the first panic in a test's output: `panicked at
+/// tests/service.rs:81:9:` (Rust 1.73 on) or `panicked at 'msg',
+/// src/lib.rs:3:5` (before). Only a relative path, a file of the project.
+fn panic_place(text: &str) -> Option<(String, u32, u32)> {
+    let line = text.lines().find(|l| l.contains(" panicked at "))?;
+    let rest = line.split_once(" panicked at ")?.1.trim_end_matches(':');
+    // The older form puts the message first, quoted: the place is last.
+    let at = if rest.starts_with('\'') {
+        rest.rsplit_once(", ")?.1
+    } else {
+        rest
+    };
+    let mut parts = at.rsplitn(3, ':');
+    let column = parts.next()?.parse().ok()?;
+    let line = parts.next()?.parse().ok()?;
+    let file = parts.next()?;
+    let relative = !file.is_empty()
+        && !Path::new(file).has_root()
+        && !file.contains(':')
+        && !file.starts_with("..");
+    relative.then(|| (file.replace('\\', "/"), line, column))
+}
+
+/// Runs the suite once, streaming what `echo` says to stderr.
 fn run_once(
     root: &Path,
     driver: Option<&str>,
     nextest: bool,
     extra: &[String],
     env: &[(String, String)],
-    echo: bool,
+    echo: Echo,
     timeout: Option<Duration>,
 ) -> Result<(RunResult, String, f64), Failure> {
     let mut cmd = cargo();
@@ -370,7 +466,7 @@ fn run_once(
         }
         match rx.recv_timeout(wait) {
             Ok(line) => {
-                if echo {
+                if echo == Echo::All || (echo == Echo::Progress && echo_again(&line)) {
                     let _ = writeln!(stderr.lock(), "{line}");
                 }
                 all.push_str(&line);
@@ -500,13 +596,20 @@ fn run(args: &Args) -> Result<Report, Failure> {
         if echo {
             eprintln!("giong test: running on {label} driver");
         }
+        // The first run shows all cargo prints; a later one its progress
+        // and results only: its failures come as findings.
+        let shown = match (echo, index) {
+            (false, _) => Echo::Nothing,
+            (true, 0) => Echo::All,
+            (true, _) => Echo::Progress,
+        };
         let (result, _, secs) = run_once(
             &project.root,
             driver,
             nextest,
             &args.rest,
             &env,
-            echo,
+            shown,
             timeout,
         )?;
         if let Some(limit) = result.timed_out {
@@ -540,27 +643,8 @@ fn run(args: &Args) -> Result<Report, Failure> {
             );
         }
         for (name, text) in &result.failures {
-            r.push(
-                Finding::new(
-                    Code::TEST_FAILED,
-                    Severity::Error,
-                    format!("{name} failed on the {label} driver"),
-                )
-                .detail(if text.is_empty() {
-                    "it printed nothing".to_string()
-                } else {
-                    text.clone()
-                })
-                .fix(if index > 0 && !failed_first.contains(name) {
-                    format!(
-                        "it passes on the other driver: run GIONG_DRIVER=epoll cargo test {name}; \
-                         a test that takes one recv() for one message is a common cause (TCP keeps \
-                         no message boundaries)"
-                    )
-                } else {
-                    format!("run cargo test {name} -- --nocapture to see all it printed")
-                }),
-            );
+            let only_here = index > 0 && !failed_first.contains(name);
+            r.push(failure_finding(name, text, &label, only_here));
         }
         runs.push(json!({
             "driver": label,
@@ -666,6 +750,94 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!((r.passed, r.failed), (0, 0));
     }
 
+    /// A failing test's finding points at the line that panicked, and its
+    /// fix runs the test again through giong (with .env), not bare cargo.
+    #[test]
+    fn a_failure_points_at_its_line_and_reruns_through_giong() {
+        let text = "thread 'health_and_ready' panicked at tests/service.rs:81:9:\n\
+                    assertion `left == right` failed\n  left: 500\n right: 200";
+        let f = failure_finding("health_and_ready", text, "default", false);
+        assert_eq!(f.code, Code::TEST_FAILED);
+        let place = f.place.as_ref().expect("a place");
+        assert_eq!(
+            (place.file.as_str(), place.line, place.column),
+            ("tests/service.rs", 81, 9)
+        );
+        assert!(
+            f.fix
+                .contains("giong test --quick -- health_and_ready -- --nocapture"),
+            "{}",
+            f.fix
+        );
+        assert!(!f.fix.contains("run cargo test"), "{}", f.fix);
+        // Failing on epoll alone: run it again on epoll, through giong.
+        let f = failure_finding("health_and_ready", text, "epoll", true);
+        assert!(
+            f.fix
+                .contains("GIONG_DRIVER=epoll giong test --quick -- health_and_ready"),
+            "{}",
+            f.fix
+        );
+        // Older Rust: "panicked at 'msg', src/lib.rs:3:5"; no place: none.
+        let old = "thread 'a' panicked at 'boom', src/lib.rs:3:5\n";
+        let place = failure_finding("a", old, "default", false).place.unwrap();
+        assert_eq!(
+            (place.file.as_str(), place.line, place.column),
+            ("src/lib.rs", 3, 5)
+        );
+        assert!(failure_finding("a", "", "default", false).place.is_none());
+        // A panic inside a dependency (an absolute path) is not a place in
+        // the project.
+        let dep = "thread 'a' panicked at /home/u/.cargo/registry/src/x/lib.rs:9:1:\nboom";
+        assert!(failure_finding("a", dep, "default", false).place.is_none());
+    }
+
+    /// The second run (epoll) shows its progress and results, not its
+    /// failures' whole output again: the findings carry it.
+    #[test]
+    fn the_second_run_echoes_progress_only() {
+        for shown in [
+            "running 3 tests",
+            "test users::create ... FAILED",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored",
+            "     Running tests/service.rs (target/debug/deps/service-1)",
+            "        FAIL [   0.010s] api tests::b",
+        ] {
+            assert!(echo_again(shown), "{shown}");
+        }
+        for hidden in [
+            "---- users::create stdout ----",
+            "thread 'users::create' panicked at tests/x.rs:3:5:",
+            "   0: std::panicking::begin_panic",
+            "             at /rustc/abc/library/std/src/panicking.rs:1:1",
+            "failures:",
+            "    users::create",
+        ] {
+            assert!(!echo_again(hidden), "{hidden}");
+        }
+    }
+
+    /// With --nocapture the panic is printed where it happened, outside any
+    /// section: it is still the failure's text.
+    #[test]
+    fn a_panic_printed_without_capture_is_found() {
+        let out = "running 2 tests\ntest ok ... ok\n\
+                   thread 'health_and_ready' (7) panicked at tests/service.rs:6:5:\n\
+                   assertion `left == right` failed\n  left: 1\n right: 2\n\
+                   note: run with `RUST_BACKTRACE=1`\ntest health_and_ready ... FAILED\n\n\
+                   failures:\n\nfailures:\n    health_and_ready\n\n\
+                   test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let r = parse_output(out);
+        assert_eq!(r.failures.len(), 1);
+        let text = &r.failures[0].1;
+        assert!(
+            text.starts_with("thread 'health_and_ready' (7) panicked at tests/service.rs:6:5:"),
+            "{text}"
+        );
+        assert!(text.ends_with(" right: 2"), "{text}");
+        assert!(panic_place(text).is_some());
+    }
+
     #[test]
     fn nextest_output() {
         let out = "        PASS [   0.003s] api tests::a\n        FAIL [   0.010s] api tests::b\n     Summary [   0.2s] 3 tests run: 1 passed, 1 failed, 1 skipped\n";
@@ -706,14 +878,15 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         .unwrap();
         std::fs::write(dir.join(".env"), "FROM_DOTENV=yes\n").unwrap();
         let (env, _) = env_from_dotenv(&dir);
-        let (first, _, _) = run_once(&dir, None, false, &[], &env, false, None).unwrap();
+        let (first, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
         assert_eq!((first.passed, first.failed), (3, 0), "{first:?}");
-        let (second, _, _) = run_once(&dir, Some("epoll"), false, &[], &env, false, None).unwrap();
+        let (second, _, _) =
+            run_once(&dir, Some("epoll"), false, &[], &env, Echo::Nothing, None).unwrap();
         assert_eq!((second.passed, second.failed), (2, 1));
         assert_eq!(second.failures[0].0, "not_on_epoll");
         assert!(second.failures[0].1.contains("epoll!"));
         std::fs::write(dir.join("src/lib.rs"), "fn broken( {}\n").unwrap();
-        let (broken, _, _) = run_once(&dir, None, false, &[], &env, false, None).unwrap();
+        let (broken, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
         assert!(broken.build_error.is_some(), "{broken:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -762,7 +935,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             false,
             &[],
             &[],
-            false,
+            Echo::Nothing,
             Some(Duration::from_secs(60)),
         )
         .unwrap();
@@ -839,7 +1012,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             false,
             &[],
             &[],
-            false,
+            Echo::Nothing,
             Some(Duration::from_secs(3)),
         )
         .unwrap();

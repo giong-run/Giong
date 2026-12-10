@@ -5498,7 +5498,7 @@ A test failed. `giong test` runs the suite on the default driver (io_uring on Li
 
 ## How to fix it
 
-- Run that one test with its output: `cargo test <name> -- --nocapture` (add `GIONG_DRIVER=epoll` in front when it failed only on epoll).
+- Run that one test with its output, with `.env` as `giong test` gives it: `giong test --quick -- <name> -- --nocapture` (add `GIONG_DRIVER=epoll` in front when it failed only on epoll). The finding's `file` and `line` are where it panicked.
 - A test that fails only on one driver often reads one message with one `recv()`. TCP keeps no message boundaries: read until the whole message is in (`read_exact`, or a framed reader).
 - A test that needs a database reads `DATABASE_URL` or `REDIS_URL`. `giong test` loads them from `.env`; `giong db up` writes them there.
 
