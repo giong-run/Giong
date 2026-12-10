@@ -68,12 +68,15 @@ pub const COMMAND: Command = Command {
             [--workers N] [--prod-like] [--once] [--grace S] [--ready-timeout S] \
             [--ui] [--ui-port N] [-- service arguments]\n\
             giong dev status [--all]\n\
+            giong dev wait [--timeout S]\n\
             giong dev logs [--lines N]\n\
             giong dev stop [--all]\n\n\
             One giong dev per project serves it on localhost and rebuilds on every save; there \
             is no other way to run the service while developing (not cargo run, cargo build --release \
             or a container). --background starts it detached from the terminal and returns once \
             it serves, with its address; status says what runs (with --all: on this machine), \
+            wait returns once the build of the files as they are now serves or has failed \
+            (after an edit: giong dev wait --json, then send requests), \
             logs prints the service's last lines, and stop stops it and what giong started for \
             the project (a database container, its data kept).\n\n\
             Builds the service and runs it; on every save it builds again and swaps the new build \
@@ -109,6 +112,12 @@ pub const COMMAND: Command = Command {
             name: "lines",
             kind: Kind::Value,
             help: "with logs: how many of the last lines to print (default 50)",
+        },
+        Flag {
+            name: "timeout",
+            kind: Kind::Value,
+            help: "with wait: the most seconds to wait for the build to serve or fail (default \
+                   120)",
         },
         Flag {
             name: "release",
@@ -172,6 +181,9 @@ pub const COMMAND: Command = Command {
 /// taking new connections at the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
+/// The file in `.giong/` by which `giong dev wait` asks the runner to look
+/// at the files now ([`Dev::wait_asked`]).
+pub(crate) const WAIT_FILE: &str = "wait";
 /// The last lines of a service's output kept for a report, once its
 /// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
@@ -182,22 +194,23 @@ const TAIL_RAW: usize = 400;
 fn run(args: &Args) -> Result<Report, Failure> {
     match args.words.first().map(String::as_str) {
         Some("status") => return devctl::status(args),
+        Some("wait") => return devctl::wait(args),
         Some("logs") => return devctl::logs(args),
         Some("stop") => return devctl::stop(args),
         Some(word) => {
             return Err(Failure::new(
                 Code::USAGE,
                 format!("giong dev has no word {word:?}"),
-                "the words are status, logs and stop; arguments for the service go after --",
+                "the words are status, wait, logs and stop; arguments for the service go after --",
             ))
         }
         None => {}
     }
-    if args.has("all") || args.value("lines").is_some() {
+    if args.has("all") || args.value("lines").is_some() || args.value("timeout").is_some() {
         return Err(Failure::new(
             Code::USAGE,
-            "--all and --lines go with a word: giong dev status --all, giong dev stop --all, \
-             giong dev logs --lines N",
+            "--all, --lines and --timeout go with a word: giong dev status --all, giong dev stop \
+             --all, giong dev logs --lines N, giong dev wait --timeout S",
             "add the word",
         ));
     }
@@ -321,6 +334,10 @@ struct Dev {
     failure: Option<Failed>,
     /// A build is being started (until it serves or fails).
     starting: bool,
+    /// When the last look at the files that `giong dev wait` asked for
+    /// began (Unix ms), written once what it found was built and served or
+    /// failed: a waiter that asked before then has its answer.
+    synced_at: Option<u64>,
     report: Report,
     /// `--background` started this runner (its events go to
     /// `.giong/runner.log`, and it has a process group of its own).
@@ -570,6 +587,7 @@ impl Dev {
             build: BuildState::default(),
             failure: None,
             starting: false,
+            synced_at: None,
             report: Report::new("dev"),
             background: std::env::var_os(devctl::BACKGROUND_VAR).is_some_and(|v| v == "1"),
             store_pass: None,
@@ -687,11 +705,20 @@ impl Dev {
             json!({"watch": watcher.mode()}),
         );
         loop {
+            // `giong dev wait` asked: the files are looked at now, and once
+            // what changed is built and served (or failed), the time of the
+            // look goes to dev.json, so the waiter knows that every save
+            // made before it asked has had its build.
+            let asked = self.wait_asked();
             // From the moment a change is seen, the build that serves is
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
             let before = self.build.state;
-            let changes = watcher.next_with(POLL, &mut || self.change_seen());
+            let changes = if asked.is_some() {
+                watcher.look_now(&mut || self.change_seen())
+            } else {
+                watcher.next_with(POLL, &mut || self.change_seen())
+            };
             for note in watcher.take_notes() {
                 self.say("note", note, json!({}));
             }
@@ -700,51 +727,71 @@ impl Dev {
             }
             self.reap();
             self.check_current();
-            let Some(changes) = changes else {
-                continue;
-            };
-            let changed_at = changes.seen_at;
-            let changed = changes.files;
-            let shown: Vec<String> = changed
-                .iter()
-                .take(3)
-                .map(|p| {
-                    p.strip_prefix(&self.project.root)
-                        .unwrap_or(p)
-                        .display()
-                        .to_string()
-                })
-                .collect();
-            let more = changed.len().saturating_sub(3);
-            self.say(
-                "changed",
-                format!(
-                    "{}{} changed",
-                    shown.join(", "),
-                    if more > 0 {
-                        format!(" and {more} more")
-                    } else {
-                        String::new()
-                    }
-                ),
-                json!({"files": changed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
-            );
-            match watch::classify(&changed) {
-                // Without a binary of the code as it is (the last build
-                // failed), a change to .env builds: the binary before the
-                // failure is old code.
-                Some(Change::Env) if self.exe.is_some() => {
-                    // No build: the last one stands.
-                    self.build.state = before;
-                    self.restart(changed_at);
-                }
-                Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed),
-                None => {
-                    self.build.state = before;
-                    self.write_state();
-                }
+            if let Some(changes) = changes {
+                self.changed(changes, before);
+            }
+            if let Some(at) = asked {
+                self.synced_at = Some(at);
+                self.write_state();
             }
         }
+    }
+
+    /// Builds or restarts for what changed, as the change asks.
+    fn changed(&mut self, changes: watch::Changes, before: &'static str) {
+        let changed_at = changes.seen_at;
+        let changed = changes.files;
+        let shown: Vec<String> = changed
+            .iter()
+            .take(3)
+            .map(|p| {
+                p.strip_prefix(&self.project.root)
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        let more = changed.len().saturating_sub(3);
+        self.say(
+            "changed",
+            format!(
+                "{}{} changed",
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ),
+            json!({"files": changed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
+        );
+        match watch::classify(&changed) {
+            // Without a binary of the code as it is (the last build
+            // failed), a change to .env builds: the binary before the
+            // failure is old code.
+            Some(Change::Env) if self.exe.is_some() => {
+                // No build: the last one stands.
+                self.build.state = before;
+                self.restart(changed_at);
+            }
+            Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed),
+            None => {
+                self.build.state = before;
+                self.write_state();
+            }
+        }
+    }
+
+    /// `giong dev wait` asked (`.giong/wait`): the request is taken, and the
+    /// time it was taken at is given. Every save the waiter made before it
+    /// asked is on disk by then, so the look that follows sees it.
+    fn wait_asked(&self) -> Option<u64> {
+        let request = state::dir(&self.project.root).join(WAIT_FILE);
+        if !state::exists(&request) {
+            return None;
+        }
+        let _ = fs::remove_file(&request);
+        Some(unix_ms())
     }
 
     /// Starts again the database containers the last `giong dev stop`
@@ -1762,6 +1809,7 @@ impl Dev {
             "build": self.build_json(),
             "failure": self.failure.as_ref().map(Failed::to_json),
             "starting": self.starting,
+            "synced_at": self.synced_at,
         });
         let _ = state::replace(&dir.join("dev.json"), format!("{doc:#}\n").as_bytes());
     }

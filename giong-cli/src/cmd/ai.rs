@@ -190,8 +190,9 @@ fn dev_flow(offer: &Offer) -> &'static str {
      2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing\n   \
      a connection. A change that does not compile or does not start stops the service: no old\n   \
      build answers, a request is refused until the code works, and the next save serves again.\n\
-     3. Try it with `curl` on the printed address. Refused, or not what you expected: ask\n   \
-     `giong dev status --json`.\n\
+     3. After each edit, run `giong dev wait --json`: it returns once the build of the files as\n   \
+     they are now serves (exit 0), or with the error that stopped it (exit 1). Then try it\n   \
+     with `curl` on the printed address; not what you expected: ask `giong dev status --json`.\n\
      4. `giong dev status --json` says whether it is building, starting, serving or failed\n   \
      (`state`) and its `urls`; when it failed, `failure` says why: `code`, `title`, the\n   \
      compiler's errors or the service's last lines in `detail`, and `fix`.\n   \

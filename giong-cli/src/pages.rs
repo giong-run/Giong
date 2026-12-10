@@ -4691,6 +4691,22 @@ Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output
 
 [All error codes](README.md)
 "#),
+    (5029, r#"# GIONG-E5029: the build of the files did not serve or fail in time
+
+Raised by the `giong` command (giong-cli): `giong dev wait`. In JSON output: `"code": "GIONG-E5029"`.
+
+## What happened
+
+`giong dev wait` returns once the build of the files as they were when it was run serves, or has failed. Neither happened within `--timeout` (120 seconds by default): the build or the service's start took longer, or files kept changing (a formatter or a generator writing in a loop), so each save started a new build. The message says what `giong dev` was doing when the time ran out.
+
+## How to fix it
+
+- `giong dev status` says whether it is building, starting, serving or failed; `giong dev logs` shows what the service printed.
+- A first build, or one after a dependency changed, can take minutes: give a larger wait, `giong dev wait --timeout 600`.
+- Files that change by themselves: find what writes them (the `changed` events of `giong dev --json` name them) and stop it, or have git ignore its output.
+
+[All error codes](README.md)
+"#),
     (5030, r#"# GIONG-E5030: the project name is not valid
 
 Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code": "GIONG-E5030"`.
@@ -5106,14 +5122,17 @@ giong-mcp's `overview` listed a warning other than a stuck worker: workers that 
 "#),
     (5057, r#"# GIONG-E5057: no running service to ask
 
-Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `giong top` and `giong dashboard`. In JSON output: `"code": "GIONG-E5057"`.
+Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `giong top`, `giong dashboard` and `giong dev wait`. In JSON output: `"code": "GIONG-E5057"`.
 
 ## What happened
 
 The command reads a running service through its giong-mcp server, and found none to ask: no `--mcp` flag, no `GIONG_MCP` in the environment, and no `giong dev` serving the project in the current directory (`.giong/dev.json`).
 
+`giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting.
+
 ## How to fix it
 
+- For `giong dev wait`: start `giong dev --background` in the project, then wait.
 - Start the service with `giong dev` in the project and run the command from the same project.
 - Or run the service with `GIONG_MCP=127.0.0.1:7777` and `GIONG_MCP_TOKEN` set (16 characters or more), keep `let _mcp = giong_mcp::start_from_env(&handle);` alive in it, and pass `--mcp 127.0.0.1:7777` with the same `GIONG_MCP_TOKEN`.
 - A service listening on a Unix socket: `--mcp unix:/path/to/mcp.sock` (no token needed).

@@ -996,3 +996,148 @@ fn a_stale_state_file_never_touches_a_process_that_reused_the_pid() {
     }
     drop((a, b));
 }
+
+/// What the service answers, made from SERVICE with another body.
+fn service_saying(body: &str) -> String {
+    assert_eq!(body.len(), 10, "SERVICE sends a Content-Length of 10");
+    SERVICE.replace("dev-ctl-ok", body)
+}
+
+/// The body the service on `port` answers, if it answers.
+fn body_of(port: u16) -> Option<String> {
+    let mut s =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500))
+            .ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
+}
+
+/// `giong dev wait` with no runner is a coded failure that says to start one.
+#[test]
+fn wait_without_a_runner_says_to_start_one() {
+    if !has_command("dev") || !toolchain("wait_without_a_runner_says_to_start_one") {
+        return;
+    }
+    let dir = project("devctl-wait-idle");
+    let out = dev(&dir, &["wait"], 0).run();
+    let v = out.report("dev");
+    out.expect_code(2);
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+    assert!(
+        v["error"]["fix"]
+            .as_str()
+            .unwrap_or("")
+            .contains("giong dev --background"),
+        "{}",
+        out.dump()
+    );
+    // Nothing was asked of a runner that is not there.
+    assert!(!dir.join(".giong/wait").exists());
+}
+
+/// The loop an agent runs: save, `giong dev wait`, send a request. Right
+/// after the save, with no pause, `wait` returns only once the build of the
+/// saved files serves, so the request gets the new answer, never the old
+/// one; a save that does not compile comes back as the compiler's error
+/// (exit 1); one that builds the same binary returns as soon as that is
+/// known.
+#[test]
+fn wait_returns_once_the_saved_files_serve_or_fail() {
+    if !has_command("dev") || !toolchain("wait_returns_once_the_saved_files_serve_or_fail") {
+        return;
+    }
+    let dir = project("devctl-wait");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    // Nothing changed: it answers at once.
+    let out = dev(&dir, &["wait"], port).run();
+    let v = out.report("dev");
+    out.expect_code(0);
+    assert_eq!(v["data"]["state"], "serving", "{}", out.dump());
+    assert!(v["data"]["waited_ms"].is_u64(), "{}", out.dump());
+
+    for (round, body) in ["dev-wait-1", "dev-wait-2", "dev-wait-3"]
+        .into_iter()
+        .enumerate()
+    {
+        dir.write("src/main.rs", &service_saying(body));
+        let out = dev(&dir, &["wait"], port).run();
+        let v = out.report("dev");
+        out.expect_code(0);
+        assert_eq!(v["data"]["state"], "serving", "{}", out.dump());
+        assert_eq!(
+            body_of(port).as_deref(),
+            Some(body),
+            "round {round}: the request right after wait got another answer: {}",
+            out.dump()
+        );
+    }
+
+    // A save that does not compile: the compiler's error, coded.
+    dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+    let out = dev(&dir, &["wait"], port).run();
+    let v = out.report("dev");
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    assert_eq!(v["data"]["state"], "failed", "{}", out.dump());
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{}", out.dump());
+
+    // Fixed: it serves again.
+    dir.write("src/main.rs", &service_saying("dev-wait-4"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
+
+    // The same binary: the build that serves is kept, and wait says so.
+    dir.write("README.md", "# devctl\n");
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(0);
+    assert_eq!(out.report("dev")["data"]["state"], "serving");
+    assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
+}
+
+/// A build that takes longer than `--timeout` ends the wait with a coded
+/// error that says what giong dev is doing; the runner goes on.
+#[test]
+fn wait_ends_at_its_timeout_with_a_coded_error() {
+    if !has_command("dev") || !toolchain("wait_ends_at_its_timeout_with_a_coded_error") {
+        return;
+    }
+    let dir = project("devctl-wait-slow");
+    let _stop = StopOnDrop(&dir);
+    // A build script that takes 5 s once the file `slow` is there.
+    dir.write(
+        "build.rs",
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=slow\");\n    if \
+         std::path::Path::new(\"slow\").exists() {\n        \
+         std::thread::sleep(std::time::Duration::from_secs(5));\n    }\n}\n",
+    );
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    dir.write("slow", "1\n");
+    let out = dev(&dir, &["wait", "--timeout", "1"], port).run();
+    let v = out.report("dev");
+    out.expect_code(2);
+    assert_eq!(v["error"]["code"], "GIONG-E5029", "{}", out.dump());
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("building"),
+        "{}",
+        out.dump()
+    );
+    // A longer wait sees it through.
+    let out = dev(&dir, &["wait", "--timeout", "120"], port).run();
+    out.expect_code(0);
+    assert!(answers(port));
+}

@@ -423,9 +423,20 @@ impl Watcher {
     pub fn next_with(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
         #[cfg(target_os = "linux")]
         if self.events.is_some() {
-            return self.next_event(wait, seen);
+            return self.next_event_forced(wait, seen, false);
         }
         self.next_poll(wait, seen)
+    }
+
+    /// [`Watcher::next_with`] without waiting for an event or the next
+    /// poll: looks at every file at once (`giong dev wait` asked), then, as
+    /// `next_with`, waits for a change it finds to settle.
+    pub fn look_now(&mut self, seen: &mut dyn FnMut()) -> Option<Changes> {
+        #[cfg(target_os = "linux")]
+        if self.events.is_some() {
+            return self.next_event_forced(Duration::ZERO, seen, true);
+        }
+        self.next_poll(Duration::ZERO, seen)
     }
 
     fn next_poll(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
@@ -638,12 +649,20 @@ impl Watcher {
         }
     }
 
-    fn next_event(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
+    /// The next change by the kernel's events; `force` looks at the files
+    /// whatever the events say.
+    fn next_event_forced(
+        &mut self,
+        wait: Duration,
+        seen: &mut dyn FnMut(),
+        force: bool,
+    ) -> Option<Changes> {
         let relevant = self.read_events(wait);
-        let rescan = self
-            .events
-            .as_ref()
-            .map_or(true, |ev| ev.last_scan.elapsed() >= RESCAN);
+        let rescan = force
+            || self
+                .events
+                .as_ref()
+                .map_or(true, |ev| ev.last_scan.elapsed() >= RESCAN);
         if !relevant && !rescan {
             return None;
         }
@@ -948,6 +967,33 @@ mod tests {
             assert_eq!(classify(&c.files), Some(Change::Env));
             fs::remove_file(d.join("src/a.rs")).unwrap();
             assert_eq!(next_change(&mut w).files, [d.join("src/a.rs")]);
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// `look_now` sees a save at once, without an event read or the next
+    /// poll (`giong dev wait` asks for it), and nothing when nothing changed.
+    #[test]
+    fn a_look_now_sees_a_save_without_waiting() {
+        for events in [true, false] {
+            let d = std::env::temp_dir()
+                .join(format!("giong-cli-look-{}-{events}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(d.join("src")).unwrap();
+            fs::write(d.join("src/main.rs"), "fn main() {}").unwrap();
+            let mut w = if events {
+                Watcher::new(vec![d.clone()])
+            } else {
+                Watcher::polling(vec![d.clone()])
+            };
+            let mut told = 0;
+            assert!(w.look_now(&mut || told += 1).is_none());
+            assert_eq!(told, 0);
+            fs::write(d.join("src/main.rs"), "fn main() { }").unwrap();
+            let c = w.look_now(&mut || told += 1).expect("the save");
+            assert_eq!(c.files, [d.join("src/main.rs")]);
+            assert_eq!(told, 1);
+            assert!(w.look_now(&mut || told += 1).is_none());
             fs::remove_dir_all(&d).unwrap();
         }
     }

@@ -407,6 +407,115 @@ pub fn status(args: &Args) -> Result<Report, Failure> {
     Ok(report)
 }
 
+/// How long `giong dev wait` waits by default.
+const WAIT_DEFAULT: u64 = 120;
+
+/// `giong dev wait [--timeout S]`: returns once the build of the files as
+/// they are now serves (a new build, or the one that served kept because
+/// the new one came out the same), or has failed, with the status.
+///
+/// Without a race: the waiter takes the time, then asks the runner
+/// (`.giong/wait`) to look at the files now. The runner takes the request,
+/// looks, builds and serves what changed (or fails), and only then writes
+/// the time it took the request at as `synced_at`. A `synced_at` at or
+/// after the waiter's time means a look that began after every save the
+/// waiter made before it asked, with its outcome in the same `dev.json`.
+pub fn wait(args: &Args) -> Result<Report, Failure> {
+    let limit = Duration::from_secs(
+        args.number::<u64>("timeout")?
+            .unwrap_or(WAIT_DEFAULT)
+            .min(86_400),
+    );
+    let root = root_here()?;
+    let not_running = |what: String| {
+        Failure::new(
+            Code::NO_SERVICE,
+            what,
+            "start giong dev (giong dev --background in this project), then giong dev wait",
+        )
+    };
+    let started = Instant::now();
+    let state = read_state(&root).unwrap_or(Value::Null);
+    if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+        return Err(not_running(format!(
+            "giong dev does not run in {}, so there is no build to wait for",
+            root.display()
+        )));
+    }
+    if state.get("synced_at").is_none() {
+        return Err(Failure::new(
+            Code::USAGE,
+            "the giong dev running here was started by an older giong, which cannot be waited              for",
+            "giong dev stop, then giong dev --background with this giong",
+        ));
+    }
+    let asked = unix_ms();
+    let request = state::dir(&root).join(super::dev::WAIT_FILE);
+    state::create(&request).map_err(|e| {
+        Failure::new(
+            Code::USAGE,
+            format!("{} cannot be written: {e}", request.display()),
+            "check that the project directory is writable and that .giong is a folder of its              own, not a link",
+        )
+    })?;
+    loop {
+        let state = read_state(&root).unwrap_or(Value::Null);
+        if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+            return Err(not_running(format!(
+                "giong dev stopped in {} before the build of the files served",
+                root.display()
+            )));
+        }
+        // A build of a later save already under way: its outcome is the
+        // answer (the files changed again after the waiter asked).
+        let settled = state["build"]["state"] != "building" && state["starting"] != true;
+        if settled && state["synced_at"].as_u64().is_some_and(|at| at >= asked) {
+            break;
+        }
+        if started.elapsed() >= limit {
+            let _ = fs::remove_file(&request);
+            let (p, _) = project_status(&root);
+            return Err(Failure::new(
+                Code::DEV_WAIT_TIMEOUT,
+                format!(
+                    "the build of the files did not serve or fail within {} s (giong dev is {})",
+                    limit.as_secs(),
+                    p["state"].as_str().unwrap_or("running")
+                ),
+                "giong dev status says where it is and giong dev logs what the service printed;                  for a build that takes longer, give a larger --timeout",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let waited = started.elapsed();
+    let (p, findings) = project_status(&root);
+    let mut report = Report::new("dev");
+    report.line(if findings.is_empty() {
+        format!(
+            "The files as they are now serve (waited {:.1} s).",
+            waited.as_secs_f64()
+        )
+    } else {
+        format!(
+            "The build of the files as they are now did not serve (waited {:.1} s):",
+            waited.as_secs_f64()
+        )
+    });
+    for l in status_lines(&p) {
+        report.line(l);
+    }
+    for f in findings {
+        report.push(f);
+    }
+    if let Value::Object(fields) = p {
+        for (k, v) in fields {
+            report.data(&k, v);
+        }
+    }
+    report.data("waited_ms", json!(waited.as_millis() as u64));
+    Ok(report)
+}
+
 /// `giong dev logs [--lines N]`: the end of the service's output.
 pub fn logs(args: &Args) -> Result<Report, Failure> {
     let n = args.number::<usize>("lines")?.unwrap_or(50).min(100_000);
