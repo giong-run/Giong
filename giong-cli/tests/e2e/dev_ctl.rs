@@ -614,7 +614,7 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
     let path = dir.join("README.md");
     let writer = std::thread::spawn(move || {
         let mut f = std::fs::File::create(&path).unwrap();
-        for _ in 0..30 {
+        for _ in 0..80 {
             f.write_all(b"a line\n").unwrap();
             f.flush().unwrap();
             // NTFS updates a file's size and time in its directory entry,
@@ -628,9 +628,17 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
             std::thread::sleep(Duration::from_millis(50));
         }
     });
-    std::thread::sleep(Duration::from_millis(700));
-    let v = status(&dir, port);
+    // The file is written for 4 s and never settles before that: giong dev
+    // must say building while it is, within the poller's look (250 ms on
+    // macOS and Windows) plus however long a slow CI machine takes.
+    let mut v = status(&dir, port);
+    while v["data"]["state"] != "building" && !writer.is_finished() {
+        std::thread::sleep(Duration::from_millis(100));
+        v = status(&dir, port);
+    }
+    let still_writing = !writer.is_finished();
     writer.join().unwrap();
+    assert!(still_writing, "never said building while the file was written: {v:#}");
     assert_eq!(v["data"]["state"], "building", "{v:#}");
     wait_built(&dir, port, 2);
 }
