@@ -802,7 +802,17 @@ fn env_checks(root: &Path, r: &mut Report) {
     if let Some(addr) = listen {
         if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
             if let Err(e) = TcpListener::bind(sock) {
-                if e.kind() == std::io::ErrorKind::AddrInUse {
+                if e.kind() == std::io::ErrorKind::AddrInUse && !own_dev_serves(root, sock.port()) {
+                    // Who holds it, as giong dev says it, when the system tells.
+                    let fix = super::devctl::port_owner_fix(sock.port()).unwrap_or_else(|| {
+                        if cfg!(target_os = "macos") {
+                            format!("lsof -i :{} shows which process; stop it or change the port in .env", sock.port())
+                        } else if cfg!(windows) {
+                            format!("netstat -ano | findstr :{} shows which process; stop it or change the port in .env", sock.port())
+                        } else {
+                            format!("ss -ltnp 'sport = :{}' shows which process; stop it or change the port in .env", sock.port())
+                        }
+                    });
                     r.push(
                         Finding::new(
                             Code::PORT_IN_USE,
@@ -810,16 +820,31 @@ fn env_checks(root: &Path, r: &mut Report) {
                             format!("{addr} is already in use"),
                         )
                         .detail("the service is configured to listen there (.env), and another process does")
-                        .fix(if cfg!(target_os = "macos") {
-                            format!("lsof -i :{} shows which process; stop it or change the port in .env", sock.port())
-                        } else {
-                            format!("ss -ltnp 'sport = :{}' shows which process; stop it or change the port in .env", sock.port())
-                        }),
+                        .fix(fix),
                     );
                 }
             }
         }
     }
+}
+
+/// Whether this project's own `giong dev` runs and listens on `port`: the
+/// service's port is then taken by the service, as it should be.
+fn own_dev_serves(root: &Path, port: u16) -> bool {
+    let Some(state) = super::devctl::read_state(root) else {
+        return false;
+    };
+    super::dev::is_runner(state["pid"].as_u64(), &state["pid_started"])
+        && dev_listens_on(&state, port)
+}
+
+/// Whether the `dev.json` of a `giong dev` names an address on `port`.
+fn dev_listens_on(state: &giong_json::Value, port: u16) -> bool {
+    ["listen", "addresses"]
+        .iter()
+        .flat_map(|k| state[*k].as_array().into_iter().flatten())
+        .filter_map(|a| a.as_str()?.parse::<std::net::SocketAddr>().ok())
+        .any(|a| a.port() == port)
 }
 
 /// The line and column where `word` first appears as a key (`word =` or `word.`).
@@ -903,6 +928,53 @@ mod tests {
             s.replace_range(e.start..e.end, &e.replacement);
         }
         s
+    }
+
+    /// Another process on the service's port is a problem, and the fix names
+    /// that process; the project's own `giong dev` serving there is not.
+    #[test]
+    fn the_projects_own_giong_dev_does_not_take_its_port() {
+        let dir =
+            std::env::temp_dir().join(format!("giong-doctor-test-{}-port", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".giong")).unwrap();
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        std::fs::write(dir.join(".env.example"), "LISTEN=127.0.0.1:8080\n").unwrap();
+        std::fs::write(dir.join(".env"), format!("LISTEN=127.0.0.1:{port}\n")).unwrap();
+        let in_use = |r: &Report| {
+            r.findings()
+                .iter()
+                .find(|f| f.code == Code::PORT_IN_USE)
+                .cloned()
+        };
+        // Another process (this test) holds it.
+        let mut r = Report::new("doctor");
+        env_checks(&dir, &mut r);
+        let f = in_use(&r).expect("the port is taken");
+        if cfg!(target_os = "linux") {
+            let me = std::process::id();
+            assert!(f.fix.contains(&format!("pid {me}")), "{}", f.fix);
+        }
+        // A dev.json left by a giong dev that no longer runs (this process
+        // is not one) changes nothing.
+        let pid = u64::from(std::process::id());
+        let state = json!({"pid": pid, "pid_started": super::super::dev::started(pid),
+                           "listen": [format!("127.0.0.1:{port}")]});
+        std::fs::write(dir.join(".giong/dev.json"), state.to_string()).unwrap();
+        let mut r = Report::new("doctor");
+        env_checks(&dir, &mut r);
+        assert!(in_use(&r).is_some(), "{:?}", r.findings());
+        // What a running one names: its own port is not taken by another.
+        assert!(dev_listens_on(&state, port));
+        assert!(dev_listens_on(
+            &json!({"addresses": [format!("[::1]:{port}")]}),
+            port
+        ));
+        assert!(!dev_listens_on(&json!({"listen": ["127.0.0.1:1"]}), port));
+        assert!(!dev_listens_on(&json!({}), port));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
