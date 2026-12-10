@@ -105,17 +105,18 @@ unsafe fn waker_wake(p: *const ()) {
 unsafe fn waker_wake_by_ref(p: *const ()) {
     // SAFETY: see `waker_clone`.
     let head = unsafe { &*p.cast::<Head>() };
-    if !head.queued.try_enqueue() {
-        return;
-    }
-    // SAFETY: alive while the task can be polled, and held by the block
-    // once any waker was cloned (`Head::clone_waker`); a waker of a task
-    // that cannot be polled any more finds it queued (`TaskRef`'s drop).
+    // SAFETY: alive while the task is polled (the borrowed waker is used
+    // only then), and held by the block once any waker was cloned
+    // (`Head::clone_waker`). A waker of a task that cannot be polled any
+    // more finds it queued (`TaskRef`'s drop) on either path below.
     let shared = unsafe { &*head.shared };
     if runtime::current_uid() == shared.uid {
-        // Same thread: straight onto the local run queue.
-        runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(head.id()));
-    } else {
+        // Same thread: straight onto the local run queue, and the flag set
+        // without a read-modify-write (`RunFlag::try_enqueue_here`).
+        if head.queued.try_enqueue_here() {
+            runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(head.id()));
+        }
+    } else if head.queued.try_enqueue() {
         shared.inject(Inject::Wake(head.id()));
     }
 }
@@ -191,10 +192,37 @@ impl TaskWaker {
         })
     }
 
-    /// Called right before the main future is polled (see
-    /// [`RunFlag::begin_poll`]).
-    pub(crate) fn clear_queued(&self) {
-        self.queued.begin_poll();
+    /// A waker for one poll of the main future that borrows the worker's
+    /// reference, as [`Worker::run_batch`] lends one to each task: no count
+    /// of its own, so that [`start_poll`](Self::start_poll) finds the
+    /// worker's reference alone whenever the future keeps no waker, and
+    /// clears the flag without a read-modify-write.
+    pub(crate) fn lend(self: &Arc<Self>) -> ManuallyDrop<Waker> {
+        // SAFETY: made from the `Arc`'s own pointer without a count of its
+        // own, and never dropped (`ManuallyDrop`), so the count stays
+        // balanced; its clones count as usual. The caller keeps `self`
+        // alive for as long as it uses the waker.
+        ManuallyDrop::new(Waker::from(unsafe { Arc::from_raw(Arc::as_ptr(self)) }))
+    }
+
+    /// Called right before the main future is polled: clears the run-queue
+    /// flag ([`RunFlag::begin_poll`]) without a read-modify-write when it
+    /// can, as [`start_poll`] does for a spawned task.
+    ///
+    /// When the worker's reference is the only one, no waker of the main
+    /// future exists anywhere else (the waker lent to its polls has no count
+    /// of its own, and these states are never downgraded to `Weak`), so no
+    /// other thread can wake it while it is polled: the flag is cleared with
+    /// a plain store ([`RunFlag::begin_poll_unshared`]).
+    pub(crate) fn start_poll(self: &Arc<Self>) {
+        if Arc::strong_count(self) == 1 {
+            // Pairs with the release decrement of the last other reference
+            // dropped: a wake-up made through it happens before the store.
+            std::sync::atomic::fence(Ordering::Acquire);
+            self.queued.begin_poll_unshared();
+        } else {
+            self.queued.begin_poll();
+        }
     }
 }
 
@@ -211,13 +239,13 @@ impl Wake for TaskWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.try_enqueue() {
-            return;
-        }
         if runtime::current_uid() == self.shared.uid {
-            // Same thread: straight onto the local run queue.
-            runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(self.id()));
-        } else {
+            // Same thread: straight onto the local run queue, and the flag
+            // set without a read-modify-write.
+            if self.queued.try_enqueue_here() {
+                runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(self.id()));
+            }
+        } else if self.queued.try_enqueue() {
             self.shared.inject(Inject::Wake(self.id()));
         }
     }

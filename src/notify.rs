@@ -21,17 +21,62 @@ use loom::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 
 /// Run-queue membership of one task.
-pub(crate) struct RunFlag(AtomicBool);
+///
+/// Two flags: `queued`, set by wakers on any thread with a swap, so that
+/// each wake-up from another thread enqueues the task once and is seen by
+/// the poll that follows; and `local`, set by wakers on the worker's own
+/// thread with a plain store, so that a task waking another task of its
+/// worker (or itself, as `yield_now` does) needs no read-modify-write.
+/// The worker clears both before each poll.
+///
+/// The two never stand in for each other across threads: a waker on
+/// another thread relies only on `queued`, which nothing but swaps and the
+/// worker's own clearing ever writes, so the release sequence of its swap
+/// is never broken by a plain store. (A plain `true` stored into `queued`
+/// on the worker's thread did break it: loom found a waker whose swap read
+/// `true` while the next poll's swap read the worker's plain store instead
+/// of the waker's write, and so missed its event. On x86 that cannot
+/// happen, on Arm it can.) A task woken from both sides between two polls
+/// may be in the run queue twice and polled once more than it needed,
+/// which a future must allow anyway (as after a stale wake-up).
+pub(crate) struct RunFlag {
+    queued: AtomicBool,
+    /// Read and written only on the worker's thread; atomic for `Sync`
+    /// alone (relaxed loads and stores are plain moves).
+    local: AtomicBool,
+}
 
 impl RunFlag {
     pub(crate) fn new(queued: bool) -> Self {
-        Self(AtomicBool::new(queued))
+        Self {
+            queued: AtomicBool::new(queued),
+            local: AtomicBool::new(false),
+        }
     }
 
     /// Called by a waker after it has published the task's new state.
     /// Returns `true` if the caller must put the task in the run queue.
     pub(crate) fn try_enqueue(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+        !self.queued.swap(true, Ordering::AcqRel)
+    }
+
+    /// [`try_enqueue`](Self::try_enqueue) for a waker on the worker's own
+    /// thread: two loads, and a store when the task is not queued yet.
+    ///
+    /// Every write of `false` to either flag is the worker's own, made on
+    /// this thread before the poll it precedes, so neither load can read a
+    /// value older than the last of them: a `true` either reads was set
+    /// after the task's last poll began, by a waker that enqueued the task
+    /// (or will, through the injector), and the poll that follows on this
+    /// thread sees what the caller published. Otherwise the caller pushes
+    /// the task onto the local run queue; `queued` is left alone, so a
+    /// waker on another thread may enqueue it as well (see [`RunFlag`]).
+    pub(crate) fn try_enqueue_here(&self) -> bool {
+        if self.local.load(Ordering::Relaxed) || self.queued.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.local.store(true, Ordering::Relaxed);
+        true
     }
 
     /// Called by the worker right before it polls the task.
@@ -46,7 +91,8 @@ impl RunFlag {
     /// cross-thread wake-ups of a task waiting on a lock-free flag; the
     /// `run_flag` model below finds it at once.
     pub(crate) fn begin_poll(&self) {
-        self.0.swap(false, Ordering::AcqRel);
+        self.local.store(false, Ordering::Relaxed);
+        self.queued.swap(false, Ordering::AcqRel);
     }
 
     /// [`begin_poll`](Self::begin_poll) for a task that no waker outside the
@@ -58,7 +104,8 @@ impl RunFlag {
     /// is always such a poll (no waker of it exists yet), and so is the poll
     /// after a `yield_now`, which wakes through the borrowed waker.
     pub(crate) fn begin_poll_unshared(&self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.local.store(false, Ordering::Relaxed);
+        self.queued.store(false, Ordering::Relaxed);
     }
 }
 
@@ -108,8 +155,17 @@ impl Doorbell {
 
     /// Called by the worker before it takes the injector's contents. Returns
     /// `false` if there is nothing to take.
+    ///
+    /// The worker calls this once per turn of its event loop, and almost
+    /// always finds nothing: a plain load first keeps the line shared with
+    /// the threads that read the doorbell and saves the turn a
+    /// read-modify-write. A load that misses a ring made just before costs
+    /// nothing either: the ring is still there for the next turn, and a
+    /// worker about to sleep reads `pending` after the fence of
+    /// [`prepare_park`](Self::prepare_park), which sees it (and this load,
+    /// later on the same thread, cannot read an older value than that one).
     pub(crate) fn take(&self) -> bool {
-        self.pending.swap(false, Ordering::Acquire)
+        self.pending.load(Ordering::Relaxed) && self.pending.swap(false, Ordering::Acquire)
     }
 
     /// A cheap look for a busy-polling worker; it re-checks with [`take`].
@@ -300,7 +356,8 @@ mod models {
     }
 
     /// A task whose state is a lock-free counter, woken from other threads
-    /// the way `TaskWaker::wake_by_ref` does it. Each waker publishes its
+    /// the way `executor::waker_wake_by_ref` (and `TaskWaker::wake_by_ref`,
+    /// the main future's) does it. Each waker publishes its
     /// event and then wakes; the worker polls until it has seen every event.
     fn run_flag_model(wakers: usize) {
         let flag = Arc::new(RunFlag::new(true));
@@ -333,11 +390,12 @@ mod models {
         }
     }
 
-    /// `run_flag_model` with the worker's side as `TaskWaker::clear_queued`
-    /// has it: each waker holds a reference to the task's waker state (an
-    /// `Arc`'s count, as std keeps it: a release decrement when a waker is
-    /// dropped, a relaxed load of the count), and the worker takes the plain
-    /// store of `begin_poll_unshared` when it sees only its own reference.
+    /// `run_flag_model` with the worker's side as `executor::start_poll`
+    /// (and `TaskWaker::start_poll`) has it: each waker holds a count of the
+    /// task's block (`taskbox::Head::wakers`, or the main future's `Arc`: a
+    /// release decrement when a waker is dropped, a relaxed load of the
+    /// count), and the worker takes the plain store of `begin_poll_unshared`
+    /// when it sees only its own reference.
     fn run_flag_unshared_model(wakers: usize) {
         let flag = Arc::new(RunFlag::new(true));
         let events = Arc::new(AtomicUsize::new(0));
@@ -375,6 +433,175 @@ mod models {
         for t in threads {
             t.join().unwrap();
         }
+    }
+
+    /// `run_flag_model` with the task waking itself on the worker's thread
+    /// (`executor::waker_wake_by_ref` there, as `yield_now` does) while wakers on
+    /// other threads wake it too. A wake-up may enqueue the task twice; the
+    /// model only checks that none is lost.
+    fn run_flag_here_model(wakers: usize, unshared: bool) {
+        let flag = Arc::new(RunFlag::new(true));
+        let events = Arc::new(AtomicUsize::new(0));
+        let refs = Arc::new(AtomicUsize::new(1 + wakers));
+        let queue = Arc::new(RunQueue {
+            len: Mutex::new(1),
+            ready: Condvar::new(),
+        });
+        let threads: Vec<_> = (0..wakers)
+            .map(|_| {
+                let (flag, events, refs, queue) =
+                    (flag.clone(), events.clone(), refs.clone(), queue.clone());
+                thread::spawn(move || {
+                    events.fetch_add(1, Ordering::Release);
+                    if flag.try_enqueue() {
+                        queue.push();
+                    }
+                    refs.fetch_sub(1, Ordering::Release);
+                })
+            })
+            .collect();
+        let mut woke_self = false;
+        loop {
+            queue.pop();
+            if unshared && refs.load(Ordering::Relaxed) == 1 {
+                fence(Ordering::Acquire);
+                flag.begin_poll_unshared();
+            } else {
+                flag.begin_poll();
+            }
+            // The poll: wakes itself once, then waits for every event.
+            if !woke_self {
+                woke_self = true;
+                events.fetch_add(1, Ordering::Relaxed);
+                if flag.try_enqueue_here() {
+                    queue.push();
+                }
+                continue;
+            }
+            if events.load(Ordering::Acquire) == wakers + 1 {
+                break;
+            }
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn run_flag_here_one_waker() {
+        loom::model(|| run_flag_here_model(1, false));
+    }
+
+    #[test]
+    fn run_flag_here_one_waker_unshared() {
+        loom::model(|| run_flag_here_model(1, true));
+    }
+
+    #[test]
+    fn run_flag_here_two_wakers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| run_flag_here_model(2, false));
+    }
+
+    #[test]
+    fn run_flag_here_two_wakers_unshared() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| run_flag_here_model(2, true));
+    }
+
+    /// The whole protocol of a spawned task's block (`taskbox::Head`), as
+    /// `executor::{waker_wake_by_ref, start_poll}` and `TaskRef`'s drop use
+    /// it: the head's waker count (1 for the executor's references, plus one
+    /// per waker: a relaxed increment when a poll clones the borrowed waker,
+    /// a release decrement when a waker is dropped), both halves of the run
+    /// flag, and the mark that makes a waker kept past the task's end inert.
+    ///
+    /// The first poll (no waker exists yet: the plain store of
+    /// `begin_poll_unshared`) clones a waker for each other thread and, with
+    /// `timer`, one that stays on the worker's thread (a timer's), then
+    /// wakes the task itself, through the timer's waker or the borrowed one.
+    /// The task ends once it has seen every event. Its `TaskRef` is then
+    /// dropped, which sets `queued` while a waker remains, and the timer's
+    /// waker, used after that on the worker's thread, must find the task
+    /// queued: a push would put the slot of a finished task in the run queue.
+    fn task_head_model(wakers: usize, timer: bool) {
+        let flag = Arc::new(RunFlag::new(true));
+        let events = Arc::new(AtomicUsize::new(0));
+        let count = Arc::new(AtomicUsize::new(1));
+        let queue = Arc::new(RunQueue {
+            len: Mutex::new(1),
+            ready: Condvar::new(),
+        });
+        let mut threads = Vec::new();
+        let mut first = true;
+        loop {
+            queue.pop();
+            // `start_poll`.
+            if count.load(Ordering::Relaxed) == 1 {
+                fence(Ordering::Acquire);
+                flag.begin_poll_unshared();
+            } else {
+                flag.begin_poll();
+            }
+            if first {
+                first = false;
+                // `Head::clone_waker`, on the waker lent to this poll.
+                count.fetch_add(wakers + usize::from(timer), Ordering::Relaxed);
+                for _ in 0..wakers {
+                    let (flag, events, count, queue) =
+                        (flag.clone(), events.clone(), count.clone(), queue.clone());
+                    threads.push(thread::spawn(move || {
+                        events.fetch_add(1, Ordering::Release);
+                        if flag.try_enqueue() {
+                            queue.push();
+                        }
+                        // `Head::drop_waker`.
+                        count.fetch_sub(1, Ordering::Release);
+                    }));
+                }
+                events.fetch_add(1, Ordering::Relaxed);
+                if flag.try_enqueue_here() {
+                    queue.push();
+                }
+                continue;
+            }
+            if events.load(Ordering::Acquire) == wakers + 1 {
+                break;
+            }
+        }
+        // `TaskRef`'s drop: the task will not be polled again.
+        if count.load(Ordering::Relaxed) != 1 {
+            let _ = flag.try_enqueue();
+        }
+        if timer {
+            assert!(
+                !flag.try_enqueue_here(),
+                "a waker kept past its task's end enqueued it"
+            );
+            count.fetch_sub(1, Ordering::Release);
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn task_head_one_waker() {
+        loom::model(|| task_head_model(1, true));
+    }
+
+    #[test]
+    fn task_head_one_waker_borrowed() {
+        loom::model(|| task_head_model(1, false));
+    }
+
+    #[test]
+    fn task_head_two_wakers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| task_head_model(2, true));
     }
 
     #[test]
