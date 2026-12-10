@@ -33,15 +33,18 @@ pub struct Outcome {
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    let mut child = cargo()
-        .arg(subcommand)
+    let mut cmd = cargo();
+    cmd.arg(subcommand)
         .arg("--message-format=json-diagnostic-rendered-ansi")
         .args(args)
         .current_dir(dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(cargo_missing)?;
+        .stderr(Stdio::piped());
+    // The unit tests build small projects inside `cargo test`: not with the
+    // outer run's sanitizer flags or target directory.
+    #[cfg(test)]
+    crate::cmd::test::without_outer_build(&mut cmd);
+    let mut child = cmd.spawn().map_err(cargo_missing)?;
     let stderr = child.stderr.take().expect("piped");
     let err_thread = std::thread::spawn(move || {
         let mut tail: Vec<String> = Vec::new();
