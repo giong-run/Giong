@@ -133,8 +133,8 @@ fn settings() -> Result<Settings, String> {
     let db = DbConfig::from_url(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
 {{/if}}
 {{#if mysql}}
-    let url = var("DATABASE_URL")
-        .ok_or("DATABASE_URL is not set; give mysql://user:password@host/db")?;
+    let url =
+        var("DATABASE_URL").ok_or("DATABASE_URL is not set; give mysql://user:password@host/db")?;
     let db = DbConfig::from_url(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
 {{/if}}
 {{#if sqlite}}
@@ -278,6 +278,9 @@ fn main() -> ExitCode {
     let _mcp = giong_mcp::start_from_env(&runtime.handle());
     let result = runtime.run(move |_worker| {
         // Everything a worker uses is its own: pools, app, listener.
+{{#if !db}}
+        let state = State { greeting: "Hello" };
+{{#else}}
         let state = State {
 {{#if postgres}}
             db: giong_postgres::Pool::new(settings.db.clone(), settings.db_pool),
@@ -295,10 +298,8 @@ fn main() -> ExitCode {
 {{#if redis & !sql}}
             redis: giong_redis::Pool::new(settings.redis.clone(), settings.redis_pool),
 {{/if}}
-{{#if !db}}
-            greeting: "Hello",
-{{/if}}
         };
+{{/if}}
         let log = if settings.access_log {
             AccessLog::Stdout
         } else {

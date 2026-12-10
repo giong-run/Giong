@@ -22,3 +22,8 @@
   at once instead of first at its first tick (10 s later by default), and its
   `.env.example` lists `INTERVAL_SECS`, which `src/main.rs` documented but `.env.example`
   left out; the queue workers' `.env.example` lists `QUEUE` (and `POLL_MS`), commented out.
+- **giong-cli**: every project `giong new` writes passes `cargo fmt --check` and
+  `cargo clippy -- -D warnings` again (the timer worker's `map_or(true, ..)`, an unused
+  import in the PostgreSQL and MySQL workers' tests), and the PostgreSQL worker's tests no
+  longer fail now and then on a fresh database, where two of them created the tables at
+  once.

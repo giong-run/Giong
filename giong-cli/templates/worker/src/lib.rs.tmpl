@@ -214,10 +214,7 @@ pub async fn enqueue(
 }
 
 /// Claims the oldest job that is due, runs it, and records the outcome.
-pub async fn run_next(
-    db: &giong_mysql::Pool,
-    queue: &str,
-) -> Result<Outcome, giong_mysql::Error> {
+pub async fn run_next(db: &giong_mysql::Pool, queue: &str) -> Result<Outcome, giong_mysql::Error> {
     // MySQL has no UPDATE ... RETURNING: the claim is a short transaction on
     // a connection of this task's own.
     let (id, payload, attempts) = {
@@ -235,8 +232,7 @@ pub async fn run_next(
             tx.commit().await?;
             return Ok(Outcome::Idle);
         };
-        let (id, payload, attempts): (i64, String, i32) =
-            (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (id, payload, attempts): (i64, String, i32) = (row.get(0)?, row.get(1)?, row.get(2)?);
         tx.execute(
             "UPDATE jobs SET state = 'running', attempts = attempts + 1 WHERE id = ?",
             &[&id],
@@ -309,8 +305,11 @@ pub async fn work(interval: Duration, limit: Option<u64>) -> u64 {
     // A line at once, so the log shows the worker runs before the first tick.
     log("start", &format!("tick every {interval:?}"));
     let mut count = 0;
-    while limit.map_or(true, |l| count < l) {
-        if giong::until_shutdown(giong::time::sleep(interval)).await.is_none() {
+    while !limit.is_some_and(|l| count >= l) {
+        if giong::until_shutdown(giong::time::sleep(interval))
+            .await
+            .is_none()
+        {
             break;
         }
         count += 1;
@@ -322,5 +321,8 @@ pub async fn work(interval: Duration, limit: Option<u64>) -> u64 {
 
 /// One JSON line on stdout.
 fn log(event: &str, detail: &str) {
-    println!("{}", serde_json::json!({ "event": event, "detail": detail }));
+    println!(
+        "{}",
+        serde_json::json!({ "event": event, "detail": detail })
+    );
 }
