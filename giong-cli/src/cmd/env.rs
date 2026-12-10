@@ -310,7 +310,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
             return Err(Failure::new(
                 Code::USAGE,
                 format!("giong env has no action {other:?}"),
-                "write giong env, giong env check, giong env init or giong env get <KEY>",
+                crate::args::guess(
+                    "env",
+                    other,
+                    &["show", "check", "init", "get"],
+                    "write giong env, giong env check, giong env init or giong env get <KEY>",
+                ),
             ))
         }
     }

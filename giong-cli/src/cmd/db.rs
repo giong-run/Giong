@@ -2378,7 +2378,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
             return Err(Failure::new(
                 Code::USAGE,
                 format!("giong db has no action {other:?}"),
-                "write giong db up, down, status, new <name>, migrate or reset",
+                crate::args::guess(
+                    "db",
+                    other,
+                    &["up", "down", "status", "new", "migrate", "reset"],
+                    "write giong db up, down, status, new <name>, migrate or reset",
+                ),
             ))
         }
     }

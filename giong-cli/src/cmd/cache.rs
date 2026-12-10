@@ -67,7 +67,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
         return Err(Failure::new(
             Code::USAGE,
             format!("giong cache {} is not a command", args.words.join(" ")),
-            "giong cache status, giong cache share [dir...], giong cache fill or giong cache gc",
+            crate::args::guess(
+                "cache",
+                verb,
+                &["status", "share", "fill", "gc"],
+                "giong cache status, giong cache share [dir...], giong cache fill or giong cache gc",
+            ),
         ));
     }
     // Checked before the store is opened (and made): a mistake writes nothing.
