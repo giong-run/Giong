@@ -564,6 +564,19 @@ mod tests {
             assert!(paths.iter().any(|p| p.starts_with("tests/")), "{o:?}");
             let sql = o.has(Db::Postgres) || o.has(Db::Mysql) || o.has(Db::Sqlite);
             assert_eq!(paths.contains(&"migrations/0001_init.sql"), sql, "{o:?}");
+            // A SQLite service applies every migration itself, from the
+            // binary: nothing to install, and a container has them too.
+            let sqlite = o.has(Db::Sqlite);
+            assert_eq!(paths.contains(&"src/migrations.rs"), sqlite, "{o:?}");
+            if sqlite {
+                let build = &files.iter().find(|f| f.path == "build.rs").unwrap().text;
+                assert!(
+                    build.contains("cargo:rerun-if-changed=migrations"),
+                    "{build}"
+                );
+                let main = &files.iter().find(|f| f.path == "src/main.rs").unwrap().text;
+                assert!(main.contains("db.migrate()") && !main.contains("SCHEMA"));
+            }
             for f in &files {
                 let tag_left = f.text.match_indices("{{").any(|(i, _)| {
                     f.text[i + 2..]

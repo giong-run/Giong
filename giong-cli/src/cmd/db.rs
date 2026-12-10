@@ -1059,6 +1059,27 @@ fn client_missing(r: &Runner, program: &str, e: std::io::Error) -> Failure {
     )
 }
 
+/// Whether the project's service applies `migrations/` itself at start,
+/// recorded in `giong_migrations` (`src/migrations.rs` of a SQLite project
+/// from `giong new`), so a missing sqlite3 shell stops nothing.
+fn service_migrates(root: &Path) -> bool {
+    std::fs::read_to_string(root.join("src/migrations.rs"))
+        .is_ok_and(|text| text.contains("giong_migrations"))
+}
+
+/// A missing sqlite3 shell, explained for a project whose service applies
+/// the migrations itself; any other failure as it is.
+fn sqlite_client_missing(root: &Path, mut f: Failure) -> Failure {
+    if f.code == Code::DB_CLIENT_MISSING && service_migrates(root) {
+        f.fix = "nothing to install for the service: it applies the files of migrations/ itself when it \
+         starts (src/migrations.rs), so giong dev applies a new one when you save it. To apply \
+         or list them from the shell, install the sqlite3 shell (apt install sqlite3, brew \
+         install sqlite; macOS has it)"
+            .into();
+    }
+    f
+}
+
 /// The runner for an engine: the container giong started, else the URL in
 /// the environment or `.env`.
 fn runner(root: &Path, want: Option<Engine>) -> Result<Runner, Failure> {
@@ -2080,6 +2101,7 @@ fn status(root: &Path, rep: &mut Report) -> Result<(), Failure> {
             let done = match applied(&r) {
                 Ok(done) => done,
                 Err(f) if r.engine() == Engine::Sqlite && f.code == Code::DB_CLIENT_MISSING => {
+                    let f = sqlite_client_missing(root, f);
                     rep.line(format!("Migrations not checked: {}", f.what));
                     rep.push(
                         Finding::new(f.code, Severity::Warning, f.what.clone()).fix(f.fix.clone()),
@@ -2348,7 +2370,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 return Err(bad_url("redis"));
             }
             sqlite_dir(&r)?;
-            migrate(&r, &root, &mut rep)?;
+            migrate(&r, &root, &mut rep).map_err(|f| sqlite_client_missing(&root, f))?;
         }
         "reset" => reset(args, &root, &mut rep)?,
         "" => {
@@ -2661,6 +2683,43 @@ mod tests {
         // .gitignore's `/.giong` counts as `.giong/`.
         std::fs::write(root.join(".gitignore"), "/target\n/.giong\n.env\n").unwrap();
         assert!(ignore_secrets(&root).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Without the sqlite3 shell, a project whose service applies its own
+    /// migrations is told that nothing needs installing for it.
+    #[test]
+    fn a_missing_sqlite3_is_explained_for_a_service_that_migrates() {
+        let root = std::env::temp_dir().join(format!("giongdbselfmig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let missing = || {
+            Failure::new(
+                Code::DB_CLIENT_MISSING,
+                "cannot run \"sqlite3\"",
+                "install the sqlite3 shell",
+            )
+        };
+        assert_eq!(
+            sqlite_client_missing(&root, missing()).fix,
+            "install the sqlite3 shell"
+        );
+        std::fs::write(
+            root.join("src/migrations.rs"),
+            "const TABLE: &str = \"CREATE TABLE IF NOT EXISTS giong_migrations (..)\";\n",
+        )
+        .unwrap();
+        let f = sqlite_client_missing(&root, missing());
+        assert_eq!(f.what, "cannot run \"sqlite3\"");
+        assert!(
+            f.fix.contains("applies the files of migrations/ itself"),
+            "{}",
+            f.fix
+        );
+        assert!(f.fix.contains("apt install sqlite3"), "{}", f.fix);
+        // Other failures pass through.
+        let other = Failure::new(Code::DB_URL, "no database", "set DATABASE_URL");
+        assert_eq!(sqlite_client_missing(&root, other).fix, "set DATABASE_URL");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
