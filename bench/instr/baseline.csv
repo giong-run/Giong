@@ -353,6 +353,14 @@
 #   io_uring redis-get -155.6 (-2.16%)
 #   io_uring postgres-query -155.1 (-1.66%)
 #   io_uring mysql-query -155.1 (-1.20%)
+# io_uring rows that #846 also moved, re-shifted after merging main f9b5a2b4 by the difference of this branch over main, scripts/instr.py measure --rounds 1 on the same VM:
+#   io_uring http1 -130.3 (-2.04%)
+#   io_uring http1-browser -127.1 (-0.91%)
+#   io_uring http1-client -131.8 (-0.81%)
+#   io_uring h2 -143.1 (-0.58%)
+#   io_uring https -119.4 (-0.51%)
+#   io_uring web -131.8 (-1.49%)
+#   io_uring redis-get -159.3 (-2.25%)
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,904.4,1
 io_uring,spawn,allocations,0.000,1
@@ -370,21 +378,21 @@ io_uring,udp-echo,instructions,3619.4,1
 io_uring,udp-echo,allocations,1.000,1
 io_uring,file-read,instructions,189.8,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6341.5,1
+io_uring,http1,instructions,6211.2,1
 io_uring,http1,allocations,0.000,1
-io_uring,http1-browser,instructions,13892.0,1
+io_uring,http1-browser,instructions,13764.9,1
 io_uring,http1-browser,allocations,0.000,1
-io_uring,http1-client,instructions,16272.5,1
+io_uring,http1-client,instructions,16140.7,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,24565.3,1
+io_uring,h2,instructions,24422.2,1
 io_uring,h2,allocations,13.001,1
 io_uring,h2-streams,instructions,198450.4,0.5
 io_uring,h2-streams,allocations,130.004,0.5
-io_uring,https,instructions,23509.2,1
+io_uring,https,instructions,23389.8,1
 io_uring,https,allocations,8.035,1
-io_uring,web,instructions,8849.6,1
+io_uring,web,instructions,8717.8,1
 io_uring,web,allocations,2.000,1
-io_uring,redis-get,instructions,7034.0,1
+io_uring,redis-get,instructions,6874.7,1
 io_uring,redis-get,allocations,2.000,1
 io_uring,postgres-query,instructions,9178.5,1
 io_uring,postgres-query,allocations,14.000,1
