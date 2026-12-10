@@ -894,10 +894,12 @@ fix; exit status 0 (nothing wrong), 1 (an error found) or 2 (the command could n
 Local development is one runner per project, like `npm run dev`:
 - `giong dev --background` at the start: it builds, starts the service, waits until it serves,
   prints `http://127.0.0.1:PORT` and returns (or reports the one already running for the project).
-- Edit the code: the runner rebuilds and swaps the service by itself. Test with `curl` on that
-  address.
-- `giong dev status --json` gives `state`, `urls` and the last build's first error
-  (`build.error`); `giong dev logs` the service's output; `giong dev stop` at the end.
+- Edit the code: the runner rebuilds and swaps the service by itself. Then `giong dev wait
+  --json`: it returns once the build of the files as they are now serves (exit 0) or failed
+  (exit 1, with the error). Test with `curl` on that address.
+- `giong dev status --json` gives `state`, `urls`, the last build's first error
+  (`build.error`) and the last panics (`recent_errors`, with route and file:line);
+  `giong dev logs` the service's output (`--follow` to keep reading); `giong dev stop` at the end.
 - Never `cargo run`, `cargo build --release`, Docker or a second terminal for the service.
 - Run `giong check --json` before calling a change done."""
 CLI_TASKS = [
