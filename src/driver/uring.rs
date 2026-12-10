@@ -378,8 +378,6 @@ pub(crate) struct Uring {
     /// Batched closes whose CQE has not been seen yet.
     pending_closes: usize,
     pool: Rc<BufPool>,
-    /// Scratch space for a batch of CQEs.
-    cqes: Vec<(u64, i32, u32)>,
     /// Multishot receives to pause once the current batch is dispatched.
     to_pause: Vec<usize>,
     /// A receive ran out of pool buffers during the current batch.
@@ -1370,7 +1368,6 @@ impl Uring {
             inflight: 0,
             pending_closes: 0,
             pool,
-            cqes: Vec::with_capacity(256),
             to_pause: Vec::new(),
             starved: false,
             saturation: Saturation::default(),
@@ -2183,7 +2180,7 @@ impl Uring {
         if !(self.wake_armed || self.closing) || !self.graveyard.is_empty() {
             return false;
         }
-        let busy = !self.ring.sq_is_empty() || self.ring.taskrun() || self.ring.cq_overflow();
+        let busy = !self.ring.sq_is_empty() || self.ring.kernel_holds_work();
         if busy || !self.ring.cq_is_empty() {
             return false;
         }
@@ -2204,7 +2201,7 @@ impl Uring {
         let res = match mode {
             Park::Poll => {
                 let queued = self.ring.sq_len();
-                let pending = self.ring.taskrun() || self.ring.cq_overflow();
+                let pending = self.ring.kernel_holds_work();
                 if queued > 0 || pending {
                     self.enter(0, None)
                 } else {
@@ -2244,7 +2241,7 @@ impl Uring {
     /// short-lived `Submitter` that made it.
     fn enter(&mut self, want: u32, timeout: Option<Duration>) -> io::Result<()> {
         let to_submit = self.ring.sq_len() as u32;
-        let pending = self.ring.taskrun() || self.ring.cq_overflow();
+        let pending = self.ring.kernel_holds_work();
         let (fd, mut flags) = match self.registered_ring {
             Some(index) => (index as i32, ENTER_REGISTERED_RING),
             None => (self.ring.as_raw_fd(), 0),
@@ -2305,19 +2302,20 @@ impl Uring {
         }
     }
 
+    /// [`reap`](Self::reap)'s work. Completions are handled where the
+    /// kernel wrote them, each slot given back as it is read: no copy into
+    /// a batch first.
     #[inline(never)]
     fn reap_now(&mut self) {
-        let mut batch = mem::take(&mut self.cqes);
         loop {
-            batch.clear();
-            self.ring.drain_cq(&mut batch);
-            if batch.is_empty() {
+            let tail = self.ring.cq_ready();
+            if self.ring.cq_done_to(tail) {
                 break;
             }
-            if batch.len() > 1 && self.ops.len() >= OPS_PREFETCH_MIN {
-                self.prefetch_ops(&batch);
+            if self.ops.len() >= OPS_PREFETCH_MIN {
+                self.prefetch_ops(tail);
             }
-            for &(user_data, res, flags) in batch.iter() {
+            while let Some((user_data, res, flags)) = self.ring.next_cqe(tail) {
                 // Out of the way of `dispatch`: a bundle's completion becomes
                 // the completion of its last piece, after the pieces before
                 // it are queued.
@@ -2342,17 +2340,17 @@ impl Uring {
             }
             self.pool.refill();
         }
-        self.cqes = batch;
     }
 
     /// With many operations in flight (many connections), the slot of each
     /// completion is likely cold in the cache: starts loading the slots of
-    /// a batch's completions (up to [`OPS_PREFETCH_MAX`]) before the batch is
-    /// handled, so that their misses overlap instead of coming one at a
-    /// time. Out of line, so that the usual batch pays one test for it.
+    /// a batch's completions (those before `tail`, up to
+    /// [`OPS_PREFETCH_MAX`]) before the batch is handled, so that their
+    /// misses overlap instead of coming one at a time. Out of line, so that
+    /// the usual batch pays one test for it.
     #[inline(never)]
-    fn prefetch_ops(&self, batch: &[(u64, i32, u32)]) {
-        for &(user_data, _, _) in batch.iter().take(OPS_PREFETCH_MAX) {
+    fn prefetch_ops(&self, tail: u32) {
+        for user_data in self.ring.peek_user_data(tail, OPS_PREFETCH_MAX) {
             // Plain keys only: tagged values (bit 63 or 62) are not slots.
             if user_data < LINKED {
                 self.ops.prefetch(user_data as usize);
@@ -2542,7 +2540,10 @@ impl Uring {
                         // Pause when the backlog reaches the limit — and ask again
                         // each time it grows by another `limit`, in case an
                         // earlier cancellation did not take.
-                        if m.armed && m.queue.len() % limit == 0 {
+                        // (The queue is never empty here: the length test
+                        // first spares the usual completion a division.)
+                        let queued = m.queue.len();
+                        if m.armed && queued >= limit && queued % limit == 0 {
                             m.pausing = true;
                             self.to_pause.push(key);
                         }
