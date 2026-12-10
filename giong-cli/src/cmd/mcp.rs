@@ -513,6 +513,44 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
     if name == "dev_status" {
         return Ok(dev_status(dir));
     }
+    let (command, argv) = command_line(name, args, writes)?;
+    let exe = std::env::current_exe().map_err(|e| format!("giong cannot find itself: {e}"))?;
+    let mut cmd = Process::new(exe);
+    cmd.args(&argv)
+        // What a tool must not do although its policy allows the command
+        // (giong upgrade replacing the giong command itself) checks this.
+        .env(TOOL_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(d) = &dir {
+        cmd.current_dir(d);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("giong {} could not run: {e}", command.name))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let doc: Value = giong_json::parse(&text).unwrap_or_else(|_| {
+        json!({"command": command.name, "ok": false,
+               "error": {"message": crate::build::strip_ansi(String::from_utf8_lossy(&out.stderr).trim())}})
+    });
+    // Exit status 2: the command could not do its job (a tool error);
+    // 1: it ran and found errors (a result like any other).
+    let failed = out.status.code() == Some(2) || doc.get("error").is_some();
+    Ok(json!({
+        "content": [{"type": "text", "text": doc.to_string()}],
+        "structuredContent": doc,
+        "isError": failed,
+    }))
+}
+
+/// The command line a tool call runs (`giong <name> --json ...`), checked
+/// against the command's flags and its policy before anything runs.
+fn command_line(
+    name: &str,
+    args: &Map,
+    writes: bool,
+) -> Result<(&'static Command, Vec<String>), String> {
     // Every command with a policy is looked up, so that a write asked of a
     // read-only server says how to allow it.
     let Some((command, policy)) = tool_commands(true).find(|(c, _)| c.name == name) else {
@@ -525,6 +563,16 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
     for (key, value) in args {
         match key.as_str() {
             "dir" => {}
+            // `code` names the one word explain takes, the way agents
+            // often pass it.
+            "code" if command.name == "explain" => {
+                let w = value.as_str().ok_or("code must be a string")?;
+                if w.starts_with('-') {
+                    return Err(format!("{w:?} is a flag, not a code"));
+                }
+                words.push(w);
+                argv.push(w.to_string());
+            }
             "words" => {
                 let given = value
                     .as_array()
@@ -552,7 +600,12 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
             }
             flag => {
                 let Some(f) = command.flags.iter().find(|f| f.name == flag) else {
-                    return Err(format!("giong {} has no option {flag:?}", command.name));
+                    let mut why = format!("giong {} has no option {flag:?}", command.name);
+                    if command.max_words > 0 {
+                        why += "; the words after the command go in \"words\", an array of \
+                                strings (see the tool's input schema)";
+                    }
+                    return Err(why);
                 };
                 match (f.kind, value) {
                     (Kind::Switch, Value::Bool(true)) => argv.push(format!("--{flag}")),
@@ -591,34 +644,7 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
         argv.push("--".into());
         argv.extend(passthrough);
     }
-    let exe = std::env::current_exe().map_err(|e| format!("giong cannot find itself: {e}"))?;
-    let mut cmd = Process::new(exe);
-    cmd.args(&argv)
-        // What a tool must not do although its policy allows the command
-        // (giong upgrade replacing the giong command itself) checks this.
-        .env(TOOL_ENV, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(d) = &dir {
-        cmd.current_dir(d);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("giong {} could not run: {e}", command.name))?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let doc: Value = giong_json::parse(&text).unwrap_or_else(|_| {
-        json!({"command": command.name, "ok": false,
-               "error": {"message": crate::build::strip_ansi(String::from_utf8_lossy(&out.stderr).trim())}})
-    });
-    // Exit status 2: the command could not do its job (a tool error);
-    // 1: it ran and found errors (a result like any other).
-    let failed = out.status.code() == Some(2) || doc.get("error").is_some();
-    Ok(json!({
-        "content": [{"type": "text", "text": doc.to_string()}],
-        "structuredContent": doc,
-        "isError": failed,
-    }))
+    Ok((command, argv))
 }
 
 fn dev_status(dir: Option<PathBuf>) -> Value {
@@ -695,6 +721,29 @@ mod tests {
         assert!(call("dev", &json!({}), true).is_err());
         // No passthrough where the command takes none.
         assert!(call("clean", &json!({"passthrough": ["--all"]}), true).is_err());
+    }
+
+    fn line(name: &str, args: Value, writes: bool) -> Result<Vec<String>, String> {
+        let Value::Object(m) = args else {
+            panic!("an object")
+        };
+        command_line(name, &m, writes).map(|(_, argv)| argv)
+    }
+
+    /// Agents pass explain's code by name: it is the one word explain takes.
+    #[test]
+    fn explain_takes_its_code_by_name() {
+        let by_word = line("explain", json!({"words": ["GIONG-E5009"]}), false).unwrap();
+        let by_name = line("explain", json!({"code": "GIONG-E5009"}), false).unwrap();
+        assert_eq!(by_word, by_name);
+        assert_eq!(by_name, ["explain", "--json", "GIONG-E5009"]);
+        assert!(line("explain", json!({"code": "--all"}), false).is_err());
+        assert!(line("explain", json!({"code": 5009}), false).is_err());
+        // Only explain: another command's unknown option says where words go.
+        let e = line("dev", json!({"args": ["logs"]}), false).unwrap_err();
+        assert!(e.contains("\"words\""), "{e}");
+        let e = line("dev", json!({"code": "x"}), false).unwrap_err();
+        assert!(e.contains("no option \"code\""), "{e}");
     }
 
     fn names(writes: bool) -> Vec<String> {
