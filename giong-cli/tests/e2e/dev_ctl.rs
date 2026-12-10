@@ -617,6 +617,14 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
         for _ in 0..30 {
             f.write_all(b"a line\n").unwrap();
             f.flush().unwrap();
+            // NTFS updates a file's size and time in its directory entry,
+            // which is what the poller reads, only when a handle closes:
+            // there the file is written in steps that each close.
+            #[cfg(windows)]
+            {
+                drop(f);
+                f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     });
