@@ -564,6 +564,40 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     assert!(answers(port));
 }
 
+/// From the moment a save is seen until the build of it serves, `giong dev
+/// status` says `building` (or `starting`), never `serving` with the old
+/// code: an agent that asks right after a save must not take old answers
+/// for its change. A file still being written keeps giong dev waiting for
+/// it to settle; the state says `building` already.
+#[test]
+fn status_says_building_from_the_moment_a_change_is_seen() {
+    if !has_command("dev") || !toolchain("status_says_building_from_the_moment_a_change_is_seen") {
+        return;
+    }
+    let dir = project("devctl-seen");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    assert_eq!(status(&dir, port)["data"]["state"], "serving");
+    let path = dir.join("README.md");
+    let writer = std::thread::spawn(move || {
+        let mut f = std::fs::File::create(&path).unwrap();
+        for _ in 0..30 {
+            f.write_all(b"a line\n").unwrap();
+            f.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    let v = status(&dir, port);
+    writer.join().unwrap();
+    assert_eq!(v["data"]["state"], "building", "{v:#}");
+    wait_built(&dir, port, 2);
+}
+
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
 /// behind. Its pid can belong to any other process of this user later; giong
 /// must not report it as giong dev, refuse to start because of it, or signal

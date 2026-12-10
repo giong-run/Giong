@@ -411,21 +411,31 @@ impl Watcher {
 
     /// Waits at most about `wait` for a change; when one comes, waits for
     /// the files to settle and says what changed since the last change.
+    #[cfg(test)]
     pub fn next(&mut self, wait: Duration) -> Option<Changes> {
-        #[cfg(target_os = "linux")]
-        if self.events.is_some() {
-            return self.next_event(wait);
-        }
-        self.next_poll(wait)
+        self.next_with(wait, &mut || {})
     }
 
-    fn next_poll(&mut self, wait: Duration) -> Option<Changes> {
+    /// [`Watcher::next`], calling `seen` as soon as a change is seen, before
+    /// waiting for the files to settle (which can take up to
+    /// [`MAX_SETTLE`] while a file is being written): a change seen always
+    /// comes back as [`Changes`].
+    pub fn next_with(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
+        #[cfg(target_os = "linux")]
+        if self.events.is_some() {
+            return self.next_event(wait, seen);
+        }
+        self.next_poll(wait, seen)
+    }
+
+    fn next_poll(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
         std::thread::sleep(wait);
         let now = Snapshot::take(&self.roots);
         let mut changed = now.changed_since(&self.seen);
         if changed.is_empty() {
             return None;
         }
+        seen();
         let seen_at = Instant::now();
         let deadline = seen_at + MAX_SETTLE;
         let mut settled = now;
@@ -628,7 +638,7 @@ impl Watcher {
         }
     }
 
-    fn next_event(&mut self, wait: Duration) -> Option<Changes> {
+    fn next_event(&mut self, wait: Duration, seen: &mut dyn FnMut()) -> Option<Changes> {
         let relevant = self.read_events(wait);
         let rescan = self
             .events
@@ -643,6 +653,7 @@ impl Watcher {
         if changed.is_empty() {
             return None;
         }
+        seen();
         // Until no event for a moment: a short one once every file written
         // was closed, a longer one while one may still be being written.
         let deadline = seen_at + MAX_SETTLE;
@@ -938,6 +949,57 @@ mod tests {
             fs::remove_file(d.join("src/a.rs")).unwrap();
             assert_eq!(next_change(&mut w).files, [d.join("src/a.rs")]);
             fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// A change is told the moment it is seen, before the watcher waits
+    /// for the files to settle: `giong dev status` says `building` from
+    /// then on, not after a file still being written settles.
+    #[test]
+    fn a_change_is_told_before_the_files_settle() {
+        for events in [true, false] {
+            let d = std::env::temp_dir()
+                .join(format!("giong-cli-seen-{}-{events}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(d.join("src")).unwrap();
+            fs::write(d.join("src/main.rs"), "fn main() {}").unwrap();
+            let mut w = if events {
+                Watcher::new(vec![d.clone()])
+            } else {
+                Watcher::polling(vec![d.clone()])
+            };
+            // A file written for 1 s, held open: the watcher waits for it.
+            let path = d.join("notes.md");
+            let writer = std::thread::spawn(move || {
+                use std::io::Write;
+                let mut f = fs::File::create(&path).unwrap();
+                for _ in 0..20 {
+                    f.write_all(b"line\n").unwrap();
+                    f.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let start = Instant::now();
+            let mut told = None;
+            let changes = loop {
+                if let Some(c) = w.next_with(POLL, &mut || {
+                    told.get_or_insert_with(Instant::now);
+                }) {
+                    break c;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "no change seen");
+            };
+            let returned = Instant::now();
+            writer.join().unwrap();
+            assert_eq!(changes.files, [d.join("notes.md")]);
+            let told = told.expect("the change was not told before it settled");
+            assert!(
+                returned.duration_since(told) >= Duration::from_millis(300),
+                "told {:?} before the end ({})",
+                returned.duration_since(told),
+                w.mode()
+            );
+            let _ = fs::remove_dir_all(&d);
         }
     }
 

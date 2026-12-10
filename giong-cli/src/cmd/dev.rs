@@ -625,7 +625,11 @@ impl Dev {
             json!({"watch": watcher.mode()}),
         );
         loop {
-            let changes = watcher.next(POLL);
+            // From the moment a change is seen, the build that serves is
+            // older than the files: status says so until the new one
+            // serves, though the files may take a while to settle.
+            let before = self.build.state;
+            let changes = watcher.next_with(POLL, &mut || self.change_seen());
             for note in watcher.take_notes() {
                 self.say("note", note, json!({}));
             }
@@ -667,10 +671,26 @@ impl Dev {
                 // Without a binary of the code as it is (the last build
                 // failed), a change to .env builds: the binary before the
                 // failure is old code.
-                Some(Change::Env) if self.exe.is_some() => self.restart(changed_at),
+                Some(Change::Env) if self.exe.is_some() => {
+                    // No build: the last one stands.
+                    self.build.state = before;
+                    self.restart(changed_at);
+                }
                 Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed),
-                None => {}
+                None => {
+                    self.build.state = before;
+                    self.write_state();
+                }
             }
+        }
+    }
+
+    /// A change was seen: until a build of it serves, `giong dev status`
+    /// says `building` (the files may still be settling, then cargo runs).
+    fn change_seen(&mut self) {
+        if self.build.state != "building" {
+            self.build.state = "building";
+            self.write_state();
         }
     }
 
@@ -692,6 +712,7 @@ impl Dev {
             return;
         }
         if let Some(pid) = self.same_build_serves(changed) {
+            self.write_state();
             self.say(
                 "note",
                 format!(
@@ -753,11 +774,9 @@ impl Dev {
     /// Builds; on failure the diagnostics are shown and the build that
     /// served is stopped ([`Dev::fail`]).
     fn build_once(&mut self, changed_at: Instant) -> bool {
-        // Cargo would wait for the store's pass to let go of its lock.
-        self.stop_store_pass();
-        self.fill_from_store();
         // A failure before this change no longer says why nothing serves:
-        // this build will (or it serves).
+        // this build will (or it serves). Said before the store's pass
+        // stops, which can take a moment.
         self.failure = None;
         self.build = BuildState {
             state: "building",
@@ -765,6 +784,9 @@ impl Dev {
             ..BuildState::default()
         };
         self.write_state();
+        // Cargo would wait for the store's pass to let go of its lock.
+        self.stop_store_pass();
+        self.fill_from_store();
         self.say("build", "building".into(), json!({}));
         let mut cargo_args = vec![
             "--package".to_string(),
@@ -863,8 +885,9 @@ impl Dev {
             return false;
         };
         self.exe = Some(exe);
+        // Written by the caller: until the new build serves (or the one
+        // that serves is kept), status still says `building`.
         self.build.state = "ok";
-        self.write_state();
         self.say(
             "built",
             format!(

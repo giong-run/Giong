@@ -6,3 +6,8 @@
   new binary has the same bytes and nothing else changed that a service could read while
   it runs (`.env`, a template, a static file or a migration read at start-up still
   restart it); a note says so.
+- **giong-cli**: right after a save, `giong dev status` said `serving` while the old build
+  still answered: until the files settled (up to 2 s while a file was still being
+  written), while the build store's pass stopped, and between the end of the build and the
+  start of the new one. It now says `building` from the moment the change is seen until
+  the new build starts (`starting`) and serves.
