@@ -39,9 +39,10 @@ impl TempDb {
         // (macOS): the count keeps two files of one run apart.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{{crate}}-test-{}-{n}.db", run_tag()));
+        let file = format!("{{crate}}-test-{}-{n}.db", run_tag());
+        let path = std::env::temp_dir().join(file);
         let db = {{crate}}::db::Db::open(&path, 2).unwrap();
-        db.setup({{crate}}::SCHEMA).unwrap();
+        db.migrate().unwrap();
         TempDb { path, db }
     }
 }
@@ -158,7 +159,9 @@ fn client() -> Client {
 #[test]
 fn health_and_ready() {
 {{#if sqlite}}
-    let Some((state, _temp)) = state() else { return };
+    let Some((state, _temp)) = state() else {
+        return;
+    };
 {{#else}}
     let Some(state) = state() else { return };
 {{/if}}
@@ -181,7 +184,11 @@ fn health_hello_and_echo() {
         let resp = client.get(&format!("{base}/health")).send().await.unwrap();
         assert_eq!((resp.status(), resp.text().unwrap()), (200, "ok"));
 
-        let resp = client.get(&format!("{base}/hello/Ada")).send().await.unwrap();
+        let resp = client
+            .get(&format!("{base}/hello/Ada"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!((resp.status(), resp.text().unwrap()), (200, "Hello, Ada!"));
 
         let resp = client
@@ -212,7 +219,10 @@ fn health_hello_and_echo() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 422);
-        assert!(resp.text().unwrap().contains("\"code\":\"message_too_long\""));
+        assert!(resp
+            .text()
+            .unwrap()
+            .contains("\"code\":\"message_too_long\""));
         let resp = client.get(&format!("{base}/nothing")).send().await.unwrap();
         assert_eq!(resp.status(), 404);
         assert!(resp.text().unwrap().contains("GIONG-E"));
@@ -224,7 +234,9 @@ fn health_hello_and_echo() {
 #[test]
 fn users_from_create_to_delete() {
 {{#if sqlite}}
-    let Some((state, _temp)) = state() else { return };
+    let Some((state, _temp)) = state() else {
+        return;
+    };
     let tag = run_tag();
     giong::block_on(async {
 {{#else}}
@@ -248,7 +260,10 @@ fn users_from_create_to_delete() {
         assert_eq!(resp.status(), 201, "{}", resp.text().unwrap());
         let created: serde_json::Value = serde_json::from_slice(resp.body()).unwrap();
         let id = created["id"].as_i64().unwrap();
-        assert_eq!(resp.header("location"), Some(format!("/users/{id}").as_str()));
+        assert_eq!(
+            resp.header("location"),
+            Some(format!("/users/{id}").as_str())
+        );
         assert_eq!(created["name"], "Ada Lovelace");
         assert!(created["created_at"].as_str().unwrap().ends_with('Z'));
 
@@ -273,14 +288,26 @@ fn users_from_create_to_delete() {
         assert!(resp.text().unwrap().contains("\"code\":\"invalid_name\""));
 
 {{#if redis}}
-        let first = client.get(&url(&format!("/users/{id}"))).send().await.unwrap();
+        let first = client
+            .get(&url(&format!("/users/{id}")))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(first.status(), 200);
         assert_eq!(first.header("x-cache"), Some("miss"));
-        let second = client.get(&url(&format!("/users/{id}"))).send().await.unwrap();
+        let second = client
+            .get(&url(&format!("/users/{id}")))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(second.header("x-cache"), Some("hit"));
         assert_eq!(first.body(), second.body());
 {{#else}}
-        let resp = client.get(&url(&format!("/users/{id}"))).send().await.unwrap();
+        let resp = client
+            .get(&url(&format!("/users/{id}")))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         assert!(resp.text().unwrap().contains("\"name\":\"Ada Lovelace\""));
 {{/if}}
@@ -305,7 +332,11 @@ fn users_from_create_to_delete() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 200, "{}", resp.text().unwrap());
-        let resp = client.get(&url(&format!("/users/{id}"))).send().await.unwrap();
+        let resp = client
+            .get(&url(&format!("/users/{id}")))
+            .send()
+            .await
+            .unwrap();
 {{#if redis}}
         assert_eq!(resp.header("x-cache"), Some("miss"));
 {{/if}}
@@ -345,16 +376,32 @@ fn users_from_create_to_delete() {
         let text = resp.text().unwrap();
         let exported: Vec<i64> = text
             .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["id"].as_i64().unwrap())
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["id"]
+                    .as_i64()
+                    .unwrap()
+            })
             .collect();
         assert!(ids.iter().all(|id| exported.contains(id)));
 
         for id in ids {
-            let resp = client.delete(&url(&format!("/users/{id}"))).send().await.unwrap();
+            let resp = client
+                .delete(&url(&format!("/users/{id}")))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 204);
-            let resp = client.get(&url(&format!("/users/{id}"))).send().await.unwrap();
+            let resp = client
+                .get(&url(&format!("/users/{id}")))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 404);
-            let resp = client.delete(&url(&format!("/users/{id}"))).send().await.unwrap();
+            let resp = client
+                .delete(&url(&format!("/users/{id}")))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 404);
         }
     });
@@ -399,5 +446,54 @@ fn counters() {
         let cleanup = giong_redis::Pool::new(giong_redis::Config::from_url(&redis_url).unwrap(), 1);
         assert!(cleanup.del(format!("counter:{name}")).await.unwrap());
     });
+}
+{{/if}}
+{{#if sqlite}}
+
+/// Every file of `migrations/` is in the binary and applied once, recorded
+/// as `giong db migrate` records it; an applied file that changed is refused.
+#[test]
+fn migrations_apply_once() {
+    use {{crate}}::migrations::{checksum, MIGRATIONS};
+    let temp = TempDb::new();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+    let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f.ends_with(".sql"))
+        .collect();
+    on_disk.sort();
+    let mut embedded: Vec<&str> = MIGRATIONS.iter().map(|m| m.file).collect();
+    embedded.sort();
+    assert_eq!(embedded, on_disk);
+    assert!(temp.db.migrate().unwrap().is_empty(), "applied twice");
+
+    // SHA-256 of the file, as giong db migrate records it.
+    assert_eq!(
+        checksum("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let conn = rusqlite::Connection::open(&temp.path).unwrap();
+    let mut rows = conn
+        .prepare("SELECT version, name, checksum FROM giong_migrations")
+        .unwrap();
+    let recorded: Vec<(i64, String, String)> = rows
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!recorded.is_empty());
+    for (version, name, sum) in &recorded {
+        let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
+        assert_eq!((name.as_str(), sum.clone()), (m.name, checksum(m.sql)));
+    }
+    drop(rows);
+    conn.execute("UPDATE giong_migrations SET checksum = 'edited'", [])
+        .unwrap();
+    let refused = temp.db.migrate().unwrap_err();
+    assert!(
+        refused.contains("changed after it was applied"),
+        "{refused}"
+    );
 }
 {{/if}}
