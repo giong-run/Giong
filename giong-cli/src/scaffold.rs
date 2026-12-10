@@ -611,6 +611,13 @@ mod tests {
                 };
                 assert_eq!(cargo.contains(&dep), o.has(db), "{o:?}: {dep}");
             }
+            // The bundled SQLite is the longest step of a release build:
+            // its C code is compiled at -O2.
+            assert_eq!(
+                cargo.contains("[profile.release.package.libsqlite3-sys]\nopt-level = 2\n"),
+                o.has(Db::Sqlite),
+                "{o:?}: {cargo}"
+            );
             // SQLite needs no server: nothing to start, in development or CI.
             let ci = &files
                 .iter()

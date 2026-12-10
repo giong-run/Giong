@@ -42,7 +42,14 @@ fn main() {
     if rustc_minor().is_some_and(|m| m >= 89) {
         println!("cargo::rustc-cfg=giong_file_lock");
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    // Read at run time, not with env!: the compiled build script is shared by
+    // every checkout that builds into one target directory (cargo hashes path
+    // packages relative to the workspace), and env! would make each of them
+    // embed the templates of whichever checkout built the script first.
+    let root = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+    )
+    .join("templates");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut files = Vec::new();
     walk(&root, &mut files);
