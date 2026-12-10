@@ -16,6 +16,7 @@ giong-mysql = { {{src_giong_mysql}} }
 {{#if redis}}
 giong-redis = { {{src_giong_redis}} }
 {{/if}}
-serde_json = "1"
+# JSON for the jobs and the log lines; giong-mcp has it already.
+giong-json = { {{src_giong_json}} }
 
 {{profiles}}

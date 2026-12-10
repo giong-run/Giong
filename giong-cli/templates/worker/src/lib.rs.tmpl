@@ -31,8 +31,7 @@ use std::time::Duration;
 /// Add your own kinds here. A job that returns an error is retried (or set
 /// aside); one that panics stops its worker's loop, as any panic would.
 pub fn run_job(payload: &str) -> Result<String, String> {
-    let job: serde_json::Value =
-        serde_json::from_str(payload).map_err(|e| format!("not JSON: {e}"))?;
+    let job = giong_json::parse(payload).map_err(|e| format!("not JSON: {e}"))?;
     match job["kind"].as_str() {
         Some("greet") => {
             let name = job["name"]
@@ -92,7 +91,7 @@ pub async fn run_next(
     match run_job(&payload) {
         Ok(result) => Ok(Outcome::Done(result)),
         Err(error) => {
-            let record = serde_json::json!({ "job": payload, "error": error }).to_string();
+            let record = giong_json::json!({ "job": payload, "error": error }).to_string();
             conn.query::<i64>(&cmd("LPUSH").arg(&queue.failed).arg(record))
                 .await?;
             Ok(Outcome::Failed(error))
@@ -323,6 +322,6 @@ pub async fn work(interval: Duration, limit: Option<u64>) -> u64 {
 fn log(event: &str, detail: &str) {
     println!(
         "{}",
-        serde_json::json!({ "event": event, "detail": detail })
+        giong_json::json!({ "event": event, "detail": detail })
     );
 }

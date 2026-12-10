@@ -380,6 +380,7 @@ const GIONG_CRATES: &[&str] = &[
     "giong-grpc",
     "giong-proto",
     "giong-grpc-build",
+    "giong-json",
 ];
 
 /// The Cargo profiles of every project (`giong doctor` checks the dev one).

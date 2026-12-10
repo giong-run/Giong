@@ -27,3 +27,12 @@
   import in the PostgreSQL and MySQL workers' tests), and the PostgreSQL worker's tests no
   longer fail now and then on a fresh database, where two of them created the tables at
   once.
+
+### Changed
+
+- **giong-cli**: the worker `giong new --template worker` writes reads its jobs and writes
+  its log lines with giong-json, which giong-mcp already brings, instead of serde_json: a
+  clean debug build of the timer worker took 8.60 s instead of 9.71 s (median of 6,
+  interleaved), the PostgreSQL and Redis workers about the same (12.05 s against 12.36 s,
+  11.75 s against 11.93 s). The keys of a log line now come in the order written
+  (`{"event":..,"detail":..}`).
