@@ -1,0 +1,21 @@
+
+The C2 column is the binary built from commit 2's code before its last doc and
+test edits (identical code; the commit's own binary gave the same counts to the
+decimal for spawn, tcp-echo, redis-get and postgres-query, h2 24522.2).
+idle-https heap and the rss rows move between runs on this loaded VM (base itself
+gave 866.3 and 919.5 for idle-https heap in three rounds; C2 919.5 three times).
+
+CPU time (getrusage of children, medians of 5 alternating runs, loaded VM):
+
+    tcp-echo 300k ops:  base 1.542 s (5.14 us/op)   C2 1.527 s (5.09 us/op)
+    redis-get 200k ops: base 1.228 s (6.14 us/op)   C2 1.208 s (6.04 us/op)
+    redis-get 200k ops (commit 2 alone, earlier build): base 1.280 s, deferral 1.260 s
+
+strace -c, 10,000 operations, io_uring_enter / sendto per operation:
+
+    redis-get       base 3.00 / 2.00   C2 2.00 / 2.00
+    postgres-query  base 3.00 / 2.00   C2 2.00 / 2.00
+    mysql-query     base 3.00 / 2.00   C2 2.00 / 2.00
+    tcp-echo, udp-echo, http1, http1-client  2.00 / 2.00 both
+
+Bare syscall on this VM: 94.5 ns (getppid loop, 2M calls, 3 runs: 94.2, 94.8, 94.5).
