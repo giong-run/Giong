@@ -170,6 +170,9 @@ while read -r name flags; do
     case "$flags" in *redis*) [ -n "${REDIS_URL:-}" ] || missing="${missing:+$missing and }REDIS_URL" ;; esac
     log="$WORK/$name.log"
     ok=1
+    # The subshell's status is read on its own line: in `( ... ) || ok=0`,
+    # bash would ignore `set -e` inside it, and a failing fmt, clippy or
+    # test run would pass unless the last step failed too.
     (
         cd "$dir" || exit 1
         set -e
@@ -185,7 +188,8 @@ while read -r name flags; do
         else
             smoke "$name" "${url_env[@]}"
         fi
-    ) >"$log" 2>&1 || ok=0
+    ) >"$log" 2>&1
+    [ $? = 0 ] || ok=0
     if [ "$ok" = 1 ] && [ "${GIONG_TEMPLATES_REQUIRE_DB:-0}" = 1 ] && grep -q SKIPPED "$log"; then
         echo "a test was skipped, but GIONG_TEMPLATES_REQUIRE_DB=1:"
         grep SKIPPED "$log"
