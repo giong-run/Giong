@@ -192,7 +192,7 @@ impl TaskWaker {
         })
     }
 
-    /// A waker for one poll of the main future that borrows the worker's
+    /// A waker for the polls of the main future that borrows the worker's
     /// reference, as [`Worker::run_batch`] lends one to each task: no count
     /// of its own, so that [`start_poll`](Self::start_poll) finds the
     /// worker's reference alone whenever the future keeps no waker, and

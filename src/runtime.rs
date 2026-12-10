@@ -1159,6 +1159,8 @@ impl Worker {
         // teardown runs and its in-flight I/O is cancelled through the driver.
         let mut fut = pin!(fut);
         let main = TaskWaker::main(self.shared.clone());
+        // Lent to each poll without a count of its own; `main` outlives it.
+        let waker = main.lend();
         let mut output = None;
         self.queue.borrow_mut().push_back(MAIN_TASK);
 
@@ -1166,7 +1168,6 @@ impl Worker {
             &mut || {
                 if output.is_none() {
                     main.start_poll();
-                    let waker = main.lend();
                     let mut cx = Context::from_waker(&waker);
                     if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
                         output = Some(value);
@@ -1176,13 +1177,13 @@ impl Worker {
             },
             &|| false,
         );
-        self.drain(&main);
+        self.drain(&main, &waker);
         output.expect("giong: event loop exited before the main future completed")
     }
 
     /// Graceful shutdown: after the main future is done, keeps running the
     /// remaining tasks until none are left or the grace period is over.
-    fn drain(&self, main: &Arc<TaskWaker>) {
+    fn drain(&self, main: &Arc<TaskWaker>, waker: &Waker) {
         if self.shutdown_grace.is_zero() || self.tasks.borrow().len() == 0 {
             return;
         }
@@ -1199,8 +1200,7 @@ impl Worker {
             &mut || {
                 if !expired {
                     main.start_poll();
-                    let waker = main.lend();
-                    let mut cx = Context::from_waker(&waker);
+                    let mut cx = Context::from_waker(waker);
                     expired = deadline.as_mut().poll(&mut cx).is_ready();
                 }
                 expired
