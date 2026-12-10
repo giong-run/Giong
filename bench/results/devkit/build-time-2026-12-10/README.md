@@ -218,7 +218,9 @@ above; "estimate" means read off the critical paths, not run.
    per-worker hook that giong-mcp reads (a hidden item in giong or giong-http), giong-mcp
    would compile beside giong-web instead of after it. Measured (the `web` feature off as
    a stand-in): web `--db none` 8.60 s → 7.57 s (-12%); no change with SQLite. New
-   (hidden) public item: owner's call.
+   (hidden) public item: owner's call. Done since, with the hook in giong:
+   [../mcp-without-web-2026-12-10/](../mcp-without-web-2026-12-10/README.md) measured
+   about -0.7 s (8%) on web `--db none`, no measurable change with SQLite.
 3. **giong-json and giong-web on `serde_core`** (`proposals/serde-core.patch`, builds and
    checks with and without `--cfg fuzzing`): no wait for syn and serde_derive. Measured:
    giong-json starts at 1.5 s instead of 5.3 s, but the wall time does not move until

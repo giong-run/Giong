@@ -1,0 +1,23 @@
+units: 36  wall: 9.53 s  crates: 19
+critical path (start .. end, held for):
+    0.16 ..   0.42   0.26 s  libc (build-script)   [next starts at its end]
+    0.42 ..   0.43   0.01 s  libc (build-script (run))   [next starts at its end]
+    0.43 ..   1.22   0.79 s  libc   [next starts at its rmeta]
+    1.23 ..   6.08   4.85 s  giong   [next starts at its rmeta]
+    5.11 ..   6.99   1.88 s  giong-http   [next starts at its rmeta]
+    6.66 ..   7.72   1.06 s  giong-web   [next starts at its rmeta]
+    7.59 ..   9.02   1.43 s  giong-mcp   [next starts at its end]
+    9.02 ..   9.53   0.51 s  web-none (web-none "bin")
+longest units (top 12):
+   4.85 s  giong  [1.23 .. 6.08]
+   2.00 s  serde_derive  [2.40 .. 4.40]
+   1.88 s  giong-http  [5.11 .. 6.99]
+   1.80 s  serde_core  [0.22 .. 2.02]
+   1.68 s  syn  [0.72 .. 2.40]
+   1.43 s  giong-mcp  [7.59 .. 9.02]
+   1.06 s  giong-web  [6.66 .. 7.72]
+   0.79 s  libc  [0.43 .. 1.22]
+   0.71 s  giong-flate  [0.77 .. 1.48]
+   0.69 s  serde_json  [2.11 .. 2.80]
+   0.69 s  giong-json  [4.80 .. 5.49]
+   0.52 s  web-none  [8.43 .. 8.95]
