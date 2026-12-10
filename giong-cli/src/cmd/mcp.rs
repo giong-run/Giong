@@ -4,9 +4,10 @@
 //! An agent registers it once (`giong ai init` writes the entry:
 //! `{"command": "giong", "args": ["mcp"]}`) and gets one tool per command
 //! that has a policy ([`POLICIES`]; `test`, `new`, `ai` and `dashboard` have none),
-//! built from the command's flags, which runs `giong <command> --json` and
-//! answers with its JSON document. `dev` is a tool for the words that
-//! return: `status` and `logs` read, and with `--allow-writes`
+//! built from the command's flags and its named parameters ([`PARAMS`]:
+//! `code`, `action`, ...; `words` is their older form), which runs `giong
+//! <command> --json` and answers with its JSON document. `dev` is a tool
+//! for the words that return: `status`, `logs` and `wait` read, and with `--allow-writes`
 //! `--background` starts the project's one runner and `stop` stops it; `giong
 //! dev` in the foreground never returns and is not a tool. `dev_status`
 //! (older) reads `.giong/dev.json` as it is.
@@ -124,7 +125,7 @@ pub const POLICIES: &[Policy] = &[
                 return Access::Never;
             }
             match words.first().copied() {
-                Some("status" | "logs") => Access::Read,
+                Some("status" | "logs" | "wait") => Access::Read,
                 Some("stop") if flags.contains(&"all") => Access::Never,
                 Some("stop") => Access::Write,
                 None if flags.contains(&"background") => Access::Write,
@@ -314,6 +315,98 @@ fn policy(name: &str) -> Option<&'static Policy> {
     POLICIES.iter().find(|p| p.name == name)
 }
 
+/// A parameter that stands for words after the command (after the
+/// action), such as `code` for `giong explain <code>`.
+pub struct Named {
+    pub name: &'static str,
+    /// Several words (an array of strings) rather than one (a string).
+    pub many: bool,
+    pub description: &'static str,
+}
+
+/// The named parameters of a tool, which take the place of its `words`:
+/// `action` is the first word, one of `actions`, and `named` the words
+/// after it, in order. `words` is still taken as an older form of the same
+/// (not with them). Tools not listed take their words as `words`.
+pub struct Params {
+    pub tool: &'static str,
+    /// The subcommands, as `action` (empty: the tool has none).
+    pub actions: &'static [&'static str],
+    pub named: &'static [Named],
+    /// The parameters the schema says are required.
+    pub required: &'static [&'static str],
+    /// The flags whose value is a whole number.
+    pub integers: &'static [&'static str],
+}
+
+pub const PARAMS: &[Params] = &[
+    Params {
+        tool: "explain",
+        actions: &[],
+        named: &[Named {
+            name: "code",
+            many: false,
+            description: "the code: GIONG-E5009, E5009, or a compiler code such as E0425",
+        }],
+        required: &["code"],
+        integers: &[],
+    },
+    Params {
+        tool: "dev",
+        // `wait` is giong dev's word for waiting until the build of the
+        // current files serves or fails.
+        actions: &["status", "logs", "stop", "wait"],
+        named: &[],
+        required: &[],
+        integers: &["lines"],
+    },
+    Params {
+        tool: "db",
+        actions: &["up", "down", "status", "new", "migrate", "reset"],
+        named: &[Named {
+            name: "name",
+            many: false,
+            description: "new: the migration's name",
+        }],
+        required: &[],
+        integers: &[],
+    },
+    Params {
+        tool: "env",
+        actions: &["show", "check", "init", "get"],
+        named: &[],
+        required: &[],
+        integers: &[],
+    },
+    Params {
+        tool: "record",
+        actions: &["list", "show", "save", "replay"],
+        named: &[Named {
+            name: "exchanges",
+            many: true,
+            description:
+                "show: one exchange number; save: numbers, ranges such as 3-7, last or all",
+        }],
+        required: &[],
+        integers: &[],
+    },
+    Params {
+        tool: "cache",
+        actions: &["status", "share", "fill", "gc"],
+        named: &[Named {
+            name: "dirs",
+            many: true,
+            description: "share: directories to share every cargo project under",
+        }],
+        required: &[],
+        integers: &[],
+    },
+];
+
+fn params(tool: &str) -> Option<&'static Params> {
+    PARAMS.iter().find(|p| p.tool == tool)
+}
+
 fn run(args: &Args) -> Result<Report, Failure> {
     // Standard output carries JSON-RPC: a report document there would break
     // the client, and printing nothing would look like success.
@@ -404,7 +497,8 @@ pub fn handle(msg: &Value, writes: bool) -> Option<Value> {
                 Err(why) => {
                     let mut e = error(id, -32602, &why.message);
                     if let Some(usage) = why.usage {
-                        e["error"]["data"] = json!({"usage": usage});
+                        e["error"]["data"] =
+                            json!({"code": Code::USAGE.to_string(), "usage": usage});
                     }
                     e
                 }
@@ -439,17 +533,37 @@ pub fn tools(writes: bool) -> Vec<Value> {
     let mut out: Vec<Value> = tool_commands(writes)
         .map(|(c, p)| {
             let mut props = Map::new();
+            let named = params(c.name);
+            if let Some(n) = named {
+                if !n.actions.is_empty() {
+                    props.insert("action", json!({"type": "string", "enum": n.actions}));
+                }
+                for w in n.named {
+                    let schema = if w.many {
+                        json!({"type": "array", "items": {"type": "string"}, "description": w.description})
+                    } else {
+                        json!({"type": "string", "description": w.description})
+                    };
+                    props.insert(w.name, schema);
+                }
+            }
             for f in c.flags {
                 let ty = match f.kind {
                     Kind::Switch => "boolean",
+                    Kind::Value if named.is_some_and(|n| n.integers.contains(&f.name)) => "integer",
                     Kind::Value => "string",
                 };
                 props.insert(f.name.to_string(), json!({"type": ty, "description": short(f.help)}));
             }
             if c.max_words > 0 {
+                let what = if named.is_some() {
+                    "deprecated: use the named parameters"
+                } else {
+                    "the words after the command"
+                };
                 props.insert("words",
                     json!({"type": "array", "items": {"type": "string"}, "maxItems": c.max_words,
-                           "description": "the words after the command"}),
+                           "description": what}),
                 );
             }
             if c.usage.contains("-- ") {
@@ -460,11 +574,15 @@ pub fn tools(writes: bool) -> Vec<Value> {
             }
             props.insert("dir", json!({"type": "string", "description": DIR}));
             let writes_here = writes && !p.writes.is_empty();
+            let mut schema = json!({"type": "object", "properties": props, "additionalProperties": false});
+            if let Some(n) = named.filter(|n| !n.required.is_empty()) {
+                schema["required"] = json!(n.required);
+            }
             json!({
                 "name": c.name,
                 "title": format!("giong {}", c.name),
                 "description": description(c, p, writes),
-                "inputSchema": {"type": "object", "properties": props, "additionalProperties": false},
+                "inputSchema": schema,
                 "annotations": {
                     "readOnlyHint": !writes_here,
                     "destructiveHint": writes_here && p.destructive,
@@ -479,7 +597,7 @@ pub fn tools(writes: bool) -> Vec<Value> {
         "title": "giong dev status",
         "description": "What a running giong dev serves: its pid, the service's pid and addresses, \
             the last build (state, errors, first error) and the log file, as .giong/dev.json \
-            keeps them. The dev tool with words [\"status\"] says the same with findings.",
+            keeps them. The dev tool with action \"status\" says the same with findings.",
         "inputSchema": {"type": "object", "properties": {
             "dir": {"type": "string", "description": DIR}
         }, "additionalProperties": false},
@@ -489,8 +607,9 @@ pub fn tools(writes: bool) -> Vec<Value> {
     out
 }
 
-/// The schema's description of `dir`, which every tool takes.
-const DIR: &str = "the project directory (default: where giong mcp runs)";
+/// The schema's description of `dir`, which every tool takes (the
+/// server's instructions say that the default is the current directory).
+const DIR: &str = "the project directory";
 
 /// A tool's description: the command's summary, what the tool reads and
 /// writes here and what it never does, and where the usage is.
@@ -674,58 +793,53 @@ struct Line {
     passthrough: Vec<String>,
 }
 
-/// Reads a tool call's arguments against the command's flags.
+/// Reads a tool call's arguments against the command's flags and named
+/// parameters.
 fn arguments(command: &'static Command, args: &Map) -> Result<Line, String> {
+    let named = params(command.name);
     let mut line = Line {
         words: Vec::new(),
         flags: Vec::new(),
         set: Vec::new(),
         passthrough: Vec::new(),
     };
+    let mut action: Option<String> = None;
+    let mut after: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut old_words = false;
     for (key, value) in args {
         match key.as_str() {
             "dir" => {}
-            // `code` names the one word explain takes, the way agents
-            // often pass it.
-            "code" if command.name == "explain" => {
-                let w = value.as_str().ok_or("code must be a string")?;
-                if w.starts_with('-') {
-                    return Err(format!("{w:?} is a flag, not a code"));
-                }
-                line.words.push(w.to_string());
+            "action" if named.is_some_and(|n| !n.actions.is_empty()) => {
+                let actions = named.map_or(&[][..], |n| n.actions);
+                let a = value
+                    .as_str()
+                    .filter(|a| actions.contains(a))
+                    .ok_or_else(|| format!("action must be one of {}", actions.join(", ")))?;
+                action = Some(a.to_string());
             }
             "words" => {
-                let given = value
-                    .as_array()
-                    .ok_or("words must be an array of strings")?;
-                for w in given {
-                    let w = w.as_str().ok_or("words must be an array of strings")?;
-                    if w.starts_with('-') {
-                        return Err(format!("{w:?} is a flag, not a word"));
-                    }
-                    line.words.push(w.to_string());
-                }
+                old_words = true;
+                line.words.extend(strings(value, "words")?);
             }
             "passthrough" if command.usage.contains("-- ") => {
-                let items = value
-                    .as_array()
-                    .ok_or("passthrough must be an array of strings")?;
-                for p in items {
-                    line.passthrough.push(
-                        p.as_str()
-                            .ok_or("passthrough must be an array of strings")?
-                            .to_string(),
-                    );
-                }
+                line.passthrough.extend(strings(value, "passthrough")?);
+            }
+            key if named.is_some_and(|n| n.named.iter().any(|w| w.name == key)) => {
+                let n = named.map_or(&[][..], |n| n.named);
+                let i = n.iter().position(|w| w.name == key).unwrap_or(0);
+                // Where several words may go, one alone is taken too,
+                // and a number as its digits ("exchanges": 3).
+                let given = match (value, word(value), n[i].many) {
+                    (Value::String(w), _, _) => vec![w.clone()],
+                    (_, Some(w), true) => vec![w],
+                    (_, None, true) => strings(value, key)?,
+                    (_, _, false) => return Err(format!("{key} must be a string")),
+                };
+                after.push((i, given));
             }
             flag => {
                 let Some(f) = command.flags.iter().find(|f| f.name == flag) else {
-                    let mut why = format!("giong {} has no option {flag:?}", command.name);
-                    if command.max_words > 0 {
-                        why += "; the words after the command go in \"words\", an array of \
-                                strings (see the tool's input schema)";
-                    }
-                    return Err(why);
+                    return Err(no_option(command, flag));
                 };
                 match (f.kind, value) {
                     (Kind::Switch, Value::Bool(true)) => line.flags.push(format!("--{flag}")),
@@ -739,7 +853,67 @@ fn arguments(command: &'static Command, args: &Map) -> Result<Line, String> {
             }
         }
     }
+    if old_words && (action.is_some() || !after.is_empty()) {
+        return Err(
+            "give the named parameters or \"words\" (their older form), not both".to_string(),
+        );
+    }
+    if action.is_none() && named.is_some_and(|n| !n.actions.is_empty()) {
+        if let Some((i, _)) = after.first() {
+            let name = named.map_or("", |n| n.named[*i].name);
+            return Err(format!("{name} goes with an action"));
+        }
+    }
+    after.sort_by_key(|(i, _)| *i);
+    line.words.extend(action);
+    line.words.extend(after.into_iter().flat_map(|(_, w)| w));
+    if let Some(w) = line.words.iter().find(|w| w.starts_with('-')) {
+        return Err(format!("{w:?} is a flag, not a word"));
+    }
     Ok(line)
+}
+
+/// A string, or a number as its digits.
+fn word(value: &Value) -> Option<String> {
+    match value {
+        Value::String(w) => Some(w.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// An array of strings, for `key`.
+fn strings(value: &Value, key: &str) -> Result<Vec<String>, String> {
+    let why = || format!("{key} must be an array of strings");
+    value
+        .as_array()
+        .ok_or_else(why)?
+        .iter()
+        .map(|w| w.as_str().map(str::to_string).ok_or_else(why))
+        .collect()
+}
+
+/// Why `flag` is refused, with the parameters the tool takes.
+fn no_option(command: &Command, flag: &str) -> String {
+    let mut takes: Vec<&str> = Vec::new();
+    if let Some(n) = params(command.name) {
+        if !n.actions.is_empty() {
+            takes.push("action");
+        }
+        takes.extend(n.named.iter().map(|w| w.name));
+    } else if command.max_words > 0 {
+        takes.push("words");
+    }
+    takes.extend(command.flags.iter().map(|f| f.name));
+    if command.usage.contains("-- ") {
+        takes.push("passthrough");
+    }
+    takes.push("dir");
+    format!(
+        "giong {} has no option {flag:?}; the tool takes {}",
+        command.name,
+        takes.join(", ")
+    )
 }
 
 fn dev_status(dir: Option<PathBuf>) -> Value {
@@ -836,9 +1010,12 @@ mod tests {
         assert_eq!(by_name, ["explain", "--json", "GIONG-E5009"]);
         assert!(line("explain", json!({"code": "--all"}), false).is_err());
         assert!(line("explain", json!({"code": 5009}), false).is_err());
-        // Only explain: another command's unknown option says where words go.
+        // Only explain: another command's unknown option says what the tool
+        // takes.
         let e = line("dev", json!({"args": ["logs"]}), false).unwrap_err();
-        assert!(e.contains("\"words\""), "{e}");
+        assert!(e.contains("the tool takes action, "), "{e}");
+        let e = line("clean", json!({"args": ["x"]}), false).unwrap_err();
+        assert!(e.contains("the tool takes words, "), "{e}");
         let e = line("dev", json!({"code": "x"}), false).unwrap_err();
         assert!(e.contains("no option \"code\""), "{e}");
     }
@@ -900,6 +1077,180 @@ mod tests {
             "an aside (default that never closes"
         );
         assert_eq!(short("no aside"), "no aside");
+    }
+
+    /// The named parameters make the command line the words made, and the
+    /// words are still taken alone.
+    #[test]
+    fn named_parameters_stand_for_the_words() {
+        let same = |named: Value, words: Value, argv: &[&str]| {
+            let by_name = line(argv[0], named, true).unwrap();
+            assert_eq!(by_name, argv);
+            assert_eq!(line(argv[0], words, true).unwrap(), argv);
+        };
+        same(
+            json!({"action": "logs", "lines": 5}),
+            json!({"words": ["logs"], "lines": "5"}),
+            &["dev", "--json", "logs", "--lines=5"],
+        );
+        same(
+            json!({"action": "status", "all": true}),
+            json!({"words": ["status"], "all": true}),
+            &["dev", "--json", "status", "--all"],
+        );
+        same(
+            json!({"name": "add_age", "action": "new"}),
+            json!({"words": ["new", "add_age"]}),
+            &["db", "--json", "new", "add_age"],
+        );
+        same(
+            json!({"action": "init"}),
+            json!({"words": ["init"]}),
+            &["env", "--json", "init"],
+        );
+        same(
+            json!({"action": "show", "exchanges": 3}),
+            json!({"words": ["show", "3"]}),
+            &["record", "--json", "show", "3"],
+        );
+        same(
+            json!({"action": "save", "exchanges": ["2", "4-6"], "name": "users"}),
+            json!({"words": ["save", "2", "4-6"], "name": "users"}),
+            &["record", "--json", "save", "2", "4-6", "--name=users"],
+        );
+        same(
+            json!({"action": "share", "dirs": ["a", "b"]}),
+            json!({"words": ["share", "a", "b"]}),
+            &["cache", "--json", "share", "a", "b"],
+        );
+        same(
+            json!({"code": "E5000"}),
+            json!({"words": ["E5000"]}),
+            &["explain", "--json", "E5000"],
+        );
+        // dev wait reads, as status does.
+        assert_eq!(
+            line("dev", json!({"action": "wait"}), false).unwrap(),
+            ["dev", "--json", "wait"]
+        );
+        // The policy reads the action as the word it is.
+        let e = line("db", json!({"action": "reset", "yes": true}), true).unwrap_err();
+        assert!(e.contains("never run as a tool"), "{e}");
+        let e = line("env", json!({"action": "get"}), true).unwrap_err();
+        assert!(e.contains("never run as a tool"), "{e}");
+        let e = line("db", json!({"action": "up"}), false).unwrap_err();
+        assert!(e.contains("--allow-writes"), "{e}");
+    }
+
+    #[test]
+    fn wrong_named_parameters_are_refused_with_the_usage() {
+        let e = line("dev", json!({"action": "restart"}), true).unwrap_err();
+        assert_eq!(e, "action must be one of status, logs, stop, wait");
+        assert!(line("dev", json!({"action": 1}), true).is_err());
+        let e = line("db", json!({"name": "x"}), true).unwrap_err();
+        assert_eq!(e, "name goes with an action");
+        assert!(line("db", json!({"action": "new", "name": ["x"]}), true).is_err());
+        assert!(line("cache", json!({"action": "share", "dirs": [1]}), true).is_err());
+        assert!(line("cache", json!({"action": "share", "dirs": ["--all"]}), true).is_err());
+        // explain has no action.
+        assert!(line("explain", json!({"action": "x"}), true).is_err());
+        // Both forms at once: refused, as a usage error with the usage.
+        for both in [
+            json!({"action": "logs", "words": ["logs"]}),
+            json!({"words": ["status"], "action": "status"}),
+        ] {
+            let e = line("dev", both, true).unwrap_err();
+            assert!(e.contains("not both"), "{e}");
+        }
+        let e = line(
+            "explain",
+            json!({"code": "E5000", "words": ["E5000"]}),
+            true,
+        )
+        .unwrap_err();
+        assert!(e.contains("not both"), "{e}");
+        let e = handle(
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": "record", "arguments": {"action": "list", "words": ["list"]}}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(e["error"]["code"], -32602);
+        assert_eq!(e["error"]["data"]["code"], "GIONG-E5000");
+        assert_eq!(
+            e["error"]["data"]["usage"],
+            super::super::record::COMMAND.usage
+        );
+    }
+
+    #[test]
+    fn the_schema_names_the_parameters() {
+        let explain = &tool(false, "explain")["inputSchema"];
+        assert_eq!(explain["required"], json!(["code"]));
+        assert_eq!(explain["properties"]["code"]["type"], "string");
+        let dev = &tool(false, "dev")["inputSchema"];
+        assert_eq!(
+            dev["properties"]["action"]["enum"],
+            json!(["status", "logs", "stop", "wait"])
+        );
+        assert_eq!(dev["properties"]["lines"]["type"], "integer");
+        for (name, actions) in [
+            (
+                "db",
+                json!(["up", "down", "status", "new", "migrate", "reset"]),
+            ),
+            ("env", json!(["show", "check", "init", "get"])),
+            ("record", json!(["list", "show", "save", "replay"])),
+            ("cache", json!(["status", "share", "fill", "gc"])),
+        ] {
+            assert_eq!(
+                tool(true, name)["inputSchema"]["properties"]["action"]["enum"],
+                actions
+            );
+        }
+        assert_eq!(
+            tool(true, "db")["inputSchema"]["properties"]["name"]["type"],
+            "string"
+        );
+        assert_eq!(
+            tool(true, "record")["inputSchema"]["properties"]["exchanges"]["type"],
+            "array"
+        );
+        assert_eq!(
+            tool(true, "cache")["inputSchema"]["properties"]["dirs"]["type"],
+            "array"
+        );
+        // words: still in the schema (an older client sends it), required
+        // nowhere, and marked as the older form where named ones exist.
+        for t in tools(true) {
+            let schema = &t["inputSchema"];
+            let required = schema["required"].as_array().cloned().unwrap_or_default();
+            assert!(!required.contains(&json!("words")), "{t}");
+            let words = &schema["properties"]["words"];
+            if params(t["name"].as_str().unwrap()).is_some() {
+                assert!(
+                    words["description"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("deprecated"),
+                    "{t}"
+                );
+            }
+        }
+        // Every action is a word its command knows (wait comes with giong
+        // dev wait), and the policy decides each.
+        for p in PARAMS {
+            let command = COMMANDS.iter().find(|c| c.name == p.tool).unwrap();
+            for a in p.actions {
+                assert!(
+                    command.usage.contains(&format!("giong {} {a}", p.tool))
+                        || command.usage.contains(&format!("giong {} [{a}]", p.tool))
+                        || *a == "wait",
+                    "{} {a}",
+                    p.tool
+                );
+            }
+        }
     }
 
     fn names(writes: bool) -> Vec<String> {
