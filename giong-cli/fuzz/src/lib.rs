@@ -15,6 +15,9 @@ pub mod args;
 pub mod dotenv;
 #[path = "../../src/host.rs"]
 pub mod host;
+#[cfg(target_os = "linux")]
+#[path = "../../src/inotify.rs"]
+pub mod inotify;
 #[path = "../../src/watch.rs"]
 pub mod watch;
 #[path = "../../src/lint.rs"]
