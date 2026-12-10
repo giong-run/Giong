@@ -345,6 +345,24 @@ fn a_large_request_at_the_head_holds_back_smaller_ones() {
 }
 
 #[test]
+fn acquiring_zero_permits_succeeds_at_once_even_behind_waiters() {
+    giong::block_on(async {
+        let sem = Semaphore::new(0);
+        let mut waiting = pin!(sem.acquire());
+        assert!(poll_once(waiting.as_mut()).is_pending());
+        // As documented: `n == 0` succeeds at once, unless closed.
+        let mut none = pin!(sem.acquire_many(0));
+        match poll_once(none.as_mut()) {
+            Poll::Ready(p) => assert_eq!(p.unwrap().num_permits(), 0),
+            Poll::Pending => panic!("acquire_many(0) waited behind another request"),
+        }
+        sem.close();
+        let mut closed = pin!(sem.acquire_many(0));
+        assert!(matches!(poll_once(closed.as_mut()), Poll::Ready(Err(_))));
+    });
+}
+
+#[test]
 fn cancelling_the_head_lets_smaller_requests_through() {
     giong::block_on(async {
         let sem = Semaphore::new(1);
