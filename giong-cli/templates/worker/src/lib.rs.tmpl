@@ -306,6 +306,8 @@ pub async fn tick(count: u64) -> String {
 /// Runs `tick` every `interval` until the service is asked to stop, or
 /// `limit` ticks when one is given (for tests).
 pub async fn work(interval: Duration, limit: Option<u64>) -> u64 {
+    // A line at once, so the log shows the worker runs before the first tick.
+    log("start", &format!("tick every {interval:?}"));
     let mut count = 0;
     while limit.map_or(true, |l| count < l) {
         if giong::until_shutdown(giong::time::sleep(interval)).await.is_none() {

@@ -18,3 +18,7 @@
   generated client, and the `AGENTS.md` that `giong ai init` writes tells an agent to call
   it with `grpcurl`; for a project that serves nothing, such as a worker, it points at
   `giong dev logs` instead.
+- **giong-cli**: the timer worker `giong new --template worker` writes logs a `start` line
+  at once instead of first at its first tick (10 s later by default), and its
+  `.env.example` lists `INTERVAL_SECS`, which `src/main.rs` documented but `.env.example`
+  left out; the queue workers' `.env.example` lists `QUEUE` (and `POLL_MS`), commented out.

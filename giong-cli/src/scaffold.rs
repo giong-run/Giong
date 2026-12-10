@@ -723,6 +723,45 @@ mod tests {
         }
     }
 
+    /// Every variable a worker's `src/main.rs` documents is in
+    /// `.env.example`, where a newcomer looks for what to set: a worker has
+    /// few, and each changes what it does.
+    #[test]
+    fn every_worker_variable_is_in_the_env_example() {
+        for o in every_choice()
+            .into_iter()
+            .filter(|o| o.template == Template::Worker)
+        {
+            let files = render(&o).unwrap();
+            let text = |path: &str| &files.iter().find(|f| f.path == path).unwrap().text;
+            let example = text(".env.example");
+            for row in text("src/main.rs")
+                .lines()
+                .filter_map(|l| l.strip_prefix("//! | `"))
+            {
+                for var in row.split(" |").next().unwrap().split(", ") {
+                    let var = var.trim_matches('`');
+                    assert!(
+                        example.contains(&format!("{var}=")),
+                        "{o:?}: .env.example lacks {var}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A timer worker logs when it starts, not only at its first tick (10 s
+    /// later by default), so `giong dev logs` shows at once that it runs.
+    #[test]
+    fn a_timer_worker_logs_at_start() {
+        let files = render(&Options::new("my-worker", Template::Worker)).unwrap();
+        let lib = &files.iter().find(|f| f.path == "src/lib.rs").unwrap().text;
+        let work = lib.find("pub async fn work(").unwrap();
+        let start = lib[work..].find("log(\"start\"").expect("a start line");
+        let tick = lib[work..].find("log(\"tick\"").unwrap();
+        assert!(start < tick, "{lib}");
+    }
+
     #[test]
     fn every_template_file_is_used() {
         let mut used = std::collections::BTreeSet::new();
