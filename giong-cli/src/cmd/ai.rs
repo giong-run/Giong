@@ -175,13 +175,68 @@ fn command_rows(offer: &Offer) -> String {
     rows
 }
 
+/// What the project serves, read from its manifest: it decides how an agent
+/// tries the running service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Serves {
+    /// HTTP, or not known: tried with curl.
+    Http,
+    /// gRPC (a giong-grpc dependency): curl cannot call it.
+    Grpc,
+    /// Nothing (a giong project with no giong-web, giong-http or
+    /// giong-grpc, such as the worker of `giong new`).
+    Nothing,
+}
+
+impl Serves {
+    fn of(root: &Path) -> Serves {
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+        let names = |krate: &str| {
+            manifest.lines().any(|l| {
+                let l = l.trim_start();
+                l.starts_with(&format!("{krate} ")) || l.starts_with(&format!("{krate}="))
+            })
+        };
+        if names("giong-grpc") {
+            Serves::Grpc
+        } else if names("giong") && !names("giong-web") && !names("giong-http") {
+            Serves::Nothing
+        } else {
+            Serves::Http
+        }
+    }
+
+    /// How step 3 of the local development flow tries the service.
+    fn try_it(self) -> &'static str {
+        match self {
+            Serves::Http => {
+                "Try it with `curl` on the printed address. Refused, or not what you expected: ask\n   \
+                 `giong dev status --json`.\n"
+            }
+            Serves::Grpc => {
+                "Call it with `grpcurl` (curl cannot speak gRPC): reflection is on, so\n   \
+                 `grpcurl -plaintext 127.0.0.1:PORT list` names its services and\n   \
+                 `grpcurl -plaintext -d '{\"name\": \"Ada\"}' 127.0.0.1:PORT <package>.<Service>/<Method>`\n   \
+                 calls one (`src/main.rs` has the exact line; PORT is the printed address's). The tests\n   \
+                 call it with the generated client. Refused, or not what you expected: ask\n   \
+                 `giong dev status --json`.\n"
+            }
+            Serves::Nothing => {
+                "It listens on no address: `giong dev logs --lines 100` shows what it does. Not what\n   \
+                 you expected: ask `giong dev status --json`.\n"
+            }
+        }
+    }
+}
+
 /// How to work on the service: one `giong dev` per project, started once and
 /// kept, the way `npm run dev` is.
-fn dev_flow(offer: &Offer) -> &'static str {
+fn dev_flow(offer: &Offer, serves: Serves) -> String {
     if !offer.dev_background {
-        return "";
+        return String::new();
     }
-    "\n### Local development\n\n\
+    let try_it = serves.try_it();
+    format!("\n### Local development\n\n\
      One project folder, one runner, on this machine, like `npm run dev`:\n\n\
      1. At the start, run `giong dev --background`. It builds, starts the service, waits until\n   \
      it serves, prints its address (`http://127.0.0.1:PORT`) and returns; if one already runs\n   \
@@ -191,8 +246,8 @@ fn dev_flow(offer: &Offer) -> &'static str {
      a connection. A change that does not compile or does not start stops the service: no old\n   \
      build answers, a request is refused until the code works, and the next save serves again.\n\
      3. After each edit, run `giong dev wait --json`: it returns once the build of the files as\n   \
-     they are now serves (exit 0), or with the error that stopped it (exit 1). Then try it\n   \
-     with `curl` on the printed address; not what you expected: ask `giong dev status --json`.\n\
+     they are now serves (exit 0), or with the error that stopped it (exit 1). Then:\n   \
+     {try_it}\
      4. `giong dev status --json` says whether it is building, starting, serving or failed\n   \
      (`state`) and its `urls`; when it failed, `failure` says why: `code`, `title`, the\n   \
      compiler's errors or the service's last lines in `detail`, and `fix`. A request that\n   \
@@ -201,12 +256,12 @@ fn dev_flow(offer: &Offer) -> &'static str {
      5. `giong dev stop` when you are done. `--all` on `status` and `stop` covers every project\n   \
      on this machine.\n\n\
      Do not run the service with `cargo run`, `cargo build --release`, Docker or a second\n\
-     terminal. One `giong dev` per project.\n"
+     terminal. One `giong dev` per project.\n")
 }
 
-fn agents_block(version: &str, offer: &Offer) -> String {
+fn agents_block(version: &str, offer: &Offer, serves: Serves) -> String {
     let rows = command_rows(offer);
-    let dev = dev_flow(offer);
+    let dev = dev_flow(offer, serves);
     let mcp = if offer.mcp {
         "\nThe `giong` MCP server in `.mcp.json` serves the commands that only read (`check`, `doctor`,\n\
          `explain`, ...) as tools; `fix` and the other changes join them only under\n\
@@ -602,7 +657,7 @@ fn target(root: &Path, rel: &str) -> Result<PathBuf, String> {
 /// The changes for a project root, without writing anything: each file's
 /// name, the path it is written to, and what happens to it.
 fn plan(root: &Path, version: &str, offer: &Offer) -> Vec<(String, PathBuf, Change)> {
-    let block = agents_block(version, offer);
+    let block = agents_block(version, offer, Serves::of(root));
     let agents_new = format!(
         "# AGENTS.md\n\nInstructions for coding agents working on this project.\n\n{block}\n\
          ## This project\n\nAdd what an agent should know about this project here, outside the \
@@ -1049,7 +1104,7 @@ mod tests {
     #[test]
     fn agents_learn_one_dev_runner() {
         let all = Offer::all();
-        let agents = agents_block("1.5.0", &all);
+        let agents = agents_block("1.5.0", &all, Serves::Http);
         for step in [
             "giong dev --background",
             "giong dev status",
@@ -1066,7 +1121,7 @@ mod tests {
             dev_background: false,
             ..all
         };
-        let agents = agents_block("1.5.0", &older);
+        let agents = agents_block("1.5.0", &older, Serves::Http);
         assert!(!agents.contains("--background"), "{agents}");
         assert!(agents.contains("`giong dev`"));
         assert!(!cursor_rule(&older).contains("giong dev"));
@@ -1075,6 +1130,46 @@ mod tests {
             .iter()
             .any(|c| c.name == "dev" && c.flags.iter().any(|f| f.name == "background"));
         assert_eq!(Offer::here().dev_background, has);
+    }
+
+    /// How an agent tries the service depends on what it serves: curl
+    /// cannot call a gRPC service, and a worker serves nothing.
+    #[test]
+    fn agents_learn_how_to_try_what_the_project_serves() {
+        for (deps, serves, says, never) in [
+            (
+                "giong = \"1\"\ngiong-web = \"1\"\n",
+                Serves::Http,
+                "Try it with `curl`",
+                "grpcurl",
+            ),
+            (
+                "giong = \"1\"\ngiong-http = \"1\"\ngiong-grpc = \"1\"\n",
+                Serves::Grpc,
+                "grpcurl -plaintext",
+                "Try it with `curl`",
+            ),
+            (
+                "giong = \"1\"\ngiong-mcp = \"1\"\n",
+                Serves::Nothing,
+                "listens on no address",
+                "curl",
+            ),
+            ("", Serves::Http, "Try it with `curl`", "grpcurl"),
+        ] {
+            let dir = scratch("serves");
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"x\"\n\n[dependencies]\n{deps}"),
+            )
+            .unwrap();
+            assert_eq!(Serves::of(&dir), serves, "{deps}");
+            assert!(every(&dir).findings.is_empty());
+            let agents = read(&dir, "AGENTS.md");
+            assert!(agents.contains(says), "{deps}: {agents}");
+            assert!(!agents.contains(never), "{deps}: {agents}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

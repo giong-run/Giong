@@ -53,7 +53,10 @@ fn a_stream_of_greetings() {
         while let Some(reply) = replies.message().await.unwrap() {
             lines.push(reply.message().unwrap().message().to_owned());
         }
-        assert_eq!(lines, ["Hello, Ada (1)!", "Hello, Ada (2)!", "Hello, Ada (3)!"]);
+        assert_eq!(
+            lines,
+            ["Hello, Ada (1)!", "Hello, Ada (2)!", "Hello, Ada (3)!"]
+        );
 
         let too_many = HelloRequest {
             name: "Ada",

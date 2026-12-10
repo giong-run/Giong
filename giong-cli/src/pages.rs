@@ -4962,12 +4962,13 @@ Raised by the `giong` command (giong-cli): `giong db` migrate, status and reset.
 
 ## What happened
 
-`giong db` runs SQL through the database's own client. For a database `giong db up` started it uses the client inside the container; for any other `DATABASE_URL` it needs `psql` or `mysql` installed here, and it is not.
+`giong db` runs SQL through the database's own client. For a database `giong db up` started it uses the client inside the container; for any other `DATABASE_URL` it needs `psql` or `mysql` installed here, and it is not. For SQLite it needs the `sqlite3` shell.
 
 ## How to fix it
 
 - Install the client: `postgresql-client` (`brew install libpq` on a Mac) or `mysql-client` / `mariadb-client`.
 - Or let `giong db up` start the development database.
+- SQLite: install the `sqlite3` shell (`apt install sqlite3`, `brew install sqlite`; macOS has it). The service of a SQLite project from `giong new` does not need it: it applies the files of `migrations/` itself when it starts (`src/migrations.rs`), so `giong dev` applies a new migration when you save it, and `giong db status` only reports the shell missing, as a warning.
 
 [All error codes](README.md)
 "#),

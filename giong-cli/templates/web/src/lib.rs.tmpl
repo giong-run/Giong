@@ -75,6 +75,7 @@ use giong_web::{App, Error, Req, Response, Router, Sink};
 
 {{#if sqlite}}
 pub mod db;
+pub mod migrations;
 {{/if}}
 {{#if sql}}
 mod users;
@@ -112,7 +113,7 @@ pub struct State {
 {{/if}}
 }
 
-{{#if sql}}
+{{#if sql_server}}
 /// The tables, created at startup when they are missing.
 pub const SCHEMA: &str = include_str!("../migrations/0001_init.sql");
 

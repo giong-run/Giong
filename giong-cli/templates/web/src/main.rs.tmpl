@@ -1,7 +1,11 @@
 //! Starts the service: reads the configuration from the environment,
-{{#if sql}}
+{{#if sqlite}}
+//! applies the migrations, then serves on every core.
+{{/if}}
+{{#if sql_server}}
 //! creates the tables, then serves on every core.
-{{#else}}
+{{/if}}
+{{#if !sql}}
 //! then serves on every core.
 {{/if}}
 //!
@@ -72,7 +76,7 @@ use giong_web::Server;
 {{#if sqlite}}
 use {{crate}}::db::Db;
 {{/if}}
-{{#if sql}}
+{{#if sql_server}}
 use {{crate}}::{app, AccessLog, State, SCHEMA};
 {{#else}}
 use {{crate}}::{app, AccessLog, State};
@@ -129,8 +133,8 @@ fn settings() -> Result<Settings, String> {
     let db = DbConfig::from_url(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
 {{/if}}
 {{#if mysql}}
-    let url = var("DATABASE_URL")
-        .ok_or("DATABASE_URL is not set; give mysql://user:password@host/db")?;
+    let url =
+        var("DATABASE_URL").ok_or("DATABASE_URL is not set; give mysql://user:password@host/db")?;
     let db = DbConfig::from_url(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
 {{/if}}
 {{#if sqlite}}
@@ -229,12 +233,13 @@ fn sqlite_path(url: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("DATABASE_URL={url:?}: give sqlite:path/to/file.db"))
 }
 
-/// Creates the tables, once, before the workers start. The statements of
-/// `migrations/0001_init.sql` only create what is missing; `giong db migrate`
-/// applies that file and the ones you add after it.
+/// Applies the files of `migrations/` that are not applied yet, once,
+/// before the workers start: `giong db new <name>` writes the next one.
 fn migrate(db: &Db) -> Result<(), String> {
-    db.setup(SCHEMA)
-        .map_err(|e| format!("creating the tables: {e}"))
+    for file in db.migrate()? {
+        eprintln!("{{name}}: applied migrations/{file}");
+    }
+    Ok(())
 }
 
 {{/if}}
@@ -273,6 +278,9 @@ fn main() -> ExitCode {
     let _mcp = giong_mcp::start_from_env(&runtime.handle());
     let result = runtime.run(move |_worker| {
         // Everything a worker uses is its own: pools, app, listener.
+{{#if !db}}
+        let state = State { greeting: "Hello" };
+{{#else}}
         let state = State {
 {{#if postgres}}
             db: giong_postgres::Pool::new(settings.db.clone(), settings.db_pool),
@@ -290,10 +298,8 @@ fn main() -> ExitCode {
 {{#if redis & !sql}}
             redis: giong_redis::Pool::new(settings.redis.clone(), settings.redis_pool),
 {{/if}}
-{{#if !db}}
-            greeting: "Hello",
-{{/if}}
         };
+{{/if}}
         let log = if settings.access_log {
             AccessLog::Stdout
         } else {

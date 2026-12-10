@@ -380,6 +380,7 @@ const GIONG_CRATES: &[&str] = &[
     "giong-grpc",
     "giong-proto",
     "giong-grpc-build",
+    "giong-json",
 ];
 
 /// The Cargo profiles of every project (`giong doctor` checks the dev one).
@@ -564,6 +565,19 @@ mod tests {
             assert!(paths.iter().any(|p| p.starts_with("tests/")), "{o:?}");
             let sql = o.has(Db::Postgres) || o.has(Db::Mysql) || o.has(Db::Sqlite);
             assert_eq!(paths.contains(&"migrations/0001_init.sql"), sql, "{o:?}");
+            // A SQLite service applies every migration itself, from the
+            // binary: nothing to install, and a container has them too.
+            let sqlite = o.has(Db::Sqlite);
+            assert_eq!(paths.contains(&"src/migrations.rs"), sqlite, "{o:?}");
+            if sqlite {
+                let build = &files.iter().find(|f| f.path == "build.rs").unwrap().text;
+                assert!(
+                    build.contains("cargo:rerun-if-changed=migrations"),
+                    "{build}"
+                );
+                let main = &files.iter().find(|f| f.path == "src/main.rs").unwrap().text;
+                assert!(main.contains("db.migrate()") && !main.contains("SCHEMA"));
+            }
             for f in &files {
                 let tag_left = f.text.match_indices("{{").any(|(i, _)| {
                     f.text[i + 2..]
@@ -658,10 +672,102 @@ mod tests {
                 assert_eq!(text.contains("giong dev                "), !background);
                 assert_eq!(
                     text.contains("Try the service on the address it prints"),
-                    background && template != Template::Worker
+                    background && template == Template::Web
+                );
+                // curl cannot call gRPC: the README shows what can.
+                assert_eq!(
+                    text.contains("grpcurl -plaintext"),
+                    template == Template::Grpc
                 );
             }
         }
+    }
+
+    /// Each dependency of a project is used where Cargo looks for it: a
+    /// `[dependencies]` crate by `src/` or `build.rs`, a `[dev-dependencies]`
+    /// one by `tests/` too, a `[build-dependencies]` one by `build.rs`.
+    /// Cargo warns about the rest (`unused dependency`), which `giong check`
+    /// does not show, and each costs build time.
+    #[test]
+    fn every_dependency_is_used() {
+        for o in every_choice() {
+            let files = render(&o).unwrap();
+            let text = |prefixes: &[&str]| -> String {
+                files
+                    .iter()
+                    .filter(|f| prefixes.iter().any(|p| f.path.starts_with(p)))
+                    .map(|f| f.text.as_str())
+                    .collect()
+            };
+            let cargo = &files.iter().find(|f| f.path == "Cargo.toml").unwrap().text;
+            let mut section = "";
+            for line in cargo.lines() {
+                if line.starts_with('[') {
+                    section = line;
+                    continue;
+                }
+                let Some((krate, _)) = line.split_once(" = ") else {
+                    continue;
+                };
+                if line.starts_with('#') || !section.ends_with("dependencies]") {
+                    continue;
+                }
+                let users = match section {
+                    "[dependencies]" => text(&["src/", "build.rs"]),
+                    "[dev-dependencies]" => text(&["src/", "tests/"]),
+                    "[build-dependencies]" => text(&["build.rs"]),
+                    other => panic!("{o:?}: section {other}"),
+                };
+                // The code build.rs generates from the .proto uses it.
+                if o.template == Template::Grpc && krate == "giong-proto" {
+                    continue;
+                }
+                let ident = krate.replace('-', "_");
+                let used = users.contains(&format!("{ident}::"))
+                    || users.contains(&format!("use {ident}"))
+                    || users.contains(&format!("{ident}!"));
+                assert!(used, "{o:?}: {section} {krate} is never used");
+            }
+        }
+    }
+
+    /// Every variable a worker's `src/main.rs` documents is in
+    /// `.env.example`, where a newcomer looks for what to set: a worker has
+    /// few, and each changes what it does.
+    #[test]
+    fn every_worker_variable_is_in_the_env_example() {
+        for o in every_choice()
+            .into_iter()
+            .filter(|o| o.template == Template::Worker)
+        {
+            let files = render(&o).unwrap();
+            let text = |path: &str| &files.iter().find(|f| f.path == path).unwrap().text;
+            let example = text(".env.example");
+            for row in text("src/main.rs")
+                .lines()
+                .filter_map(|l| l.strip_prefix("//! | `"))
+            {
+                for var in row.split(" |").next().unwrap().split(", ") {
+                    let var = var.trim_matches('`');
+                    assert!(
+                        example.contains(&format!("{var}=")),
+                        "{o:?}: .env.example lacks {var}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A timer worker logs when it starts, not only at its first tick (10 s
+    /// later by default), so `giong dev logs` shows at once that it runs.
+    #[test]
+    fn a_timer_worker_logs_at_start() {
+        let files = render(&Options::new("my-worker", Template::Worker)).unwrap();
+        let lib = &files.iter().find(|f| f.path == "src/lib.rs").unwrap().text;
+        let work = lib.find("pub async fn work(").unwrap();
+        let start = lib[work..].find("log(\"start\"").expect("a start line");
+        let tick = lib[work..].find("log(\"tick\"").unwrap();
+        assert!(start < tick, "{lib}");
     }
 
     #[test]
