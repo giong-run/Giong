@@ -1607,6 +1607,7 @@ impl Driver {
 
     /// `true` if operations wait to be handed to the kernel (io_uring's
     /// submission queue); never with epoll, which has no queue.
+    #[cfg(target_os = "linux")]
     #[inline(always)]
     pub(crate) fn has_queued_submissions(&mut self) -> bool {
         split!(self, d => d.has_queued_submissions(), false)

@@ -3113,7 +3113,8 @@ mod tests {
                 // A sleep parks the worker once, which arms its wake-up read.
                 crate::time::sleep(Duration::from_millis(1)).await;
                 let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
-                let buf: &'static mut [u8; 8] = Box::leak(Box::new([0; 8]));
+                // Outlives the receive: the end of this block waits for it.
+                let mut buf = [0u8; 8];
                 crate::runtime::with_worker(|w| {
                     let mut driver = w.driver.borrow_mut();
                     let Driver::Uring(d) = &mut *driver else {
