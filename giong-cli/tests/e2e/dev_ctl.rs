@@ -275,6 +275,36 @@ fn background_serves_reports_logs_and_stops() {
     );
 }
 
+/// A project fresh from `giong new` has `.env.example` and no `.env`: with
+/// no LISTEN anywhere else, giong dev takes `.env.example`'s, so it knows
+/// the service's address (status shows it, the probe waits for it).
+#[test]
+fn without_env_the_address_comes_from_env_example() {
+    if !has_command("dev") || !toolchain("without_env_the_address_comes_from_env_example") {
+        return;
+    }
+    let dir = project("devctl-example");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dir.write(
+        ".env.example",
+        &format!("# The address.\nLISTEN=127.0.0.1:{port}\n"),
+    );
+    let out = dev(&dir, &["--background"], port).run();
+    out.expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let v = status(&dir, port);
+    assert_eq!(
+        v["data"]["addresses"],
+        giong_json::json!([format!("127.0.0.1:{port}")]),
+        "{v:#}"
+    );
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    assert!(log.contains(".env.example's"), "{log}");
+}
+
 /// A first build that fails: `--background` returns with the compiler's
 /// error, coded, and the runner stays to build again on the next save.
 #[test]

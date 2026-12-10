@@ -12,8 +12,8 @@
 //! `main`, keeps them in this process. Children given `Stdio::inherit()` are
 //! unaffected: std duplicates the handle into an inheritable one for them.
 //!
-//! With `winproc` and `devsock`, one of the three modules of giong-cli that
-//! use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
+//! With `winproc`, `devsock` and `inotify`, one of the four modules of
+//! giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;

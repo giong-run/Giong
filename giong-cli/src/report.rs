@@ -289,7 +289,7 @@ impl Report {
             out.push('\n');
         }
         let mut sorted: Vec<&Finding> = self.findings.iter().collect();
-        sorted.sort_by_key(|f| std::cmp::Reverse(f.severity));
+        crate::order::sort_by_key(&mut sorted, |f| std::cmp::Reverse(f.severity));
         for f in sorted {
             if !out.is_empty() {
                 out.push('\n');

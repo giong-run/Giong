@@ -2058,9 +2058,19 @@ impl Worker {
         }
     }
 
+    /// With a timer armed: a turn that ends before the wheel's next check
+    /// time (nearly every turn while the armed timers are a connection's
+    /// deadlines, seconds away) returns after one comparison.
     #[inline(never)]
     fn fire_timers_now(&self) {
-        let expired = self.timers.borrow_mut().expired_ns(self.clock_ns());
+        let now = self.clock_ns();
+        let expired = {
+            let mut timers = self.timers.borrow_mut();
+            if !timers.may_expire(now) {
+                return;
+            }
+            timers.expired_ns(now)
+        };
         for waker in expired {
             waker.wake();
         }

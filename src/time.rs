@@ -124,6 +124,12 @@ pub(crate) struct Timers {
     /// No later than the earliest deadline in `due`; `u64::MAX` when it is
     /// empty.
     due_at: u64,
+    /// On [`clock_ns`]: no later than the first time at which
+    /// [`expired_ns`](Self::expired_ns) can find work, the end of the
+    /// millisecond the wheel has reached or the earliest deadline on the
+    /// due list, whichever is first. The event loop tests it inline on
+    /// every turn and makes the call only once it has passed.
+    check_at: u64,
     /// One tick after the last time timers fired. The event loop does not
     /// wake up for timers again before then: a lone timer still fires at its
     /// deadline, while many timers close together fire in batches, at most
@@ -157,9 +163,25 @@ impl Timers {
             earliest: [u64::MAX; SLOTS],
             due: NIL,
             due_at: u64::MAX,
+            check_at: start_ns.saturating_add(NANOS_PER_TICK as u64),
             quiet_until: 0,
             seq: 0,
         }
+    }
+
+    /// `true` if [`expired_ns`](Self::expired_ns) at `now` (on
+    /// [`clock_ns`]) may find a timer due or the wheel to advance; `false`
+    /// guarantees it would find nothing to do.
+    #[inline(always)]
+    pub(crate) fn may_expire(&self, now: u64) -> bool {
+        now >= self.check_at
+    }
+
+    /// Sets [`check_at`](Self::check_at) from `elapsed` and `due_at`.
+    #[inline]
+    fn recheck(&mut self) {
+        let tick_end = (self.elapsed + 1) * NANOS_PER_TICK as u64;
+        self.check_at = self.start_ns.saturating_add(tick_end.min(self.due_at));
     }
 
     /// Where the wheel started, as an `Instant` and on [`clock_ns`].
@@ -291,6 +313,8 @@ impl Timers {
             }
             self.due = idx;
             self.due_at = self.due_at.min(at);
+            // Earlier is always safe: the check only makes the call.
+            self.check_at = self.check_at.min(self.start_ns.saturating_add(at));
             return;
         }
         let level = level_for(self.elapsed, when);
@@ -510,6 +534,7 @@ impl Timers {
         if !fired.is_empty() {
             self.quiet_until = now_ns.saturating_add(NANOS_PER_TICK as u64);
         }
+        self.recheck();
         fired
     }
 
@@ -524,6 +549,7 @@ impl Timers {
         }
         self.due = NIL;
         self.due_at = u64::MAX;
+        self.recheck();
         self.quiet_until = 0;
         self.entries
             .take_all()
@@ -991,7 +1017,18 @@ mod tests {
                 _ => {
                     now_ns += rng.below(max_step_us * 1_000) as u128 + 1;
                     let now = start + Duration::from_nanos(now_ns as u64);
-                    for waker in wheel.expired(now) {
+                    // The event loop's inline check: when it says no, the
+                    // call would have found nothing to do.
+                    let checked = wheel.may_expire(1_000 + now_ns as u64);
+                    let elapsed = wheel.elapsed;
+                    let expired = wheel.expired(now);
+                    if !checked {
+                        assert!(
+                            expired.is_empty() && wheel.elapsed == elapsed,
+                            "seed {seed}: the check skipped work at {now_ns} ns"
+                        );
+                    }
+                    for waker in expired {
                         waker.wake();
                     }
                     let mut got = std::mem::take(&mut *fired.lock().unwrap());
