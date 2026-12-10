@@ -7,6 +7,8 @@
 
 #[path = "../../src/code.rs"]
 pub mod code;
+#[path = "../../src/order.rs"]
+pub mod order;
 #[path = "../../src/report.rs"]
 pub mod report;
 #[path = "../../src/args.rs"]
