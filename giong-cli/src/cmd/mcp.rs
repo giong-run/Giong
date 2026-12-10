@@ -1,8 +1,9 @@
-//! `giong mcp`: every `giong` command as a tool for coding agents, over the
+//! `giong mcp`: `giong`'s commands as tools for coding agents, over the
 //! Model Context Protocol on standard input and output.
 //!
 //! An agent registers it once (`giong ai init` writes the entry:
-//! `{"command": "giong", "args": ["mcp"]}`) and gets one tool per command,
+//! `{"command": "giong", "args": ["mcp"]}`) and gets one tool per command
+//! that has a policy ([`POLICIES`]; `test`, `new`, `ai` and `dashboard` have none),
 //! built from the command's flags, which runs `giong <command> --json` and
 //! answers with its JSON document. `dev` is a tool for the words that
 //! return: `status` and `logs` read, and with `--allow-writes`
@@ -40,7 +41,7 @@ use crate::report::{Failure, Report};
 
 pub const COMMAND: Command = Command {
     name: "mcp",
-    summary: "serve every giong command as a tool to coding agents (MCP over stdio)",
+    summary: "serve giong's commands as tools to coding agents (MCP over stdio)",
     usage: "giong mcp [--allow-writes]\n\n\
             Speaks the Model Context Protocol on standard input and output: one tool per giong \
             command (doctor, check, explain, clean, ...), each answering with the command's JSON \
@@ -49,7 +50,7 @@ pub const COMMAND: Command = Command {
             The tools only read unless --allow-writes is given; then they may also change the \
             project (dev --background and stop, clean, fix, env init, db up/migrate/new, record \
             save, bench, image, upgrade). db reset, db down --volumes, clean --all, env get, --reveal \
-            and upgrade --self are never tools.",
+            and upgrade --self are never tools, and neither is test (it runs the project's code).",
     flags: &[Flag {
         name: "allow-writes",
         kind: Kind::Switch,

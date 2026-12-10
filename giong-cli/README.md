@@ -168,7 +168,7 @@ Keeps one copy on disk of each dependency build for every project on the machine
 claude mcp add giong -- giong mcp
 ```
 
-Serves every command as a tool to coding agents over the Model Context Protocol on standard input and output, each answering with the command's JSON document. `upgrade` is a tool with `--dry-run` (read-only) and, with `--allow-writes`, without it; `--self` never is. `dev` is a tool for `status` and `logs` (read-only) and, with `--allow-writes`, `--background` and `stop`; `dev_status` reads `.giong/dev.json` as it is.
+Serves giong's commands as tools to coding agents over the Model Context Protocol on standard input and output, each answering with the command's JSON document. The tools only read unless the server is started with `giong mcp --allow-writes`, which adds what changes the project but can be undone (`fix`, `clean`, `env init`, `db up`, ...); what destroys data or reveals secrets (`db reset`, `db down`, `clean --all`, `env get`, `--reveal`, `image --push`) is never a tool. Neither is `test`, which runs the project's own code (an agent runs `giong test` in its shell, where the person approves it), nor `new`, `ai`, `dashboard`, `help` and `version`. `upgrade` is a tool with `--dry-run` (read-only) and, with `--allow-writes`, without it; `--self` never is. `dev` is a tool for `status` and `logs` (read-only) and, with `--allow-writes`, `--background` and `stop`; `dev_status` reads `.giong/dev.json` as it is.
 
 ## giong routes and giong openapi
 
