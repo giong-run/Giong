@@ -1,16 +1,22 @@
-//! Watching a project for changes, by looking at modification times.
+//! Watching a project for changes.
 //!
-//! Polling keeps the command free of platform code and of `unsafe`, and is
-//! cheap enough: a stat per file every few hundred milliseconds, a few
-//! milliseconds for a few thousand files. Build output, version control and
-//! dependency folders are skipped, as is anything under a directory cargo
-//! marked as its own, what the project's `.gitignore` ignores (but `.env`),
-//! and SQLite databases, which a running service writes.
+//! On Linux the kernel says when something in a watched directory changes
+//! (inotify, `src/inotify.rs`); elsewhere, and where events cannot be
+//! trusted or had (a network file system, the inotify watch limit used up,
+//! `GIONG_DEV_WATCH=poll`), the files' modification times and lengths are
+//! looked at every [`POLL`]. Either way the answer comes from the same look at
+//! the files ([`Snapshot`]): an event only says when to look, and with events
+//! everything is also looked at every [`RESCAN`], in case one was missed.
+//!
+//! Build output, version control and dependency folders are skipped, as is
+//! anything under a directory cargo marked as its own, what the project's
+//! `.gitignore` ignores (but `.env`), editors' swap files, and SQLite
+//! databases, which a running service writes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Directory names never watched.
 pub const SKIP: &[&str] = &[
@@ -28,6 +34,24 @@ pub const SKIP: &[&str] = &[
 /// The most files watched; past it the rest are ignored (and said so).
 pub const MAX_FILES: usize = 50_000;
 
+/// How often the files are looked at without events, and the longest
+/// [`Watcher::next`] waits before giving control back.
+pub const POLL: Duration = Duration::from_millis(250);
+/// How long the files must stay unchanged before a build starts (an editor
+/// saving several files, a formatter running after a save), while a file
+/// may still be being written: always when polling, which cannot tell.
+pub const SETTLE: Duration = Duration::from_millis(120);
+/// The same once every file written to was closed or moved into place (the
+/// events say so): enough for the next file of an editor's "save all" or
+/// a formatter's next write to come.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // events are Linux only
+pub const SETTLE_CLOSED: Duration = Duration::from_millis(30);
+/// The longest a change waits for the files to settle.
+pub const MAX_SETTLE: Duration = Duration::from_secs(2);
+/// With events, how often everything is looked at anyway.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // events are Linux only
+pub const RESCAN: Duration = Duration::from_secs(2);
+
 /// What a file looked like.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stamp {
@@ -39,6 +63,8 @@ pub struct Stamp {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub files: BTreeMap<PathBuf, Stamp>,
+    /// The directories looked into (the ones to watch for events).
+    pub dirs: BTreeSet<PathBuf>,
     /// More files than [`MAX_FILES`] were found.
     pub truncated: bool,
 }
@@ -50,6 +76,37 @@ pub enum Change {
     Env,
     /// Anything else: build, then restart.
     Code,
+}
+
+/// Whether a directory is never looked into: by name, marked by cargo
+/// (`CACHEDIR.TAG`), or ignored by git. `rel` is its path from the root
+/// (`None` for the root itself).
+fn skips_dir(path: &Path, rel: Option<&Path>, ignore: &Ignore) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    SKIP.contains(&name)
+        || path.join("CACHEDIR.TAG").exists()
+        || rel.is_some_and(|r| ignore.ignores(r, true))
+}
+
+/// Whether a file is not watched: an editor's swap or backup file, a SQLite
+/// database, or a path git ignores (but `.env`).
+fn skips_file(name: &str, rel: Option<&Path>, ignore: &Ignore) -> bool {
+    // Editors' swap and backup files.
+    if name.ends_with('~')
+        || name.ends_with(".swp")
+        || name.ends_with(".swx")
+        || name.starts_with(".#")
+        || name == "4913"
+    {
+        return true;
+    }
+    // A service's own data (#514): its SQLite database changes
+    // while it runs, and a restart for that would write it again.
+    if is_sqlite(name) {
+        return true;
+    }
+    // `.env` is ignored by git but restarts the service on purpose.
+    name != ".env" && rel.is_some_and(|r| ignore.ignores(r, false))
 }
 
 impl Snapshot {
@@ -74,16 +131,13 @@ impl Snapshot {
             .ok()
             .filter(|r| !r.as_os_str().is_empty());
         if meta.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if SKIP.contains(&name) || path.join("CACHEDIR.TAG").exists() {
-                return;
-            }
-            if rel.is_some_and(|r| ignore.ignores(r, true)) {
+            if skips_dir(path, rel, ignore) {
                 return;
             }
             let Ok(entries) = fs::read_dir(path) else {
                 return;
             };
+            self.dirs.insert(path.to_path_buf());
             let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             children.sort();
             for c in children {
@@ -98,22 +152,7 @@ impl Snapshot {
                 return;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            // Editors' swap and backup files.
-            if name.ends_with('~')
-                || name.ends_with(".swp")
-                || name.ends_with(".swx")
-                || name.starts_with(".#")
-                || name == "4913"
-            {
-                return;
-            }
-            // A service's own data (#514): its SQLite database changes
-            // while it runs, and a restart for that would write it again.
-            if is_sqlite(name) {
-                return;
-            }
-            // `.env` is ignored by git but restarts the service on purpose.
-            if name != ".env" && rel.is_some_and(|r| ignore.ignores(r, false)) {
+            if skips_file(name, rel, ignore) {
                 return;
             }
             self.files.insert(
@@ -292,6 +331,354 @@ fn glob(p: &[u8], t: &[u8]) -> bool {
     }
 }
 
+/// What changed, once the files settled.
+#[derive(Debug)]
+pub struct Changes {
+    /// Files added, removed or changed, sorted.
+    pub files: Vec<PathBuf>,
+    /// When the change was first seen.
+    pub seen_at: Instant,
+}
+
+/// Watches the files under some roots and says what changed.
+pub struct Watcher {
+    roots: Vec<PathBuf>,
+    seen: Snapshot,
+    #[cfg(target_os = "linux")]
+    events: Option<Events>,
+    notes: Vec<String>,
+}
+
+impl Watcher {
+    /// Looks at the files once and starts watching them: with events where
+    /// the system has them (Linux), unless `GIONG_DEV_WATCH=poll`.
+    pub fn new(roots: Vec<PathBuf>) -> Watcher {
+        let seen = Snapshot::take(&roots);
+        #[allow(unused_mut)]
+        let mut w = Watcher {
+            roots,
+            seen,
+            #[cfg(target_os = "linux")]
+            events: None,
+            notes: Vec::new(),
+        };
+        let poll = std::env::var("GIONG_DEV_WATCH").is_ok_and(|v| v == "poll");
+        #[cfg(target_os = "linux")]
+        if !poll {
+            w.start_events();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = poll;
+        w
+    }
+
+    /// Polling only, whatever the system has (the tests of both ways).
+    #[cfg(test)]
+    fn polling(roots: Vec<PathBuf>) -> Watcher {
+        let seen = Snapshot::take(&roots);
+        Watcher {
+            roots,
+            seen,
+            #[cfg(target_os = "linux")]
+            events: None,
+            notes: Vec::new(),
+        }
+    }
+
+    /// The files as they were last seen.
+    pub fn seen(&self) -> &Snapshot {
+        &self.seen
+    }
+
+    /// Takes `snapshot` as seen: what differs from it is not a change.
+    pub fn set_seen(&mut self, snapshot: Snapshot) {
+        self.seen = snapshot;
+    }
+
+    /// `events` or `polling`.
+    pub fn mode(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        if self.events.is_some() {
+            return "events";
+        }
+        "polling"
+    }
+
+    /// What the watcher has to say since the last call: why it polls.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// Waits at most about `wait` for a change; when one comes, waits for
+    /// the files to settle and says what changed since the last change.
+    pub fn next(&mut self, wait: Duration) -> Option<Changes> {
+        #[cfg(target_os = "linux")]
+        if self.events.is_some() {
+            return self.next_event(wait);
+        }
+        self.next_poll(wait)
+    }
+
+    fn next_poll(&mut self, wait: Duration) -> Option<Changes> {
+        std::thread::sleep(wait);
+        let now = Snapshot::take(&self.roots);
+        let mut changed = now.changed_since(&self.seen);
+        if changed.is_empty() {
+            return None;
+        }
+        let seen_at = Instant::now();
+        let deadline = seen_at + MAX_SETTLE;
+        let mut settled = now;
+        loop {
+            std::thread::sleep(SETTLE);
+            let again = Snapshot::take(&self.roots);
+            let more = again.changed_since(&settled);
+            let quiet = more.is_empty();
+            // Kept even when the wait ends: a change to code after one to
+            // .env must still build.
+            changed.extend(more);
+            settled = again;
+            if quiet || Instant::now() > deadline {
+                break;
+            }
+        }
+        changed.sort();
+        changed.dedup();
+        self.seen = settled;
+        Some(Changes {
+            files: changed,
+            seen_at,
+        })
+    }
+}
+
+/// The kernel's events (Linux) and what they need: the rules to skip what
+/// is not watched, and which files may still be being written.
+#[cfg(target_os = "linux")]
+struct Events {
+    ino: crate::inotify::Inotify,
+    ignores: Vec<(PathBuf, Ignore)>,
+    writing: std::collections::HashSet<PathBuf>,
+    last_scan: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl Events {
+    /// Reads the events that come within `wait`: whether one of them may be
+    /// a change (not a skipped file).
+    fn read(&mut self, wait: Duration) -> std::io::Result<bool> {
+        let mut relevant = false;
+        for e in self.ino.read(wait)? {
+            if e.overflow() {
+                // Events were lost: look at everything.
+                self.writing.clear();
+                relevant = true;
+                continue;
+            }
+            let path = e.path();
+            if !self.counts(&e, &path) {
+                continue;
+            }
+            relevant = true;
+            if e.finished() {
+                self.writing.remove(&path);
+            } else if e.modified() && self.writing.len() < 1024 {
+                self.writing.insert(path);
+            }
+        }
+        Ok(relevant)
+    }
+
+    /// Whether an event is about something watched.
+    fn counts(&self, e: &crate::inotify::Event, path: &Path) -> bool {
+        let Some(name) = e.name.as_deref() else {
+            // The watched directory itself moved or went.
+            return true;
+        };
+        let Some((root, ignore)) = self.ignores.iter().find(|(r, _)| path.starts_with(r)) else {
+            return true;
+        };
+        let rel = path.strip_prefix(root).ok();
+        if e.is_dir() {
+            return !skips_dir(path, rel, ignore);
+        }
+        !skips_file(&name.to_string_lossy(), rel, ignore)
+    }
+
+    /// Watches exactly `dirs`: whether a directory was added (its files may
+    /// have been written before it was watched). Fails when no more
+    /// watches can be had.
+    fn sync(&mut self, dirs: &BTreeSet<PathBuf>) -> std::io::Result<bool> {
+        let gone: Vec<PathBuf> = self
+            .ino
+            .watched()
+            .filter(|d| !dirs.contains(*d))
+            .cloned()
+            .collect();
+        for d in gone {
+            self.ino.remove(&d);
+        }
+        let mut added = false;
+        for d in dirs {
+            if self.ino.watches(d) {
+                continue;
+            }
+            match self.ino.add(d) {
+                Ok(()) => added = true,
+                Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => return Err(e),
+                // Gone since the walk, or not readable: the walk skips it too.
+                Err(_) => {}
+            }
+        }
+        Ok(added)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Watcher {
+    fn start_events(&mut self) {
+        if !self.roots.iter().all(|r| r.is_dir()) {
+            return;
+        }
+        for root in &self.roots {
+            if let Some(fs) = crate::inotify::network_filesystem(root) {
+                self.notes.push(format!(
+                    "{} is on {fs}, where a change made on another machine raises no event: \
+                     looking at the files every {} ms",
+                    root.display(),
+                    POLL.as_millis()
+                ));
+                return;
+            }
+        }
+        let ino = match crate::inotify::Inotify::new() {
+            Ok(ino) => ino,
+            Err(e) => {
+                self.notes.push(format!(
+                    "no file events ({e}; fs.inotify.max_user_instances?): looking at the files \
+                     every {} ms",
+                    POLL.as_millis()
+                ));
+                return;
+            }
+        };
+        self.events = Some(Events {
+            ino,
+            ignores: Vec::new(),
+            writing: Default::default(),
+            last_scan: Instant::now(),
+        });
+        // Watches every directory, then looks again: a file written before
+        // its directory was watched raised no event.
+        let snap = self.scan();
+        if self.events.is_some() {
+            self.seen = snap;
+        }
+    }
+
+    /// Looks at the files, and watches the directories found.
+    fn scan(&mut self) -> Snapshot {
+        let mut snap = Snapshot::take(&self.roots);
+        let Some(ev) = self.events.as_mut() else {
+            return snap;
+        };
+        ev.ignores = self
+            .roots
+            .iter()
+            .map(|r| (r.clone(), Ignore::read(r)))
+            .collect();
+        match ev.sync(&snap.dirs) {
+            Ok(true) => snap = Snapshot::take(&self.roots),
+            Ok(false) => {}
+            Err(e) => {
+                let dirs = snap.dirs.len();
+                self.fall_back(format!(
+                    "the inotify watches are used up ({e}; {dirs} directories to watch here): \
+                     looking at the files every {} ms instead. To see changes at once, raise \
+                     the limit: sudo sysctl fs.inotify.max_user_watches=524288",
+                    POLL.as_millis()
+                ));
+            }
+        }
+        if let Some(ev) = self.events.as_mut() {
+            ev.last_scan = Instant::now();
+        }
+        snap
+    }
+
+    fn fall_back(&mut self, why: String) {
+        self.events = None;
+        self.notes.push(why);
+    }
+
+    fn read_events(&mut self, wait: Duration) -> bool {
+        let Some(ev) = self.events.as_mut() else {
+            std::thread::sleep(wait);
+            return true;
+        };
+        match ev.read(wait) {
+            Ok(relevant) => relevant,
+            Err(e) => {
+                self.fall_back(format!(
+                    "file events stopped ({e}): looking at the files every {} ms",
+                    POLL.as_millis()
+                ));
+                true
+            }
+        }
+    }
+
+    fn next_event(&mut self, wait: Duration) -> Option<Changes> {
+        let relevant = self.read_events(wait);
+        let rescan = self
+            .events
+            .as_ref()
+            .map_or(true, |ev| ev.last_scan.elapsed() >= RESCAN);
+        if !relevant && !rescan {
+            return None;
+        }
+        let seen_at = Instant::now();
+        let first = self.scan();
+        let mut changed = first.changed_since(&self.seen);
+        if changed.is_empty() {
+            return None;
+        }
+        // Until no event for a moment: a short one once every file written
+        // was closed, a longer one while one may still be being written.
+        let deadline = seen_at + MAX_SETTLE;
+        let mut last = Instant::now();
+        loop {
+            let Some(ev) = self.events.as_ref() else {
+                // Fell back to polling: wait as polling does.
+                std::thread::sleep(SETTLE);
+                break;
+            };
+            let quiet = if ev.writing.is_empty() {
+                SETTLE_CLOSED
+            } else {
+                SETTLE
+            };
+            let until = (last + quiet).min(deadline);
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            if self.read_events(until - now) {
+                last = Instant::now();
+            }
+        }
+        let settled = self.scan();
+        changed.extend(settled.changed_since(&first));
+        changed.sort();
+        changed.dedup();
+        self.seen = settled;
+        Some(Changes {
+            files: changed,
+            seen_at,
+        })
+    }
+}
+
 /// `.env` alone needs a restart; anything else a build.
 pub fn classify(changed: &[PathBuf]) -> Option<Change> {
     if changed.is_empty() {
@@ -399,6 +786,110 @@ mod tests {
             [d.join(".env")]
         );
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Waits for the watcher's next change (10 s at most).
+    fn next_change(w: &mut Watcher) -> Changes {
+        let start = Instant::now();
+        loop {
+            if let Some(c) = w.next(POLL) {
+                return c;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no change seen ({})",
+                w.mode()
+            );
+        }
+    }
+
+    /// Both ways of watching (events where the system has them, polling)
+    /// see saves, new directories, several files saved at once, and
+    /// removals, and nothing of what is skipped.
+    #[test]
+    fn the_watcher_sees_saves_and_skips_noise_with_events_and_polling() {
+        for events in [true, false] {
+            let d = std::env::temp_dir()
+                .join(format!("giong-cli-watcher-{}-{events}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(d.join("src")).unwrap();
+            fs::create_dir_all(d.join("data")).unwrap();
+            fs::create_dir_all(d.join("target/debug")).unwrap();
+            fs::write(d.join(".gitignore"), "/target\n/data\n").unwrap();
+            fs::write(d.join("src/main.rs"), "fn main() {}").unwrap();
+            fs::write(d.join(".env"), "A=1").unwrap();
+            let mut w = if events {
+                Watcher::new(vec![d.clone()])
+            } else {
+                Watcher::polling(vec![d.clone()])
+            };
+            if events && cfg!(target_os = "linux") && std::env::var_os("GIONG_DEV_WATCH").is_none()
+            {
+                assert_eq!(w.mode(), "events", "{:?}", w.take_notes());
+            }
+            if !events {
+                assert_eq!(w.mode(), "polling");
+            }
+            assert_eq!(w.seen().files.len(), 3);
+            assert!(w.next(Duration::from_millis(20)).is_none());
+
+            fs::write(d.join("src/main.rs"), "fn main() { }").unwrap();
+            let c = next_change(&mut w);
+            assert_eq!(c.files, [d.join("src/main.rs")]);
+            assert_eq!(classify(&c.files), Some(Change::Code));
+
+            // Noise: build output, a running service's database, an
+            // editor's swap file. Nothing comes of it.
+            fs::write(d.join("target/debug/app"), "bin").unwrap();
+            fs::write(d.join("data/app.db-wal"), "x").unwrap();
+            fs::write(d.join("local.sqlite3"), "x").unwrap();
+            fs::write(d.join("src/.main.rs.swp"), "x").unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(600) {
+                let c = w.next(Duration::from_millis(100));
+                assert!(c.is_none(), "{c:?}");
+            }
+
+            // A new directory, written to at once.
+            fs::create_dir_all(d.join("src/api")).unwrap();
+            fs::write(d.join("src/api/mod.rs"), "").unwrap();
+            let c = next_change(&mut w);
+            assert_eq!(c.files, [d.join("src/api/mod.rs")]);
+            // ...and watched from then on.
+            fs::write(d.join("src/api/mod.rs"), "pub fn f() {}").unwrap();
+            assert_eq!(next_change(&mut w).files, [d.join("src/api/mod.rs")]);
+
+            // Several files saved at once are one change.
+            fs::write(d.join("src/a.rs"), "").unwrap();
+            fs::write(d.join("src/b.rs"), "").unwrap();
+            fs::write(d.join("src/main.rs"), "mod a; mod b; fn main() {}").unwrap();
+            let mut files = next_change(&mut w).files;
+            // Polling may have looked between two of the writes.
+            if files.len() < 3 {
+                files.extend(next_change(&mut w).files);
+                files.sort();
+            }
+            assert_eq!(
+                files,
+                [
+                    d.join("src/a.rs"),
+                    d.join("src/b.rs"),
+                    d.join("src/main.rs")
+                ]
+            );
+
+            // An atomic save (written aside, renamed over), .env alone, a
+            // removal.
+            fs::write(d.join("src/.b.rs.tmp"), "// b").unwrap();
+            fs::rename(d.join("src/.b.rs.tmp"), d.join("src/b.rs")).unwrap();
+            assert_eq!(next_change(&mut w).files, [d.join("src/b.rs")]);
+            fs::write(d.join(".env"), "A=12").unwrap();
+            let c = next_change(&mut w);
+            assert_eq!(classify(&c.files), Some(Change::Env));
+            fs::remove_file(d.join("src/a.rs")).unwrap();
+            assert_eq!(next_change(&mut w).files, [d.join("src/a.rs")]);
+            fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     #[test]
