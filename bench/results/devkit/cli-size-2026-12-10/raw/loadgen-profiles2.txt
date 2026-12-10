@@ -1,0 +1,36 @@
+1 base 83839 28.01 2.67
+1 s-strip 89510 26.70 5.59
+1 base-strip 136847 25.98 4.13
+2 base-strip 70492 28.39 2.84
+2 s-strip 108300 27.41 4.51
+2 base 88658 28.35 3.15
+3 base 93039 23.62 2.43
+3 s-strip 140586 25.67 4.20
+3 base-strip 168326 23.06 3.12
+4 base-strip 166102 26.55 4.01
+4 s-strip 120007 26.47 3.96
+4 base 124894 25.98 3.64
+5 base 215013 19.65 0.95
+5 s-strip 220631 28.73 5.40
+5 base-strip 104167 25.01 3.60
+6 base-strip 224617 19.02 2.44
+6 s-strip 178966 22.72 4.88
+6 base 180188 19.79 2.44
+7 base 277112 19.91 3.33
+7 s-strip 161408 18.86 1.55
+7 base-strip 168242 21.08 2.48
+8 base-strip 167365 16.54 1.59
+8 s-strip 190432 19.76 2.57
+8 base 183340 19.53 1.99
+9 base 205915 19.95 2.39
+9 s-strip 178045 21.21 4.68
+9 base-strip 276319 14.79 2.61
+base       rps              180187.70 [83838.70-277112.30]
+base       cpu_us_per_req       19.95 [19.53-28.35]
+base       user_us_per_req       2.44 [0.95-3.64]
+s-strip    rps              161408.00 [89510.30-220630.70]
+s-strip    cpu_us_per_req       25.67 [18.86-28.73]
+s-strip    user_us_per_req       4.51 [1.55-5.59]
+base-strip rps              167364.70 [70492.30-276319.00]
+base-strip cpu_us_per_req       23.06 [14.79-28.39]
+base-strip user_us_per_req       2.84 [1.59-4.13]

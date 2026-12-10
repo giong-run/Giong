@@ -309,7 +309,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         if !args.has("no-ai") {
             paths.extend(ai::files_for_new());
         }
-        paths.sort();
+        crate::order::sort(&mut paths);
         r.data("files", json!(paths));
         r.data("written", json!(false));
         r.line(format!(
@@ -333,7 +333,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         }
         all_paths.extend(agent.written);
     }
-    all_paths.sort();
+    crate::order::sort(&mut all_paths);
     let git = if args.has("no-git") {
         false
     } else {

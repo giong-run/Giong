@@ -183,6 +183,29 @@ fn a_dropped_waiter_passes_notify_one_on() {
     });
 }
 
+/// A `notify_one` that runs while a `notify_waiters` is between counting
+/// its generation and taking the lock does not spend itself on a waiter
+/// that call has already notified: it goes to a waiter that came after, or
+/// is kept as a permit.
+#[test]
+fn notify_one_is_not_spent_on_a_waiter_notify_waiters_already_woke() {
+    loom::model(|| {
+        let n = Arc::new(Notify::new());
+        let n2 = n.clone();
+        let mut early = Box::pin(n.notified());
+        assert!(poll_once(early.as_mut()).is_pending());
+        let t = thread::spawn(move || n2.notify_waiters());
+        let mut late = Box::pin(n.notified());
+        let late_done = poll_once(late.as_mut()).is_ready();
+        n.notify_one();
+        t.join().unwrap();
+        assert!(poll_once(early.as_mut()).is_ready());
+        // `late` was made either before `notify_waiters` counted (which
+        // then wakes it) or after (then `notify_one` is its, or a permit).
+        assert!(late_done || poll_once(late.as_mut()).is_ready());
+    });
+}
+
 // -------------------------------------------------------- watch, broadcast
 
 #[test]

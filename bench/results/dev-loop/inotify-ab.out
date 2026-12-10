@@ -1,0 +1,46 @@
+ 03:58:38 up 19 min,  0 user,  load average: 5.87, 4.69, 2.65
+{"giong": "giong-old", "block": 0, "save": 0, "save_to_serve_ms": 1184.8, "save_to_ready_ms": 1468, "change_to_ready_ms": 1225, "detect_ms": 363, "build_ms": 565}
+{"giong": "giong-old", "block": 0, "save": 1, "save_to_serve_ms": 1099.6, "save_to_ready_ms": 1393, "change_to_ready_ms": 1206, "detect_ms": 306, "build_ms": 558}
+{"giong": "giong-old", "block": 0, "save": 2, "save_to_serve_ms": 979.8, "save_to_ready_ms": 1274, "change_to_ready_ms": 1087, "detect_ms": 307, "build_ms": 439}
+{"giong": "giong-c1", "block": 0, "save": 0, "save_to_serve_ms": 946.9, "save_to_ready_ms": 1241, "change_to_ready_ms": 1234, "detect_ms": 36, "build_ms": 673}
+{"giong": "giong-c1", "block": 0, "save": 1, "save_to_serve_ms": 994.5, "save_to_ready_ms": 1282, "change_to_ready_ms": 1281, "detect_ms": 31, "build_ms": 709}
+{"giong": "giong-c1", "block": 0, "save": 2, "save_to_serve_ms": 769.6, "save_to_ready_ms": 1069, "change_to_ready_ms": 1065, "detect_ms": 34, "build_ms": 502}
+{"giong": "giong-c1", "block": 1, "save": 0, "save_to_serve_ms": 1075.5, "save_to_ready_ms": 1358, "change_to_ready_ms": 1356, "detect_ms": 33, "build_ms": 794}
+{"giong": "giong-c1", "block": 1, "save": 1, "save_to_serve_ms": 738.4, "save_to_ready_ms": 1032, "change_to_ready_ms": 1031, "detect_ms": 31, "build_ms": 471}
+{"giong": "giong-c1", "block": 1, "save": 2, "save_to_serve_ms": 991.2, "save_to_ready_ms": 1283, "change_to_ready_ms": 1280, "detect_ms": 33, "build_ms": 716}
+{"giong": "giong-old", "block": 1, "save": 0, "save_to_serve_ms": 1337.0, "save_to_ready_ms": 1629, "change_to_ready_ms": 1430, "detect_ms": 319, "build_ms": 783}
+{"giong": "giong-old", "block": 1, "save": 1, "save_to_serve_ms": 1314.3, "save_to_ready_ms": 1612, "change_to_ready_ms": 1423, "detect_ms": 310, "build_ms": 756}
+{"giong": "giong-old", "block": 1, "save": 2, "save_to_serve_ms": 1378.0, "save_to_ready_ms": 1675, "change_to_ready_ms": 1493, "detect_ms": 302, "build_ms": 838}
+{"giong": "giong-old", "block": 2, "save": 0, "save_to_serve_ms": 1323.7, "save_to_ready_ms": 1618, "change_to_ready_ms": 1395, "detect_ms": 343, "build_ms": 738}
+{"giong": "giong-old", "block": 2, "save": 1, "save_to_serve_ms": 1392.3, "save_to_ready_ms": 1685, "change_to_ready_ms": 1496, "detect_ms": 309, "build_ms": 843}
+{"giong": "giong-old", "block": 2, "save": 2, "save_to_serve_ms": 1130.7, "save_to_ready_ms": 1421, "change_to_ready_ms": 1237, "detect_ms": 304, "build_ms": 589}
+{"giong": "giong-c1", "block": 2, "save": 0, "save_to_serve_ms": 782.8, "save_to_ready_ms": 1076, "change_to_ready_ms": 1073, "detect_ms": 33, "build_ms": 516}
+{"giong": "giong-c1", "block": 2, "save": 1, "save_to_serve_ms": 924.4, "save_to_ready_ms": 1216, "change_to_ready_ms": 1215, "detect_ms": 31, "build_ms": 649}
+{"giong": "giong-c1", "block": 2, "save": 2, "save_to_serve_ms": 1147.7, "save_to_ready_ms": 1437, "change_to_ready_ms": 1435, "detect_ms": 31, "build_ms": 848}
+{"giong": "giong-c1", "block": 3, "save": 0, "save_to_serve_ms": 965.4, "save_to_ready_ms": 1263, "change_to_ready_ms": 1261, "detect_ms": 32, "build_ms": 687}
+{"giong": "giong-c1", "block": 3, "save": 1, "save_to_serve_ms": 948.6, "save_to_ready_ms": 1238, "change_to_ready_ms": 1233, "detect_ms": 35, "build_ms": 675}
+{"giong": "giong-c1", "block": 3, "save": 2, "save_to_serve_ms": 1036.8, "save_to_ready_ms": 1331, "change_to_ready_ms": 1327, "detect_ms": 35, "build_ms": 758}
+{"giong": "giong-old", "block": 3, "save": 0, "save_to_serve_ms": 1176.7, "save_to_ready_ms": 1470, "change_to_ready_ms": 1226, "detect_ms": 364, "build_ms": 573}
+{"giong": "giong-old", "block": 3, "save": 1, "save_to_serve_ms": 1051.4, "save_to_ready_ms": 1347, "change_to_ready_ms": 1163, "detect_ms": 303, "build_ms": 513}
+{"giong": "giong-old", "block": 3, "save": 2, "save_to_serve_ms": 1162.6, "save_to_ready_ms": 1451, "change_to_ready_ms": 1264, "detect_ms": 307, "build_ms": 567}
+{"giong": "giong-old", "block": 4, "save": 0, "save_to_serve_ms": 1256.8, "save_to_ready_ms": 1543, "change_to_ready_ms": 1393, "detect_ms": 272, "build_ms": 731}
+{"giong": "giong-old", "block": 4, "save": 1, "save_to_serve_ms": 1369.6, "save_to_ready_ms": 1657, "change_to_ready_ms": 1468, "detect_ms": 309, "build_ms": 806}
+{"giong": "giong-old", "block": 4, "save": 2, "save_to_serve_ms": 1373.7, "save_to_ready_ms": 1670, "change_to_ready_ms": 1486, "detect_ms": 304, "build_ms": 825}
+{"giong": "giong-c1", "block": 4, "save": 0, "save_to_serve_ms": 1225.8, "save_to_ready_ms": 1516, "change_to_ready_ms": 1515, "detect_ms": 32, "build_ms": 932}
+{"giong": "giong-c1", "block": 4, "save": 1, "save_to_serve_ms": 1266.3, "save_to_ready_ms": 1562, "change_to_ready_ms": 1556, "detect_ms": 36, "build_ms": 967}
+{"giong": "giong-c1", "block": 4, "save": 2, "save_to_serve_ms": 1488.0, "save_to_ready_ms": 1792, "change_to_ready_ms": 1791, "detect_ms": 31, "build_ms": 1200}
+{"giong": "giong-c1", "block": 5, "save": 0, "save_to_serve_ms": 1176.4, "save_to_ready_ms": 1472, "change_to_ready_ms": 1471, "detect_ms": 32, "build_ms": 905}
+{"giong": "giong-c1", "block": 5, "save": 1, "save_to_serve_ms": 1021.8, "save_to_ready_ms": 1313, "change_to_ready_ms": 1307, "detect_ms": 36, "build_ms": 735}
+{"giong": "giong-c1", "block": 5, "save": 2, "save_to_serve_ms": 871.5, "save_to_ready_ms": 1162, "change_to_ready_ms": 1161, "detect_ms": 31, "build_ms": 601}
+{"giong": "giong-old", "block": 5, "save": 0, "save_to_serve_ms": 1156.5, "save_to_ready_ms": 1446, "change_to_ready_ms": 1246, "detect_ms": 320, "build_ms": 595}
+{"giong": "giong-old", "block": 5, "save": 1, "save_to_serve_ms": 1314.5, "save_to_ready_ms": 1593, "change_to_ready_ms": 1408, "detect_ms": 305, "build_ms": 750}
+{"giong": "giong-old", "block": 5, "save": 2, "save_to_serve_ms": 1529.9, "save_to_ready_ms": 1825, "change_to_ready_ms": 1643, "detect_ms": 302, "build_ms": 990}
+{"giong": "giong-old", "block": 6, "save": 0, "save_to_serve_ms": 1353.3, "save_to_ready_ms": 1656, "change_to_ready_ms": 1446, "detect_ms": 330, "build_ms": 773}
+{"giong": "giong-old", "block": 6, "save": 1, "save_to_serve_ms": 1110.0, "save_to_ready_ms": 1393, "change_to_ready_ms": 1209, "detect_ms": 304, "build_ms": 555}
+{"giong": "giong-old", "block": 6, "save": 2, "save_to_serve_ms": 1647.3, "save_to_ready_ms": 1952, "change_to_ready_ms": 1767, "detect_ms": 305, "build_ms": 1090}
+{"giong": "giong-c1", "block": 6, "save": 0, "save_to_serve_ms": 851.7, "save_to_ready_ms": 1147, "change_to_ready_ms": 1146, "detect_ms": 32, "build_ms": 578}
+{"giong": "giong-c1", "block": 6, "save": 1, "save_to_serve_ms": 862.3, "save_to_ready_ms": 1156, "change_to_ready_ms": 1155, "detect_ms": 31, "build_ms": 594}
+{"giong": "giong-c1", "block": 6, "save": 2, "save_to_serve_ms": 730.6, "save_to_ready_ms": 1026, "change_to_ready_ms": 1025, "detect_ms": 32, "build_ms": 452}
+{"giong": "giong-old", "save_to_serve_ms": {"median": 1314.3, "min": 979.8, "max": 1647.3, "n": 21}, "save_to_ready_ms": {"median": 1593, "min": 1274, "max": 1952, "n": 21}, "change_to_ready_ms": {"median": 1395, "min": 1087, "max": 1767, "n": 21}, "detect_ms": {"median": 307, "min": 272, "max": 364, "n": 21}, "build_ms": {"median": 738, "min": 439, "max": 1090, "n": 21}}
+{"giong": "giong-c1", "save_to_serve_ms": {"median": 965.4, "min": 730.6, "max": 1488.0, "n": 21}, "save_to_ready_ms": {"median": 1263, "min": 1026, "max": 1792, "n": 21}, "change_to_ready_ms": {"median": 1261, "min": 1025, "max": 1791, "n": 21}, "detect_ms": {"median": 32, "min": 31, "max": 36, "n": 21}, "build_ms": {"median": 687, "min": 452, "max": 1200, "n": 21}}
+ 04:00:46 up 21 min,  0 user,  load average: 6.51, 5.42, 3.19

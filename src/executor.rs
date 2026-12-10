@@ -781,9 +781,15 @@ impl<F: Future> Runnable for LocalTask<F> {
         // that holds a borrow of its own locals across an `.await` would
         // otherwise run its destructors against the copy it was moved from.
         // The handle reaches only `join`, so no destructor of the future can
-        // come back to this cell while it is borrowed here.
-        *self.fut.borrow_mut() = None;
-        self.join.cancel();
+        // come back to this cell while it is borrowed here. A panic in the
+        // future's destructor is the task's panic, as in `run`, and the
+        // handle still learns how the task ended: otherwise it would wait
+        // for good.
+        let dropped = panic::catch_unwind(AssertUnwindSafe(|| *self.fut.borrow_mut() = None));
+        match dropped {
+            Ok(()) => self.join.cancel(),
+            Err(payload) => self.join.complete(Err(JoinError::Panic(payload))),
+        }
     }
 }
 

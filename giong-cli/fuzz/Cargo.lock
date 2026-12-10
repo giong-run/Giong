@@ -48,6 +48,7 @@ name = "giong-cli-fuzz"
 version = "0.0.0"
 dependencies = [
  "giong-json",
+ "libc",
  "libfuzzer-sys",
 ]
 

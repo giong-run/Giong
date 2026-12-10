@@ -1,0 +1,78 @@
+giong-old  04:22:45 up 43 min,  0 user,  load average: 7.09, 6.09, 5.84
+giong-old {"save": 0, "save_to_serve_ms": 1242.3, "stale_after_fresh": 381}
+giong-old {"save": 1, "save_to_serve_ms": 916.9, "stale_after_fresh": 371}
+giong-old {"save": 2, "save_to_serve_ms": 1146.7, "stale_after_fresh": 383}
+giong-old {"save": 3, "save_to_serve_ms": 1136.1, "stale_after_fresh": 487}
+giong-old {"save": 4, "save_to_serve_ms": 932.4, "stale_after_fresh": 690}
+giong-old {"save": 5, "save_to_serve_ms": 1124.3, "stale_after_fresh": 386}
+giong-old {"save": 6, "save_to_serve_ms": 1171.0, "stale_after_fresh": 450}
+giong-old {"save": 7, "save_to_serve_ms": 1771.8, "stale_after_fresh": 726}
+giong-old {"save": 8, "save_to_serve_ms": 1648.2, "stale_after_fresh": 260}
+giong-old {"save": 9, "save_to_serve_ms": 2870.6, "stale_after_fresh": 787}
+giong-old {"saves": 10, "clients": 16, "requests": 118484, "failed": 0, "errors": {}, "stale_after_fresh_total": 4921, "saves_with_stale": 10, "save_to_serve_ms": {"median": 1158.9, "min": 916.9, "max": 2870.6}}
+giong-old  04:23:10 up 44 min,  0 user,  load average: 9.67, 6.79, 6.08
+giong-c1  04:23:13 up 44 min,  0 user,  load average: 9.78, 6.86, 6.11
+giong-c1 {"save": 0, "save_to_serve_ms": 2337.0, "stale_after_fresh": 697}
+giong-c1 {"save": 1, "save_to_serve_ms": 2554.9, "stale_after_fresh": 570}
+giong-c1 {"save": 2, "save_to_serve_ms": 2866.0, "stale_after_fresh": 350}
+giong-c1 {"save": 3, "save_to_serve_ms": 2977.7, "stale_after_fresh": 574}
+giong-c1 {"save": 4, "save_to_serve_ms": 1301.0, "stale_after_fresh": 379}
+giong-c1 {"save": 5, "save_to_serve_ms": 3239.9, "stale_after_fresh": 595}
+giong-c1 {"save": 6, "save_to_serve_ms": 1835.7, "stale_after_fresh": 348}
+giong-c1 {"save": 7, "save_to_serve_ms": 1912.4, "stale_after_fresh": 342}
+giong-c1 {"save": 8, "save_to_serve_ms": 2363.8, "stale_after_fresh": 343}
+giong-c1 {"save": 9, "save_to_serve_ms": 1518.6, "stale_after_fresh": 364}
+giong-c1 {"saves": 10, "clients": 16, "requests": 154955, "failed": 0, "errors": {}, "stale_after_fresh_total": 4562, "saves_with_stale": 10, "save_to_serve_ms": {"median": 2350.4, "min": 1301.0, "max": 3239.9}}
+giong-c1  04:23:47 up 44 min,  0 user,  load average: 13.26, 8.06, 6.54
+giong-c2  04:23:50 up 44 min,  0 user,  load average: 13.26, 8.06, 6.54
+giong-c2 {"save": 0, "save_to_serve_ms": 2798.8, "stale_after_fresh": 0}
+giong-c2 {"save": 1, "save_to_serve_ms": 1686.4, "stale_after_fresh": 0}
+giong-c2 {"save": 2, "save_to_serve_ms": 2851.3, "stale_after_fresh": 0}
+giong-c2 {"save": 3, "save_to_serve_ms": 1751.7, "stale_after_fresh": 0}
+giong-c2 {"save": 4, "save_to_serve_ms": 1068.2, "stale_after_fresh": 10}
+giong-c2 {"save": 5, "save_to_serve_ms": 2289.5, "stale_after_fresh": 0}
+giong-c2 {"save": 6, "save_to_serve_ms": 1251.9, "stale_after_fresh": 0}
+giong-c2 {"save": 7, "save_to_serve_ms": 3652.3, "stale_after_fresh": 0}
+giong-c2 {"save": 8, "save_to_serve_ms": 1514.8, "stale_after_fresh": 10}
+giong-c2 {"save": 9, "save_to_serve_ms": 2164.2, "stale_after_fresh": 0}
+giong-c2 {"saves": 10, "clients": 16, "requests": 158663, "failed": 0, "errors": {}, "stale_after_fresh_total": 20, "saves_with_stale": 2, "save_to_serve_ms": {"median": 1957.9, "min": 1068.2, "max": 3652.3}}
+giong-c2  04:24:22 up 45 min,  0 user,  load average: 14.68, 9.04, 6.93
+giong-old  04:24:24 up 45 min,  0 user,  load average: 14.68, 9.04, 6.93
+giong-old {"save": 0, "save_to_serve_ms": 1028.8, "stale_after_fresh": 1391}
+giong-old {"save": 1, "save_to_serve_ms": 987.8, "stale_after_fresh": 943}
+giong-old {"save": 2, "save_to_serve_ms": 1266.8, "stale_after_fresh": 590}
+giong-old {"save": 3, "save_to_serve_ms": 1203.2, "stale_after_fresh": 901}
+giong-old {"save": 4, "save_to_serve_ms": 992.7, "stale_after_fresh": 853}
+giong-old {"save": 5, "save_to_serve_ms": 1184.2, "stale_after_fresh": 862}
+giong-old {"save": 6, "save_to_serve_ms": 2880.9, "stale_after_fresh": 629}
+giong-old {"save": 7, "save_to_serve_ms": 2702.1, "stale_after_fresh": 280}
+giong-old {"save": 8, "save_to_serve_ms": 3597.3, "stale_after_fresh": 624}
+giong-old {"save": 9, "save_to_serve_ms": 2960.1, "stale_after_fresh": 215}
+giong-old {"saves": 10, "clients": 16, "requests": 167194, "failed": 0, "errors": {}, "stale_after_fresh_total": 7288, "saves_with_stale": 10, "save_to_serve_ms": {"median": 1235.0, "min": 987.8, "max": 3597.3}}
+giong-old  04:24:54 up 45 min,  0 user,  load average: 13.81, 9.34, 7.09
+giong-c1  04:24:57 up 45 min,  0 user,  load average: 14.15, 9.49, 7.15
+giong-c1 {"save": 0, "save_to_serve_ms": 2311.8, "stale_after_fresh": 540}
+giong-c1 {"save": 1, "save_to_serve_ms": 2172.9, "stale_after_fresh": 366}
+giong-c1 {"save": 2, "save_to_serve_ms": 3361.5, "stale_after_fresh": 290}
+giong-c1 {"save": 3, "save_to_serve_ms": 2828.5, "stale_after_fresh": 342}
+giong-c1 {"save": 4, "save_to_serve_ms": 1845.1, "stale_after_fresh": 505}
+giong-c1 {"save": 5, "save_to_serve_ms": 2068.5, "stale_after_fresh": 374}
+giong-c1 {"save": 6, "save_to_serve_ms": 4023.1, "stale_after_fresh": 295}
+giong-c1 {"save": 7, "save_to_serve_ms": 2486.1, "stale_after_fresh": 436}
+giong-c1 {"save": 8, "save_to_serve_ms": 2200.1, "stale_after_fresh": 723}
+giong-c1 {"save": 9, "save_to_serve_ms": 2191.9, "stale_after_fresh": 481}
+giong-c1 {"saves": 10, "clients": 16, "requests": 123772, "failed": 0, "errors": {}, "stale_after_fresh_total": 4352, "saves_with_stale": 10, "save_to_serve_ms": {"median": 2256.0, "min": 1845.1, "max": 4023.1}}
+giong-c1  04:25:33 up 46 min,  0 user,  load average: 15.60, 10.41, 7.55
+giong-c2  04:25:37 up 46 min,  0 user,  load average: 15.23, 10.42, 7.57
+giong-c2 {"save": 0, "save_to_serve_ms": 2258.8, "stale_after_fresh": 0}
+giong-c2 {"save": 1, "save_to_serve_ms": 1994.7, "stale_after_fresh": 0}
+giong-c2 {"save": 2, "save_to_serve_ms": 3025.9, "stale_after_fresh": 0}
+giong-c2 {"save": 3, "save_to_serve_ms": 2194.3, "stale_after_fresh": 0}
+giong-c2 {"save": 4, "save_to_serve_ms": 3852.3, "stale_after_fresh": 0}
+giong-c2 {"save": 5, "save_to_serve_ms": 2709.2, "stale_after_fresh": 0}
+giong-c2 {"save": 6, "save_to_serve_ms": 3194.1, "stale_after_fresh": 0}
+giong-c2 {"save": 7, "save_to_serve_ms": 2377.4, "stale_after_fresh": 0}
+giong-c2 {"save": 8, "save_to_serve_ms": 3228.1, "stale_after_fresh": 0}
+giong-c2 {"save": 9, "save_to_serve_ms": 1771.3, "stale_after_fresh": 0}
+giong-c2 {"saves": 10, "clients": 16, "requests": 132276, "failed": 0, "errors": {}, "stale_after_fresh_total": 0, "saves_with_stale": 0, "save_to_serve_ms": {"median": 2543.3, "min": 1771.3, "max": 3852.3}}
+giong-c2  04:26:14 up 47 min,  0 user,  load average: 16.21, 11.21, 7.94

@@ -20,8 +20,9 @@
 //! is reported the same way and is not restarted until a save.
 //!
 //! The addresses come from `--listen`, or `LISTEN` in the environment or in
-//! `.env`. Without one, or on a giong older than 1.5, or on Windows, the old
-//! build is stopped before the new one starts.
+//! `.env`, or else in `.env.example` (a project fresh from `giong new` has
+//! no `.env`). Without one, or on a giong older than 1.5, or on Windows, the
+//! old build is stopped before the new one starts.
 //!
 //! On a laptop it starts the service with `WORKERS=2` unless `WORKERS` is set
 //! (`--prod-like` leaves it to the service). It also sets `RUST_BACKTRACE=1`
@@ -58,7 +59,7 @@ use crate::project::Project;
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::state;
 use crate::store;
-use crate::watch::{self, Change, Snapshot};
+use crate::watch::{self, Change, Snapshot, Watcher, POLL};
 
 pub const COMMAND: Command = Command {
     name: "dev",
@@ -83,7 +84,8 @@ pub const COMMAND: Command = Command {
             building. The service \
             gets the variables of .env, WORKERS=2 (unless set, or --prod-like), RUST_BACKTRACE=1 \
             and a giong-mcp socket. --once builds, runs the service until it exits, and stops. \
-            The listening addresses come from --listen or LISTEN (environment, then .env); \
+            The listening addresses come from --listen or LISTEN (environment, then .env, then \
+            .env.example); \
             0.0.0.0 or [::] is served on loopback (127.0.0.1, ::1) unless --lan is given. \
             --ui also serves the dashboard (giong dashboard) on 127.0.0.1:7700 or a port after it.",
     flags: &[
@@ -164,13 +166,10 @@ pub const COMMAND: Command = Command {
     run,
 };
 
-/// How often the files are looked at.
-const POLL: Duration = Duration::from_millis(250);
-/// How long the files must stay unchanged before a build starts (an editor
-/// saving several files, a formatter running after a save).
-const SETTLE: Duration = Duration::from_millis(120);
-/// How long a new build must stay up after it binds before it replaces the
-/// running one.
+/// How long a new build must stay up after it binds before it counts as
+/// started and the running one is retired: a build that binds and then
+/// fails in its start-up is a failed start (#431). The running one stops
+/// taking new connections at the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
 /// The last lines of a service's output kept for a report.
@@ -237,6 +236,9 @@ struct Service {
     /// The `\n` bytes read so far.
     #[cfg(unix)]
     binds: usize,
+    /// It was asked to stop accepting ([`Dev::stop_accepting`]).
+    #[cfg(unix)]
+    stopped_accepting: bool,
     /// When it started ([`started`]): with the pid, names this process in
     /// `dev.json` even after the pid is reused.
     started: Option<String>,
@@ -437,7 +439,30 @@ impl Dev {
         let env_file = dotenv::read(&project.root.join(".env"))
             .map(|(v, _)| v)
             .unwrap_or_default();
-        let listen = listen_addresses(args.value("listen"), &env_file)?;
+        let mut listen = listen_addresses(args.value("listen"), &env_file)?;
+        // A project fresh from `giong new` has .env.example and no .env:
+        // its LISTEN is the address the service binds by default, and
+        // knowing it lets giong dev hand the socket down. Not with --once,
+        // for a program that may never listen.
+        let mut notes = Vec::new();
+        if listen.is_empty() && !args.has("once") {
+            let example = dotenv::read(&project.root.join(".env.example"))
+                .map(|(v, _)| v)
+                .unwrap_or_default();
+            match example_listen(&example) {
+                Ok(addrs) if !addrs.is_empty() => {
+                    let text: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+                    notes.push(format!(
+                        "no LISTEN in --listen, the environment or .env: serving on \
+                         .env.example's, {}",
+                        text.join(", ")
+                    ));
+                    listen = addrs;
+                }
+                Ok(_) => {}
+                Err(f) => notes.push(format!("{} (ignored)", f.what)),
+            }
+        }
         let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
         let log_path = state_dir.join("dev.log");
         let log = state::create(&log_path).map_err(|e| {
@@ -487,6 +512,9 @@ impl Dev {
         };
         // A stop asked of a runner that had already gone.
         let _ = fs::remove_file(state_dir.join("stop"));
+        for note in notes {
+            dev.say("note", note, json!({}));
+        }
         for finding in network {
             dev.say(
                 "warning",
@@ -508,8 +536,8 @@ impl Dev {
             }
             self.say(
                 "note",
-                "no LISTEN address (in --listen, the environment or .env): each restart stops \
-                 the old build first, so connections are refused for a moment"
+                "no LISTEN address (in --listen, the environment, .env or .env.example): each \
+                 restart stops the old build first, so connections are refused for a moment"
                     .into(),
                 json!({}),
             );
@@ -548,8 +576,11 @@ impl Dev {
     fn serve(&mut self) -> Result<Report, Failure> {
         devctl::register(&self.project.root);
         let roots = vec![self.project.root.clone()];
-        let mut seen = Snapshot::take(&roots);
-        if seen.truncated {
+        let mut watcher = Watcher::new(roots.clone());
+        for note in watcher.take_notes() {
+            self.say("note", note, json!({}));
+        }
+        if watcher.seen().truncated {
             self.report.push(watch_limit());
             self.say(
                 "warning",
@@ -571,13 +602,13 @@ impl Dev {
         // The first build may have written Cargo.lock: not a change to build
         // again for (a save during the build still is).
         let after = Snapshot::take(&roots);
-        let changed = after.changed_since(&seen);
+        let changed = after.changed_since(watcher.seen());
         if !changed.is_empty()
             && changed
                 .iter()
                 .all(|p| p.file_name().is_some_and(|n| n == "Cargo.lock"))
         {
-            seen = after;
+            watcher.set_seen(after);
         }
         self.say(
             "watching",
@@ -585,38 +616,23 @@ impl Dev {
                 "watching {} for changes (Ctrl-C stops)",
                 self.project.root.display()
             ),
-            json!({}),
+            json!({"watch": watcher.mode()}),
         );
         loop {
-            std::thread::sleep(POLL);
+            let changes = watcher.next(POLL);
+            for note in watcher.take_notes() {
+                self.say("note", note, json!({}));
+            }
             if self.stop_asked() {
                 return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
             }
             self.reap();
             self.check_current();
-            let now = Snapshot::take(&roots);
-            let mut changed = now.changed_since(&seen);
-            if changed.is_empty() {
+            let Some(changes) = changes else {
                 continue;
-            }
-            let changed_at = Instant::now();
-            // Wait for the editor (or a formatter) to finish writing.
-            let mut settled = now;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                std::thread::sleep(SETTLE);
-                let again = Snapshot::take(&roots);
-                let more = again.changed_since(&settled);
-                if more.is_empty() || Instant::now() > deadline {
-                    settled = again;
-                    break;
-                }
-                changed.extend(more);
-                settled = again;
-            }
-            changed.sort();
-            changed.dedup();
-            seen = settled;
+            };
+            let changed_at = changes.seen_at;
+            let changed = changes.files;
             let shown: Vec<String> = changed
                 .iter()
                 .take(3)
@@ -1073,6 +1089,8 @@ impl Dev {
             ready: None,
             #[cfg(unix)]
             binds: 0,
+            #[cfg(unix)]
+            stopped_accepting: false,
             started: None,
         };
         service.started = started(u64::from(service.pid));
@@ -1184,10 +1202,14 @@ impl Dev {
 
     /// Waits for the new build's first ready byte, then a moment more: a
     /// build that binds and then fails in its start-up must not replace
-    /// the running one. Gives the number of binds seen.
+    /// the running one. At that first byte the running build is asked to
+    /// stop taking connections, so that every new one goes to the new
+    /// build (giong dev never serves code older than the files once newer
+    /// code accepts); it keeps finishing what it took. Gives the number of
+    /// binds seen.
     #[cfg(unix)]
     fn wait_ready(
-        &self,
+        &mut self,
         service: &mut Service,
         ours: &std::os::unix::net::UnixStream,
     ) -> Result<usize, Finding> {
@@ -1203,6 +1225,9 @@ impl Dev {
             }
             if binds > 0 && settle_until.is_none() {
                 settle_until = Some(Instant::now() + SETTLE_AFTER_READY);
+                if let Some(old) = self.current.as_mut() {
+                    Self::stop_accepting(old);
+                }
             }
             if let Ok(Some(status)) = service.child.try_wait() {
                 if self.once && status.success() {
@@ -1226,6 +1251,10 @@ impl Dev {
     /// connection it took after that would be closed by its shutdown.
     #[cfg(unix)]
     fn stop_accepting(service: &mut Service) {
+        if service.stopped_accepting {
+            return;
+        }
+        service.stopped_accepting = true;
         let Some(ready) = &service.ready else {
             return;
         };
@@ -1351,7 +1380,8 @@ impl Dev {
                 let _ = old.child.wait();
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // The next build waits for the port: look often.
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = fs::remove_file(&old.mcp);
     }
@@ -2201,6 +2231,20 @@ fn listen_addresses(
             },
         },
     };
+    parse_listen(&text, from)
+}
+
+/// `LISTEN` from `.env.example`, for when nothing else names the addresses.
+fn example_listen(example: &[dotenv::Var]) -> Result<Vec<SocketAddr>, Failure> {
+    match example.iter().find(|v| v.key == "LISTEN") {
+        Some(v) if !v.value.is_empty() => parse_listen(&v.value, ".env.example's LISTEN"),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Comma-separated addresses with a fixed port; `from` names where they
+/// came from, for the error.
+fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
     let mut out = Vec::new();
     for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let addr: SocketAddr = part.parse().map_err(|_| {
@@ -2509,6 +2553,28 @@ mod tests {
         let e = listen_addresses(Some("localhost:8080"), &[]).unwrap_err();
         assert_eq!(e.code, Code::HOST_NAME_BIND);
         assert!(listen_addresses(Some("127.0.0.1:0"), &[]).is_err());
+    }
+
+    /// A project fresh from `giong new` has `.env.example` and no `.env`:
+    /// its LISTEN is used when nothing else names one, and one that cannot
+    /// be used there is left aside rather than refusing to run.
+    #[test]
+    fn listen_falls_back_to_env_example() {
+        let var = |value: &str| dotenv::Var {
+            key: "LISTEN".into(),
+            value: value.into(),
+            line: 1,
+        };
+        assert_eq!(
+            example_listen(&[var("127.0.0.1:8080")]).unwrap(),
+            ["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(example_listen(&[]).unwrap().is_empty());
+        assert!(example_listen(&[var("")]).unwrap().is_empty());
+        let e = example_listen(&[var("localhost:8080")]).unwrap_err();
+        assert_eq!(e.code, Code::HOST_NAME_BIND);
+        assert!(e.what.contains(".env.example"), "{}", e.what);
+        assert!(example_listen(&[var("127.0.0.1:0")]).is_err());
     }
 
     #[test]

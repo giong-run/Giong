@@ -1,0 +1,18 @@
+units: 52  wall: 10.00 s  crates: 33
+critical path (start .. end, held for):
+    0.33 ..   0.60   0.27 s  libc (build-script)   [next starts at its end]
+    0.59 ..   0.61   0.02 s  libc (build-script (run))   [next starts at its end]
+    0.82 ..   1.53   0.71 s  libc   [next starts at its rmeta]
+    2.11 ..   6.74   4.63 s  giong   [next starts at its rmeta]
+    5.80 ..   7.57   1.77 s  giong-http   [next starts at its rmeta]
+    7.28 ..   8.27   0.99 s  giong-web   [next starts at its rmeta]
+    8.10 ..   9.45   1.35 s  giong-mcp   [next starts at its rmeta]
+    8.89 ..   9.56   0.67 s  web-sqlite   [next starts at its end]
+    9.56 ..  10.00   0.44 s  web-sqlite (web-sqlite "bin")
+longest units (top 6):
+   5.52 s  libsqlite3-sys (build-script (run))  [2.54 .. 8.06]
+   4.63 s  giong  [2.11 .. 6.74]
+   2.35 s  serde_derive  [3.11 .. 5.46]
+   1.77 s  serde_core  [0.46 .. 2.23]
+   1.77 s  giong-http  [5.80 .. 7.57]
+   1.67 s  syn  [1.45 .. 3.12]

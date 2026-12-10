@@ -327,6 +327,15 @@ impl Future for Acquire<'_> {
             drop(list);
             return Poll::Pending;
         }
+        if this.need == 0 {
+            // Nothing to wait for, so no place in the queue to wait in
+            // (`acquire_many(0)` succeeds at once, unless closed).
+            return if sem.is_closed() {
+                Poll::Ready(Err(AcquireError(())))
+            } else {
+                Poll::Ready(Ok(()))
+            };
+        }
         match sem.try_acquire(this.need) {
             Ok(()) => return Poll::Ready(Ok(())),
             Err(TryAcquireError::Closed) => return Poll::Ready(Err(AcquireError(()))),
