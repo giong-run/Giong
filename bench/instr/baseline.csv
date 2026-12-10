@@ -434,6 +434,11 @@
 # After merging the task-block branch on main ef4d6e35, io_uring yield and
 # channel took main's rows; raised again by the same measured difference over
 # that branch (+6.0, +26.0; scripts/instr.py measure --rounds 1, same VM).
+# spawn rows shifted too by the same measured difference over the task-block
+# branch (+7.0: +0.79% io_uring, +0.81% epoll; the same +7 as on b3cfff47):
+# within the 1% tolerance, but on top of main the epoll row left too little
+# room (CI measured 868.1 against 857.6). Like yield, spawn trades these
+# instructions for atomic RMWs (6 to 2 per spawn).
 # Idle heap rows moved by changelog.d/perf-smaller-task-result-slot.md (a task's result slot
 # 48 -> 32 bytes), measured on top of the wake-path change, 1 round each (heap counts are exact):
 #   io_uring idle-http1 heap_bytes -16.0
@@ -443,7 +448,7 @@
 #   epoll idle-h2 heap_bytes -16.0
 #   epoll idle-h2-tls heap_bytes -16.0
 driver,case,metric,value,tolerance_pct
-io_uring,spawn,instructions,893.4,1
+io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
 io_uring,yield,instructions,316.2,1
 io_uring,yield,allocations,0.000,1
@@ -491,7 +496,7 @@ io_uring,idle-https,allocations,123.500,1
 io_uring,idle-h2-tls,heap_bytes,3250.1,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,142.500,1
-epoll,spawn,instructions,857.6,1
+epoll,spawn,instructions,864.6,1
 epoll,spawn,allocations,0.000,1
 epoll,yield,instructions,301.3,1
 epoll,yield,allocations,0.000,1
