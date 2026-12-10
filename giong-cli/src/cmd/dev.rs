@@ -733,7 +733,12 @@ impl Dev {
             let changes = if asked.is_some() {
                 watcher.look_now(&mut || self.change_seen())
             } else {
-                watcher.next_with(POLL, &mut || self.change_seen())
+                // Given up as soon as `giong dev wait` asks, which then
+                // waits for a look at the files rather than for this wait.
+                let request = state::dir(&self.project.root).join(WAIT_FILE);
+                let mut asked = || state::exists(&request);
+                let mut seen = || self.change_seen();
+                watcher.next_until(POLL, &mut seen, &mut asked)
             };
             for note in watcher.take_notes() {
                 self.say("note", note, json!({}));
