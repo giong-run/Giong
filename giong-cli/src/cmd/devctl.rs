@@ -301,19 +301,26 @@ fn status_lines(p: &Value) -> Vec<String> {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        let at = if urls.is_empty() {
-            "at the address the service chose (see giong dev logs)".to_string()
+        // Without an address giong dev knows (a worker that serves nothing,
+        // or a service that chooses its own), it runs rather than serves.
+        let serves = if urls.is_empty() {
+            "runs".to_string()
         } else {
-            format!("on {}", urls.join(", "))
+            format!("serves on {}", urls.join(", "))
         };
         let how = match p["state"].as_str() {
-            Some("serving") => format!("serves {at}"),
+            Some("serving") if urls.is_empty() => {
+                "runs the service (no address known to giong dev: giong dev logs shows its \
+                 output)"
+                    .to_string()
+            }
+            Some("serving") => serves,
             Some("building") if p["service_pid"].is_u64() => {
-                format!("is building; the previous build serves {at}")
+                format!("is building; the previous build {serves}")
             }
             Some("building") => "is building".to_string(),
             Some("starting") if p["service_pid"].is_u64() => {
-                format!("is starting the new build; the previous build serves {at}")
+                format!("is starting the new build; the previous build {serves}")
             }
             Some("starting") => "is starting the service".to_string(),
             _ => match p["failure"]["stage"].as_str() {
@@ -1102,6 +1109,36 @@ mod tests {
         assert_eq!(
             runner_argv(&v("dev --json --background -- --background x")),
             v("dev --json -- --background x")
+        );
+    }
+
+    #[test]
+    fn a_service_without_an_address_is_said_to_run_not_to_serve() {
+        let p = |state: &str, urls: Value, service: Value| {
+            json!({"root": "/p", "running": true, "pid": 7, "service_pid": service,
+                   "state": state, "urls": urls, "restarts": 0, "background": true,
+                   "failure": null, "processes": []})
+        };
+        let first = |v: Value| status_lines(&v)[0].clone();
+        let line = first(p("serving", json!([]), json!(8)));
+        assert!(
+            line.starts_with("giong dev runs the service (no address known"),
+            "{line}"
+        );
+        assert!(!line.contains("serves"), "{line}");
+        let line = first(p("building", json!([]), json!(8)));
+        assert!(line.contains("the previous build runs"), "{line}");
+        let line = first(p("starting", json!([]), json!(8)));
+        assert!(line.contains("the previous build runs"), "{line}");
+        let line = first(p("serving", json!(["http://127.0.0.1:8080"]), json!(8)));
+        assert!(
+            line.starts_with("giong dev serves on http://127.0.0.1:8080"),
+            "{line}"
+        );
+        let line = first(p("building", json!(["http://127.0.0.1:8080"]), json!(8)));
+        assert!(
+            line.contains("the previous build serves on http://127.0.0.1:8080"),
+            "{line}"
         );
     }
 

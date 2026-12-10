@@ -28,3 +28,6 @@
   5 s `giong bench` against it), and everything that reads it slowed down with it. Past
   16 MB its older part now moves to `.giong/dev.log.1`, replacing the one before, and
   `giong dev logs` reads into it when the new file has fewer lines than asked for.
+- **giong-cli**: for a service with no address known to `giong dev` (the `worker`
+  template, which serves nothing), `giong dev status` said it "serves at the address the
+  service chose"; it now says that `giong dev` runs the service. The JSON is unchanged.
