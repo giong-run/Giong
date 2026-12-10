@@ -621,7 +621,10 @@ fn many_tasks_woken_in_any_order_keep_their_order_with_max_send_delay() {
 /// machine can): each task still runs once a round, and those that were not
 /// left keep their order, as do those that were.
 fn wake_many_tasks_in_a_shuffled_order(builder: giong::Builder, exact: bool) {
-    const TASKS: usize = 3_000;
+    // 600 under Miri, still past the 256 slots at which an x86-64 worker
+    // prefetches (runtime::MANY_TASKS_SLOTS); 3,000 took 3 to 6 minutes a
+    // test there.
+    const TASKS: usize = if cfg!(miri) { 600 } else { 3_000 };
     let polls = builder.block_on(async {
         let wakers: Rc<RefCell<Vec<Option<std::task::Waker>>>> =
             Rc::new(RefCell::new(vec![None; TASKS]));

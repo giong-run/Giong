@@ -51,7 +51,10 @@
 #                               code against Rust's memory and aliasing rules
 #                               (needs nightly with the miri component); also
 #                               giong-http's allocator and parsers and the
-#                               database clients' read buffers
+#                               database clients' read buffers. `miri lib`,
+#                               `miri tests`, `miri crates`, `miri tls` or
+#                               `miri flate` runs one of its five parts, as
+#                               CI does
 #   scripts/check.sh sim        the deterministic simulation (sim/README.md): its
 #                               scenarios, months of simulated uptime, and this
 #                               crate's tests on it without faults and then with
@@ -231,13 +234,34 @@ run_miri() {
     export GIONG_DRIVER=epoll
     export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks -Zmiri-no-short-fd-operations"
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/miri"
+    # Five parts of 6 to 9 minutes each on a usual runner, which CI runs side
+    # by side: one job held them all and took 43 to 69 minutes (2026-12-10),
+    # past its 75 on a slow runner.
+    case "$1" in
+        lib) miri_lib ;;
+        tests) miri_tests ;;
+        crates) miri_crates ;;
+        tls) miri_tls ;;
+        flate) miri_flate ;;
+        all) miri_lib; miri_tests; miri_crates; miri_tls; miri_flate ;;
+        *) echo "usage: $0 miri [lib|tests|crates|tls|flate]" >&2; exit 2 ;;
+    esac
+}
+
+# giong's unit tests, with the allocator-api feature's arena among them.
+miri_lib() {
     echo "== Miri: unit tests"
     cargo +nightly miri test --quiet --lib
-    # The test files whose tests Miri can mostly run; the rest of their tests
-    # are marked `#[cfg_attr(miri, ignore = "why")]`. Miri has no sendmsg,
-    # SO_REUSEPORT or Unix sockets, so the network tests stay out, except for
-    # the file test in cancel.rs.
-    local files=(fs executor channels sync_wait observe time multi task)
+    echo "== Miri: the arena (allocator-api)"
+    cargo +nightly miri test --quiet --lib --features allocator-api -- arena::
+}
+
+# giong's test files whose tests Miri can mostly run; the rest of their
+# tests are marked `#[cfg_attr(miri, ignore = "why")]`. Miri has no sendmsg,
+# SO_REUSEPORT or Unix sockets, so the network tests stay out, except for the
+# file test in cancel.rs.
+miri_tests() {
+    local files=(fs executor channels sync_wait observe time multi task) file
     for file in "${files[@]}"; do
         echo "== Miri: tests/$file.rs"
         cargo +nightly miri test --quiet --test "$file"
@@ -246,24 +270,29 @@ run_miri() {
     cargo +nightly miri test --quiet --test local_channels --features unstable-local-sync
     echo "== Miri: tests/cancel.rs (files)"
     cargo +nightly miri test --quiet --test cancel -- --exact a_dropped_open_closes_the_descriptor_it_produced
-    # The unsafe code of the other crates that Miri can reach: giong-http's
-    # pooled allocator for connection futures (heap.rs) and the parsers on the
-    # request path, and the database clients' read buffers, which lend their
-    # spare capacity to the kernel (IoBufMut). Only the unit tests of those
-    # modules: the others open sockets or call ring's assembly, which Miri
-    # cannot run (an unsupported call aborts the whole test binary).
+}
+
+# The unsafe code of the other crates that Miri can reach without vector
+# code: giong-http's pooled allocator for connection futures (heap.rs) and
+# the parsers on the request path, and the database clients' read buffers,
+# which lend their spare capacity to the kernel (IoBufMut), and their rows in
+# giong's arena (allocator-api). Only the unit tests of those modules: the
+# others open sockets or call ring's assembly, which Miri cannot run (an
+# unsupported call aborts the whole test binary).
+miri_crates() {
     echo "== Miri: giong-http (allocator, parsers)"
     cargo +nightly miri test --quiet -p giong-http --lib -- \
         heap:: chunked:: parse:: trailers:: h2::hpack h2::frame h3::qpack h3::frame client::decode
     echo "== Miri: giong-postgres, giong-mysql (read buffers)"
     cargo +nightly miri test --quiet -p giong-postgres --lib -- connect::
     cargo +nightly miri test --quiet -p giong-mysql --lib -- connect::
-    # The allocator-api feature: giong's arena, and the database clients'
-    # rows in it.
-    echo "== Miri: the arena and rows in it (allocator-api)"
-    cargo +nightly miri test --quiet --lib --features allocator-api -- arena::
+    echo "== Miri: giong-postgres, giong-mysql (rows in the arena, allocator-api)"
     cargo +nightly miri test --quiet -p giong-postgres --lib --features allocator-api -- row::
     cargo +nightly miri test --quiet -p giong-mysql --lib --features allocator-api -- row::
+}
+
+# giong-tls' post-quantum code, built for each vector extension it uses.
+miri_tls() {
     # giong-tls' own ML-KEM-768, ML-DSA verification and SHA-3: the
     # volatile writes that wipe secrets, and on x86-64 the code for AVX2 and
     # AVX-512VL. Miri answers
@@ -286,9 +315,12 @@ run_miri() {
             CARGO_TARGET_DIR="$CARGO_TARGET_DIR/avx512" \
             cargo +nightly miri test --quiet -p giong-tls --lib -- pq::sha3
     fi
-    # giong-flate's checksums: the vector code, the crate's only unsafe,
-    # for PCLMULQDQ (CRC-32) and AVX2 (Adler-32), then for AVX-512
-    # (VPCLMULQDQ, AVX512-VNNI).
+}
+
+# giong-flate's checksums: the vector code, the crate's only unsafe, for
+# PCLMULQDQ (CRC-32) and AVX2 (Adler-32), then for AVX-512 (VPCLMULQDQ,
+# AVX512-VNNI).
+miri_flate() {
     if [ "$(uname -m)" = x86_64 ]; then
         echo "== Miri: giong-flate (checksums, the code for PCLMULQDQ and AVX2)"
         RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+pclmulqdq,+ssse3,+sse4.1,+avx2" \
@@ -386,12 +418,12 @@ case "${1:-all}" in
             *) echo "usage: $0 soak [runtime|tls]" >&2; exit 2 ;;
         esac
         ;;
-    miri) run_miri ;;
+    miri) run_miri "${2:-all}" ;;
     kani) run_kani ;;
     verus) run_verus ;;
     sim) run_sim ;;
     sim-long) run_sim_long ;;
     all) run_test; run_fallback all; run_tsan; run_loom ;;
-    *) echo "usage: $0 [test|fallback|epoll|seccomp|tsan|asan|loom|soak [runtime|tls]|miri|kani|sim|sim-long|all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [test|fallback|epoll|seccomp|tsan|asan|loom|soak [runtime|tls]|miri [lib|tests|crates|tls|flate]|kani|sim|sim-long|all]" >&2; exit 2 ;;
 esac
 echo "ok"

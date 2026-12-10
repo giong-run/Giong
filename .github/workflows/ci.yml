@@ -761,22 +761,40 @@ jobs:
 
   # The unsafe code under Miri, which checks every access against Rust's
   # memory and aliasing rules: the unit tests and the tests it can run, on the
-  # epoll driver (scripts/check.sh says which).
-  miri:
+  # epoll driver (scripts/check.sh says which), in five parts side by side.
+  # As one job it took 43 to 69 minutes on 2026-12-10 and once ran past its
+  # 75, ejecting a pull request that had nothing to do with it.
+  miri-runs:
+    name: miri (${{ matrix.part }})
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    # About 32 minutes on a usual runner, 45 on a slow one (2026-12-04); giong-flate's
-    # checksum passes (PCLMULQDQ/AVX2, AVX-512) add about 12 more (2026-12-06), so a
-    # slow runner takes about 57.
-    timeout-minutes: 75
+    # Each part took 6 to 9 minutes on usual runners (2026-12-10); slow
+    # runners have been up to 1.85 times slower.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lib, tests, crates, tls, flate]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: nightly
           components: miri, rust-src
-      - run: scripts/check.sh miri
+      - run: scripts/check.sh miri ${{ matrix.part }}
+
+  # The required check: every Miri part above passed.
+  miri:
+    needs: [plan, miri-runs]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: >
+          test "${{ needs.miri-runs.result }}" = success ||
+          { test "${{ needs.plan.result }}" = success && test "${{ needs.plan.outputs.heavy }}" = false &&
+          test "${{ needs.miri-runs.result }}" = skipped; }
 
   # Model-check the wake-up handshakes in src/notify.rs with loom, then run the
   # same race on the runner's real CPUs.
