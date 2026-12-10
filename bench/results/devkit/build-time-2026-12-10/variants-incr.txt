@@ -1,0 +1,7 @@
+# The template's dev profile as it is.
+base
+# lld without its -O1 default (no merging of identical strings and sections).
+lld-o0 --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Clink-arg=-Wl,-O0"]'
+# The binary's own crates without debug info (loses file:line in backtraces;
+# for comparison only).
+debug0 --config 'profile.dev.debug=0'

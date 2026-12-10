@@ -1,0 +1,4 @@
+# The template's release profile as it is (lto = "thin", strip = true).
+base
+# No cross-crate LTO (Cargo's default for release: thin LTO inside each crate).
+nolto --config 'profile.release.lto=false'

@@ -2,6 +2,7 @@
 //! test through `PR_SET_PDEATHSIG`), each test with its own, started
 //! from the same `redis-server` as the other tests and killed at its end.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -14,8 +15,18 @@ use crate::nodes::{free_port as node_port, kill, spawn, wait_until};
 /// One `redis-server` of a test cluster.
 struct Node {
     port: u16,
-    pid: i32,
+    /// -1 once the test has killed it: a pid is reused once its process
+    /// is reaped, so killing it a second time could kill another test's
+    /// node (#836).
+    pid: Cell<i32>,
     id: String,
+}
+
+impl Node {
+    /// Kills the node now, and only once.
+    fn kill(&self) {
+        kill(self.pid.replace(-1));
+    }
 }
 
 /// A cluster of primaries, each with `replicas` replicas, the slots split
@@ -28,8 +39,38 @@ struct TestCluster {
 
 impl Drop for TestCluster {
     fn drop(&mut self) {
+        // Which nodes were still running before the kill, for a failed
+        // test's report (#836): the spawning thread reaps a node that died,
+        // so a dead one is gone from the process table.
+        let running: Vec<(i32, bool)> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                let pid = n.pid.get();
+                // SAFETY: signal 0 only checks that the process exists.
+                (pid, pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+            })
+            .collect();
         for n in &self.nodes {
-            kill(n.pid);
+            n.kill();
+        }
+        // A failed test prints what each node logged: one that crashed, or
+        // closed a connection, or met a node of another test, says so there.
+        if std::thread::panicking() {
+            for (n, (pid, running)) in self.nodes.iter().zip(running) {
+                let log = std::fs::read_to_string(self.dir.join(format!("{}.log", n.port)));
+                eprintln!(
+                    "--- node {} (pid {}, {}) log:\n{}",
+                    n.port,
+                    pid,
+                    match (pid, running) {
+                        (-1, _) => "killed by the test",
+                        (_, true) => "running",
+                        (_, false) => "gone before the kill",
+                    },
+                    log.unwrap_or_default()
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -100,14 +141,14 @@ impl TestCluster {
             let pid = launch(&bin, &dir, port);
             tc.nodes.push(Node {
                 port,
-                pid,
+                pid: Cell::new(pid),
                 id: String::new(),
             });
         }
         let mut clients = Vec::new();
         for n in &mut tc.nodes {
             let c = connect(n.port).await;
-            crate::nodes::assert_ours(&c, n.pid).await;
+            crate::nodes::assert_ours(&c, n.pid.get()).await;
             n.id = c.query(&cmd("CLUSTER").arg("MYID")).await.unwrap();
             clients.push(c);
         }
@@ -579,7 +620,7 @@ fn follows_a_failover() {
         // Then the new primary dies: once its replica (the old primary)
         // takes over, commands work again, and every failure on the way
         // says trying again may work.
-        kill(replica.pid);
+        replica.kill();
         let start = Instant::now();
         loop {
             match cluster.get::<Option<String>>(&k).await {
