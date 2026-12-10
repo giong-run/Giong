@@ -460,6 +460,31 @@ pub(crate) struct Uring {
     wake_buf: Box<u64>,
     wake_armed: bool,
     closing: bool,
+    /// [`Ring::sq_pushed`] after the last SQE that a send made at once must
+    /// not overtake: anything but a receive (see [`submits_later`]).
+    ordered_mark: u32,
+    /// Busy polls that left queued receives for the next `io_uring_enter`
+    /// since the last one (see [`Uring::defer_receives`]).
+    poll_deferred: u32,
+}
+
+/// The most busy polls in a row that leave queued receives for the next
+/// `io_uring_enter` (see `Uring::defer_receives`): a request that a task
+/// hands to another (a client's command to its writer task, a reply to its
+/// caller) takes a batch of tasks per hop, and a worker whose run queue
+/// never empties still arms its receives every few batches.
+const DEFER_POLLS_MAX: u32 = 4;
+
+/// `true` for the operations a busy poll may leave in the submission queue
+/// for the next `io_uring_enter`, and that a send made at once may overtake:
+/// receives, single-shot and multishot. Data that arrives meanwhile waits in
+/// the socket, and the receive takes it when the kernel takes the SQE. Every
+/// other operation (sends, cancels, closes, connects, file I/O) keeps its
+/// place: a cancel of a receive on the socket a datagram goes out on must
+/// reach the kernel before the datagram (see `Driver::try_send_to`).
+#[inline(always)]
+fn submits_later(opcode: u8) -> bool {
+    matches!(opcode, uring::op::RECV | uring::op::RECVMSG)
 }
 
 /// `true` if stream receives can take buffer bundles from the packed ring
@@ -1356,6 +1381,7 @@ impl Uring {
         // Linux 6.0 refuses a destination address on `IORING_OP_SEND` with
         // `EINVAL`, which cannot be told from a bad address: go by version.
         let send_to = kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 1));
+        let ordered_mark = ring.sq_pushed();
         let uring = Self {
             workarounds,
             features,
@@ -1399,6 +1425,8 @@ impl Uring {
             wake_buf: Box::new(0),
             wake_armed: false,
             closing: false,
+            ordered_mark,
+            poll_deferred: 0,
         };
         Ok((uring, sandbox_lines))
     }
@@ -1412,6 +1440,9 @@ impl Uring {
             // SAFETY: callers guarantee that everything the SQE points at stays
             // valid until its completion (see the module docs).
             if unsafe { self.ring.push(&sqe) } {
+                if !submits_later(sqe.opcode) {
+                    self.ordered_mark = self.ring.sq_pushed();
+                }
                 break;
             }
             // Submission queue full: hand what we have to the kernel.
@@ -1487,6 +1518,10 @@ impl Uring {
         unsafe {
             assert!(self.ring.push(&sqe), "room made above");
             assert!(self.ring.push(&link), "room made above");
+        }
+        // The timeout goes with its operation.
+        if !submits_later(sqe.opcode) {
+            self.ordered_mark = self.ring.sq_pushed();
         }
         // The timeout is not counted (see `UD_LINK`).
         self.inflight += 1;
@@ -1997,6 +2032,15 @@ impl Uring {
         !self.ring.sq_is_empty()
     }
 
+    /// `true` if an SQE that a send made at once must not overtake waits
+    /// for the next `io_uring_enter`: anything but a receive (see
+    /// [`submits_later`]). Queued receives alone do not hold a send back.
+    #[inline(always)]
+    pub(crate) fn blocks_direct_send(&self) -> bool {
+        // The usual case first: nothing queued at all.
+        !self.ring.sq_is_empty() && self.ring.sq_holds(self.ordered_mark)
+    }
+
     /// Hands every queued SQE to the kernel now. TSan builds call it before
     /// each close(2), and the send queue before its `sendmmsg(2)` (see
     /// `net::sendq`), for the reason given at
@@ -2175,16 +2219,46 @@ impl Uring {
     /// no completion waits to be reaped. A busy worker whose tasks wake
     /// each other without I/O polls before every batch; this test, inlined
     /// into the event loop, spares it the call.
+    ///
+    /// `defer`: the poll of a busy event loop, which goes on to run more
+    /// tasks. It may leave queued receives for the next enter, a few times
+    /// in a row (see [`defer_receives`](Self::defer_receives)).
     #[inline(always)]
-    pub(crate) fn poll_is_idle(&mut self) -> bool {
+    pub(crate) fn poll_is_idle(&mut self, defer: bool) -> bool {
         if !(self.wake_armed || self.closing) || !self.graveyard.is_empty() {
             return false;
         }
-        let busy = !self.ring.sq_is_empty() || self.ring.kernel_holds_work();
+        let busy = self.ring.kernel_holds_work();
         if busy || !self.ring.cq_is_empty() {
             return false;
         }
+        if !self.ring.sq_is_empty() && !(defer && self.defer_receives()) {
+            return false;
+        }
         self.turn = self.turn.wrapping_add(1);
+        true
+    }
+
+    /// Whether a busy poll leaves the queued SQEs for the next
+    /// `io_uring_enter`, which the event loop makes before it sleeps or at
+    /// its next busy poll: only receives are queued (a client's read
+    /// re-armed after a reply, say), fewer than [`DEFER_POLLS_MAX`] busy
+    /// polls in a row have left them, and stream receives are not armed
+    /// single-shot (a saturated worker's receives find their data at once,
+    /// and are submitted at once). Entering only to arm a receive costs a
+    /// system call; arming it a few batches of tasks later costs nothing,
+    /// since data that arrives meanwhile waits in the socket, and sends made
+    /// at once may overtake receives (see
+    /// [`blocks_direct_send`](Self::blocks_direct_send)).
+    #[inline(never)]
+    fn defer_receives(&mut self) -> bool {
+        if self.poll_deferred >= DEFER_POLLS_MAX
+            || self.once_now
+            || self.blocks_direct_send()
+        {
+            return false;
+        }
+        self.poll_deferred += 1;
         true
     }
 
@@ -2240,6 +2314,7 @@ impl Uring {
     /// where there is one: the crate remembers a registration only in the
     /// short-lived `Submitter` that made it.
     fn enter(&mut self, want: u32, timeout: Option<Duration>) -> io::Result<()> {
+        self.poll_deferred = 0;
         let to_submit = self.ring.sq_len() as u32;
         let pending = self.ring.kernel_holds_work();
         let (fd, mut flags) = match self.registered_ring {
@@ -3013,6 +3088,74 @@ mod tests {
                         "a stale IORING_SQ_TASKRUN counted as completions"
                     );
                 });
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
+    /// Queued receives alone neither hold back a send made at once nor make
+    /// a busy poll enter the kernel, for at most `DEFER_POLLS_MAX` polls in
+    /// a row; any other queued operation (here a cancel) does both, and the
+    /// plain poll (`poll_is_idle(false)`) never leaves anything queued.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn busy_polls_leave_queued_receives_for_the_next_enter() {
+        use crate::driver::Driver;
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                if crate::runtime::driver_kind() != crate::DriverKind::IoUring {
+                    eprintln!("skipped: io_uring is not available");
+                    return;
+                }
+                // A sleep parks the worker once, which arms its wake-up read.
+                crate::time::sleep(Duration::from_millis(1)).await;
+                let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+                let buf: &'static mut [u8; 8] = Box::leak(Box::new([0; 8]));
+                crate::runtime::with_worker(|w| {
+                    let mut driver = w.driver.borrow_mut();
+                    let Driver::Uring(d) = &mut *driver else {
+                        unreachable!()
+                    };
+                    d.submit_queued();
+                    d.reap();
+                    d.once_now = false;
+                    assert!(!d.blocks_direct_send());
+                    // The wake-up read stays in flight.
+                    let before = d.inflight();
+                    d.push(Sqe::recv(a.as_raw_fd(), buf.as_mut_ptr(), 8).user_data(UD_IGNORE));
+                    assert!(d.has_queued_submissions());
+                    assert!(!d.blocks_direct_send(), "a queued receive held a send back");
+                    assert!(
+                        !d.poll_is_idle(false),
+                        "the plain poll left a receive queued"
+                    );
+                    for _ in 0..DEFER_POLLS_MAX {
+                        assert!(d.poll_is_idle(true), "a busy poll entered for a receive");
+                    }
+                    assert!(!d.poll_is_idle(true), "receives were left queued for ever");
+                    d.push(Sqe::async_cancel(u64::MAX >> 2).user_data(UD_IGNORE));
+                    assert!(d.blocks_direct_send(), "a send may overtake a cancel");
+                    d.submit_queued();
+                    assert!(!d.blocks_direct_send() && !d.has_queued_submissions());
+                    assert_eq!(d.poll_deferred, 0, "an enter starts the count again");
+                    // The receive completes and nothing stays in flight.
+                    std::io::Write::write_all(&mut &b, b"x").unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while d.inflight() > before {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the receive never completed"
+                        );
+                        let _ = d.park(Park::Wait(Some(Duration::from_millis(10))));
+                    }
+                });
+                drop((a, b));
             });
         match run {
             Err(e) if crate::driver::io_uring_unusable(&e) => {

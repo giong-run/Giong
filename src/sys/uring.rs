@@ -810,6 +810,23 @@ impl Ring {
         self.sq_len() == 0
     }
 
+    /// The submission tail: how many entries were pushed so far, wrapping.
+    /// A mark for [`sq_holds`](Self::sq_holds) right after a push.
+    #[inline]
+    pub(crate) fn sq_pushed(&self) -> u32 {
+        self.sq_tail_local
+    }
+
+    /// `true` if the entry whose push made the tail `mark` (see
+    /// [`sq_pushed`](Self::sq_pushed)) still waits for the kernel: it lies
+    /// between the kernel's head and the tail. A mark the head has passed,
+    /// however long ago, is `false` (short of 2^32 pushes later, when it
+    /// can read `true` again for a while: a conservative answer).
+    #[inline]
+    pub(crate) fn sq_holds(&self, mark: u32) -> bool {
+        mark.wrapping_sub(self.sq_head()).wrapping_sub(1) < self.sq_entries
+    }
+
     /// Queues `sqe` and publishes it to the kernel, which takes it at the
     /// next `io_uring_enter`. `false` if the queue is full.
     ///
@@ -1328,10 +1345,10 @@ mod tests {
     }
 
     /// `next_cqe` takes completions in order and stops at a tail the head
-    /// has passed (a nested reap).
+    /// has passed (a nested reap), and `sq_holds` follows the kernel's head.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
-    fn completions_are_taken_in_place() {
+    fn completions_are_taken_in_place_and_marks_track_the_queue() {
         let mut ring = match Ring::new(8, setup::CLAMP, 0) {
             Ok(ring) => ring,
             Err(e) => {
@@ -1339,12 +1356,21 @@ mod tests {
                 return;
             }
         };
+        let mark = ring.sq_pushed();
+        assert!(!ring.sq_holds(mark), "nothing pushed yet");
         // SAFETY: no-ops point at nothing.
         unsafe {
             assert!(ring.push(&Sqe::nop().user_data(1)));
             assert!(ring.push(&Sqe::nop().user_data(2)));
         }
+        let first = ring.sq_pushed().wrapping_sub(1);
+        let second = ring.sq_pushed();
+        assert!(ring.sq_holds(first) && ring.sq_holds(second));
         assert_eq!(ring.submit_and_wait(2).unwrap(), 2);
+        assert!(
+            !ring.sq_holds(first) && !ring.sq_holds(second),
+            "taken by the kernel"
+        );
         let old = ring.cq_ready();
         assert!(!ring.cq_done_to(old));
         assert_eq!(ring.peek_user_data(old, 16).collect::<Vec<_>>(), [1, 2]);

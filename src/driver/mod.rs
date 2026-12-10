@@ -1294,12 +1294,14 @@ impl Driver {
     /// loop per datagram. Receives stay multishot, so an echo costs one
     /// system call, where a readiness runtime makes two.
     ///
-    /// Not while SQEs wait for the next `io_uring_enter`: the datagram would
-    /// reach the kernel before them. One of them may cancel a receive on this
-    /// socket, and on kernels that run completions before taking new
-    /// submissions (Linux 6.0) the answer to this datagram would go to the
-    /// receive being cancelled and be lost. The operation the caller submits
-    /// instead goes in behind them.
+    /// Not while SQEs other than receives wait for the next
+    /// `io_uring_enter`: the datagram would reach the kernel before them. One
+    /// of them may cancel a receive on this socket, and on kernels that run
+    /// completions before taking new submissions (Linux 6.0) the answer to
+    /// this datagram would go to the receive being cancelled and be lost. The
+    /// operation the caller submits instead goes in behind them. Queued
+    /// receives do not count: data that arrives before the kernel takes one
+    /// waits in its socket for it.
     #[inline(always)]
     pub(crate) fn try_send_to(
         &mut self,
@@ -1333,7 +1335,7 @@ impl Driver {
         buf: &[u8],
         addr: &crate::sys::socket::SockAddr,
     ) -> Option<i32> {
-        if self.has_queued_submissions() {
+        if self.blocks_direct_send() {
             return None;
         }
         // SAFETY: `buf` and `addr` are valid for the call; non-blocking.
@@ -1367,7 +1369,7 @@ impl Driver {
 
     #[inline(always)]
     fn try_send_now(&mut self, fd: RawSock, buf: &[u8]) -> Option<i32> {
-        if self.has_queued_submissions() {
+        if self.blocks_direct_send() {
             return None;
         }
         // SAFETY: `buf` is valid for the call; non-blocking.
@@ -1521,7 +1523,7 @@ impl Driver {
 
     #[cfg(feature = "unstable-udp-offload")]
     fn try_sendmsg_now(&mut self, fd: RawSock, msg: *const MsgHdr) -> Option<i32> {
-        if self.has_queued_submissions() {
+        if self.blocks_direct_send() {
             return None;
         }
         // SAFETY: the caller's header points at live buffers.
@@ -1610,6 +1612,14 @@ impl Driver {
         split!(self, d => d.has_queued_submissions(), false)
     }
 
+    /// `true` if a send made at once now would overtake an operation queued
+    /// for io_uring that it must not (see `Uring::blocks_direct_send`);
+    /// never with the readiness drivers.
+    #[inline(always)]
+    pub(crate) fn blocks_direct_send(&mut self) -> bool {
+        split!(self, d => d.blocks_direct_send(), false)
+    }
+
     /// Hands queued SQEs to the kernel now (see `Uring::submit_queued`).
     pub(crate) fn submit_queued(&mut self) {
         split!(self, d => d.submit_queued(), {})
@@ -1666,7 +1676,21 @@ impl Driver {
     pub(crate) fn poll(&mut self) -> Vec<Box<dyn Any>> {
         #[cfg(target_os = "linux")]
         if let Driver::Uring(d) = self {
-            if d.poll_is_idle() {
+            if d.poll_is_idle(false) {
+                return Vec::new();
+            }
+        }
+        self.park(Park::Poll)
+    }
+
+    /// [`poll`](Self::poll) between two batches of tasks of a busy event
+    /// loop: io_uring may leave queued receives for the next enter (see
+    /// `Uring::defer_receives`).
+    #[inline(always)]
+    pub(crate) fn poll_busy(&mut self) -> Vec<Box<dyn Any>> {
+        #[cfg(target_os = "linux")]
+        if let Driver::Uring(d) = self {
+            if d.poll_is_idle(true) {
                 return Vec::new();
             }
         }
