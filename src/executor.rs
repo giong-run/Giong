@@ -1287,7 +1287,7 @@ impl Worker {
                 // count as usual. `task` outlives the poll.
                 let waker = ManuallyDrop::new(unsafe {
                     Waker::from_raw(RawWaker::new(
-                        (head as *const Head).cast::<()>(),
+                        task.fut.0.head_ptr().as_ptr().cast_const().cast::<()>(),
                         &TASK_WAKER,
                     ))
                 });

@@ -11,7 +11,7 @@ d210ba489ad42722 src/notify.rs Doorbell::prepare_park
 80f58a3058670071 src/executor.rs TaskWaker::wake_by_ref
 ff7bfbb51da678a2 src/executor.rs waker_wake_by_ref
 a3d5bb81f0eb42ae src/executor.rs start_poll
-8b6efc2d09a4312c src/executor.rs Worker::run_batch
+206b6ea9b8c2bc1e src/executor.rs Worker::run_batch
 a2faa8844680e7b8 src/runtime.rs WorkerShared::inject
 486e418f21bba227 src/runtime.rs Worker::drive
 92a721aaf5327ba9 src/runtime.rs Worker::drain_injected
