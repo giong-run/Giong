@@ -11,6 +11,10 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 giong-json = { path = "../../giong-json" }
 
+# src/watch.rs watches with inotify on Linux (src/inotify.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Its own workspace, like the other fuzz crates: needs nightly and cargo-fuzz.
 [workspace]
 

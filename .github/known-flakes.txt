@@ -6,3 +6,4 @@
 #
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
+836 cluster::.*

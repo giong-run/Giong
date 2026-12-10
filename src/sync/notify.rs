@@ -124,18 +124,38 @@ impl Notify {
     /// permit if the list is empty after all. Releases the lock.
     fn notify_one_locked<'a>(&'a self, mut list: MutexGuard<'a, List>) {
         let mut wakers = WakeList::new();
-        match list.pop_front() {
-            Some(node) => {
-                if list.is_empty() {
-                    self.state.fetch_and(!WAITING, Ordering::AcqRel);
-                }
-                // SAFETY: just unlinked under our lock.
-                unsafe { wait::finish(node, wait::DONE, &mut wakers) };
-            }
-            None => {
+        loop {
+            let Some(node) = list.front() else {
                 // `WAITING` is clear (it is cleared with the last node), and
                 // nobody sets it without the lock we hold.
                 self.state.fetch_or(PERMIT, Ordering::AcqRel);
+                break;
+            };
+            // A node made in an earlier generation than the word shows now
+            // was notified by a `notify_waiters` that counted its generation
+            // but has not taken the lock yet (nodes are queued only in the
+            // generation they were made in): it is complete already, and
+            // this notification is not its. Such nodes are at the front
+            // (the list is in generation order): finish them as that call
+            // would, and give ours to the first node after them.
+            let current = self.state.load(Ordering::Acquire) & !(PERMIT | WAITING);
+            // SAFETY: linked, and we hold the lock.
+            let stale = unsafe { node.as_ref().links().tag } != current;
+            if stale && !wakers.has_room() {
+                drop(list);
+                wakers.wake_all();
+                list = lock(&self.waiters);
+                continue;
+            }
+            list.pop_front();
+            if list.is_empty() {
+                self.state.fetch_and(!WAITING, Ordering::AcqRel);
+            }
+            let state = if stale { wait::DONE_ALL } else { wait::DONE };
+            // SAFETY: just unlinked under our lock.
+            unsafe { wait::finish(node, state, &mut wakers) };
+            if !stale {
+                break;
             }
         }
         drop(list);

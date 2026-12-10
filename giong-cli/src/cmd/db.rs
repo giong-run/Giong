@@ -1220,7 +1220,7 @@ pub fn read_migrations(dir: &Path) -> Result<Vec<Migration>, Failure> {
             transaction,
         });
     }
-    out.sort_by_key(|m| m.version);
+    crate::order::sort_by_key(&mut out, |m| m.version);
     Ok(out)
 }
 
@@ -1774,10 +1774,15 @@ fn up(args: &Args, root: &Path, project: &str, rep: &mut Report) -> Result<(), F
                 // A labelled volume, so that giong db down --volumes finds it
                 // even after .giong/db.json is gone.
                 let label = format!("run.giong.project={}", root.display());
-                let _ = runtime_cmd(
+                let created = runtime_cmd(
                     &runtime,
                     &["volume", "create", "--label", &label, &s.volume],
-                );
+                )
+                .is_ok_and(|o| o.status.success());
+                // A container that never starts leaves no volume made for it:
+                // .giong/db.json is written only once it runs, so the next
+                // giong db up would take it for data whose password is lost.
+                let fresh_volume = fresh && created;
                 // The port was free when chosen, but another giong db up (or
                 // anything else) can take it before the container binds it:
                 // pick another, unless the user named this one.
@@ -1799,6 +1804,9 @@ fn up(args: &Args, root: &Path, project: &str, rep: &mut Report) -> Result<(), F
                     attempts += 1;
                     if !taken || args.value("port").is_some() || attempts >= 4 {
                         let _ = runtime_cmd(&runtime, &["rm", "-f", &s.container]);
+                        if fresh_volume {
+                            let _ = runtime_cmd(&runtime, &["volume", "rm", "-f", &s.volume]);
+                        }
                         return Err(start_failed(&s, &o));
                     }
                     let _ = runtime_cmd(&runtime, &["rm", "-f", &s.container]);
@@ -1928,6 +1936,14 @@ fn start_failed(s: &Started, o: &std::process::Output) -> Failure {
     {
         "another program took the port: giong db down, then giong db up picks a free one"
             .to_string()
+    } else if (err.contains("429") || err.contains("toomanyrequests")) && !s.image.contains('/') {
+        // Docker Hub's pull limit, for an official image: the same image
+        // comes from Google's mirror of Docker Hub's library.
+        format!(
+            "Docker Hub refused the pull (its rate limit): wait and try again, or take the same \
+             image from a mirror: giong db up --image mirror.gcr.io/library/{}",
+            s.image
+        )
     } else if err.contains("pull") || err.contains("manifest") || err.contains("not found") {
         format!(
             "check the image name {} and the network (or pull it first)",
@@ -2384,7 +2400,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
             return Err(Failure::new(
                 Code::USAGE,
                 format!("giong db has no action {other:?}"),
-                "write giong db up, down, status, new <name>, migrate or reset",
+                crate::args::guess(
+                    "db",
+                    other,
+                    &["up", "down", "status", "new", "migrate", "reset"],
+                    "write giong db up, down, status, new <name>, migrate or reset",
+                ),
             ))
         }
     }

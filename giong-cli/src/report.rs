@@ -289,30 +289,53 @@ impl Report {
             out.push('\n');
         }
         let mut sorted: Vec<&Finding> = self.findings.iter().collect();
-        sorted.sort_by_key(|f| std::cmp::Reverse(f.severity));
+        crate::order::sort_by_key(&mut sorted, |f| std::cmp::Reverse(f.severity));
+        // The same finding at many places (one mistake, sixteen errors) is
+        // shown once, with where the others are; the JSON lists each.
+        let mut groups: Vec<Vec<&Finding>> = Vec::new();
         for f in sorted {
-            if !out.is_empty() {
-                out.push('\n');
+            let same = |g: &Vec<&Finding>| {
+                let first = g[0];
+                first.severity == f.severity
+                    && first.code == f.code
+                    && first.title == f.title
+                    && first.place.is_some()
+                    && f.place.is_some()
+            };
+            match groups.iter_mut().find(|g| same(g)) {
+                Some(g) => g.push(f),
+                None => groups.push(vec![f]),
             }
-            let place = f
-                .place
-                .as_ref()
-                .map(|p| format!("{}:{}:{}: ", p.file, p.line, p.column))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "{}{} {}: {}\n",
-                place,
-                f.severity.as_str(),
-                f.code,
-                f.title
-            ));
-            if !f.detail.is_empty() {
-                out.push_str(&format!("  {}\n", f.detail));
+        }
+        for group in groups {
+            // Twice reads fine in full; from three on, the first stands for
+            // the others.
+            let (shown, others) = if group.len() > 2 {
+                group.split_at(1)
+            } else {
+                (&group[..], &group[..0])
+            };
+            for f in shown {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                finding_text(f, &mut out);
             }
-            if !f.fix.is_empty() {
-                out.push_str(&format!("  Fix: {}\n", f.fix));
+            if !others.is_empty() {
+                const SHOWN: usize = 10;
+                let places: Vec<String> = others.iter().take(SHOWN).map(|o| place(o)).collect();
+                let rest = others.len().saturating_sub(SHOWN);
+                out.push_str(&format!(
+                    "  The same {} more times: {}{}\n",
+                    others.len(),
+                    places.join(", "),
+                    if rest > 0 {
+                        format!(" and {rest} more (--json lists each)")
+                    } else {
+                        String::new()
+                    }
+                ));
             }
-            out.push_str(&format!("  See {}\n", f.code.url()));
         }
         out
     }
@@ -336,6 +359,34 @@ impl Report {
             ExitCode::from(1)
         }
     }
+}
+
+/// A finding's place as `file:line:column`, or nothing.
+fn place(f: &Finding) -> String {
+    f.place
+        .as_ref()
+        .map(|p| format!("{}:{}:{}", p.file, p.line, p.column))
+        .unwrap_or_default()
+}
+
+/// One finding as text: its line, detail, fix and page.
+fn finding_text(f: &Finding, out: &mut String) {
+    let at = place(f);
+    let at = if at.is_empty() { at } else { format!("{at}: ") };
+    out.push_str(&format!(
+        "{}{} {}: {}\n",
+        at,
+        f.severity.as_str(),
+        f.code,
+        f.title
+    ));
+    if !f.detail.is_empty() {
+        out.push_str(&format!("  {}\n", f.detail));
+    }
+    if !f.fix.is_empty() {
+        out.push_str(&format!("  Fix: {}\n", f.fix));
+    }
+    out.push_str(&format!("  See {}\n", f.code.url()));
 }
 
 /// Prints a failure (to stdout as JSON, or to stderr as text) and gives exit
@@ -408,6 +459,48 @@ mod tests {
         };
         assert_eq!(f.to_json()["file"], want);
         assert_eq!(f.to_json()["edits"][0]["file"], want);
+    }
+
+    /// One mistake can give the same finding many times (a misplaced `use`
+    /// gave 16 E0753 errors, ~300 lines): the text shows the first in full
+    /// and lists where the others are; the JSON keeps every one.
+    #[test]
+    fn repeated_findings_are_shown_once_in_text() {
+        let mut r = Report::new("check");
+        for line in 2..18 {
+            r.push(
+                Finding::new(
+                    Code::BUILD_FAILED,
+                    Severity::Error,
+                    "expected outer doc comment [E0753]",
+                )
+                .detail(format!(
+                    "error[E0753]: expected outer doc comment\n --> src/lib.rs:{line}:1"
+                ))
+                .fix("rustc --explain E0753")
+                .at("src/lib.rs", line, 1),
+            );
+        }
+        r.push(Finding::new(Code::LINT, Severity::Warning, "w").at("src/lib.rs", 30, 1));
+        r.push(Finding::new(Code::LINT, Severity::Warning, "w").at("src/lib.rs", 31, 1));
+        assert_eq!(r.to_json()["findings"].as_array().unwrap().len(), 18);
+        let t = r.to_text();
+        assert_eq!(
+            t.matches("GIONG-E5009: expected outer doc comment").count(),
+            1,
+            "{t}"
+        );
+        assert!(t.contains("src/lib.rs:2:1: error GIONG-E5009"), "{t}");
+        assert!(
+            t.contains("  The same 15 more times: src/lib.rs:3:1, src/lib.rs:4:1, "),
+            "{t}"
+        );
+        assert!(
+            t.contains("src/lib.rs:12:1 and 5 more (--json lists each)"),
+            "{t}"
+        );
+        // Twice is shown twice.
+        assert_eq!(t.matches("warning GIONG-E5010: w").count(), 2, "{t}");
     }
 
     #[test]

@@ -345,6 +345,24 @@ fn a_large_request_at_the_head_holds_back_smaller_ones() {
 }
 
 #[test]
+fn acquiring_zero_permits_succeeds_at_once_even_behind_waiters() {
+    giong::block_on(async {
+        let sem = Semaphore::new(0);
+        let mut waiting = pin!(sem.acquire());
+        assert!(poll_once(waiting.as_mut()).is_pending());
+        // As documented: `n == 0` succeeds at once, unless closed.
+        let mut none = pin!(sem.acquire_many(0));
+        match poll_once(none.as_mut()) {
+            Poll::Ready(p) => assert_eq!(p.unwrap().num_permits(), 0),
+            Poll::Pending => panic!("acquire_many(0) waited behind another request"),
+        }
+        sem.close();
+        let mut closed = pin!(sem.acquire_many(0));
+        assert!(matches!(poll_once(closed.as_mut()), Poll::Ready(Err(_))));
+    });
+}
+
+#[test]
 fn cancelling_the_head_lets_smaller_requests_through() {
     giong::block_on(async {
         let sem = Semaphore::new(1);
@@ -868,6 +886,28 @@ fn interval_at_and_reset_move_the_schedule() {
         every.reset();
         let next = every.tick().await;
         assert!(next >= before + period);
+    });
+}
+
+#[test]
+fn interval_of_a_period_too_long_for_an_instant_ticks_once_and_waits() {
+    giong::block_on(async {
+        for behavior in [
+            MissedTickBehavior::Skip,
+            MissedTickBehavior::Burst,
+            MissedTickBehavior::Delay,
+        ] {
+            // The first tick is at once; the next one is past what an
+            // `Instant` can hold, and waits as a `sleep` that long does.
+            let mut every = interval(Duration::MAX);
+            every.set_missed_tick_behavior(behavior);
+            every.tick().await;
+            let next = timeout(Duration::from_millis(20), every.tick()).await;
+            assert!(next.is_err(), "{behavior:?}: ticked again");
+            every.reset();
+            let next = timeout(Duration::from_millis(20), every.tick()).await;
+            assert!(next.is_err(), "{behavior:?}: ticked after reset");
+        }
     });
 }
 

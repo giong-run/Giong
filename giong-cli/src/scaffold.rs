@@ -162,7 +162,7 @@ pub fn parse_dbs(list: &str) -> Result<Vec<Db>, Failure> {
             dbs.push(db);
         }
     }
-    dbs.sort();
+    crate::order::sort(&mut dbs);
     Ok(dbs)
 }
 
@@ -489,7 +489,7 @@ pub fn render(o: &Options) -> Result<Vec<File>, Failure> {
             out.push(File { path, text });
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    crate::order::sort_by(&mut out, |a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
@@ -625,6 +625,13 @@ mod tests {
                 };
                 assert_eq!(cargo.contains(&dep), o.has(db), "{o:?}: {dep}");
             }
+            // The bundled SQLite is the longest step of a release build:
+            // its C code is compiled at -O2.
+            assert_eq!(
+                cargo.contains("[profile.release.package.libsqlite3-sys]\nopt-level = 2\n"),
+                o.has(Db::Sqlite),
+                "{o:?}: {cargo}"
+            );
             // SQLite needs no server: nothing to start, in development or CI.
             let ci = &files
                 .iter()

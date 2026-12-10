@@ -792,7 +792,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             return Err(Failure::new(
                 Code::USAGE,
                 format!("giong ai has no subcommand {other:?}"),
-                "write giong ai init",
+                crate::args::guess("ai", other, &["init"], "write giong ai init"),
             ))
         }
         None => {
