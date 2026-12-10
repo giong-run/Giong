@@ -7,7 +7,8 @@
 //! file, `.giong/stop`, which it looks for on each poll; it then stops its
 //! service gracefully and removes its state. Only a runner that does not
 //! react gets a signal. `stop` then stops what giong started for the project
-//! besides (`.giong/processes.json`: a database container, its data kept).
+//! besides (`.giong/processes.json`: a database container, its data kept),
+//! which the next `giong dev` starts again.
 //!
 //! `--all` reads `~/.giong/run/<pid>.json` (or `$GIONG_HOME/run`): each runner
 //! writes its file when it starts and removes it when it stops; a file whose
@@ -503,6 +504,7 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
         // from a dead runner's file is signalled.
         let _ = fs::remove_file(state_dir.join("dev.json"));
     }
+    let already = procs::stopped_by_dev(root);
     for e in procs::list(root) {
         if e.kind != "db" {
             continue;
@@ -511,16 +513,21 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
             report.push(unsafe_entry(&e));
             continue;
         }
+        // Stopped by an earlier giong dev stop, and not started since.
+        if already.contains(&e.name) && container_running(&e.engine, &e.name) != Some(true) {
+            continue;
+        }
         let out = Process::new(&e.engine)
             .args(["stop", &e.name])
             .stdin(Stdio::null())
             .output();
         match out {
             Ok(o) if o.status.success() || container_running(&e.engine, &e.name) == Some(false) => {
-                let _ = procs::remove(root, &e.kind, &e.name);
+                // Kept in the list: the next giong dev starts it again.
+                let _ = procs::mark_stopped(root, &e.name, true);
                 report.line(format!(
-                    "Stopped the database container {} (its data is kept; giong db up starts it \
-                     again)",
+                    "Stopped the database container {} (its data is kept; the next giong dev, \
+                     or giong db up, starts it again)",
                     e.name
                 ));
                 stopped.push(json!({"kind": "db", "name": e.name, "engine": e.engine,

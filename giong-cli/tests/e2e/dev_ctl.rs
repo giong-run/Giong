@@ -598,6 +598,131 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
     wait_built(&dir, port, 2);
 }
 
+/// A container runtime that runs nothing: `docker` for `giong db up` and
+/// `giong dev`, keeping the one container's state in `FAKE_DOCKER_DIR` and
+/// every call in its `calls` file.
+#[cfg(unix)]
+const FAKE_DOCKER: &str = r#"echo "$*" >> "$FAKE_DOCKER_DIR/calls"
+st="$FAKE_DOCKER_DIR/state"
+case "$1" in
+  info) case "$*" in *OSType*) echo linux ;; *) echo 27.5.1 ;; esac ;;
+  inspect)
+    [ -f "$st" ] || exit 1
+    case "$*" in
+      *State.Running*) if [ "$(cat "$st")" = running ]; then echo true; else echo false; fi ;;
+      *) cat "$st" ;;
+    esac ;;
+  run) echo running > "$st"; echo 0123456789ab ;;
+  start) echo running > "$st"; echo "$2" ;;
+  stop) echo exited > "$st"; echo "$2" ;;
+  exec) cat > /dev/null; echo PONG ;;
+  volume) if [ "$2" = inspect ]; then exit 1; fi ;;
+esac
+exit 0"#;
+
+/// `giong dev stop` stops the database container `giong db up` started
+/// (its data kept): the next `giong dev` starts it again, rather than
+/// starting a service whose database does not answer.
+#[cfg(unix)]
+#[test]
+fn the_next_start_starts_the_database_that_stop_stopped() {
+    if !has_command("dev") || !toolchain("the_next_start_starts_the_database_that_stop_stopped") {
+        return;
+    }
+    let dir = TempDir::new("devctl-db");
+    // giong db up starts Redis for a manifest that names giong-redis: in a
+    // table cargo ignores, so the build stays offline.
+    new_package(
+        &dir,
+        "devctl",
+        "\n[package.metadata.e2e]\ngiong-redis = \"1\"\n",
+    );
+    dir.write("src/main.rs", SERVICE);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    // Stops the runner if the test fails half-way (the container is fake).
+    let _stop = StopOnDrop(&dir);
+    // Where giong dev does not watch: its calls are not changes.
+    let fake = dir.join("target/fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let with_docker = |run: Run| {
+        run.env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+    };
+    let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+    let port = free_port();
+    let redis = free_port();
+    // The database answers on its port once giong db up has recorded it.
+    let db_json = dir.join(".giong/db.json");
+    let listener = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !db_json.exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TcpListener::bind(("127.0.0.1", redis)).unwrap()
+    });
+    let out = with_docker(
+        giong(["db", "up", "--json", "--port", &redis.to_string()])
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home")),
+    )
+    .timeout(Duration::from_secs(120))
+    .run();
+    out.expect_code(0);
+    let _redis = listener.join().unwrap();
+
+    let out = with_docker(dev(&dir, &["--background"], port)).run();
+    out.expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let out = with_docker(dev(&dir, &["stop"], port)).run();
+    out.expect_code(0);
+    assert_eq!(
+        out.report("dev")["data"]["stopped"][1]["kind"],
+        "db",
+        "{}",
+        out.dump()
+    );
+    assert!(
+        calls().contains("\nstop giong-devctl-redis-"),
+        "{}",
+        calls()
+    );
+    let v = with_docker(dev(&dir, &["status"], port))
+        .run()
+        .report("dev");
+    assert_eq!(v["data"]["processes"][0]["running"], false, "{v:#}");
+    // A second stop has nothing left to stop.
+    let out = with_docker(dev(&dir, &["stop"], port)).run();
+    assert_eq!(
+        out.report("dev")["data"]["stopped"],
+        giong_json::json!([]),
+        "{}",
+        out.dump()
+    );
+
+    let before = calls().matches("\nstart ").count();
+    let out = with_docker(dev(&dir, &["--background"], port)).run();
+    out.expect_code(0);
+    assert_eq!(
+        calls().matches("\nstart ").count(),
+        before + 1,
+        "{}",
+        calls()
+    );
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let v = with_docker(dev(&dir, &["status"], port))
+        .run()
+        .report("dev");
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
+    let out = with_docker(dev(&dir, &["stop"], port)).run();
+    out.expect_code(0);
+}
+
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
 /// behind. Its pid can belong to any other process of this user later; giong
 /// must not report it as giong dev, refuse to start because of it, or signal

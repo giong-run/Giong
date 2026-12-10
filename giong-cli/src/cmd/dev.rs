@@ -581,6 +581,8 @@ impl Dev {
 
     fn serve(&mut self) -> Result<Report, Failure> {
         devctl::register(&self.project.root);
+        // Before the files are first looked at: giong db up writes .env.
+        self.start_stopped_databases();
         let roots = vec![self.project.root.clone()];
         let mut watcher = Watcher::new(roots.clone());
         for note in watcher.take_notes() {
@@ -683,6 +685,89 @@ impl Dev {
                 }
             }
         }
+    }
+
+    /// Starts again the database containers the last `giong dev stop`
+    /// stopped (`.giong/processes.json`), with `giong db up`, which waits
+    /// until they answer: the service would otherwise start without its
+    /// database. One that does not start is a warning with the fix.
+    fn start_stopped_databases(&mut self) {
+        let root = self.project.root.clone();
+        let stopped = crate::procs::stopped_by_dev(&root);
+        let names: Vec<String> = crate::procs::list(&root)
+            .into_iter()
+            .filter(|e| e.kind == "db" && e.is_safe() && stopped.contains(&e.name))
+            .map(|e| e.name)
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let shown = names.join(", ");
+        self.say(
+            "note",
+            format!("starting {shown} again, which giong dev stop stopped (giong db up)"),
+            json!({"containers": names}),
+        );
+        let ran = std::env::current_exe().and_then(|exe| {
+            Process::new(exe)
+                .args(["db", "up", "--json"])
+                .current_dir(&root)
+                .env_remove(devctl::BACKGROUND_VAR)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+        });
+        let doc = ran
+            .as_ref()
+            .ok()
+            .and_then(|o| giong_json::parse_bytes(&o.stdout).ok())
+            .unwrap_or(Value::Null);
+        if doc["ok"] == true {
+            for d in doc["data"]["databases"].as_array().into_iter().flatten() {
+                self.say(
+                    "note",
+                    format!(
+                        "{} {} ({}) on 127.0.0.1:{}",
+                        d["engine"].as_str().unwrap_or("database"),
+                        d["container"].as_str().unwrap_or(""),
+                        d["action"].as_str().unwrap_or("started"),
+                        d["port"]
+                    ),
+                    json!({"container": d["container"], "action": d["action"]}),
+                );
+            }
+            return;
+        }
+        let why = match &ran {
+            Err(e) => format!("giong db up cannot be run: {e}"),
+            Ok(_) => doc["error"]["message"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| {
+                    doc["findings"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|f| f["severity"] == "error")
+                        .and_then(|f| f["title"].as_str().map(String::from))
+                })
+                .unwrap_or_else(|| "giong db up failed".to_string()),
+        };
+        let finding = Finding::new(
+            Code::DB_START_FAILED,
+            Severity::Warning,
+            format!("{shown}, which giong dev stop stopped, did not start again: {why}"),
+        )
+        .fix(
+            "run giong db up and follow its fix; giong dev restarts the service when it \
+             writes .env",
+        );
+        self.say(
+            "warning",
+            finding.title.clone(),
+            json!({"code": finding.code.to_string(), "detail": finding.detail, "fix": finding.fix}),
+        );
+        self.report.push(finding);
     }
 
     /// A change was seen: until a build of it serves, `giong dev status`
@@ -1551,17 +1636,14 @@ impl Dev {
                     .to_string()
             }));
         }
+        let fix = exit_fix(&tail, &self.log_path);
         Finding::new(
             Code::SERVICE_EXITED,
             Severity::Error,
             format!("the service stopped {how}"),
         )
         .detail(tail)
-        .fix(format!(
-            "read its last lines (giong dev logs; all of them are in {}): a panic names the file \
-             and line. Fix the code and save: giong dev builds and starts it again",
-            self.log_path.display()
-        ))
+        .fix(fix)
     }
 
     fn build_json(&self) -> Value {
@@ -1978,6 +2060,38 @@ fn exited_by_itself(service: &Service) -> Finding {
     .fix(
         "a service returns from main only when something ends it (a shutdown signal, a loop \
          that finishes): save a file to start it again",
+    )
+}
+
+/// What to do about a service that stopped, from its last lines: a missing
+/// database URL or a database that does not answer is fixed by `giong db
+/// up`, not by a change to the code.
+fn exit_fix(tail: &str, log: &Path) -> String {
+    let lower = tail.to_ascii_lowercase();
+    if let Some(key) = ["DATABASE_URL", "REDIS_URL"]
+        .into_iter()
+        .find(|k| tail.contains(&format!("{k} is not set")))
+    {
+        return format!(
+            "the service needs {key}: giong db up starts the project's database and writes \
+             {key} into .env (or set it there yourself); giong dev starts the service again \
+             when .env changes"
+        );
+    }
+    if tail.contains("GIONG-E3002")
+        || lower.contains("connection refused")
+        || lower.contains("cannot connect to")
+    {
+        return "the service could not reach a server it needs as it started, such as its \
+                database: giong db up starts the project's database (giong dev status lists \
+                the containers giong started), and giong dev starts the service again when \
+                .env changes, or at the next save"
+            .to_string();
+    }
+    format!(
+        "read its last lines (giong dev logs; all of them are in {}): a panic names the file \
+         and line. Fix the code and save: giong dev builds and starts it again",
+        log.display()
     )
 }
 
@@ -2750,6 +2864,27 @@ mod tests {
         assert_ne!(Some(fp), fingerprint(&two));
         assert_eq!(fingerprint(&dir.join("missing")), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_service_without_its_database_is_told_to_start_it() {
+        let log = Path::new(".giong/dev.log");
+        let fix = exit_fix(
+            "pg1: GIONG-E3002: cannot connect to 127.0.0.1:5432: Connection refused (os error 111)",
+            log,
+        );
+        assert!(fix.contains("giong db up"), "{fix}");
+        let fix = exit_fix(
+            "pg1: DATABASE_URL is not set; give postgres://user:password@host/db",
+            log,
+        );
+        assert!(
+            fix.contains("giong db up") && fix.contains("DATABASE_URL"),
+            "{fix}"
+        );
+        let fix = exit_fix("thread 'main' panicked at src/main.rs:3:5:\nboom", log);
+        assert!(fix.contains("a panic names the file"), "{fix}");
+        assert!(!fix.contains("giong db up"), "{fix}");
     }
 
     #[test]

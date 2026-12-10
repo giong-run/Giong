@@ -2,11 +2,14 @@
 //! `giong dev` itself (a database container from `giong db up`, ...), so that
 //! `giong dev status` lists it and `giong dev stop` stops it. Nothing here
 //! starts or stops anything; the commands that do call [`add`] and
-//! [`remove`].
+//! [`remove`]. `giong dev stop` keeps what it stopped in the list, named in
+//! `stopped_by_dev` ([`mark_stopped`]), so that the next `giong dev` starts
+//! it again; [`add`] (`giong db up` starting it) takes it out of there.
 //!
 //! ```json
 //! {"processes": [{"kind": "db", "name": "giong-shop-postgres-3fa2c1",
-//!   "engine": "docker", "started_by": "giong db up", "started_at": 1764000000000}]}
+//!   "engine": "docker", "started_by": "giong db up", "started_at": 1764000000000}],
+//!  "stopped_by_dev": ["giong-shop-postgres-3fa2c1"]}
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -53,14 +56,16 @@ fn path(root: &Path) -> PathBuf {
     root.join(".giong").join("processes.json")
 }
 
+fn read(root: &Path) -> Value {
+    state::read_to_string(&path(root))
+        .ok()
+        .and_then(|t| giong_json::parse(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
 /// The entries, oldest first; none when the file is missing or unreadable.
 pub fn list(root: &Path) -> Vec<Entry> {
-    let Ok(text) = state::read_to_string(&path(root)) else {
-        return Vec::new();
-    };
-    let Ok(doc) = giong_json::parse(&text) else {
-        return Vec::new();
-    };
+    let doc = read(root);
     doc["processes"]
         .as_array()
         .into_iter()
@@ -77,12 +82,48 @@ pub fn list(root: &Path) -> Vec<Entry> {
         .collect()
 }
 
-/// Records `entry`, replacing one of the same kind and name.
+/// Records `entry`, replacing one of the same kind and name; it runs, so
+/// it is no longer one `giong dev stop` stopped.
 pub fn add(root: &Path, entry: Entry) -> std::io::Result<()> {
     let mut all = list(root);
     all.retain(|e| !(e.kind == entry.kind && e.name == entry.name));
+    let stopped: Vec<String> = stopped_by_dev(root)
+        .into_iter()
+        .filter(|n| *n != entry.name)
+        .collect();
     all.push(entry);
-    save(root, &all)
+    write(root, &all, &stopped)
+}
+
+/// The names of the entries `giong dev stop` stopped, for the next
+/// `giong dev` to start again.
+pub fn stopped_by_dev(root: &Path) -> Vec<String> {
+    let doc = read(root);
+    let names: Vec<String> = list(root).into_iter().map(|e| e.name).collect();
+    doc["stopped_by_dev"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .filter(|n| names.iter().any(|m| m == n))
+        .map(String::from)
+        .collect()
+}
+
+/// Notes that `giong dev stop` stopped the entry named `name` (`stopped`),
+/// or that it runs again.
+pub fn mark_stopped(root: &Path, name: &str, stopped: bool) -> std::io::Result<()> {
+    let all = list(root);
+    let mut names = stopped_by_dev(root);
+    let had = names.iter().any(|n| n == name);
+    if stopped == had || !all.iter().any(|e| e.name == name) {
+        return Ok(());
+    }
+    names.retain(|n| n != name);
+    if stopped {
+        names.push(name.to_string());
+    }
+    write(root, &all, &names)
 }
 
 /// Forgets the entry of this kind and name, if there is one.
@@ -102,10 +143,22 @@ pub fn to_json(e: &Entry) -> Value {
            "started_by": e.started_by, "started_at": e.started_at})
 }
 
-/// Written aside, then renamed: a reader never sees half a file.
+/// Keeps what `giong dev stop` stopped among `all`.
 fn save(root: &Path, all: &[Entry]) -> std::io::Result<()> {
+    let stopped: Vec<String> = stopped_by_dev(root)
+        .into_iter()
+        .filter(|n| all.iter().any(|e| e.name == *n))
+        .collect();
+    write(root, all, &stopped)
+}
+
+/// Written aside, then renamed: a reader never sees half a file.
+fn write(root: &Path, all: &[Entry], stopped: &[String]) -> std::io::Result<()> {
     state::ensure(root)?;
-    let doc = json!({"processes": all.iter().map(to_json).collect::<Vec<_>>()});
+    let mut doc = json!({"processes": all.iter().map(to_json).collect::<Vec<_>>()});
+    if !stopped.is_empty() {
+        doc["stopped_by_dev"] = json!(stopped);
+    }
     state::replace(&path(root), format!("{doc:#}\n").as_bytes())
 }
 
@@ -148,6 +201,22 @@ mod tests {
             };
             assert!(!e.is_safe(), "{engine} {name}");
         }
+        // What giong dev stop stopped stays listed, for the next giong dev,
+        // until giong db up starts it (add) or it goes (remove).
+        add(&root, db("b", 4)).unwrap();
+        mark_stopped(&root, "a", true).unwrap();
+        mark_stopped(&root, "b", true).unwrap();
+        mark_stopped(&root, "nope", true).unwrap();
+        assert_eq!(stopped_by_dev(&root), ["a", "b"]);
+        assert_eq!(list(&root), [db("a", 3), db("b", 4)]);
+        add(&root, db("a", 5)).unwrap();
+        assert_eq!(stopped_by_dev(&root), ["b"]);
+        mark_stopped(&root, "b", false).unwrap();
+        assert!(stopped_by_dev(&root).is_empty());
+        mark_stopped(&root, "a", true).unwrap();
+        remove(&root, "db", "a").unwrap();
+        assert!(stopped_by_dev(&root).is_empty());
+        remove(&root, "db", "b").unwrap();
         fs::write(path(&root), "not json").unwrap();
         assert!(list(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
