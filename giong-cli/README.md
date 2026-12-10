@@ -41,7 +41,7 @@ Every command prints text for people, or one JSON document with `--json` for age
  "data": {"tool": "cargo clippy", "took_ms": 812}}
 ```
 
-The exit status is 0 when nothing is wrong, 1 when a finding is an error, and 2 when the command could not do its job at all (no project here, cargo missing). `giong explain GIONG-E5006` prints the page of any giong error code, of the runtime, every giong crate or this command, without the network. Fields of the JSON document are only ever added, never renamed.
+The exit status is 0 when nothing is wrong, 1 when a finding is an error, and 2 when the command could not do its job at all (no project here, cargo missing). `giong explain GIONG-E5006` prints the page of any giong error code, of the runtime, every giong crate or this command, without the network; a code written without `GIONG-` that giong has no page for, such as the compiler's `E0425`, is explained by `rustc --explain`. Fields of the JSON document are only ever added, never renamed.
 
 ## giong dev
 
@@ -96,7 +96,7 @@ Teaches the project to coding agents: `AGENTS.md` (the Gióng rules and this pro
 giong test [--quick] [--nextest] [--timeout SECS] [-- cargo test arguments]
 ```
 
-Runs `cargo test` with the variables of `.env` (those not already set; cargo and rustc settings stay out, `GIONG-E5088`), then on Linux again with `GIONG_DRIVER=epoll`, the driver a container without io_uring gets. Each failing test is a `GIONG-E5083` finding naming the driver it failed on and what it printed. A run longer than `--timeout` (1800 s; 0 for none) is stopped with every process it started, naming the tests still running (`GIONG-E5086`). `--quick` runs once, `--nextest` uses cargo-nextest.
+Runs `cargo test` with the variables of `.env` (those not already set; cargo and rustc settings stay out, `GIONG-E5088`), then on Linux again with `GIONG_DRIVER=epoll`, the driver a container without io_uring gets. Each failing test is a `GIONG-E5083` finding naming the driver it failed on, what it printed and the line where it panicked; the second run streams only its progress and results. A run longer than `--timeout` (1800 s; 0 for none) is stopped with every process it started, naming the tests still running (`GIONG-E5086`). `--quick` runs once, `--nextest` uses cargo-nextest.
 
 ## giong check
 
@@ -104,7 +104,7 @@ Runs `cargo test` with the variables of `.env` (those not already set; cargo and
 giong check [--no-clippy] [-- cargo arguments]
 ```
 
-Runs `cargo clippy` (or `cargo check`, when clippy is not installed or with `--no-clippy`) on every target of the workspace and adds giong's own checks of the source:
+Runs `cargo clippy` (or `cargo check`, when clippy is not installed or with `--no-clippy`) on every target of the workspace, with cargo's own warnings about the manifests (a dependency the code never uses: `cargo::unused_dependencies`), and adds giong's own checks of the source:
 
 | Code | Finds |
 |---|---|
@@ -120,7 +120,7 @@ Code in `spawn_blocking`, threads and tests is left out. Fixes that can be appli
 giong fix [--dry-run] [--allow-dirty] [-- cargo arguments]
 ```
 
-Applies the fixes that need no judgement: the compiler's and clippy's machine-applicable suggestions and the `edits` of `giong check`'s findings, then looks again, up to three rounds. Each fix is applied whole or not at all, two fixes that touch the same code are never both applied, an edit outside the project is refused, and a file that changed while it ran is not written (`GIONG-E5082`). It refuses a git repository with changes that are not committed (`GIONG-E5080`) unless `--allow-dirty`; `--dry-run` shows the diff. What it leaves needs a decision: `giong check` lists it.
+Applies the fixes that need no judgement: the compiler's and clippy's machine-applicable suggestions and the `edits` of `giong check`'s findings, then looks again, up to three rounds. Each fix is applied whole or not at all, two fixes that touch the same code are never both applied, an edit outside the project is refused, and a file that changed while it ran is not written (`GIONG-E5082`). Nothing is written while the code does not compile (`GIONG-E5081`), and a round of fixes after which it no longer compiles is taken back. It refuses a git repository with changes that are not committed (`GIONG-E5080`), files git does not track and a repository without a commit included, unless `--allow-dirty`; `--dry-run` shows the diff. What it leaves needs a decision: `giong check` lists it.
 
 ## giong doctor
 
@@ -170,7 +170,7 @@ Keeps one copy on disk of each dependency build for every project on the machine
 claude mcp add giong -- giong mcp
 ```
 
-Serves every command as a tool to coding agents over the Model Context Protocol on standard input and output, each answering with the command's JSON document. `upgrade` is a tool with `--dry-run` (read-only) and, with `--allow-writes`, without it; `--self` never is. `dev` is a tool for `status` and `logs` (read-only) and, with `--allow-writes`, `--background` and `stop`; `dev_status` reads `.giong/dev.json` as it is.
+Serves giong's commands as tools to coding agents over the Model Context Protocol on standard input and output, each answering with the command's JSON document. The tools only read unless the server is started with `giong mcp --allow-writes`, which adds what changes the project but can be undone (`fix`, `clean`, `env init`, `db up`, ...); what destroys data or reveals secrets (`db reset`, `db down`, `clean --all`, `env get`, `--reveal`, `image --push`) is never a tool. Neither is `test`, which runs the project's own code (an agent runs `giong test` in its shell, where the person approves it), nor `new`, `ai`, `dashboard`, `help` and `version`. `upgrade` is a tool with `--dry-run` (read-only) and, with `--allow-writes`, without it; `--self` never is. `dev` is a tool for `status` and `logs` (read-only) and, with `--allow-writes`, `--background` and `stop`; `dev_status` reads `.giong/dev.json` as it is.
 
 ## giong routes and giong openapi
 
@@ -217,7 +217,7 @@ A service built with giong's `unstable-grants` feature can give the runtime an e
 giong dashboard [--port N] [--mcp ADDRESS] [--base-url URL] [--log FILE]
 ```
 
-One page in the browser for the service `giong dev` runs in this project, on `http://127.0.0.1:7700`:
+One page in the browser for the service `giong dev` runs in this project, on `http://127.0.0.1:7700` (or the first free port of the nine after it; `--port N` takes that port or fails with `GIONG-E5053`):
 
 - the build state and the last compiler error
 - the live request log, with status and time taken, and bodies when `Record` is on; each request can be copied as curl, sent again, or saved as a `giong record` case
@@ -247,7 +247,7 @@ SQLite (a project that depends on rusqlite) has no server: `giong db up` only wr
 giong env [show|check|init|get <KEY>]
 ```
 
-The service's configuration comes from the environment only; `.env` is for development. `show` lists every key of `.env.example`, `.env` and the environment with where its value comes from, secrets masked (`--reveal` shows them). `check` reports a key with no value at the line of `.env.example` that lists it, a key only in `.env`, and a line `.env` cannot read. `init` writes `.env` from `.env.example`; `get` prints one value for scripts.
+The service's configuration comes from the environment only; `.env` is for development. `show` lists every key of `.env.example`, `.env` and the environment with where its value comes from, secrets masked (`--reveal` shows them). `check` reports a key with no value at the line of `.env.example` that lists it, a key only in `.env` (but not `GIONG_RECORD_*`, the secrets `giong record replay` reads), and a line `.env` cannot read. `init` writes `.env` from `.env.example`; `get` prints one value for scripts.
 
 ## giong top
 
