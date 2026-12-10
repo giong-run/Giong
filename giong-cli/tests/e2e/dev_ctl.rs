@@ -752,6 +752,83 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     out.expect_code(0);
 }
 
+/// Two projects with the same LISTEN (every `giong new` project has
+/// 127.0.0.1:8080 in `.env.example`): the second gets `GIONG-E5014` naming
+/// the first, never the service's panic and its backtrace. With a giong
+/// that takes giong dev's sockets, giong dev binds first and says so before
+/// it builds; with a service that binds by itself, the finding still names
+/// the holder, and its last lines keep no frame of the standard library.
+#[test]
+fn a_second_project_on_the_same_port_is_told_who_holds_it() {
+    if !has_command("dev") || !toolchain("a_second_project_on_the_same_port_is_told_who_holds_it") {
+        return;
+    }
+    let port = free_port();
+    let example = format!("LISTEN=127.0.0.1:{port}\n");
+    let first = project("devctl-port-a");
+    let _stop = StopOnDrop(&first);
+    first.write(".env.example", &example);
+    // One list of runners for the three, where the first does not watch
+    // (a runner's entry there would be a change to it).
+    let home = first.join("target/home");
+    dev(&first, &["--background"], port)
+        .env("GIONG_HOME", &home)
+        .run()
+        .expect_code(0);
+    wait_for(
+        "the first service to answer",
+        Duration::from_secs(240),
+        || answers(port),
+    );
+    let holder = format!("giong dev of {} listens there", first.path().display());
+
+    // A service on a giong of its own (a path dependency named giong).
+    let second = TempDir::new("devctl-port-b");
+    new_package(
+        &second,
+        "devctlb",
+        "\n[dependencies]\ngiong = { path = \"fakegiong\" }\n",
+    );
+    second.write(
+        "fakegiong/Cargo.toml",
+        "[package]\nname = \"giong\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    second.write("fakegiong/src/lib.rs", "");
+    second.write(".env.example", &example);
+    let out = dev(&second, &["--background"], port)
+        .env("GIONG_HOME", &home)
+        .run();
+    let v = out.report("dev");
+    assert_ne!(out.code(), 0, "{}", out.dump());
+    assert_eq!(v["error"]["code"], "GIONG-E5014", "{}", out.dump());
+    assert!(
+        v["error"]["fix"].as_str().unwrap_or("").contains(&holder),
+        "the fix does not name the first project: {}",
+        out.dump()
+    );
+    assert!(!out.stdout.contains("panicked"), "{}", out.dump());
+
+    // A service that binds the port by itself and panics.
+    let third = project("devctl-port-c");
+    let _stop_third = StopOnDrop(&third);
+    third.write(".env.example", &example);
+    let out = dev(&third, &["--background"], port)
+        .env("GIONG_HOME", &home)
+        .run();
+    let v = out.report("dev");
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    let f = &v["findings"][0];
+    assert_eq!(f["code"], "GIONG-E5014", "{}", out.dump());
+    assert!(
+        f["fix"].as_str().unwrap_or("").contains(&holder),
+        "the fix does not name the first project: {}",
+        out.dump()
+    );
+    assert_eq!(f["file"], "src/main.rs", "{}", out.dump());
+    assert!(!out.stdout.contains("lang_start"), "{}", out.dump());
+    assert!(answers(port), "the first project stopped serving");
+}
+
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
 /// behind. Its pid can belong to any other process of this user later; giong
 /// must not report it as giong dev, refuse to start because of it, or signal
