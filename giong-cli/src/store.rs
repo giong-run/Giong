@@ -437,7 +437,7 @@ fn real_dir(p: &Path) -> bool {
 
 fn entries(dir: &Path) -> Vec<fs::DirEntry> {
     let mut v: Vec<fs::DirEntry> = fs::read_dir(dir).into_iter().flatten().flatten().collect();
-    v.sort_by_key(|e| e.file_name());
+    crate::order::sort_by_key(&mut v, |e| e.file_name());
     v
 }
 
@@ -825,7 +825,7 @@ fn share_locked(
     // Times first, lowest units first: a unit whose time cannot be set
     // leaves its dependents as they are.
     let mut order: Vec<usize> = (0..units.len()).filter(|&i| height[i].is_some()).collect();
-    order.sort_by_key(|&i| height[i]);
+    crate::order::sort_by_key(&mut order, |&i| height[i]);
     let mut timed = vec![false; units.len()];
     for &i in &order {
         let u = &units[i];
@@ -987,7 +987,7 @@ pub fn fill(
             candidates.push((score, p.last_built, source, p.root));
         }
     }
-    candidates.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    crate::order::sort_by_key(&mut candidates, |a| std::cmp::Reverse((a.0, a.1)));
     let mut rustc = Some(rustc);
     let mut compiler = None;
     let mut filled = Filled::default();
@@ -1118,7 +1118,7 @@ fn copy_units(
         }
     }
     let mut order: Vec<usize> = (0..units.len()).filter(|&i| take[i]).collect();
-    order.sort_by_key(|&i| shared.height[i]);
+    crate::order::sort_by_key(&mut order, |&i| shared.height[i]);
     let mut filled = Filled::default();
     for i in order {
         if cancel.load(Ordering::Relaxed) {
@@ -1700,7 +1700,7 @@ fn trim(
         .map(|p| (last_built(p), *p))
         .filter(|(t, _)| now().saturating_sub(*t) >= IDLE_DAYS * 86_400)
         .collect();
-    idle.sort_by_key(|(t, _)| *t);
+    crate::order::sort_by_key(&mut idle, |(t, _)| *t);
     for (_, p) in idle {
         if used <= budget || cancel.load(Ordering::Relaxed) {
             break;

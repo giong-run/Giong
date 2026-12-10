@@ -14,6 +14,8 @@ mod devsock;
 mod dotenv;
 mod hist;
 mod host;
+#[cfg(target_os = "linux")]
+mod inotify;
 mod lint;
 mod lockfile;
 mod manifest;
@@ -22,6 +24,7 @@ mod noinherit;
 #[rustfmt::skip] // generated (see src/pages.rs)
 mod pages;
 mod loadgen;
+mod order;
 mod procs;
 mod project;
 mod record;

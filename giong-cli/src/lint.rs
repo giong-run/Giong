@@ -22,7 +22,7 @@ pub fn source_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     for dir in dirs {
         walk(dir, dir, &mut out);
     }
-    out.sort();
+    crate::order::sort(&mut out);
     out.dedup();
     out
 }
@@ -208,7 +208,7 @@ pub fn check_file(text: &str, shown: &str) -> Vec<Finding> {
             }
         }
     }
-    out.sort_by_key(|f| f.place.as_ref().map(|p| (p.line, p.column)));
+    crate::order::sort_by_key(&mut out, |f| f.place.as_ref().map(|p| (p.line, p.column)));
     out
 }
 

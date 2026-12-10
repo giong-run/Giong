@@ -1,0 +1,5 @@
+total 10612
+-rw-r--r-- 1 root root 2586024 Dec 10 04:28 sqlite3-O1.o
+-rw-r--r-- 1 root root 2706952 Dec 10 04:28 sqlite3-O2.o
+-rw-r--r-- 1 root root 3260904 Dec 10 04:27 sqlite3-O3.o
+-rw-r--r-- 1 root root 2305064 Dec 10 04:28 sqlite3-Os.o

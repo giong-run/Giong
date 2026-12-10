@@ -7,8 +7,8 @@
 //! The build store (src/store.rs) needs to know which files are hard links
 //! of one another, which std tells only on Unix.
 //!
-//! With `noinherit` and `devsock`, one of the three modules of giong-cli that
-//! use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
+//! With `noinherit`, `devsock` and `inotify`, one of the four modules of
+//! giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;

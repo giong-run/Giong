@@ -289,7 +289,7 @@ impl Report {
             out.push('\n');
         }
         let mut sorted: Vec<&Finding> = self.findings.iter().collect();
-        sorted.sort_by_key(|f| std::cmp::Reverse(f.severity));
+        crate::order::sort_by_key(&mut sorted, |f| std::cmp::Reverse(f.severity));
         // The same finding at many places (one mistake, sixteen errors) is
         // shown once, with where the others are; the JSON lists each.
         let mut groups: Vec<Vec<&Finding>> = Vec::new();
