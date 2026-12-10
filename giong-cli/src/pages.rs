@@ -5131,7 +5131,7 @@ The service's giong-mcp answered, but has no tool the command needs. The `routes
 
 ## How to fix it
 
-- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.5", features = ["web"] }`, with giong-web 1.5 or newer, and rebuild.
+- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.5", features = ["web"] }`, with a giong-web as new as giong-mcp (giong-web hands its routes to giong-mcp through giong, and an older giong-web hands none), and rebuild.
 - Use a giong-mcp of the same version as the `giong` command (`giong --version`).
 
 [All error codes](README.md)
