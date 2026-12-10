@@ -563,16 +563,6 @@ fn command_line(
     for (key, value) in args {
         match key.as_str() {
             "dir" => {}
-            // `code` names the one word explain takes, the way agents
-            // often pass it.
-            "code" if command.name == "explain" => {
-                let w = value.as_str().ok_or("code must be a string")?;
-                if w.starts_with('-') {
-                    return Err(format!("{w:?} is a flag, not a code"));
-                }
-                words.push(w);
-                argv.push(w.to_string());
-            }
             "words" => {
                 let given = value
                     .as_array()
@@ -730,20 +720,19 @@ mod tests {
         command_line(name, &m, writes).map(|(_, argv)| argv)
     }
 
-    /// Agents pass explain's code by name: it is the one word explain takes.
+    /// An option a tool does not have says where the words go; explain
+    /// takes its code as its one word.
     #[test]
-    fn explain_takes_its_code_by_name() {
+    fn an_unknown_option_says_where_the_words_go() {
         let by_word = line("explain", json!({"words": ["GIONG-E5009"]}), false).unwrap();
-        let by_name = line("explain", json!({"code": "GIONG-E5009"}), false).unwrap();
-        assert_eq!(by_word, by_name);
-        assert_eq!(by_name, ["explain", "--json", "GIONG-E5009"]);
-        assert!(line("explain", json!({"code": "--all"}), false).is_err());
-        assert!(line("explain", json!({"code": 5009}), false).is_err());
-        // Only explain: another command's unknown option says where words go.
+        assert_eq!(by_word, ["explain", "--json", "GIONG-E5009"]);
+        let e = line("explain", json!({"code": "GIONG-E5009"}), false).unwrap_err();
+        assert!(
+            e.contains("no option \"code\"") && e.contains("\"words\""),
+            "{e}"
+        );
         let e = line("dev", json!({"args": ["logs"]}), false).unwrap_err();
         assert!(e.contains("\"words\""), "{e}");
-        let e = line("dev", json!({"code": "x"}), false).unwrap_err();
-        assert!(e.contains("no option \"code\""), "{e}");
     }
 
     fn names(writes: bool) -> Vec<String> {
