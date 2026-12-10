@@ -164,8 +164,10 @@ pub const COMMAND: Command = Command {
     run,
 };
 
-/// How long a new build must stay up after it binds before it replaces the
-/// running one.
+/// How long a new build must stay up after it binds before it counts as
+/// started and the running one is retired: a build that binds and then
+/// fails in its start-up is a failed start (#431). The running one stops
+/// taking new connections at the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
 /// The last lines of a service's output kept for a report.
@@ -232,6 +234,9 @@ struct Service {
     /// The `\n` bytes read so far.
     #[cfg(unix)]
     binds: usize,
+    /// It was asked to stop accepting ([`Dev::stop_accepting`]).
+    #[cfg(unix)]
+    stopped_accepting: bool,
     /// When it started ([`started`]): with the pid, names this process in
     /// `dev.json` even after the pid is reused.
     started: Option<String>,
@@ -1056,6 +1061,8 @@ impl Dev {
             ready: None,
             #[cfg(unix)]
             binds: 0,
+            #[cfg(unix)]
+            stopped_accepting: false,
             started: None,
         };
         service.started = started(u64::from(service.pid));
@@ -1167,10 +1174,14 @@ impl Dev {
 
     /// Waits for the new build's first ready byte, then a moment more: a
     /// build that binds and then fails in its start-up must not replace
-    /// the running one. Gives the number of binds seen.
+    /// the running one. At that first byte the running build is asked to
+    /// stop taking connections, so that every new one goes to the new
+    /// build (giong dev never serves code older than the files once newer
+    /// code accepts); it keeps finishing what it took. Gives the number of
+    /// binds seen.
     #[cfg(unix)]
     fn wait_ready(
-        &self,
+        &mut self,
         service: &mut Service,
         ours: &std::os::unix::net::UnixStream,
     ) -> Result<usize, Finding> {
@@ -1186,6 +1197,9 @@ impl Dev {
             }
             if binds > 0 && settle_until.is_none() {
                 settle_until = Some(Instant::now() + SETTLE_AFTER_READY);
+                if let Some(old) = self.current.as_mut() {
+                    Self::stop_accepting(old);
+                }
             }
             if let Ok(Some(status)) = service.child.try_wait() {
                 if self.once && status.success() {
@@ -1209,6 +1223,10 @@ impl Dev {
     /// connection it took after that would be closed by its shutdown.
     #[cfg(unix)]
     fn stop_accepting(service: &mut Service) {
+        if service.stopped_accepting {
+            return;
+        }
+        service.stopped_accepting = true;
         let Some(ready) = &service.ready else {
             return;
         };
@@ -1334,7 +1352,8 @@ impl Dev {
                 let _ = old.child.wait();
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // The next build waits for the port: look often.
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = fs::remove_file(&old.mcp);
     }
