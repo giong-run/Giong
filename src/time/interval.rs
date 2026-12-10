@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use super::{sleep_until, Instant, Sleep};
+use super::{after, sleep_until, Instant, Sleep};
 
 /// What an [`Interval`] does when ticks were missed: when a whole period or
 /// more passed between a tick's deadline and the call that takes it (the
@@ -33,8 +33,8 @@ pub enum MissedTickBehavior {
 impl MissedTickBehavior {
     fn next(self, deadline: Instant, now: Instant, period: Duration) -> Instant {
         match self {
-            MissedTickBehavior::Burst => deadline + period,
-            MissedTickBehavior::Delay => now + period,
+            MissedTickBehavior::Burst => after(deadline, period),
+            MissedTickBehavior::Delay => after(now, period),
             MissedTickBehavior::Skip => {
                 let late = now.saturating_duration_since(deadline).as_nanos();
                 let period_ns = period.as_nanos();
@@ -45,7 +45,7 @@ impl MissedTickBehavior {
                     .ok()
                     .and_then(|n| period.checked_mul(n))
                     .and_then(|d| deadline.checked_add(d));
-                ahead.unwrap_or(now + period)
+                ahead.unwrap_or_else(|| after(now, period))
             }
         }
     }
@@ -119,7 +119,7 @@ impl Interval {
         let next = if now.saturating_duration_since(deadline) >= self.period {
             self.missed.next(deadline, now, self.period)
         } else {
-            deadline + self.period
+            after(deadline, self.period)
         };
         self.sleep.reset(next);
         Poll::Ready(deadline)
@@ -127,7 +127,7 @@ impl Interval {
 
     /// Moves the schedule so that the next tick is a full period from now.
     pub fn reset(&mut self) {
-        self.sleep.reset(crate::record::now() + self.period);
+        self.sleep.reset(after(crate::record::now(), self.period));
     }
 
     /// The time between ticks.

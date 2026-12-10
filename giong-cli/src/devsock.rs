@@ -5,8 +5,8 @@
 //! (`IPV6_V6ONLY` must be set before the bind) nor make a descriptor
 //! inheritable, so these are the few system calls for both.
 //!
-//! With `noinherit` and `winproc`, one of the three modules of giong-cli
-//! that use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
+//! With `noinherit`, `winproc` and `inotify`, one of the four modules of
+//! giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
 #![allow(unsafe_code)]
 
 use std::io;

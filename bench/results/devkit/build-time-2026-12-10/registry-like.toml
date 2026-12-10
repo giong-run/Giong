@@ -1,0 +1,29 @@
+# Passed with `cargo build --config registry-like.toml` to a project whose giong
+# crates come from this checkout through [patch.crates-io]: Cargo builds path
+# dependencies incrementally, crates from crates.io not, which makes a clean
+# build slower and the target directory twice as large. Turning incremental
+# off for the patched crates builds them the way a crates.io project does.
+[profile.dev.package.giong]
+incremental = false
+[profile.dev.package.giong-web]
+incremental = false
+[profile.dev.package.giong-http]
+incremental = false
+[profile.dev.package.giong-tls]
+incremental = false
+[profile.dev.package.giong-postgres]
+incremental = false
+[profile.dev.package.giong-redis]
+incremental = false
+[profile.dev.package.giong-mcp]
+incremental = false
+[profile.dev.package.giong-grpc]
+incremental = false
+[profile.dev.package.giong-proto]
+incremental = false
+[profile.dev.package.giong-grpc-build]
+incremental = false
+[profile.dev.package.giong-json]
+incremental = false
+[profile.dev.package.giong-flate]
+incremental = false

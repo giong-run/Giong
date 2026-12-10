@@ -1,0 +1,5 @@
+# The template's release profile as it is (lto = "thin", strip = true).
+base
+# SQLite's C code at -O2 instead of -O3 (the amalgamation is the long pole).
+sqo2 --config 'profile.release.package.libsqlite3-sys.opt-level=2'
+# For comparison: also no cross-crate LTO (larger, slower binary).

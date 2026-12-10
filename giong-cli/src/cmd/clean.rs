@@ -260,7 +260,7 @@ fn contents(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| e.file_name() != "CACHEDIR.TAG")
         .map(|e| e.path())
         .collect();
-    out.sort();
+    crate::order::sort(&mut out);
     out
 }
 
@@ -388,7 +388,7 @@ fn units(profile: &Path) -> Vec<Unit> {
         }
     }
     let mut out: Vec<Unit> = by_hash.into_values().collect();
-    out.sort_by(|a, b| a.hash.cmp(&b.hash));
+    crate::order::sort_by(&mut out, |a, b| a.hash.cmp(&b.hash));
     out
 }
 
@@ -449,7 +449,7 @@ fn plan_at(target: &Path, current_rustc: Option<u64>, days: Option<u64>, now: Sy
             }
         }
     }
-    paths.sort();
+    crate::order::sort(&mut paths);
     paths.dedup();
     Plan {
         paths,
@@ -526,7 +526,7 @@ pub fn profile_dirs(target: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    out.sort();
+    crate::order::sort(&mut out);
     out
 }
 
@@ -725,7 +725,7 @@ mod tests {
         .into_iter()
         .map(at)
         .collect();
-        want.sort();
+        crate::order::sort(&mut want);
         assert_eq!(p.paths, want);
         // Unknown compiler: nothing is removed.
         assert!(plan(&t, None, None).paths.is_empty());
@@ -806,7 +806,7 @@ mod tests {
         );
         let mut found = Vec::new();
         find_target_dirs(&t, 0, &mut found);
-        found.sort();
+        crate::order::sort(&mut found);
         assert_eq!(found, [t.join("a/target"), t.join("b/c/target")]);
         fs::remove_dir_all(&t).unwrap();
     }

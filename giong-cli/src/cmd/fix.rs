@@ -28,9 +28,10 @@ pub const COMMAND: Command = Command {
             Applies the compiler's and clippy's machine-applicable suggestions and the edits \
             giong check attaches to its findings, then looks again (fixes can reveal more), up \
             to three rounds. Each fix is applied whole or not at all; two fixes that touch the \
-            same code are never both applied. --dry-run shows the changes without writing. \
-            It refuses to edit a git repository with changes that are not committed, unless \
-            --allow-dirty. Flags after -- go to cargo (--features x, -p name).",
+            same code are never both applied, and nothing is written while the code does not \
+            compile. --dry-run shows the changes without writing. It refuses to edit a git \
+            repository with changes that are not committed (untracked files, or no commit \
+            yet), unless --allow-dirty. Flags after -- go to cargo (--features x, -p name).",
     flags: &[
         Flag {
             name: "dry-run",
@@ -188,7 +189,7 @@ pub fn apply(root: &Path, fixes: Vec<Fix>) -> Applied {
     for (file, mut edits) in taken {
         let before = originals[&file].clone().expect("checked above");
         let mut text = before.clone();
-        edits.sort_by_key(|e| std::cmp::Reverse((e.start, e.end)));
+        crate::order::sort_by_key(&mut edits, |e| std::cmp::Reverse((e.start, e.end)));
         edits.dedup();
         for e in edits {
             text.replace_range(e.start..e.end, &e.replacement);
@@ -305,27 +306,42 @@ fn check_fixes(findings: &[Finding]) -> Vec<Fix> {
         .collect()
 }
 
-/// Whether a git repository around `root` has changes that are not committed.
-/// `None` when it is not a repository or git is missing.
+/// What [`dirty`] lists first for a repository with no commit.
+const NO_COMMIT: &str = "the repository has no commit yet";
+
+/// Whether a git repository around `root` has changes that are not committed:
+/// changed files, and files git does not track (nothing could restore what
+/// giong fix wrote over them). In a repository with no commit yet every file
+/// is such a change. `None` when it is not a repository or git is missing;
+/// an empty list when it is clean.
 fn dirty(root: &Path) -> Option<Vec<String>> {
     let out = Process::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args(["status", "--porcelain", "--untracked-files=normal"])
         .current_dir(root)
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
+    let committed = Process::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !committed {
+        lines.insert(0, NO_COMMIT.to_string());
+    }
     Some(lines)
 }
 
-/// Runs clippy (or, without it, `cargo check`) with JSON messages.
-fn compiler_messages(root: &Path, cargo_args: &[String]) -> Result<(String, bool), Failure> {
+/// Runs clippy (or, without it, `cargo check`) with JSON messages. Returns
+/// the messages, whether clippy ran, and whether the build succeeded.
+fn compiler_messages(root: &Path, cargo_args: &[String]) -> Result<(String, bool, bool), Failure> {
     let run = |sub: &str| {
         let mut cmd = cargo();
         cmd.arg(sub)
@@ -344,7 +360,8 @@ fn compiler_messages(root: &Path, cargo_args: &[String]) -> Result<(String, bool
         && (stderr.contains("no such command") || stderr.contains("is not installed"))
     {
         let out = run("check").map_err(cargo_missing)?;
-        return Ok((String::from_utf8_lossy(&out.stdout).into_owned(), false));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        return Ok((stdout, false, out.status.success()));
     }
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() && !stdout.contains("\"reason\":\"compiler-message\"") {
@@ -354,7 +371,20 @@ fn compiler_messages(root: &Path, cargo_args: &[String]) -> Result<(String, bool
             "run cargo clippy to see why, fix that, then giong fix again",
         ));
     }
-    Ok((stdout, true))
+    Ok((stdout, true, out.status.success()))
+}
+
+/// Puts back the files a round wrote, each only while it still holds what
+/// giong fix wrote. Returns the files left alone because they changed since.
+fn restore(root: &Path, written: &BTreeMap<String, (String, String)>) -> Vec<String> {
+    let mut kept = Vec::new();
+    for (file, (before, text)) in written {
+        let now = fs::read_to_string(root.join(file)).ok();
+        if now.as_ref() != Some(text) || fs::write(root.join(file), before).is_err() {
+            kept.push(file.clone());
+        }
+    }
+    kept
 }
 
 /// The line (1-based) of a byte offset.
@@ -363,13 +393,22 @@ fn line_of(text: &str, byte: usize) -> usize {
 }
 
 fn run(args: &Args) -> Result<Report, Failure> {
-    let project = Project::here()?;
+    fix_project(&Project::here()?, args)
+}
+
+fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
     let root = project.root.clone();
     let dry_run = args.has("dry-run");
     if !dry_run && !args.has("allow-dirty") {
-        if let Some(changed) = dirty(&root).filter(|c| !c.is_empty()) {
-            return Err(Failure::new(
-                Code::FIX_DIRTY,
+        if let Some(mut changed) = dirty(&root).filter(|c| !c.is_empty()) {
+            let what = if changed[0] == NO_COMMIT {
+                changed.remove(0);
+                format!(
+                    "{NO_COMMIT}, so nothing could restore the files giong fix would change \
+                     ({} not committed)",
+                    changed.len()
+                )
+            } else {
                 format!(
                     "{} file(s) have changes that are not committed ({})",
                     changed.len(),
@@ -379,7 +418,11 @@ fn run(args: &Args) -> Result<Report, Failure> {
                         .cloned()
                         .collect::<Vec<_>>()
                         .join(", ")
-                ),
+                )
+            };
+            return Err(Failure::new(
+                Code::FIX_DIRTY,
+                what,
                 "commit or stash them first, or pass --allow-dirty (giong fix --dry-run shows \
                  the edits)",
             ));
@@ -389,34 +432,75 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let mut done: Vec<(Fix, usize)> = Vec::new();
     let mut skipped: Vec<(Fix, String)> = Vec::new();
     let mut clippy = true;
+    let mut broken = false;
+    // The files the last round wrote: (what each held before, what it got).
+    // When the next build fails, the fixes broke it, and they are put back.
+    let mut written: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut round_start = 0;
     // Fixes can reveal more (an import unused once a call is gone): look again,
-    // a few times. A dry run cannot see past its first round.
+    // a few times, then build once more to check the last round. A dry run
+    // cannot see past its first round.
     let rounds = if dry_run { 1 } else { 3 };
-    for _ in 0..rounds {
-        let (json, with_clippy) = compiler_messages(&root, &args.rest)?;
+    for round in 0..=rounds {
+        let (json, with_clippy, built) = compiler_messages(&root, &args.rest)?;
         clippy = with_clippy;
         let (mut fixes, error) = suggestions(&json, &root);
+        let error = error.or_else(|| (!built).then(|| "cargo could not build it".to_string()));
+        // Nothing is written unless the code compiles: the suggestions of a
+        // build that fails are guesses (an error's are, and a lint's can be
+        // wrong on code that does not parse), and neither the compiler nor
+        // git could tell what giong fix broke.
         if let Some(error) = error {
-            r.push(
-                Finding::new(
-                    Code::FIX_FAILED,
-                    Severity::Error,
-                    "the code does not compile",
-                )
-                .detail(format!(
-                    "{error}. The compiler's and clippy's suggestions are only applied to \
-                         code that compiles."
-                ))
-                .fix("giong check shows every error; fix them, then run giong fix again"),
-            );
-            fixes.clear();
+            broken = true;
+            if written.is_empty() {
+                r.push(
+                    Finding::new(
+                        Code::FIX_FAILED,
+                        Severity::Error,
+                        "the code does not compile",
+                    )
+                    .detail(format!(
+                        "{error}. The compiler's and clippy's suggestions are only applied to \
+                         code that compiles, so nothing was changed."
+                    ))
+                    .fix("giong check shows every error; fix them, then run giong fix again"),
+                );
+            } else {
+                let kept = restore(&root, &written);
+                let mut detail = format!(
+                    "{error}. The fixes of the last round were taken back ({}).",
+                    written.keys().cloned().collect::<Vec<_>>().join(", ")
+                );
+                if !kept.is_empty() {
+                    detail.push_str(&format!(
+                        " These changed meanwhile and were left as they are: {}.",
+                        kept.join(", ")
+                    ));
+                }
+                r.push(
+                    Finding::new(
+                        Code::FIX_FAILED,
+                        Severity::Error,
+                        "the fixes made the code fail to compile",
+                    )
+                    .detail(detail)
+                    .fix("giong check shows the error; apply the remaining fixes by hand"),
+                );
+                done.truncate(round_start.min(done.len()));
+            }
+            break;
         }
-        fixes.extend(check_fixes(&super::check::findings(&project, &args.rest)?));
+        written.clear();
+        if round == rounds {
+            break;
+        }
+        fixes.extend(check_fixes(&super::check::source_findings(project)));
         let applied = apply(&root, fixes);
         if applied.done.is_empty() {
             skipped.extend(applied.skipped);
             break;
         }
+        round_start = done.len();
         for fix in &applied.done {
             let e = &fix.edits[0];
             let text = applied.before.get(&e.file).map_or("", String::as_str);
@@ -468,6 +552,8 @@ fn run(args: &Args) -> Result<Report, Failure> {
                     "check that you may write to the project",
                 )
             })?;
+            let before = applied.before.get(file).cloned().unwrap_or_default();
+            written.insert(file.clone(), (before, text.clone()));
         }
     }
     for (fix, why) in &skipped {
@@ -517,7 +603,9 @@ fn run(args: &Args) -> Result<Report, Failure> {
     );
     r.data("files", json!(files.iter().collect::<Vec<_>>()));
     let verb = if dry_run { "Would fix" } else { "Fixed" };
-    if done.is_empty() {
+    if done.is_empty() && broken {
+        r.line("Nothing was changed.");
+    } else if done.is_empty() {
         r.line("Nothing to fix by itself. giong check lists what needs a decision.");
     } else {
         if !dry_run {
@@ -712,7 +800,7 @@ mod tests {
         .unwrap();
         let before = "use std::collections::HashMap;\n\nfn main() {\n    let v = vec![1];\n    if v.len() == 0 {\n        println!(\"empty\");\n    }\n}\n";
         fs::write(dir.join("src/main.rs"), before).unwrap();
-        let (json, has_clippy) = compiler_messages(&dir, &[]).unwrap();
+        let (json, has_clippy, _) = compiler_messages(&dir, &[]).unwrap();
         let (fixes, err) = suggestions(&json, &dir);
         assert!(err.is_none(), "{err:?}");
         let applied = apply(&dir, fixes);
@@ -722,9 +810,130 @@ mod tests {
             assert!(after.contains("v.is_empty()"), "{after}");
         }
         fs::write(dir.join("src/main.rs"), after).unwrap();
-        let (json, _) = compiler_messages(&dir, &[]).unwrap();
+        let (json, _, built) = compiler_messages(&dir, &[]).unwrap();
+        assert!(built);
         let (fixes, err) = suggestions(&json, &dir);
         assert!(err.is_none() && fixes.is_empty(), "{err:?} {fixes:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        Process::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn parse(line: &str) -> Args {
+        let argv: Vec<String> = line.split_whitespace().map(String::from).collect();
+        crate::args::parse(&argv, COMMAND.flags, COMMAND.max_words).unwrap()
+    }
+
+    /// The case the 2026-12-10 audit hit: a `use` above the `//!` header
+    /// (rustc's E0753, with suggestions to turn every `//!` into `//`) and an
+    /// empty `if` clippy wants to rewrite, in a fresh `git init` repository
+    /// with no commit.
+    const BROKEN: &str = "use std::fmt::Debug;\n//! A small library.\n//!\n//! It has docs.\n\n\
+                          /// Whether the list is empty.\n\
+                          pub fn empty<T: Debug>(v: Vec<T>) -> bool {\n    if v.len() == 0 {}\n    \
+                          v.is_empty()\n}\n";
+
+    fn broken_project(name: &str) -> std::path::PathBuf {
+        let dir = scratch(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"fixme\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), BROKEN).unwrap();
+        dir
+    }
+
+    /// A repository with no commit has nothing to restore from: every file
+    /// in it is a change that is not committed.
+    #[test]
+    fn a_repository_without_commits_is_dirty() {
+        let dir = broken_project("nocommit");
+        if !git(&dir, &["init", "-q"]) {
+            eprintln!("skipped: no git here");
+            return;
+        }
+        let changed = dirty(&dir).expect("a repository");
+        assert!(!changed.is_empty(), "{changed:?}");
+        if crate::cmd::test::cargo_here() {
+            let project = Project::at(&dir).unwrap();
+            let err = fix_project(&project, &parse("fix")).unwrap_err();
+            assert_eq!(err.code, Code::FIX_DIRTY, "{err}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("src/lib.rs")).unwrap(), BROKEN);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file git does not track cannot be restored either.
+    #[test]
+    fn untracked_files_are_dirty() {
+        let dir = scratch("untracked");
+        fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        if !git(&dir, &["init", "-q"])
+            || !git(&dir, &["add", "a.rs"])
+            || !git(&dir, &["commit", "-q", "-m", "a"])
+        {
+            eprintln!("skipped: no git here");
+            return;
+        }
+        assert_eq!(dirty(&dir), Some(Vec::<String>::new()));
+        fs::write(dir.join("b.rs"), "fn b() {}\n").unwrap();
+        let changed = dirty(&dir).expect("a repository");
+        assert!(changed.iter().any(|l| l.contains("b.rs")), "{changed:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Code that does not compile is never written, not even with
+    /// --allow-dirty: rustc's suggestions for errors are guesses (E0753's turn
+    /// every `//!` into `//`), and clippy's on code that does not build can
+    /// be wrong (`if v.len() == 0 {}` became `v.len(); 0;`).
+    #[test]
+    fn writes_nothing_while_the_code_does_not_compile() {
+        if !crate::cmd::test::cargo_here() {
+            return;
+        }
+        let dir = broken_project("broken");
+        let project = Project::at(&dir).unwrap();
+        let r = fix_project(&project, &parse("fix --allow-dirty")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("src/lib.rs")).unwrap(), BROKEN);
+        assert!(
+            r.findings()
+                .iter()
+                .any(|f| f.code == Code::FIX_FAILED && f.severity == Severity::Error),
+            "{:?}",
+            r.findings()
+        );
+        assert_eq!(r.data_value("fixes"), Some(&json!([])), "{:?}", r.to_json());
+        // A dry run shows no edits for it either.
+        let r = fix_project(&project, &parse("fix --dry-run")).unwrap();
+        assert_eq!(r.data_value("fixes"), Some(&json!([])), "{:?}", r.to_json());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A round whose fixes break the build is put back, file by file, unless
+    /// the file changed again since giong fix wrote it.
+    #[test]
+    fn restore_puts_back_only_what_it_wrote() {
+        let dir = scratch("restore");
+        fs::write(dir.join("a.rs"), "fixed a\n").unwrap();
+        fs::write(dir.join("b.rs"), "edited by hand\n").unwrap();
+        let mut written = BTreeMap::new();
+        written.insert("a.rs".to_string(), ("old a\n".into(), "fixed a\n".into()));
+        written.insert("b.rs".to_string(), ("old b\n".into(), "fixed b\n".into()));
+        assert_eq!(restore(&dir, &written), vec!["b.rs".to_string()]);
+        assert_eq!(fs::read_to_string(dir.join("a.rs")).unwrap(), "old a\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("b.rs")).unwrap(),
+            "edited by hand\n"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
