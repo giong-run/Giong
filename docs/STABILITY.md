@@ -213,6 +213,12 @@ The two memory refusals are on by default because waiting is not possible there:
 memory is already gone. Everything else waits, so code written for 1.0 sees no new errors
 from a 1.x release unless it turns a new policy on.
 
+The early refusals added since follow that rule and are off until a program turns them on:
+giong-http's `Server::max_queue_delay` (`503` with `E1135` while work waits too long),
+`Builder::memory_limit` (`503` with `E0082` near the memory limit, and `E0083` for the
+connection it closes), `Server::max_connections_per_ip` (`429` with `E1124`) and giong-web's
+`RateLimit` (`429` with `E1216`).
+
 ## Changes made before 1.0
 
 Breaking changes are refused between releases (`scripts/semver.sh`), so the few the API

@@ -871,7 +871,7 @@ Error: <span class="e">{html.escape(a["error"].replace("{version}", VERSION))}</
         <pre><code><span class="e">{html.escape(m["warning"])}</span></code></pre>
       </figure>
     </div>
-    <ol class="points points-5">{mcp_tools}</ol>
+    <ol class="points {'points-3' if len(m['tools']) % 3 == 0 else 'points-5'}">{mcp_tools}</ol>
     <p class="head-lede mcp-foot">{ilm(m["foot"])}</p>
   </div>
 </section>
@@ -2057,7 +2057,7 @@ def llms():
     if "giong-grpc" in names:
         more_crates += " gRPC: `giong-grpc` (code from `giong-grpc-build`, no `protoc`), not tonic; Protocol Buffers: `giong-proto`, not prost;"
     if "giong-quic" in names:
-        more_crates += " HTTP/3: `giong-http` feature `unstable-http3` (Rust 1.85, may change), not quinn or h3;"
+        more_crates += " HTTP/3: `giong-http` feature `http3` (Rust 1.85), not quinn or h3;"
     bench_ref = (f"{SITE}docs/benchmark-tables.md" if "benchmark-tables" in have
                  else "the README's Benchmarks section")
     guides = ""
@@ -2078,6 +2078,25 @@ def llms():
         cli = (f"\n## The giong command\n\n{C.CLI_LLMS}\n\n| You want | Run |\n|---|---|\n{rows}\n"
                f"Every command and its flags: {SITE}{md_file('cli')}\n")
     extra_protocols = ", HTTP/3" if "giong-quic" in names else ""
+    if released("src/sync/mutex.rs") is not None:
+        sync = ("`giong::sync` has `mpsc`, `oneshot`, `broadcast` and `watch` channels and `Mutex`,\n"
+                "  `RwLock`, `Semaphore` and `Notify`, which wait as tasks and serve every worker and\n"
+                "  plain threads: no `tokio::sync` needed. `watch` hands out `Arc<T>` snapshots.")
+    else:
+        sync = ("`giong::sync` has `mpsc` and `oneshot`; Tokio's `sync` module (`Semaphore`, `Notify`,\n"
+                "  `watch`, `broadcast`) needs no Tokio runtime and works on giong.")
+    websocket = ("WebSocket is `giong-http` feature `websocket`. "
+                 if released("giong-http/src/websocket/mod.rs") is not None else "")
+    protect = ""
+    if released("src/observe/memory.rs") is not None:
+        protect = ("- Off by default, worth turning on in production: `Builder::memory_limit(0)` keeps the\n"
+                   "  process under its cgroup's memory limit (refuses with `GIONG-E0082`, closes the\n"
+                   "  connection holding the most with `GIONG-E0083`) instead of being OOM-killed;\n"
+                   "  `Builder::hang_guard(Duration::from_millis(100))` reports a worker stuck in one poll\n"
+                   "  (`GIONG-E0027`, on stderr and in giong-mcp); giong-http's `Server::max_queue_delay(d)`\n"
+                   "  sheds load with `503` (`GIONG-E1135`) before queues grow. Metrics for Prometheus:\n"
+                   "  `giong::metrics::Registry` and giong-web's `metrics::route`; traces: giong-web\n"
+                   "  feature `otlp`.\n")
     grpc = ", gRPC" if "giong-grpc" in names else ""
     return f"""# giong
 
@@ -2110,8 +2129,7 @@ Facts that are easy to get wrong:
 - Coming from Tokio: `giong::spawn` keeps a task on its worker, so nothing needs `Send` and
   per-worker state is an `Rc<RefCell<..>>`, not an `Arc<Mutex<..>>`. `futures::join!` and
   `futures::select!` take the place of Tokio's macros. {blocking}
-  `giong::sync` has `mpsc` and `oneshot`; Tokio's `sync` module (`Semaphore`, `Notify`,
-  `watch`, `broadcast`) needs no Tokio runtime and works on giong.
+  {sync}
 - Child processes: `giong::process::Command` (std's builder; `.output().await`,
   `.spawn()?` then `child.wait().await`); a child's pipes and `giong::process::stdin()` /
   `stdout()` read and write owned buffers. Signals: `giong::signal::listen(SignalKind::HANGUP)?`
@@ -2123,11 +2141,11 @@ Facts that are easy to get wrong:
   `giong-http` with feature `client`, not reqwest; TLS: `giong-tls`; PostgreSQL:
   `giong-postgres`, not sqlx or tokio-postgres; MySQL: `giong-mysql`; Redis: `giong-redis`,
   not redis-rs;{more_crates} files: `giong::fs`; names: `giong::net::lookup_host`; timers: `giong::time`.
-  Measured against those Tokio crates on Tokio, one core each, they serve 1.2 to 4.7 times
+  Measured against those Tokio crates on Tokio, one core each, they serve 1.1 to 5.1 times
   the requests, statements or commands, and file reads at an offset 5.5 to 8 times; over one
   PostgreSQL connection shared by every task giong-postgres is behind tokio-postgres,
-  so use a `Pool` ({bench_ref} has each table and the exceptions). Next, crates that need no runtime (serde, rustls, Tokio's `sync`) work as
-  they are. Only for a protocol giong has no crate for (WebSocket, for one), a crate generic
+  so use a `Pool` ({bench_ref} has each table and the exceptions). Next, crates that need no runtime (serde, rustls) work as
+  they are. {websocket}Only for a protocol giong has no crate for, a crate generic
   over a Tokio or futures-io stream (tokio-tungstenite, h2, tokio-rustls, hyper's `conn`)
   runs through `giong_compat::Compat::new(stream)`, which adds a copy per byte written and
   per byte read with `read`. Crates that need the Tokio runtime (sqlx, reqwest, tonic's
@@ -2147,7 +2165,7 @@ Facts that are easy to get wrong:
   to do yourself: `Builder::shutdown_on_signals(true)` so that `SIGTERM` stops process 1;
   and in Kubernetes without a CPU limit, set `Builder::workers` from the CPU request.
   examples/rest-api has a Dockerfile and a compose.yaml.
-{task}{pools}{mcp}- Install with `cargo add giong` (and `giong-http`, `giong-web`, ...). Libraries need Rust 1.80.
+{protect}{task}{pools}{mcp}- Install with `cargo add giong` (and `giong-http`, `giong-web`, ...). Libraries need Rust 1.80.
 {cli}
 ## Docs
 

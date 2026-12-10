@@ -19,19 +19,21 @@ Named after Thánh Gióng, the child of Vietnamese legend who lay silent for thr
 then rose a giant: giong costs next to nothing while idle and uses every core the moment
 load arrives.
 
-> **Status: 1.5.0.** The API has been frozen since 1.0 ([STABILITY.md](docs/STABILITY.md)),
+> **Status: 1.6.17.** The API has been frozen since 1.0 ([STABILITY.md](docs/STABILITY.md)),
 > and every 1.x release only adds. A whole service runs on giong with no Tokio underneath:
-> TCP, UDP, Unix sockets, files, timers, DNS, multi-core and graceful shutdown in the
-> runtime, and twelve companion crates for HTTP/1.1, HTTP/2 and HTTP/3, TLS, gRPC,
-> Protocol Buffers, QUIC, PostgreSQL, MySQL, Redis, routing and middleware, and an MCP
-> server for agents. The [`giong` command](giong-cli/README.md) starts, runs, checks and
-> ships a service. One service uses giong so far, its author's. See
-> [Platforms](#platforms) and [Limitations](#limitations).
+> TCP, UDP, Unix sockets, files, timers, DNS, locks and channels, multi-core and graceful
+> shutdown in the runtime, and fourteen companion crates for HTTP/1.1, HTTP/2 and HTTP/3
+> with WebSocket, TLS with post-quantum key exchange, gRPC, Protocol Buffers, QUIC, JSON,
+> deflate and gzip, PostgreSQL, MySQL, Redis, routing and middleware, and an MCP server for
+> agents. The [`giong` command](giong-cli/README.md) starts, runs, checks and ships a
+> service. One service uses giong so far, its author's. See [Platforms](#platforms) and
+> [Limitations](#limitations).
 
 **New in 1.x**, each a minor release that needs no code change to upgrade:
 
 | Release | What it added |
 |---|---|
+| **1.6** | HTTP/3 stable (`http3`), task scopes with deadlines io_uring carries into the kernel, and a sandbox that keeps io_uring on (1.6.0). Gióng's own io_uring driver, sockets, TLS 1.3 record layer and `.proto` compiler in place of other crates (1.6.9). Post-quantum TLS by default (X25519MLKEM768, then SecP384r1MLKEM1024) on Gióng's own ML-KEM, ML-DSA, X25519 and P-384, [`giong-json`](giong-json/README.md), [`giong-flate`](giong-flate/README.md) and WebSocket (1.6.10 to 1.6.13). Faster spawns, oneshots and many-task workers (1.6.11 to 1.6.15). `sync::Mutex`, `RwLock`, `Semaphore`, `Notify`, `watch` and `broadcast`, `giong::metrics`, multipart uploads, rate limits and JWT in giong-web, PostgreSQL arrays, streamed rows and failover, Redis Cluster and Sentinel, a hang guard, overload control and short polls first (1.6.16). `Builder::memory_limit`, OpenTelemetry traces over OTLP, and MySQL result sets and streamed rows (1.6.17). New mechanisms are off by default. 1.6.10 is the one release with behaviour changes to check: a Redis password or an MD5 PostgreSQL password sent in clear text to another machine is refused, and giong-web reads JSON strictly ([its notes](CHANGELOG.md#1610---2026-12-06)). |
 | **1.5** | The developer kit: the [`giong` command](giong-cli/README.md) (`new`, `dev`, `check`, `fix`, `test`, `db`, `env`, `top`, `bench`, `image`, `record`, `dashboard`, `mcp`), prebuilt for Linux, macOS and Windows; `giong dev` swaps in each new build with 0 failed requests out of 102,061 over 100 restarts (Linux, io_uring; [raw data](bench/results/dev-restarts/)). In the runtime: blocking and compute lanes, budgets per tenant, child processes and signals, `giong::ipc` between processes on Linux, request tracing (giong-mcp's `slow_requests`), and the open-files limit raised in containers. |
 | **1.4** | Windows: a completion-port (IOCP) driver for the runtime crate: tasks, timers, channels, TCP, UDP, files, DNS and Ctrl+C. The other crates come to Windows in later 1.x releases. |
 | **1.3** | HTTP/3: [`giong-quic`](giong-quic/README.md) (QUIC on giong's UDP sockets) and giong-http's HTTP/3 server and client behind the `unstable-http3` feature (`http3`, stable, from 1.6.0); UDP offloads (GSO, GRO, ECN) behind `unstable-udp-offload`. |
@@ -142,13 +144,16 @@ it.
        --header "Authorization: Bearer $GIONG_MCP_TOKEN"
    ```
 
-The agent then has five tools: `overview` (memory, threads, open descriptors against the
-limit, each worker's state, warnings such as a blocked worker), `workers` (each worker's
+The agent then has six tools: `overview` (memory, threads, open descriptors against the
+limit, each worker's state, warnings such as a blocked worker, the hangs the hang guard
+reported, and the memory limit's use, pressure and stage), `workers` (each worker's
 counters, timers, I/O in flight and the task it is stuck in), `tasks` (live tasks grouped by
 the line that spawned them: a count that keeps growing is a leak), `sources` (the
 PostgreSQL, MySQL and Redis pools: open, taken, waiting, timeouts) and `profile` (times every
-poll for a window and lists where the workers spent it). Every tool only reads, apart from
-`profile` turning on poll timing for its window. The server listens on a loopback address
+poll for a window and lists where the workers spent it), and `slow_requests` (per route,
+where the time of the slowest requests went: pool waits, queries, other services, the
+worker held by another task, with a verdict and its evidence). Every tool only reads, apart
+from `profile` and `slow_requests` turning on timing for their window. The server listens on a loopback address
 or a Unix socket only, needs the token on TCP, and runs on a thread of its own, so it answers
 even when every worker is stuck. To reach a service on another machine, forward the port
 (`ssh -L`, `kubectl port-forward`).
@@ -180,9 +185,9 @@ even when every worker is stuck. To reach a service on another machine, forward 
   [`giong-proto`](giong-proto/README.md) views over the receive buffer: a one-thread server
   does 30% to 50% more 100-byte unary calls than tonic and holds 5.7 kB per open stream
   against tonic's 11.6 kB.
-- **Small enough to read.** Three dependencies on any one system (`socket2`, plus `libc`
-  and `io-uring` on Linux, `libc` on macOS, `windows-sys` on Windows), and a comment on
-  every `unsafe` block.
+- **Small enough to read.** One dependency on any one system (`libc` on Linux and macOS,
+  `windows-sys` on Windows): the io_uring driver and the sockets are giong's own, and every
+  `unsafe` block has a comment.
 
 What it is **not**, today: faster than everything at everything. On the classic
 50-connection benchmark giong, a tuned Monoio and raw Tokio are within noise of each other,
@@ -446,13 +451,20 @@ What matters at run time:
   driver a worker got and why; log it at startup.
 - **Check before you rely on it**: `GIONG_DRIVER=io_uring` makes the runtime refuse to start
   where io_uring is blocked ([GIONG-E0001](docs/errors/E0001.md)) instead of falling back.
+- **Staying under the memory limit** is opt-in: `Builder::memory_limit(0)` keeps the process
+  under its cgroup's limit (`--memory`, `resources.limits.memory`) by reading the working
+  set and memory pressure, and giong-http refuses, pauses and cuts work as memory runs out
+  ([GIONG-E0082](docs/errors/E0082.md)). Under allocation attacks in 64 to 256 MiB
+  containers, 42 of 54 runs survived with it against 23 of 54 without; a burst that takes
+  1.5 times the limit at once still killed 12 of 18 runs
+  ([results](bench/results/memory-limit/README.md)).
 
 ## What is in the box
 
 | Area | API |
 |---|---|
 | Starting | `giong::block_on(fut)` for one thread; `Builder::new().workers(n).build()?.run(\|i\| async { .. })` for one worker per core |
-| Configuration | `.workers(n)`, `.driver(DriverKind)`, `.pin_cores(bool)`, `.spin_before_park(duration)`, `.spin_when_busy(duration)`, `.max_send_delay(duration)`, `.precise_timers(bool)`, `.ring_entries(n)`, `.recv_buffers(count, size)`, `.shutdown_on_signals(bool)`, `.shutdown_grace(duration)`, `.max_blocking_threads(n)`, `.compute_threads(n)`, `.compute_backlog(n)`; `giong::driver_kind()` |
+| Configuration | `.workers(n)`, `.driver(DriverKind)`, `.pin_cores(bool)`, `.spin_before_park(duration)`, `.spin_when_busy(duration)`, `.max_send_delay(duration)`, `.precise_timers(bool)`, `.ring_entries(n)`, `.recv_buffers(count, size)`, `.shutdown_on_signals(bool)`, `.shutdown_grace(duration)`, `.max_blocking_threads(n)`, `.compute_threads(n)`, `.compute_backlog(n)`; opt-in protections: `.hang_guard(duration)` (a worker that stays in one poll is reported on stderr with the task, `GIONG-E0027`), `.memory_limit(bytes)` (stay under the cgroup's or a given limit by giving memory back, pausing, refusing and cutting work, `GIONG-E0082`/`E0083`), `.short_polls_first(bool)` (short requests before CPU-heavy polls); `giong::driver_kind()` |
 | Tasks | `spawn(fut) -> JoinHandle<T>`, `handle.abort()`, `yield_now()`; futures need not be `Send` |
 | Blocking and CPU work | `spawn_blocking(f)` (blocking calls: `std::fs`, C libraries; up to 128 threads), `spawn_compute(f)` (CPU-heavy work on one thread per CPU, below the workers' priority), `try_spawn_compute(f)` (sheds with `GIONG-E0014` when the lane is behind); all `-> BlockingHandle<T>`; `Handle::spawn_blocking` / `spawn_compute` from any thread, `Handle::lane_stats()` |
 | Tenants | `budget::Budget::new(name, Limits::new().tasks(n).memory(bytes).io(n).compute(n))`; `budget.spawn(fut).await`, `budget.reserve(bytes).await`, `budget.spawn_compute(f).await`, `budget.enter(fut)`; `try_spawn` / `try_reserve` / `try_spawn_compute` refuse with `GIONG-E0080`; `budget::current()`, `budget.stats()`. Spawns and compute closures inside a budgeted task are charged to it; an I/O slot is held until the kernel completes the operation, even when its future was dropped; the compute lane serves budgets fairly by compute time and weight |
@@ -472,17 +484,17 @@ What matters at run time:
 | Shutdown | `shutdown_signal()`, `until_shutdown(fut)`, `is_shutting_down()`, `Handle::shutdown()` |
 | Across threads | `Handle::spawn_on(worker, \|\| async { .. }) -> RemoteJoinHandle<T>` (await or abort it from any thread), `Handle::spawn_balanced(\|\| async { .. })` (the first idle worker starts it), `Handle::least_loaded_worker()`, `sync::mpsc::unbounded()`, `sync::mpsc::bounded(n)` (senders wait when full), `sync::oneshot::channel()` (one value), `sync::broadcast::channel(n)` (every receiver gets every value), `sync::watch::channel(v)` (the latest value), `sync::Mutex`, `RwLock`, `Semaphore` and `Notify` (waiting as a task; 1.2 to 2.5 times faster than Tokio's, [results](bench/results/sync/vm-2026-12-08/README.md)) |
 | Errors | Every error giong raises starts with a code (`GIONG-E0102: no address found for …`) and links to its page in [docs/errors](docs/errors/README.md); `error::code(&err)` returns it as a `Code` to match on |
-| HTTP | [`giong-http`](giong-http/README.md): `Server::serve` / `serve_unix` / `serve_tls`, `Request`, `Response`, `BodySender` and `Trailers` for streamed bodies; with the `client` feature, `client::Client` (`get`, `post`, ... `send`, `preconnect`, `ping_idle_http2`), `client::Response`; with `http3`, `Server::serve_h3` and `ClientBuilder::http3` (Rust 1.85) |
+| HTTP | [`giong-http`](giong-http/README.md): `Server::serve` / `serve_unix` / `serve_tls`, `Request`, `Response`, `BodySender` and `Trailers` for streamed bodies; `Server::max_queue_delay(d)` (admit only part of new requests while work waits longer than `d`, `503` with `GIONG-E1135`); with `websocket`, WebSocket for servers and clients; with the `client` feature, `client::Client` (`get`, `post`, ... `send`, `preconnect`, `ping_idle_http2`), `client::Response`; with `http3`, `Server::serve_h3` and `ClientBuilder::http3` (Rust 1.85) |
 | gRPC | [`giong-grpc`](giong-grpc/README.md): `Server`, `Service`, `Channel`, `Status`, `Metadata`; `health::Health`, `reflection::Reflection`; code generated by [`giong-grpc-build`](giong-grpc-build/README.md) in `build.rs` (no `protoc`) |
 | Protocol Buffers | [`giong-proto`](giong-proto/README.md): generated `…View::decode(&buf)?` views that borrow from the input; message structs and `Encode` for writing |
 | QUIC | [`giong-quic`](giong-quic/README.md) (Rust 1.85): `Endpoint::server` / `client`, `Connection`, `SendStream`, `RecvStream`, 0-RTT |
 | TLS | [`giong-tls`](giong-tls/README.md): `TlsAcceptor`, `TlsConnector`, `TlsStream` |
-| PostgreSQL | [`giong-postgres`](giong-postgres/README.md): `Client`, `Pool`, `Config`, `Row`, `Transaction`; with the `listen` feature, `Pool::listen` and `Listener` (`LISTEN`/`NOTIFY`) |
-| MySQL, MariaDB | [`giong-mysql`](giong-mysql/README.md): `Client`, `Pool`, `Config`, `Row`, `Transaction` |
-| Redis | [`giong-redis`](giong-redis/README.md): `Client`, `Pool`, `Config`, `cmd`, `Pipeline`, `PubSub` |
-| Web services | [`giong-web`](giong-web/README.md): `Router`, `App`, `Req`, `Error`, `Middleware`; `middleware::{RequestId, Logger, Cors, Compression, Timeout}`; `json` with `serde` |
+| PostgreSQL | [`giong-postgres`](giong-postgres/README.md): `Client`, `Pool`, `Config`, `Row`, `Transaction`; one-dimensional arrays as `&[T]` and `Vec<T>`; several hosts with failover and `target_session_attrs`; with `stream`, `query_stream` (rows as they arrive, in about 256 KiB); with `listen`, `Pool::listen` and `Listener` (`LISTEN`/`NOTIFY`); with `copy`, `COPY` in and out |
+| MySQL, MariaDB | [`giong-mysql`](giong-mysql/README.md): `Client`, `Pool`, `Config`, `Row`, `Transaction`; `query_sets` (every result set of a stored procedure); with `stream`, `query_stream` |
+| Redis | [`giong-redis`](giong-redis/README.md): `Client`, `Pool`, `Config`, `cmd`, `Pipeline`, `PubSub`; with `cluster`, `Cluster` (Redis Cluster); with `sentinel`, `Config::sentinels` and `redis+sentinel://` |
+| Web services | [`giong-web`](giong-web/README.md): `Router`, `App`, `Req`, `Error`, `Middleware`; `middleware::{RequestId, Logger, Cors, Compression, Timeout, Metrics, RateLimit}`, `middleware::Jwt` (feature `jwt`), `middleware::Otlp` (feature `otlp`, OpenTelemetry traces); `Req::multipart`; `metrics::route`; `json` with `serde` |
 | Tokio-ecosystem crates | [`giong-compat`](giong-compat/README.md): `Compat::new(stream)` implements `AsyncRead`, `AsyncWrite` and `AsyncBufRead` from `tokio::io` and `futures_io` for `TcpStream`, `UnixStream` and `TlsStream`, for crates that take a stream and are driven by you (h2, tokio-rustls, tokio-tungstenite, hyper's `conn`, tokio-util's codecs) |
-| Looking inside | `Handle::pulse(worker)` (counters and the task being polled, from any thread), `observe::snapshot()` (live tasks by the line that spawned them, timers, I/O, pools), `Handle::set_profiling` and `observe::take_profile()`, `observe::worker_stats()` (the current worker's counters, for leak checks in tests), `observe::install_panic_hook()` (a panic on a worker writes its backtrace from a thread of its own, without holding the worker up); [`giong-mcp`](giong-mcp/README.md) serves them to AI agents over MCP; `metrics::Registry` writes the workers' and the process's counters, and the program's own, as OpenMetrics text for Prometheus (giong-web's `metrics::route` serves it) |
+| Looking inside | `Handle::pulse(worker)` (counters and the task being polled, from any thread), `observe::snapshot()` (live tasks by the line that spawned them, timers, I/O, pools), `Handle::set_profiling` and `observe::take_profile()`, `observe::worker_stats()` (the current worker's counters, for leak checks in tests), `observe::install_panic_hook()` (a panic on a worker writes its backtrace from a thread of its own, without holding the worker up), `Handle::hangs()` (the hang guard's last reports), `Handle::memory()` (the memory limit, use, pressure and stage); [`giong-mcp`](giong-mcp/README.md) serves them to AI agents over MCP; `metrics::Registry` writes the workers' and the process's counters, and the program's own, as OpenMetrics text for Prometheus (giong-web's `metrics::route` serves it) |
 
 Five things to remember:
 
@@ -541,6 +553,12 @@ For each job a service has, try these in order and take the first that fits:
 | A gRPC server or client | [`giong-grpc`](giong-grpc/README.md), with [`giong-grpc-build`](giong-grpc-build/README.md) | tonic, prost | 1.3 to 1.5 times tonic on 100-byte unary calls, 1.2 to 1.25 times on 10 kB ones, 3.8 to 4.0 times on server streams, half the memory per open stream; a one-thread client level to 14% ahead ([giong-grpc](giong-grpc/README.md#measured-against-tonic)) |
 | Protocol Buffers | [`giong-proto`](giong-proto/README.md) | prost | Views over the receive buffer, no allocation per field; not measured on its own against prost |
 | HTTP/3, QUIC | `giong-http`, feature `http3`; [`giong-quic`](giong-quic/README.md) | quinn, h3 | By default the same QUIC engine (quinn-proto) on giong's UDP sockets: level with it on Tokio, 18% less CPU per request than quinn ([QUIC](docs/BENCHMARKS.md#quic)); HTTP/3 end to end not measured yet. Gióng's own engine (opt-in, `unstable-native-quic`) passes 169 of the interop runner's cases where quinn-proto's passes 151 ([results](giong-quic/interop/RESULTS.md)) |
+| File uploads (`multipart/form-data`) | `giong-web`, `Req::multipart` | multer | 2.36 times multer on a 100 MiB upload, parsing only (4,059 against 1,720 MB/s, [results](bench/results/web-multipart/README.md)) |
+| JSON Web Tokens | `giong-web`, feature `jwt` | jsonwebtoken | 1.4 to 1.7 times jsonwebtoken (aws-lc-rs) with HMAC, 1.24 to 1.35 times with `ES384`; 0% to 17% slower with Ed25519, P-256 and RSA ([results](bench/results/web-jwt/README.md)) |
+| Metrics for Prometheus | `giong::metrics`, giong-web's `middleware::Metrics` | prometheus, metrics-exporter-prometheus | Not measured against them; the middleware adds about 430 instructions to a request |
+| Rate limits | giong-web's `middleware::RateLimit` | tower_governor | Not measured against it; 1,319 instructions and one allocation per counted request |
+| Traces to an OpenTelemetry collector | `giong-web`, feature `otlp` | opentelemetry-otlp, tracing-opentelemetry | Not measured against them; 10,946 instructions per unsampled request and 15,514 per sampled one, against 9,822 with a middleware that does nothing |
+| Redis Cluster, Sentinel | `giong-redis`, features `cluster` and `sentinel` | redis-rs's cluster, fred | Not measured against them; after a failover a pool is on the new primary under a millisecond after the sentinels name it |
 | Runtime state for an AI agent | [`giong-mcp`](giong-mcp/README.md) | | |
 
 Where a giong crate is not ahead, the sections linked above say so: over one shared
@@ -929,6 +947,21 @@ younger than both, and one service runs on it so far.
   task futures, not every allocation of the tenant's code; it does not charge time on the
   workers (heavy work belongs on the compute lane, which it shares fairly), work spawned on
   another worker, the blocking lane, or `giong-http`'s per-worker request byte budget.
+- **The memory limit sees memory, not requests.** `Builder::memory_limit` reads the cgroup
+  every millisecond near the limit, so memory taken faster than that (24 requests that each
+  take a share of 1.5 times the limit at the same instant) still kills the process in 12 of
+  18 runs. While an allocation attack lasts, well-behaved clients get about 1% of their
+  rate, refused with `GIONG-E0082` until memory comes back; and in one case measured (64 MiB,
+  io_uring, 15,000 idle connections) a connection flood kept 0.27 of the normal rate with
+  the limit against 0.65 without. Without a cgroup limit, `memory_limit(0)` fails with
+  `GIONG-E0084`; give it a number of bytes instead
+  ([results](bench/results/memory-limit/README.md)).
+- **Overload control can refuse when nothing is overloaded.** `Server::max_queue_delay`
+  takes a stall of the machine for a queue: at 80% load on a cloud VM that loses about 20 ms
+  of CPU now and then, `max_queue_delay(20 ms)` refused 2.9% of requests on io_uring and 7.7%
+  on epoll, in exchange for a p99 of 17 ms instead of 38 and 25 instead of 67. Over capacity
+  it kept 79 to 84% of requests in time where every server measured without control answered
+  none in time ([results](bench/results/overload/README.md)).
 - **Started tasks do not migrate.** Balancing happens where work starts: jobs queued with
   `Handle::spawn_balanced` go to the first idle worker, and listeners bound with
   `TcpListener::bind_balanced` hand new connections to less busy workers (by counts of
@@ -983,7 +1016,7 @@ src/
   net/udp.rs    UdpSocket, Datagram
   fs.rs         File, OpenOptions, Metadata, the path operations (fs/windows.rs on Windows)
   time.rs       timing wheel, sleep, timeout
-  sync.rs       mpsc channels (sync/bounded.rs: bounded), sync/oneshot.rs
+  sync.rs       channels and locks: mpsc (sync/bounded.rs), oneshot, broadcast, watch, Mutex, RwLock, Semaphore, Notify
   error.rs      Code, the GIONG-Exxxx codes and their pages
   observe.rs    pulses, snapshots, profiles and sources, for diagnostics and giong-mcp
   metrics.rs    counters, gauges, histograms and the runtime's families in OpenMetrics text
@@ -999,6 +1032,10 @@ giong-proto/    Protocol Buffers as views over the receive buffer (new in 1.1)
 giong-grpc-build/ code generation from .proto files at build time, no protoc (new in 1.1)
 giong-grpc/     gRPC servers and clients on giong-http's HTTP/2, health and reflection (new in 1.1)
 giong-quic/     QUIC on giong's UDP sockets, under giong-http's HTTP/3 (new in 1.3)
+giong-json/     JSON values and serde in safe Rust, strict, with limits (new in 1.6.9)
+giong-flate/    deflate, zlib and gzip in safe Rust (new in 1.6.9)
+giong-cli/      the `giong` command (new in 1.5)
+giong-durable/  durable workflows on a file journal (in the workspace, not published)
 examples/       echo.rs, http.rs, udp_echo.rs, cat.rs; rest-api/, a complete REST API (PostgreSQL, a Redis cache, HTTPS); proto-hello/, grpc-hello/
 tests/          executor, time, net, unix, udp, fs, cancel, multi, shutdown, spin, driver, blocked, dns, channels, observe, soak, ...
 bench/          run.sh, scale.sh, workers.sh, syscalls.sh, tls.sh, fs.sh, postgres.sh, mysql.sh, redis.sh, http-client.sh, web.sh, rest-api.sh, compat.sh, grpc.sh, quic.sh, lab/ (the benchmark lab), the programs compared against, results/ (tables in docs/BENCHMARKS.md)

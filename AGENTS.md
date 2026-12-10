@@ -61,7 +61,9 @@ Where the code is:
 | `src/op.rs` | `Op`: an in-flight operation that owns its buffers until the kernel is done |
 | `src/task/` | `giong::task`: `Scope` and its deadline (`scope.rs`; the thread-local deadline and task-locals in `context.rs`), `TaskGroup` (`group.rs`), `task_local!` (`local.rs`); io_uring links the deadline in `Driver::start` and `Uring::submit_op_linked` |
 | `src/net.rs`, `src/net/` | TCP, UDP, Unix sockets; `src/net/addr.rs` for addresses and `ToSocketAddrs`, `src/net/dns.rs` for `lookup_host` and `Resolver`, `src/net/share.rs` for the ports `bind` shares between workers only, `src/net/balance.rs` for `TcpListener::bind_balanced` |
-| `src/fs.rs`, `src/time.rs`, `src/sync.rs`, `src/buf.rs` | files, timers, channels, buffer pool |
+| `src/fs.rs`, `src/time.rs`, `src/buf.rs` | files, timers (`time::interval` too), buffer pool |
+| `src/sync.rs`, `src/sync/` | channels (`mpsc` in `sync.rs` and `bounded.rs`, `oneshot.rs`, `broadcast.rs`, `watch.rs`, `local.rs` behind `unstable-local-sync`) and the waiting primitives (`mutex.rs`, `rwlock.rs`, `semaphore.rs`, `notify.rs`, on the waiter queue in `wait.rs`); each cross-thread handshake has a loom model in `loom_models.rs` |
+| `src/metrics.rs` | `giong::metrics`: `Registry`, counters, gauges and histograms with one set of cells per CPU, the workers' and the process's families, OpenMetrics and Prometheus text |
 | `src/process.rs`, `src/process/` | `Command` and `Child` (waited for through a pidfd), pipes and the process's own stdio (`pipe.rs`), the Linux calls (`sys.rs`) |
 | `src/signal.rs` | `signal::listen`: the process-wide handlers and the `giong-signal` thread that wakes listeners |
 | `src/net/fds.rs`, `src/net/activation.rs` | passing descriptors over Unix sockets (`SCM_RIGHTS`), Unix addresses and peer credentials; socket activation (`LISTEN_FDS`) |
@@ -71,6 +73,8 @@ Where the code is:
 | `src/grant.rs` | capability grants (`unstable-grants`): `Grant`, the chain of grants a task runs under, the checks the network, `giong::fs` and `Command` make, secrets, the journal of refusals |
 | `src/observe.rs` | `Handle::pulse`, `snapshot`, profiles and `Source`s: what giong-mcp reads |
 | `src/observe/requests.rs` | request tracing: `RequestTrace`, `wait`, `set_route`, `take_requests` |
+| `src/observe/hang.rs` | `Builder::hang_guard`: the thread that reads each worker's pulse, the JSON line on stderr (`GIONG-E0027`), `Handle::hangs()` |
+| `src/observe/memory.rs` | `Builder::memory_limit`: the thread that reads the cgroup's working set and PSI pressure, the stages (`MemoryStage`), `Handle::memory()`; giong-http acts on the stages in `giong-http/src/memlimit.rs` |
 | `tests/` | integration tests, one file per area; `tests/cancel.rs` for dropped operations |
 
 A service built on giong for a container (Docker, Kubernetes, a sandbox): start from
@@ -95,7 +99,8 @@ To find out why a giong service is slow, stuck or leaking, ask it rather than gu
 `GIONG_MCP=127.0.0.1:7777` and `GIONG_MCP_TOKEN` (16 characters or more), and connect with
 `claude mcp add --transport http giong http://127.0.0.1:7777/mcp --header "Authorization: Bearer $GIONG_MCP_TOKEN"`.
 Tools: `overview` (memory, threads, open descriptors, container limits and why this many
-workers, warnings such as a blocked worker), `workers`, `tasks` (live tasks by the line that
+workers, the hang guard's reports, the memory limit's stage, warnings such as a blocked
+worker), `workers`, `tasks` (live tasks by the line that
 spawned them), `sources` (database pools), `profile` (where the workers spent a time window)
 and `slow_requests` (per route, where the time of the slowest requests went: pool waits,
 queries, other services, the handler's code, a worker blocked by another task, with a verdict
@@ -239,8 +244,9 @@ is loaded.
 3. **`unsafe`** only with a `// SAFETY:` comment saying why it is sound, a test that would
    catch misuse, and clean `scripts/check.sh tsan` and `scripts/valgrind.sh` runs.
 4. **No new dependency** without a reason stated in the pull request. The runtime depends
-   on `socket2`, plus `libc` on Unix, `io-uring` on Linux and `windows-sys` on Windows,
-   and nothing else.
+   on `libc` on Unix and `windows-sys` on Windows, and nothing else: the io_uring driver
+   (`src/sys/uring.rs`) and the sockets (`src/sys/socket.rs`) are its own. `socket2` and
+   `io-uring` are dev-dependencies, for tests that check giong against them.
 5. **Public items are documented.** Futures are not `Send` by design: tasks stay on their
    worker, and `Rc`/`RefCell` are fine. Buffers are passed by value and handed back, as in
    `write_all(buf)` returning `(io::Result<()>, buf)`.

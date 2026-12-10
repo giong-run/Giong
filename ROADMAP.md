@@ -548,10 +548,17 @@ stays on Linux. Two safeguards for code written in a hurry, on every system, shi
 - [ ] A worker guard: code that blocks a worker (a blocking call, a long loop) is reported
       while it happens, with where it was spawned and its stack, a coded error and the fix
       (`spawn_blocking`, or a yield in the loop).
-- [ ] Overload protection: an adaptive limit on requests in flight and load shedding with
+      *Status (1.6.17):* `Builder::hang_guard` (1.6.16, off by default) reports a worker
+      that stays in one poll, on stderr and in `Handle::hangs()`, with the task, its CPU
+      time and the system call it waits in (`GIONG-E0027`); the stack is still to do.
+- [x] Overload protection: an adaptive limit on requests in flight and load shedding with
       `503` and `Retry-After` before latency climbs, the path that 1.5's memory limit refuses
       work through, so a small server under a spike slows down gracefully instead of
       falling over.
+      *Status (1.6.17):* `Server::max_queue_delay` (1.6.16, off by default) admits a share
+      of new requests by each worker's queueing delay and refuses the rest with `503` and
+      `Retry-After: 1` (`GIONG-E1135`); the memory limit (1.6.17) refuses through the same
+      path ([results](bench/results/overload/README.md)).
 
 **Exit criteria:** the test suite passes on macOS in CI, and the examples run there
 unchanged.
@@ -660,6 +667,11 @@ hold to it.
       can spare first, then slows clients down by not reading from them, then refuses new
       work (`503` with `Retry-After`, `REFUSED_STREAM`), and only last cuts the one request
       holding the most memory, with a coded error naming it. It never aborts.
+      *Status (1.6.17):* `Builder::memory_limit` (off by default) keeps the limit by the
+      cgroup's working set and memory pressure, with the four steps above (`GIONG-E0082`,
+      `E0083`); the per-worker ledger is still to do, and without it a burst that takes the
+      whole limit within a millisecond still gets the process killed
+      ([results](bench/results/memory-limit/README.md)).
 - [ ] Memory charged to the request that holds it: a declared estimate per request, and an
       optional counting global allocator that wraps the system's or another (jemalloc,
       mimalloc), so the limit covers the application's allocations too. giong-mcp shows
@@ -679,6 +691,9 @@ hold to it.
       and of new connections, handlers that allocate more than they declared, alone and
       mixed, in containers of 64, 128 and 256 MiB, in CI, under the simulation driver and on
       bare metal.
+      *Status (1.6.17):* measured in 64, 128 and 256 MiB containers on a cloud VM
+      (`bench/memory-limit.sh`); in CI, under the simulation driver and on bare metal is
+      still to do.
 
 Before any of this becomes public API, a prototype on a branch answers what the API should
 be, and the two-tenant test below decides it. The prototype needs nothing from the other
