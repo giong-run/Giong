@@ -580,6 +580,15 @@ impl<T: ?Sized> TaskBox<T> {
         &self.block().head
     }
 
+    /// The head as a pointer with the block's own provenance, for a waker
+    /// to carry. Not one made from [`head`](Self::head): a pointer from a
+    /// shared reference may only read through it (Stacked Borrows), and the
+    /// last waker gives the block back through its pointer.
+    #[inline(always)]
+    pub(crate) fn head_ptr(&self) -> NonNull<Head> {
+        self.ptr.cast()
+    }
+
     #[inline(always)]
     fn block(&self) -> &Block<T> {
         // SAFETY: the block holds a `Block<T>` for as long as a reference
