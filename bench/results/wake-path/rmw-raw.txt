@@ -1,0 +1,36 @@
+before pingpong           io_uring instr/op=   1140.4 rmw/op= 21.00 mfence/op= 0.00
+before rr-busy            io_uring instr/op=  26004.4 rmw/op=149.00 mfence/op= 0.00
+before mpsc-stream        io_uring instr/op=    185.5 rmw/op=  2.21 mfence/op= 0.00
+before bounded4           io_uring instr/op=    360.5 rmw/op=  4.43 mfence/op= 0.00
+before channel            io_uring instr/op=   1353.4 rmw/op= 21.00 mfence/op= 0.00
+before yield              io_uring instr/op=    314.2 rmw/op=  3.00 mfence/op= 0.00
+before spawn              io_uring instr/op=    895.4 rmw/op=  6.00 mfence/op= 0.00
+before tcp-echo           io_uring instr/op=   3209.1 rmw/op= 24.00 mfence/op= 0.00
+before http1              io_uring instr/op=   6442.1 rmw/op= 20.00 mfence/op= 0.00
+before pingpong           epoll    instr/op=   1102.6 rmw/op= 21.00 mfence/op= 0.00
+before rr-busy            epoll    instr/op=  26342.4 rmw/op=149.00 mfence/op= 0.00
+before mpsc-stream        epoll    instr/op=    185.3 rmw/op=  2.21 mfence/op= 0.00
+before bounded4           epoll    instr/op=    360.2 rmw/op=  4.43 mfence/op= 0.00
+before channel            epoll    instr/op=   1315.6 rmw/op= 21.00 mfence/op= 0.00
+before yield              epoll    instr/op=    295.3 rmw/op=  3.00 mfence/op= 0.00
+before spawn              epoll    instr/op=    857.6 rmw/op=  6.00 mfence/op= 0.00
+before tcp-echo           epoll    instr/op=   4071.4 rmw/op= 24.00 mfence/op= 0.00
+before http1              epoll    instr/op=   7286.5 rmw/op= 20.00 mfence/op= 0.00
+after  pingpong           io_uring instr/op=   1159.4 rmw/op= 12.00 mfence/op= 0.00
+after  rr-busy            io_uring instr/op=  26535.4 rmw/op= 12.00 mfence/op= 0.00
+after  mpsc-stream        io_uring instr/op=    189.7 rmw/op=  2.11 mfence/op= 0.00
+after  bounded4           io_uring instr/op=    373.9 rmw/op=  4.35 mfence/op= 0.00
+after  channel            io_uring instr/op=   1379.4 rmw/op= 12.00 mfence/op= 0.00
+after  yield              io_uring instr/op=    320.2 rmw/op=  0.00 mfence/op= 0.00
+after  spawn              io_uring instr/op=    902.4 rmw/op=  2.00 mfence/op= 0.00
+after  tcp-echo           io_uring instr/op=   3218.1 rmw/op= 19.00 mfence/op= 0.00
+after  http1              io_uring instr/op=   6452.8 rmw/op= 15.00 mfence/op= 0.00
+after  pingpong           epoll    instr/op=   1121.6 rmw/op= 12.00 mfence/op= 0.00
+after  rr-busy            epoll    instr/op=  26873.4 rmw/op= 12.00 mfence/op= 0.00
+after  mpsc-stream        epoll    instr/op=    189.5 rmw/op=  2.11 mfence/op= 0.00
+after  bounded4           epoll    instr/op=    373.6 rmw/op=  4.35 mfence/op= 0.00
+after  channel            epoll    instr/op=   1341.6 rmw/op= 12.00 mfence/op= 0.00
+after  yield              epoll    instr/op=    301.3 rmw/op=  0.00 mfence/op= 0.00
+after  spawn              epoll    instr/op=    864.6 rmw/op=  2.00 mfence/op= 0.00
+after  tcp-echo           epoll    instr/op=   4080.4 rmw/op= 19.00 mfence/op= 0.00
+after  http1              epoll    instr/op=   7290.3 rmw/op= 15.00 mfence/op= 0.00

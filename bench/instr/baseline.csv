@@ -352,14 +352,33 @@
 #   epoll idle-https allocations -0.6
 #   epoll idle-h2-tls heap_bytes -16.2
 #   epoll idle-h2-tls allocations -1.0
+# The wake path without atomic read-modify-writes on its own thread
+# (changelog.d/perf-wake-path-atomics.md, bench/results/wake-path/): a wake-up
+# on the worker's thread sets a worker-only flag with a plain store, the
+# doorbell is loaded before it is swapped, the main future is polled with a
+# borrowed waker, and an mpsc receiver waits without the lock when its waker
+# is still in the channel. Measured on b3cfff47 and on the change, 3 rounds
+# each, 4-vCPU cloud VM (Linux 6.18, the same rustc). yield and channel trade
+# instructions for atomic RMWs (yield 3 to 0, a same-worker mpsc round trip
+# 21 to 12, counted with callgrind and objdump), which this count cannot
+# see; K approved raising these rows (decision 2026-12-10), shifted by the
+# measured difference:
+#   io_uring yield +6.0 (+1.91%)
+#   io_uring channel +26.0 (+1.92%)
+#   epoll yield +6.0 (+2.03%)
+#   epoll channel +26.0 (+1.98%)
+# The other rows moved within their tolerance and are left alone: spawn +7.0
+# (+0.78% io_uring, +0.82% epoll), tcp-echo and udp-echo +9.0 (+0.20 to
+# +0.28%), the database cases +15 to +29 (+0.15 to +0.24%), the HTTP cases
+# within 0.15%; no allocation or idle-connection row changed.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,901.4,1
 io_uring,spawn,allocations,0.000,1
-io_uring,yield,instructions,314.2,1
+io_uring,yield,instructions,320.2,1
 io_uring,yield,allocations,0.000,1
 io_uring,oneshot,instructions,190.1,1
 io_uring,oneshot,allocations,0.000,1
-io_uring,channel,instructions,1366.4,1
+io_uring,channel,instructions,1392.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
@@ -403,11 +422,11 @@ io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,142.500,1
 epoll,spawn,instructions,857.6,1
 epoll,spawn,allocations,0.000,1
-epoll,yield,instructions,295.3,1
+epoll,yield,instructions,301.3,1
 epoll,yield,allocations,0.000,1
 epoll,oneshot,instructions,190.1,1
 epoll,oneshot,allocations,0.000,1
-epoll,channel,instructions,1315.6,1
+epoll,channel,instructions,1341.6,1
 epoll,channel,allocations,0.000,1
 epoll,timeout,instructions,98.1,1
 epoll,timeout,allocations,0.000,1
