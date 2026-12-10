@@ -31,3 +31,6 @@
 - **giong-cli**: for a service with no address known to `giong dev` (the `worker`
   template, which serves nothing), `giong dev status` said it "serves at the address the
   service chose"; it now says that `giong dev` runs the service. The JSON is unchanged.
+- **giong-cli**: a service that failed its first start and then started, once `giong db up`
+  or an edit had put what it needed into `.env`, kept showing `0 restarts` in
+  `giong dev status`. A start after any earlier one, failed or not, now counts.

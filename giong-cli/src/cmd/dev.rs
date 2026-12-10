@@ -307,7 +307,8 @@ struct Dev {
     log: Arc<Mutex<DevLog>>,
     current: Option<Service>,
     retiring: Vec<Retiring>,
-    /// Builds started after the first one that served.
+    /// Builds that served after an earlier start: one that served, or one
+    /// that failed (a service that started once its `.env` was right).
     restarts: u64,
     /// A build has started once.
     served: bool,
@@ -1091,7 +1092,7 @@ impl Dev {
                 if let Some(old) = self.current.replace(service) {
                     self.retire(old);
                 }
-                if self.served {
+                if self.served || self.starts > 1 {
                     self.restarts += 1;
                 }
                 self.served = true;

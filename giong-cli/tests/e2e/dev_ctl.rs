@@ -829,6 +829,38 @@ fn a_second_project_on_the_same_port_is_told_who_holds_it() {
     assert!(answers(port), "the first project stopped serving");
 }
 
+/// A service that could not start until `.env` gave it a setting, then
+/// did: that start is a restart like any other (`giong db up` writing
+/// `DATABASE_URL` is the usual case).
+#[test]
+fn a_start_after_a_failed_one_counts_as_a_restart() {
+    if !has_command("dev") || !toolchain("a_start_after_a_failed_one_counts_as_a_restart") {
+        return;
+    }
+    let dir = project("devctl-recover");
+    let _stop = StopOnDrop(&dir);
+    dir.write(
+        "src/main.rs",
+        &SERVICE.replace(
+            "fn main() {",
+            "fn main() {\n    std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");",
+        ),
+    );
+    let port = free_port();
+    let out = dev(&dir, &["--background"], port)
+        .env_remove("E2E_NEEDED")
+        .run();
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    dir.write(".env", "E2E_NEEDED=1\n");
+    wait_for("the service to serve", Duration::from_secs(240), || {
+        status(&dir, port)["data"]["state"] == "serving"
+    });
+    assert!(answers(port));
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["restarts"], 1, "{v:#}");
+}
+
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
 /// behind. Its pid can belong to any other process of this user later; giong
 /// must not report it as giong dev, refuse to start because of it, or signal
