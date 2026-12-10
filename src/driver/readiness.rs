@@ -196,10 +196,19 @@ impl Readers {
     fn wake(&mut self) {
         if let Some(first) = self.first.take() {
             first.wake();
-            for waker in self.rest.drain(..) {
-                waker.wake();
+            // Tested first: a drain of the empty list is still a call.
+            if !self.rest.is_empty() {
+                wake_all(&mut self.rest);
             }
         }
+    }
+}
+
+/// Wakes and removes every waker of `list` (which keeps its capacity).
+#[inline(never)]
+fn wake_all(list: &mut Vec<Waker>) {
+    for waker in list.drain(..) {
+        waker.wake();
     }
 }
 
@@ -522,7 +531,22 @@ impl<P: Poller> Readiness<P> {
     // ------------------------------------------------------------ descriptors
 
     /// Registers `fd` with the poller (once) and makes it non-blocking.
+    /// Every socket operation asks, and nearly always finds it registered
+    /// already: that test is inline, the registration out of line (the
+    /// call cost a TCP round trip six calls of about 29 instructions).
+    #[inline(always)]
     fn register(&mut self, fd: RawFd) -> Result<(), i32> {
+        // A negative `fd` becomes a huge index, which no slot has.
+        if let Some(Some(Slot::Pollable(_))) = self.fds.get(fd as usize) {
+            return Ok(());
+        }
+        self.register_new(fd)
+    }
+
+    /// [`register`](Self::register) for a descriptor not registered yet.
+    #[cold]
+    #[inline(never)]
+    fn register_new(&mut self, fd: RawFd) -> Result<(), i32> {
         let Ok(i) = usize::try_from(fd) else {
             return Err(-libc::EBADF);
         };
@@ -1709,10 +1733,11 @@ impl<P: Poller> Readiness<P> {
                         }
                         reg.readers.wake();
                     }
-                    if writable {
-                        for waker in reg.writers.drain(..) {
-                            waker.wake();
-                        }
+                    // Nearly every event of a stream says "writable" (an
+                    // edge reports all the readiness there is), and nearly
+                    // always no task waits to write.
+                    if writable && !reg.writers.is_empty() {
+                        wake_all(&mut reg.writers);
                     }
                 }
             }
@@ -1737,11 +1762,18 @@ impl<P: Poller> Readiness<P> {
         }
     }
 
-    /// Applies the results the blocking threads have reported.
+    /// Applies the results the blocking threads have reported. Called on
+    /// every park, nearly always with none: the test is inline, the work
+    /// out of line.
+    #[inline(always)]
     fn collect_blocking(&mut self) {
-        if !self.completions.any() {
-            return;
+        if self.completions.any() {
+            self.collect_blocking_now();
         }
+    }
+
+    #[inline(never)]
+    fn collect_blocking_now(&mut self) {
         let mut done = mem::take(&mut self.done);
         self.completions.take(&mut done);
         for (key, res) in done.drain(..) {
