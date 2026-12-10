@@ -683,12 +683,15 @@ impl fmt::Debug for Sleep {
 /// sleeps shorter than 1 ms takes about 1 ms a turn (see the [module
 /// documentation](self)).
 pub fn sleep(duration: Duration) -> Sleep {
-    let now = crate::record::now();
-    // Saturate instead of panicking on absurd durations.
-    let deadline = now
+    sleep_until(after(crate::record::now(), duration))
+}
+
+/// `start + duration`, saturated instead of panicking on absurd durations:
+/// a deadline an `Instant` cannot hold is thirty years away.
+pub(crate) fn after(start: Instant, duration: Duration) -> Instant {
+    start
         .checked_add(duration)
-        .unwrap_or_else(|| now + Duration::from_secs(86400 * 365 * 30));
-    sleep_until(deadline)
+        .unwrap_or_else(|| start + Duration::from_secs(86400 * 365 * 30))
 }
 
 /// Completes at `deadline`.
