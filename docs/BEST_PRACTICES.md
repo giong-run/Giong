@@ -89,11 +89,19 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   `giong::yield_now().await` now and then.
 - Thread-per-core has a cost to know about: a short request waits behind a long one on the
   same core, where Tokio's work stealing would move it. With one request in twenty
-  computing for a millisecond, the short requests' p99 on giong was 1.3 to 1.7 times the
+  computing for a millisecond, the short requests' p99 on giong was 1.7 to 1.8 times the
   best runtime's ([benchmark lab](BENCHMARKS.md#benchmark-lab)). Move heavy computation off
-  the workers.
+  the workers. Where some handlers must compute on the worker, `Builder::short_polls_first(true)`
+  polls the tasks whose recent polls were short first: beside CPU-heavy requests on one
+  core, short requests' p50 fell from 6.1 ms to 0.80 ms, for 7 to 11% of the heavy
+  requests' rate ([results](../bench/results/short-first/README.md)).
 - To find a blocked worker, ask the service: giong-mcp's `overview` warns about it and
-  names the line that spawned the task ([Observe](#observe-the-running-service)).
+  names the line that spawned the task ([Observe](#observe-the-running-service)). To hear
+  about stalls that end before anyone looks, turn on
+  `Builder::hang_guard(Duration::from_millis(100))`: a worker that stays in one poll that
+  long is reported on stderr as one JSON line (`GIONG-E0027`, with the task, its CPU time and
+  the system call it waits in) and kept in `Handle::hangs()`. Workers do no extra work for
+  it.
 
 ## Timeouts, limits and cancellation
 
@@ -107,6 +115,20 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   for the service rather than turning them off: `Server::request_timeout`, `idle_timeout`,
   `max_head_size`, `max_body_size`, `max_connections` (10,000 per `serve` call) and
   `min_free_memory`, which refuses new work before the process runs out of memory.
+- **Shed load before the queue grows.** Without control, a server pushed past its capacity
+  answers everyone late: at 150% of one worker's capacity, no request was answered within
+  100 ms. `Server::max_queue_delay(Duration::from_millis(20))` admits only part of the new
+  requests while work waits longer than that, and answers the rest at once with a `503` that
+  is safe to retry (`GIONG-E1135`): 79% of capacity answered in time. On a machine that
+  stalls now and then it also refuses a few percent at normal load
+  ([results](../bench/results/overload/README.md)).
+- **In a container, stay under its memory limit.** `Builder::memory_limit(0)` keeps the
+  process under its cgroup's limit: the workers give back the memory they keep for reuse,
+  then giong-http pauses partial requests, refuses new work (`GIONG-E0082`) and closes the
+  connection holding the most request bytes (`GIONG-E0083`), instead of the kernel killing
+  the process. It cannot see a burst that takes the whole limit within a millisecond; size
+  bodies and per-request memory so no single request can
+  ([DEPLOYMENT.md](DEPLOYMENT.md#staying-under-the-memory-limit)).
 - **Facing clients directly, cap each client.** With no load balancer in front, one client
   can open every connection a worker allows, and connections that send nothing hold their
   places for `idle_timeout`. `Server::max_connections_per_ip(256)` and
@@ -205,10 +227,11 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
 For each job, take the first that fits ([Choosing crates](../README.md#choosing-crates)):
 
 1. **A giong crate**: giong-http (server and client), giong-web, giong-tls, giong-grpc,
-   giong-proto, giong-quic, giong-postgres, giong-mysql, giong-redis, `giong::fs`,
-   `giong::net::lookup_host`, `giong::time`.
+   giong-proto, giong-quic, giong-postgres, giong-mysql, giong-redis, giong-json,
+   giong-flate, `giong::fs`, `giong::net::lookup_host`, `giong::time`, `giong::sync`
+   (channels, `Mutex`, `RwLock`, `Semaphore`, `Notify`), `giong::metrics`.
 2. **A crate that needs no runtime**: serde, rustls, `futures`' combinators
-   (`futures::join!`, `futures::select!`), Tokio's `sync` module.
+   (`futures::join!`, `futures::select!`).
 3. **A Tokio-ecosystem crate that takes a stream from you**, through
    `giong_compat::Compat::new(stream)`, only for a protocol giong has no crate for
    (WebSocket has one: giong-http's `websocket` feature).
@@ -221,7 +244,12 @@ For each job, take the first that fits ([Choosing crates](../README.md#choosing-
 - **Log the driver at start-up**: `eprintln!("giong driver: {}", giong::driver_choice());`
   says which driver each worker got and why io_uring is not used.
 - **JSON-line access logs** with giong-web's `Logger::new(Sink::Stdout)` and `RequestId`;
-  `tracing` spans with its `tracing` feature.
+  `tracing` spans with its `tracing` feature; OpenTelemetry traces sent to a collector with
+  its `otlp` feature (`middleware::Otlp::from_env()` reads the standard `OTEL_*` variables).
+- **Metrics for Prometheus**: `giong::metrics::Registry::new().with_runtime(&handle)` exports each
+  worker's counters and the process's, giong-web's `middleware::Metrics` adds the request
+  duration histogram, and `metrics::route` serves `/metrics`. Keep that route off the public
+  listener.
 - **Keep giong-mcp in every service.** `let _mcp = giong_mcp::start_from_env(&handle);` costs
   nothing until `GIONG_MCP` is set. Then a coding agent can read each worker's state, the
   live tasks by the line that spawned them (a count that keeps growing is a leak), the pools

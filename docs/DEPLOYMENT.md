@@ -188,6 +188,52 @@ and opens idle connections until it refuses them, and fails if the container is
 OOM-killed, if the connections it holds stop being served, or if it does not take new ones
 once those close ([scripts/idle-connections.sh](../scripts/idle-connections.sh)).
 
+## Staying under the memory limit
+
+The settings above bound what giong-http holds; they do not see what the handlers allocate.
+`Builder::memory_limit` (off by default) watches the whole process instead, without
+counting allocations: a thread of the runtime reads the cgroup's working set (usage less
+inactive page cache, as kubelet counts it) and PSI memory pressure, every 50 ms, every 5 ms
+once half the limit is used and every millisecond within 10% of it, and steps down a ladder:
+
+| Left of the limit | What happens |
+|---|---|
+| 20%, or 10% pressure | workers give back the memory they keep for reuse |
+| 10% | servers pause connections that hold part of a request |
+| 5% | servers refuse new connections and requests: `503` with `Retry-After: 1`, `REFUSED_STREAM`, `H3_REQUEST_REJECTED` ([GIONG-E0082](errors/E0082.md)) |
+| 2%, and rising | the paused connection holding the most request bytes is closed, at most every 100 ms ([GIONG-E0083](errors/E0083.md)) |
+
+The thresholds keep twice the largest recent burst of growth in reserve, and a stage steps
+back down one at a time after 100 ms, so refused clients do not all return at once. Each
+change of stage is one JSON line on stderr; `Handle::memory()` and giong-mcp's `overview`
+show the limit, the use, the pressure and the stage.
+
+```rust,no_run
+let rt = giong::Builder::new()
+    .shutdown_on_signals(true)
+    .memory_limit(0) // the cgroup's limit: `docker run --memory`, `resources.limits.memory`
+    .build()?;
+# Ok::<(), std::io::Error>(())
+```
+
+`memory_limit(0)` without a cgroup limit fails at `build()` with
+[GIONG-E0084](errors/E0084.md); pass a number of bytes there instead, which also counts the
+process's resident memory.
+
+What it does and does not do, measured with attacks on giong-http in 64, 128 and 256 MiB
+containers ([bench/results/memory-limit](../bench/results/memory-limit/README.md)):
+
+- Allocation attacks: 42 of 54 runs survived with the limit, 23 of 54 without; ramps and
+  mixed loads 36 of 36 against 23 of 36. After the attack, 39 of the 42 surviving runs served
+  at least half their normal rate again within a second.
+- Bursts that take 1.5 times the limit at the same instant still killed 12 of 18 runs: the
+  memory is taken faster than a reading every millisecond can see. Bound what one request
+  may allocate.
+- While an allocation attack lasts, well-behaved clients get about 1% of their rate.
+- Floods of slow uploads, slow heads, HTTP/2 frames and connections survived 24 of 24 runs
+  with or without it (the budgets above hold them); in one case, 15,000 idle io_uring
+  connections at 64 MiB, the limit kept 0.27 of the normal rate against 0.65 without.
+
 ## Docker
 
 Docker's default seccomp profile does not allow the io_uring system calls, so in a

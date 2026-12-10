@@ -30,31 +30,36 @@ CRATES = {
         items=["`Builder::new().workers(n)`, one worker per core",
                "`TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`",
                "`fs::File` with `read_at` and `write_at`, `fs::read`, `read_dir`, `rename`",
-               "`net::lookup_host` without blocking; `sync::mpsc`, `bounded`, `oneshot`",
-               "`spawn_on`, `spawn_balanced` and `bind_balanced` to spread new work"],
+               "`net::lookup_host` without blocking; `sync`: channels, `Mutex`, `RwLock`, `Semaphore`, `Notify`",
+               "`spawn_on`, `spawn_balanced` and `bind_balanced` to spread new work",
+               "`metrics::Registry` for Prometheus; opt-in `hang_guard` and `memory_limit`"],
         fact="3 dependencies: `io-uring`, `libc`, `socket2`"),
     "giong-http": dict(
         layer="protocols", tests=215,
-        short="A strict HTTP/1.1 and HTTP/2 server, HTTPS behind a feature, and a pooled client.",
-        lede="A small, strict HTTP/1.1 and HTTP/2 server with one async handler, and a client that speaks both.",
+        short="A strict HTTP/1.1, HTTP/2 and HTTP/3 server and client, HTTPS and WebSocket behind features.",
+        lede="A small, strict HTTP/1.1, HTTP/2 and HTTP/3 server with one async handler, and a client that speaks all three.",
         items=["HTTP/2 through ALPN or with prior knowledge, for the same handlers",
                "Keep-alive, pipelining, bodies by `Content-Length` or chunked, streamed both ways",
                "Limits and timeouts everywhere; HTTP/2 rapid reset and floods answered with a GOAWAY, "
                "and what a connection holds bounded by a budget",
                "Answers `400` to any request a proxy in front could read differently",
-               "`Server::serve`, `serve_unix`, `serve_tls`; a pooled HTTPS `Client` with proxies "
-               "and gzip behind `client`"],
+               "`Server::serve`, `serve_unix`, `serve_tls`, `serve_h3`; a pooled HTTPS `Client` with proxies "
+               "and gzip behind `client`",
+               "WebSocket behind `websocket` (every Autobahn case passes); opt-in overload control with "
+               "`max_queue_delay`"],
         fact="`h2spec`: all 147 cases pass"),
     "giong-tls": dict(
         layer="protocols", tests=76,
-        short="TLS 1.2 and 1.3 for servers and clients on rustls. No OpenSSL.",
-        lede="TLS 1.2 and 1.3 for servers and clients on rustls with `ring`. No OpenSSL.",
+        short="TLS 1.2 and 1.3 on rustls' handshake, its own record layer, post-quantum key exchange by default. No OpenSSL.",
+        lede="TLS 1.2 and 1.3 for servers and clients on rustls' handshake, with its own TLS 1.3 record "
+             "layer and its own ML-KEM, ML-DSA, X25519 and P-384. No OpenSSL.",
         items=["`TlsAcceptor::with_certificates(&certs)`; `TlsConnector` with the system's or built-in roots",
                "`recv()` is cancel safe",
                "A cancelled write poisons the sending side instead of corrupting the record stream",
                "ALPN, client certificates and a handshake timeout",
-               "Kernel TLS after the handshake (`Ktls::Auto`), and files sent with `sendfile`"],
-        fact="TLS costs 2% on `/json` (main, after 0.8.0)"),
+               "Kernel TLS after the handshake (`Ktls::Auto`), and files sent with `sendfile`",
+               "X25519MLKEM768 offered first, then SecP384r1MLKEM1024; `GIONG_TLS_KX=classical` turns them off"],
+        fact="ML-KEM-768 in 22.8 µs against aws-lc-rs' 35.8"),
     "giong-proto": dict(
         layer="protocols", tests=9,
         short="Protocol Buffers decoded as views over the receive buffer: no copy, no allocation per field.",
@@ -75,7 +80,7 @@ CRATES = {
                "0-RTT for servers that opt in; Retry under load; stateless resets",
                "GSO, GRO and ECN on Linux through giong's UDP offloads",
                "Coded errors `GIONG-E3601` to `GIONG-E3605`"],
-        fact="h3spec: 85 of 86 cases pass, 0 fail (one needs 0-RTT, off in the example)"),
+        fact="its own engine (opt-in) passes h3spec 86 of 86"),
     "giong-grpc": dict(
         layer="protocols", tests=65,
         short="gRPC servers and clients on giong-http's HTTP/2, messages read as giong-proto views.",
@@ -103,8 +108,9 @@ CRATES = {
                "A `Pool` per worker: shared, pipelined statements; `get()` for a transaction",
                "Every statement prepared once per connection and cached",
                "TLS verified by default for remote hosts; SCRAM-SHA-256; `require_auth`",
-               "A connection taken with `get()` comes back to the pool with its session reset"],
-        fact="3.3× deadpool's statements per core (main, after 0.8.0)"),
+               "Arrays as `&[T]` and `Vec<T>`; several hosts with failover and `target_session_attrs`",
+               "Behind features: rows streamed (`stream`), `LISTEN`/`NOTIFY` (`listen`), `COPY` (`copy`)"],
+        fact="3.3× deadpool's statements per core"),
     "giong-mysql": dict(
         layer="clients", tests=120,
         short="MySQL and MariaDB client and pool, built the same way as giong-postgres.",
@@ -113,8 +119,8 @@ CRATES = {
                "A `Pool` per worker: shared, pipelined statements; `get()` for a transaction",
                "Prepared statements on the binary protocol, cached per connection",
                "TLS; `caching_sha2_password` and `mysql_native_password`",
-               "A connection taken with `get()` comes back to the pool with its session reset"],
-        fact="5.1× SQLx's statements per core (main, after 0.8.0)"),
+               "`query_sets` for every result set of a stored procedure; rows streamed behind `stream`"],
+        fact="5.1× SQLx's statements per core"),
     "giong-redis": dict(
         layer="clients", tests=86,
         short="Redis client on RESP3: pipelining across tasks, Pub/Sub, a pool.",
@@ -122,8 +128,9 @@ CRATES = {
         items=["Typed commands, `query` for any other, `Pipeline` for a batch",
                "Transactions with `watch`; Pub/Sub",
                "A `Pool` per worker; `take()` for a connection of your own",
+               "Redis Cluster (`cluster`) and Sentinel (`sentinel`), behind features",
                "TLS; Redis 6 or newer (RESP3)"],
-        fact="1.3× redis-rs's `GET`s at half the CPU (main, after 0.8.0)"),
+        fact="1.3× redis-rs's `GET`s at half the CPU"),
     "giong-web": dict(
         layer="framework", tests=110,
         short="Router, middleware and JSON on giong-http; errors as coded problem+json.",
@@ -131,7 +138,8 @@ CRATES = {
              "error is a coded problem+json answer.",
         items=["`Router::new().get(\"/users/{id}\", user).nest(\"/api\", api).build(state)`",
                "`req.param::<u64>(\"id\")?`, `req.query::<T>()?`, `req.json::<T>()?`",
-               "`RequestId`, `Logger` (JSON lines), `Cors`, `Compression` (gzip), `Timeout`",
+               "`RequestId`, `Logger` (JSON lines), `Cors`, `Compression` (gzip), `Timeout`, `Metrics`, `RateLimit`",
+               "`Jwt` (feature `jwt`), OpenTelemetry traces with `Otlp` (feature `otlp`), `Req::multipart`",
                "404, 405 with `Allow`, `OPTIONS` and `HEAD` answered for you; `App::handle` tests "
                "without a socket"],
         fact="1.3× axum's `/json` on one core"),
@@ -141,8 +149,9 @@ CRATES = {
         lede="A read-only MCP server that lets an AI agent look inside a running service: which "
              "task blocks a worker, which line spawned the tasks that leak, how full the pools are.",
         items=["`let _mcp = giong_mcp::start_from_env(&handle);`, on when `GIONG_MCP` is set",
-               "Tools: `overview`, `workers`, `tasks`, `sources`, `profile`",
-               "A worker stuck in one poll is reported with the line that spawned the task",
+               "Tools: `overview`, `workers`, `tasks`, `sources`, `profile`, `slow_requests`",
+               "A worker stuck in one poll is reported with the line that spawned the task; the hang "
+               "guard's reports and the memory limit's stage in `overview`",
                "Loopback or a Unix socket only; `Host` and `Origin` checked; a token required on TCP"],
         fact="about 9 instructions per task poll"),
     "giong-cli": dict(
@@ -280,12 +289,13 @@ MCP = dict(
     warning=("worker 1 has been inside one poll of the task spawned at src/routes/report.rs:88:13 "
              "for 2.3 s: that task blocks the thread (a blocking call, a long computation or a "
              "loop without .await), and every other task on worker 1 waits"),
-    tools=[("overview", "Memory, threads, open descriptors against the limit, each worker's state, and warnings such as a blocked worker."),
+    tools=[("overview", "Memory, threads, open descriptors against the limit, each worker's state, the hangs the hang guard reported, the memory limit's stage, and warnings such as a blocked worker."),
            ("workers", "Each worker's counters, timers, I/O in flight, and the task a blocked worker is stuck in."),
            ("tasks", "Live tasks grouped by the line that spawned them. A count that keeps growing is a leak."),
            ("sources", "The PostgreSQL, MySQL and Redis pools: open, taken, waiting, connect errors, timeouts."),
-           ("profile", "Times every poll for a window and lists where the workers spent it.")],
-    foot=("Read-only apart from `profile` turning poll timing on for its window. Loopback or a Unix "
+           ("profile", "Times every poll for a window and lists where the workers spent it."),
+           ("slow_requests", "Per route, where the time of the slowest requests went, with a verdict and its evidence.")],
+    foot=("Read-only apart from `profile` and `slow_requests` turning timing on for their window. Loopback or a Unix "
           "socket only, a token required on TCP, and its own thread, so it answers even when every "
           "worker is stuck."),
 )
@@ -338,11 +348,12 @@ SCOREBOARD = dict(
     ],
     losses=[
         "Over **one shared PostgreSQL connection** giong-postgres is 7–9% behind tokio-postgres "
-        "(47.7k against 51.4k statements/s by key).",
-        "**Large uploads**: 4.4 GB/s against Tokio's 7.6 for 1 MB bodies, 3.0 against 3.5 for 64 KB.",
-        "**Short requests mixed with long computations** on two cores: p99 1.29 ms against "
-        "Tokio's 0.78, because Tokio moves waiting work to another core and giong does not.",
-        "**One core** in the benchmark lab: 157k requests/s against tuned Monoio's 177k.",
+        "(47.7k against 51.4k statements/s by key), unless the opt-in `Config::gather_answers` is on.",
+        "**Short requests mixed with long computations** on two cores: p99 2.37 ms against "
+        "Tokio's 1.29, because Tokio moves waiting work to another core and giong does not.",
+        "**One core** in the benchmark lab: 126.6k requests/s against tuned Monoio's 145.8k (0.87), "
+        "and 0.85 to 0.91 of Monoio on small answers of 1 to 16 KB.",
+        "**8,000 connections** at 20,000 requests/s: p99 1.57 ms against Tokio's 1.11.",
     ],
     foot=("One core per side on a 4-vCPU cloud VM unless the table says otherwise. Method, raw data "
           "and every other row in docs/BENCHMARKS.md."),
@@ -706,9 +717,10 @@ COMPARE = [
      "weighted queues with latency classes"),
     ("I/O", "TCP, UDP, Unix sockets, files", "TCP, UDP, Unix sockets, files",
      "TCP, UDP, Unix sockets, Direct I/O files"),
-    ("Ecosystem", "its own HTTP/1.1 and HTTP/2 server and client, web framework, TLS for both sides "
-                  "(kernel TLS too), DNS, "
-                  "PostgreSQL, MySQL and Redis clients; Tokio's I/O traits for crates such as h2",
+    ("Ecosystem", "its own HTTP/1.1, HTTP/2 and HTTP/3 server and client, WebSocket, gRPC, web framework, "
+                  "TLS for both sides (kernel TLS, post-quantum key exchange), DNS, JSON, gzip, "
+                  "PostgreSQL, MySQL and Redis clients, locks and channels, metrics; Tokio's I/O traits "
+                  "for crates such as h2",
      "TLS, HTTP, codecs, Tokio compatibility layer", "channels, semaphores, rate control"),
 ]
 
@@ -764,8 +776,11 @@ LIMITS = [
                          "pays off for large files, not for data in memory."),
     ("Running tasks stay put", "New work can go to the least busy worker (`spawn_balanced`, "
                                "`bind_balanced`), but a task never moves once it has started."),
-    ("Some gaps", "Names come from `/etc/hosts` and DNS, not mDNS or LDAP. Also missing: Unix "
-                  "datagram sockets, multicast, file locks."),
+    ("Some gaps", "Names come from `/etc/hosts` and DNS, not mDNS or LDAP. Also missing: "
+                  "multicast, file locks."),
+    ("Memory limit", "`Builder::memory_limit` (opt-in) reads the cgroup every millisecond near the limit: "
+                     "a burst that takes 1.5 times the limit at once still killed 12 of 18 runs, and "
+                     "during an allocation attack well-behaved clients get about 1% of their rate."),
 ]
 
 ELSEWHERE = [
@@ -1012,6 +1027,8 @@ def apply_version(v):
         + "; TCP, UDP, Unix sockets, files, timers, DNS, channels.")
     CRATES["giong"]["fact"] = ("3 dependencies at most on any system: `socket2`, plus `libc` and "
                                "`io-uring` on Linux, `libc` on macOS" + (", `windows-sys` on Windows" if win else ""))
+    if v >= (1, 6, 9):  # giong's own io_uring binding and sockets
+        CRATES["giong"]["fact"] = "1 dependency on any system: `libc` on Linux and macOS, `windows-sys` on Windows"
     REQS[:] = [
         ("linux", "**Production.** io_uring on 6.0 or newer, 6.1+ recommended; developed and tested on "
                   "6.18. Elsewhere giong runs on its epoll driver, tested down to 5.15. Every crate."),

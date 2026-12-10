@@ -29,8 +29,9 @@ API reference is on docs.rs (`https://docs.rs/<crate>`); the index for models is
    configuration into the closure.
 3. **Futures need not be `Send`.** A task stays on its worker. Per-worker state is
    `Rc<RefCell<T>>`, never borrowed across an `.await`; across workers use `Arc` of
-   immutable data, atomics, `giong::sync::{mpsc, oneshot}`, or Tokio's `sync` module
-   (`tokio = { version = "1", default-features = false, features = ["sync"] }`).
+   immutable data, atomics, or `giong::sync`: channels (`mpsc`, `oneshot`, `broadcast`,
+   `watch`) and `Mutex`, `RwLock`, `Semaphore`, `Notify`, which wait as tasks and serve
+   every worker. Tokio's `sync` module is not needed.
 4. **Never block a worker.** No `std::fs`, `std::net`, `std::thread::sleep` or long loops
    on it. Use `giong::fs`, `giong::net`, `giong::time`. Blocking calls go to
    `giong::spawn_blocking(f).await`, CPU-heavy work to `giong::spawn_compute(f).await`
@@ -67,7 +68,10 @@ Take the first that fits:
 | Job | Use | Not |
 |---|---|---|
 | HTTP/1.1, HTTP/2 server | `giong-http` (`Server::serve`, `serve_tls` with feature `tls`) | hyper, axum |
-| Routing, JSON, middleware | `giong-web` (`Router`, `RequestId`, `Logger`, `Cors`, `Compression`, `Timeout`) | axum, tower-http |
+| Routing, JSON, middleware | `giong-web` (`Router`, `RequestId`, `Logger`, `Cors`, `Compression`, `Timeout`, `RateLimit`, `Metrics`; `Jwt` with feature `jwt`, `Otlp` with feature `otlp`; `Req::multipart` for uploads) | axum, tower-http, jsonwebtoken, multer, opentelemetry-otlp |
+| WebSocket | `giong-http` feature `websocket` (`giong_web::websocket` with giong-web's) | tokio-tungstenite |
+| Metrics for Prometheus | `giong::metrics::Registry` and giong-web's `metrics::route` | prometheus, metrics |
+| Locks, semaphores, notifications | `giong::sync::{Mutex, RwLock, Semaphore, Notify, watch, broadcast}` | `tokio::sync` |
 | HTTP client | `giong-http`, feature `client` (`client::Client`, one per worker) | reqwest |
 | TLS | `giong-tls` (`TlsAcceptor`, `TlsConnector`) | tokio-rustls |
 | gRPC | `giong-grpc`, code from `giong-grpc-build` in `build.rs` (no `protoc`) | tonic |
@@ -80,10 +84,10 @@ Take the first that fits:
 | Files, timers, names | `giong::fs`, `giong::time`, `giong::net::lookup_host` | `tokio::fs`, `tokio::time` |
 | Looking inside a running service | `giong-mcp` | |
 
-Crates that need no runtime (serde, rustls, `futures::join!`/`select!`, Tokio's `sync`) work
-as they are. A crate generic over a Tokio or futures-io stream (tokio-tungstenite, h2,
-tokio-rustls, hyper's `conn`) runs through `giong_compat::Compat::new(stream)`, only for a
-protocol giong has no crate for. **A crate that needs the Tokio runtime (sqlx, reqwest,
+Crates that need no runtime (serde, rustls, `futures::join!`/`select!`) work as they are.
+A crate generic over a Tokio or futures-io stream (h2, tokio-rustls, hyper's `conn`) runs
+through `giong_compat::Compat::new(stream)`, only for a protocol giong has no crate for
+(WebSocket has one: giong-http's `websocket` feature). **A crate that needs the Tokio runtime (sqlx, reqwest,
 tonic's transport, most cloud SDKs) panics on a giong worker** with "there is no reactor
 running": replace it, or run it on a Tokio runtime in a thread of its own behind a channel.
 
@@ -96,7 +100,8 @@ running": replace it, or run it on a Tokio runtime in a thread of its own behind
 | `tokio::join!`, `select!` | `futures::join!`, `futures::select!` |
 | `spawn_blocking` | `giong::spawn_blocking` for blocking calls, `giong::spawn_compute` for CPU-heavy work |
 | `Arc<Mutex<T>>` in handlers | `Rc<RefCell<T>>` per worker, or a channel |
-| `tokio::time::interval` | a loop around `giong::time::sleep_until(next)` |
+| `tokio::time::interval` | `giong::time::interval(period)` (missed ticks skipped by default; `MissedTickBehavior::Burst` for Tokio's) |
+| `tokio::sync::{Mutex, Semaphore, Notify, watch, broadcast}` | `giong::sync::{..}`, the same shape; `watch` hands out `Arc<T>` snapshots |
 | `tokio::signal::ctrl_c()` | `Builder::shutdown_on_signals(true)` + `giong::shutdown_signal().await` |
 | `read(&mut buf)` / `write_all(&buf)` | `recv()` lends a buffer; `write_all(buf)` returns `(result, buf)` |
 

@@ -921,6 +921,99 @@ scenario the box serves about 490 requests per second in total either way. Not m
 more than two tenants, tenants sharing a database pool, and HTTP/1.1 uploads, whose bytes
 `giong-http` still counts per worker, not per tenant.
 
+## Overload
+
+More requests than one worker can serve, open loop: how many still get a `2xx` within
+100 ms of when they fell due? giong-http without and with `Server::max_queue_delay(20 ms)`,
+against axum without and with tower's `ConcurrencyLimit(128)` behind `LoadShed`. The handler
+computes without awaiting. Medians of 3 rounds of 15 s, one server core, 4-vCPU cloud VM,
+Linux 6.18 ([`bench/overload.sh`](../bench/overload.sh), raw data in
+[`bench/results/overload/`](../bench/results/overload/README.md)):
+
+| Offered | Server | Answered in time, req/s | Refused, req/s | p99 of the `2xx`s |
+|---|---|---:|---:|---:|
+| 6,800 (80%) | giong, io_uring, off | 6,796 | 0 | 38.4 ms |
+| | giong, io_uring, `max_queue_delay(20 ms)` | 6,600 | 200 | 17.4 ms |
+| | giong, epoll, off | 6,788 | 0 | 66.7 ms |
+| | giong, epoll, `max_queue_delay(20 ms)` | 6,278 | 521 | 24.6 ms |
+| | axum, off / with `LoadShed` | 6,780 / 6,713 | 0 / 0 | 59.4 / 115.6 ms |
+| 12,750 (150%) | giong, io_uring, off | 0 | 0 | 6,090 ms |
+| | giong, io_uring, `max_queue_delay(20 ms)` | **6,754** | 5,993 | 28.0 ms |
+| | giong, epoll, `max_queue_delay(20 ms)` | 6,191 | 6,547 | 33.9 ms |
+| | axum, off / with `LoadShed` | 0 / 1 | 0 / 0 | 7,667 / 7,801 ms |
+| 17,000 (200%) | giong, io_uring, `max_queue_delay(20 ms)` | **7,193** | 9,798 | 28.0 ms |
+| | giong, epoll, `max_queue_delay(20 ms)` | 5,652 | 10,356 | 47.1 ms |
+| | axum, off / with `LoadShed` | 0 / 0 | 0 / 0 | 10,234 / 10,167 ms |
+
+Over capacity, a server without control answers nobody in time: the queue grows for
+everyone. tower's `LoadShed` refuses nothing here, because the queue is in front of the
+service (the runtime and the sockets), where a concurrency limit cannot see it.
+`max_queue_delay` measures that queue. **Loss:** at 80% load it refuses some requests after
+the stalls this VM has (about 20 ms of lost CPU now and then): 2.9% on io_uring and 7.7% on
+epoll.
+
+## Short requests beside CPU-heavy ones
+
+One server core under two loads at once: 16 connections on `/json` (short) and 8 on a
+handler that computes for about 370 µs. `Builder::short_polls_first` off and on, and Tokio's
+current-thread runtime. Medians of 7 rounds on GitHub's 4-vCPU runners
+([`bench/results/short-first`](../bench/results/short-first/README.md)):
+
+| Machine | Server | Short: req/s | Short: p50 | Short: p99 | Heavy: req/s |
+|---|---|---:|---:|---:|---:|
+| x86-64 (Xeon 6975P) | giong, off | 2,699 | 6.11 ms | 6.41 ms | 2,582 |
+| | giong, `short_polls_first(true)` | **21,523** | **0.80 ms** | **1.03 ms** | 2,390 |
+| | Tokio | 4,083 | 4.04 ms | 4.72 ms | 2,152 |
+| arm64 (Neoverse V3) | giong, off | 5,230 | 2.70 ms | 5.44 ms | 2,962 |
+| | giong, `short_polls_first(true)` | **32,031** | **0.38 ms** | **0.77 ms** | 2,636 |
+| | Tokio | 5,870 | 2.70 ms | 3.32 ms | 2,995 |
+
+**Loss:** the heavy requests lose 7 to 11% of their rate. With short requests alone the
+option changes nothing measurable (246.5k against 250.2k req/s on x86-64, within the
+rounds' spread), and off it costs one store per spawn.
+
+## Staying under a memory limit
+
+Attacks on giong-http in a cgroup of 64, 128 and 256 MiB, without and with
+`Builder::memory_limit(0)`: does the process survive, and what do well-behaved clients get?
+4-vCPU cloud VM, 2 workers, Linux 6.18, cgroup v1 (kernel socket memory not counted)
+([`bench/memory-limit.sh`](../bench/memory-limit.sh), every run in
+[`bench/results/memory-limit/`](../bench/results/memory-limit/README.md)):
+
+| Attack | Runs surviving, off | Runs surviving, on |
+|---|---:|---:|
+| Allocations that ramp up | 13/18 | **18/18** |
+| Allocations in one burst of 1.5 times the limit | 0/18 | 6/18 |
+| Both, mixed with normal traffic | 10/18 | **18/18** |
+| Slow uploads, slow heads, HTTP/2 floods, connection floods | 24/24 | 24/24 |
+
+**Losses:** a burst that takes 1.5 times the limit at the same instant still kills 12 of 18
+runs with the limit on; during allocation attacks well-behaved clients get about 1% of
+their rate (refused with `GIONG-E0082` until memory comes back); and with 15,000 idle
+io_uring connections at 64 MiB the limit kept 0.27 of the normal rate against 0.65 without.
+
+## Web middleware and parsers
+
+What giong-web's opt-in middleware adds to a request, in instructions (callgrind,
+`scripts/instr.py`, the `bench/instr` web case: 9,822 instructions with a middleware that
+does nothing), and its parsers against the crates they replace:
+
+| | giong-web | Against | Result |
+|---|---|---|---|
+| `middleware::Metrics` | 10,249 instructions | | about 430 more per request |
+| `middleware::RateLimit` | 1,319 instructions and one allocation more per counted request | | |
+| `middleware::Otlp` (feature `otlp`) | 10,946 unsampled, 15,514 sampled | | |
+| `Req::multipart`, 100 MiB upload, parsing only | 4,059 MB/s | multer 3: 1,720 MB/s | **2.36×** ([results](../bench/results/web-multipart/README.md)) |
+| `middleware::Jwt`, HS256 / HS512 | 0.91 / 1.17 µs | jsonwebtoken 12 (aws-lc-rs): 1.30 / 1.95 µs | **1.43× / 1.67×** |
+| `middleware::Jwt`, ES384 (giong-tls's own P-384) | 141.4 µs | 175.9 µs | **1.24×** |
+| `middleware::Jwt`, EdDSA / ES256 / RS256 / PS256 (ring) | 38.6 / 54.5 / 21.0 / 21.5 µs | 39.8 / 53.8 / 20.0 / 19.6 µs | 1.03× / 0.99× / 0.95× / 0.91× |
+
+The JWT rows are one run of three ([results](../bench/results/web-jwt/README.md)); over the
+three, EdDSA, ES256 and RSA came out 0% to 17% slower than jsonwebtoken (ring against
+aws-lc-rs), HMAC 1.43 to 1.74 times as fast and ES384 1.24 to 1.35 times. The metrics, rate
+limit and trace middleware were not measured against the Tokio-ecosystem crates for the
+same jobs.
+
 ## Build time and size
 
 [`bench/build.sh`](../bench/build.sh): the same three-route JSON service with the same
@@ -960,7 +1053,7 @@ Reproduce with `bench/run.sh`, `bench/scale.sh`, `bench/workers.sh`, `bench/sysc
 `bench/tls.sh`, `bench/fs.sh`, `bench/core.sh`, `bench/postgres.sh`, `bench/mysql.sh`,
 `bench/redis.sh`, `bench/http-client.sh`, `bench/web.sh`, `bench/memory.sh`, `bench/vs-node.sh`, `bench/vs-stacks.sh`, `bench/compat.sh`,
 `bench/udp-echo.sh`, `bench/grpc.sh`, `bench/quic.sh`, `bench/db-path.sh`,
-`bench/tenants.sh` (as root, for its cgroup) and `bench/lab/lab.py`; two cores with
+`bench/tenants.sh` (as root, for its cgroup), `bench/overload.sh`, `bench/memory-limit.sh` (as root), `bench/sync.sh` and `bench/lab/lab.py`; two cores with
 `SERVER_CPU=2,3 LOAD_CPU=0,1 WRK_THREADS=2 CONNS=100 OUT=results/2core bench/run.sh 3`.
 Recorded output is in `bench/results/`. A change of a percent or two per request is below
 the noise of these runs; `bench/instructions.sh` counts the server's instructions per
