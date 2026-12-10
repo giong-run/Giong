@@ -14,7 +14,7 @@ use loom::future::block_on;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::thread;
 
-use super::{broadcast, watch, Mutex, Notify, RwLock, Semaphore};
+use super::{broadcast, mpsc, watch, Mutex, Notify, RwLock, Semaphore};
 
 fn poll_once<F: Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
     fut.poll(&mut Context::from_waker(Waker::noop()))
@@ -222,6 +222,76 @@ fn a_broadcast_sender_dropped_on_another_thread_closes_the_channel() {
         let t = thread::spawn(move || drop(tx));
         let got = block_on(rx.recv());
         assert_eq!(got, Err(broadcast::RecvError::Closed));
+        t.join().unwrap();
+    });
+}
+
+// ------------------------------------------------------------ mpsc channels
+//
+// A receiver that took every queued value stores its waker at once and
+// marks the channel armed; its next receive then waits without the lock
+// while the flag is set (`mpsc::Armed`). These check that a value sent, or
+// the last sender dropped, on another thread while the receiver is armed,
+// arming or reading the flag still wakes it.
+
+#[test]
+fn an_unbounded_value_sent_from_another_thread_wakes_an_armed_receiver() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::unbounded::<u8>();
+        tx.send(1).unwrap();
+        let t = thread::spawn(move || {
+            tx.send(2).unwrap();
+        });
+        block_on(async {
+            assert_eq!(rx.recv().await, Some(1));
+            assert_eq!(rx.recv().await, Some(2));
+            assert_eq!(rx.recv().await, None);
+        });
+        t.join().unwrap();
+    });
+}
+
+#[test]
+fn an_unbounded_sender_dropped_on_another_thread_ends_an_armed_wait() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::unbounded::<u8>();
+        tx.send(1).unwrap();
+        let t = thread::spawn(move || drop(tx));
+        block_on(async {
+            assert_eq!(rx.recv().await, Some(1));
+            assert_eq!(rx.recv().await, None);
+        });
+        t.join().unwrap();
+    });
+}
+
+#[test]
+fn a_bounded_value_sent_from_another_thread_wakes_an_armed_receiver() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::bounded::<u8>(1);
+        tx.try_send(1).unwrap();
+        let t = thread::spawn(move || {
+            block_on(tx.send(2)).unwrap();
+        });
+        block_on(async {
+            assert_eq!(rx.recv().await, Some(1));
+            assert_eq!(rx.recv().await, Some(2));
+            assert_eq!(rx.recv().await, None);
+        });
+        t.join().unwrap();
+    });
+}
+
+#[test]
+fn a_bounded_sender_dropped_on_another_thread_ends_an_armed_wait() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::bounded::<u8>(1);
+        tx.try_send(1).unwrap();
+        let t = thread::spawn(move || drop(tx));
+        block_on(async {
+            assert_eq!(rx.recv().await, Some(1));
+            assert_eq!(rx.recv().await, None);
+        });
         t.join().unwrap();
     });
 }

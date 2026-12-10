@@ -56,8 +56,11 @@ pub mod mpsc {
     use std::collections::VecDeque;
     use std::fmt;
     use std::future::poll_fn;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::Arc;
     use std::task::{Poll, Waker};
+
+    use super::shim::{AtomicUsize, Mutex, MutexGuard, Ordering};
+    pub(super) use armed::Armed;
 
     struct State<T> {
         queue: VecDeque<T>,
@@ -66,31 +69,143 @@ pub mod mpsc {
         rx_alive: bool,
     }
 
-    struct Shared<T>(Mutex<State<T>>);
+    struct Shared<T> {
+        state: Mutex<State<T>>,
+        /// Whether a receive may wait without the lock (see [`Armed`]).
+        armed: Armed,
+    }
 
     impl<T> Shared<T> {
         fn lock(&self) -> MutexGuard<'_, State<T>> {
-            self.0.lock().unwrap_or_else(|e| e.into_inner())
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
         }
     }
+
+    mod armed {
+        use std::mem::ManuallyDrop;
+        use std::task::Waker;
+
+        use super::{AtomicUsize, Ordering};
+
+        /// Lets a receiver that finds its channel empty wait without taking
+        /// the channel's lock, when the waker it stored last is still there.
+        ///
+        /// The flag is written only with the channel's lock held: set by the
+        /// receiver when it stores its waker in the channel and the queue is
+        /// empty (also right after it took every queued value), cleared by
+        /// every sender that takes that waker (a send, the last sender
+        /// gone). A receiver that reads it set without the lock therefore
+        /// knows that its waker is in the channel and that no sender has
+        /// taken it yet: the next value or the last sender's drop takes it
+        /// and wakes it, so it can wait at once. A receiver that reads it
+        /// clear takes the lock, as it always did. The read is one load
+        /// where the lock was a compare-and-swap and a swap.
+        ///
+        /// The receiver keeps a copy of the waker it stored, without a
+        /// reference count, only to tell with `will_wake` whether the task
+        /// polling it now is the one that waker wakes; the copy is never
+        /// woken, cloned or dropped. While the flag is set the channel
+        /// holds the waker itself, unchanged, so the copy names a live
+        /// waker whenever it is compared.
+        pub(crate) struct Armed(AtomicUsize);
+
+        impl Armed {
+            pub(crate) fn new() -> Self {
+                Self(AtomicUsize::new(0))
+            }
+
+            /// With the lock held, after storing the waker and seeing the
+            /// queue empty.
+            pub(crate) fn set(&self) {
+                self.0.store(1, Ordering::Relaxed);
+            }
+
+            /// With the lock held, when a sender takes the stored waker.
+            pub(crate) fn clear(&self) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+
+            /// Without the lock: whether the channel still holds the waker
+            /// `stored` copies and nothing has arrived since it was stored.
+            /// Every sender that clears the flag also wakes that waker,
+            /// and a receiver polled because of that wake-up reads it
+            /// after the clear (the wake-up orders the two), so the load
+            /// needs no ordering of its own.
+            pub(crate) fn still(&self, stored: &Copied, waker: &Waker) -> bool {
+                self.0.load(Ordering::Acquire) != 0
+                    && stored.0.as_ref().is_some_and(|w| w.will_wake(waker))
+            }
+        }
+
+        /// A copy of a stored waker, without its own reference count: for
+        /// `will_wake` only (see [`Armed`]).
+        pub(crate) struct Copied(Option<ManuallyDrop<Waker>>);
+
+        // SAFETY: the copy is only ever compared (two pointers), never
+        // woken, cloned or dropped, so sharing or moving it reaches nothing
+        // behind its pointers.
+        unsafe impl Send for Copied {}
+        // SAFETY: as above.
+        unsafe impl Sync for Copied {}
+
+        impl Copied {
+            pub(crate) fn none() -> Self {
+                Self(None)
+            }
+
+            /// Remembers `waker`, just stored in the channel.
+            pub(crate) fn note(&mut self, waker: &Waker) {
+                // SAFETY: a bitwise copy of the waker, never dropped
+                // (`ManuallyDrop`), woken or cloned: its reference count
+                // stays the stored waker's own.
+                self.0 = Some(ManuallyDrop::new(unsafe { std::ptr::read(waker) }));
+            }
+        }
+    }
+
+    /// Stores `cx`'s waker as the receiver's (cloned only when it changed),
+    /// remembers it in `stored`, and arms the channel: called with the lock
+    /// held and the queue empty.
+    #[inline]
+    pub(super) fn arm(
+        slot: &mut Option<Waker>,
+        armed: &Armed,
+        stored: &mut armed::Copied,
+        waker: &Waker,
+    ) {
+        match slot {
+            Some(w) if w.will_wake(waker) => {}
+            _ => *slot = Some(waker.clone()),
+        }
+        if let Some(w) = slot {
+            stored.note(w);
+        }
+        armed.set();
+    }
+
+    pub(super) use armed::Copied;
 
     /// Creates an unbounded channel: [`UnboundedSender::send`] never waits, and
     /// values queue up until the receiver takes them. Use [`bounded`] when
     /// the senders can outrun the receiver.
     pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
-        let shared = Arc::new(Shared(Mutex::new(State {
-            queue: VecDeque::new(),
-            rx_waker: None,
-            senders: 1,
-            rx_alive: true,
-        })));
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                queue: VecDeque::new(),
+                rx_waker: None,
+                senders: 1,
+                rx_alive: true,
+            }),
+            armed: Armed::new(),
+        });
         (
             UnboundedSender {
                 shared: shared.clone(),
             },
             UnboundedReceiver {
                 shared,
-                taken: Mutex::new(VecDeque::new()),
+                taken: std::sync::Mutex::new(VecDeque::new()),
+                stored: Copied::none(),
             },
         )
     }
@@ -109,7 +224,9 @@ pub mod mpsc {
         /// and senders on other threads rarely find the lock held. A
         /// `Mutex` only for its auto traits: it is reached through
         /// `&mut self` with `get_mut`, which never locks.
-        taken: Mutex<VecDeque<T>>,
+        taken: std::sync::Mutex<VecDeque<T>>,
+        /// The waker last stored in the channel (see [`Armed`]).
+        stored: Copied,
     }
 
     /// Returned by [`UnboundedSender::send`] and [`Sender::send`] when the receiver
@@ -161,6 +278,7 @@ pub mod mpsc {
                     return Err(SendError(value));
                 }
                 state.queue.push_back(value);
+                self.shared.armed.clear();
                 state.rx_waker.take()
             };
             // Woken outside the lock.
@@ -186,6 +304,7 @@ pub mod mpsc {
                 let mut state = self.shared.lock();
                 state.senders -= 1;
                 if state.senders == 0 {
+                    self.shared.armed.clear();
                     state.rx_waker.take()
                 } else {
                     None
@@ -215,18 +334,37 @@ pub mod mpsc {
             poll_fn(|cx| {
                 let taken = self.taken.get_mut().unwrap_or_else(|e| e.into_inner());
                 if taken.is_empty() {
+                    // Nothing came since this task last stored its waker:
+                    // wait, without the lock.
+                    if self.shared.armed.still(&self.stored, cx.waker()) {
+                        return Poll::Pending;
+                    }
                     let mut state = self.shared.lock();
                     if state.queue.is_empty() {
                         if state.senders == 0 {
                             return Poll::Ready(None);
                         }
-                        match &state.rx_waker {
-                            Some(w) if w.will_wake(cx.waker()) => {}
-                            _ => state.rx_waker = Some(cx.waker().clone()),
-                        }
+                        arm(
+                            &mut state.rx_waker,
+                            &self.shared.armed,
+                            &mut self.stored,
+                            cx.waker(),
+                        );
                         return Poll::Pending;
                     }
                     std::mem::swap(&mut state.queue, taken);
+                    // The queue is empty now: store the waker already, so
+                    // that the receive after the last of these values can
+                    // wait without the lock. A value sent meanwhile wakes
+                    // the task once, while it still has values to take.
+                    if state.senders > 0 {
+                        arm(
+                            &mut state.rx_waker,
+                            &self.shared.armed,
+                            &mut self.stored,
+                            cx.waker(),
+                        );
+                    }
                 }
                 // A value that is ready at once counts against the task's
                 // budget: a receiver that other threads keep fed must still
