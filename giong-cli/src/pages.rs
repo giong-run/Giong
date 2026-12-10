@@ -5131,7 +5131,8 @@ The service's giong-mcp answered, but has no tool the command needs. The `routes
 
 ## How to fix it
 
-- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.5", features = ["web"] }`, with giong-web 1.5 or newer, and rebuild.
+- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.6", features = ["web"] }` (the release your other giong crates are on; the tool came in 1.5), with giong-web of the same release, and rebuild.
+- `giong routes` and `giong openapi` list giong-web's routes: a gRPC service (the `grpc` template) has none, and its methods are listed by gRPC reflection instead.
 - Use a giong-mcp of the same version as the `giong` command (`giong --version`).
 
 [All error codes](README.md)
