@@ -5049,7 +5049,7 @@ Raised by the `giong` command (giong-cli): `giong dashboard`. In JSON output: `"
 
 ## What happened
 
-`giong dashboard` serves its page on `127.0.0.1:7700` (or `--port`), and something else already listens there: most often another dashboard, opened by `giong dashboard` or `giong dev --ui` in another terminal. (`giong dev --ui` itself tries the nine ports after 7700 before giving up, and prints the one it took.)
+`giong dashboard` serves its page on `127.0.0.1:7700` or the first free port of the nine after it (or on `--port` exactly), and something else already listens there: most often other dashboards, opened by `giong dashboard` or `giong dev --ui` in other terminals. (`giong dev --ui` also tries the nine ports after 7700 before giving up, and prints the one it took.)
 
 ## How to fix it
 
