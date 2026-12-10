@@ -352,6 +352,8 @@
 #   epoll idle-https allocations -0.6
 #   epoll idle-h2-tls heap_bytes -16.2
 #   epoll idle-h2-tls allocations -1.0
+# idle-https heap and allocation rows: the CI instr run of this change (one allocation and
+# 8 B fewer per idle HTTPS connection; the local VM measured -0.6 allocations).
 # The wake path without atomic read-modify-writes on its own thread
 # (changelog.d/perf-wake-path-atomics.md, bench/results/wake-path/): a wake-up
 # on the worker's thread sets a worker-only flag with a plain store, the
@@ -422,9 +424,9 @@ io_uring,idle-http1,allocations,2.030,1
 io_uring,idle-h2,heap_bytes,2286.2,1
 io_uring,idle-h2,rss_bytes,2662.4,10
 io_uring,idle-h2,allocations,22.040,1
-io_uring,idle-https,heap_bytes,919.5,1
+io_uring,idle-https,heap_bytes,911.4,1
 io_uring,idle-https,rss_bytes,3882.9,10
-io_uring,idle-https,allocations,124.980,1
+io_uring,idle-https,allocations,123.500,1
 io_uring,idle-h2-tls,heap_bytes,3250.1,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,142.500,1
@@ -470,9 +472,9 @@ epoll,idle-http1,allocations,2.030,1
 epoll,idle-h2,heap_bytes,2246.3,1
 epoll,idle-h2,rss_bytes,2605.1,10
 epoll,idle-h2,allocations,21.030,1
-epoll,idle-https,heap_bytes,976.1,1
+epoll,idle-https,heap_bytes,968.1,1
 epoll,idle-https,rss_bytes,3708.9,10
-epoll,idle-https,allocations,123.930,1
+epoll,idle-https,allocations,122.400,1
 epoll,idle-h2-tls,heap_bytes,3210.8,1
 epoll,idle-h2-tls,rss_bytes,4401.6,10
 epoll,idle-h2-tls,allocations,141.600,1
