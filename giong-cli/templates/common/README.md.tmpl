@@ -38,10 +38,28 @@ giong dev stop           # when you are done
 One `giong dev` per project, started once: edit the code and it swaps in the new build
 {{#if worker}}
 by itself.
-{{#else}}
+{{/if}}
+{{#if web}}
 without refusing a connection. Try the service on the address it prints. A change that
 does not compile or start stops it, so nothing old answers: `giong dev status` says why.
 {{/if}}
+{{#if grpc}}
+without refusing a connection. A change that does not compile or start stops it, so
+nothing old answers: `giong dev status` says why.
+{{/if}}
+{{/if}}
+{{#if grpc}}
+
+curl cannot call gRPC. [grpcurl](https://github.com/fullstorydev/grpcurl) can, with
+nothing but the port, as the service has reflection on:
+
+```sh
+grpcurl -plaintext 127.0.0.1:{{default_port}} list
+grpcurl -plaintext -d '{"name": "Ada"}' 127.0.0.1:{{default_port}} {{crate}}.v1.Greeter/SayHello
+```
+
+From Rust, call it with the client `build.rs` generates (`GreeterClient`), as
+`tests/grpc.rs` does.
 {{/if}}
 
 {{#if dev_background}}

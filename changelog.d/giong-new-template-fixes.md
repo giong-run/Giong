@@ -13,3 +13,8 @@
   Dockerfile's container apply them too; a file with no statement yet waits. Without the
   `sqlite3` shell, `giong db migrate` and `giong db status` now say that such a project's
   service applies the migrations itself.
+- **giong-cli**: the docs of a gRPC project no longer say to try it with curl, which cannot
+  call gRPC: its README shows the `grpcurl` lines (the service has reflection on) and the
+  generated client, and the `AGENTS.md` that `giong ai init` writes tells an agent to call
+  it with `grpcurl`; for a project that serves nothing, such as a worker, it points at
+  `giong dev logs` instead.

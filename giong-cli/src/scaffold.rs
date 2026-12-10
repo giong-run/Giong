@@ -664,7 +664,12 @@ mod tests {
                 assert_eq!(text.contains("giong dev                "), !background);
                 assert_eq!(
                     text.contains("Try the service on the address it prints"),
-                    background && template != Template::Worker
+                    background && template == Template::Web
+                );
+                // curl cannot call gRPC: the README shows what can.
+                assert_eq!(
+                    text.contains("grpcurl -plaintext"),
+                    template == Template::Grpc
                 );
             }
         }
