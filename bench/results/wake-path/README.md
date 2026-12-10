@@ -97,3 +97,12 @@ changes on ef4b8f7, on the same kind of VM while it was quiet (`taskset -c 2`, n
 operation, minimum of 7 rounds): pingpong 229 to 163, channel 237 to 177, yield 46 to 27,
 spawn 115 to 83, rr-busy 3302 to 2603; mpsc-stream and bounded4 flat within noise. To be
 re-run on the bench machine (`bench/core.sh`, before and after).
+
+## Wall clock on a quiet VM (ef4b8f7 base vs the wake-path commits on ef4b8f7)
+
+`wall-ef4b8f7-quiet-vm.txt`: `bench-instr run <case>` pinned to core 2, 5 interleaved rounds
+(lines: case, build, ns per op), load average below 0.2. Medians: pingpong 230 -> 164
+(-28.7%), channel 239 -> 178 (-25.5%), yield 48 -> 28 (-41.7%), spawn 115 -> 85 (-26.1%),
+rr-busy 3302 -> 2628 (-20.4%), mpsc-stream 33 -> 32, bounded4 58 -> 58, tcp-echo 5205 -> 5166
+(-0.7%), http1 6071 -> 5851 (-3.6%). Measured before the port onto the task-block layout;
+the RMW counts above are the same on both bases.
