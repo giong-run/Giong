@@ -14,6 +14,8 @@ mod devsock;
 mod dotenv;
 mod hist;
 mod host;
+#[cfg(target_os = "linux")]
+mod inotify;
 mod lint;
 mod lockfile;
 mod manifest;

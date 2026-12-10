@@ -58,7 +58,7 @@ use crate::project::Project;
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::state;
 use crate::store;
-use crate::watch::{self, Change, Snapshot};
+use crate::watch::{self, Change, Snapshot, Watcher, POLL};
 
 pub const COMMAND: Command = Command {
     name: "dev",
@@ -164,11 +164,6 @@ pub const COMMAND: Command = Command {
     run,
 };
 
-/// How often the files are looked at.
-const POLL: Duration = Duration::from_millis(250);
-/// How long the files must stay unchanged before a build starts (an editor
-/// saving several files, a formatter running after a save).
-const SETTLE: Duration = Duration::from_millis(120);
 /// How long a new build must stay up after it binds before it replaces the
 /// running one.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
@@ -548,8 +543,11 @@ impl Dev {
     fn serve(&mut self) -> Result<Report, Failure> {
         devctl::register(&self.project.root);
         let roots = vec![self.project.root.clone()];
-        let mut seen = Snapshot::take(&roots);
-        if seen.truncated {
+        let mut watcher = Watcher::new(roots.clone());
+        for note in watcher.take_notes() {
+            self.say("note", note, json!({}));
+        }
+        if watcher.seen().truncated {
             self.report.push(watch_limit());
             self.say(
                 "warning",
@@ -571,13 +569,13 @@ impl Dev {
         // The first build may have written Cargo.lock: not a change to build
         // again for (a save during the build still is).
         let after = Snapshot::take(&roots);
-        let changed = after.changed_since(&seen);
+        let changed = after.changed_since(watcher.seen());
         if !changed.is_empty()
             && changed
                 .iter()
                 .all(|p| p.file_name().is_some_and(|n| n == "Cargo.lock"))
         {
-            seen = after;
+            watcher.set_seen(after);
         }
         self.say(
             "watching",
@@ -585,38 +583,23 @@ impl Dev {
                 "watching {} for changes (Ctrl-C stops)",
                 self.project.root.display()
             ),
-            json!({}),
+            json!({"watch": watcher.mode()}),
         );
         loop {
-            std::thread::sleep(POLL);
+            let changes = watcher.next(POLL);
+            for note in watcher.take_notes() {
+                self.say("note", note, json!({}));
+            }
             if self.stop_asked() {
                 return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
             }
             self.reap();
             self.check_current();
-            let now = Snapshot::take(&roots);
-            let mut changed = now.changed_since(&seen);
-            if changed.is_empty() {
+            let Some(changes) = changes else {
                 continue;
-            }
-            let changed_at = Instant::now();
-            // Wait for the editor (or a formatter) to finish writing.
-            let mut settled = now;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                std::thread::sleep(SETTLE);
-                let again = Snapshot::take(&roots);
-                let more = again.changed_since(&settled);
-                if more.is_empty() || Instant::now() > deadline {
-                    settled = again;
-                    break;
-                }
-                changed.extend(more);
-                settled = again;
-            }
-            changed.sort();
-            changed.dedup();
-            seen = settled;
+            };
+            let changed_at = changes.seen_at;
+            let changed = changes.files;
             let shown: Vec<String> = changed
                 .iter()
                 .take(3)
