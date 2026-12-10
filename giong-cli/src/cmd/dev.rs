@@ -242,6 +242,12 @@ struct Service {
     /// When it started ([`started`]): with the pid, names this process in
     /// `dev.json` even after the pid is reused.
     started: Option<String>,
+    /// The file it was started from (on Windows a copy of cargo's).
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux reads /proc/<pid>/exe
+    program: PathBuf,
+    /// What its binary holds, once it serves: a build that comes out the
+    /// same leaves it serving ([`Dev::same_build_serves`]).
+    fingerprint: Option<Fingerprint>,
 }
 
 /// Why nothing serves: the last change did not build or start, or the
@@ -595,7 +601,7 @@ impl Dev {
             self.start_dashboard(port);
         }
         let changed_at = Instant::now();
-        self.rebuild(changed_at);
+        self.rebuild(changed_at, &[]);
         if self.once {
             return self.wait_once();
         }
@@ -662,7 +668,7 @@ impl Dev {
                 // failed), a change to .env builds: the binary before the
                 // failure is old code.
                 Some(Change::Env) if self.exe.is_some() => self.restart(changed_at),
-                Some(Change::Env | Change::Code) => self.rebuild(changed_at),
+                Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed),
                 None => {}
             }
         }
@@ -679,11 +685,43 @@ impl Dev {
         true
     }
 
-    /// Builds, and restarts if the build worked.
-    fn rebuild(&mut self, changed_at: Instant) {
-        if self.build_once(changed_at) {
-            self.restart(changed_at);
+    /// Builds, and restarts if the build worked, unless the build is the
+    /// one that serves and nothing else `changed` that it may read.
+    fn rebuild(&mut self, changed_at: Instant, changed: &[PathBuf]) {
+        if !self.build_once(changed_at) {
+            return;
         }
+        if let Some(pid) = self.same_build_serves(changed) {
+            self.say(
+                "note",
+                format!(
+                    "the new build is the same as the one that serves (pid {pid}), and nothing \
+                     else changed that a service reads: it keeps serving"
+                ),
+                json!({"pid": pid}),
+            );
+            return;
+        }
+        self.restart(changed_at);
+    }
+
+    /// The pid of the build that serves, when `changed` holds only files a
+    /// service cannot read while it runs ([`watch::build_only`]) and the
+    /// binary cargo just made has the same bytes as the one it runs: a
+    /// restart would start the same program with the same environment. In
+    /// any doubt (no fingerprint, a file it cannot read) it restarts.
+    fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
+        let current = self.current.as_ref()?;
+        let serving = current.fingerprint?;
+        if changed.is_empty()
+            || !changed
+                .iter()
+                .all(|p| watch::build_only(&self.project.root, p))
+        {
+            return None;
+        }
+        let built = fingerprint(self.exe.as_deref()?)?;
+        (built == serving).then_some(current.pid)
     }
 
     /// `--once`: the service runs until it exits.
@@ -907,6 +945,11 @@ impl Dev {
                     ),
                     json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs, "restarts": self.restarts}),
                 );
+                // After "ready", so clients do not wait for it; before any
+                // next build, which runs on this thread.
+                if let Some(s) = self.current.as_mut() {
+                    s.fingerprint = fingerprint(&running_binary(s));
+                }
                 self.start_store_pass();
             }
             Err(finding) => {
@@ -1092,6 +1135,8 @@ impl Dev {
             #[cfg(unix)]
             stopped_accepting: false,
             started: None,
+            program: program.clone(),
+            fingerprint: None,
         };
         service.started = started(u64::from(service.pid));
         self.tee(&mut service);
@@ -1724,6 +1769,68 @@ fn runnable(exe: &Path, n: u64) -> Result<PathBuf, Finding> {
         let _ = n;
         Ok(exe.to_path_buf())
     }
+}
+
+/// The file a started build runs. On Linux the kernel's link to the very
+/// file the process was started from, which stays that file even after
+/// cargo writes a new one in its place; elsewhere the file it was started
+/// from (on Windows a copy no build writes to).
+fn running_binary(service: &Service) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from(format!("/proc/{}/exe", service.pid))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        service.program.clone()
+    }
+}
+
+/// What a file holds, in brief: its length and two 64-bit hashes of its
+/// bytes. Not for an adversary, only to tell whether cargo wrote the same
+/// binary again (a debug build is tens of MB: this reads it at memory
+/// speed, where SHA-256 would take a tenth of a second).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    len: u64,
+    a: u64,
+    b: u64,
+}
+
+fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 1 << 20];
+    let (mut a, mut b, mut len) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64, 0u64);
+    loop {
+        // Fill the buffer, so that words never straddle two reads.
+        let mut filled = 0;
+        while filled < buf.len() {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        let data = &buf[..filled];
+        let mut words = data.chunks_exact(8);
+        for w in &mut words {
+            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+            b = (b ^ w.rotate_left(32))
+                .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+                .rotate_left(31);
+        }
+        for (i, byte) in words.remainder().iter().enumerate() {
+            a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        }
+        len += filled as u64;
+        if filled < buf.len() {
+            break;
+        }
+    }
+    Some(Fingerprint { len, a, b })
 }
 
 /// Removes the copies [`runnable`] made of `exe` (Windows): one whose
@@ -2587,6 +2694,39 @@ mod tests {
         assert!(!is_copy_of("app", "app-12a4-1.exe"));
         assert!(!is_copy_of("app", "app.exe"));
         assert!(is_copy_of("app-worker", "app-worker-9-3.exe"));
+    }
+
+    #[test]
+    fn a_fingerprint_tells_a_binary_written_again_from_a_changed_one() {
+        let dir = std::env::temp_dir().join(format!("giong-dev-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Past one read of the buffer, and not a whole number of words.
+        let bytes: Vec<u8> = (0..(1 << 20) + 13).map(|i| (i * 7 % 251) as u8).collect();
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        fs::write(&one, &bytes).unwrap();
+        fs::write(&two, &bytes).unwrap();
+        let fp = fingerprint(&one).unwrap();
+        assert_eq!(fp.len, bytes.len() as u64);
+        assert_eq!(Some(fp), fingerprint(&two));
+        for at in [0, 9, 1 << 20, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            fs::write(&two, &changed).unwrap();
+            assert_ne!(Some(fp), fingerprint(&two), "byte {at}");
+        }
+        // Two words swapped, and one byte more.
+        let mut swapped = bytes.clone();
+        swapped.swap(0, 8);
+        swapped.swap(1, 9);
+        fs::write(&two, &swapped).unwrap();
+        assert_ne!(Some(fp), fingerprint(&two));
+        let mut longer = bytes.clone();
+        longer.push(0);
+        fs::write(&two, &longer).unwrap();
+        assert_ne!(Some(fp), fingerprint(&two));
+        assert_eq!(fingerprint(&dir.join("missing")), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

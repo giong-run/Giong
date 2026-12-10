@@ -690,6 +690,55 @@ pub fn classify(changed: &[PathBuf]) -> Option<Change> {
     Some(if env_only { Change::Env } else { Change::Code })
 }
 
+/// Whether a changed file at `path`, under `root`, can matter to a running
+/// service only through its build: the code (`*.rs`), cargo's and the
+/// tools' settings, documentation (`*.md`), and the tests, benchmarks,
+/// examples and CI files no service reads. When such a change builds a
+/// binary identical to the one that serves, `giong dev` keeps it serving.
+/// Anything else (`.env`, a template, a static file, a migration read at
+/// start-up) may be read by the service while it starts: it restarts.
+pub fn build_only(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = rel.components();
+    let first = parts.next().and_then(|c| c.as_os_str().to_str());
+    let nested = parts.next().is_some();
+    if nested
+        && first.is_some_and(|d| {
+            matches!(
+                d,
+                "tests" | "benches" | "examples" | ".github" | ".cargo" | ".claude" | ".cursor"
+            )
+        })
+    {
+        return true;
+    }
+    let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".rs") || name.ends_with(".md") {
+        return true;
+    }
+    matches!(
+        name,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+            | "rustfmt.toml"
+            | ".rustfmt.toml"
+            | "clippy.toml"
+            | ".clippy.toml"
+            | "deny.toml"
+            | ".dockerignore"
+            | ".gitignore"
+            | ".env.example"
+            | ".mcp.json"
+    ) || name.starts_with("Dockerfile")
+        || name.starts_with("LICENSE")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,6 +939,43 @@ mod tests {
             assert_eq!(next_change(&mut w).files, [d.join("src/a.rs")]);
             fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    #[test]
+    fn only_files_no_service_reads_are_build_only() {
+        let root = Path::new("/p");
+        for rel in [
+            "README.md",
+            "docs/notes.md",
+            "src/main.rs",
+            "src/api/users.rs",
+            "build.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "tests/service.rs",
+            "tests/recorded/users.json",
+            "benches/b.rs",
+            ".github/workflows/ci.yml",
+            "Dockerfile",
+            ".gitignore",
+            ".env.example",
+            "LICENSE-MIT",
+        ] {
+            assert!(build_only(root, &root.join(rel)), "{rel}");
+        }
+        for rel in [
+            ".env",
+            "static/index.html",
+            "migrations/0002_add_age.sql",
+            "config.toml",
+            "templates/page.html",
+            "proto/service.proto",
+            "tests",
+        ] {
+            assert!(!build_only(root, &root.join(rel)), "{rel}");
+        }
+        // Outside the project: nothing is assumed.
+        assert!(!build_only(root, Path::new("/elsewhere/README.md")));
     }
 
     #[test]

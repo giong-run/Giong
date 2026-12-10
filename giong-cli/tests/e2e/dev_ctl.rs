@@ -496,6 +496,74 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
     );
 }
 
+/// How many events of this kind the background runner has written.
+fn events(dir: &TempDir, event: &str) -> usize {
+    std::fs::read_to_string(dir.join(".giong/runner.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == event)
+        .count()
+}
+
+/// Waits until the runner has built `n` times and the build serves again.
+fn wait_built(dir: &TempDir, port: u16, n: usize) -> giong_json::Value {
+    wait_for(
+        &format!("build number {n}"),
+        Duration::from_secs(240),
+        || events(dir, "built") >= n,
+    );
+    let mut last = giong_json::Value::Null;
+    wait_for("the build to serve", Duration::from_secs(60), || {
+        last = status(dir, port);
+        last["data"]["state"] == "serving"
+    });
+    last
+}
+
+/// A change that cannot change what runs (a README, a test) still builds,
+/// cargo decides that, but when the binary comes out the same, the build
+/// that serves keeps serving: no restart, no state lost. A file the service
+/// may read at run time restarts it even then.
+#[test]
+fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
+    if !has_command("dev")
+        || !toolchain("a_change_that_leaves_the_binary_as_it_is_does_not_restart")
+    {
+        return;
+    }
+    let dir = project("devctl-same");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let v = status(&dir, port);
+    let first = v["data"]["service_pid"].as_u64().expect("a service pid");
+
+    dir.write("README.md", "# devctl\n\nNotes.\n");
+    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
+    wait_built(&dir, port, 2);
+    // A restart would follow the build at once.
+    std::thread::sleep(Duration::from_millis(1500));
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+    assert_eq!(v["data"]["restarts"], 0, "{v:#}");
+    assert!(answers(port));
+
+    // A file outside the code that the service could read when it starts.
+    dir.write("static/page.html", "<p>hello</p>\n");
+    wait_built(&dir, port, 3);
+    wait_for("the restart", Duration::from_secs(60), || {
+        status(&dir, port)["data"]["restarts"] == 1
+    });
+    let v = status(&dir, port);
+    assert_ne!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+    assert!(answers(port));
+}
+
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
 /// behind. Its pid can belong to any other process of this user later; giong
 /// must not report it as giong dev, refuse to start because of it, or signal
