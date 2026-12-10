@@ -112,7 +112,7 @@ pub fn registered() -> Vec<PathBuf> {
         }
         found.push((doc["started_at"].as_u64().unwrap_or(0), root));
     }
-    found.sort();
+    crate::order::sort(&mut found);
     let mut roots: Vec<PathBuf> = found.into_iter().map(|(_, r)| r).collect();
     roots.dedup();
     roots
@@ -1347,7 +1347,7 @@ fn linux_port_owner(port: u16) -> Option<(u32, String)> {
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse().ok())
         .collect();
-    pids.sort_unstable();
+    crate::order::sort(&mut pids);
     for pid in pids {
         let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue;

@@ -551,3 +551,61 @@ fn a_runtime_in_windows_container_mode_is_refused() {
     assert!(fix.contains("Switch to Linux containers"), "{r}");
     assert!(!p.dir.join(".giong/db.json").exists());
 }
+
+/// A `giong db up` whose container never starts (Docker Hub's pull limit,
+/// here) leaves no volume behind: the next `giong db up` tries again rather
+/// than refusing a volume "whose password is no longer known". Its fix names
+/// a mirror for an official image.
+#[cfg(unix)]
+#[test]
+fn a_failed_up_leaves_no_volume_and_can_be_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("pullfails", "giong-postgres = \"1.5\"\n");
+    let fake = p.dir.join("fake-docker");
+    let source = p.dir.join("fake-docker.txt");
+    // Volumes are files in vols/; every call is logged in calls.log.
+    std::fs::write(
+        &source,
+        "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/calls.log\"\nmkdir -p \"$d/vols\"\n\
+         case \"$*\" in\n\
+           *OSType*) echo linux ;;\n\
+           info*) echo 27.5.1 ;;\n\
+           'volume inspect '*) test -e \"$d/vols/$3\" ;;\n\
+           'volume create '*) for v; do :; done; touch \"$d/vols/$v\" ;;\n\
+           'volume rm '*) for v; do :; done; rm -f \"$d/vols/$v\" ;;\n\
+           'volume ls'*) ls \"$d/vols\" ;;\n\
+           inspect*) exit 1 ;;\n\
+           run*) echo 'docker: Error response from daemon: toomanyrequests: You have reached your unauthenticated pull rate limit (429 Too Many Requests).' >&2; exit 125 ;;\n\
+           'rm '*) exit 0 ;;\n\
+           *) echo \"unexpected: $*\" >&2; exit 1 ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    let copied = Command::new("cp").arg(&source).arg(&fake).status().unwrap();
+    assert!(copied.success());
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let up = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_giong"))
+            .args(["db", "up", "--json"])
+            .current_dir(&p.dir)
+            .env("GIONG_CONTAINER_RUNTIME", &fake)
+            .env_remove("DATABASE_URL")
+            .output()
+            .unwrap();
+        let r: Value = giong_json::parse_bytes(&out.stdout).unwrap();
+        (out.status.code(), r)
+    };
+    let (code, r) = up();
+    assert_eq!(code, Some(2), "{r}");
+    assert_eq!(r["error"]["code"].as_str(), Some("GIONG-E5049"), "{r}");
+    let fix = r["error"]["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("mirror.gcr.io/library/postgres"), "{r}");
+    let vols: Vec<_> = std::fs::read_dir(p.dir.join("vols")).unwrap().collect();
+    assert!(vols.is_empty(), "a volume was left behind: {vols:?}");
+    // The retry fails the same way, not on the volume.
+    let (code, r) = up();
+    assert_eq!(code, Some(2), "{r}");
+    let message = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(!message.contains("no longer known"), "{r}");
+    assert!(message.contains("429"), "{r}");
+}

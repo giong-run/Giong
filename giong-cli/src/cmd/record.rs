@@ -671,7 +671,7 @@ fn case_files(rest: &[String]) -> Result<Vec<PathBuf>, Failure> {
                 .collect()
         })
         .unwrap_or_default();
-    files.sort();
+    crate::order::sort(&mut files);
     if files.is_empty() {
         return Err(Failure::new(
             Code::NO_RECORDING,

@@ -1,8 +1,9 @@
-//! `giong mcp`: every `giong` command as a tool for coding agents, over the
+//! `giong mcp`: `giong`'s commands as tools for coding agents, over the
 //! Model Context Protocol on standard input and output.
 //!
 //! An agent registers it once (`giong ai init` writes the entry:
-//! `{"command": "giong", "args": ["mcp"]}`) and gets one tool per command,
+//! `{"command": "giong", "args": ["mcp"]}`) and gets one tool per command
+//! that has a policy ([`POLICIES`]; `test`, `new`, `ai` and `dashboard` have none),
 //! built from the command's flags, which runs `giong <command> --json` and
 //! answers with its JSON document. `dev` is a tool for the words that
 //! return: `status`, `wait` and `logs` read, and with `--allow-writes`
@@ -40,7 +41,7 @@ use crate::report::{Failure, Report};
 
 pub const COMMAND: Command = Command {
     name: "mcp",
-    summary: "serve every giong command as a tool to coding agents (MCP over stdio)",
+    summary: "serve giong's commands as tools to coding agents (MCP over stdio)",
     usage: "giong mcp [--allow-writes]\n\n\
             Speaks the Model Context Protocol on standard input and output: one tool per giong \
             command (doctor, check, explain, clean, ...), each answering with the command's JSON \
@@ -49,7 +50,7 @@ pub const COMMAND: Command = Command {
             The tools only read unless --allow-writes is given; then they may also change the \
             project (dev --background and stop, clean, fix, env init, db up/migrate/new, record \
             save, bench, image, upgrade). db reset, db down --volumes, clean --all, env get, --reveal \
-            and upgrade --self are never tools.",
+            and upgrade --self are never tools, and neither is test (it runs the project's code).",
     flags: &[Flag {
         name: "allow-writes",
         kind: Kind::Switch,
@@ -518,6 +519,44 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
     if name == "dev_status" {
         return Ok(dev_status(dir));
     }
+    let (command, argv) = command_line(name, args, writes)?;
+    let exe = std::env::current_exe().map_err(|e| format!("giong cannot find itself: {e}"))?;
+    let mut cmd = Process::new(exe);
+    cmd.args(&argv)
+        // What a tool must not do although its policy allows the command
+        // (giong upgrade replacing the giong command itself) checks this.
+        .env(TOOL_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(d) = &dir {
+        cmd.current_dir(d);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("giong {} could not run: {e}", command.name))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let doc: Value = giong_json::parse(&text).unwrap_or_else(|_| {
+        json!({"command": command.name, "ok": false,
+               "error": {"message": crate::build::strip_ansi(String::from_utf8_lossy(&out.stderr).trim())}})
+    });
+    // Exit status 2: the command could not do its job (a tool error);
+    // 1: it ran and found errors (a result like any other).
+    let failed = out.status.code() == Some(2) || doc.get("error").is_some();
+    Ok(json!({
+        "content": [{"type": "text", "text": doc.to_string()}],
+        "structuredContent": doc,
+        "isError": failed,
+    }))
+}
+
+/// The command line a tool call runs (`giong <name> --json ...`), checked
+/// against the command's flags and its policy before anything runs.
+fn command_line(
+    name: &str,
+    args: &Map,
+    writes: bool,
+) -> Result<(&'static Command, Vec<String>), String> {
     // Every command with a policy is looked up, so that a write asked of a
     // read-only server says how to allow it.
     let Some((command, policy)) = tool_commands(true).find(|(c, _)| c.name == name) else {
@@ -557,7 +596,12 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
             }
             flag => {
                 let Some(f) = command.flags.iter().find(|f| f.name == flag) else {
-                    return Err(format!("giong {} has no option {flag:?}", command.name));
+                    let mut why = format!("giong {} has no option {flag:?}", command.name);
+                    if command.max_words > 0 {
+                        why += "; the words after the command go in \"words\", an array of \
+                                strings (see the tool's input schema)";
+                    }
+                    return Err(why);
                 };
                 match (f.kind, value) {
                     (Kind::Switch, Value::Bool(true)) => argv.push(format!("--{flag}")),
@@ -596,34 +640,7 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
         argv.push("--".into());
         argv.extend(passthrough);
     }
-    let exe = std::env::current_exe().map_err(|e| format!("giong cannot find itself: {e}"))?;
-    let mut cmd = Process::new(exe);
-    cmd.args(&argv)
-        // What a tool must not do although its policy allows the command
-        // (giong upgrade replacing the giong command itself) checks this.
-        .env(TOOL_ENV, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(d) = &dir {
-        cmd.current_dir(d);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("giong {} could not run: {e}", command.name))?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let doc: Value = giong_json::parse(&text).unwrap_or_else(|_| {
-        json!({"command": command.name, "ok": false,
-               "error": {"message": crate::build::strip_ansi(String::from_utf8_lossy(&out.stderr).trim())}})
-    });
-    // Exit status 2: the command could not do its job (a tool error);
-    // 1: it ran and found errors (a result like any other).
-    let failed = out.status.code() == Some(2) || doc.get("error").is_some();
-    Ok(json!({
-        "content": [{"type": "text", "text": doc.to_string()}],
-        "structuredContent": doc,
-        "isError": failed,
-    }))
+    Ok((command, argv))
 }
 
 fn dev_status(dir: Option<PathBuf>) -> Value {
@@ -700,6 +717,28 @@ mod tests {
         assert!(call("dev", &json!({}), true).is_err());
         // No passthrough where the command takes none.
         assert!(call("clean", &json!({"passthrough": ["--all"]}), true).is_err());
+    }
+
+    fn line(name: &str, args: Value, writes: bool) -> Result<Vec<String>, String> {
+        let Value::Object(m) = args else {
+            panic!("an object")
+        };
+        command_line(name, &m, writes).map(|(_, argv)| argv)
+    }
+
+    /// An option a tool does not have says where the words go; explain
+    /// takes its code as its one word.
+    #[test]
+    fn an_unknown_option_says_where_the_words_go() {
+        let by_word = line("explain", json!({"words": ["GIONG-E5009"]}), false).unwrap();
+        assert_eq!(by_word, ["explain", "--json", "GIONG-E5009"]);
+        let e = line("explain", json!({"code": "GIONG-E5009"}), false).unwrap_err();
+        assert!(
+            e.contains("no option \"code\"") && e.contains("\"words\""),
+            "{e}"
+        );
+        let e = line("dev", json!({"args": ["logs"]}), false).unwrap_err();
+        assert!(e.contains("\"words\""), "{e}");
     }
 
     fn names(writes: bool) -> Vec<String> {

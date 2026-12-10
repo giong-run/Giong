@@ -14,7 +14,8 @@ pub const COMMAND: Command = Command {
     usage: "giong explain <code>\n\n\
             Prints the page of a GIONG-E code, from any giong crate or this command, without \
             the network: what happened and how to fix it. The code can be written GIONG-E0102, \
-            E0102 or 0102.",
+            E0102 or 0102. A code without GIONG- that giong has no page for, such as the Rust \
+            compiler's E0425, is explained by rustc --explain.",
     flags: &[],
     max_words: 1,
     run,
@@ -35,14 +36,25 @@ fn run(args: &Args) -> Result<Report, Failure> {
             "a code looks like GIONG-E0102: copy it from the start of the error message",
         )
     })?;
+    // Written without GIONG-, the code may be the compiler's: giong prints
+    // rustc's codes too (`[E0425]` in giong check).
+    let giongs = word.trim().to_ascii_uppercase().starts_with("GIONG-");
     let Some(page) = page(number) else {
+        if !giongs {
+            if let Some(r) = rustc_page(number) {
+                return Ok(r);
+            }
+        }
         return Err(Failure::new(
             Code::UNKNOWN_CODE,
-            format!("GIONG-E{number:04} has no page in giong {}", env!("CARGO_PKG_VERSION")),
+            format!(
+                "GIONG-E{number:04} has no page in giong {}",
+                env!("CARGO_PKG_VERSION")
+            ),
             match nearest(number) {
                 Some(n) => format!(
-                    "check the number (GIONG-E{n:04} exists); a code from a newer giong needs a newer \
-                     giong-cli: cargo install giong-cli"
+                    "check the number (GIONG-E{n:04} exists); a code from a newer giong needs a \
+                     newer giong command: giong upgrade --self"
                 ),
                 None => "check the number".to_string(),
             },
@@ -61,11 +73,43 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let mut r = Report::new("explain");
     r.line(page.trim_end());
     r.line(format!("\n{url}"));
+    if !giongs && number < 1000 {
+        r.line(format!(
+            "(giong's GIONG-E{number:04}. From the Rust compiler, as [E{number:04}], it is \
+             another error: rustc --explain E{number:04})"
+        ));
+    }
     r.data("code", json!(format!("GIONG-E{number:04}")));
     r.data("title", json!(title));
     r.data("page", json!(page));
     r.data("url", json!(url));
     Ok(r)
+}
+
+/// The compiler's explanation of `E<number>`, from `rustc --explain`, as
+/// giong explain's report; `None` when rustc has none or is missing.
+fn rustc_page(number: u16) -> Option<Report> {
+    let code = format!("E{number:04}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let out =
+        crate::host::run(std::process::Command::new(&rustc).args(["--explain", &code])).ok()?;
+    let page = out.trim();
+    if page.is_empty() {
+        return None;
+    }
+    let title = page.lines().next().unwrap_or("").trim().to_string();
+    let url = format!("https://doc.rust-lang.org/error_codes/{code}.html");
+    let mut r = Report::new("explain");
+    r.line(format!(
+        "# {code} (the Rust compiler's, from rustc --explain {code})\n"
+    ));
+    r.line(page);
+    r.line(format!("\n{url}"));
+    r.data("code", json!(code));
+    r.data("title", json!(title));
+    r.data("page", json!(page));
+    r.data("url", json!(url));
+    Some(r)
 }
 
 /// `GIONG-E0102`, `giong-e0102`, `E0102`, `e102`, `0102`, `102`.
@@ -99,6 +143,60 @@ fn nearest(number: u16) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn explain(line: &str) -> Result<Report, Failure> {
+        let argv: Vec<String> = line.split_whitespace().map(String::from).collect();
+        run(&crate::args::parse(&argv, COMMAND.flags, COMMAND.max_words).unwrap())
+    }
+
+    /// giong prints the compiler's codes too (`[E0425]` in giong check): one
+    /// giong has no page for is the compiler's, explained by rustc.
+    #[test]
+    fn a_compiler_code_is_explained_by_rustc() {
+        let rustc = std::process::Command::new("rustc")
+            .args(["--explain", "E0425"])
+            .output();
+        if !rustc.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: no rustc here");
+            return;
+        }
+        for word in ["E0425", "e0425", "0425"] {
+            let r = explain(&format!("explain {word}")).unwrap();
+            assert_eq!(r.data_value("code"), Some(&json!("E0425")), "{word}");
+            let page = r.data_value("page").unwrap().as_str().unwrap();
+            assert!(page.contains("unresolved name"), "{page}");
+            assert_eq!(
+                r.data_value("url"),
+                Some(&json!("https://doc.rust-lang.org/error_codes/E0425.html"))
+            );
+        }
+        // Written as giong's, it is giong's: no page.
+        let e = explain("explain GIONG-E0425").err().unwrap();
+        assert_eq!(e.code, Code::UNKNOWN_CODE);
+        // A giong page wins over the compiler's, and says how to get the
+        // compiler's (E0106 is both).
+        let r = explain("explain E0106").unwrap();
+        assert_eq!(r.data_value("code"), Some(&json!("GIONG-E0106")));
+        assert!(
+            r.to_text().contains("rustc --explain E0106"),
+            "{}",
+            r.to_text()
+        );
+        assert!(!explain("explain GIONG-E0106")
+            .unwrap()
+            .to_text()
+            .contains("rustc --explain"));
+    }
+
+    /// A code from a newer release: the command updates itself with giong
+    /// upgrade --self, however it was installed.
+    #[test]
+    fn an_unknown_code_points_at_upgrade_self() {
+        let e = explain("explain GIONG-E5999").err().unwrap();
+        assert_eq!(e.code, Code::UNKNOWN_CODE);
+        assert!(e.fix.contains("giong upgrade --self"), "{}", e.fix);
+        assert!(!e.fix.contains("cargo install"), "{}", e.fix);
+    }
 
     #[test]
     fn codes_in_every_spelling() {

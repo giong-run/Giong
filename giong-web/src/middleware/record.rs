@@ -45,7 +45,7 @@ const SECRET_WORDS: [&str; 12] = [
 const KEY_KINDS: [&str; 5] = ["api", "private", "secret", "access", "signing"];
 
 /// Writes one JSON line per answered request with the request and the
-/// response, headers and bodies included: an `exchange`. `giong test record`
+/// response, headers and bodies included: an `exchange`. `giong record`
 /// turns chosen exchanges into tests, and `giong dev` shows them.
 ///
 /// It is meant for development: add it only when you want recordings, for
