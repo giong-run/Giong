@@ -401,7 +401,13 @@ pub fn handle(msg: &Value, writes: bool) -> Option<Value> {
             let args = &msg["params"]["arguments"];
             match call(name, args, writes) {
                 Ok(result) => ok(id, result),
-                Err(why) => error(id, -32602, &why),
+                Err(why) => {
+                    let mut e = error(id, -32602, &why.message);
+                    if let Some(usage) = why.usage {
+                        e["error"]["data"] = json!({"usage": usage});
+                    }
+                    e
+                }
             }
         }
         _ => error(id, -32601, &format!("giong mcp has no method {method:?}")),
@@ -425,7 +431,10 @@ fn tool_commands(writes: bool) -> impl Iterator<Item = (&'static Command, &'stat
     })
 }
 
-/// One tool per command, its input schema from the command's flags.
+/// One tool per command, its input schema from the command's flags. The
+/// description is the summary and what the tool may do; the usage stays
+/// behind `giong <command> --help` and comes with an error about the
+/// arguments ([`ToolError`]), so that the list every session loads stays small.
 pub fn tools(writes: bool) -> Vec<Value> {
     let mut out: Vec<Value> = tool_commands(writes)
         .map(|(c, p)| {
@@ -435,42 +444,26 @@ pub fn tools(writes: bool) -> Vec<Value> {
                     Kind::Switch => "boolean",
                     Kind::Value => "string",
                 };
-                props.insert(f.name.to_string(), json!({"type": ty, "description": f.help}));
+                props.insert(f.name.to_string(), json!({"type": ty, "description": short(f.help)}));
             }
             if c.max_words > 0 {
                 props.insert("words",
                     json!({"type": "array", "items": {"type": "string"}, "maxItems": c.max_words,
-                           "description": "the words after the command (see the usage)"}),
+                           "description": "the words after the command"}),
                 );
             }
             if c.usage.contains("-- ") {
                 props.insert("passthrough",
                     json!({"type": "array", "items": {"type": "string"},
-                           "description": "arguments after --, passed on untouched"}),
+                           "description": "arguments after --"}),
                 );
             }
-            props.insert("dir",
-                json!({"type": "string", "description": "the project directory (default: where giong mcp runs)"}),
-            );
+            props.insert("dir", json!({"type": "string", "description": DIR}));
             let writes_here = writes && !p.writes.is_empty();
-            let mut limits = String::new();
-            if !p.reads.is_empty() {
-                limits += &format!("Reads: {}.", p.reads);
-            }
-            if !p.writes.is_empty() {
-                limits += &if writes {
-                    format!(" Writes: {}.", p.writes)
-                } else {
-                    format!(" Not as a tool here (giong mcp --allow-writes): {}.", p.writes)
-                };
-            }
-            if !p.never.is_empty() {
-                limits += &format!(" Never as a tool: {}.", p.never);
-            }
             json!({
                 "name": c.name,
                 "title": format!("giong {}", c.name),
-                "description": format!("{}.\n\n{}\n\n{}", c.summary, c.usage, limits.trim()),
+                "description": description(c, p, writes),
                 "inputSchema": {"type": "object", "properties": props, "additionalProperties": false},
                 "annotations": {
                     "readOnlyHint": !writes_here,
@@ -488,7 +481,7 @@ pub fn tools(writes: bool) -> Vec<Value> {
             the last build (state, errors, first error) and the log file, as .giong/dev.json \
             keeps them. The dev tool with words [\"status\"] says the same with findings.",
         "inputSchema": {"type": "object", "properties": {
-            "dir": {"type": "string", "description": "the project directory (default: where giong mcp runs)"}
+            "dir": {"type": "string", "description": DIR}
         }, "additionalProperties": false},
         "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true,
                         "openWorldHint": false},
@@ -496,9 +489,86 @@ pub fn tools(writes: bool) -> Vec<Value> {
     out
 }
 
+/// The schema's description of `dir`, which every tool takes.
+const DIR: &str = "the project directory (default: where giong mcp runs)";
+
+/// A tool's description: the command's summary, what the tool reads and
+/// writes here and what it never does, and where the usage is.
+fn description(c: &Command, p: &Policy, writes: bool) -> String {
+    let mut text = format!("{}.", c.summary);
+    if !p.reads.is_empty() {
+        text += &format!(" Reads: {}.", p.reads);
+    }
+    if !p.writes.is_empty() {
+        text += &if writes {
+            format!(" Writes: {}.", p.writes)
+        } else {
+            format!(
+                " Not as a tool here (giong mcp --allow-writes): {}.",
+                p.writes
+            )
+        };
+    }
+    if !p.never.is_empty() {
+        text += &format!(" Never as a tool: {}.", p.never);
+    }
+    text + &format!(" Run `giong {} --help` for details.", c.name)
+}
+
+/// A flag's help, short enough for a schema: without the parentheses that
+/// give its default (`giong <command> --help` has them).
+fn short(help: &str) -> String {
+    let mut out = String::with_capacity(help.len());
+    let mut rest = help;
+    while let Some(open) = rest.find(" (default") {
+        out += &rest[..open];
+        let mut depth = 0;
+        let end = rest[open + 1..].char_indices().find_map(|(i, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(open + 1 + i + 1)
+        });
+        // An aside that never closes is kept as it is.
+        let Some(end) = end else {
+            out += &rest[open..];
+            return out;
+        };
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// Why a tool call was refused before anything ran, and the command's
+/// usage when the arguments were wrong: the details the tool list leaves
+/// out. It is answered as JSON-RPC's invalid params (-32602), the usage in
+/// the error's `data`.
+#[derive(Debug)]
+pub struct ToolError {
+    pub message: String,
+    pub usage: Option<&'static str>,
+}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> ToolError {
+        ToolError {
+            message,
+            usage: None,
+        }
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(message: &str) -> ToolError {
+        ToolError::from(message.to_string())
+    }
+}
+
 /// Runs a tool: `giong <name> --json ...` in a child process (a command
 /// that fails cannot take the server down), answering with its document.
-pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, String> {
+pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, ToolError> {
     let empty = Map::new();
     let args = match args {
         Value::Object(m) => m,
@@ -550,16 +620,68 @@ fn command_line(
     name: &str,
     args: &Map,
     writes: bool,
-) -> Result<(&'static Command, Vec<String>), String> {
+) -> Result<(&'static Command, Vec<String>), ToolError> {
     // Every command with a policy is looked up, so that a write asked of a
     // read-only server says how to allow it.
     let Some((command, policy)) = tool_commands(true).find(|(c, _)| c.name == name) else {
-        return Err(format!("giong mcp has no tool {name:?}"));
+        return Err(format!("giong mcp has no tool {name:?}").into());
     };
+    let line = arguments(command, args).map_err(|message| ToolError {
+        message,
+        usage: Some(command.usage),
+    })?;
+    let words: Vec<&str> = line.words.iter().map(String::as_str).collect();
+    let shown = std::iter::once(command.name)
+        .chain(words.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    match (policy.access)(&words, &line.set) {
+        Access::Read => {}
+        Access::Write if writes => {}
+        Access::Write => {
+            return Err(format!(
+                "giong mcp was started read-only, and giong {shown} changes the project: tell \
+                 the person to run it, or to restart giong mcp with --allow-writes"
+            )
+            .into())
+        }
+        Access::Never => {
+            return Err(format!(
+                "giong {shown} with these options is never run as a tool (it can destroy data \
+                 or reveal secrets: {}); tell the person to run it themselves",
+                policy.never
+            )
+            .into())
+        }
+    }
     let mut argv = vec![command.name.to_string(), "--json".to_string()];
-    let mut words: Vec<&str> = Vec::new();
-    let mut set: Vec<&str> = Vec::new();
-    let mut passthrough = Vec::new();
+    argv.extend(line.words);
+    argv.extend(line.flags);
+    if !line.passthrough.is_empty() {
+        argv.push("--".into());
+        argv.extend(line.passthrough);
+    }
+    Ok((command, argv))
+}
+
+/// A tool call's arguments, read: the words after the command, the flags
+/// as giong takes them (`--name` or `--name=value`) and the names of those
+/// set, and what goes after `--`.
+struct Line {
+    words: Vec<String>,
+    flags: Vec<String>,
+    set: Vec<&'static str>,
+    passthrough: Vec<String>,
+}
+
+/// Reads a tool call's arguments against the command's flags.
+fn arguments(command: &'static Command, args: &Map) -> Result<Line, String> {
+    let mut line = Line {
+        words: Vec::new(),
+        flags: Vec::new(),
+        set: Vec::new(),
+        passthrough: Vec::new(),
+    };
     for (key, value) in args {
         match key.as_str() {
             "dir" => {}
@@ -570,8 +692,7 @@ fn command_line(
                 if w.starts_with('-') {
                     return Err(format!("{w:?} is a flag, not a code"));
                 }
-                words.push(w);
-                argv.push(w.to_string());
+                line.words.push(w.to_string());
             }
             "words" => {
                 let given = value
@@ -582,8 +703,7 @@ fn command_line(
                     if w.starts_with('-') {
                         return Err(format!("{w:?} is a flag, not a word"));
                     }
-                    words.push(w);
-                    argv.push(w.to_string());
+                    line.words.push(w.to_string());
                 }
             }
             "passthrough" if command.usage.contains("-- ") => {
@@ -591,7 +711,7 @@ fn command_line(
                     .as_array()
                     .ok_or("passthrough must be an array of strings")?;
                 for p in items {
-                    passthrough.push(
+                    line.passthrough.push(
                         p.as_str()
                             .ok_or("passthrough must be an array of strings")?
                             .to_string(),
@@ -608,43 +728,18 @@ fn command_line(
                     return Err(why);
                 };
                 match (f.kind, value) {
-                    (Kind::Switch, Value::Bool(true)) => argv.push(format!("--{flag}")),
+                    (Kind::Switch, Value::Bool(true)) => line.flags.push(format!("--{flag}")),
                     (Kind::Switch, Value::Bool(false) | Value::Null) => continue,
-                    (Kind::Value, Value::String(v)) => argv.push(format!("--{flag}={v}")),
-                    (Kind::Value, Value::Number(n)) => argv.push(format!("--{flag}={n}")),
+                    (Kind::Value, Value::String(v)) => line.flags.push(format!("--{flag}={v}")),
+                    (Kind::Value, Value::Number(n)) => line.flags.push(format!("--{flag}={n}")),
                     (Kind::Value, Value::Null) => continue,
                     _ => return Err(format!("{flag} has the wrong type")),
                 }
-                set.push(f.name);
+                line.set.push(f.name);
             }
         }
     }
-    let shown = std::iter::once(command.name)
-        .chain(words.iter().copied())
-        .collect::<Vec<_>>()
-        .join(" ");
-    match (policy.access)(&words, &set) {
-        Access::Read => {}
-        Access::Write if writes => {}
-        Access::Write => {
-            return Err(format!(
-                "giong mcp was started read-only, and giong {shown} changes the project: tell \
-                 the person to run it, or to restart giong mcp with --allow-writes"
-            ))
-        }
-        Access::Never => {
-            return Err(format!(
-                "giong {shown} with these options is never run as a tool (it can destroy data \
-                 or reveal secrets: {}); tell the person to run it themselves",
-                policy.never
-            ))
-        }
-    }
-    if !passthrough.is_empty() {
-        argv.push("--".into());
-        argv.extend(passthrough);
-    }
-    Ok((command, argv))
+    Ok(line)
 }
 
 fn dev_status(dir: Option<PathBuf>) -> Value {
@@ -727,7 +822,9 @@ mod tests {
         let Value::Object(m) = args else {
             panic!("an object")
         };
-        command_line(name, &m, writes).map(|(_, argv)| argv)
+        command_line(name, &m, writes)
+            .map(|(_, argv)| argv)
+            .map_err(|e| e.message)
     }
 
     /// Agents pass explain's code by name: it is the one word explain takes.
@@ -744,6 +841,65 @@ mod tests {
         assert!(e.contains("\"words\""), "{e}");
         let e = line("dev", json!({"code": "x"}), false).unwrap_err();
         assert!(e.contains("no option \"code\""), "{e}");
+    }
+
+    /// The tool list every session loads holds the summary and the limits;
+    /// the usage comes with an error about the arguments.
+    #[test]
+    fn descriptions_are_short_and_the_usage_comes_with_an_error() {
+        for writes in [false, true] {
+            for t in tools(writes) {
+                let name = t["name"].as_str().unwrap();
+                let text = t["description"].as_str().unwrap();
+                if let Some(c) = COMMANDS.iter().find(|c| c.name == name) {
+                    assert!(
+                        text.ends_with(&format!("Run `giong {name} --help` for details.")),
+                        "{text}"
+                    );
+                    assert!(!text.contains(c.usage), "{name}: the usage is in the list");
+                }
+            }
+        }
+        let e = handle(
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "clean", "arguments": {"bogus": true}}}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(e["error"]["code"], -32602);
+        assert_eq!(
+            e["error"]["data"]["usage"],
+            super::super::clean::COMMAND.usage
+        );
+        // A tool that does not exist has no usage to give.
+        let e = handle(
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "nope", "arguments": {}}}),
+            true,
+        )
+        .unwrap();
+        assert!(e["error"].get("data").is_none(), "{e}");
+    }
+
+    #[test]
+    fn a_flags_schema_description_leaves_out_its_default() {
+        assert_eq!(
+            short("seconds measured per round (default 10)"),
+            "seconds measured per round"
+        );
+        assert_eq!(
+            short("WORKERS for the service (default: unset, one worker per core)"),
+            "WORKERS for the service"
+        );
+        assert_eq!(
+            short("rounds (default 1 (or 5) with --against), then more (see x)"),
+            "rounds, then more (see x)"
+        );
+        assert_eq!(
+            short("an aside (default that never closes"),
+            "an aside (default that never closes"
+        );
+        assert_eq!(short("no aside"), "no aside");
     }
 
     fn names(writes: bool) -> Vec<String> {
@@ -779,10 +935,12 @@ mod tests {
             .contains("--allow-writes"));
         // Read-only: a write is refused before anything runs, and says how
         // to allow it.
-        let e = call("clean", &json!({}), false).unwrap_err();
+        let e = call("clean", &json!({}), false).unwrap_err().message;
         assert!(e.contains("--allow-writes"), "{e}");
         // Never, whatever the mode.
-        let e = call("clean", &json!({"all": true}), true).unwrap_err();
+        let e = call("clean", &json!({"all": true}), true)
+            .unwrap_err()
+            .message;
         assert!(e.contains("never"), "{e}");
     }
 

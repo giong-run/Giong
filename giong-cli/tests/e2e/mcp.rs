@@ -346,3 +346,68 @@ fn the_env_tool_never_hands_a_secret_to_the_model() {
         );
     }
 }
+
+/// Every agent session loads the tool list, so it holds each tool's summary
+/// and what it may do, not the usage: that comes with an error about the
+/// arguments, and from `giong <command> --help`. The raw tools/list line
+/// was 26,300 bytes read-only and 32,317 with `--allow-writes` while the
+/// usage was in it.
+#[test]
+fn the_tool_list_is_small_and_the_usage_comes_with_an_error() {
+    if !has_command("mcp") {
+        return;
+    }
+    let dir = TempDir::new("mcp-small");
+    for (flags, budget) in [(&[][..], 16_384), (&["--allow-writes"][..], 20_480)] {
+        let mut input = [initialize(), req(2, "tools/list", json!({}))].join("\n");
+        input.push('\n');
+        let mut run = giong(["mcp"]);
+        for f in flags {
+            run = run.arg(f);
+        }
+        let out = run.dir(dir.path()).stdin(input.into_bytes()).run();
+        out.expect_code(0);
+        let line = out
+            .stdout
+            .lines()
+            .find(|l| l.contains("\"id\":2"))
+            .unwrap_or_else(|| panic!("no tools/list answer\n{}", out.dump()));
+        assert!(
+            line.len() <= budget,
+            "tools/list {flags:?} is {} bytes, over {budget}",
+            line.len()
+        );
+        let v: Value = giong_json::parse(line).unwrap();
+        for t in v["result"]["tools"].as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            let text = t["description"].as_str().unwrap();
+            if name != "dev_status" {
+                assert!(
+                    text.ends_with(&format!("Run `giong {name} --help` for details.")),
+                    "{text}"
+                );
+            }
+        }
+    }
+    let (_, msgs) = session(
+        dir.path(),
+        &[
+            initialize(),
+            req(
+                2,
+                "tools/call",
+                json!({"name": "doctor", "arguments": {"no_such_option": true}}),
+            ),
+        ],
+    );
+    let e = &by_id(&msgs, 2)["error"];
+    assert_eq!(e["code"], -32602, "{e:#}");
+    let usage = e["data"]["usage"].as_str().unwrap_or("");
+    assert!(usage.starts_with("giong doctor"), "{e:#}");
+    let help = giong(["doctor", "--help"]).dir(dir.path()).run();
+    assert!(
+        help.stdout.contains(usage.lines().next().unwrap()),
+        "{}",
+        help.dump()
+    );
+}

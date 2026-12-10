@@ -170,6 +170,8 @@ claude mcp add giong -- giong mcp
 
 Serves giong's commands as tools to coding agents over the Model Context Protocol on standard input and output, each answering with the command's JSON document. The tools only read unless the server is started with `giong mcp --allow-writes`, which adds what changes the project but can be undone (`fix`, `clean`, `env init`, `db up`, ...); what destroys data or reveals secrets (`db reset`, `db down`, `clean --all`, `env get`, `--reveal`, `image --push`) is never a tool. Neither is `test`, which runs the project's own code (an agent runs `giong test` in its shell, where the person approves it), nor `new`, `ai`, `dashboard`, `help` and `version`. `upgrade` is a tool with `--dry-run` (read-only) and, with `--allow-writes`, without it; `--self` never is. `dev` is a tool for `status` and `logs` (read-only) and, with `--allow-writes`, `--background` and `stop`; `dev_status` reads `.giong/dev.json` as it is.
 
+Each tool's description is the command's summary and what the tool may do, so the tool list costs an agent about 15 KB of context (19 KB with `--allow-writes`). The usage is behind `giong <command> --help`, and a call with arguments the tool does not take is refused with JSON-RPC's invalid params (-32602) and the command's usage in the error's `data.usage`.
+
 ## giong routes and giong openapi
 
 ```sh
