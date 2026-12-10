@@ -1,0 +1,245 @@
+diff --git a/giong-json/Cargo.toml b/giong-json/Cargo.toml
+index e14c79cf..097f3705 100644
+--- a/giong-json/Cargo.toml
++++ b/giong-json/Cargo.toml
+@@ -14,15 +14,24 @@ categories = ["encoding", "parser-implementations"]
+ [features]
+ # `giong_json::serde`: read JSON into any `Deserialize` type and write any
+ # `Serialize` one, strictly and with coded errors, without serde_json.
+-serde = ["dep:serde"]
++serde = ["dep:serde_core", "dep:serde"]
+ 
+ [dependencies]
+-serde = { version = "1.0.200", optional = true }
++# serde's traits without its derive macros: a crate that depends on `serde`
++# waits, in every build where some crate turns on `derive`, for syn and
++# serde_derive to compile first. The traits are the same ones, re-exported by
++# serde.
++serde_core = { version = "1.0.220", optional = true }
++
++# Never built (no target matches): keeps serde at 1.0.220 or later in the lock
++# file wherever serde_core is, so that serde's traits are serde_core's.
++[target.'cfg(any())'.dependencies]
++serde = { version = "1.0.220", optional = true }
+ 
+ [dev-dependencies]
+ # The referee: values are checked against serde_json's both ways.
+ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+-serde = { version = "1.0.200", features = ["derive"] }
++serde = { version = "1.0.220", features = ["derive"] }
+ 
+ [[test]]
+ name = "serde"
+diff --git a/giong-json/src/fuzzing.rs b/giong-json/src/fuzzing.rs
+index f7e24930..8b3f12a8 100644
+--- a/giong-json/src/fuzzing.rs
++++ b/giong-json/src/fuzzing.rs
+@@ -34,7 +34,7 @@ pub fn serde_agrees(data: &[u8]) {
+     use crate::ErrorKind;
+     let parsed = crate::parse_bytes(data);
+     let read = crate::serde::from_slice::<Value>(data);
+-    let skipped = crate::serde::from_slice::<::serde::de::IgnoredAny>(data);
++    let skipped = crate::serde::from_slice::<::serde_core::de::IgnoredAny>(data);
+     match (&parsed, &read) {
+         (Ok(p), Ok(r)) => assert!(p == r, "serde reads another value"),
+         // A number past f64's range: kept as text by parse, refused as a
+diff --git a/giong-json/src/serde/de.rs b/giong-json/src/serde/de.rs
+index 77a644e2..f42a9d5c 100644
+--- a/giong-json/src/serde/de.rs
++++ b/giong-json/src/serde/de.rs
+@@ -4,7 +4,7 @@
+ use std::borrow::Cow;
+ use std::collections::HashSet;
+ 
+-use ::serde::de::{self, DeserializeSeed, Expected, IntoDeserializer, Unexpected, Visitor};
++use ::serde_core::de::{self, DeserializeSeed, Expected, IntoDeserializer, Unexpected, Visitor};
+ 
+ use crate::map::SCAN;
+ use crate::parse::{Num, Parser};
+@@ -710,7 +710,7 @@ impl<'de> de::Deserializer<'de> for Key<'de> {
+         v.visit_enum(self.key.into_deserializer())
+     }
+ 
+-    ::serde::forward_to_deserialize_any! {
++    ::serde_core::forward_to_deserialize_any! {
+         f32 f64 char str string bytes byte_buf unit unit_struct seq tuple
+         tuple_struct map struct identifier ignored_any
+     }
+@@ -841,7 +841,7 @@ impl de::Error for Error {
+     }
+ }
+ 
+-impl ::serde::ser::Error for Error {
++impl ::serde_core::ser::Error for Error {
+     fn custom<T: std::fmt::Display>(msg: T) -> Error {
+         Error::unplaced(ErrorKind::Unwritable, msg.to_string())
+     }
+diff --git a/giong-json/src/serde/mod.rs b/giong-json/src/serde/mod.rs
+index 081b1d85..7ad3a1ba 100644
+--- a/giong-json/src/serde/mod.rs
++++ b/giong-json/src/serde/mod.rs
+@@ -67,7 +67,7 @@ mod de;
+ mod ser;
+ mod value;
+ 
+-use ::serde::{de::Deserialize, ser::Serialize};
++use ::serde_core::{de::Deserialize, ser::Serialize};
+ 
+ use crate::parse::Parser;
+ use crate::{Error, Options};
+diff --git a/giong-json/src/serde/ser.rs b/giong-json/src/serde/ser.rs
+index c8f80265..9cdf540c 100644
+--- a/giong-json/src/serde/ser.rs
++++ b/giong-json/src/serde/ser.rs
+@@ -1,6 +1,6 @@
+ //! Writing any `Serialize` value as JSON text, straight into a `String`.
+ 
+-use ::serde::ser::{self, Impossible, Serialize};
++use ::serde_core::ser::{self, Impossible, Serialize};
+ 
+ use crate::number::{write_f32_bytes, write_f64_bytes, write_u64_bytes};
+ use crate::write::{write_escaped_bytes, write_str_bytes};
+diff --git a/giong-json/src/serde/value.rs b/giong-json/src/serde/value.rs
+index af74e153..87360ab1 100644
+--- a/giong-json/src/serde/value.rs
++++ b/giong-json/src/serde/value.rs
+@@ -2,8 +2,8 @@
+ 
+ use std::fmt;
+ 
+-use ::serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+-use ::serde::ser::{Serialize, SerializeMap, Serializer};
++use ::serde_core::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
++use ::serde_core::ser::{Serialize, SerializeMap, Serializer};
+ 
+ use super::ser::NUMBER_TOKEN;
+ use crate::number::N;
+diff --git a/giong-json/src/shortest.rs b/giong-json/src/shortest.rs
+index b7c2f938..3af962cc 100644
+--- a/giong-json/src/shortest.rs
++++ b/giong-json/src/shortest.rs
+@@ -382,7 +382,7 @@ mod tests {
+     /// standard library's shortest digits agree except on an exact tie at
+     /// 17 digits, such as 2^-25 = 2.98023223876953125e-8, where Żmij rounds
+     /// to even (…312) and the standard library rounds up (…313).
+-    fn reference<F: ::serde::Serialize>(f: F) -> String {
++    fn reference<F: ::serde_core::Serialize>(f: F) -> String {
+         serde_json::to_string(&f).unwrap()
+     }
+ 
+diff --git a/giong-web/Cargo.toml b/giong-web/Cargo.toml
+index 76871bd2..00d0a6af 100644
+--- a/giong-web/Cargo.toml
++++ b/giong-web/Cargo.toml
+@@ -15,7 +15,7 @@ categories = ["web-programming::http-server", "network-programming", "asynchrono
+ [features]
+ # `Req::json`, `Req::query` and `giong_web::json`, through serde and
+ # giong-json (Gióng's own JSON reader and writer).
+-serde = ["dep:serde", "dep:giong-json"]
++serde = ["dep:serde_core", "dep:serde", "dep:giong-json"]
+ # HTTPS: `Server::serve_tls`, re-exported from giong-http.
+ tls = ["giong-http/tls"]
+ # `middleware::Trace`: a `tracing` span per request.
+@@ -49,7 +49,9 @@ giong-http = { path = "../giong-http", version = "1.6.17" }
+ giong-flate = { path = "../giong-flate", version = "1.6.17" }
+ # The `fast-gzip` feature: libdeflate, built from source by libdeflate-sys.
+ libdeflater = { version = "1.26.1", default-features = false, optional = true }
+-serde = { version = "1.0.200", optional = true }
++# serde's traits without its derive macros, as in giong-json: no wait for syn
++# and serde_derive when the application derives its types.
++serde_core = { version = "1.0.220", optional = true }
+ giong-json = { path = "../giong-json", version = "1.6.17", features = ["serde"], optional = true }
+ # The `otlp` feature: the protobuf wire writer for the spans.
+ giong-proto = { path = "../giong-proto", version = "1.6.17", optional = true }
+@@ -61,12 +63,21 @@ giong-tls = { path = "../giong-tls", version = "1.6.17", optional = true }
+ ring = { version = "0.17.14", default-features = false, features = ["alloc"], optional = true }
+ tracing = { version = "0.1.40", optional = true, default-features = false, features = ["std"] }
+ 
++# Never built (no target matches): keeps serde at 1.0.220 or later in the lock
++# file wherever serde_core is, so that serde's traits are serde_core's.
++[target.'cfg(any())'.dependencies]
++serde = { version = "1.0.220", optional = true }
++
++# The app of src/fuzzing.rs derives its types (`cargo fuzz` sets `fuzzing`).
++[target.'cfg(fuzzing)'.dependencies]
++serde = { version = "1.0.220", features = ["derive"] }
++
+ [dev-dependencies]
+ giong-http = { path = "../giong-http", version = "1.6.17", features = ["client"] }
+ miniz_oxide = "0.9"
+ # Signs the tokens the `jwt` tests verify.
+ ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
+-serde = { version = "1.0.200", features = ["derive"] }
++serde = { version = "1.0.220", features = ["derive"] }
+ # Reads the log lines, route tables and recordings in the tests.
+ giong-json = { path = "../giong-json", version = "1.6.17", features = ["serde"] }
+ 
+diff --git a/giong-web/src/de.rs b/giong-web/src/de.rs
+index b5323064..ee42526f 100644
+--- a/giong-web/src/de.rs
++++ b/giong-web/src/de.rs
+@@ -6,9 +6,9 @@ use std::collections::HashSet;
+ use std::fmt;
+ 
+ use giong::error::Code;
+-use serde::de::value::CowStrDeserializer;
+-use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
+-use serde::Deserialize;
++use serde_core::de::value::CowStrDeserializer;
++use serde_core::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
++use serde_core::Deserialize;
+ 
+ use crate::percent;
+ use crate::{Error, Req};
+@@ -254,7 +254,7 @@ impl<'de> de::Deserializer<'de> for Query<'de> {
+         visitor.visit_map(self)
+     }
+ 
+-    serde::forward_to_deserialize_any! {
++    serde_core::forward_to_deserialize_any! {
+         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+         bytes byte_buf option unit unit_struct newtype_struct seq tuple
+         tuple_struct enum identifier ignored_any
+@@ -382,7 +382,7 @@ impl<'de> de::Deserializer<'de> for Part<'de> {
+         ))
+     }
+ 
+-    serde::forward_to_deserialize_any! {
++    serde_core::forward_to_deserialize_any! {
+         str string bytes byte_buf unit_struct tuple tuple_struct map struct
+         identifier ignored_any
+     }
+@@ -391,6 +391,7 @@ impl<'de> de::Deserializer<'de> for Part<'de> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use serde::Deserialize;
+ 
+     #[derive(Debug, Deserialize, PartialEq)]
+     #[serde(rename_all = "lowercase")]
+diff --git a/giong-web/src/json.rs b/giong-web/src/json.rs
+index 2d0aad9c..2886d714 100644
+--- a/giong-web/src/json.rs
++++ b/giong-web/src/json.rs
+@@ -130,7 +130,7 @@ pub(crate) fn escape_into(out: &mut String, s: &str) {
+ /// strings are escaped by giong-json rather than by hand, and
+ /// `Response::json` only to pass on JSON made elsewhere.
+ #[cfg(feature = "serde")]
+-pub fn json<T: serde::Serialize + ?Sized>(status: u16, value: &T) -> Result<Response, Error> {
++pub fn json<T: serde_core::Serialize + ?Sized>(status: u16, value: &T) -> Result<Response, Error> {
+     let response = Response::try_new(status).map_err(Error::internal)?;
+     let body = giong_json::serde::to_vec(value).map_err(Error::internal)?;
+     Ok(response
+diff --git a/giong-web/src/req.rs b/giong-web/src/req.rs
+index ab8a8b28..90a94250 100644
+--- a/giong-web/src/req.rs
++++ b/giong-web/src/req.rs
+@@ -456,7 +456,7 @@ impl<S> Req<S> {
+     /// no token sent), or when the claims do not fit `T` (a claim `T`
+     /// needs is missing or of another type).
+     #[cfg(feature = "jwt")]
+-    pub fn claims<T: serde::de::DeserializeOwned>(&self) -> Result<T, Error> {
++    pub fn claims<T: serde_core::de::DeserializeOwned>(&self) -> Result<T, Error> {
+         let Some(crate::jwt::Claims(verified)) = self.extension::<crate::jwt::Claims>() else {
+             return Err(Error::coded(
+                 401,

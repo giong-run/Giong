@@ -1,0 +1,20 @@
+units: 54  wall: 12.92 s  crates: 35
+critical path (start .. end, held for):
+    0.08 ..   0.19   0.11 s  shlex   [next starts at its rmeta]
+    0.19 ..   1.36   1.17 s  cc   [next starts at its end]
+    1.36 ..   1.60   0.24 s  ring (build-script)   [next starts at its end]
+    1.61 ..   2.98   1.37 s  ring (build-script (run))   [next starts at its end]
+    2.98 ..   4.22   1.24 s  ring   [next starts at its rmeta]
+    3.91 ..   4.63   0.72 s  rustls-webpki   [next starts at its rmeta]
+    4.39 ..   7.70   3.31 s  rustls   [next starts at its rmeta]
+    7.14 ..  10.15   3.01 s  giong-tls   [next starts at its rmeta]
+    9.11 ..  11.30   2.19 s  giong-http   [next starts at its rmeta]
+   10.86 ..  12.21   1.35 s  giong-mcp   [next starts at its end]
+   12.22 ..  12.92   0.70 s  grpc (grpc "bin")
+longest units (top 6):
+   4.50 s  giong  [2.41 .. 6.91]
+   3.31 s  rustls  [4.39 .. 7.70]
+   3.01 s  giong-tls  [7.14 .. 10.15]
+   2.19 s  giong-http  [9.11 .. 11.30]
+   2.10 s  syn  [0.90 .. 3.00]
+   1.37 s  ring (build-script (run))  [1.61 .. 2.98]

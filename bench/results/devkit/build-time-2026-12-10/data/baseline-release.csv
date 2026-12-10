@@ -1,0 +1,12 @@
+baseline-rel,web-sqlite,release,59.789112285,2.01,123713079
+baseline-rel,web-none,release,22.144257212,2.32,88078031
+baseline-rel,web-pg,release,43.041236010,2.67,154513788
+baseline-rel,web-pgredis-tls,release,50.377758553,3.36,159585360
+baseline-rel,grpc,release,38.327368555,3.59,151181413
+baseline-rel,worker-pg,release,39.316428203,3.68,127335553
+baseline-rel,web-sqlite,release,59.165425839,3.63,123713079
+baseline-rel,web-none,release,19.807213554,2.74,88078031
+baseline-rel,web-pg,release,43.744122583,3.17,154513788
+baseline-rel,web-pgredis-tls,release,50.322352733,3.77,159585360
+baseline-rel,grpc,release,38.774007651,3.82,151181413
+baseline-rel,worker-pg,release,37.030211827,3.72,127335553

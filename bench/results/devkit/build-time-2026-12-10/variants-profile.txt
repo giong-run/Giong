@@ -1,0 +1,11 @@
+# The template's profiles as they are (giong-cli/src/scaffold.rs PROFILES).
+base
+# Build scripts and proc macros optimised (they run faster, compile slower).
+bo-o1 --config 'profile.dev.build-override.opt-level=1'
+bo-o3 --config 'profile.dev.build-override.opt-level=3'
+# Debug info of the binary's own crates in separate files.
+split --config 'profile.dev.split-debuginfo="unpacked"'
+# No debug info at all (loses file:line in backtraces; for comparison only).
+debug0 --config 'profile.dev.debug=0'
+# Dependencies optimised (faster tests, slower first build).
+deps-o1 --config 'profile.dev.package."*".opt-level=1'

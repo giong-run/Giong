@@ -35,3 +35,11 @@ serde_json = "1"
 giong-http = { {{src_giong_http}}, features = ["client"] }
 
 {{profiles}}
+{{#if sqlite}}
+
+# SQLite's C code at -O2 rather than -O3: compiling it is the longest step of
+# a release build, and at -O2 it takes three quarters of the time, gives a
+# smaller binary and runs as fast.
+[profile.release.package.libsqlite3-sys]
+opt-level = 2
+{{/if}}

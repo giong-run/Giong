@@ -1,0 +1,20 @@
+units: 41  wall: 10.54 s  crates: 26
+critical path (start .. end, held for):
+    0.08 ..   0.19   0.11 s  find-msvc-tools   [next starts at its rmeta]
+    0.15 ..   1.61   1.46 s  cc   [next starts at its end]
+    1.61 ..   1.84   0.23 s  ring (build-script)   [next starts at its end]
+    1.84 ..   3.18   1.34 s  ring (build-script (run))   [next starts at its end]
+    3.18 ..   4.27   1.09 s  ring   [next starts at its rmeta]
+    4.01 ..   4.60   0.59 s  rustls-webpki   [next starts at its rmeta]
+    4.60 ..   7.40   2.80 s  rustls   [next starts at its rmeta]
+    6.88 ..   9.68   2.80 s  giong-tls   [next starts at its rmeta]
+    8.49 ..   9.86   1.37 s  giong-postgres   [next starts at its rmeta]
+    9.48 ..  10.02   0.54 s  worker-pg   [next starts at its end]
+   10.02 ..  10.54   0.52 s  worker-pg (worker-pg "bin")
+longest units (top 6):
+   4.32 s  giong  [1.04 .. 5.36]
+   2.80 s  rustls  [4.60 .. 7.40]
+   2.80 s  giong-tls  [6.88 .. 9.68]
+   1.48 s  serde_core  [0.74 .. 2.22]
+   1.46 s  cc  [0.15 .. 1.61]
+   1.37 s  giong-postgres  [8.49 .. 9.86]
