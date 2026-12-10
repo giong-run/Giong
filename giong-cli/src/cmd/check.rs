@@ -94,17 +94,6 @@ fn run(args: &Args) -> Result<Report, Failure> {
     Ok(r)
 }
 
-/// cargo check's findings and giong's own, with their edits, printing
-/// nothing: what `giong fix` applies (it runs clippy itself).
-/// `cargo_args` go to cargo (`--features x`).
-pub fn findings(project: &Project, cargo_args: &[String]) -> Result<Vec<Finding>, Failure> {
-    let (cargo, _) = cargo_findings(project, "check", cargo_args)?;
-    let source = source_findings(project);
-    let mut out = drop_covered(cargo, &source);
-    out.extend(source);
-    Ok(out)
-}
-
 fn cargo_findings(
     project: &Project,
     subcommand: &str,
@@ -153,8 +142,9 @@ fn drop_covered(cargo: Vec<Finding>, source: &[Finding]) -> Vec<Finding> {
         .collect()
 }
 
-/// giong's checks over every package's source.
-fn source_findings(project: &Project) -> Vec<Finding> {
+/// giong's checks over every package's source (with their edits, which
+/// `giong fix` applies).
+pub fn source_findings(project: &Project) -> Vec<Finding> {
     let dirs: Vec<PathBuf> = project
         .packages()
         .filter_map(|p| p["manifest_path"].as_str())

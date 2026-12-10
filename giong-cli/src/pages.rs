@@ -5448,11 +5448,11 @@ Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code":
 
 ## What happened
 
-`giong fix` edits source files, and the project's git repository has changes that are not committed. Mixing its edits with yours would make them hard to tell apart or undo, so nothing was changed.
+`giong fix` edits source files, and the project's git repository has changes that are not committed: changed files, files git does not track, or no commit at all (a repository fresh from `git init`, as `giong new` leaves it). Mixing its edits with yours would make them hard to tell apart or undo, and git could not restore a file it never saw, so nothing was changed.
 
 ## How to fix it
 
-- Commit or stash your changes first, then run `giong fix`.
+- Commit or stash your changes first (in a new project, make its first commit: `git add -A && git commit -m init`), then run `giong fix`.
 - Or pass `--allow-dirty` to apply the fixes on top of them; `--dry-run` shows the edits first.
 
 [All error codes](README.md)
@@ -5463,7 +5463,7 @@ Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code":
 
 ## What happened
 
-`giong fix` runs `cargo clippy --fix` for the compiler's and clippy's machine-applicable suggestions, and it failed: usually because the code does not compile, so there is nothing for it to check. The fixes giong finds itself were still applied when they could be.
+`giong fix` builds the project with `cargo clippy` (or `cargo check`) to read the compiler's and clippy's machine-applicable suggestions, and the build failed: usually because the code does not compile. The suggestions of a build that fails are guesses (an error's suggestion can turn every `//!` into `//`), so nothing was changed, the fixes of giong's own checks included. When a round of fixes made code that compiled fail to build, those fixes were taken back.
 
 ## How to fix it
 
