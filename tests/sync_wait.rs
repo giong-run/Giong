@@ -872,6 +872,28 @@ fn interval_at_and_reset_move_the_schedule() {
 }
 
 #[test]
+fn interval_of_a_period_too_long_for_an_instant_ticks_once_and_waits() {
+    giong::block_on(async {
+        for behavior in [
+            MissedTickBehavior::Skip,
+            MissedTickBehavior::Burst,
+            MissedTickBehavior::Delay,
+        ] {
+            // The first tick is at once; the next one is past what an
+            // `Instant` can hold, and waits as a `sleep` that long does.
+            let mut every = interval(Duration::MAX);
+            every.set_missed_tick_behavior(behavior);
+            every.tick().await;
+            let next = timeout(Duration::from_millis(20), every.tick()).await;
+            assert!(next.is_err(), "{behavior:?}: ticked again");
+            every.reset();
+            let next = timeout(Duration::from_millis(20), every.tick()).await;
+            assert!(next.is_err(), "{behavior:?}: ticked after reset");
+        }
+    });
+}
+
+#[test]
 #[should_panic(expected = "period above zero")]
 fn interval_of_zero_panics() {
     let _ = interval(Duration::ZERO);
