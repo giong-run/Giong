@@ -797,3 +797,106 @@ fn short_polls_first_polls_a_long_task_after_the_short_ones() {
     }
     panic!("short polls did not come first in any of three runs: {runs:?}");
 }
+
+/// A waker lives in its task's block: one kept after the task finished, and
+/// after its runtime is gone, can still be woken and dropped, on any thread.
+#[test]
+fn a_waker_outlives_its_task_and_its_runtime() {
+    let kept: std::sync::Arc<std::sync::Mutex<Vec<std::task::Waker>>> = Default::default();
+    {
+        let kept = kept.clone();
+        giong::block_on(async move {
+            let mut handles = Vec::new();
+            for _ in 0..64 {
+                let kept = kept.clone();
+                handles.push(giong::spawn(async move {
+                    let mut once = false;
+                    std::future::poll_fn(|cx| {
+                        kept.lock().unwrap().push(cx.waker().clone());
+                        if once {
+                            std::task::Poll::Ready(())
+                        } else {
+                            once = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+        });
+    }
+    let wakers = std::mem::take(&mut *kept.lock().unwrap());
+    assert_eq!(wakers.len(), 128);
+    let (here, there) = wakers.split_at(64);
+    let there = there.to_vec();
+    std::thread::spawn(move || {
+        for w in there {
+            w.wake_by_ref();
+            w.wake();
+        }
+    })
+    .join()
+    .unwrap();
+    for w in here {
+        w.wake_by_ref();
+    }
+}
+
+/// A waker kept after its task finished does not wake the task that takes
+/// the finished task's slot next.
+#[test]
+fn a_stale_waker_does_not_wake_the_next_task_in_its_slot() {
+    giong::block_on(async {
+        let stale: Rc<RefCell<Option<std::task::Waker>>> = Rc::default();
+        let s = stale.clone();
+        giong::spawn(std::future::poll_fn(move |cx| {
+            *s.borrow_mut() = Some(cx.waker().clone());
+            std::task::Poll::Ready(())
+        }))
+        .await
+        .unwrap();
+        let polls = Rc::new(Cell::new(0));
+        let p = polls.clone();
+        let next = giong::spawn(std::future::poll_fn(move |_| {
+            p.set(p.get() + 1);
+            std::task::Poll::<()>::Pending
+        }));
+        giong::yield_now().await;
+        assert_eq!(polls.get(), 1);
+        stale.borrow_mut().take().unwrap().wake();
+        for _ in 0..4 {
+            giong::yield_now().await;
+        }
+        assert_eq!(polls.get(), 1, "the stale waker polled another task");
+        next.abort();
+    });
+}
+
+/// A task woken from another thread while its waker's last clone is
+/// dropped there: the block is given back by whichever side lets go last.
+#[test]
+fn wakers_dropped_on_other_threads_free_their_tasks() {
+    giong::block_on(async {
+        for round in 0..50 {
+            let (tx, rx) = std::sync::mpsc::channel::<std::task::Waker>();
+            let thread = std::thread::spawn(move || {
+                let w = rx.recv().unwrap();
+                w.wake();
+            });
+            let mut sent = Some(tx);
+            let task = giong::spawn(std::future::poll_fn(move |cx| match sent.take() {
+                Some(tx) => {
+                    tx.send(cx.waker().clone()).unwrap();
+                    std::task::Poll::Pending
+                }
+                None => std::task::Poll::Ready(round),
+            }));
+            assert_eq!(task.await.unwrap(), round);
+            thread.join().unwrap();
+        }
+    });
+}
