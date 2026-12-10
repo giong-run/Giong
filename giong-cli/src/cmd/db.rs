@@ -1199,7 +1199,7 @@ pub fn read_migrations(dir: &Path) -> Result<Vec<Migration>, Failure> {
             transaction,
         });
     }
-    out.sort_by_key(|m| m.version);
+    crate::order::sort_by_key(&mut out, |m| m.version);
     Ok(out)
 }
 

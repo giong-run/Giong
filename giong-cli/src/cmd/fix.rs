@@ -189,7 +189,7 @@ pub fn apply(root: &Path, fixes: Vec<Fix>) -> Applied {
     for (file, mut edits) in taken {
         let before = originals[&file].clone().expect("checked above");
         let mut text = before.clone();
-        edits.sort_by_key(|e| std::cmp::Reverse((e.start, e.end)));
+        crate::order::sort_by_key(&mut edits, |e| std::cmp::Reverse((e.start, e.end)));
         edits.dedup();
         for e in edits {
             text.replace_range(e.start..e.end, &e.replacement);
