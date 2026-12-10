@@ -24,7 +24,7 @@ use crate::versions;
 pub const COMMAND: Command = Command {
     name: "doctor",
     summary: "check that this machine and project are ready for giong",
-    usage: "giong doctor [--machine]\n\n\
+    usage: "giong doctor [--machine] [--offline]\n\n\
             Checks the Rust toolchain, the linker, the kernel and io_uring, the locked-memory and \
             open-files limits and a container's seccomp profile; inside a project also crates that \
             need Tokio, the dev profile, .env against .env.example, the port the service uses and \
@@ -106,6 +106,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         .iter()
         .filter(|f| f.severity == Severity::Warning)
         .count();
+    r.line(checked(&r));
     r.line(if errors + warnings == 0 {
         "Everything giong needs is here.".to_string()
     } else {
@@ -116,6 +117,56 @@ fn run(args: &Args) -> Result<Report, Failure> {
         )
     });
     Ok(r)
+}
+
+/// One line for people saying what was checked, from the report's data:
+/// the same facts the JSON document has.
+fn checked(r: &Report) -> String {
+    let get = |k: &str| r.data_value(k).cloned().unwrap_or(giong_json::Value::Null);
+    let mut parts = Vec::new();
+    if let Some(v) = get("rustc").as_str() {
+        parts.push(format!("Rust {v}"));
+    }
+    let mut system = get("os").as_str().unwrap_or("").to_string();
+    if let Some(k) = get("kernel").as_str() {
+        system += &format!(" {k}");
+    }
+    if let Some(a) = get("arch").as_str() {
+        system += &format!(" {a}");
+    }
+    if let Some(d) = get("driver").as_str() {
+        system += &format!(" ({d} driver)");
+    }
+    parts.push(system.trim().to_string());
+    if let Some(n) = get("cpus").as_u64() {
+        parts.push(format!("{n} CPUs"));
+    }
+    let files = get("open_files_limit");
+    if let Some(hard) = files["hard"].as_u64() {
+        parts.push(format!("open files {hard} (hard limit)"));
+    } else if let Some(soft) = files["soft"].as_u64() {
+        parts.push(format!("open files {soft}"));
+    }
+    let mut line = format!("Checked: {}", parts.join(", "));
+    if let Some(p) = get("project").as_str() {
+        line += &format!("; project {p}");
+        let giong = get("giong");
+        let mut versions: Vec<&str> = giong["locked"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(|v| v.as_str())
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+        if !versions.is_empty() {
+            line += &format!(" on giong {}", versions.join(", "));
+            if let Some(l) = giong["latest"].as_str() {
+                line += &format!(" (newest {l})");
+            }
+        }
+    }
+    line + "."
 }
 
 fn machine(r: &mut Report) {
@@ -928,6 +979,45 @@ mod tests {
             s.replace_range(e.start..e.end, &e.replacement);
         }
         s
+    }
+
+    /// The text says what was checked, so "nothing wrong" reads differently
+    /// from "nothing looked at"; the usage line names every flag.
+    #[test]
+    fn the_text_names_what_was_checked() {
+        let mut r = Report::new("doctor");
+        r.data("os", json!("linux"));
+        r.data("arch", json!("x86_64"));
+        r.data("cpus", json!(4));
+        r.data("rustc", json!("1.100.1"));
+        r.data("kernel", json!("6.18.5"));
+        r.data("driver", json!("io_uring"));
+        r.data("open_files_limit", json!({"soft": 1024, "hard": 20000}));
+        r.data("project", json!("/home/u/api"));
+        r.data(
+            "giong",
+            json!({"locked": {"giong": "1.6.17", "giong-web": "1.6.17"}, "cli": "1.6.17",
+                   "latest": "1.6.17"}),
+        );
+        assert_eq!(
+            checked(&r),
+            "Checked: Rust 1.100.1, linux 6.18.5 x86_64 (io_uring driver), 4 CPUs, open files \
+             20000 (hard limit); project /home/u/api on giong 1.6.17 (newest 1.6.17)."
+        );
+        let mut r = Report::new("doctor");
+        r.data("os", json!("macos"));
+        r.data("arch", json!("aarch64"));
+        r.data("cpus", json!(8));
+        r.data("driver", json!("kqueue"));
+        r.data("project", json!(null));
+        assert_eq!(
+            checked(&r),
+            "Checked: macos aarch64 (kqueue driver), 8 CPUs."
+        );
+        let usage = COMMAND.usage.lines().next().unwrap();
+        for f in COMMAND.flags {
+            assert!(usage.contains(&format!("--{}", f.name)), "{usage}");
+        }
     }
 
     /// Another process on the service's port is a problem, and the fix names
