@@ -763,7 +763,8 @@ pub fn classify(changed: &[PathBuf]) -> Option<Change> {
 
 /// Whether a changed file at `path`, under `root`, can matter to a running
 /// service only through its build: the code (`*.rs`), cargo's and the
-/// tools' settings, documentation (`*.md`), and the tests, benchmarks,
+/// tools' settings, documentation (`*.md` at the top of the project or
+/// under `docs/`), and the tests, benchmarks,
 /// examples and CI files no service reads. When such a change builds a
 /// binary identical to the one that serves, `giong dev` keeps it serving.
 /// Anything else (`.env`, a template, a static file, a migration read at
@@ -788,8 +789,13 @@ pub fn build_only(root: &Path, path: &Path) -> bool {
     let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if name.ends_with(".rs") || name.ends_with(".md") {
+    if name.ends_with(".rs") {
         return true;
+    }
+    // Markdown at the top or under docs/ is documentation; elsewhere
+    // (content/, templates/, static/) a service may read it at start-up.
+    if name.ends_with(".md") {
+        return !nested || first == Some("docs");
     }
     matches!(
         name,
@@ -1138,6 +1144,8 @@ mod tests {
         for rel in [
             "README.md",
             "docs/notes.md",
+            "docs/guide/setup.md",
+            "examples/basic/README.md",
             "src/main.rs",
             "src/api/users.rs",
             "build.rs",
@@ -1162,6 +1170,9 @@ mod tests {
             "templates/page.html",
             "proto/service.proto",
             "tests",
+            "content/post.md",
+            "templates/prompt.md",
+            "static/about.md",
         ] {
             assert!(!build_only(root, &root.join(rel)), "{rel}");
         }
