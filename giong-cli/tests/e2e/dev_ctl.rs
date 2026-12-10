@@ -623,7 +623,10 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
             #[cfg(windows)]
             {
                 drop(f);
-                f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+                f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -638,7 +641,10 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
     }
     let still_writing = !writer.is_finished();
     writer.join().unwrap();
-    assert!(still_writing, "never said building while the file was written: {v:#}");
+    assert!(
+        still_writing,
+        "never said building while the file was written: {v:#}"
+    );
     assert_eq!(v["data"]["state"], "building", "{v:#}");
     wait_built(&dir, port, 2);
 }
