@@ -394,7 +394,21 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
     );
     assert!(failure["stopped_pid"].is_u64(), "{v:#}");
     assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{v:#}");
+    // The place of the first error, in the fields giong check uses.
+    assert_eq!(v["findings"][0]["file"], "src/main.rs", "{v:#}");
+    assert_eq!(v["findings"][0]["line"], 1, "{v:#}");
+    assert!(v["findings"][0]["column"].is_u64(), "{v:#}");
     assert!(v["data"]["service_pid"].is_null(), "{v:#}");
+    // giong dev logs says why too: the service's output has no word of it.
+    let logs = dev(&dir, &["logs"], port).run().report("dev");
+    assert_eq!(logs["findings"][0]["code"], "GIONG-E5009", "{logs:#}");
+    assert!(
+        logs["findings"][0]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mismatched types"),
+        "{logs:#}"
+    );
 
     // Back to working code: it serves without anything else to do.
     dir.write("src/main.rs", SERVICE);
@@ -425,6 +439,21 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
             .unwrap_or("")
             .contains("e2e boot failure"),
         "the service's last lines are missing: {v:#}"
+    );
+    // The panic's message is the title, its place the finding's, and the
+    // backtrace keeps only the project's own frames.
+    assert_eq!(
+        failure["title"], "the service panicked: e2e boot failure",
+        "{v:#}"
+    );
+    assert_eq!(failure["file"], "src/main.rs", "{v:#}");
+    assert_eq!(failure["line"], 1, "{v:#}");
+    assert!(
+        !failure["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lang_start"),
+        "{v:#}"
     );
     assert!(
         failure["fix"].as_str().is_some_and(|f| !f.is_empty()),
@@ -494,6 +523,368 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
         Duration::from_secs(240),
         || answers(port),
     );
+}
+
+/// How many events of this kind the background runner has written.
+fn events(dir: &TempDir, event: &str) -> usize {
+    std::fs::read_to_string(dir.join(".giong/runner.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == event)
+        .count()
+}
+
+/// Waits until the runner has built `n` times and the build serves again.
+fn wait_built(dir: &TempDir, port: u16, n: usize) -> giong_json::Value {
+    wait_for(
+        &format!("build number {n}"),
+        Duration::from_secs(240),
+        || events(dir, "built") >= n,
+    );
+    let mut last = giong_json::Value::Null;
+    wait_for("the build to serve", Duration::from_secs(60), || {
+        last = status(dir, port);
+        last["data"]["state"] == "serving"
+    });
+    last
+}
+
+/// A change that cannot change what runs (a README, a test) still builds,
+/// cargo decides that, but when the binary comes out the same, the build
+/// that serves keeps serving: no restart, no state lost. A file the service
+/// may read at run time restarts it even then.
+#[test]
+fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
+    if !has_command("dev")
+        || !toolchain("a_change_that_leaves_the_binary_as_it_is_does_not_restart")
+    {
+        return;
+    }
+    let dir = project("devctl-same");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let v = status(&dir, port);
+    let first = v["data"]["service_pid"].as_u64().expect("a service pid");
+
+    dir.write("README.md", "# devctl\n\nNotes.\n");
+    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
+    wait_built(&dir, port, 2);
+    // A restart would follow the build at once.
+    std::thread::sleep(Duration::from_millis(1500));
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+    assert_eq!(v["data"]["restarts"], 0, "{v:#}");
+    assert!(answers(port));
+
+    // A file outside the code that the service could read when it starts.
+    dir.write("static/page.html", "<p>hello</p>\n");
+    wait_built(&dir, port, 3);
+    wait_for("the restart", Duration::from_secs(60), || {
+        status(&dir, port)["data"]["restarts"] == 1
+    });
+    let v = status(&dir, port);
+    assert_ne!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+    assert!(answers(port));
+}
+
+/// From the moment a save is seen until the build of it serves, `giong dev
+/// status` says `building` (or `starting`), never `serving` with the old
+/// code: an agent that asks right after a save must not take old answers
+/// for its change. A file still being written keeps giong dev waiting for
+/// it to settle; the state says `building` already.
+#[test]
+fn status_says_building_from_the_moment_a_change_is_seen() {
+    if !has_command("dev") || !toolchain("status_says_building_from_the_moment_a_change_is_seen") {
+        return;
+    }
+    let dir = project("devctl-seen");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    assert_eq!(status(&dir, port)["data"]["state"], "serving");
+    let path = dir.join("README.md");
+    let writer = std::thread::spawn(move || {
+        let mut f = std::fs::File::create(&path).unwrap();
+        for _ in 0..80 {
+            f.write_all(b"a line\n").unwrap();
+            f.flush().unwrap();
+            // NTFS updates a file's size and time in its directory entry,
+            // which is what the poller reads, only when a handle closes:
+            // there the file is written in steps that each close.
+            #[cfg(windows)]
+            {
+                drop(f);
+                f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    // The file is written for 4 s and never settles before that: giong dev
+    // must say building while it is, within the poller's look (250 ms on
+    // macOS and Windows) plus however long a slow CI machine takes.
+    let mut v = status(&dir, port);
+    while v["data"]["state"] != "building" && !writer.is_finished() {
+        std::thread::sleep(Duration::from_millis(100));
+        v = status(&dir, port);
+    }
+    let still_writing = !writer.is_finished();
+    writer.join().unwrap();
+    assert!(
+        still_writing,
+        "never said building while the file was written: {v:#}"
+    );
+    assert_eq!(v["data"]["state"], "building", "{v:#}");
+    wait_built(&dir, port, 2);
+}
+
+/// A container runtime that runs nothing: `docker` for `giong db up` and
+/// `giong dev`, keeping the one container's state in `FAKE_DOCKER_DIR` and
+/// every call in its `calls` file.
+#[cfg(unix)]
+const FAKE_DOCKER: &str = r#"echo "$*" >> "$FAKE_DOCKER_DIR/calls"
+st="$FAKE_DOCKER_DIR/state"
+case "$1" in
+  info) case "$*" in *OSType*) echo linux ;; *) echo 27.5.1 ;; esac ;;
+  inspect)
+    [ -f "$st" ] || exit 1
+    case "$*" in
+      *State.Running*) if [ "$(cat "$st")" = running ]; then echo true; else echo false; fi ;;
+      *) cat "$st" ;;
+    esac ;;
+  run) echo running > "$st"; echo 0123456789ab ;;
+  start) echo running > "$st"; echo "$2" ;;
+  stop) echo exited > "$st"; echo "$2" ;;
+  exec) cat > /dev/null; echo PONG ;;
+  volume) if [ "$2" = inspect ]; then exit 1; fi ;;
+esac
+exit 0"#;
+
+/// `giong dev stop` stops the database container `giong db up` started
+/// (its data kept): the next `giong dev` starts it again, rather than
+/// starting a service whose database does not answer.
+#[cfg(unix)]
+#[test]
+fn the_next_start_starts_the_database_that_stop_stopped() {
+    if !has_command("dev") || !toolchain("the_next_start_starts_the_database_that_stop_stopped") {
+        return;
+    }
+    let dir = TempDir::new("devctl-db");
+    // giong db up starts Redis for a manifest that names giong-redis: in a
+    // table cargo ignores, so the build stays offline.
+    new_package(
+        &dir,
+        "devctl",
+        "\n[package.metadata.e2e]\ngiong-redis = \"1\"\n",
+    );
+    dir.write("src/main.rs", SERVICE);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    // Stops the runner if the test fails half-way (the container is fake).
+    let _stop = StopOnDrop(&dir);
+    // Where giong dev does not watch: its calls are not changes.
+    let fake = dir.join("target/fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let with_docker = |run: Run| {
+        run.env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+    };
+    let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+    let port = free_port();
+    let redis = free_port();
+    // The database answers on its port once giong db up has recorded it.
+    let db_json = dir.join(".giong/db.json");
+    let listener = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !db_json.exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TcpListener::bind(("127.0.0.1", redis)).unwrap()
+    });
+    let out = with_docker(
+        giong(["db", "up", "--json", "--port", &redis.to_string()])
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home")),
+    )
+    .timeout(Duration::from_secs(120))
+    .run();
+    out.expect_code(0);
+    let _redis = listener.join().unwrap();
+
+    let out = with_docker(dev(&dir, &["--background"], port)).run();
+    out.expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let out = with_docker(dev(&dir, &["stop"], port)).run();
+    out.expect_code(0);
+    assert_eq!(
+        out.report("dev")["data"]["stopped"][1]["kind"],
+        "db",
+        "{}",
+        out.dump()
+    );
+    assert!(
+        calls().contains("\nstop giong-devctl-redis-"),
+        "{}",
+        calls()
+    );
+    let v = with_docker(dev(&dir, &["status"], port))
+        .run()
+        .report("dev");
+    assert_eq!(v["data"]["processes"][0]["running"], false, "{v:#}");
+    // A second stop has nothing left to stop.
+    let out = with_docker(dev(&dir, &["stop"], port)).run();
+    assert_eq!(
+        out.report("dev")["data"]["stopped"],
+        giong_json::json!([]),
+        "{}",
+        out.dump()
+    );
+
+    let before = calls().matches("\nstart ").count();
+    let out = with_docker(dev(&dir, &["--background"], port)).run();
+    out.expect_code(0);
+    assert_eq!(
+        calls().matches("\nstart ").count(),
+        before + 1,
+        "{}",
+        calls()
+    );
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let v = with_docker(dev(&dir, &["status"], port))
+        .run()
+        .report("dev");
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
+    let out = with_docker(dev(&dir, &["stop"], port)).run();
+    out.expect_code(0);
+}
+
+/// Two projects with the same LISTEN (every `giong new` project has
+/// 127.0.0.1:8080 in `.env.example`): the second gets `GIONG-E5014` naming
+/// the first, never the service's panic and its backtrace. With a giong
+/// that takes giong dev's sockets, giong dev binds first and says so before
+/// it builds; with a service that binds by itself, the finding still names
+/// the holder, and its last lines keep no frame of the standard library.
+/// Unix only: on Windows giong dev binds nothing itself (no socket hand-off),
+/// and Windows lets the second service bind the same port, so there is no
+/// holder to name.
+#[cfg(unix)]
+#[test]
+fn a_second_project_on_the_same_port_is_told_who_holds_it() {
+    if !has_command("dev") || !toolchain("a_second_project_on_the_same_port_is_told_who_holds_it") {
+        return;
+    }
+    let port = free_port();
+    let example = format!("LISTEN=127.0.0.1:{port}\n");
+    let first = project("devctl-port-a");
+    let _stop = StopOnDrop(&first);
+    first.write(".env.example", &example);
+    // One list of runners for the three, where the first does not watch
+    // (a runner's entry there would be a change to it).
+    let home = first.join("target/home");
+    dev(&first, &["--background"], port)
+        .env("GIONG_HOME", &home)
+        .run()
+        .expect_code(0);
+    wait_for(
+        "the first service to answer",
+        Duration::from_secs(240),
+        || answers(port),
+    );
+    let holder = format!("giong dev of {} listens there", first.path().display());
+
+    // A service on a giong of its own (a path dependency named giong).
+    let second = TempDir::new("devctl-port-b");
+    new_package(
+        &second,
+        "devctlb",
+        "\n[dependencies]\ngiong = { path = \"fakegiong\" }\n",
+    );
+    second.write(
+        "fakegiong/Cargo.toml",
+        "[package]\nname = \"giong\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    second.write("fakegiong/src/lib.rs", "");
+    second.write(".env.example", &example);
+    let out = dev(&second, &["--background"], port)
+        .env("GIONG_HOME", &home)
+        .run();
+    let v = out.report("dev");
+    assert_ne!(out.code(), 0, "{}", out.dump());
+    assert_eq!(v["error"]["code"], "GIONG-E5014", "{}", out.dump());
+    assert!(
+        v["error"]["fix"].as_str().unwrap_or("").contains(&holder),
+        "the fix does not name the first project: {}",
+        out.dump()
+    );
+    assert!(!out.stdout.contains("panicked"), "{}", out.dump());
+
+    // A service that binds the port by itself and panics.
+    let third = project("devctl-port-c");
+    let _stop_third = StopOnDrop(&third);
+    third.write(".env.example", &example);
+    let out = dev(&third, &["--background"], port)
+        .env("GIONG_HOME", &home)
+        .run();
+    let v = out.report("dev");
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    let f = &v["findings"][0];
+    assert_eq!(f["code"], "GIONG-E5014", "{}", out.dump());
+    assert!(
+        f["fix"].as_str().unwrap_or("").contains(&holder),
+        "the fix does not name the first project: {}",
+        out.dump()
+    );
+    assert_eq!(f["file"], "src/main.rs", "{}", out.dump());
+    assert!(!out.stdout.contains("lang_start"), "{}", out.dump());
+    assert!(answers(port), "the first project stopped serving");
+}
+
+/// A service that could not start until `.env` gave it a setting, then
+/// did: that start is a restart like any other (`giong db up` writing
+/// `DATABASE_URL` is the usual case).
+#[test]
+fn a_start_after_a_failed_one_counts_as_a_restart() {
+    if !has_command("dev") || !toolchain("a_start_after_a_failed_one_counts_as_a_restart") {
+        return;
+    }
+    let dir = project("devctl-recover");
+    let _stop = StopOnDrop(&dir);
+    dir.write(
+        "src/main.rs",
+        &SERVICE.replace(
+            "fn main() {",
+            "fn main() {\n    std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");",
+        ),
+    );
+    let port = free_port();
+    let out = dev(&dir, &["--background"], port)
+        .env_remove("E2E_NEEDED")
+        .run();
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    dir.write(".env", "E2E_NEEDED=1\n");
+    wait_for("the service to serve", Duration::from_secs(240), || {
+        status(&dir, port)["data"]["state"] == "serving"
+    });
+    assert!(answers(port));
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["restarts"], 1, "{v:#}");
 }
 
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
