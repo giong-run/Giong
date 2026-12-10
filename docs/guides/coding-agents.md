@@ -32,7 +32,7 @@ giong dev --background          # once: builds, serves on 127.0.0.1, returns whe
 # ... edit the code: the runner rebuilds on every save and swaps the new build in ...
 giong dev wait --json           # after each edit: returns once the files as they are now serve (exit 0) or failed (exit 1, the error)
 curl http://127.0.0.1:8080/health
-giong dev status --json         # is it up, where, and why not (failure: code, cause, last lines, fix)
+giong dev status --json         # is it up, where, and why not (failure: code, cause, last lines, fix); recent_errors: the last panics, with route and file:line
 giong dev logs --lines 50       # what the service printed
 giong check --json              # compiler, clippy and giong's own checks: run before calling it done
 giong fix                       # applies the fixes that need no judgement

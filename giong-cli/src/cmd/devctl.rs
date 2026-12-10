@@ -253,6 +253,15 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
         "background": background,
         "started_at": if running { state["started_at"].clone() } else { Value::Null },
         "processes": processes,
+        // The last panics of the build that serves, read from its output
+        // (with the request when giong-web's Logger said which), and the
+        // first warnings of the last build.
+        "recent_errors": if running && state["recent_errors"].is_array() {
+            state["recent_errors"].clone()
+        } else {
+            json!([])
+        },
+        "warnings": if running { state["warnings"].clone() } else { Value::Null },
     });
     (doc, findings)
 }
@@ -348,6 +357,35 @@ fn status_lines(p: &Value) -> Vec<String> {
             },
             p["restarts"].as_u64().unwrap_or(0),
         ));
+        for e in p["recent_errors"].as_array().into_iter().flatten() {
+            out.push(format!("  Panicked: {}", runtime_error_line(e)));
+        }
+        let warnings = p["warnings"]["count"].as_u64().unwrap_or(0);
+        if warnings > 0 {
+            let first: Vec<String> = p["warnings"]["first"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .map(|w| {
+                    let at = match (w["file"].as_str(), w["line"].as_u64()) {
+                        (Some(f), Some(l)) => format!(" ({f}:{l})"),
+                        _ => String::new(),
+                    };
+                    format!("{}{at}", w["title"].as_str().unwrap_or(""))
+                })
+                .collect();
+            out.push(format!(
+                "  The last build has {warnings} {}: {}{} (giong check lists them)",
+                if warnings == 1 { "warning" } else { "warnings" },
+                first.join("; "),
+                if warnings as usize > first.len() {
+                    "; ..."
+                } else {
+                    ""
+                }
+            ));
+        }
         out.push("  Output: giong dev logs. Stop: giong dev stop.".to_string());
     } else {
         out.push(format!("giong dev does not run in {root}"));
@@ -367,6 +405,23 @@ fn status_lines(p: &Value) -> Vec<String> {
         ));
     }
     out
+}
+
+/// One runtime error of `recent_errors`, for people: the request when it
+/// is known, the message and the place.
+fn runtime_error_line(e: &Value) -> String {
+    let request = match (e["method"].as_str(), e["path"].as_str()) {
+        (Some(m), Some(p)) => match e["route"].as_str() {
+            Some(r) if r != p => format!("{m} {p} (route {r}): "),
+            _ => format!("{m} {p}: "),
+        },
+        _ => String::new(),
+    };
+    let at = match (e["file"].as_str(), e["line"].as_u64()) {
+        (Some(f), Some(l)) => format!(" at {f}:{l}:{}", e["column"].as_u64().unwrap_or(1)),
+        _ => String::new(),
+    };
+    format!("{request}{}{at}", e["message"].as_str().unwrap_or(""))
 }
 
 /// `giong dev status [--all]`.
@@ -1252,6 +1307,48 @@ mod tests {
     }
 
     #[test]
+    fn status_lines_show_recent_panics_and_warnings() {
+        let p = json!({"root": "/p", "running": true, "pid": 7, "service_pid": 8,
+                       "state": "serving", "urls": ["http://127.0.0.1:8080"], "restarts": 0,
+                       "background": true, "failure": null, "processes": [],
+                       "recent_errors": [
+                           {"message": "no user 7", "file": "src/routes.rs", "line": 12,
+                            "column": 5, "method": "GET", "path": "/users/7",
+                            "route": "/users/{id}"},
+                           {"message": "lost", "file": null, "line": null, "column": null,
+                            "method": null, "path": null, "route": null}],
+                       "warnings": {"count": 4, "first": [
+                           {"code": "GIONG-E5023", "title": "unused variable: `x`",
+                            "file": "src/main.rs", "line": 3, "column": 9}]}});
+        let lines = status_lines(&p);
+        assert!(
+            lines.contains(
+                &"  Panicked: GET /users/7 (route /users/{id}): no user 7 at \
+                                 src/routes.rs:12:5"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"  Panicked: lost".to_string()),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(
+                &"  The last build has 4 warnings: unused variable: `x` \
+                                 (src/main.rs:3); ... (giong check lists them)"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+        // None: nothing said.
+        let mut quiet = p.clone();
+        quiet["recent_errors"] = json!([]);
+        quiet["warnings"] = json!({"count": 0, "first": []});
+        assert_eq!(status_lines(&quiet).len(), 2, "{:#?}", status_lines(&quiet));
+    }
+
+    #[test]
     fn logs_reach_into_the_older_part_of_the_log() {
         let dir = std::env::temp_dir().join(format!("giong-devctl-log-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1286,6 +1383,8 @@ mod tests {
         let (p, findings) = project_status(&root);
         assert_eq!(p["running"], false);
         assert_eq!(p["state"], "stopped");
+        assert_eq!(p["recent_errors"], json!([]));
+        assert_eq!(p["warnings"], Value::Null);
         assert!(findings.is_empty());
         // A dev.json whose process is gone.
         fs::write(

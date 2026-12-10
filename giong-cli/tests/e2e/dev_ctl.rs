@@ -1141,3 +1141,84 @@ fn wait_ends_at_its_timeout_with_a_coded_error() {
     out.expect_code(0);
     assert!(answers(port));
 }
+
+/// SERVICE with a handler that panics on `/boom`, caught and answered with
+/// a `500` and the line giong-web's `Logger` writes for it, and a warning
+/// in its code.
+const PANICKY: &str = r##"use std::io::{Read, Write};
+fn main() {
+    let unused_here = 1;
+    let port = std::env::var("E2E_PORT").expect("E2E_PORT");
+    let l = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    println!("dev-ctl service listening on {port}");
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).unwrap_or(0);
+        if buf[..n].starts_with(b"GET /boom") {
+            let caught = std::panic::catch_unwind(|| -> () { panic!("no user 7") });
+            assert!(caught.is_err());
+            println!(r#"{{"level":"error","event":"request","method":"GET","path":"/boom","route":"/boom","status":500,"error":{{"code":"GIONG-E1210","detail":"internal error","cause":"the handler panicked: no user 7"}}}}"#);
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"##;
+
+/// After a request panics in a handler, `giong dev status` names the panic,
+/// where it happened and the request (`recent_errors`), and the last
+/// build's warnings; a new build that serves starts with none.
+#[test]
+fn status_names_recent_panics_and_the_builds_warnings() {
+    if !has_command("dev") || !toolchain("status_names_recent_panics_and_the_builds_warnings") {
+        return;
+    }
+    let dir = project("devctl-panics");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", PANICKY);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
+    let warnings = &v["data"]["warnings"];
+    assert!(warnings["count"].as_u64() >= Some(1), "{v:#}");
+    assert!(
+        warnings["first"][0]["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unused_here"),
+        "{v:#}"
+    );
+    assert_eq!(warnings["first"][0]["file"], "src/main.rs", "{v:#}");
+
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+    let mut v = status(&dir, port);
+    wait_for("the panic in status", Duration::from_secs(10), || {
+        v = status(&dir, port);
+        v["data"]["recent_errors"][0]["route"] == "/boom"
+    });
+    let e = &v["data"]["recent_errors"][0];
+    assert_eq!(e["message"], "no user 7", "{v:#}");
+    assert_eq!(e["method"], "GET", "{v:#}");
+    assert_eq!(e["file"], "src/main.rs", "{v:#}");
+    assert_eq!(e["line"], 12, "{v:#}");
+    // A new build that serves starts with no panics, and no warnings.
+    dir.write(
+        "src/main.rs",
+        &PANICKY.replace("    let unused_here = 1;\n", ""),
+    );
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
+    assert_eq!(v["data"]["warnings"]["count"], 0, "{v:#}");
+}

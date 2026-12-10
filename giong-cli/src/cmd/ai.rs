@@ -195,7 +195,8 @@ fn dev_flow(offer: &Offer) -> &'static str {
      with `curl` on the printed address; not what you expected: ask `giong dev status --json`.\n\
      4. `giong dev status --json` says whether it is building, starting, serving or failed\n   \
      (`state`) and its `urls`; when it failed, `failure` says why: `code`, `title`, the\n   \
-     compiler's errors or the service's last lines in `detail`, and `fix`.\n   \
+     compiler's errors or the service's last lines in `detail`, and `fix`. A request that\n   \
+     answered `500`: `recent_errors` holds the last panics, with the route and `file`:`line`.\n   \
      `giong dev logs --lines 100` shows the service's output and requests.\n\
      5. `giong dev stop` when you are done. `--all` on `status` and `stop` covers every project\n   \
      on this machine.\n\n\

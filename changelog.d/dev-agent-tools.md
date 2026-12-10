@@ -1,5 +1,12 @@
 ### Added
 
+- **giong-cli**: `giong dev status` (text and `--json`) has two new fields:
+  `recent_errors`, the last 5 panics of the build that serves, read from the service's
+  output, each with its message, `file`, `line` and `column`, and the request (`method`,
+  `path`, `route`, `request_id`) when giong-web's `Logger` logged the `500` it answered
+  with; and `warnings`, the `count` of the last build's compiler warnings and the `first`
+  5. An agent whose request got a `500` no longer has to search `giong dev logs` for the
+  panic.
 - **giong-cli**: `giong dev wait [--timeout S]` returns once the build of the files as they
   are now serves, or has failed: exit status 0 with the status's document, or 1 with the
   compiler's errors or the service's failure. An agent saves, runs `giong dev wait --json`,
