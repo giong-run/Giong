@@ -172,8 +172,12 @@ pub const COMMAND: Command = Command {
 /// taking new connections at the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
-/// The last lines of a service's output kept for a report.
+/// The last lines of a service's output kept for a report, once its
+/// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
+/// The last lines kept to make those of: a panic's backtrace alone can be
+/// a hundred lines, and its message comes before them.
+const TAIL_RAW: usize = 400;
 
 fn run(args: &Args) -> Result<Report, Failure> {
     match args.words.first().map(String::as_str) {
@@ -1495,7 +1499,7 @@ impl Dev {
                         };
                     }
                     if let Ok(mut t) = tail.lock() {
-                        if t.len() == TAIL {
+                        if t.len() == TAIL_RAW {
                             t.pop_front();
                         }
                         t.push_back(String::from_utf8_lossy(&line).trim_end().to_string());
@@ -1603,6 +1607,11 @@ impl Dev {
             None => "for an unknown reason".to_string(),
         };
         let tail = tail_text(service);
+        let panic = panic_of(&tail_lines(service), &self.project.root);
+        let place = |f: Finding| match &panic {
+            Some(p) => f.at(p.file.clone(), p.line, p.column),
+            None => f,
+        };
         if says_port_in_use(&tail) {
             let port = self.addresses.first().map(|a| a.port());
             let ours = port
@@ -1624,11 +1633,11 @@ impl Dev {
             } else {
                 port.and_then(devctl::port_owner_fix)
             };
-            return Finding::new(
+            return place(Finding::new(
                 Code::PORT_IN_USE,
                 Severity::Error,
                 format!("the service stopped {how}: its port is in use"),
-            )
+            ))
             .detail(tail)
             .fix(owner.unwrap_or_else(|| {
                 "another program listens on the service's port (a service started by hand?): \
@@ -1637,13 +1646,13 @@ impl Dev {
             }));
         }
         let fix = exit_fix(&tail, &self.log_path);
-        Finding::new(
-            Code::SERVICE_EXITED,
-            Severity::Error,
-            format!("the service stopped {how}"),
-        )
-        .detail(tail)
-        .fix(fix)
+        let title = match &panic {
+            Some(p) => format!("the service panicked: {}", p.message),
+            None => format!("the service stopped {how}"),
+        };
+        place(Finding::new(Code::SERVICE_EXITED, Severity::Error, title))
+            .detail(tail)
+            .fix(fix)
     }
 
     fn build_json(&self) -> Value {
@@ -2037,7 +2046,7 @@ fn build_failure(findings: &[Finding], errors: usize) -> Finding {
             None => f.title.clone(),
         })
         .collect();
-    Finding::new(
+    let finding = Finding::new(
         Code::BUILD_FAILED,
         Severity::Error,
         format!(
@@ -2046,7 +2055,16 @@ fn build_failure(findings: &[Finding], errors: usize) -> Finding {
         ),
     )
     .detail(first.join("\n"))
-    .fix("fix the code and save: giong dev builds and starts it again")
+    .fix("fix the code and save: giong dev builds and starts it again");
+    // The first error's place, where giong check gives one.
+    match findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .find_map(|f| f.place.as_ref())
+    {
+        Some(p) => finding.at(p.file.clone(), p.line, p.column),
+        None => finding,
+    }
 }
 
 /// A service that returned from `main` (status 0) while giong dev watched.
@@ -2119,6 +2137,18 @@ fn watch_limit() -> Finding {
 /// read everything (half a second at most: a program it started may hold
 /// its output open).
 fn tail_text(service: &Service) -> String {
+    let lines = tail_lines(service);
+    let trimmed = trim_backtraces(&lines, None);
+    trimmed[trimmed.len().saturating_sub(TAIL)..]
+        .join("\n")
+        .trim_matches('\n')
+        .to_string()
+}
+
+/// Every line kept of a service that ended ([`TAIL_RAW`]), once its
+/// output threads have read everything (half a second at most: a program
+/// it started may hold its output open).
+fn tail_lines(service: &Service) -> Vec<String> {
     let until = Instant::now() + Duration::from_millis(500);
     while service.readers.iter().any(|r| !r.is_finished()) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
@@ -2126,8 +2156,123 @@ fn tail_text(service: &Service) -> String {
     service
         .tail
         .lock()
-        .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
+        .map(|t| t.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+/// A panic in a service's output: its message and where it happened.
+#[derive(Debug, PartialEq, Eq)]
+struct Panic {
+    message: String,
+    file: String,
+    line: u32,
+    column: u32,
+}
+
+/// The first panic in `lines`: `thread 'x' panicked at src/main.rs:78:38:`
+/// with the message on the next line (Rust 1.73 and later), or `panicked at
+/// 'message', src/main.rs:78:38` (before). A file under `root` is given
+/// relative to it, as `giong check` gives places.
+fn panic_of(lines: &[String], root: &Path) -> Option<Panic> {
+    let (i, rest) = lines.iter().enumerate().find_map(|(i, l)| {
+        let at = l.find("panicked at ")?;
+        l.starts_with("thread ")
+            .then(|| (i, l[at + "panicked at ".len()..].trim_end()))
+    })?;
+    let (message, place) = if let Some(quoted) = rest.strip_prefix('\'') {
+        let (message, place) = quoted.rsplit_once("', ")?;
+        (message.to_string(), place)
+    } else {
+        let place = rest.strip_suffix(':').unwrap_or(rest);
+        let message = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .take_while(|l| {
+                !l.starts_with("note: ")
+                    && !l.starts_with("stack backtrace:")
+                    && !l.starts_with("thread ")
+            })
+            .find(|l| !l.is_empty())?;
+        (message.to_string(), place)
+    };
+    let mut parts = place.rsplitn(3, ':');
+    let column = parts.next()?.parse().ok()?;
+    let line = parts.next()?.parse().ok()?;
+    let file = parts.next()?;
+    let file = Path::new(file)
+        .strip_prefix(root)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| file.to_string());
+    let mut message = message;
+    if message.chars().count() > 300 {
+        message = message.chars().take(300).collect::<String>() + "...";
+    }
+    Some(Panic {
+        message,
+        file,
+        line,
+        column,
+    })
+}
+
+/// `lines` with each backtrace (`RUST_BACKTRACE=1`, which giong dev sets)
+/// cut to the frames of the project's own code: those whose file is
+/// relative (`at ./src/main.rs:78:38`) or under `root`. The standard
+/// library's and the dependencies' frames, often a hundred lines a panic,
+/// are counted in the backtrace's first line instead; `.giong/dev.log`
+/// keeps them all.
+pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<String> {
+    let frame = |l: &str| {
+        let t = l.trim_start();
+        t.split_once(": ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let location = |l: &str| l.trim_start().strip_prefix("at ").map(str::to_string);
+    let own = |path: &str| {
+        !path.starts_with('/')
+            && !path.starts_with('\\')
+            && !path.get(1..3).is_some_and(|p| p == ":\\")
+            || root.is_some_and(|r| Path::new(path).starts_with(r))
+    };
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() != "stack backtrace:" {
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        let mut kept = Vec::new();
+        let mut left_out = 0;
+        let mut j = i + 1;
+        while j < lines.len() && frame(&lines[j]) {
+            let at = lines.get(j + 1).and_then(|l| location(l));
+            if at.as_deref().is_some_and(own) {
+                kept.push(lines[j].clone());
+                kept.push(lines[j + 1].clone());
+            } else {
+                left_out += 1;
+            }
+            j += if at.is_some() { 2 } else { 1 };
+        }
+        if lines
+            .get(j)
+            .is_some_and(|l| l.trim_start().starts_with("note: Some details are omitted"))
+        {
+            j += 1;
+        }
+        out.push(if left_out == 0 {
+            lines[i].clone()
+        } else {
+            format!(
+                "stack backtrace ({left_out} frames of the standard library and dependencies \
+                 left out; .giong/dev.log has them):"
+            )
+        });
+        out.extend(kept);
+        i = j;
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -2866,6 +3011,91 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_panic_gives_its_message_and_place() {
+        let root = Path::new("/home/k/api");
+        let new = lines(
+            "listening\n\
+             thread 'giong-worker-0' panicked at src/main.rs:78:38:\n\
+             bind LISTEN: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\n\
+             note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\
+             thread 'giong-worker-1' panicked at src/main.rs:78:38:\n\
+             bind LISTEN: second",
+        );
+        assert_eq!(
+            panic_of(&new, root),
+            Some(Panic {
+                message: "bind LISTEN: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }"
+                    .into(),
+                file: "src/main.rs".into(),
+                line: 78,
+                column: 38,
+            })
+        );
+        let old = lines("thread 'main' panicked at 'boom, really', /home/k/api/src/lib.rs:3:5");
+        assert_eq!(
+            panic_of(&old, root),
+            Some(Panic {
+                message: "boom, really".into(),
+                file: "src/lib.rs".into(),
+                line: 3,
+                column: 5,
+            })
+        );
+        let dep =
+            lines("thread 'main' panicked at /home/k/.cargo/registry/src/x/lib.rs:9:1:\noops");
+        assert_eq!(
+            panic_of(&dep, root).map(|p| p.file),
+            Some("/home/k/.cargo/registry/src/x/lib.rs".into())
+        );
+        assert_eq!(panic_of(&lines("Error: no database"), root), None);
+        assert_eq!(
+            panic_of(&lines("a log line says panicked at noon"), root),
+            None
+        );
+    }
+
+    #[test]
+    fn a_backtrace_keeps_only_the_projects_own_frames() {
+        let text = "thread 'main' panicked at src/main.rs:4:5:\n\
+                    boom\n\
+                    stack backtrace:\n\
+                    \x20  0: __rustc::rust_begin_unwind\n\
+                    \x20            at /rustc/abc/library/std/src/panicking.rs:676:5\n\
+                    \x20  1: core::panicking::panic_fmt\n\
+                    \x20            at /rustc/abc/library/core/src/panicking.rs:80:14\n\
+                    \x20  2: giong_web::router::dispatch\n\
+                    \x20  3: api::main\n\
+                    \x20            at ./src/main.rs:4:5\n\
+                    \x20  4: api::util::helper\n\
+                    \x20            at /home/k/api/src/util.rs:9:1\n\
+                    \x20  5: std::rt::lang_start\n\
+                    \x20            at /rustc/abc/library/std/src/rt.rs:206:5\n\
+                    note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n\
+                    after";
+        let out = trim_backtraces(&lines(text), Some(Path::new("/home/k/api")));
+        assert_eq!(
+            out,
+            lines(
+                "thread 'main' panicked at src/main.rs:4:5:\n\
+                 boom\n\
+                 stack backtrace (4 frames of the standard library and dependencies left out; .giong/dev.log has them):\n\
+                 \x20  3: api::main\n\
+                 \x20            at ./src/main.rs:4:5\n\
+                 \x20  4: api::util::helper\n\
+                 \x20            at /home/k/api/src/util.rs:9:1\n\
+                 after"
+            )
+        );
+        // Lines that only look like a backtrace's are kept.
+        let plain = lines("stack backtrace:\nnot a frame\n12: also kept");
+        assert_eq!(trim_backtraces(&plain, None), plain);
+    }
+
     #[test]
     fn a_service_without_its_database_is_told_to_start_it() {
         let log = Path::new(".giong/dev.log");
@@ -2927,6 +3157,8 @@ mod tests {
             f.detail
         );
         assert!(!f.detail.contains("warning"));
+        let p = f.place.as_ref().expect("the first error's place");
+        assert_eq!((p.file.as_str(), p.line, p.column), ("src/main.rs", 1, 2));
         assert_eq!(
             build_failure(&errors[..1], 1).title,
             "the build failed (1 error)"

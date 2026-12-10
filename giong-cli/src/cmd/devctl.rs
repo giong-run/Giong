@@ -427,11 +427,24 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
     };
     let all: Vec<&str> = text.lines().collect();
     let tail = &all[all.len().saturating_sub(n)..];
-    for l in tail {
-        report.line(*l);
+    // For people, backtraces keep the project's own frames (the panic's
+    // message would otherwise scroll away under a hundred frames of the
+    // standard library); the JSON has every line as it is.
+    let owned: Vec<String> = all.iter().map(|l| l.to_string()).collect();
+    let shown = super::dev::trim_backtraces(&owned, Some(&root));
+    for l in &shown[shown.len().saturating_sub(n)..] {
+        report.line(l.clone());
     }
     report.data("log", json!(path.display().to_string()));
     report.data("lines", json!(tail));
+    // A build that failed wrote nothing to the service's output: its
+    // errors come as the finding giong dev status gives.
+    let (p, _) = project_status(&root);
+    if p["state"] == "failed" && p["failure"]["stage"] == "build" {
+        if let Some(f) = finding_from_json(&p["failure"]) {
+            report.push(f);
+        }
+    }
     Ok(report)
 }
 

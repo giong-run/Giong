@@ -394,7 +394,21 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
     );
     assert!(failure["stopped_pid"].is_u64(), "{v:#}");
     assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{v:#}");
+    // The place of the first error, in the fields giong check uses.
+    assert_eq!(v["findings"][0]["file"], "src/main.rs", "{v:#}");
+    assert_eq!(v["findings"][0]["line"], 1, "{v:#}");
+    assert!(v["findings"][0]["column"].is_u64(), "{v:#}");
     assert!(v["data"]["service_pid"].is_null(), "{v:#}");
+    // giong dev logs says why too: the service's output has no word of it.
+    let logs = dev(&dir, &["logs"], port).run().report("dev");
+    assert_eq!(logs["findings"][0]["code"], "GIONG-E5009", "{logs:#}");
+    assert!(
+        logs["findings"][0]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mismatched types"),
+        "{logs:#}"
+    );
 
     // Back to working code: it serves without anything else to do.
     dir.write("src/main.rs", SERVICE);
@@ -425,6 +439,21 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
             .unwrap_or("")
             .contains("e2e boot failure"),
         "the service's last lines are missing: {v:#}"
+    );
+    // The panic's message is the title, its place the finding's, and the
+    // backtrace keeps only the project's own frames.
+    assert_eq!(
+        failure["title"], "the service panicked: e2e boot failure",
+        "{v:#}"
+    );
+    assert_eq!(failure["file"], "src/main.rs", "{v:#}");
+    assert_eq!(failure["line"], 1, "{v:#}");
+    assert!(
+        !failure["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lang_start"),
+        "{v:#}"
     );
     assert!(
         failure["fix"].as_str().is_some_and(|f| !f.is_empty()),

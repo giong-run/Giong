@@ -17,3 +17,10 @@
   now starts again, with `giong db up`, the containers `giong dev stop` stopped (they stay
   listed in `.giong/processes.json`), and a service that stops because its database does
   not answer or its `DATABASE_URL` or `REDIS_URL` is not set is told to run `giong db up`.
+- **giong-cli**: `giong dev`'s failure findings now carry `file`, `line` and `column`, as
+  `giong check`'s do: the first compiler error's for a build that failed, the panic's for a
+  service that panicked, whose title is now the panic's message instead of "the service
+  stopped with status 101". Their last lines, and `giong dev logs` for people, keep only
+  the project's own frames of a backtrace (`.giong/dev.log` and `logs --json` keep every
+  line), so the message no longer scrolls away under a hundred frames. `giong dev logs`
+  also gives the compiler's errors when the last build failed, as `giong dev status` does.
