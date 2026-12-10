@@ -468,7 +468,7 @@ pub fn apply(text: &str, changes: &[Change]) -> String {
         .iter()
         .filter_map(|c| Some((c.dep.req_span.as_ref()?, c.new_req.as_str())))
         .collect();
-    spans.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    crate::order::sort_by_key(&mut spans, |(r, _)| std::cmp::Reverse(r.start));
     let mut out = text.to_string();
     for (r, new) in spans {
         out.replace_range(r.clone(), new);

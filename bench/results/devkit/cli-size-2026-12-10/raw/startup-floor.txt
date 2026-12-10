@@ -1,0 +1,4 @@
+hello-gnu      --version               1.379 [1.059-2.314]
+hello-musl     --version               0.497 [0.229-1.083]
+giong-gnu      --version               1.930 [1.172-2.374]
+giong-musl     --version               0.581 [0.235-0.883]

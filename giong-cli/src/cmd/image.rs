@@ -488,7 +488,7 @@ fn collect(root: &Path, rel: &str, out: &mut Vec<Entry>) -> Result<(), Failure> 
             })?;
             names.push(name);
         }
-        names.sort();
+        crate::order::sort(&mut names);
         out.push(Entry::dir(&format!("app/{clean}"), 0o755, 0));
         for n in names {
             collect(root, &format!("{clean}/{n}"), out)?;

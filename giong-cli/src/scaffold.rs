@@ -162,7 +162,7 @@ pub fn parse_dbs(list: &str) -> Result<Vec<Db>, Failure> {
             dbs.push(db);
         }
     }
-    dbs.sort();
+    crate::order::sort(&mut dbs);
     Ok(dbs)
 }
 
@@ -488,7 +488,7 @@ pub fn render(o: &Options) -> Result<Vec<File>, Failure> {
             out.push(File { path, text });
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    crate::order::sort_by(&mut out, |a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 

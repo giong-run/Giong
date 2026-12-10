@@ -236,7 +236,11 @@ jobs:
       # cargo auditable embeds the list of crates compiled in (names and
       # versions, a few hundred bytes) in the binary, so `cargo audit bin`,
       # Trivy, Grype or osv-scanner can check an installed giong for advisories.
+      # The symbol table is 9.5% of the binary and only names functions in
+      # RUST_BACKTRACE output (file:line stays); the crate list survives.
       - name: Build giong
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: cargo auditable build --release --locked -p giong-cli --target ${{ matrix.target }}
       - id: package
         name: Package

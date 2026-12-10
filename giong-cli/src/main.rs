@@ -24,6 +24,7 @@ mod noinherit;
 #[rustfmt::skip] // generated (see src/pages.rs)
 mod pages;
 mod loadgen;
+mod order;
 mod procs;
 mod project;
 mod record;
