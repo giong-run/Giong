@@ -8,7 +8,7 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 
-use super::mpsc::{arm, Armed, Copied, SendError, TryRecvError};
+use super::mpsc::{arm, take_waker, Armed, Copied, SendError, TryRecvError};
 use super::shim::{Mutex, MutexGuard};
 
 struct State<T> {
@@ -264,8 +264,7 @@ impl<T> Sender<T> {
                 state
                     .queue
                     .push_back(value.take().expect("polled after completion"));
-                self.shared.armed.clear();
-                return Poll::Ready(Ok(state.rx_waker.take()));
+                return Poll::Ready(Ok(take_waker(&mut state.rx_waker, &self.shared.armed)));
             }
             let id = *waiting.id.get_or_insert_with(|| {
                 let id = state.next_id;
@@ -301,8 +300,7 @@ impl<T> Sender<T> {
                 return Err(TrySendError::Full(value));
             }
             state.queue.push_back(value);
-            self.shared.armed.clear();
-            state.rx_waker.take()
+            take_waker(&mut state.rx_waker, &self.shared.armed)
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -336,8 +334,7 @@ impl<T> Drop for Sender<T> {
             let mut state = self.shared.lock();
             state.senders -= 1;
             if state.senders == 0 {
-                self.shared.armed.clear();
-                state.rx_waker.take()
+                take_waker(&mut state.rx_waker, &self.shared.armed)
             } else {
                 None
             }

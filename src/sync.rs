@@ -185,6 +185,18 @@ pub mod mpsc {
 
     pub(super) use armed::Copied;
 
+    /// Takes the receiver's waker for a sender, with the lock held, and
+    /// disarms the channel if it was armed: a set flag always has its
+    /// waker in the slot, so a slot found empty needs no store.
+    #[inline]
+    pub(super) fn take_waker(slot: &mut Option<Waker>, armed: &Armed) -> Option<Waker> {
+        let waker = slot.take();
+        if waker.is_some() {
+            armed.clear();
+        }
+        waker
+    }
+
     /// Creates an unbounded channel: [`UnboundedSender::send`] never waits, and
     /// values queue up until the receiver takes them. Use [`bounded`] when
     /// the senders can outrun the receiver.
@@ -278,8 +290,7 @@ pub mod mpsc {
                     return Err(SendError(value));
                 }
                 state.queue.push_back(value);
-                self.shared.armed.clear();
-                state.rx_waker.take()
+                take_waker(&mut state.rx_waker, &self.shared.armed)
             };
             // Woken outside the lock.
             if let Some(waker) = waker {
@@ -304,8 +315,7 @@ pub mod mpsc {
                 let mut state = self.shared.lock();
                 state.senders -= 1;
                 if state.senders == 0 {
-                    self.shared.armed.clear();
-                    state.rx_waker.take()
+                    take_waker(&mut state.rx_waker, &self.shared.armed)
                 } else {
                     None
                 }
