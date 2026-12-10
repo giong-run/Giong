@@ -810,6 +810,23 @@ impl Ring {
         self.sq_len() == 0
     }
 
+    /// The submission tail: how many entries were pushed so far, wrapping.
+    /// A mark for [`sq_holds`](Self::sq_holds) right after a push.
+    #[inline]
+    pub(crate) fn sq_pushed(&self) -> u32 {
+        self.sq_tail_local
+    }
+
+    /// `true` if the entry whose push made the tail `mark` (see
+    /// [`sq_pushed`](Self::sq_pushed)) still waits for the kernel: it lies
+    /// between the kernel's head and the tail. A mark the head has passed,
+    /// however long ago, is `false` (short of 2^32 pushes later, when it
+    /// can read `true` again for a while: a conservative answer).
+    #[inline]
+    pub(crate) fn sq_holds(&self, mark: u32) -> bool {
+        mark.wrapping_sub(self.sq_head()).wrapping_sub(1) < self.sq_entries
+    }
+
     /// Queues `sqe` and publishes it to the kernel, which takes it at the
     /// next `io_uring_enter`. `false` if the queue is full.
     ///
@@ -848,11 +865,12 @@ impl Ring {
         self.sq_flags() & SQ_TASKRUN != 0
     }
 
-    /// `IORING_SQ_CQ_OVERFLOW`: completions overflowed the completion queue
-    /// and wait in the kernel.
+    /// `IORING_SQ_TASKRUN` or `IORING_SQ_CQ_OVERFLOW`, in one load of the
+    /// flags: only an enter that asks for completions turns either into
+    /// completions.
     #[inline]
-    pub(crate) fn cq_overflow(&self) -> bool {
-        self.sq_flags() & SQ_CQ_OVERFLOW != 0
+    pub(crate) fn kernel_holds_work(&self) -> bool {
+        self.sq_flags() & (SQ_TASKRUN | SQ_CQ_OVERFLOW) != 0
     }
 
     // -------------------------------------------------- completion queue
@@ -869,9 +887,71 @@ impl Ring {
         self.cq_head_local == self.cq_tail()
     }
 
+    /// The kernel's completion tail, for [`next_cqe`](Self::next_cqe):
+    /// completions up to it are written.
+    #[inline]
+    pub(crate) fn cq_ready(&self) -> u32 {
+        self.cq_tail()
+    }
+
+    /// `true` if no completion lies before `tail` (from
+    /// [`cq_ready`](Self::cq_ready)).
+    #[inline]
+    pub(crate) fn cq_done_to(&self, tail: u32) -> bool {
+        self.cq_head_local == tail
+    }
+
+    /// Takes the next completion before `tail` (from
+    /// [`cq_ready`](Self::cq_ready)), as `(user_data, res, flags)`, and
+    /// gives its slot back to the kernel at once. `None` once the head has
+    /// reached `tail`, or passed it: the caller may reap again while it
+    /// handles a completion (a full submission queue enters the kernel, and
+    /// a busy completion queue then needs room), and that reap moves the
+    /// head on.
+    #[inline]
+    pub(crate) fn next_cqe(&mut self, tail: u32) -> Option<(u64, i32, u32)> {
+        let head = self.cq_head_local;
+        if tail.wrapping_sub(head) as i32 <= 0 {
+            return None;
+        }
+        // SAFETY: the slot lies between the head and a tail read with
+        // acquire ordering: the kernel wrote it, and does not reuse it
+        // before the head moves past it, which happens below, after the
+        // copy.
+        let cqe = unsafe { self.cqes.add((head & self.cq_mask) as usize).read() };
+        let head = head.wrapping_add(1);
+        self.cq_head_local = head;
+        // Release: the completion is read before the kernel may reuse its
+        // slot.
+        // SAFETY: inside the ring's mapping for the ring's lifetime.
+        unsafe { (*self.cq_head).store(head, Ordering::Release) };
+        Some((cqe.user_data, cqe.res, cqe.flags))
+    }
+
+    /// The `user_data` of the completions between the head and `tail`, up
+    /// to `max` of them, read without taking them, for prefetching: none if
+    /// there is only one, which is about to be read anyway.
+    #[inline]
+    pub(crate) fn peek_user_data(&self, tail: u32, max: usize) -> impl Iterator<Item = u64> + '_ {
+        let head = self.cq_head_local;
+        let n = match tail.wrapping_sub(head) as usize {
+            0 | 1 => 0,
+            n => n.min(max),
+        };
+        (0..n as u32).map(move |i| {
+            // SAFETY: as in `next_cqe`; only read.
+            unsafe {
+                (*self
+                    .cqes
+                    .add((head.wrapping_add(i) & self.cq_mask) as usize))
+                .user_data
+            }
+        })
+    }
+
     /// Takes every completion waiting, as `(user_data, res, flags)`, into
     /// `out`, and gives their slots back to the kernel.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn drain_cq(&mut self, out: &mut Vec<(u64, i32, u32)>) {
         let tail = self.cq_tail();
         let mut head = self.cq_head_local;
@@ -1262,6 +1342,58 @@ mod tests {
         assert_eq!(buffer_select(CQE_F_BUFFER | (42 << 16)), Some(42));
         assert!(more(CQE_F_MORE));
         assert!(!more(CQE_F_BUFFER));
+    }
+
+    /// `next_cqe` takes completions in order and stops at a tail the head
+    /// has passed (a nested reap), and `sq_holds` follows the kernel's head.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn completions_are_taken_in_place_and_marks_track_the_queue() {
+        let mut ring = match Ring::new(8, setup::CLAMP, 0) {
+            Ok(ring) => ring,
+            Err(e) => {
+                eprintln!("skipped: io_uring unavailable here: {e}");
+                return;
+            }
+        };
+        let mark = ring.sq_pushed();
+        assert!(!ring.sq_holds(mark), "nothing pushed yet");
+        // SAFETY: no-ops point at nothing.
+        unsafe {
+            assert!(ring.push(&Sqe::nop().user_data(1)));
+            assert!(ring.push(&Sqe::nop().user_data(2)));
+        }
+        let first = ring.sq_pushed().wrapping_sub(1);
+        let second = ring.sq_pushed();
+        assert!(ring.sq_holds(first) && ring.sq_holds(second));
+        assert_eq!(ring.submit_and_wait(2).unwrap(), 2);
+        assert!(
+            !ring.sq_holds(first) && !ring.sq_holds(second),
+            "taken by the kernel"
+        );
+        let old = ring.cq_ready();
+        assert!(!ring.cq_done_to(old));
+        assert_eq!(ring.peek_user_data(old, 16).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(ring.next_cqe(old), Some((1, 0, 0)));
+        // One left: nothing to prefetch.
+        assert_eq!(ring.peek_user_data(old, 16).count(), 0);
+        // Taken by a reap nested in the handling of the first (`old` is
+        // its tail), and two more after it.
+        // SAFETY: as above.
+        unsafe {
+            assert!(ring.push(&Sqe::nop().user_data(3)));
+            assert!(ring.push(&Sqe::nop().user_data(4)));
+        }
+        assert_eq!(ring.submit_and_wait(2).unwrap(), 2);
+        let new = ring.cq_ready();
+        let mut got = Vec::new();
+        while let Some((user_data, ..)) = ring.next_cqe(new) {
+            got.push(user_data);
+        }
+        assert_eq!(got, [2, 3, 4]);
+        assert!(ring.cq_done_to(new) && ring.cq_is_empty());
+        // The outer reap's tail is behind the head now: it takes nothing.
+        assert_eq!(ring.next_cqe(old), None);
     }
 
     /// A ring that runs a no-op and a read of a pipe through both queues,

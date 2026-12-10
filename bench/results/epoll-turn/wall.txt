@@ -1,0 +1,49 @@
+raw,epoll,0,tcp-echo,base,5631.2,5546.6,1492.1
+raw,epoll,0,tcp-echo,change,5682.6,5519.5,1210.5
+raw,epoll,0,udp-echo,base,5239.6,5198.4,1210.1
+raw,epoll,0,udp-echo,change,5204.3,5097.1,1329.2
+raw,epoll,0,http1,base,6303.6,6289.7,1882.0
+raw,epoll,0,http1,change,6194.1,6184.6,1781.2
+raw,epoll,0,redis-get,base,6546.9,6535.0,1898.4
+raw,epoll,0,redis-get,change,6567.3,6501.9,2025.7
+raw,epoll,1,tcp-echo,base,5412.7,5399.1,1000.4
+raw,epoll,1,tcp-echo,change,5400.6,5380.0,1101.1
+raw,epoll,1,udp-echo,base,5129.2,5116.1,1519.7
+raw,epoll,1,udp-echo,change,5122.7,5102.0,1529.9
+raw,epoll,1,http1,base,6361.2,6338.1,1994.3
+raw,epoll,1,http1,change,6280.9,6249.8,1575.9
+raw,epoll,1,redis-get,base,6515.7,6504.0,2213.9
+raw,epoll,1,redis-get,change,6479.6,6455.2,2174.8
+raw,epoll,2,tcp-echo,base,5448.5,5420.2,1494.9
+raw,epoll,2,tcp-echo,change,5365.8,5346.7,1358.7
+raw,epoll,2,udp-echo,base,5156.3,5148.0,1356.6
+raw,epoll,2,udp-echo,change,5182.0,5155.7,1495.5
+raw,epoll,2,http1,base,6346.9,6316.9,1577.3
+raw,epoll,2,http1,change,6253.7,6220.4,1919.6
+raw,epoll,2,redis-get,base,6486.6,6469.4,2252.0
+raw,epoll,2,redis-get,change,6537.7,6500.0,2027.9
+raw,epoll,3,tcp-echo,base,5409.2,5396.7,1115.4
+raw,epoll,3,tcp-echo,change,5411.8,5375.2,1000.3
+raw,epoll,3,udp-echo,base,5286.9,5197.5,1283.6
+raw,epoll,3,udp-echo,change,5008.1,4990.9,1157.7
+raw,epoll,3,http1,base,6347.8,6304.0,1748.1
+raw,epoll,3,http1,change,6281.5,6257.2,2041.8
+raw,epoll,3,redis-get,base,6556.4,6532.8,2354.3
+raw,epoll,3,redis-get,change,6555.1,6486.9,2037.8
+raw,epoll,4,tcp-echo,base,5404.7,5384.2,1316.4
+raw,epoll,4,tcp-echo,change,5379.8,5362.9,1317.2
+raw,epoll,4,udp-echo,base,5054.1,5050.0,1282.6
+raw,epoll,4,udp-echo,change,4974.4,4969.6,1357.1
+raw,epoll,4,http1,base,6214.9,6208.6,1797.3
+raw,epoll,4,http1,change,6239.1,6230.6,1462.8
+raw,epoll,4,redis-get,base,6467.0,6457.4,2116.5
+raw,epoll,4,redis-get,change,6463.8,6447.1,1896.2
+summary driver case bin wall_med cpu_med user_med (ns/op)
+epoll tcp-echo       base  wall   5412.7 ( +0.0%) cpu   5399.1 ( +0.0%) user   1316.4 ( +0.0%)
+epoll tcp-echo       change   wall   5400.6 ( -0.2%) cpu   5375.2 ( -0.4%) user   1210.5 ( -8.0%)
+epoll udp-echo       base  wall   5156.3 ( +0.0%) cpu   5148.0 ( +0.0%) user   1283.6 ( +0.0%)
+epoll udp-echo       change   wall   5122.7 ( -0.7%) cpu   5097.1 ( -1.0%) user   1357.1 ( +5.7%)
+epoll http1          base  wall   6346.9 ( +0.0%) cpu   6304.0 ( +0.0%) user   1797.3 ( +0.0%)
+epoll http1          change   wall   6253.7 ( -1.5%) cpu   6230.6 ( -1.2%) user   1781.2 ( -0.9%)
+epoll redis-get      base  wall   6515.7 ( +0.0%) cpu   6504.0 ( +0.0%) user   2213.9 ( +0.0%)
+epoll redis-get      change   wall   6537.7 ( +0.3%) cpu   6486.9 ( -0.3%) user   2027.9 ( -8.4%)

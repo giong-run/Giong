@@ -67,7 +67,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
         return Err(Failure::new(
             Code::USAGE,
             format!("giong cache {} is not a command", args.words.join(" ")),
-            "giong cache status, giong cache share [dir...], giong cache fill or giong cache gc",
+            crate::args::guess(
+                "cache",
+                verb,
+                &["status", "share", "fill", "gc"],
+                "giong cache status, giong cache share [dir...], giong cache fill or giong cache gc",
+            ),
         ));
     }
     // Checked before the store is opened (and made): a mistake writes nothing.
@@ -91,9 +96,14 @@ fn run(args: &Args) -> Result<Report, Failure> {
 }
 
 fn ago(secs: u64) -> String {
-    let d = store::now().saturating_sub(secs);
+    since(store::now().saturating_sub(secs))
+}
+
+/// `d` seconds ago, for people: "just now" only within a minute.
+fn since(d: u64) -> String {
     match d {
-        0..=119 => "just now".into(),
+        0..=59 => "just now".into(),
+        60..=119 => "1 minute ago".into(),
         120..=7199 => format!("{} minutes ago", d / 60),
         7200..=172_799 => format!("{} hours ago", d / 3600),
         _ => format!("{} days ago", d / 86_400),
@@ -432,6 +442,17 @@ fn gc(store: &Store, budget: Option<u64>, dry: bool) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build a minute and a half old is not "just now".
+    #[test]
+    fn times_read_as_they_are() {
+        assert_eq!(since(0), "just now");
+        assert_eq!(since(59), "just now");
+        assert_eq!(since(90), "1 minute ago");
+        assert_eq!(since(150), "2 minutes ago");
+        assert_eq!(since(3 * 3600), "3 hours ago");
+        assert_eq!(since(3 * 86_400), "3 days ago");
+    }
 
     #[test]
     fn a_skipped_project_gets_the_fix_for_its_cause() {

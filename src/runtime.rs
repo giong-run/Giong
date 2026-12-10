@@ -1238,7 +1238,7 @@ impl Worker {
             self.turn_end.set(self.turn_end.get() & !SENDS_WAITING);
             // Behind what the ring holds, as with a send made at once.
             let mut driver = self.driver.borrow_mut();
-            if driver.has_queued_submissions() {
+            if driver.blocks_direct_send() {
                 driver.submit_queued();
             }
             drop(driver);
@@ -1321,7 +1321,7 @@ impl Worker {
                     self.polled_since_io.set(0);
                 }
                 // Just exchange work with the kernel.
-                let graveyard = self.driver.borrow_mut().poll();
+                let graveyard = self.driver.borrow_mut().poll_busy();
                 bury(graveyard);
                 self.fire_timers();
                 continue;
@@ -2056,9 +2056,19 @@ impl Worker {
         }
     }
 
+    /// With a timer armed: a turn that ends before the wheel's next check
+    /// time (nearly every turn while the armed timers are a connection's
+    /// deadlines, seconds away) returns after one comparison.
     #[inline(never)]
     fn fire_timers_now(&self) {
-        let expired = self.timers.borrow_mut().expired_ns(self.clock_ns());
+        let now = self.clock_ns();
+        let expired = {
+            let mut timers = self.timers.borrow_mut();
+            if !timers.may_expire(now) {
+                return;
+            }
+            timers.expired_ns(now)
+        };
         for waker in expired {
             waker.wake();
         }

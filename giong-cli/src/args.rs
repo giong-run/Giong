@@ -202,6 +202,31 @@ fn unknown_flag(name: &str, flags: &[Flag]) -> Failure {
     Failure::new(Code::USAGE, format!("unknown flag --{name}"), fix)
 }
 
+/// The word of `choices` that `word` most likely misspells: within two
+/// edits, or one for a word of three letters or fewer.
+pub fn closest<'a>(word: &str, choices: &[&'a str]) -> Option<&'a str> {
+    choices
+        .iter()
+        .copied()
+        .map(|c| (c, distance(c, word)))
+        .filter(|(c, d)| {
+            let short = c.chars().count().min(word.chars().count()) <= 3;
+            *d <= if short { 1 } else { 2 }
+        })
+        .min_by_key(|(_, d)| *d)
+        .map(|(c, _)| c)
+}
+
+/// The fix for a word `giong <command>` does not have: a did-you-mean
+/// before `fix` when one of `choices` is close (and not the word itself,
+/// which is then right, and something else is wrong).
+pub fn guess(command: &str, word: &str, choices: &[&str], fix: &str) -> String {
+    match closest(word, choices).filter(|c| *c != word) {
+        Some(c) => format!("did you mean giong {command} {c}? ({fix})"),
+        None => fix.to_string(),
+    }
+}
+
 /// Edit distance, for "did you mean".
 pub fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -225,6 +250,32 @@ pub fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A word close to one of a command's words gets a did-you-mean; a
+    /// short word only with one letter off, so `ls` is not taken for `up`.
+    #[test]
+    fn subcommand_typos_get_a_guess() {
+        let db = ["up", "down", "status", "new", "migrate", "reset"];
+        assert_eq!(closest("stats", &db), Some("status"));
+        assert_eq!(closest("migrat", &db), Some("migrate"));
+        assert_eq!(closest("dwn", &db), Some("down"));
+        assert_eq!(closest("ls", &db), None);
+        assert_eq!(closest("frobnicate", &db), None);
+        assert_eq!(closest("log", &["status", "logs", "stop"]), Some("logs"));
+        assert_eq!(
+            guess("db", "stats", &db, "write giong db up or down"),
+            "did you mean giong db status? (write giong db up or down)"
+        );
+        assert_eq!(
+            guess("db", "ls", &db, "write giong db up"),
+            "write giong db up"
+        );
+        // The word is right and something else is wrong: no guess.
+        assert_eq!(
+            guess("db", "up", &db, "write giong db up"),
+            "write giong db up"
+        );
+    }
 
     const FLAGS: &[Flag] = &[
         Flag {

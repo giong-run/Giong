@@ -25,30 +25,38 @@ pub struct Outcome {
     /// The last lines cargo itself wrote to stderr (dependency resolution,
     /// a manifest error), for when it failed before compiling.
     pub stderr_tail: Vec<String>,
+    /// Cargo's own warnings about a manifest (its lints, such as
+    /// `cargo::unused_dependencies`), which it writes as text on stderr.
+    pub manifest: Vec<Finding>,
 }
 
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    let mut child = cargo()
-        .arg(subcommand)
+    let mut cmd = cargo();
+    cmd.arg(subcommand)
         .arg("--message-format=json-diagnostic-rendered-ansi")
         .args(args)
         .current_dir(dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(cargo_missing)?;
+        .stderr(Stdio::piped());
+    // The unit tests build small projects inside `cargo test`: not with the
+    // outer run's sanitizer flags or target directory.
+    #[cfg(test)]
+    crate::cmd::test::without_outer_build(&mut cmd);
+    let mut child = cmd.spawn().map_err(cargo_missing)?;
     let stderr = child.stderr.take().expect("piped");
     let err_thread = std::thread::spawn(move || {
         let mut tail: Vec<String> = Vec::new();
+        let mut manifest = ManifestWarnings::default();
         for line in lossy_lines(stderr) {
+            manifest.line(&line);
             tail.push(line);
             if tail.len() > 40 {
                 tail.remove(0);
             }
         }
-        tail
+        (tail, manifest.finish())
     });
     let mut out = Outcome::default();
     let stdout = child.stdout.take().expect("piped");
@@ -59,7 +67,7 @@ pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Fai
         absorb(&v, dir, &mut out);
     }
     let status = child.wait().map_err(cargo_missing)?;
-    out.stderr_tail = err_thread.join().unwrap_or_default();
+    (out.stderr_tail, out.manifest) = err_thread.join().unwrap_or_default();
     out.ok = status.success();
     out.took = start.elapsed();
     if !out.ok && !out.findings.iter().any(|f| f.severity == Severity::Error) {
@@ -80,6 +88,88 @@ pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Fai
         );
     }
     Ok(out)
+}
+
+/// Cargo's warnings about a manifest, from its stderr: a block that starts
+/// with `warning: ` and points at a `Cargo.toml` line (` --> Cargo.toml:7:1`),
+/// up to the next message or status line.
+#[cfg(test)]
+fn manifest_findings(lines: impl Iterator<Item = String>) -> Vec<Finding> {
+    let mut m = ManifestWarnings::default();
+    for l in lines {
+        m.line(&l);
+    }
+    m.finish()
+}
+
+#[derive(Default)]
+struct ManifestWarnings {
+    /// The lines of the warning being read.
+    block: Vec<String>,
+    found: Vec<Finding>,
+}
+
+impl ManifestWarnings {
+    fn line(&mut self, line: &str) {
+        let line = strip_ansi(line);
+        let status = line.starts_with("    ") && line.trim_start().starts_with(char::is_uppercase);
+        if line.starts_with("warning: ") || line.starts_with("error") || status {
+            self.end();
+        }
+        // "warning: `x` (manifest) generated 1 warning" sums up: not one.
+        let starts = line.starts_with("warning: ") && !line.contains(" generated ");
+        if starts || (!self.block.is_empty() && !status) {
+            self.block.push(line);
+        }
+    }
+
+    fn end(&mut self) {
+        let block = std::mem::take(&mut self.block);
+        let Some(first) = block.first() else { return };
+        let place = block.iter().find_map(|l| {
+            let at = l.trim_start().strip_prefix("--> ")?;
+            let mut parts = at.rsplitn(3, ':');
+            let column: u32 = parts.next()?.trim().parse().ok()?;
+            let line: u32 = parts.next()?.parse().ok()?;
+            let file = parts.next()?;
+            (file == "Cargo.toml"
+                || file.ends_with("/Cargo.toml")
+                || file.ends_with("\\Cargo.toml"))
+            .then(|| (file.to_string(), line, column))
+        });
+        let Some((file, line, column)) = place else {
+            return;
+        };
+        let text = first.trim_start_matches("warning: ").to_string();
+        // "= note: `cargo::unused_dependencies` is set to `warn` by default"
+        let lint = block.iter().find_map(|l| {
+            let rest = l.trim_start().strip_prefix("= note: `")?;
+            let (name, _) = rest.split_once('`')?;
+            name.starts_with("cargo::").then(|| name.to_string())
+        });
+        let title = match lint {
+            Some(lint) => format!("{text} [{lint}]"),
+            None => text,
+        };
+        let fix = block
+            .iter()
+            .find_map(|l| l.trim_start().strip_prefix("help: "))
+            .map_or_else(
+                || "cargo's message above says what to change in the manifest".to_string(),
+                |h| format!("{h} (in {file})"),
+            );
+        self.found.push(
+            Finding::new(Code::COMPILER_WARNING, Severity::Warning, title)
+                .detail(block.join("\n").trim_end().to_string())
+                .fix(fix)
+                .at(file, line, column),
+        );
+    }
+
+    fn finish(mut self) -> Vec<Finding> {
+        self.end();
+        self.found
+    }
 }
 
 /// The lines of a stream, any bytes that are not UTF-8 replaced: a build script
@@ -347,6 +437,47 @@ mod tests {
         assert!(!in_project(Path::new("/home/u/.cargo/registry/x.rs"), p));
         assert!(!in_project(Path::new("../other/src/lib.rs"), p));
         assert!(!in_project(Path::new("src/../../x.rs"), p));
+    }
+
+    /// Cargo's own lints (`cargo::unused_dependencies`, Cargo 1.100) are
+    /// text on stderr, not JSON messages: each becomes a warning at its
+    /// manifest line, and nothing else cargo says does.
+    #[test]
+    fn cargo_lints_on_stderr_become_findings() {
+        let stderr = "    Checking ud v0.1.0 (/p)\n\
+            warning: unused dependency `dep`\n \
+            --> Cargo.toml:7:1\n  |\n7 | dep = { path = \"dep\" }\n  | ^^^^^^^^^^^^^^^^^^^^^^\n  |\n  \
+            = note: `cargo::unused_dependencies` is set to `warn` by default\n\
+            help: consider removing the dependency on `dep`\n\
+            warning: `ud` (manifest) generated 1 warning\n\
+            warning: some/other/thing.rs is not a manifest\n --> src/main.rs:1:1\n\
+            warning: unused manifest key: package.colour\n\
+            \u{1b}[33mwarning\u{1b}[0m: unused dependency `b`\n --> member/Cargo.toml:9:1\n\
+            \u{20}   Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.16s\n";
+        let found = manifest_findings(stderr.lines().map(String::from));
+        assert_eq!(found.len(), 2, "{found:?}");
+        let f = &found[0];
+        assert_eq!(f.severity, Severity::Warning);
+        assert_eq!(f.code, Code::COMPILER_WARNING);
+        assert_eq!(
+            f.title,
+            "unused dependency `dep` [cargo::unused_dependencies]"
+        );
+        let place = f.place.as_ref().unwrap();
+        assert_eq!(
+            (place.file.as_str(), place.line, place.column),
+            ("Cargo.toml", 7, 1)
+        );
+        assert!(f.detail.contains("dep = { path"), "{}", f.detail);
+        assert!(
+            f.fix.contains("consider removing the dependency"),
+            "{}",
+            f.fix
+        );
+        assert!(!f.detail.contains("generated 1 warning"), "{}", f.detail);
+        let place = found[1].place.as_ref().unwrap();
+        assert_eq!((place.file.as_str(), place.line), ("member/Cargo.toml", 9));
+        assert_eq!(found[1].title, "unused dependency `b`");
     }
 
     #[test]

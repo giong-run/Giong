@@ -26,15 +26,16 @@ doc = false
 # without reordering the keys a person wrote.
 giong-json = { path = "../giong-json", version = "1.6.17" }
 
-# O_NOFOLLOW for giong's own files in .giong (src/state.rs), and the listening
-# sockets giong dev hands to the service (src/devsock.rs).
+# O_NOFOLLOW for giong's own files in .giong (src/state.rs), the listening
+# sockets giong dev hands to the service (src/devsock.rs), and the file
+# events giong dev waits for on Linux (src/inotify.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [lints.rust]
-# Two Windows-only modules (src/noinherit.rs, src/winproc.rs) and one Unix-only
-# one (src/devsock.rs) need system calls std does not offer; everything else
-# stays free of `unsafe`.
+# Two Windows-only modules (src/noinherit.rs, src/winproc.rs), one Unix-only
+# one (src/devsock.rs) and one Linux-only one (src/inotify.rs) need system
+# calls std does not offer; everything else stays free of `unsafe`.
 unsafe_code = "deny"
 
 # The end-to-end tests run a real service (giong-web routes, giong-mcp) and

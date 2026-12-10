@@ -310,7 +310,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
             return Err(Failure::new(
                 Code::USAGE,
                 format!("giong env has no action {other:?}"),
-                "write giong env, giong env check, giong env init or giong env get <KEY>",
+                crate::args::guess(
+                    "env",
+                    other,
+                    &["show", "check", "init", "get"],
+                    "write giong env, giong env check, giong env init or giong env get <KEY>",
+                ),
             ))
         }
     }
@@ -371,7 +376,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 .at(".env.example", row.example_line, 1),
             );
         }
-        if !row.in_example && has_example && sub == "check" {
+        // GIONG_RECORD_* hold the secrets of recorded requests for giong
+        // record replay: the service never reads them.
+        let replay_only = row.key.starts_with("GIONG_RECORD_");
+        if !row.in_example && has_example && sub == "check" && !replay_only {
             r.push(
                 Finding::new(
                     Code::ENV_MISSING,

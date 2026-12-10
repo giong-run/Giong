@@ -1,0 +1,41 @@
+text section 2422470 B, file 6559712 B (bloat builds with symbols)
+   395781  std/core/alloc: other (std)
+   207385  std: backtrace symbolizer (gimli, addr2line, miniz_oxide)
+   148285  giong::cmd::dev
+   133990  giong::cmd::db
+   127589  std: slice sorts (one copy per element type and comparison)
+   104471  giong::record
+    91657  giong::store
+    88361  giong::cmd::bench
+    72716  giong::cmd::image
+    63386  giong::cmd::record
+    62478  giong_json
+    56507  giong::cmd::fix
+    56384  giong::dashboard
+    55370  giong::cmd::doctor
+    52014  giong::cmd::devctl
+    51695  giong::cmd::upgrade
+    51519  std: formatting
+    44050  giong::cmd::clean
+    42564  giong::cmd::openapi
+    35460  giong::cmd::test
+    34891  giong::cmd::new
+    32692  giong::cmd::ai
+    32448  giong::cmd::cache
+    28286  giong::cmd::mcp
+    28090  giong::service
+    26916  giong::lint
+    23801  giong::cmd::top
+    18971  giong::cmd::env
+    17559  giong::cmd::sandbox
+    17086  giong::web_client
+    16791  giong::cmd::routes
+    15414  giong::build
+    14528  giong::host
+    14467  giong::selfupdate
+    13274  giong::main
+    12962  giong::watch
+    12909  giong::cmd::check
+    12681  giong::report
+    11600  giong::loadgen
+     8305  giong::versions
