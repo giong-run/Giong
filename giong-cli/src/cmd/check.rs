@@ -108,6 +108,7 @@ fn cargo_findings(
     let findings = outcome
         .findings
         .into_iter()
+        .chain(outcome.manifest)
         .filter(|f| {
             let place = f.place.as_ref().map(|p| (p.file.clone(), p.line, p.column));
             seen.insert((f.title.clone(), place))
@@ -183,6 +184,53 @@ fn dev_build(root: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dependency the code never uses: Cargo 1.100 warns about it on
+    /// stderr (`cargo::unused_dependencies`), and giong check reports it
+    /// rather than "No problems found".
+    #[test]
+    fn reports_cargo_manifest_warnings() {
+        if !crate::cmd::test::cargo_here() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("giong-check-test-{}-ud", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("dep/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"ud\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\ndep = { path = \"dep\" }\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.join("dep/Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("dep/src/lib.rs"), "pub fn f() {}\n").unwrap();
+        // Only a cargo that has the lint says anything.
+        let mut cmd = crate::project::cargo();
+        cmd.args(["check", "--quiet"]).current_dir(&dir);
+        crate::cmd::test::without_outer_build(&mut cmd);
+        let plain = cmd.output().unwrap();
+        let has_lint = String::from_utf8_lossy(&plain.stderr).contains("unused dependency");
+        let project = Project::at(&dir).unwrap();
+        let (found, _) = cargo_findings(&project, "check", &[]).unwrap();
+        let unused: Vec<&Finding> = found
+            .iter()
+            .filter(|f| f.title.contains("unused dependency `dep`"))
+            .collect();
+        if has_lint {
+            assert_eq!(unused.len(), 1, "{found:?}");
+            let place = unused[0].place.as_ref().unwrap();
+            assert_eq!((place.file.as_str(), place.line), ("Cargo.toml", 7));
+        } else {
+            eprintln!("this cargo has no unused_dependencies lint");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_problem_giong_explains_is_reported_once() {

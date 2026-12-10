@@ -4587,12 +4587,12 @@ Raised by the `giong` command (giong-cli): `giong check`, `giong dev`. In JSON o
 
 ## What happened
 
-rustc compiled the code but warned about it: an unused variable or import, unreachable code, a deprecated item. The finding carries the lint name (`[unused_variables]`) and the compiler's whole message.
+rustc compiled the code but warned about it: an unused variable or import, unreachable code, a deprecated item. The finding carries the lint name (`[unused_variables]`) and the compiler's whole message. `giong check` also reports cargo's own warnings about a `Cargo.toml` this way, at the manifest's line: a dependency the code never uses (`[cargo::unused_dependencies]`, from Cargo 1.100).
 
 ## How to fix it
 
 - Do what the compiler's message says; when its suggestion is machine-applicable, `giong fix` applies it.
-- If the warning is wrong for this code, allow it where it applies with `#[allow(name)]` and a comment saying why.
+- If the warning is wrong for this code, allow it where it applies with `#[allow(name)]` and a comment saying why. A cargo lint is set in the manifest's `[lints.cargo]` table.
 
 [All error codes](README.md)
 "#),
