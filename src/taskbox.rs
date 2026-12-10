@@ -31,7 +31,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::notify::RunFlag;
@@ -406,7 +406,12 @@ impl Head {
         if wakers.fetch_sub(1, Ordering::Release) == 1 {
             // Whatever the other owners did with the block happens before
             // it is given back.
-            fence(Ordering::Acquire);
+            #[cfg(not(giong_tsan))]
+            std::sync::atomic::fence(Ordering::Acquire);
+            // ThreadSanitizer does not model fences: the same acquire as a
+            // load, as std's `Arc` does under it.
+            #[cfg(giong_tsan)]
+            wakers.load(Ordering::Acquire);
             // SAFETY: the last reference: `refs` reached zero (the value is
             // dropped) and no waker is left.
             unsafe { free(head) };
