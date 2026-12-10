@@ -15,7 +15,7 @@
 //! process is gone is removed by the next reader.
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
@@ -576,6 +576,9 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
     let n = args.number::<usize>("lines")?.unwrap_or(50).min(100_000);
     let root = root_here()?;
     let path = state::dir(&root).join("dev.log");
+    if args.has("follow") && project_status(&root).0["running"] == true {
+        return follow(&root, &path, n, args.json());
+    }
     let mut report = Report::new("dev");
     let text = match log_text(&path, n) {
         Ok(text) => text,
@@ -608,6 +611,12 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
     }
     report.data("log", json!(path.display().to_string()));
     report.data("lines", json!(tail));
+    if args.has("follow") {
+        report.line(format!(
+            "giong dev does not run in {}, so no new lines will come",
+            root.display()
+        ));
+    }
     // A build that failed wrote nothing to the service's output: its
     // errors come as the finding giong dev status gives.
     let (p, _) = project_status(&root);
@@ -617,6 +626,145 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
         }
     }
     Ok(report)
+}
+
+/// How often `giong dev logs --follow` looks for new output.
+const FOLLOW_POLL: Duration = Duration::from_millis(100);
+
+/// `giong dev logs --follow`: the last `n` lines, then every new one as it
+/// comes, until giong dev stops (or Ctrl-C). The log moving to
+/// `dev.log.1` ([`super::dev::rotated`]) is followed: the old file is read
+/// to its end, then the new one from its start. With `--json`, one
+/// `{"event": "line", "line": ...}` object per line, then the report.
+fn follow(root: &Path, path: &Path, n: usize, json: bool) -> Result<Report, Failure> {
+    let cannot = |e: std::io::Error| {
+        Failure::new(
+            Code::USAGE,
+            format!("{} cannot be read: {e}", path.display()),
+            "remove it and run giong dev again: giong writes its own .giong files",
+        )
+    };
+    let mut file = state::open_read(path).map_err(cannot)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(cannot)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    // A last line still being written is printed once it ends.
+    let mut partial = match text.rfind('\n') {
+        Some(end) => text.split_off(end + 1).into_bytes(),
+        None => std::mem::take(&mut text).into_bytes(),
+    };
+    if text.lines().count() < n {
+        if let Ok(older) = state::read(&super::dev::rotated(path)) {
+            let mut all = String::from_utf8_lossy(&older).into_owned();
+            if !all.is_empty() && !all.ends_with('\n') {
+                all.push('\n');
+            }
+            all.push_str(&text);
+            text = all;
+        }
+    }
+    let all: Vec<&str> = text.lines().collect();
+    // Written in batches, flushed after each read of the log: a line per
+    // system call cannot keep up with a service that prints a lot.
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut shown = 0usize;
+    let mut emit = |out: &mut std::io::BufWriter<std::io::StdoutLock>, line: &str| -> bool {
+        shown += 1;
+        if json {
+            writeln!(out, "{}", json!({"event": "line", "line": line})).is_ok()
+        } else {
+            writeln!(out, "{line}").is_ok()
+        }
+    };
+    for line in &all[all.len().saturating_sub(n)..] {
+        if !emit(&mut out, line) {
+            return Ok(Report::new("dev").quiet());
+        }
+    }
+    if out.flush().is_err() {
+        return Ok(Report::new("dev").quiet());
+    }
+    let mut checked = Instant::now();
+    loop {
+        let mut chunk = Vec::new();
+        let _ = file.read_to_end(&mut chunk);
+        partial.extend_from_slice(&chunk);
+        // Every whole line, then what is left kept for the next read (taken
+        // off the front once: a read can bring megabytes).
+        let mut start = 0;
+        while let Some(len) = partial[start..].iter().position(|b| *b == b'\n') {
+            let line = String::from_utf8_lossy(&partial[start..start + len]);
+            if !emit(&mut out, line.trim_end_matches('\r')) {
+                return Ok(Report::new("dev").quiet());
+            }
+            start += len + 1;
+        }
+        partial.drain(..start);
+        if out.flush().is_err() {
+            return Ok(Report::new("dev").quiet());
+        }
+        if !chunk.is_empty() {
+            continue;
+        }
+        if moved_aside(&file, path) {
+            // The old file is complete: the runner writes only to the new.
+            if let Ok(f) = state::open_read(path) {
+                let mut rest = Vec::new();
+                let _ = file.read_to_end(&mut rest);
+                partial.extend_from_slice(&rest);
+                if !partial.is_empty() && !partial.ends_with(b"\n") {
+                    partial.push(b'\n');
+                }
+                file = f;
+                continue;
+            }
+        }
+        if checked.elapsed() >= Duration::from_millis(500) {
+            checked = Instant::now();
+            if project_status(root).0["running"] != true {
+                // What it wrote last, then the end.
+                let mut rest = Vec::new();
+                let _ = file.read_to_end(&mut rest);
+                partial.extend_from_slice(&rest);
+                for line in String::from_utf8_lossy(&partial).lines() {
+                    if !emit(&mut out, line) {
+                        return Ok(Report::new("dev").quiet());
+                    }
+                }
+                let _ = out.flush();
+                break;
+            }
+        }
+        std::thread::sleep(FOLLOW_POLL);
+    }
+    drop(out);
+    let mut report = Report::new("dev");
+    report.line(format!("giong dev stopped in {}.", root.display()));
+    report.data("log", json!(path.display().to_string()));
+    report.data("followed", json!(shown));
+    Ok(report)
+}
+
+/// Whether the log at `path` is no longer the file `file` reads: it moved
+/// to `dev.log.1` and a new one took its place.
+fn moved_aside(file: &fs::File, path: &Path) -> bool {
+    let (Ok(now), Ok(ours)) = (fs::symlink_metadata(path), file.metadata()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (now.dev(), now.ino()) != (ours.dev(), ours.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        // No file id in std here: the new file is shorter than what was
+        // read of the old one (it moves at 16 MB, and is checked ten times
+        // a second).
+        let _ = ours;
+        let mut read = file;
+        std::io::Seek::stream_position(&mut read).is_ok_and(|at| now.len() < at)
+    }
 }
 
 /// The text of the log at `path`, with the end of its older part
@@ -1346,6 +1494,32 @@ mod tests {
         quiet["recent_errors"] = json!([]);
         quiet["warnings"] = json!({"count": 0, "first": []});
         assert_eq!(status_lines(&quiet).len(), 2, "{:#?}", status_lines(&quiet));
+    }
+
+    #[test]
+    fn a_log_moved_aside_is_told_from_one_that_grew() {
+        let dir = std::env::temp_dir().join(format!("giong-devctl-moved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("dev.log");
+        fs::write(&log, "a\nb\n").unwrap();
+        let mut file = fs::File::open(&log).unwrap();
+        let mut seen = String::new();
+        file.read_to_string(&mut seen).unwrap();
+        assert!(!moved_aside(&file, &log));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"c\n")
+            .unwrap();
+        assert!(!moved_aside(&file, &log));
+        fs::rename(&log, dir.join("dev.log.1")).unwrap();
+        // Between the move and the new file: nothing to switch to yet.
+        assert!(!moved_aside(&file, &log));
+        fs::write(&log, "d\n").unwrap();
+        assert!(moved_aside(&file, &log));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -69,7 +69,7 @@ pub const COMMAND: Command = Command {
             [--ui] [--ui-port N] [-- service arguments]\n\
             giong dev status [--all]\n\
             giong dev wait [--timeout S]\n\
-            giong dev logs [--lines N]\n\
+            giong dev logs [--lines N] [--follow]\n\
             giong dev stop [--all]\n\n\
             One giong dev per project serves it on localhost and rebuilds on every save; there \
             is no other way to run the service while developing (not cargo run, cargo build --release \
@@ -77,7 +77,8 @@ pub const COMMAND: Command = Command {
             it serves, with its address; status says what runs (with --all: on this machine), \
             wait returns once the build of the files as they are now serves or has failed \
             (after an edit: giong dev wait --json, then send requests), \
-            logs prints the service's last lines, and stop stops it and what giong started for \
+            logs prints the service's last lines (--follow, -f: and every new one until \
+            Ctrl-C or giong dev stops), and stop stops it and what giong started for \
             the project (a database container, its data kept).\n\n\
             Builds the service and runs it; on every save it builds again and swaps the new build \
             in once it accepts connections, so no request is refused. It never serves code older \
@@ -112,6 +113,11 @@ pub const COMMAND: Command = Command {
             name: "lines",
             kind: Kind::Value,
             help: "with logs: how many of the last lines to print (default 50)",
+        },
+        Flag {
+            name: "follow",
+            kind: Kind::Switch,
+            help: "with logs: keep printing new lines until Ctrl-C or giong dev stops (also -f)",
         },
         Flag {
             name: "timeout",
@@ -206,11 +212,15 @@ fn run(args: &Args) -> Result<Report, Failure> {
         }
         None => {}
     }
-    if args.has("all") || args.value("lines").is_some() || args.value("timeout").is_some() {
+    if args.has("all")
+        || args.has("follow")
+        || args.value("lines").is_some()
+        || args.value("timeout").is_some()
+    {
         return Err(Failure::new(
             Code::USAGE,
-            "--all, --lines and --timeout go with a word: giong dev status --all, giong dev stop \
-             --all, giong dev logs --lines N, giong dev wait --timeout S",
+            "--all, --lines, --follow and --timeout go with a word: giong dev status --all, giong \
+             dev stop --all, giong dev logs --lines N --follow, giong dev wait --timeout S",
             "add the word",
         ));
     }

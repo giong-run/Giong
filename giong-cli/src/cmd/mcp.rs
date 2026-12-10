@@ -116,7 +116,8 @@ pub const POLICIES: &[Policy] = &[
         writes: "--background starts the project's giong dev and returns once it serves on \
                  localhost (it rebuilds on every save); stop stops it and what giong started for \
                  the project, data kept",
-        never: "giong dev in the foreground or with --once (they do not return), --lan, stop --all",
+        never: "giong dev in the foreground or with --once, and logs --follow (they do not \
+                return), --lan, stop --all",
         destructive: false,
         idempotent: true,
         access: |words, flags| {
@@ -124,6 +125,7 @@ pub const POLICIES: &[Policy] = &[
                 return Access::Never;
             }
             match words.first().copied() {
+                Some("logs") if flags.contains(&"follow") => Access::Never,
                 Some("status" | "wait" | "logs") => Access::Read,
                 Some("stop") if flags.contains(&"all") => Access::Never,
                 Some("stop") => Access::Write,
@@ -777,6 +779,7 @@ mod tests {
         assert_eq!(access("dev", &["status"], &["all"]), Access::Read);
         assert_eq!(access("dev", &["logs"], &["lines"]), Access::Read);
         assert_eq!(access("dev", &["wait"], &["timeout"]), Access::Read);
+        assert_eq!(access("dev", &["logs"], &["follow"]), Access::Never);
         assert_eq!(access("dev", &["stop"], &[]), Access::Write);
         assert_eq!(access("dev", &["stop"], &["all"]), Access::Never);
         for here in [

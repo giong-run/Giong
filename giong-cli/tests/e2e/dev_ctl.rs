@@ -1222,3 +1222,122 @@ fn status_names_recent_panics_and_the_builds_warnings() {
     assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
     assert_eq!(v["data"]["warnings"]["count"], 0, "{v:#}");
 }
+
+/// SERVICE that prints a line per request with its path, and on `/flood` 180,000 lines
+/// (18 MB), past the 16 MB at which `.giong/dev.log` moves to `dev.log.1`.
+const CHATTY: &str = r#"use std::io::{Read, Write};
+fn main() {
+    let port = std::env::var("E2E_PORT").expect("E2E_PORT");
+    let l = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    println!("dev-ctl service listening on {port}");
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        let mut buf = [0u8; 1024];
+        let got = s.read(&mut buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(&buf[..got]);
+        let path = head.split(' ').nth(1).unwrap_or("").to_string();
+        if path == "/flood" {
+            let mut out = std::io::stdout().lock();
+            for i in 0..180_000 {
+                writeln!(out, "flood {i:06} {}", "x".repeat(86)).unwrap();
+            }
+        } else {
+            println!("request {path}");
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+fn get(port: u16, path: &str) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    // One write: the service reads the request in one read.
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+}
+
+/// `giong dev logs --follow` prints every new line as it comes, through
+/// the log moving to `dev.log.1` without losing or repeating one, and
+/// ends when giong dev stops.
+#[cfg(unix)]
+#[test]
+fn logs_follow_prints_new_lines_across_the_move_until_dev_stops() {
+    if !has_command("dev")
+        || !toolchain("logs_follow_prints_new_lines_across_the_move_until_dev_stops")
+    {
+        return;
+    }
+    use std::io::BufRead;
+    let dir = project("devctl-follow");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", CHATTY);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let mut child = Command::new(GIONG)
+        .args(["dev", "logs", "-f", "--json", "--lines", "1000"])
+        .current_dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // Waits for a printed log line that satisfies `ok`, keeping count of
+    // the flood lines seen on the way.
+    let mut floods = Vec::new();
+    let mut doc = giong_json::Value::Null;
+    let mut until = |what: &str, ok: &dyn Fn(&str) -> bool, floods: &mut Vec<u32>| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+            let v = giong_json::parse(&line).unwrap();
+            if v.get("command").is_some() {
+                doc = v;
+                assert!(ok(""), "the report came before {what}: {doc:#}");
+                return;
+            }
+            let text = v["line"].as_str().unwrap().to_string();
+            if let Some(n) = text.strip_prefix("flood ") {
+                floods.push(n[..6].parse().unwrap());
+            }
+            if ok(&text) {
+                return;
+            }
+        }
+    };
+    get(port, "/one");
+    until("request /one", &|l| l == "request /one", &mut floods);
+    get(port, "/flood");
+    get(port, "/two");
+    until("request /two", &|l| l == "request /two", &mut floods);
+    assert!(
+        dir.join(".giong/dev.log.1").exists(),
+        "the log did not move aside"
+    );
+    assert_eq!(floods.len(), 180_000, "lines were lost or repeated");
+    assert!(floods.windows(2).all(|w| w[1] == w[0] + 1));
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    until("the report", &|l| l.is_empty(), &mut floods);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert_eq!(doc["command"], "dev", "{doc:#}");
+    reader.join().unwrap();
+}

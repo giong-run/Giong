@@ -1,5 +1,10 @@
 ### Added
 
+- **giong-cli**: `giong dev logs --follow` (`-f`) prints the service's last lines, then
+  every new one as it comes, until Ctrl-C or `giong dev` stops; the log moving to
+  `.giong/dev.log.1` at 16 MB loses and repeats no line. With `--json` it prints one
+  `{"event": "line", "line": ...}` object per line, then the report. It is not a tool of
+  `giong mcp` (it does not return).
 - **giong-cli**: `giong dev status` (text and `--json`) has two new fields:
   `recent_errors`, the last 5 panics of the build that serves, read from the service's
   output, each with its message, `file`, `line` and `column`, and the request (`method`,
