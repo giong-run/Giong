@@ -41,7 +41,7 @@ Every command prints text for people, or one JSON document with `--json` for age
  "data": {"tool": "cargo clippy", "took_ms": 812}}
 ```
 
-The exit status is 0 when nothing is wrong, 1 when a finding is an error, and 2 when the command could not do its job at all (no project here, cargo missing). `giong explain GIONG-E5006` prints the page of any giong error code, of the runtime, every giong crate or this command, without the network. Fields of the JSON document are only ever added, never renamed.
+The exit status is 0 when nothing is wrong, 1 when a finding is an error, and 2 when the command could not do its job at all (no project here, cargo missing). `giong explain GIONG-E5006` prints the page of any giong error code, of the runtime, every giong crate or this command, without the network; a code written without `GIONG-` that giong has no page for, such as the compiler's `E0425`, is explained by `rustc --explain`. Fields of the JSON document are only ever added, never renamed.
 
 ## giong dev
 
