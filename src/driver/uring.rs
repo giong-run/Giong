@@ -2252,10 +2252,7 @@ impl Uring {
     /// [`blocks_direct_send`](Self::blocks_direct_send)).
     #[inline(never)]
     fn defer_receives(&mut self) -> bool {
-        if self.poll_deferred >= DEFER_POLLS_MAX
-            || self.once_now
-            || self.blocks_direct_send()
-        {
+        if self.poll_deferred >= DEFER_POLLS_MAX || self.once_now || self.blocks_direct_send() {
             return false;
         }
         self.poll_deferred += 1;
