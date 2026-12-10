@@ -194,7 +194,7 @@ giong record save NUMBERS|3-7|last|all [--name NAME | --out FILE] [--append | --
 giong record replay [FILE...] [--base-url URL] [--timeout-ms N]
 ```
 
-Turns real requests into tests. Add giong-web's `Record` middleware to the router; while `giong dev` runs, every answered request is written to `.giong/dev.log` with its headers and bodies, secret headers redacted. `list` and `show` read them, and `save` writes the chosen ones to `tests/recorded/<name>.json` as cases:
+Turns real requests into tests. Add giong-web's `Record` middleware to the router; while `giong dev` runs, every answered request is written to `.giong/dev.log` with its headers and bodies, secret headers redacted. `list` and `show` read them, the log's older part (`.giong/dev.log.1`, where it moves at 16 MB) first, and `save` writes the chosen ones to `tests/recorded/<name>.json` as cases:
 
 - dates, UUIDs, hex ids and tokens the service made become placeholders such as `{{uuid}}` and `{{time}}`
 - an id the service made and a later request uses is captured (`{{capture:user_id}}`) and filled in again, so the cases pass against a service whose ids start elsewhere

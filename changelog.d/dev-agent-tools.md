@@ -26,3 +26,10 @@
   `"kept": true`; a new build's has `"kept": false`), so an agent that follows the
   `--json` events after a save gets `ready` either way. Before, it got `built` and a
   `note` only.
+
+### Fixed
+
+- **giong-cli**: `giong record list`, `show` and `save` read only `.giong/dev.log`, so the
+  requests recorded before `giong dev` moved the log to `.giong/dev.log.1` (at 16 MB) could
+  no longer be listed or saved. They now read `dev.log.1` first, then `dev.log`, numbering
+  the exchanges from the oldest kept.
