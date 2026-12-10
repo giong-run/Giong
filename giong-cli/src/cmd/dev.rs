@@ -2461,7 +2461,7 @@ impl RuntimeError {
             "pid": self.pid,
             "at": self.at,
             "message": self.message,
-            "file": self.place.as_ref().map(|p| p.0.clone()),
+            "file": self.place.as_ref().map(|p| crate::report::portable(p.0.clone())),
             "line": self.place.as_ref().map(|p| p.1),
             "column": self.place.as_ref().map(|p| p.2),
             "method": self.method,

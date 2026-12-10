@@ -1111,12 +1111,12 @@ fn wait_ends_at_its_timeout_with_a_coded_error() {
     }
     let dir = project("devctl-wait-slow");
     let _stop = StopOnDrop(&dir);
-    // A build script that takes 5 s once the file `slow` is there.
+    // A build script that takes 20 s once the file `slow` is there.
     dir.write(
         "build.rs",
         "fn main() {\n    println!(\"cargo:rerun-if-changed=slow\");\n    if \
          std::path::Path::new(\"slow\").exists() {\n        \
-         std::thread::sleep(std::time::Duration::from_secs(5));\n    }\n}\n",
+         std::thread::sleep(std::time::Duration::from_secs(20));\n    }\n}\n",
     );
     let port = free_port();
     dev(&dir, &["--background"], port).run().expect_code(0);
@@ -1124,7 +1124,9 @@ fn wait_ends_at_its_timeout_with_a_coded_error() {
         answers(port)
     });
     dir.write("slow", "1\n");
-    let out = dev(&dir, &["wait", "--timeout", "1"], port).run();
+    // 3 s: on a slow Windows runner the look at the files and the
+    // start of the build can take more than a second.
+    let out = dev(&dir, &["wait", "--timeout", "3"], port).run();
     let v = out.report("dev");
     out.expect_code(2);
     assert_eq!(v["error"]["code"], "GIONG-E5029", "{}", out.dump());
