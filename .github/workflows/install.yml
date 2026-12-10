@@ -54,7 +54,10 @@ jobs:
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-auditable@0.7.7,cargo-cyclonedx@0.5.10
-      - run: cargo auditable build --release --locked -p giong-cli --target ${{ matrix.target }}
+      # Built as release.yml builds it (stripped of symbols).
+      - env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo auditable build --release --locked -p giong-cli --target ${{ matrix.target }}
       - name: Package as a release
         shell: bash
         run: |
