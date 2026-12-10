@@ -7,6 +7,8 @@
   within 0.2%; with 2,000 tasks woken in a random order, 0.6 fewer L1 data misses per
   wake-up and poll in callgrind's cache simulator (-7%), and a burst of 2,000 spawns makes
   0.04 allocations per spawn instead of 0.49 (no pool of spare waker states, capped at 1,024,
-  any more). A waker kept after its task finished no longer wakes the task that takes the
+  any more). An idle connection holds 16 bytes and one allocation less; with 1,000 to
+  128,000 tasks woken in a random order on one worker a wake-up and poll takes 5 to 8.5%
+  less time (`bench/prefetch.sh`, cloud VM). A waker kept after its task finished no longer wakes the task that takes the
   finished task's slot next. A waker kept that long now holds the task's block (its future
   already dropped) instead of 64 bytes.

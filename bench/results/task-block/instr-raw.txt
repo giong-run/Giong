@@ -1,0 +1,39 @@
+```
+driver    case            metric          before      after    delta   pct
+io_uring  spawn           instructions      906.4      895.4    -11.0  -1.21%
+io_uring  yield           instructions      314.2      314.2     +0.0  +0.00%
+io_uring  oneshot         instructions      190.1      190.1     +0.0  +0.00%
+io_uring  channel         instructions     1365.4     1353.4    -12.0  -0.88%
+io_uring  timeout         instructions       98.1       98.1     +0.0  +0.00%
+io_uring  tcp-echo        instructions     3221.1     3209.1    -12.0  -0.37%
+io_uring  udp-echo        instructions     3748.4     3742.4     -6.0  -0.16%
+io_uring  file-read       instructions      190.4      190.4     +0.0  +0.00%
+io_uring  http1           instructions     6451.8     6440.8    -11.0  -0.17%
+io_uring  http1-browser   instructions    13997.2    13989.0     -8.2  -0.06%
+io_uring  http1-client    instructions    16389.5    16384.1     -5.4  -0.03%
+io_uring  h2              instructions    24675.5    24624.9    -50.6  -0.21%
+io_uring  h2-streams      instructions   198379.9   198472.6    +92.7  +0.05%
+io_uring  https           instructions    23693.7    23675.7    -18.0  -0.08%
+io_uring  web             instructions     8938.4     8929.5     -8.9  -0.10%
+io_uring  redis-get       instructions     7206.7     7173.7    -33.0  -0.46%
+io_uring  postgres-query  instructions     9343.6     9312.6    -31.0  -0.33%
+io_uring  mysql-query     instructions    12883.7    12849.7    -34.0  -0.26%
+epoll     spawn           instructions      868.6      857.6    -11.0  -1.27%
+epoll     yield           instructions      295.3      295.3     +0.0  +0.00%
+epoll     oneshot         instructions      190.1      190.1     +0.0  +0.00%
+epoll     channel         instructions     1327.6     1315.6    -12.0  -0.90%
+epoll     timeout         instructions       98.1       98.1     +0.0  +0.00%
+epoll     tcp-echo        instructions     4083.4     4071.4    -12.0  -0.29%
+epoll     udp-echo        instructions     4445.7     4439.7     -6.0  -0.13%
+epoll     file-read       instructions      242.0      244.3     +2.3  +0.95%   (noisy case, 3% tolerance)
+epoll     http1           instructions     7294.9     7281.1    -13.8  -0.19%
+epoll     http1-browser   instructions    14794.9    14781.1    -13.8  -0.09%
+epoll     http1-client    instructions    17327.7    17318.1     -9.6  -0.06%
+epoll     h2              instructions    25626.9    25599.3    -27.6  -0.11%
+epoll     h2-streams      instructions   199355.8   199640.9   +285.1  +0.14%
+epoll     https           instructions    24623.2    24606.6    -16.6  -0.07%
+epoll     web             instructions     9782.7     9772.7    -10.0  -0.10%
+epoll     redis-get       instructions     7859.0     7826.4    -32.6  -0.41%
+epoll     postgres-query  instructions    10045.7    10014.7    -31.0  -0.31%
+epoll     mysql-query     instructions    13588.7    13552.7    -36.0  -0.26%
+```
