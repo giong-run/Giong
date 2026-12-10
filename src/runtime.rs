@@ -718,8 +718,6 @@ pub(crate) struct Worker {
     /// The injector's last buffer, drained and kept for the next swap: other
     /// threads push into it without allocating, and the worker frees nothing.
     injected: Cell<Vec<Inject>>,
-    /// Waker states of finished tasks, reused by the next spawns.
-    pub(crate) spare_wakers: RefCell<Vec<Arc<crate::executor::TaskWaker>>>,
     /// Datagrams sent in this turn of the loop, for one `sendmmsg` at its end.
     pub(crate) sends: RefCell<crate::net::SendQueue>,
     /// Work for the end of each turn's batch of tasks, read on every turn
@@ -1058,7 +1056,6 @@ impl Worker {
             late: RefCell::new(VecDeque::new()),
             late_running: Cell::new(false),
             injected: Cell::new(Vec::new()),
-            spare_wakers: RefCell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
             turn_end: Cell::new(0),
             timers: RefCell::new(timers),
@@ -3404,13 +3401,6 @@ fn raise_open_files_limit() {}
 /// workspace, not part of the API.
 #[doc(hidden)]
 pub fn release_free_memory() -> bool {
-    let spare = try_with_worker(|w| {
-        w.spare_wakers
-            .try_borrow_mut()
-            .map(|mut s| std::mem::take(&mut *s))
-            .unwrap_or_default()
-    });
-    drop(spare);
     crate::taskbox::release();
     trim_heap()
 }

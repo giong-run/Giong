@@ -72,6 +72,9 @@ EPOLL+=" recv_into_follows_recv_and_keeps_the_order"
 EPOLL+=" the_end_of_the_stream_is_seen_after_data_that_was_waiting"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket_with_read_from"
+# A thread outside the runtime wakes the task while the worker waits in the
+# kernel: io_uring_enter stalls there (see above), epoll_wait does not.
+EPOLL+=" wakers_dropped_on_other_threads_free_their_tasks"
 TIMEOUT=${TIMEOUT:-300}
 
 total=0
