@@ -386,6 +386,134 @@ fn file_bodies_are_encrypted_and_sent_over_tls() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Ranges of a file past its end over HTTPS (the over-read of HTTP.sys's
+/// IIS2Bleed, CVE-2026-145705; the plain HTTP/1.1, HTTP/2 and HTTP/3 cases
+/// are in `tests/attacks/files.rs` and `h3.rs`): after a large response of
+/// `#` on the same connection, the client gets what the file has from the
+/// offset and nothing else, and then the end of the connection, without
+/// `close_notify`, so it can tell the body was cut short. In process or
+/// with kernel TLS, whichever the acceptor picks.
+#[test]
+fn file_ranges_past_the_end_send_only_the_file_iis2bleed() {
+    const LEN: usize = 100_000;
+    let data: Vec<u8> = (0..LEN).map(|i| b'a' + (i % 26) as u8).collect();
+    let path = std::env::temp_dir().join(format!("giong-http-tls-{}-range", std::process::id()));
+    std::fs::write(&path, &data).unwrap();
+    let served = path.clone();
+    let handler = move |req: Request| {
+        let path = served.clone();
+        async move {
+            let number = |name: &str| -> u64 {
+                req.query()
+                    .unwrap_or("")
+                    .split('&')
+                    .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+                    .map_or(0, |n| n.parse().unwrap())
+            };
+            if req.path() == "/secret" {
+                return Response::new(200).body(vec![b'#'; 300_000]);
+            }
+            let file = giong::fs::File::open(&path).await.unwrap();
+            Response::new(206).body(giong_http::Body::file_range(file, number("o"), number("n")))
+        }
+    };
+    let server = TestServer::start(Server::new(), handler);
+    for (offset, len) in [
+        (LEN as u64 - 1_000, 200_000),
+        (LEN as u64, 4_096),
+        (LEN as u64 + 5_000, 100),
+        (0, LEN as u64 + 1),
+        (u64::MAX - 10, 100),
+    ] {
+        let mut c = server.client();
+        c.send(format!(
+            "GET /secret HTTP/1.1\r\nHost: localhost\r\n\r\n\
+             GET /range?o={offset}&n={len} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ));
+        assert_eq!(c.reply().body.len(), 300_000);
+        // Until the connection ends: cut off (`None`), or closed with
+        // `close_notify` (`Some(false)`).
+        let ended = loop {
+            match c.try_fill() {
+                Some(true) => {}
+                other => break other,
+            }
+        };
+        let end = c
+            .buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("no response for {len} bytes from {offset}"))
+            + 4;
+        let head = String::from_utf8_lossy(&c.buf[..end]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 206 "), "{head}");
+        assert!(
+            head.contains(&format!("content-length: {len}\r\n")),
+            "{head}"
+        );
+        let body = &c.buf[end..];
+        let start = usize::try_from(offset).unwrap_or(LEN).min(LEN);
+        assert!(
+            !body.contains(&b'#'),
+            "bytes of another response went out for {len} bytes from {offset}"
+        );
+        assert!(
+            body.len() <= LEN - start && body == &data[start..start + body.len()],
+            "bytes other than the file's went out for {len} bytes from {offset}"
+        );
+        assert_eq!(
+            ended, None,
+            "a body cut short ended with close_notify, as a whole one would"
+        );
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A request head sent one field per TLS record, 70,000 of them: the shape
+/// of HTTP.sys's CVE-2026-47291 (2026), where each record of a head added
+/// a buffer reference to an array whose 16-bit capacity wrapped past
+/// 65,535, and the copy into the array, sized by the wrapped capacity,
+/// overflowed the kernel pool. giong-http keeps a head in one buffer
+/// whatever the records, bounded by `max_head_size` (raised here so that
+/// the head fits), and counts in `usize`: the request is answered, every
+/// field read, in time linear in the records.
+#[test]
+fn a_head_of_one_field_per_record_http_sys_cve_2026_47291() {
+    const FIELDS: usize = 70_000;
+    let server = TestServer::start(
+        Server::new().max_head_size(1 << 20),
+        |req: Request| async move { Response::text(req.headers().count().to_string()) },
+    );
+    let mut c = server.client();
+    c.send("GET / HTTP/1.1\r\nHost: localhost\r\n");
+    let start = Instant::now();
+    for i in 0..FIELDS {
+        // One `write` is one record.
+        c.stream
+            .conn
+            .writer()
+            .write_all(format!("x{}: y\r\n", i % 10).as_bytes())
+            .unwrap();
+        if i % 256 == 255 {
+            while c.stream.conn.wants_write() {
+                c.stream.conn.write_tls(&mut c.stream.sock).unwrap();
+            }
+        }
+    }
+    c.send("\r\n");
+    let reply = c.reply();
+    let took = start.elapsed();
+    assert_eq!(reply.status, 200);
+    // Host and the fields.
+    assert_eq!(reply.text(), (FIELDS + 1).to_string());
+    // About 0.1 s in a release build on a 4-vCPU VM; a debug build or a
+    // sanitizer is far slower.
+    assert!(
+        took < Duration::from_secs(60),
+        "{FIELDS} records took {took:?}"
+    );
+}
+
 #[test]
 fn errors_are_answered_and_the_session_is_closed() {
     let server = TestServer::start(Server::new().max_body_size(10), echo);

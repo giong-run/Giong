@@ -69,6 +69,8 @@ Server: [`giong-http/tests/attacks/h1.rs`](../giong-http/tests/attacks/h1.rs).
 | Slowloris: heads and bodies a byte at a time | Slowloris 2009; CVE-2007-6750 | `slow_heads_and_bodies_slowloris` | closed by `request_timeout` / `min_body_rate`, under 4 s | pass |
 | Pipelined requests from a client that never reads | CVE-2019-9517 pattern on HTTP/1.1 | `pipelined_requests_from_a_client_that_does_not_read` | 2 MiB, 2 s CPU | 166 KB, 1.7 ms |
 | Header floods: one 1 MiB head, 6,000 fields | oversized header DoS | `header_floods` | 512 KiB, 50 ms | 131 KB; 71 KB, 0.8 ms |
+| A file range past the end of the file (across it, from exactly its end, beyond it, an end past `u64::MAX`), after a large response on the same connection | IIS2Bleed, CVE-2026-145705 (HTTP.sys, 2026) | `file_ranges_past_the_end_send_only_the_file_over_http1_iis2bleed` ([`files.rs`](../giong-http/tests/attacks/files.rs)) | only the file's own bytes, then the connection closed | pass |
+| A head of 70,000 fields over HTTPS, one TLS record each | CVE-2026-47291 (HTTP.sys, 2026) | `a_head_of_one_field_per_record_http_sys_cve_2026_47291` ([`tests/tls.rs`](../giong-http/tests/tls.rs)) | answered, every field read | pass |
 
 ## HTTP/2
 
@@ -87,11 +89,24 @@ hand in [`h2wire.rs`](../giong-http/tests/attacks/h2wire.rs).
 | PING flood from a client that never reads | CVE-2019-9512 | `ping_flood_from_a_client_that_does_not_read` | 1 MiB, 100 ms | 34 KB, 2.5 ms |
 | SETTINGS with thousands of entries | CVE-2019-9515 | `settings_entries_times_open_streams` | 2 MiB, 300 ms | 95 KB, 11 ms |
 | Flow-control windows pushed past 2^31-1 (connection, stream, initial window, SETTINGS after WINDOW_UPDATE) | nginx CVE-2026-123007 | `flow_control_windows_past_the_limit_nginx_cve_2026_123007` | FLOW_CONTROL_ERROR `GIONG-E1115` | pass |
+| Streams reset with DATA still queued, after the connection window was filled to 2^31-1: credit the streams never spent must not come back | nginx CVE-2026-123007 (the path nginx2root took) | `credit_of_reset_streams_stays_spent_nginx_cve_2026_123007` | the window stays exact: +2 accepted, +1 more FLOW_CONTROL_ERROR | pass |
+| A file range past the end of the file, after a large response on another stream | IIS2Bleed, CVE-2026-145705 | `file_ranges_past_the_end_send_only_the_file_over_http2_iis2bleed` ([`files.rs`](../giong-http/tests/attacks/files.rs)) | only the file's own bytes, the stream reset without END_STREAM | pass |
 | A negative window opened wide again | RFC 9113 6.9.2 | `a_negative_window_opened_wide_sends_the_response_exactly` | response exact | pass |
 | Slow read of large responses | CVE-2019-9511, 9517 | `slow_read_of_large_responses_cve_2019_9511_9517` | 80 MiB for 100 streams of 1 MiB | 8.4 MB, 3.3 ms |
 | Streams beyond the concurrency limit | RFC 9113 5.1.2 | `streams_beyond_the_concurrency_limit` | refused; 4 MiB | 141 KB |
 | Thousands of cookie crumbs (split `cookie` fields) | header-count DoS | `thousands_of_cookie_crumbs` | 1 MiB, 100 ms | 15 KB, 0.2 ms |
 | Header table sizes beyond any limit | CVE-2016-1544 class | `header_table_sizes_beyond_any_limit` | 1 MiB | 63 KB |
+
+IIS2Bleed (CVE-2026-145705, December 2026) was an over-read in HTTP.sys: over HTTP/2 and
+HTTP/3, a request for two ranges whose first starts at the end of a cached file left a stale
+range count, and the extra part was sent from past the end of the file's buffer, so worker
+memory (ASP.NET machine keys among it) went out in a `206`. giong-http parses no `Range`
+header; a handler gives `Body::file_range` an offset and a length, which may run past the file.
+The tests ask for such ranges after a large response of other bytes on the same connection, so
+that a reused buffer sent past what a read filled would show, over HTTP/1.1, HTTPS (in
+[`tests/tls.rs`](../giong-http/tests/tls.rs)), HTTP/2 and HTTP/3. CVE-2026-47291 in HTTP.sys
+(2026) grew an array per TLS record of a head and wrapped its 16-bit capacity after 65,535
+records; giong-http keeps a head in one buffer bounded by `max_head_size` whatever the records.
 
 The h2 window integer overflow of nginx CVE-2026-123007 is a WINDOW_UPDATE flood that pushes the
 send window past its maximum, after which a subtraction underflows into a heap overflow (fixed in
@@ -112,6 +127,7 @@ quinn with frames and QPACK written by hand.
 | Frames that do no work: empty DATA, reserved types on the control stream | CVE-2019-9518 on HTTP/3 | `frames_that_do_no_work` | H3_EXCESSIVE_LOAD; 2 MiB, 500 ms | 80 KB, 0.7 ms |
 | Control stream frames out of place (a second SETTINGS) | RFC 9114 7.2.4 | `control_stream_frames_out_of_place` | H3_FRAME_UNEXPECTED | pass |
 | Slow read of large responses | CVE-2019-9511 on HTTP/3 | `slow_read_of_large_responses` | 24 MiB | 2.5 MB |
+| A file range past the end of the file, after a large response on another stream | IIS2Bleed, CVE-2026-145705 | `file_ranges_past_the_end_send_only_the_file_over_http3_iis2bleed` | only the file's own bytes, then a reset | pass |
 
 ## QUIC, native engine
 
@@ -220,6 +236,23 @@ target itself (`Content-Length: 5` and `Content-Length: 05` are one length, RFC 
 The h2 crate's HPACK decoder is private, so loona-hpack stands in. quinn-proto keeps its frame
 parser private as well; QUIC frames have their own round-trip target (`frame`), and transport
 parameters are held against quinn-proto in `params`.
+
+## Advisories checked without a new test
+
+Each published since the catalogue began, against the code it would apply to (2026-12-10):
+
+| Advisory | Class | In Gióng |
+|---|---|---|
+| NemesIIS, CVE-2026-142748 (ASP.NET, 2026) | a `...` segment read as "up one" by one parser and as a name by another; a path written unescaped into generated code | `Req::param` refuses `.`, `..` and, on Windows, every name ending in `.` or a space (`...` included), `\`, `:` and device names (`check_path_value_on` tests); nothing is compiled at run time |
+| actix-http RUSTSEC-2026-0552, 0553, 0554 | bare LF in trailers, quoted chunk extensions, header timeout on kept-alive connections | `request_smuggling_in_chunked_bodies`, `slow_heads_and_bodies_slowloris` |
+| wasmtime-wasi-http RUSTSEC-2026-0629, 0632 | a body longer or shorter than its `Content-Length` | `Content-Length` and `Transfer-Encoding` are the server's own (`Response::header` drops them); a file body cut short ends the connection or stream (tests above) |
+| lettre RUSTSEC-2026-0668 | CR or LF in a header name | `Response::header` panics and `try_header` fails (`GIONG-E1119`) on a name that is not a token or a value with a control character |
+| tokio-rate-limit RUSTSEC-2026-0584 | rate limits keyed on `X-Forwarded-For` | `RateLimit::per_ip` keys on the peer address only |
+| serde_json RUSTSEC-2026-0649, 0650, 0659 | `Value` nesting overflows the stack | giong-json refuses nesting past 128 by default (`GIONG-E4305`); Cargo.lock has the fixed serde_json |
+| dryoc RUSTSEC-2026-0603 | X25519 with low-order public keys | an all-zero shared secret is refused (`x25519::agree`, RFC 8446 7.4.2) |
+| pqcrypto-mlkem RUSTSEC-2026-0585 | ML-KEM without FIPS 203's input checks | the encapsulation key's modulus check (FIPS 203, 7.2) is made |
+| pqcrypto-mldsa RUSTSEC-2026-0586, 0657; pqcrypto-dilithium 0593 | non-conforming ML-DSA signatures accepted; a context over 255 bytes | hints must be in their one encoding (`hint_bounds`), z below γ₁ − β, on every path; `sign` refuses a context over 255 bytes |
+| nginx CVE-2026-118899, 121810, 123633 | a loop on a crafted TLS 1.3 body read; use after free of connections drained while a frame or stream was half built | records of no data and key updates are bounded (TLS table); connection state is owned Rust, not freed under a running request |
 
 ## Not covered yet
 

@@ -15,6 +15,7 @@ mod attack;
 #[path = "../support/quiet_panics.rs"]
 mod quiet_panics;
 
+mod files;
 mod h1;
 mod h2;
 mod h2wire;
@@ -22,8 +23,9 @@ mod h2wire;
 mod h3;
 
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -60,8 +62,10 @@ impl Drop for Running {
 }
 
 /// `/` answers `ok`; `/smuggled` is counted; `/bytes?n=N` answers N
-/// bytes; `/wait` waits for a minute (as a slow backend would); `/echo`
-/// answers with the body.
+/// bytes; `/secret?n=N` answers N bytes of [`SECRET`]; `/file?o=O&n=N`
+/// answers N bytes of [`served_file`] from O, whether the file has them
+/// or not, as a handler that trusts a `Range` header would; `/wait` waits
+/// for a minute (as a slow backend would); `/echo` answers with the body.
 #[derive(Clone, Default)]
 pub struct App(pub Arc<Seen>);
 
@@ -85,6 +89,12 @@ impl Handler for App {
                     .unwrap_or(0usize);
                 Response::new(200).body(vec![b'x'; n])
             }
+            "/secret" => Response::new(200).body(vec![SECRET; query_number(&req, "n") as usize]),
+            "/file" => {
+                let file = giong::fs::File::open(served_file()).await.unwrap();
+                let (offset, len) = (query_number(&req, "o"), query_number(&req, "n"));
+                Response::new(206).body(giong_http::Body::file_range(file, offset, len))
+            }
             "/wait" => {
                 giong::time::sleep(Duration::from_secs(60)).await;
                 Response::text("waited")
@@ -93,6 +103,40 @@ impl Handler for App {
             _ => Response::text("ok"),
         }
     }
+}
+
+/// The number `name=` gives in the query, or 0.
+fn query_number(req: &Request, name: &str) -> u64 {
+    req.query()
+        .unwrap_or("")
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// What `/secret` answers with: a byte no served file holds, so that a
+/// response which carries one carries bytes of another response.
+pub const SECRET: u8 = b'#';
+
+/// The length of [`served_file`].
+pub const FILE_LEN: usize = 100_000;
+
+/// The byte at `at` in [`served_file`].
+pub fn file_byte(at: usize) -> u8 {
+    b'a' + (at % 26) as u8
+}
+
+/// A file of [`FILE_LEN`] bytes ([`file_byte`]) that `/file` serves,
+/// written once per test process.
+pub fn served_file() -> &'static PathBuf {
+    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::temp_dir().join(format!("giong-attacks-{}-file", std::process::id()));
+        let bytes: Vec<u8> = (0..FILE_LEN).map(file_byte).collect();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    })
 }
 
 /// The size of a receive buffer of the server's worker (giong's default,
