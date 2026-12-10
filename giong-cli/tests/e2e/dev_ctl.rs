@@ -758,6 +758,10 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
 /// that takes giong dev's sockets, giong dev binds first and says so before
 /// it builds; with a service that binds by itself, the finding still names
 /// the holder, and its last lines keep no frame of the standard library.
+/// Unix only: on Windows giong dev binds nothing itself (no socket hand-off),
+/// and Windows lets the second service bind the same port, so there is no
+/// holder to name.
+#[cfg(unix)]
 #[test]
 fn a_second_project_on_the_same_port_is_told_who_holds_it() {
     if !has_command("dev") || !toolchain("a_second_project_on_the_same_port_is_told_who_holds_it") {
