@@ -797,3 +797,41 @@ fn short_polls_first_polls_a_long_task_after_the_short_ones() {
     }
     panic!("short polls did not come first in any of three runs: {runs:?}");
 }
+
+/// Never finishes, and panics when dropped.
+struct PendingPanicsWhenDropped;
+
+impl std::future::Future for PendingPanicsWhenDropped {
+    type Output = u32;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<u32> {
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for PendingPanicsWhenDropped {
+    fn drop(&mut self) {
+        panic!("drop panic (expected by this test)");
+    }
+}
+
+#[test]
+fn an_aborted_task_whose_future_panics_while_dropped_still_resolves_its_handle() {
+    giong::block_on(async {
+        let handle = giong::spawn(PendingPanicsWhenDropped);
+        // Polled once, so that the abort drops a started future.
+        giong::yield_now().await;
+        handle.abort();
+        assert!(handle.is_finished(), "the abort left the handle unfinished");
+        let result = giong::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the handle of the aborted task never resolved");
+        assert!(
+            matches!(&result, Err(e) if e.is_panic()),
+            "{:?}",
+            result.as_ref().map_err(|e| e.is_panic())
+        );
+    });
+}

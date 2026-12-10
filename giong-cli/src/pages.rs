@@ -4311,7 +4311,8 @@ The word given to `giong explain` is not an error code, or no giong crate of thi
 ## How to fix it
 
 - Copy the code from the start of the error message, such as `GIONG-E0102`.
-- A code from a newer giong needs a newer command: `cargo install giong-cli`.
+- A code from a newer giong needs a newer command: `giong upgrade --self`.
+- A code of the Rust compiler (`[E0425]` in its message) is explained by `rustc --explain E0425`; `giong explain E0425` asks rustc itself when giong has no page of that number.
 
 [All error codes](README.md)
 "#),
@@ -4588,12 +4589,12 @@ Raised by the `giong` command (giong-cli): `giong check`, `giong dev`. In JSON o
 
 ## What happened
 
-rustc compiled the code but warned about it: an unused variable or import, unreachable code, a deprecated item. The finding carries the lint name (`[unused_variables]`) and the compiler's whole message.
+rustc compiled the code but warned about it: an unused variable or import, unreachable code, a deprecated item. The finding carries the lint name (`[unused_variables]`) and the compiler's whole message. `giong check` also reports cargo's own warnings about a `Cargo.toml` this way, at the manifest's line: a dependency the code never uses (`[cargo::unused_dependencies]`, from Cargo 1.100).
 
 ## How to fix it
 
 - Do what the compiler's message says; when its suggestion is machine-applicable, `giong fix` applies it.
-- If the warning is wrong for this code, allow it where it applies with `#[allow(name)]` and a comment saying why.
+- If the warning is wrong for this code, allow it where it applies with `#[allow(name)]` and a comment saying why. A cargo lint is set in the manifest's `[lints.cargo]` table.
 
 [All error codes](README.md)
 "#),
@@ -4996,7 +4997,7 @@ Docker or Podman could not create, start or remove the database container, or th
 ## How to fix it
 
 - A taken port: `giong db down`, then `giong db up` picks a free one (or `--port`).
-- An image: check `--image` and the network, or `docker pull` it first.
+- An image: check `--image` and the network, or `docker pull` it first. When Docker Hub refuses the pull with `429 Too Many Requests` (its rate limit), wait, or take the same official image from Google's mirror: `giong db up --image mirror.gcr.io/library/postgres:17-alpine`. A container that never started leaves no volume behind, so `giong db up` can simply run again.
 - A volume from another version: `giong db down --volumes` deletes the data and starts fresh.
 - A container `.giong/db.json` does not list: `giong db down` removes it (`--volumes` also deletes its data), or restore `.giong/db.json` to keep it.
 
@@ -5049,7 +5050,7 @@ Raised by the `giong` command (giong-cli): `giong dashboard`. In JSON output: `"
 
 ## What happened
 
-`giong dashboard` serves its page on `127.0.0.1:7700` (or `--port`), and something else already listens there: most often another dashboard, opened by `giong dashboard` or `giong dev --ui` in another terminal. (`giong dev --ui` itself tries the nine ports after 7700 before giving up, and prints the one it took.)
+`giong dashboard` serves its page on `127.0.0.1:7700` or the first free port of the nine after it (or on `--port` exactly), and something else already listens there: most often other dashboards, opened by `giong dashboard` or `giong dev --ui` in other terminals. (`giong dev --ui` also tries the nine ports after 7700 before giving up, and prints the one it took.)
 
 ## How to fix it
 
@@ -5131,7 +5132,8 @@ The service's giong-mcp answered, but has no tool the command needs. The `routes
 
 ## How to fix it
 
-- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.5", features = ["web"] }`, with a giong-web as new as giong-mcp (giong-web hands its routes to giong-mcp through giong, and an older giong-web hands none), and rebuild.
+- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.6", features = ["web"] }` (the release your other giong crates are on; the tool came in 1.5), with a giong-web as new as giong-mcp (giong-web hands its routes to giong-mcp through giong, and an older giong-web hands none), and rebuild.
+- `giong routes` and `giong openapi` list giong-web's routes: a gRPC service (the `grpc` template) has none, and its methods are listed by gRPC reflection instead.
 - Use a giong-mcp of the same version as the `giong` command (`giong --version`).
 
 [All error codes](README.md)
@@ -5449,11 +5451,11 @@ Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code":
 
 ## What happened
 
-`giong fix` edits source files, and the project's git repository has changes that are not committed. Mixing its edits with yours would make them hard to tell apart or undo, so nothing was changed.
+`giong fix` edits source files, and the project's git repository has changes that are not committed: changed files, files git does not track, or no commit at all (a repository fresh from `git init`, as `giong new` leaves it). Mixing its edits with yours would make them hard to tell apart or undo, and git could not restore a file it never saw, so nothing was changed.
 
 ## How to fix it
 
-- Commit or stash your changes first, then run `giong fix`.
+- Commit or stash your changes first (in a new project, make its first commit: `git add -A && git commit -m init`), then run `giong fix`.
 - Or pass `--allow-dirty` to apply the fixes on top of them; `--dry-run` shows the edits first.
 
 [All error codes](README.md)
@@ -5464,7 +5466,7 @@ Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code":
 
 ## What happened
 
-`giong fix` runs `cargo clippy --fix` for the compiler's and clippy's machine-applicable suggestions, and it failed: usually because the code does not compile, so there is nothing for it to check. The fixes giong finds itself were still applied when they could be.
+`giong fix` builds the project with `cargo clippy` (or `cargo check`) to read the compiler's and clippy's machine-applicable suggestions, and the build failed: usually because the code does not compile. The suggestions of a build that fails are guesses (an error's suggestion can turn every `//!` into `//`), so nothing was changed, the fixes of giong's own checks included. When a round of fixes made code that compiled fail to build, those fixes were taken back.
 
 ## How to fix it
 
@@ -5498,7 +5500,7 @@ A test failed. `giong test` runs the suite on the default driver (io_uring on Li
 
 ## How to fix it
 
-- Run that one test with its output: `cargo test <name> -- --nocapture` (add `GIONG_DRIVER=epoll` in front when it failed only on epoll).
+- Run that one test with its output, with `.env` as `giong test` gives it: `giong test --quick -- <name> -- --nocapture` (add `GIONG_DRIVER=epoll` in front when it failed only on epoll). The finding's `file` and `line` are where it panicked.
 - A test that fails only on one driver often reads one message with one `recv()`. TCP keeps no message boundaries: read until the whole message is in (`read_exact`, or a framed reader).
 - A test that needs a database reads `DATABASE_URL` or `REDIS_URL`. `giong test` loads them from `.env`; `giong db up` writes them there.
 

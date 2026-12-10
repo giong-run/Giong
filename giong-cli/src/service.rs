@@ -385,9 +385,17 @@ impl Service {
 
 fn no_tool_fix(tool: &str) -> String {
     if tool == "routes" {
-        "build the service with giong-mcp's web feature (giong-mcp = { version = \"1.5\", \
-         features = [\"web\"] }) and giong-web 1.5 or newer"
-            .into()
+        // This command's release, as the project's Cargo.toml writes it.
+        let release = env!("CARGO_PKG_VERSION")
+            .splitn(3, '.')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(".");
+        format!(
+            "build the service with giong-mcp's web feature (giong-mcp = {{ version = \
+             \"{release}\", features = [\"web\"] }}) and giong-web {release}; the routes are \
+             giong-web's, so a gRPC service has none to list"
+        )
     } else {
         format!("use a giong-mcp version that has the {tool} tool")
     }
@@ -582,6 +590,19 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fix names this release, not the one the feature came in.
+    #[test]
+    fn the_missing_routes_tool_names_this_release() {
+        let fix = no_tool_fix("routes");
+        let mut v = env!("CARGO_PKG_VERSION").split('.');
+        let release = format!("{}.{}", v.next().unwrap(), v.next().unwrap());
+        assert!(
+            fix.contains(&format!("version = \"{release}\", features = [\"web\"]")),
+            "{fix}"
+        );
+        assert!(!fix.contains("\"1.5\""), "{fix}");
+    }
 
     /// Answers with `pieces`, each read ended once by a signal first.
     struct Interrupting {

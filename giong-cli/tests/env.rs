@@ -249,3 +249,21 @@ fn a_linked_dotenv_is_refused() {
     );
     std::fs::remove_file(&outside).unwrap();
 }
+
+/// `GIONG_RECORD_*` values are for `giong record replay` (the secrets of
+/// recorded requests), not the service: `.env.example` need not list them.
+#[test]
+fn record_secrets_need_no_line_in_the_example() {
+    let p = Project::new("recordsecret");
+    p.write(".env.example", "PORT=\n");
+    p.write(
+        ".env",
+        "PORT=8080\nGIONG_RECORD_PASSWORD=hunter2\nGIONG_RECORD_CARD_NUMBER=4242\nEXTRA=1\n",
+    );
+    let (code, v) = p.giong(&["env", "check"], &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        codes(&v, "warning"),
+        ["EXTRA is in .env but not in .env.example"]
+    );
+}

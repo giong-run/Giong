@@ -49,7 +49,7 @@ What the agent must not do while developing: `cargo run`, `cargo build --release
 claude mcp add giong -- giong mcp
 ```
 
-Every command that only reads is a tool: `check`, `doctor`, `explain`, `routes`, `top`, `dev` for `status` and `logs`. Commands that change the project (`fix`, `dev --background`, `dev stop`, ...) are tools only when you start the server with `giong mcp --allow-writes`. Some are never tools, whatever the flag: emptying or removing a database, `clean --all`, reading a secret value, pushing an image.
+Every command that only reads is a tool: `check`, `doctor`, `explain`, `routes`, `top`, `dev` for `status` and `logs`. Commands that change the project (`fix`, `dev --background`, `dev stop`, ...) are tools only when you start the server with `giong mcp --allow-writes`. Some are never tools, whatever the flag: emptying or removing a database, `clean --all`, reading a secret value, pushing an image, and `test`, which runs the project's own code (run `giong test` in the shell instead).
 
 While `giong dev` runs the service, the agent can also ask the service itself, through [giong-mcp](../../giong-mcp/README.md), which task blocks a worker, which line spawned the tasks that keep growing, and how full the pools are. That is faster and more certain than guessing from the code.
 
