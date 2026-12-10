@@ -976,6 +976,14 @@ mod tests {
                 for _ in 0..20 {
                     f.write_all(b"line\n").unwrap();
                     f.flush().unwrap();
+                    // NTFS shows a file's new size and time to a stat only
+                    // once its handle closes: there it is written in steps
+                    // that each close.
+                    #[cfg(windows)]
+                    {
+                        drop(f);
+                        f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
             });
