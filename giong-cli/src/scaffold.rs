@@ -657,6 +657,54 @@ mod tests {
         }
     }
 
+    /// Each dependency of a project is used where Cargo looks for it: a
+    /// `[dependencies]` crate by `src/` or `build.rs`, a `[dev-dependencies]`
+    /// one by `tests/` too, a `[build-dependencies]` one by `build.rs`.
+    /// Cargo warns about the rest (`unused dependency`), which `giong check`
+    /// does not show, and each costs build time.
+    #[test]
+    fn every_dependency_is_used() {
+        for o in every_choice() {
+            let files = render(&o).unwrap();
+            let text = |prefixes: &[&str]| -> String {
+                files
+                    .iter()
+                    .filter(|f| prefixes.iter().any(|p| f.path.starts_with(p)))
+                    .map(|f| f.text.as_str())
+                    .collect()
+            };
+            let cargo = &files.iter().find(|f| f.path == "Cargo.toml").unwrap().text;
+            let mut section = "";
+            for line in cargo.lines() {
+                if line.starts_with('[') {
+                    section = line;
+                    continue;
+                }
+                let Some((krate, _)) = line.split_once(" = ") else {
+                    continue;
+                };
+                if line.starts_with('#') || !section.ends_with("dependencies]") {
+                    continue;
+                }
+                let users = match section {
+                    "[dependencies]" => text(&["src/", "build.rs"]),
+                    "[dev-dependencies]" => text(&["src/", "tests/"]),
+                    "[build-dependencies]" => text(&["build.rs"]),
+                    other => panic!("{o:?}: section {other}"),
+                };
+                // The code build.rs generates from the .proto uses it.
+                if o.template == Template::Grpc && krate == "giong-proto" {
+                    continue;
+                }
+                let ident = krate.replace('-', "_");
+                let used = users.contains(&format!("{ident}::"))
+                    || users.contains(&format!("use {ident}"))
+                    || users.contains(&format!("{ident}!"));
+                assert!(used, "{o:?}: {section} {krate} is never used");
+            }
+        }
+    }
+
     #[test]
     fn every_template_file_is_used() {
         let mut used = std::collections::BTreeSet::new();

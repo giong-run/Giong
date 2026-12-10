@@ -29,9 +29,15 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 giong-redis = { {{src_giong_redis}} }
 {{/if}}
 serde = { version = "1", features = ["derive"] }
+{{#if sql}}
 serde_json = "1"
+{{/if}}
 
 [dev-dependencies]
 giong-http = { {{src_giong_http}}, features = ["client"] }
+{{#if !db}}
+# The tests read the JSON answers.
+serde_json = "1"
+{{/if}}
 
 {{profiles}}
