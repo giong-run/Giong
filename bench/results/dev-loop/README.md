@@ -99,3 +99,25 @@ above), and `inotify-ab.out`, an earlier run of the fresh project, before and wi
 inotify commit only (21 saves each: save to new response 1314 ms (980-1647) before, 965 ms
 (731-1488) with events; save to `changed` 307 ms and 32 ms), made with a `devloop.py`
 that did not yet print `serve_minus_build_ms`.
+
+## LISTEN from .env.example
+
+Measured for the commit that makes `giong dev` take `LISTEN` from `.env.example` when
+neither `--listen`, the environment nor `.env` has it, on the fresh project (no `.env`),
+interleaved with "before" and with the two commits above (`giong-c2`; `giong-c4` has the
+`.env.example` commit). Same machine, load average 12 at the start and 6 at the end of the
+latency run (`env-example-fresh-project.out`); 21 saves each:
+
+| giong | save to new response | added to cargo's build | build (cargo) | save to `ready` |
+|---|---|---|---|---|
+| before | 1213 (906-1743) | 550 (507-612) | 671 (356-1196) | 1503 (1192-2030) |
+| events + stop at bind | 1013 (638-1686) | 270 (257-286) | 737 (374-1400) | 1300 (930-1960) |
+| + LISTEN from `.env.example` | 608 (385-1261) | 47 (38-69) | 565 (345-1213) | 828 (587-1474) |
+
+Under load (16 looping clients, 20 saves each, `env-example-load.out`): 2,080 and 2,055
+failed requests (connections refused while the old build stops and the new one starts,
+with nothing to hand down) for the first two, none with the address from `.env.example`.
+
+```sh
+STEPS="fresh loadfresh" bench/results/dev-loop/run.sh ~/api 18437 out $B/giong-old $B/giong-c2 $B/giong-c4
+```

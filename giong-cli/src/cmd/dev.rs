@@ -20,8 +20,9 @@
 //! is reported the same way and is not restarted until a save.
 //!
 //! The addresses come from `--listen`, or `LISTEN` in the environment or in
-//! `.env`. Without one, or on a giong older than 1.5, or on Windows, the old
-//! build is stopped before the new one starts.
+//! `.env`, or else in `.env.example` (a project fresh from `giong new` has
+//! no `.env`). Without one, or on a giong older than 1.5, or on Windows, the
+//! old build is stopped before the new one starts.
 //!
 //! On a laptop it starts the service with `WORKERS=2` unless `WORKERS` is set
 //! (`--prod-like` leaves it to the service). It also sets `RUST_BACKTRACE=1`
@@ -83,7 +84,8 @@ pub const COMMAND: Command = Command {
             building. The service \
             gets the variables of .env, WORKERS=2 (unless set, or --prod-like), RUST_BACKTRACE=1 \
             and a giong-mcp socket. --once builds, runs the service until it exits, and stops. \
-            The listening addresses come from --listen or LISTEN (environment, then .env); \
+            The listening addresses come from --listen or LISTEN (environment, then .env, then \
+            .env.example); \
             0.0.0.0 or [::] is served on loopback (127.0.0.1, ::1) unless --lan is given. \
             --ui also serves the dashboard (giong dashboard) on 127.0.0.1:7700 or a port after it.",
     flags: &[
@@ -437,7 +439,30 @@ impl Dev {
         let env_file = dotenv::read(&project.root.join(".env"))
             .map(|(v, _)| v)
             .unwrap_or_default();
-        let listen = listen_addresses(args.value("listen"), &env_file)?;
+        let mut listen = listen_addresses(args.value("listen"), &env_file)?;
+        // A project fresh from `giong new` has .env.example and no .env:
+        // its LISTEN is the address the service binds by default, and
+        // knowing it lets giong dev hand the socket down. Not with --once,
+        // for a program that may never listen.
+        let mut notes = Vec::new();
+        if listen.is_empty() && !args.has("once") {
+            let example = dotenv::read(&project.root.join(".env.example"))
+                .map(|(v, _)| v)
+                .unwrap_or_default();
+            match example_listen(&example) {
+                Ok(addrs) if !addrs.is_empty() => {
+                    let text: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+                    notes.push(format!(
+                        "no LISTEN in --listen, the environment or .env: serving on \
+                         .env.example's, {}",
+                        text.join(", ")
+                    ));
+                    listen = addrs;
+                }
+                Ok(_) => {}
+                Err(f) => notes.push(format!("{} (ignored)", f.what)),
+            }
+        }
         let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
         let log_path = state_dir.join("dev.log");
         let log = state::create(&log_path).map_err(|e| {
@@ -487,6 +512,9 @@ impl Dev {
         };
         // A stop asked of a runner that had already gone.
         let _ = fs::remove_file(state_dir.join("stop"));
+        for note in notes {
+            dev.say("note", note, json!({}));
+        }
         for finding in network {
             dev.say(
                 "warning",
@@ -508,8 +536,8 @@ impl Dev {
             }
             self.say(
                 "note",
-                "no LISTEN address (in --listen, the environment or .env): each restart stops \
-                 the old build first, so connections are refused for a moment"
+                "no LISTEN address (in --listen, the environment, .env or .env.example): each \
+                 restart stops the old build first, so connections are refused for a moment"
                     .into(),
                 json!({}),
             );
@@ -2203,6 +2231,20 @@ fn listen_addresses(
             },
         },
     };
+    parse_listen(&text, from)
+}
+
+/// `LISTEN` from `.env.example`, for when nothing else names the addresses.
+fn example_listen(example: &[dotenv::Var]) -> Result<Vec<SocketAddr>, Failure> {
+    match example.iter().find(|v| v.key == "LISTEN") {
+        Some(v) if !v.value.is_empty() => parse_listen(&v.value, ".env.example's LISTEN"),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Comma-separated addresses with a fixed port; `from` names where they
+/// came from, for the error.
+fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
     let mut out = Vec::new();
     for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let addr: SocketAddr = part.parse().map_err(|_| {
@@ -2511,6 +2553,28 @@ mod tests {
         let e = listen_addresses(Some("localhost:8080"), &[]).unwrap_err();
         assert_eq!(e.code, Code::HOST_NAME_BIND);
         assert!(listen_addresses(Some("127.0.0.1:0"), &[]).is_err());
+    }
+
+    /// A project fresh from `giong new` has `.env.example` and no `.env`:
+    /// its LISTEN is used when nothing else names one, and one that cannot
+    /// be used there is left aside rather than refusing to run.
+    #[test]
+    fn listen_falls_back_to_env_example() {
+        let var = |value: &str| dotenv::Var {
+            key: "LISTEN".into(),
+            value: value.into(),
+            line: 1,
+        };
+        assert_eq!(
+            example_listen(&[var("127.0.0.1:8080")]).unwrap(),
+            ["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(example_listen(&[]).unwrap().is_empty());
+        assert!(example_listen(&[var("")]).unwrap().is_empty());
+        let e = example_listen(&[var("localhost:8080")]).unwrap_err();
+        assert_eq!(e.code, Code::HOST_NAME_BIND);
+        assert!(e.what.contains(".env.example"), "{}", e.what);
+        assert!(example_listen(&[var("127.0.0.1:0")]).is_err());
     }
 
     #[test]
