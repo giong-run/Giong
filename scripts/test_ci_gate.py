@@ -73,7 +73,7 @@ class Decisions(unittest.TestCase):
     def test_a_test_beside_a_network_failure_still_fails(self):
         verdict, _, _ = decide([
             job("servers (mysql 8.4)", failed="net: set up mysql 8.4"),
-            job("miri", failed="Run scripts/check.sh miri"),
+            job("miri (lib)", failed="Run scripts/check.sh miri lib"),
             ALL_CHECKS,
         ])
         self.assertEqual(verdict, "fail")
