@@ -500,7 +500,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
     if state.get("synced_at").is_none() {
         return Err(Failure::new(
             Code::USAGE,
-            "the giong dev running here was started by an older giong, which cannot be waited              for",
+            "the giong dev running here was started by an older giong, which cannot be waited for",
             "giong dev stop, then giong dev --background with this giong",
         ));
     }
@@ -510,7 +510,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
         Failure::new(
             Code::USAGE,
             format!("{} cannot be written: {e}", request.display()),
-            "check that the project directory is writable and that .giong is a folder of its              own, not a link",
+            "check that the project directory is writable and that .giong is a folder of its own, not a link",
         )
     })?;
     loop {
@@ -537,7 +537,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
                     limit.as_secs(),
                     p["state"].as_str().unwrap_or("running")
                 ),
-                "giong dev status says where it is and giong dev logs what the service printed;                  for a build that takes longer, give a larger --timeout",
+                "giong dev status says where it is and giong dev logs what the service printed; for a build that takes longer, give a larger --timeout",
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
