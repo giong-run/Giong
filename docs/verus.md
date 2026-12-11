@@ -17,7 +17,7 @@ scripts/check.sh verus             # the same
 CI: the `lint` job runs `scripts/verus.py drift` on every pull request (Python only, under a
 second); the `verus` job installs Verus and runs `all` in the merge queue, and on a pull
 request that changes `verify/` or `scripts/verus.py`. The three proofs take 10 seconds, the
-fourteen planted bugs about 50 more; `vest_lib` is verified once per pinned version (about
+sixteen planted bugs about 60 more; `vest_lib` is verified once per pinned version (about
 2 minutes) and then restored from the cache; the rest of the job's minutes are the runner's
 setup.
 
@@ -25,7 +25,7 @@ setup.
 
 | Proof | Property | Bounds | Time |
 | --- | --- | --- | --- |
-| `verify/wakeups.rs` | **A worker never forgets a task.** In every execution in which the worker and each waking thread get to run (weak fairness), every wake-up of a live task is followed by a poll of that task that sees it, unless the task finishes first. The model has `RunFlag` (`try_enqueue`, `begin_poll`), `Doorbell` (`ring`, `take`, `prepare_park`, `unpark`), the injector, the run queue and its batches, the eventfd and the worker's sleep, with spawns, wake-ups from the worker's own thread and spurious returns from the kernel allowed at any time. Under it, an invariant (no task is queued without being in a queue or on its way; no unseen wake-up is uncovered; injected work is announced; a sleeping worker is woken) holds in every reachable state. | None: any number of tasks, waking threads, queued entries and steps (unbounded executions, infinite time) | 3 s |
+| `verify/wakeups.rs` | **A worker never forgets a task.** In every execution in which the worker and each waking thread get to run (weak fairness), every wake-up of a live task is followed by a poll of that task that sees it, unless the task finishes first. The model has `RunFlag` (`try_enqueue`, the worker-only half `try_enqueue_here` sets on the worker's own thread, `begin_poll`), `Doorbell` (`ring`, `take` with its load before the swap, `prepare_park`, `unpark`), the injector, the run queue and its batches, the eventfd and the worker's sleep, with spawns, wake-ups from the worker's own thread and spurious returns from the kernel allowed at any time. Under it, an invariant (no task is queued without being in a queue or on its way; a task the worker-only flag marks is in the run queue; no unseen wake-up is uncovered; injected work is announced; a sleeping worker is woken) holds in every reachable state. | None: any number of tasks, waking threads, queued entries and steps (unbounded executions, infinite time) | 3 s |
 | `verify/h2_frame.rs` | **Gióng's HTTP/2 frame code reads and writes exactly the formats Vest proves.** `Head::parse` returns the frame header that Vest's parser for `verify/h2_frame.vest` returns from the same bytes, less the reserved bit; `read_u32` and `dependency` read the fields Vest's SETTINGS, PRIORITY, RST_STREAM, GOAWAY and WINDOW_UPDATE formats have at those offsets; `write_head`, `write_settings`, `write_settings_ack`, `write_ping`, `write_goaway`, `write_rst` and `write_window_update` append exactly the bytes Vest serializes; `unpad` accepts exactly the payloads whose padding fits, and `unpadded` returns the payload without it. Hence: a header Gióng writes reads back as the same header, and two headers Gióng reads as the same differ at most in the reserved bit. Nothing in this code panics or reads past a slice given its `requires` (the handlers' length checks). | None: every input, every length | 4 s (vest_lib: about 2 min, once per version) |
 | `verify/ipc_ring.rs` | For every capacity from 4 KiB to 1 GiB, any sequence of calls and **any value the peer process writes** into the shared memory (both positions and every record head): `push`, `has_room`, `peek`, `release` and `has_data` never read or write outside the direction's data area; never panic (no arithmetic overflow or underflow, no division by zero, the `debug_assert!` in `push` holds); `peek`'s loop ends; the record `peek` returns lies inside the data area, before the producer's checked tail, and is aligned; each side's position only grows, stays 8-byte aligned and at most one ring apart from the other side's checked position; a producer never moves past the consumer's checked head plus the capacity. | None: all capacities, all sequence lengths (the invariant is inductive), all peer behaviour | 2 s |
 
@@ -48,6 +48,10 @@ caught by CI:
 
 - `run_batch` polling a task without `RunFlag::begin_poll` (the flag stays set, so every
   later wake-up skips the queue);
+- `begin_poll` clearing the shared flag but not the worker-only one (a later wake-up on the
+  worker's thread skips the queue);
+- `Doorbell::take` finding `pending` set, swapping it off, and leaving the injector's
+  contents where they are;
 - `prepare_park` not looking at `pending` after announcing the sleep;
 - `Doorbell::ring` taking the `sleeping` flag but writing no eventfd;
 - the worker sleeping with tasks still in its run queue;
@@ -64,16 +68,22 @@ under sequential consistency. The C++ memory model's weaker outcomes for the sam
 handshakes are loom's job (`scripts/check.sh loom`, `src/notify.rs`), for two or three
 threads; Verus covers what loom cannot, any number of tasks, threads and steps, forever.
 
-The worker's steps follow `Worker::drive` and `run_batch`: `drain_injected` (`take`, then
-the injector's contents onto the run queue), the batch (its budget is the queue's length;
-each entry popped is skipped if its task is gone, else `begin_poll` and a poll that reads
-the task's state and may finish it), then either another turn (tasks are runnable, or the
+The worker's steps follow `Worker::drive` and `run_batch`: `drain_injected` (`take`: a load
+of `pending`, and only when it is set a swap, then the injector's contents onto the run
+queue), the batch (its budget is the queue's length; each entry popped is skipped if its
+task is gone, else `start_poll`, which clears both halves of the run flag, and a poll that
+reads the task's state and may finish it), then either another turn (tasks are runnable, or the
 spin loop, a probe or a timer found work) or `prepare_park` (swap `sleeping`, read
 `pending`; a waiting balanced job also stops the sleep) and a sleep until the eventfd is
 written, and `unpark`. Where the code's path depends on something the model leaves out
 (a poll's result, what the spin loop sees, balanced jobs), the model lets either path
-happen. A waking thread's steps follow `wake_by_ref` and `inject`: publish the task's
-new state, `try_enqueue` (a swap), push into the injector, `ring` (swap `pending`, load
+happen. A wake-up on the worker's own thread (`waker_wake_by_ref` there) publishes and then
+`try_enqueue_here`s: with neither flag set, a plain store of the worker-only `local` and a
+push onto the run queue; it never writes the shared flag, whose release sequence a plain
+store would break on Arm (loom's `run_flag_here_two_wakers_unshared` found that lost
+wake-up), so a task woken from both sides may be queued twice. A waking thread's steps
+follow `wake_by_ref` and `inject`: publish the task's new state, `try_enqueue` (a swap),
+push into the injector, `ring` (swap `pending`, load
 `sleeping`, swap it to elect one writer), write the eventfd.
 
 The property is liveness, so it needs an assumption about scheduling: **weak fairness**,
@@ -109,8 +119,9 @@ returns at once. `assumptions_are_satisfiable` builds an execution that meets ev
 assumption with a task waiting, so the theorem is not vacuously true.
 
 The code it models is pinned: `verify/pins.txt` holds a hash of the tokens of each
-function the model describes (`RunFlag`, `Doorbell`, `wake_by_ref`, `task_waker`,
-`run_batch`, `inject`, `drive`, `drain_injected`). A change to any of them fails the `lint`
+function the model describes (`RunFlag`, `Doorbell`, `waker_wake_by_ref`, `start_poll`,
+`TaskWaker`'s `wake_by_ref` and `start_poll` for the main future, `run_batch`, `inject`,
+`drive`, `drain_injected`). A change to any of them fails the `lint`
 job's drift check until someone has checked the model against it and updated the line
 (`scripts/verus.py pins` prints the new ones). That is a prompt for review, not a proof
 that model and code agree.

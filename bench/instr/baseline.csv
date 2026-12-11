@@ -361,30 +361,108 @@
 #   io_uring https -119.4 (-0.51%)
 #   io_uring web -131.8 (-1.49%)
 #   io_uring redis-get -159.3 (-2.25%)
+# Rows moved by the difference measured on main ef4b8f7 and changelog.d/perf-task-block-waker.md (a task's waker state in its block), scripts/instr.py on a 4-vCPU cloud VM (Linux 6.18, the same rustc); rows within 0.15% and epoll file-read (noisy) left alone:
+#   io_uring spawn -11.0 (-1.21%)
+#   io_uring channel -12.0 (-0.88%)
+#   io_uring tcp-echo -12.0 (-0.37%)
+#   io_uring udp-echo -6.0 (-0.16%)
+#   io_uring http1 -11.0 (-0.17%)
+#   io_uring h2 -50.6 (-0.21%)
+#   io_uring redis-get -33.0 (-0.46%)
+#   io_uring postgres-query -31.0 (-0.33%)
+#   io_uring mysql-query -34.0 (-0.26%)
+#   epoll spawn -11.0 (-1.27%)
+#   epoll channel -12.0 (-0.90%)
+#   epoll tcp-echo -12.0 (-0.29%)
+#   epoll http1 -13.8 (-0.19%)
+#   epoll redis-get -32.6 (-0.41%)
+#   epoll postgres-query -31.0 (-0.31%)
+#   epoll mysql-query -36.0 (-0.26%)
+# Idle-connection rows moved by the same change (one allocation and 16 B fewer per
+# idle connection: the separate waker allocation is gone), 3 rounds each side:
+#   io_uring idle-http1 heap_bytes -16.2
+#   io_uring idle-http1 allocations -1.0
+#   io_uring idle-h2 heap_bytes -16.1
+#   io_uring idle-h2 allocations -1.0
+#   io_uring idle-https heap_bytes -8.1
+#   io_uring idle-https allocations -0.6
+#   io_uring idle-h2-tls heap_bytes -16.1
+#   io_uring idle-h2-tls allocations -1.0
+#   epoll idle-http1 heap_bytes -16.2
+#   epoll idle-http1 allocations -1.0
+#   epoll idle-h2 heap_bytes -16.2
+#   epoll idle-h2 allocations -1.0
+#   epoll idle-https heap_bytes -8.2
+#   epoll idle-https allocations -0.6
+#   epoll idle-h2-tls heap_bytes -16.2
+#   epoll idle-h2-tls allocations -1.0
+# idle-https heap and allocation rows: the CI instr run of this change (one allocation and
+# 8 B fewer per idle HTTPS connection; the local VM measured -0.6 allocations).
+# Rows that main also moved (#846, #847), re-shifted after merging main ef4d6e35 by the difference of this branch over main, scripts/instr.py measure --rounds 1 on the same VM:
+#   io_uring spawn -11.0 (-1.22%)
+#   io_uring channel -12.0 (-0.88%)
+#   io_uring tcp-echo -12.0 (-0.39%)
+#   io_uring udp-echo -6.0 (-0.17%)
+#   io_uring http1 -13.5 (-0.22%)
+#   io_uring h2 -41.6 (-0.17%)
+#   io_uring redis-get -35.1 (-0.51%)
+#   io_uring postgres-query -31.0 (-0.34%)
+#   io_uring mysql-query -34.0 (-0.27%)
+#   epoll tcp-echo -12.0 (-0.33%)
+#   epoll redis-get -36.0 (-0.49%)
+#   epoll postgres-query -31.0 (-0.32%)
+#   epoll mysql-query -36.0 (-0.27%)
+# The wake path without atomic read-modify-writes on its own thread
+# (changelog.d/perf-wake-path-atomics.md, bench/results/wake-path/): a wake-up
+# on the worker's thread sets a worker-only flag with a plain store, the
+# doorbell is loaded before it is swapped, the main future is polled with a
+# borrowed waker, and an mpsc receiver waits without the lock when its waker
+# is still in the channel. Measured on b3cfff47 and on the change, 3 rounds
+# each, 4-vCPU cloud VM (Linux 6.18, the same rustc). yield and channel trade
+# instructions for atomic RMWs (yield 3 to 0, a same-worker mpsc round trip
+# 21 to 12, counted with callgrind and objdump), which this count cannot
+# see; K approved raising these rows (decision 2026-12-10), shifted by the
+# measured difference:
+#   io_uring yield +6.0 (+1.91%)
+#   io_uring channel +26.0 (+1.92%)
+#   epoll yield +6.0 (+2.03%)
+#   epoll channel +26.0 (+1.98%)
+# The other rows moved within their tolerance and are left alone: spawn +7.0
+# (+0.78% io_uring, +0.82% epoll), tcp-echo and udp-echo +9.0 (+0.20 to
+# +0.28%), the database cases +15 to +29 (+0.15 to +0.24%), the HTTP cases
+# within 0.15%; no allocation or idle-connection row changed.
+# After merging the task-block branch on main ef4d6e35, io_uring yield and
+# channel took main's rows; raised again by the same measured difference over
+# that branch (+6.0, +26.0; scripts/instr.py measure --rounds 1, same VM).
+# spawn rows shifted too by the same measured difference over the task-block
+# branch (+7.0: +0.79% io_uring, +0.81% epoll; the same +7 as on b3cfff47):
+# within the 1% tolerance, but on top of main the epoll row left too little
+# room (CI measured 868.1 against 857.6). Like yield, spawn trades these
+# instructions for atomic RMWs (6 to 2 per spawn).
 driver,case,metric,value,tolerance_pct
-io_uring,spawn,instructions,904.4,1
+io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
-io_uring,yield,instructions,310.2,1
+io_uring,yield,instructions,316.2,1
 io_uring,yield,allocations,0.000,1
 io_uring,oneshot,instructions,190.1,1
 io_uring,oneshot,allocations,0.000,1
-io_uring,channel,instructions,1370.4,1
+io_uring,channel,instructions,1384.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
-io_uring,tcp-echo,instructions,3091.0,1
+io_uring,tcp-echo,instructions,3079.0,1
 io_uring,tcp-echo,allocations,1.000,1
-io_uring,udp-echo,instructions,3619.4,1
+io_uring,udp-echo,instructions,3613.4,1
 io_uring,udp-echo,allocations,1.000,1
 io_uring,file-read,instructions,189.8,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6211.2,1
+io_uring,http1,instructions,6197.7,1
 io_uring,http1,allocations,0.000,1
 io_uring,http1-browser,instructions,13764.9,1
 io_uring,http1-browser,allocations,0.000,1
 io_uring,http1-client,instructions,16140.7,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,24422.2,1
+io_uring,h2,instructions,24380.6,1
 io_uring,h2,allocations,13.001,1
 io_uring,h2-streams,instructions,198450.4,0.5
 io_uring,h2-streams,allocations,130.004,0.5
@@ -392,35 +470,35 @@ io_uring,https,instructions,23389.8,1
 io_uring,https,allocations,8.035,1
 io_uring,web,instructions,8717.8,1
 io_uring,web,allocations,2.000,1
-io_uring,redis-get,instructions,6874.7,1
+io_uring,redis-get,instructions,6839.6,1
 io_uring,redis-get,allocations,2.000,1
-io_uring,postgres-query,instructions,9178.5,1
+io_uring,postgres-query,instructions,9147.5,1
 io_uring,postgres-query,allocations,14.000,1
-io_uring,mysql-query,instructions,12652.5,1
+io_uring,mysql-query,instructions,12618.5,1
 io_uring,mysql-query,allocations,23.000,1
-io_uring,idle-http1,heap_bytes,1063.8,1
+io_uring,idle-http1,heap_bytes,1047.6,1
 io_uring,idle-http1,rss_bytes,1185.8,10
-io_uring,idle-http1,allocations,3.030,1
-io_uring,idle-h2,heap_bytes,2318.3,1
+io_uring,idle-http1,allocations,2.030,1
+io_uring,idle-h2,heap_bytes,2302.2,1
 io_uring,idle-h2,rss_bytes,2662.4,10
-io_uring,idle-h2,allocations,23.040,1
-io_uring,idle-https,heap_bytes,927.6,1
+io_uring,idle-h2,allocations,22.040,1
+io_uring,idle-https,heap_bytes,911.4,1
 io_uring,idle-https,rss_bytes,3882.9,10
-io_uring,idle-https,allocations,125.580,1
-io_uring,idle-h2-tls,heap_bytes,3282.2,1
+io_uring,idle-https,allocations,123.500,1
+io_uring,idle-h2-tls,heap_bytes,3266.1,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
-io_uring,idle-h2-tls,allocations,143.500,1
-epoll,spawn,instructions,868.6,1
+io_uring,idle-h2-tls,allocations,142.500,1
+epoll,spawn,instructions,864.6,1
 epoll,spawn,allocations,0.000,1
-epoll,yield,instructions,295.3,1
+epoll,yield,instructions,301.3,1
 epoll,yield,allocations,0.000,1
 epoll,oneshot,instructions,190.1,1
 epoll,oneshot,allocations,0.000,1
-epoll,channel,instructions,1327.6,1
+epoll,channel,instructions,1341.6,1
 epoll,channel,allocations,0.000,1
 epoll,timeout,instructions,98.1,1
 epoll,timeout,allocations,0.000,1
-epoll,tcp-echo,instructions,3691.4,1
+epoll,tcp-echo,instructions,3679.4,1
 epoll,tcp-echo,allocations,1.000,1
 epoll,udp-echo,instructions,4099.7,1
 epoll,udp-echo,allocations,1.000,1
@@ -440,21 +518,21 @@ epoll,https,instructions,24086.2,1
 epoll,https,allocations,8.000,1
 epoll,web,instructions,9273.0,1
 epoll,web,allocations,2.000,1
-epoll,redis-get,instructions,7320.7,1
+epoll,redis-get,instructions,7284.7,1
 epoll,redis-get,allocations,2.000,1
-epoll,postgres-query,instructions,9654.7,1
+epoll,postgres-query,instructions,9623.7,1
 epoll,postgres-query,allocations,14.000,1
-epoll,mysql-query,instructions,13129.7,1
+epoll,mysql-query,instructions,13093.7,1
 epoll,mysql-query,allocations,23.000,1
-epoll,idle-http1,heap_bytes,1120.4,1
+epoll,idle-http1,heap_bytes,1104.2,1
 epoll,idle-http1,rss_bytes,1232.9,10
-epoll,idle-http1,allocations,3.030,1
-epoll,idle-h2,heap_bytes,2278.5,1
+epoll,idle-http1,allocations,2.030,1
+epoll,idle-h2,heap_bytes,2262.3,1
 epoll,idle-h2,rss_bytes,2605.1,10
-epoll,idle-h2,allocations,22.030,1
-epoll,idle-https,heap_bytes,984.3,1
+epoll,idle-h2,allocations,21.030,1
+epoll,idle-https,heap_bytes,968.1,1
 epoll,idle-https,rss_bytes,3708.9,10
-epoll,idle-https,allocations,124.530,1
-epoll,idle-h2-tls,heap_bytes,3243.0,1
+epoll,idle-https,allocations,122.400,1
+epoll,idle-h2-tls,heap_bytes,3226.8,1
 epoll,idle-h2-tls,rss_bytes,4401.6,10
-epoll,idle-h2-tls,allocations,142.600,1
+epoll,idle-h2-tls,allocations,141.600,1

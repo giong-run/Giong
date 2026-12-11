@@ -2,10 +2,12 @@
 //!
 //! Tasks are `!Send`: they are created, polled and dropped on one worker thread,
 //! so they can freely use `Rc`/`RefCell`. Wakers, however, must be `Send + Sync`
-//! by contract, so a waker never owns its task. It only carries the task's slot
-//! index plus a handle to the worker's shared state: waking from the owning
-//! thread pushes onto the local run queue; waking from any other thread goes
-//! through the worker's injector and its eventfd.
+//! by contract, so a waker never owns its task. It points to the head of the
+//! task's block (see [`crate::taskbox`]), which keeps the task's slot index,
+//! its run-queue flag and a pointer to the worker's shared state, and holds a
+//! count that keeps the block's memory (not the task) alive: waking from the
+//! owning thread pushes onto the local run queue; waking from any other
+//! thread goes through the worker's injector and its eventfd.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -15,15 +17,16 @@ use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
 use std::time::Instant;
 
 use crate::notify::RunFlag;
 use crate::observe::Location;
 use crate::runtime::{self, lock, Inject, Worker, WorkerShared};
-use crate::taskbox::{Shared, TaskBox};
+use crate::taskbox::{Block, Head, TaskBox};
 
 pub(crate) struct TaskSlot {
     /// `None` while the task is being polled.
@@ -41,10 +44,10 @@ pub(crate) struct TaskSlot {
 }
 
 struct Task {
-    /// Lent to each poll as a waker without a reference count of its own
-    /// (see [`Worker::run_batch`]): a spawn and a finished task touch no
+    /// The task's block, whose head its wakers point to: lent to each poll
+    /// as a waker without a reference count of its own (see
+    /// [`Worker::run_batch`]), so a spawn and a finished task touch no
     /// atomic counter unless the future keeps a waker.
-    state: Arc<TaskWaker>,
     fut: TaskRef,
 }
 
@@ -65,14 +68,90 @@ struct TaskRef(TaskBox<dyn Runnable>);
 impl Drop for TaskRef {
     fn drop(&mut self) {
         self.0.cancel();
+        let head = self.0.head();
+        if head.has_wakers() {
+            // The task will not be polled again: wakers still held by a
+            // timer, a channel or another thread find it queued and do
+            // nothing, rather than wake whatever task takes its slot next.
+            let _ = head.queued.try_enqueue();
+        }
     }
 }
 
+/// The waker of a spawned task: a pointer to its block's [`Head`], which
+/// counts the wakers (see [`crate::taskbox`]).
+static TASK_WAKER: RawWakerVTable =
+    RawWakerVTable::new(waker_clone, waker_wake, waker_wake_by_ref, waker_drop);
+
+/// # Safety (all four)
+///
+/// `p` is the head of a task's block, kept alive by this waker's count, or,
+/// for the waker lent to a poll, by the executor's reference.
+unsafe fn waker_clone(p: *const ()) -> RawWaker {
+    // SAFETY: see above; the first clone of a task's waker is a clone of the
+    // waker lent to a poll, made during that poll (no other waker exists).
+    unsafe { (*p.cast::<Head>()).clone_waker() };
+    RawWaker::new(p, &TASK_WAKER)
+}
+
+unsafe fn waker_wake(p: *const ()) {
+    // SAFETY: see `waker_clone`; `wake` consumes the waker's count.
+    unsafe {
+        waker_wake_by_ref(p);
+        waker_drop(p);
+    }
+}
+
+unsafe fn waker_wake_by_ref(p: *const ()) {
+    // SAFETY: see `waker_clone`.
+    let head = unsafe { &*p.cast::<Head>() };
+    // SAFETY: alive while the task is polled (the borrowed waker is used
+    // only then), and held by the block once any waker was cloned
+    // (`Head::clone_waker`). A waker of a task that cannot be polled any
+    // more finds it queued (`TaskRef`'s drop) on either path below.
+    let shared = unsafe { &*head.shared };
+    if runtime::current_uid() == shared.uid {
+        // Same thread: straight onto the local run queue, and the flag set
+        // without a read-modify-write (`RunFlag::try_enqueue_here`).
+        if head.queued.try_enqueue_here() {
+            runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(head.id()));
+        }
+    } else if head.queued.try_enqueue() {
+        shared.inject(Inject::Wake(head.id()));
+    }
+}
+
+unsafe fn waker_drop(p: *const ()) {
+    // SAFETY: see `waker_clone`; the waker's count is given back once.
+    unsafe { Head::drop_waker(NonNull::new_unchecked(p.cast::<Head>().cast_mut())) };
+}
+
+/// Called right before a spawned task is polled: [`RunFlag::begin_poll`],
+/// without a read-modify-write when it can.
+///
+/// When no waker of the task exists (the waker lent to each poll has no
+/// count of its own), no other thread can wake it while it is polled: the
+/// flag is cleared with a plain store ([`RunFlag::begin_poll_unshared`]).
+/// That is every first poll of a spawned task and every poll after a
+/// wake-up through the borrowed waker (`yield_now`), and saves an atomic
+/// swap on each (`bench/core.sh`: spawn -8%, yield -21%).
+#[inline(always)]
+fn start_poll(head: &Head) {
+    if !head.has_wakers() {
+        // Pairs with the release decrement of the last waker dropped: a
+        // wake-up made through it happens before the store.
+        std::sync::atomic::fence(Ordering::Acquire);
+        head.queued.begin_poll_unshared();
+    } else {
+        head.queued.begin_poll();
+    }
+}
+
+/// The waker state of the worker's main future, which lives on the stack
+/// of `Worker::run` rather than in a task's block.
 pub(crate) struct TaskWaker {
     shared: Arc<WorkerShared>,
-    /// The task's slot. Atomic only so that a retired state can be given a
-    /// new slot without a compare-and-swap: it changes only while no other
-    /// reference to the state exists (see [`Worker::retire`]).
+    /// [`MAIN_TASK`].
     id: AtomicUsize,
     /// Set while the task sits in a run queue, so each wake enqueues it once.
     queued: RunFlag,
@@ -103,9 +182,6 @@ const SHORT_PASS: u8 = 1;
 /// `run_batch`'s `SHORT`: the second pass, over those tasks.
 const HEAVY_PASS: u8 = 2;
 
-/// Retired waker states a worker keeps for reuse (about 64 bytes each).
-const SPARE_WAKERS: usize = 1024;
-
 impl TaskWaker {
     /// The waker state of the main future (enqueued by the caller).
     pub(crate) fn main(shared: Arc<WorkerShared>) -> Arc<Self> {
@@ -116,28 +192,32 @@ impl TaskWaker {
         })
     }
 
-    /// Called right before the main future is polled (see
-    /// [`RunFlag::begin_poll`]).
-    pub(crate) fn clear_queued(&self) {
-        self.queued.begin_poll();
+    /// A waker for the polls of the main future that borrows the worker's
+    /// reference, as [`Worker::run_batch`] lends one to each task: no count
+    /// of its own, so that [`start_poll`](Self::start_poll) finds the
+    /// worker's reference alone whenever the future keeps no waker, and
+    /// clears the flag without a read-modify-write.
+    pub(crate) fn lend(self: &Arc<Self>) -> ManuallyDrop<Waker> {
+        // SAFETY: made from the `Arc`'s own pointer without a count of its
+        // own, and never dropped (`ManuallyDrop`), so the count stays
+        // balanced; its clones count as usual. The caller keeps `self`
+        // alive for as long as it uses the waker.
+        ManuallyDrop::new(Waker::from(unsafe { Arc::from_raw(Arc::as_ptr(self)) }))
     }
 
-    /// Called right before a spawned task is polled: `clear_queued`
-    /// without a read-modify-write when it can (see below).
+    /// Called right before the main future is polled: clears the run-queue
+    /// flag ([`RunFlag::begin_poll`]) without a read-modify-write when it
+    /// can, as [`start_poll`] does for a spawned task.
     ///
-    /// When the worker's reference is the only one, no waker of the task
-    /// exists anywhere else (the waker lent to each poll has no count of its
-    /// own, and these states are never downgraded to `Weak`), so no other
-    /// thread can wake it while it is polled: the flag is cleared with a
-    /// plain store ([`RunFlag::begin_poll_unshared`]). That is every first
-    /// poll of a spawned task and every poll after a wake-up through the
-    /// borrowed waker (`yield_now`), and saves an atomic swap on each
-    /// (`bench/core.sh`: spawn -8%, yield -21%).
+    /// When the worker's reference is the only one, no waker of the main
+    /// future exists anywhere else (the waker lent to its polls has no count
+    /// of its own, and these states are never downgraded to `Weak`), so no
+    /// other thread can wake it while it is polled: the flag is cleared with
+    /// a plain store ([`RunFlag::begin_poll_unshared`]).
     pub(crate) fn start_poll(self: &Arc<Self>) {
         if Arc::strong_count(self) == 1 {
             // Pairs with the release decrement of the last other reference
-            // dropped (as in `Worker::retire`): a wake-up made through it
-            // happens before the store.
+            // dropped: a wake-up made through it happens before the store.
             std::sync::atomic::fence(Ordering::Acquire);
             self.queued.begin_poll_unshared();
         } else {
@@ -159,13 +239,13 @@ impl Wake for TaskWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.try_enqueue() {
-            return;
-        }
         if runtime::current_uid() == self.shared.uid {
-            // Same thread: straight onto the local run queue.
-            runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(self.id()));
-        } else {
+            // Same thread: straight onto the local run queue, and the flag
+            // set without a read-modify-write.
+            if self.queued.try_enqueue_here() {
+                runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(self.id()));
+            }
+        } else if self.queued.try_enqueue() {
             self.shared.inject(Inject::Wake(self.id()));
         }
     }
@@ -319,14 +399,14 @@ pub struct JoinHandle<T> {
 impl<T> JoinHandle<T> {
     #[inline(always)]
     fn state(&self) -> &JoinState<T> {
-        let task: &dyn Joinable<T> = &*self.task;
+        let at = self.task.head().join_at as usize;
         // SAFETY: every `Joinable<T>` is a `LocalTask<F>` with
-        // `F::Output = T` (the trait is private and has that one impl),
-        // which is `repr(C)` with its `JoinState<T>` first: the data pointer
-        // of the trait object points at it. Read this way rather than
-        // through the trait object's vtable, which cost an indirect call on
-        // every poll of the handle.
-        unsafe { &*(task as *const dyn Joinable<T>).cast::<JoinState<T>>() }
+        // `F::Output = T` (the trait is private and has that one impl), in a
+        // block whose head says where its `JoinState<T>` is
+        // (`LocalTask::JOIN_AT`). Read this way rather than through the
+        // trait object's vtable, which cost an indirect call on every poll
+        // of the handle.
+        unsafe { &*self.task.as_ptr().add(at).cast::<JoinState<T>>() }
     }
 
     /// Cancels the task: its future is dropped at the next opportunity and the
@@ -567,11 +647,27 @@ impl<T> fmt::Debug for RemoteJoinHandle<T> {
 /// an idle connection cost.
 #[repr(C)]
 struct LocalTask<F: Future> {
-    /// First, at the start of the value: see [`JoinHandle::state`].
-    join: JoinState<F::Output>,
     /// Pinned in the `TaskBox`: never moved out, dropped in place (set to `None`)
-    /// as soon as it finishes or the executor lets go of the task.
+    /// as soon as it finishes or the executor lets go of the task. First, so
+    /// that a poll finds its start in the block's first cache line, beside
+    /// the head.
     fut: RefCell<Option<F>>,
+    /// Touched once the task finishes, and by its handle: after the future
+    /// (see [`JoinHandle::state`]).
+    join: JoinState<F::Output>,
+}
+
+impl<F: Future> LocalTask<F> {
+    /// Where `join` is in the task's block, from its start ([`Head::join_at`]).
+    const JOIN_AT: u32 = {
+        let at = std::mem::offset_of!(Block<LocalTask<F>>, value)
+            + std::mem::offset_of!(LocalTask<F>, join);
+        assert!(
+            at <= u32::MAX as usize,
+            "a task's future is larger than 4 GiB"
+        );
+        at as u32
+    };
 }
 
 impl<F: Future> Runnable for LocalTask<F> {
@@ -771,8 +867,12 @@ fn charged(
     task: TaskBox<dyn Runnable>,
     charge: crate::budget::TaskCharge,
 ) -> TaskBox<dyn Runnable> {
+    let (id, shared) = (task.head().id(), task.head().shared);
     // SAFETY: the cast only unsizes.
-    unsafe { TaskBox::new(Charged { task, charge }).unsize(|p| p as *mut Shared<dyn Runnable>) }
+    unsafe {
+        TaskBox::with(id, 0, shared, || Charged { task, charge })
+            .unsize(|p| p as *mut Block<dyn Runnable>)
+    }
 }
 
 /// A task spawned under a capability grant: polled with the grant chain of
@@ -803,7 +903,9 @@ fn granted(task: TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable> {
     match crate::grant::current_node() {
         // SAFETY: the cast only unsizes.
         Some(node) => unsafe {
-            TaskBox::new(Granted { task, node }).unsize(|p| p as *mut Shared<dyn Runnable>)
+            let (id, shared) = (task.head().id(), task.head().shared);
+            TaskBox::with(id, 0, shared, || Granted { task, node })
+                .unsize(|p| p as *mut Block<dyn Runnable>)
         },
         None => task,
     }
@@ -914,35 +1016,42 @@ impl Worker {
         F: Future + 'static,
         W: FnOnce(TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable>,
     {
-        let task = TaskBox::with(|| LocalTask {
-            join: JoinState::new(),
-            fut: RefCell::new(Some(fut)),
-        });
+        // First, before anything else is called: the future then goes into
+        // its block in one copy (built after the table's borrow and
+        // `vacant_key`, it was copied twice, +270 instructions per spawn of
+        // a 2 KiB future in the `h2-streams` case).
+        let mut task = TaskBox::with(
+            0,
+            LocalTask::<F>::JOIN_AT,
+            Arc::as_ptr(&self.shared),
+            || LocalTask {
+                fut: RefCell::new(Some(fut)),
+                join: JoinState::new(),
+            },
+        );
 
         let uid = self.next_task_uid.get();
         self.next_task_uid.set(uid + 1);
 
         let mut tasks = self.tasks.borrow_mut();
-        // The slot is known before the task is built, so that the task is
-        // written into it once.
+        // The slot is known before the task is stored, so that the task is
+        // written into it once, and its wakers know it.
         let slot = tasks.vacant_key();
-        let waker_state = self.task_waker(slot);
+        // SAFETY: the task was just made: no other reference to its block.
+        unsafe { task.set_id(slot) };
         // SAFETY: both casts only unsize.
         let handle_task = unsafe {
             task.clone()
-                .unsize(|p| p as *mut Shared<dyn Joinable<F::Output>>)
+                .unsize(|p| p as *mut Block<dyn Joinable<F::Output>>)
         };
         // SAFETY: as above.
-        let task = unsafe { task.unsize(|p| p as *mut Shared<dyn Runnable>) };
+        let task = unsafe { task.unsize(|p| p as *mut Block<dyn Runnable>) };
         let task = TaskRef(wrap(task));
         // Built where it is stored: a `TaskSlot` made first and then moved
         // into the table was copied through the stack, with loads wider than
         // the stores that wrote it (a stalled store forward on every spawn).
         tasks.fill_vacant(move || TaskSlot {
-            task: Some(Task {
-                state: waker_state,
-                fut: task,
-            }),
+            task: Some(Task { fut: task }),
             location,
             uid,
             abort: false,
@@ -960,44 +1069,10 @@ impl Worker {
         }
     }
 
-    /// The waker state for a new task in `slot`: a retired one when there
-    /// is one, so that a spawn costs one allocation instead of two.
-    #[inline(always)]
-    fn task_waker(&self, slot: usize) -> Arc<TaskWaker> {
-        if let Some(state) = self.spare_wakers.borrow_mut().pop() {
-            // Nobody else holds it (see `retire`), so plain stores will do.
-            state.id.store(slot, Ordering::Relaxed);
-            // Enqueued by the caller.
-            state.queued.reset(true);
-            return state;
-        }
-        Arc::new(TaskWaker {
-            shared: self.shared.clone(),
-            id: AtomicUsize::new(slot),
-            // Enqueued by the caller.
-            queued: RunFlag::new(true),
-        })
-    }
-
-    /// Drops a task that is done, and keeps its waker state for the next
-    /// spawn if no waker of it is left anywhere: a waker still held by a
-    /// timer, a channel or another thread keeps its state to itself, so it
-    /// can never wake the task that reuses it.
+    /// Drops a task that is done.
     fn retire(&self, task: Task) {
-        let Task { state, fut } = task;
-        drop_quietly(fut);
+        drop_quietly(task.fut);
         self.note_done();
-        // TaskWaker states are never downgraded to `Weak`, so one strong
-        // reference means ours is the only one. The fence pairs with the
-        // release decrement of the last other owner's drop: whatever it did
-        // with the state happens before the reuse.
-        if Arc::strong_count(&state) == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            let mut spare = self.spare_wakers.borrow_mut();
-            if spare.len() < SPARE_WAKERS {
-                spare.push(state);
-            }
-        }
     }
 
     /// Polls every task that was runnable when the call started. Tasks woken in
@@ -1225,7 +1300,8 @@ impl Worker {
                 0
             };
 
-            task.state.start_poll();
+            let head = task.fut.0.head();
+            start_poll(head);
             counters.polling(location);
             let start = if TIMED {
                 self.timing(id, measuring)
@@ -1233,13 +1309,16 @@ impl Worker {
                 None
             };
             let finished = {
-                // SAFETY: a waker that borrows the task's reference: made from
-                // the `Arc`'s own pointer without a count of its own, and never
-                // dropped (`ManuallyDrop`), so the count stays balanced. Its
-                // clones count as usual. `task.state` outlives the poll.
-                let waker = ManuallyDrop::new(Waker::from(unsafe {
-                    Arc::from_raw(Arc::as_ptr(&task.state))
-                }));
+                // SAFETY: a waker that borrows the executor's reference to the
+                // task's block: no count of its own, and never dropped
+                // (`ManuallyDrop`), so the count stays balanced. Its clones
+                // count as usual. `task` outlives the poll.
+                let waker = ManuallyDrop::new(unsafe {
+                    Waker::from_raw(RawWaker::new(
+                        task.fut.0.head_ptr().as_ptr().cast_const().cast::<()>(),
+                        &TASK_WAKER,
+                    ))
+                });
                 let mut cx = Context::from_waker(&waker);
                 // The task wrapper already catches panics from the user's future;
                 // this guards the wrapper's own cleanup (destructors).
@@ -1330,7 +1409,6 @@ impl Worker {
                 task: Some(task), ..
             }) = tasks.get(next)
             {
-                crate::sys::prefetch(Arc::as_ptr(&task.state));
                 task.fut.0.prefetch();
             }
         }

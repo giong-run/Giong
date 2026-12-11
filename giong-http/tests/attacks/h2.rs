@@ -450,6 +450,94 @@ fn flow_control_windows_past_the_limit_nginx_cve_2026_123007() {
     );
 }
 
+/// The path nginx's CVE-2026-123007 took past the limit (November 2026):
+/// a stream cancelled with DATA still queued gave the connection's send
+/// window back credit it never spent, without checking the result against
+/// 2^31-1, and a later WINDOW_UPDATE's check wrapped. Here the server has
+/// spent the connection window on streams with small windows and holds
+/// more of their responses; the client then fills the connection window to
+/// exactly 2^31-1 and resets every stream. Nothing the streams held may
+/// come back to the connection window: the connection serves on, and a
+/// WINDOW_UPDATE of 1 is then past the limit.
+#[test]
+fn credit_of_reset_streams_stays_spent_nginx_cve_2026_123007() {
+    const STREAMS: u32 = 10;
+    const STREAM_WINDOW: u32 = 1_000;
+    let target = Target::start(Server::new());
+    let mut c = Conn::open(target.connect(), &[(INITIAL_WINDOW_SIZE, STREAM_WINDOW)]);
+    c.ack();
+    let mut out = Vec::new();
+    let ids: Vec<u32> = (0..STREAMS).map(|_| c.new_stream()).collect();
+    for &id in &ids {
+        headers(&mut out, id, &request("GET", "/bytes?n=100000"), true);
+    }
+    c.send(&out);
+    // Each stream's window spent, and as much of the connection's.
+    let mut sent = 0;
+    let frames = c.frames_until(|frames| {
+        sent = frames
+            .iter()
+            .filter(|f| f.kind == DATA)
+            .map(|f| f.payload.len())
+            .sum::<usize>();
+        sent >= (STREAMS * STREAM_WINDOW) as usize
+    });
+    assert_eq!(
+        sent,
+        (STREAMS * STREAM_WINDOW) as usize,
+        "the server sent past the stream windows: {} frames",
+        frames.len()
+    );
+    // The connection window to its maximum, exactly, then every stream
+    // reset while the server holds the rest of its response.
+    let left = 65_535 - sent as u32;
+    let mut out = Vec::new();
+    window_update(&mut out, 0, 0x7fff_ffff - left);
+    for &id in &ids {
+        rst(&mut out, id, CANCEL);
+    }
+    c.send(&out);
+    // Still serving: nothing passed the limit so far.
+    let id = c.new_stream();
+    let mut out = Vec::new();
+    headers(&mut out, id, &request("GET", "/"), true);
+    c.send(&out);
+    let frames = c.frames_until(|frames| frames.iter().any(|f| f.stream == id && f.kind == DATA));
+    assert!(
+        !frames.iter().any(|f| f.kind == GOAWAY),
+        "a window at its maximum was refused: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|f| f.stream == id && f.kind == DATA),
+        "the connection stopped serving: {frames:?}"
+    );
+    // `ok` took two bytes of the window: two more bring it back to the
+    // maximum, which a window holding credit of the reset streams would
+    // pass. Then one more is past it.
+    let mut out = Vec::new();
+    window_update(&mut out, 0, 2);
+    let id = c.new_stream();
+    headers(&mut out, id, &request("GET", "/bytes?n=0"), true);
+    c.send(&out);
+    let frames =
+        c.frames_until(|frames| frames.iter().any(|f| f.stream == id && f.kind == HEADERS));
+    assert!(
+        !frames.iter().any(|f| f.kind == GOAWAY)
+            && frames.iter().any(|f| f.stream == id && f.kind == HEADERS),
+        "the reset streams gave credit back to the connection window: {frames:?}"
+    );
+    let mut out = Vec::new();
+    window_update(&mut out, 0, 1);
+    c.send(&out);
+    let end = c.end(Duration::from_secs(10));
+    assert_goaway(
+        &end,
+        FLOW_CONTROL_ERROR,
+        "GIONG-E1115",
+        "credit of reset streams",
+    );
+}
+
 /// A window made negative by a smaller SETTINGS_INITIAL_WINDOW_SIZE while
 /// a response is half sent (legal: RFC 9113, section 6.9.2), then opened
 /// wide: the response must come out whole and exact, the arithmetic

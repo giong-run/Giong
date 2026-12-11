@@ -53,7 +53,11 @@ if [ ${#VERSIONS[@]} -eq 0 ]; then
     VERSIONS=(5.15.225 6.0.19 6.1.155 6.12.117)
 fi
 WORK="${CARGO_TARGET_DIR:-target}/kernels"
-MEMORY="${MEMORY:-2G}"
+# The kernel unpacks the initramfs into a tmpfs capped at half the guest's
+# memory, next to the compressed archive itself. At 2G the test binaries
+# outgrew it on 2026-12-10 (163 binaries): unpacking stopped with a write
+# error and the guest ran a partial tree, where every binary failed at once.
+MEMORY="${MEMORY:-4G}"
 CPUS="${CPUS:-$(nproc)}"
 mkdir -p "$WORK"
 
@@ -188,6 +192,7 @@ EOF
 chmod +x "$root/init"
 initrd="$WORK/initramfs.cpio.gz"
 (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) >"$initrd"
+echo "   initramfs: $(du -sm "$root" | cut -f1) MB unpacked, $(du -m "$initrd" | cut -f1) MB compressed, guest memory $MEMORY"
 
 # ---------------------------------------------------------------- kernels
 fetch_kernel() {
@@ -339,6 +344,11 @@ for version in "${VERSIONS[@]}"; do
         grep --line-buffered -E '^GIONG-|^soak: |panicked|FAILED|test result: FAILED' || true
     if [ "${KTLS:-0}" = 1 ] && ! grep -q '^GIONG-KTLS tls module loaded' "$log"; then
         echo "   the guest could not load the tls module (see $log)"
+        status=1
+    fi
+    if grep -q 'Initramfs unpacking failed' "$log"; then
+        # The guest goes on with whatever it unpacked, so say why first.
+        echo "   the kernel could not unpack the whole initramfs ($(grep -m1 'Initramfs unpacking failed' "$log")); raise MEMORY"
         status=1
     fi
     if ! grep -q "GIONG-KERNEL $release" "$log"; then

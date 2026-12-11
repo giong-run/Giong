@@ -1159,11 +1159,14 @@ mod tests {
         let r = Registry::new();
         let c = r.counter("n_total", "", &[]);
         let h = r.histogram("h", "", &[], &[1.0]);
+        // Miri interleaves the threads one step at a time, so a few hundred
+        // increments each still race there; 10 000 took minutes.
+        let each: u32 = if cfg!(miri) { 300 } else { 10_000 };
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let (c, h) = (c.clone(), h.clone());
                 std::thread::spawn(move || {
-                    for _ in 0..10_000 {
+                    for _ in 0..each {
                         c.inc();
                         h.observe(0.5);
                     }
@@ -1173,9 +1176,9 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(c.value(), 80_000);
-        assert_eq!(h.count(), 80_000);
-        assert_eq!(h.sum(), 40_000.0);
+        assert_eq!(c.value(), u64::from(8 * each));
+        assert_eq!(h.count(), u64::from(8 * each));
+        assert_eq!(h.sum(), f64::from(4 * each));
     }
 
     #[test]

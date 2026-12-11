@@ -17,6 +17,8 @@ rcgen = "0.13"
 rustls = { version = "0.23.33", default-features = false, features = ["ring", "std", "tls12"] }
 
 [features]
+# Wake-path study cases (src/lanes.rs), not in the baseline.
+lanes = ["giong/unstable-local-sync"]
 # The database cases with the rows in a `giong::arena::Arena`
 # (`postgres-query-in`, `mysql-query-in`). Needs Rust 1.100, newer than the
 # compiler the baseline is measured with: bench/arena.sh builds it.

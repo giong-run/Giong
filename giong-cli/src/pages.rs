@@ -2076,11 +2076,12 @@ Raised by giong-web as a panic, when a route is added to a `Router` (`get`, `pos
 
 ## What happened
 
-The pattern is not one the router understands. The message quotes the pattern and says what is wrong with it: it does not start with `/`, it has an empty segment (`//`), a segment mixes text and a parameter (`/files/{name}.json`), a parameter name is not letters, digits and `_`, a name appears twice, a catch-all is not the last segment, or a segment has characters that a path cannot hold unencoded. `nest` also refuses a prefix that ends with `/` or with a catch-all.
+The pattern is not one the router understands. The message quotes the pattern and says what is wrong with it: it does not start with `/`, it has an empty segment (`//`), a segment mixes text and a parameter (`/files/{name}.json`), a parameter name is not letters, digits and `_`, a name appears twice, a catch-all is not the last segment, a segment has characters that a path cannot hold unencoded, or a segment is `:` followed by a parameter name (`/hello/:name`), the way other routers write a parameter: giong-web would match it as plain text, so it refuses it. A `:` anywhere else in a segment (`/a:b`, `/:`, `/:1`) is plain text. `nest` also refuses a prefix that ends with `/` or with a catch-all.
 
 ## How to fix it
 
 - Write each segment as plain text, one parameter `{name}`, or, last, one catch-all `{*name}`: `/users/{id}`, `/files/{*path}`.
+- Write a parameter in braces, not after a colon: `/hello/{name}`, not `/hello/:name`. The message gives the pattern written that way.
 - Write text as it is, not percent-encoded: `/café` cannot be a route, `/cafe` can. The router decodes `%XX` in the request's path before comparing.
 - To match a file extension, take the whole segment as a parameter (`/files/{name}`) and check the ending in the handler.
 - Give nested routers a prefix without a trailing slash: `nest("/api", router)`. The nested router's `/` route then answers `/api`.
@@ -5151,7 +5152,7 @@ The service's giong-mcp answered, but has no tool the command needs. The `routes
 
 ## How to fix it
 
-- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.6", features = ["web"] }` (the release your other giong crates are on; the tool came in 1.5), with giong-web of the same release, and rebuild.
+- Turn on the feature in the service's `Cargo.toml`: `giong-mcp = { version = "1.6", features = ["web"] }` (the release your other giong crates are on; the tool came in 1.5), with a giong-web as new as giong-mcp (giong-web hands its routes to giong-mcp through giong, and an older giong-web hands none), and rebuild.
 - `giong routes` and `giong openapi` list giong-web's routes: a gRPC service (the `grpc` template) has none, and its methods are listed by gRPC reflection instead.
 - Use a giong-mcp of the same version as the `giong` command (`giong --version`).
 

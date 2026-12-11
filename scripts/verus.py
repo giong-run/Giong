@@ -126,9 +126,23 @@ PLANTED = [
     (
         "wakeups.rs",
         "run_batch polls a task without RunFlag::begin_poll (the flag stays set)",
-        "tasks: s.tasks.insert(u, Task { queued: false, ..s.tasks[u] }),",
+        "tasks: s.tasks.insert(u, Task { queued: false, local: false, ..s.tasks[u] }),",
         "tasks: s.tasks,",
         "assertion failed",
+    ),
+    (
+        "wakeups.rs",
+        "begin_poll leaves the worker-only run flag set (a later local wake-up skips the queue)",
+        "Task { queued: false, local: false, ..s.tasks[u] }",
+        "Task { queued: false, ..s.tasks[u] }",
+        "assertion failed",
+    ),
+    (
+        "wakeups.rs",
+        "Doorbell::take's load saw pending, its swap clears it, and the worker skips the injector",
+        "State { pending: false, pc: Pc::Draining, ..s }",
+        "State { pending: false, pc: Pc::BatchStart, ..s }",
+        "postcondition not satisfied",
     ),
     (
         "wakeups.rs",

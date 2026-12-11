@@ -40,6 +40,9 @@ impl Pattern {
             return Err("a pattern starts with `/`".into());
         };
         let parts: Vec<&str> = body.split('/').collect();
+        if let Some(part) = parts.iter().find(|p| colon_parameter(p).is_some()) {
+            return Err(colon_parameter_error(part, &parts));
+        }
         let mut segments = Vec::with_capacity(parts.len());
         for (i, part) in parts.iter().enumerate() {
             let last = i + 1 == parts.len();
@@ -206,6 +209,34 @@ fn parse_segment(part: &str, last: bool) -> Result<Segment, String> {
         ));
     }
     Ok(Segment::Static(part.into()))
+}
+
+/// The name in a segment that is `:` and a parameter name, such as `:id`:
+/// the way other routers (Express, axum before 0.8) write a parameter.
+/// Here it would be plain text, so the router refuses it. `:` anywhere else
+/// (`a:b`, `:` alone, `:1`, `::id`) is plain text.
+fn colon_parameter(part: &str) -> Option<&str> {
+    let name = part.strip_prefix(':')?;
+    check_name(name, part).ok().map(|()| name)
+}
+
+/// The error for a pattern with a segment `:name`: the pattern with every
+/// such segment written `{name}`.
+fn colon_parameter_error(part: &str, parts: &[&str]) -> String {
+    let mut fixed = String::new();
+    for p in parts {
+        fixed.push('/');
+        match colon_parameter(p) {
+            Some(name) => {
+                fixed.push('{');
+                fixed.push_str(name);
+                fixed.push('}');
+            }
+            None => fixed.push_str(p),
+        }
+    }
+    let name = &part[1..];
+    format!("segment `{part}` is plain text here; a parameter is written `{{{name}}}` (`{fixed}`)")
 }
 
 /// A character a static segment may have: RFC 3986 `pchar` without
@@ -659,9 +690,15 @@ mod tests {
             ("/caf%C3%A9", "`%` is not allowed"),
             ("/a b", "` ` is not allowed"),
             ("/..", "dot segments"),
+            ("/hello/:name", "segment `:name` is plain text here"),
+            ("/:_x/a", "a parameter is written `{_x}` (`/{_x}/a`)"),
         ] {
             let err = Pattern::parse(bad).unwrap_err();
             assert!(err.contains(why), "{bad}: {err}");
+        }
+        for plain in ["/a:b", "/:", "/:1", "/::id", "/id:", "/a/:-b"] {
+            let p = Pattern::parse(plain).unwrap_or_else(|e| panic!("{plain}: {e}"));
+            assert!(p.names().is_empty(), "{plain}");
         }
         let many: String = (0..17).map(|i| format!("/{{p{i}}}")).collect();
         assert!(Pattern::parse(&many).unwrap_err().contains("16 at most"));

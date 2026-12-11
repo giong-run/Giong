@@ -79,6 +79,16 @@ struct Scope<S> {
 /// trailing slash makes a different path (`/users/` is not `/users`), and
 /// the `404` for one names the other when it exists.
 ///
+/// Plain text is letters, digits and `-._~!$&'()*+,;=:@`, written as it is
+/// (the router decodes `%XX` in the request's path before comparing, so
+/// text is never percent-encoded in a pattern). One spelling is refused
+/// although its characters are allowed: a segment that is `:` followed by
+/// a parameter name (letters, digits and `_`, not starting with a digit),
+/// such as `/hello/:name`, which other routers read as a parameter. Here
+/// it would be plain text, so it panics with `GIONG-E1201` and the
+/// pattern written with `{name}`. A `:` anywhere else is plain text:
+/// `/a:b`, `/:`, `/:1`, `/::name` and `/name:` are.
+///
 /// A bad pattern, or a second route with the same method and pattern
 /// (parameter names aside), panics where it is added: `GIONG-E1201` and
 /// `GIONG-E1202`.
