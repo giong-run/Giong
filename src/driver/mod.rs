@@ -1594,6 +1594,10 @@ impl Driver {
     /// or datagram socket of this worker owns from now on, was made
     /// non-blocking where it was made (`SOCK_NONBLOCK` in `socket` or
     /// `accept4`): the epoll driver registers it without `FIONBIO`.
+    /// `unconnected`: a stream socket that has not begun to connect, so
+    /// that nothing can have been received on it: the driver also skips
+    /// its first receive until an event says data came (see
+    /// `Registration::dry`).
     ///
     /// The fact goes with the socket object to the worker that wraps it (a
     /// balanced listener hands accepted sockets to other workers), never
@@ -1605,9 +1609,9 @@ impl Driver {
     /// made for, and a blocking socket that gets the number later (from
     /// `from_std`, say) is still made non-blocking.
     #[cfg(target_os = "linux")]
-    pub(crate) fn nonblocking_known(&mut self, fd: RawSock) {
+    pub(crate) fn nonblocking_known(&mut self, fd: RawSock, unconnected: bool) {
         if let Driver::Epoll(d) = self {
-            d.nonblocking_known(fd);
+            d.nonblocking_known(fd, unconnected);
         }
     }
 

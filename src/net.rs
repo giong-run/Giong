@@ -403,13 +403,14 @@ pub(crate) fn new_socket(
 
 /// Tells the current worker's driver that `sock`, which a stream or
 /// datagram socket of this worker now owns, is non-blocking already (see
-/// `Driver::nonblocking_known`).
+/// `Driver::nonblocking_known`). `unconnected`: a stream socket not
+/// connected yet, so that nothing can have been received on it.
 #[cfg(target_os = "linux")]
-pub(crate) fn nonblocking_known(sock: &Socket) {
+pub(crate) fn nonblocking_known(sock: &Socket, unconnected: bool) {
     let fd = sock.as_raw_fd();
     runtime::try_with_worker(|w| {
         if let Ok(mut driver) = w.driver.try_borrow_mut() {
-            driver.nonblocking_known(fd);
+            driver.nonblocking_known(fd, unconnected);
         }
     });
 }
@@ -652,7 +653,7 @@ impl StreamSocket {
     /// A stream for a connection just accepted (see [`Accepted`]).
     pub(crate) fn accepted(accepted: Accepted) -> Self {
         if accepted.nonblocking {
-            Self::nonblocking(accepted.sock)
+            Self::nonblocking(accepted.sock, false)
         } else {
             Self::new(accepted.sock)
         }
@@ -660,9 +661,12 @@ impl StreamSocket {
 
     /// A stream for `sock`, which was made non-blocking where it was made
     /// (see [`nonblocking_sockets`]): the driver is told, and sets no mode.
-    fn nonblocking(sock: Socket) -> Self {
+    /// `unconnected`: a socket about to connect.
+    fn nonblocking(sock: Socket, unconnected: bool) -> Self {
         #[cfg(target_os = "linux")]
-        nonblocking_known(&sock);
+        nonblocking_known(&sock, unconnected);
+        #[cfg(not(target_os = "linux"))]
+        let _ = unconnected;
         let stream = Self::new(sock);
         stream.nonblocking.set(true);
         stream
@@ -810,7 +814,7 @@ impl StreamSocket {
         // attempt; closed behind its back, the number would stay marked as
         // registered, and the next socket to get it would never be woken.
         let stream = if nonblocking {
-            Self::nonblocking(sock)
+            Self::nonblocking(sock, true)
         } else {
             Self::new(sock)
         };

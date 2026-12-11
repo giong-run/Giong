@@ -221,6 +221,65 @@ fn a_connect_woken_before_its_handshake_ends_still_connects() {
     }
 }
 
+/// A client's first receive gets what the server sent, whenever it came:
+/// before the client asks (with the end of the stream behind it, or not),
+/// or after. On epoll a socket giong connects starts out known to be empty,
+/// and only an event says otherwise.
+#[test]
+fn a_client_receives_what_the_server_sends_first() {
+    for kind in drivers() {
+        for (server_waits, client_waits, closes) in [
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let listener = StdListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                use std::io::Write;
+                let (mut s, _) = listener.accept().unwrap();
+                if server_waits {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                s.write_all(b"hello").unwrap();
+                if closes {
+                    drop(s);
+                } else {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            });
+            giong::Builder::new()
+                .driver(kind)
+                .block_on(async move {
+                    let what = format!("{kind}: server waits {server_waits}, client waits {client_waits}, closes {closes}");
+                    let stream = TcpStream::connect(addr).await.unwrap();
+                    if client_waits {
+                        // The greeting (and the end) arrive meanwhile.
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let read = async {
+                        let mut got = Vec::new();
+                        while got.len() < 5 {
+                            let buf = stream.recv().await.unwrap();
+                            assert!(!buf.is_empty(), "{what}: end after {got:?}");
+                            got.extend_from_slice(&buf);
+                        }
+                        assert_eq!(got, b"hello", "{what}");
+                        if closes {
+                            assert!(stream.recv().await.unwrap().is_empty(), "{what}");
+                        }
+                    };
+                    giong::time::timeout(Duration::from_secs(5), read)
+                        .await
+                        .unwrap_or_else(|_| panic!("{what}: stuck"));
+                })
+                .unwrap();
+            server.join().unwrap();
+        }
+    }
+}
+
 /// A connect cut short by a timeout while it is under way leaves nothing
 /// behind, and the next connect works.
 #[test]

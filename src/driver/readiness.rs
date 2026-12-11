@@ -261,9 +261,10 @@ enum Slot {
     /// A socket not registered yet that its owner made non-blocking where
     /// it made it (see `Driver::nonblocking_known`): its registration sets
     /// no mode. Gone when the descriptor is closed or released, like a
-    /// registration.
+    /// registration. `unconnected`: a stream socket that has not begun to
+    /// connect, which starts [`dry`](Registration::dry).
     #[cfg(target_os = "linux")]
-    NonBlocking,
+    NonBlocking { unconnected: bool },
 }
 
 /// One registered descriptor and the tasks waiting for it.
@@ -556,11 +557,12 @@ impl<P: Poller> Readiness<P> {
         let Ok(i) = usize::try_from(fd) else {
             return Err(-libc::EBADF);
         };
-        let known = match self.fds.get(i) {
+        // Made non-blocking already, and nothing to receive yet.
+        let (known, unconnected) = match self.fds.get(i) {
             Some(Some(Slot::Pollable(_))) => return Ok(()),
             #[cfg(target_os = "linux")]
-            Some(Some(Slot::NonBlocking)) => true,
-            _ => false,
+            Some(Some(Slot::NonBlocking { unconnected })) => (true, *unconnected),
+            _ => (false, false),
         };
         if !known {
             set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
@@ -577,7 +579,12 @@ impl<P: Poller> Readiness<P> {
                 writers: Vec::new(),
                 armed: true,
                 datagrams: 0,
-                dry: false,
+                // A socket that has not begun to connect has nothing to
+                // receive: whatever comes later raises an event on this
+                // registration, which clears it. Its first receive (a
+                // client's answer, mostly not there yet) then makes no
+                // system call that would find nothing.
+                dry: unconnected,
                 stops_short: false,
             }),
         );
@@ -628,12 +635,12 @@ impl<P: Poller> Readiness<P> {
     /// (see `Driver::nonblocking_known`). A number this driver already
     /// knows otherwise is left as it is.
     #[cfg(target_os = "linux")]
-    pub(crate) fn nonblocking_known(&mut self, fd: RawFd) {
+    pub(crate) fn nonblocking_known(&mut self, fd: RawFd, unconnected: bool) {
         let Ok(i) = usize::try_from(fd) else {
             return;
         };
         if matches!(self.fds.get(i), None | Some(None)) {
-            self.set_slot(i, Slot::NonBlocking);
+            self.set_slot(i, Slot::NonBlocking { unconnected });
         }
     }
 

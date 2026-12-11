@@ -640,7 +640,7 @@ impl UnixDatagram {
     /// Wraps a socket of [`new_socket`](Self::new_socket).
     fn wrap_new((sock, nonblocking): (Socket, bool)) -> Self {
         if nonblocking {
-            super::nonblocking_known(&sock);
+            super::nonblocking_known(&sock, false);
         }
         Self::wrap(sock)
     }

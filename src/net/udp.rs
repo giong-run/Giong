@@ -632,7 +632,7 @@ impl UdpSocket {
             })?;
             #[cfg(target_os = "linux")]
             if nonblocking {
-                super::nonblocking_known(&sock);
+                super::nonblocking_known(&sock, false);
             }
             // macOS refuses a datagram longer than the socket's send buffer,
             // 9216 bytes unless changed (`net.inet.udp.maxdgram`): raised to
