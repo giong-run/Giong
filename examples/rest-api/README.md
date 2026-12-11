@@ -42,11 +42,11 @@ Errors are problem+json bodies with a code (`{"status":404,"code":"user_not_foun
 | `ACCESS_LOG` | `stdout` | one JSON line per request, or `off` |
 | `GIONG_MCP`, `GIONG_MCP_TOKEN` | (off) | [giong-mcp](../../giong-mcp/README.md), so an agent can look inside the running service |
 
-The table is created at startup when it is missing (`migrations/0001_init.sql`, which `giong db migrate` also applies). SIGTERM and SIGINT stop accepting, answer the requests in progress (for up to 10 s) and exit.
+At startup the service applies the files of `migrations/` it has not applied yet, recorded in `giong_migrations` as `giong db migrate` records them (`src/migrations.rs`; `build.rs` puts the files in the binary); copies starting at once take turns through an advisory lock. SIGTERM and SIGINT stop accepting, answer the requests in progress (for up to 10 s) and exit.
 
 ## How it is built
 
-- `src/lib.rs` is the app: `app(state, log)` with the middleware, `/health` and `/ready`, which the test builds too; `src/users.rs` holds the `/users` handlers. `src/main.rs` reads the environment, creates the table once, then starts one worker per core. These files and `migrations/` come from giong-cli's `web` template: change the template (`giong-cli/templates/web/`), then `GIONG_CLI_REGENERATE=1 cargo test -p giong-cli rest_api` rewrites them here.
+- `src/lib.rs` is the app: `app(state, log)` with the middleware, `/health` and `/ready`, which the test builds too; `src/users.rs` holds the `/users` handlers. `src/main.rs` reads the environment, applies the migrations, then starts one worker per core. These files, `build.rs` and `migrations/` come from giong-cli's `web` template: change the template (`giong-cli/templates/web/`), then `GIONG_CLI_REGENERATE=1 cargo test -p giong-cli rest_api` rewrites them here.
 - Each worker has its own pools, app and listener: nothing is shared between threads and nothing is locked. The kernel spreads connections over the workers' listeners.
 - Reads are cache-aside: Redis first, then PostgreSQL, then the row is cached for `CACHE_TTL_SECS`. A Redis that is down slows reads down but does not fail them. Writes delete the cached copy after the database has changed, so a read in between caches at most the old row until it expires.
 - Middleware: request ids, the JSON-line access log, gzip from 1 KiB, and a 10 s timeout. Request bodies are refused past 64 KiB.

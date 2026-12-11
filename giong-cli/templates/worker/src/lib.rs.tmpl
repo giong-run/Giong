@@ -24,6 +24,10 @@
 
 use std::time::Duration;
 
+{{#if sql}}
+pub mod migrations;
+
+{{/if}}
 {{#if db}}
 /// What a job asks for, as the JSON text that was queued:
 /// `{"kind": "greet", "name": "Ada"}`.
@@ -132,9 +136,6 @@ pub async fn work(pool: giong_redis::Pool, queue: Queue) {
 {{#if sql}}
 /// After this many failed runs a job is set aside (`state = 'failed'`).
 pub const MAX_ATTEMPTS: i32 = 5;
-
-/// The tables, created at startup when they are missing.
-pub const SCHEMA: &str = include_str!("../migrations/0001_init.sql");
 
 /// Puts a job on a queue; returns its id.
 {{/if}}

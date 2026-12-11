@@ -17,7 +17,7 @@ use giong::net::TcpListener;
 use giong_http::client::Client;
 use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
 use giong_web::Server;
-use rest_api::{app, AccessLog, State, SCHEMA};
+use rest_api::{app, AccessLog, State};
 
 /// A child process killed with the test, even if the test binary dies.
 struct Daemon(Child);
@@ -273,8 +273,11 @@ fn crud_through_the_cache_over_https() {
 
     giong::block_on(async {
         let (acceptor, client) = tls();
+        // The tables, as the service makes them at start.
+        let config = giong_postgres::Config::from_url(&db_url).unwrap();
+        let applied = rest_api::migrations::apply(&config).await.unwrap();
+        assert_eq!(applied, ["0001_init.sql"]);
         let setup = state(&db_url, &cache_url);
-        setup.db.batch_execute(SCHEMA).await.unwrap();
         let base = serve(setup, acceptor.clone());
         let url = |path: &str| format!("{base}{path}");
 

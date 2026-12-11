@@ -1,4 +1,4 @@
-{{#file-if sqlite}}
+{{#file-if sql}}
 //! Embeds the files of `migrations/` in the binary, so the service applies
 //! them at start wherever it runs, a container without the source included:
 //! writes `$OUT_DIR/migrations.rs`, the list `src/migrations.rs` includes.
