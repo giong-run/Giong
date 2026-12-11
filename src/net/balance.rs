@@ -37,8 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-use crate::sys::socket::Socket;
-
+use super::Accepted;
 use crate::observe::clock_ns;
 use crate::runtime::{self, lock, RuntimeShared};
 
@@ -272,7 +271,7 @@ struct Mailbox {
 
 #[derive(Default)]
 struct Inbox {
-    sockets: VecDeque<Socket>,
+    sockets: VecDeque<Accepted>,
     /// The task waiting in `accept` on this worker, if any.
     waiter: Option<Waker>,
     /// The worker has a balanced listener on the address, so something will
@@ -341,8 +340,8 @@ impl Member {
     pub(crate) fn poll_accept(
         &self,
         cx: &mut Context<'_>,
-        mut next: impl FnMut(&mut Context<'_>) -> Poll<io::Result<Socket>>,
-    ) -> Poll<io::Result<Socket>> {
+        mut next: impl FnMut(&mut Context<'_>) -> Poll<io::Result<Accepted>>,
+    ) -> Poll<io::Result<Accepted>> {
         let group = &*self.group;
         {
             let mut inbox = lock(&group.mailboxes[self.worker].inbox);
@@ -456,7 +455,7 @@ impl Group {
     /// Puts `sock` in `worker`'s mailbox and wakes its `accept`, or gives it
     /// back if that worker no longer has a balanced listener on the address
     /// (its last one may go between the choice and this call).
-    fn hand_over(&self, worker: usize, sock: Socket) -> Result<(), Socket> {
+    fn hand_over(&self, worker: usize, sock: Accepted) -> Result<(), Accepted> {
         self.rt.sending(worker);
         let waiter = {
             let mut inbox = lock(&self.mailboxes[worker].inbox);
@@ -476,7 +475,7 @@ impl Group {
 
     /// Hands `sock` to the least busy member other than `except`, or closes
     /// it if there is none.
-    fn hand_to_another(&self, except: usize, mut sock: Socket) {
+    fn hand_to_another(&self, except: usize, mut sock: Accepted) {
         // Each refusal means a member closed its last listener; there are
         // only so many members.
         for _ in 0..self.mailboxes.len() {
@@ -523,14 +522,15 @@ mod tests {
     use std::net::{SocketAddr, TcpListener as StdListener};
     use std::sync::{Arc, Barrier, Mutex};
 
+    use crate::net::Accepted;
     use crate::sys::socket::Socket;
 
     use super::Member;
 
     /// A connected socket, for handing over.
-    fn connected(listener: &StdListener) -> Socket {
+    fn connected(listener: &StdListener) -> Accepted {
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        Socket::from(stream)
+        Accepted::unknown(Socket::from(stream))
     }
 
     #[test]

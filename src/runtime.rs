@@ -840,6 +840,24 @@ pub(crate) trait Publish {
 thread_local! {
     static WORKER: RefCell<Option<Rc<Worker>>> = const { RefCell::new(None) };
     static CURRENT_UID: Cell<usize> = const { Cell::new(0) };
+    /// The worker's driver wants the sockets giong makes or accepts to be
+    /// non-blocking from the start (see `Driver::nonblocking_sockets`):
+    /// asked once per connection, so kept here rather than behind the
+    /// worker's `RefCell`s.
+    #[cfg(target_os = "linux")]
+    static NONBLOCKING_SOCKETS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// See `Driver::nonblocking_sockets`: `false` outside a worker, and while
+/// replaying.
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn nonblocking_sockets() -> bool {
+    #[cfg(feature = "unstable-record")]
+    if crate::record::replaying() {
+        return false;
+    }
+    NONBLOCKING_SOCKETS.try_with(Cell::get).unwrap_or(false)
 }
 
 /// The uid of the worker running on this thread, or 0.
@@ -1136,6 +1154,8 @@ impl Worker {
             *slot = Some(self.clone());
         });
         CURRENT_UID.with(|c| c.set(self.shared.uid));
+        #[cfg(target_os = "linux")]
+        NONBLOCKING_SOCKETS.with(|c| c.set(self.driver.borrow().nonblocking_sockets()));
 
         // Tear down on every exit path, including a panic in the main future.
         struct Teardown(Rc<Worker>);
@@ -2108,6 +2128,8 @@ impl Worker {
         crate::record::close();
         let _ = WORKER.try_with(|w| w.borrow_mut().take());
         let _ = CURRENT_UID.try_with(|c| c.set(0));
+        #[cfg(target_os = "linux")]
+        let _ = NONBLOCKING_SOCKETS.try_with(|c| c.set(false));
     }
 }
 

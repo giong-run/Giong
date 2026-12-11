@@ -447,6 +447,19 @@
 #   epoll idle-http1 heap_bytes -16.0
 #   epoll idle-h2 heap_bytes -16.0
 #   epoll idle-h2-tls heap_bytes -16.0
+# conn-churn (new case: connect, accept, a byte each way, close, both ends in
+# one worker): main 70a94633 measured locally, scripts/instr.py, 3 rounds
+# (rustc 1.97.0, valgrind 3.22.0, Linux 6.18 VM): io_uring 9189.2, 9190.8,
+# 9194.4; epoll 8108.6, 8114.7, 8114.6. It moves by up to 0.1% between rounds
+# (what the kernel has done by the time each call is made).
+# conn-churn then shifted by the measured difference of the epoll connection
+# syscalls change (scripts/instr.py check, 3 rounds each, same VM, against
+# main 70a94633 measured the same way: bench/results/conn-syscalls): epoll
+# 8112.8 -> 7962.3 (-150.5, -1.86%: no FIONBIO ioctl, one connect instead of
+# getsockopt and getpeername, no empty first recv on a client); io_uring
+# 9190.6 -> 9200.4 (+9.8, +0.11%: the worker's driver choice read on each
+# connect and carried with each accepted socket). Every other row stayed
+# within 0.07% of main.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
@@ -462,6 +475,8 @@ io_uring,tcp-echo,instructions,3079.0,1
 io_uring,tcp-echo,allocations,1.000,1
 io_uring,udp-echo,instructions,3613.4,1
 io_uring,udp-echo,allocations,1.000,1
+io_uring,conn-churn,instructions,9200.6,1
+io_uring,conn-churn,allocations,8.000,1
 io_uring,file-read,instructions,189.8,1
 io_uring,file-read,allocations,0.000,1
 io_uring,http1,instructions,6197.7,1
@@ -510,6 +525,8 @@ epoll,tcp-echo,instructions,3679.4,1
 epoll,tcp-echo,allocations,1.000,1
 epoll,udp-echo,instructions,4099.7,1
 epoll,udp-echo,allocations,1.000,1
+epoll,conn-churn,instructions,7964.1,1
+epoll,conn-churn,allocations,7.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
 epoll,http1,instructions,6801.1,1

@@ -12,6 +12,7 @@ use std::task::{Context, Poll};
 
 use crate::sys::socket::Socket;
 
+use super::Accepted;
 use crate::driver::Driver;
 use crate::error::{raise, Code};
 
@@ -56,7 +57,7 @@ pub(crate) fn poll_accept_uring(
     _sock: &Socket,
     _accepting: &Accepting,
     _cx: &mut Context<'_>,
-) -> Poll<io::Result<Socket>> {
+) -> Poll<io::Result<Accepted>> {
     unreachable!("a build without giong dev's hand-off inherits no listener")
 }
 
@@ -66,6 +67,6 @@ pub(crate) fn poll_accept(
     _key: usize,
     _driver: &mut Driver,
     _cx: &mut Context<'_>,
-) -> Poll<io::Result<Socket>> {
+) -> Poll<io::Result<Accepted>> {
     unreachable!("a build without giong dev's hand-off inherits no listener")
 }
