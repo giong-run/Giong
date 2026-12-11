@@ -258,6 +258,12 @@ enum Slot {
     /// A regular file, a directory or a device: its reads and writes go to
     /// the blocking threads.
     Blocking,
+    /// A socket not registered yet that its owner made non-blocking where
+    /// it made it (see `Driver::nonblocking_known`): its registration sets
+    /// no mode. Gone when the descriptor is closed or released, like a
+    /// registration.
+    #[cfg(target_os = "linux")]
+    NonBlocking,
 }
 
 /// One registered descriptor and the tasks waiting for it.
@@ -550,10 +556,15 @@ impl<P: Poller> Readiness<P> {
         let Ok(i) = usize::try_from(fd) else {
             return Err(-libc::EBADF);
         };
-        if matches!(self.fds.get(i), Some(Some(Slot::Pollable(_)))) {
-            return Ok(());
+        let known = match self.fds.get(i) {
+            Some(Some(Slot::Pollable(_))) => return Ok(()),
+            #[cfg(target_os = "linux")]
+            Some(Some(Slot::NonBlocking)) => true,
+            _ => false,
+        };
+        if !known {
+            set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
         }
-        set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
         let gen = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
         self.poller
@@ -611,6 +622,19 @@ impl<P: Poller> Readiness<P> {
         }
         self.set_slot(i, Slot::Blocking);
         false
+    }
+
+    /// Notes that socket `fd`, not registered yet, is non-blocking already
+    /// (see `Driver::nonblocking_known`). A number this driver already
+    /// knows otherwise is left as it is.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn nonblocking_known(&mut self, fd: RawFd) {
+        let Ok(i) = usize::try_from(fd) else {
+            return;
+        };
+        if matches!(self.fds.get(i), None | Some(None)) {
+            self.set_slot(i, Slot::NonBlocking);
+        }
     }
 
     /// Sends `fd`'s reads and writes to the blocking threads from now on,

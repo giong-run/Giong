@@ -53,6 +53,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::sys::socket::{SockRef, Socket, Type};
 
+use super::Accepted;
 use crate::driver::{Driver, MultiIo, MultiPoll};
 use crate::error::{raise, Code};
 #[cfg(target_os = "linux")]
@@ -203,7 +204,7 @@ pub(crate) fn poll_accept_uring(
     sock: &Socket,
     accepting: &Accepting,
     cx: &mut Context<'_>,
-) -> Poll<io::Result<Socket>> {
+) -> Poll<io::Result<Accepted>> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let fd = sock.as_raw_fd();
     loop {
@@ -230,7 +231,8 @@ pub(crate) fn poll_accept_uring(
         };
         if res >= 0 {
             // SAFETY: a fresh descriptor returned by accept.
-            return Poll::Ready(Ok(unsafe { Socket::from_raw_fd(res) }));
+            let sock = unsafe { Socket::from_raw_fd(res) };
+            return Poll::Ready(Ok(Accepted::unknown(sock)));
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
@@ -266,7 +268,7 @@ pub(crate) fn poll_accept(
     key: usize,
     driver: &mut Driver,
     cx: &mut Context<'_>,
-) -> Poll<io::Result<Socket>> {
+) -> Poll<io::Result<Accepted>> {
     use std::os::fd::{AsRawFd, FromRawFd};
     if STOPPING.load(Ordering::Acquire) {
         stopped(sock.as_raw_fd());
@@ -275,8 +277,15 @@ pub(crate) fn poll_accept(
     loop {
         match driver.poll_multi(key, cx.waker()) {
             MultiPoll::Item(res) if res >= 0 => {
-                // SAFETY: a fresh descriptor returned by accept.
-                return Poll::Ready(Ok(unsafe { Socket::from_raw_fd(res) }));
+                return Poll::Ready(Ok(Accepted {
+                    // SAFETY: a fresh descriptor returned by accept.
+                    sock: unsafe { Socket::from_raw_fd(res) },
+                    // The readiness driver's accept, as for any listener.
+                    #[cfg(target_os = "linux")]
+                    nonblocking: driver.nonblocking_sockets(),
+                    #[cfg(not(target_os = "linux"))]
+                    nonblocking: false,
+                }));
             }
             MultiPoll::Item(res) => return Poll::Ready(Err(io::Error::from_raw_os_error(-res))),
             MultiPoll::Data(_) => unreachable!("accept never receives data"),

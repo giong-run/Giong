@@ -1573,6 +1573,44 @@ impl Driver {
         }, d.keep_blocking(fd))
     }
 
+    /// `true` if the sockets giong makes or accepts for this driver are to
+    /// be non-blocking from the start (`SOCK_NONBLOCK`), and then announced
+    /// with [`nonblocking_known`](Self::nonblocking_known): the epoll
+    /// driver, which would otherwise set the mode with `FIONBIO` when it
+    /// first uses the socket. io_uring needs no mode, and its sockets keep
+    /// the one they have always had. Not in a replay: its sockets are
+    /// stand-ins that the driver never uses.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn nonblocking_sockets(&self) -> bool {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            return false;
+        }
+        matches!(self, Driver::Epoll(_))
+    }
+
+    /// Says that socket `fd`, which a new [`TcpStream`](crate::net::TcpStream)
+    /// or datagram socket of this worker owns from now on, was made
+    /// non-blocking where it was made (`SOCK_NONBLOCK` in `socket` or
+    /// `accept4`): the epoll driver registers it without `FIONBIO`.
+    ///
+    /// The fact goes with the socket object to the worker that wraps it (a
+    /// balanced listener hands accepted sockets to other workers), never
+    /// with the descriptor number, which is reused. The driver keeps it as
+    /// it keeps a registration, and forgets it when it closes or releases
+    /// the descriptor: the socket's owner, which lives on this worker,
+    /// closes it through this driver (`close_socket`), and the driver lives
+    /// as long as the worker. So the mark never outlives the socket it was
+    /// made for, and a blocking socket that gets the number later (from
+    /// `from_std`, say) is still made non-blocking.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn nonblocking_known(&mut self, fd: RawSock) {
+        if let Driver::Epoll(d) = self {
+            d.nonblocking_known(fd);
+        }
+    }
+
     /// Forgets `fd`, which the caller hands on without closing it (to a
     /// child process, say): the epoll driver takes it out of its epoll set.
     #[cfg(target_os = "linux")]
