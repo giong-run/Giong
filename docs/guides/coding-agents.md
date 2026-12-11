@@ -52,6 +52,10 @@ claude mcp add giong -- giong mcp
 
 Every command that only reads is a tool: `check`, `doctor`, `explain`, `routes`, `top`, `dev` for `status`, `wait` and `logs`. Commands that change the project (`fix`, `dev --background`, `dev stop`, ...) are tools only when you start the server with `giong mcp --allow-writes`. Some are never tools, whatever the flag: emptying or removing a database, `clean --all`, reading a secret value, pushing an image, and `test`, which runs the project's own code (run `giong test` in the shell instead).
 
+The tools take named parameters: `{"code": "GIONG-E5009"}` for `explain`, `{"action": "logs", "lines": 100}` for `dev`, an `action` for `db`, `env`, `record` and `cache`, and each command's flags by name. The older `{"words": [...]}` still works alone.
+
+Each tool's description says what the command does and what the tool may do; `giong <command> --help` has the rest, and a call with arguments the tool does not take is refused with that usage in the error's `data.usage`.
+
 While `giong dev` runs the service, the agent can also ask the service itself, through [giong-mcp](../../giong-mcp/README.md), which task blocks a worker, which line spawned the tasks that keep growing, and how full the pools are. That is faster and more certain than guessing from the code.
 
 ## Read what giong reports

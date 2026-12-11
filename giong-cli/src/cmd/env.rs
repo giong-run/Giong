@@ -245,6 +245,8 @@ fn run(args: &Args) -> Result<Report, Failure> {
             if has_dot {
                 r.line(".env exists; nothing written.");
                 r.data("written", json!(false));
+                // Why nothing was written, for a reader of the JSON.
+                r.data("reason", json!("exists"));
             } else if !has_example {
                 return Err(Failure::new(
                     Code::ENV_MISSING,
