@@ -1,8 +1,8 @@
 name: Windows runtime
 
 # giong and every crate of the workspace on real Windows: the completion port
-# driver in the runtime (job `runtime`, its suites many times over) and the
-# other crates' suites (job `crates`). On a pull request the tests run only
+# driver in the runtime (job `runtime`; `runtime-repeat`, its suites many
+# times over) and the other crates' suites (job `crates`). On a pull request the tests run only
 # when it is ready for review and touches code that behaves differently on
 # Windows (job `plan`, scripts/ci-scope.py --platform windows; docs/WORKFLOW.md,
 # Workflow v2): the merge queue runs them for every change with code in it. Outside pull requests (the merge queue, a
@@ -25,7 +25,7 @@ env:
   CARGO_TERM_COLOR: always
   # CI's stable compiler (see ci.yml).
   RUST_STABLE: "1.100.0"
-  # The runtime's suites that run many times over in job `runtime`.
+  # The runtime's suites, which job `runtime-repeat` runs many times over.
   SUITES: >-
     --lib --test executor --test channels --test time --test shutdown
     --test observe --test spin --test net --test udp --test udp_idle --test cancel
@@ -87,8 +87,31 @@ jobs:
       - run: cargo test -p giong --release --locked --test console
       # The long wake-up race tests and the other ignored ones.
       - run: cargo test -p giong --release --locked --no-fail-fast $SUITES -- --ignored
-      # Cancellation and wake-up races depend on timing: one pass proves
-      # little, so run the suites many times.
+
+  # Cancellation and wake-up races depend on timing: one pass proves little,
+  # so the runtime's suites run 30 times over. A job of its own: inside
+  # `runtime` the whole took 26 to 28.5 minutes against its limit of 30, and
+  # one slower runner ran past it (2026-12-10), ejecting a pull request from
+  # the merge queue. The 30 runs take about 16 minutes.
+  runtime-repeat:
+    needs: plan
+    if: needs.plan.outputs.platform == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      # Built once first, so that each run only runs the tests.
+      - run: cargo test -p giong --release --locked --no-run $SUITES
       - name: Repeat the tests 30 times
         run: |
           for i in $(seq 1 30); do
@@ -154,7 +177,7 @@ jobs:
 
   # Every job above passed, or `plan` chose to skip them. One name to require.
   windows-checks:
-    needs: [plan, runtime, crates, windows-msrv]
+    needs: [plan, runtime, runtime-repeat, crates, windows-msrv]
     if: always()
     runs-on: ubuntu-24.04
     steps:

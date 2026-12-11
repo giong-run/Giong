@@ -204,6 +204,9 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
   same steps run fewer of them under Miri (giong's unit tests 798-1,480 s to 435 s,
   tests/executor.rs 468-812 s to 99 s). Measured on the pull request: 8 to 9 minutes
   per part, the longest (giong-tls and giong-flate in one part) 15, now two parts.
+  The Windows runtime's 30 repetitions of its suites became a job of their own,
+  `runtime-repeat`, for the same reason: `runtime` took 26 to 28.5 minutes against its
+  30 and once ran past it.
 - **v2.3** (2026-12-04): `constant-time` on every pull request with code: giong's own
   ML-KEM-768 and SHA-3 under Valgrind's memcheck with their secrets marked undefined,
   release profile (`scripts/ct.sh`, a few minutes).
