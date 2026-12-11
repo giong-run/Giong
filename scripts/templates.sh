@@ -8,7 +8,8 @@
 #   scripts/templates.sh --list       print the combinations
 #
 # The database tests read DATABASE_URL, MYSQL_URL and REDIS_URL (MYSQL_URL becomes the
-# DATABASE_URL of the mysql projects). The sqlite projects need no server: their tests
+# DATABASE_URL of the mysql projects). Each postgres or mysql project gets an empty
+# database of its own on that server, made with psql or mysql (giong_tmpl_<name>). The sqlite projects need no server: their tests
 # use files of their own, and their service a file under $GIONG_TEMPLATES_DIR. Without them a project's database tests print
 # SKIPPED and pass, and its service is not started (it needs its database); with
 # GIONG_TEMPLATES_REQUIRE_DB=1 (as in CI) a SKIPPED fails the run.
@@ -143,6 +144,35 @@ smoke_once() {
     echo "smoke: $name served and stopped cleanly"
 }
 
+# A database of its own for a project, made empty, as `giong db up` gives each
+# project one: the service records the migrations it applied in
+# giong_migrations, and the projects' migrations/0001_init.sql differ. Prints
+# the URL of the new database, or the URL given (with a line on stderr) when
+# psql or mysql cannot make it. The clients read nothing from stdin, which
+# holds the list of combinations.
+own_database() {
+    local url="$1" db="giong_tmpl_${2//-/_}" base made=0
+    base="${url%%\?*}"
+    case "$url" in
+        postgres://* | postgresql://*)
+            psql "$url" -qAt -v ON_ERROR_STOP=1 -c "SET client_min_messages = warning" \
+                -c "DROP DATABASE IF EXISTS $db" \
+                -c "CREATE DATABASE $db" </dev/null >/dev/null && made=1 ;;
+        mysql://*)
+            if [[ "$base" =~ ^mysql://([^:@/]+)(:([^@]*))?@([^:/]+)(:([0-9]+))?/ ]]; then
+                MYSQL_PWD="${BASH_REMATCH[3]}" mysql -u "${BASH_REMATCH[1]}" \
+                    -h "${BASH_REMATCH[4]}" -P "${BASH_REMATCH[6]:-3306}" --protocol=tcp \
+                    -e "DROP DATABASE IF EXISTS $db; CREATE DATABASE $db" </dev/null && made=1
+            fi ;;
+    esac
+    if [ "$made" = 1 ]; then
+        echo "${base%/*}/$db${url#"$base"}"
+    else
+        echo "templates: could not make the database $db; using the one of the URL" >&2
+        echo "$url"
+    fi
+}
+
 failed=()
 while read -r name flags; do
     [ -n "$name" ] || continue
@@ -162,6 +192,10 @@ while read -r name flags; do
         *mysql*) url_env=(env "DATABASE_URL=${MYSQL_URL:-}") ;;
         # The default database of the web template, so "web-sqlite" passes no --db.
         *sqlite*) url_env=(env "DATABASE_URL=sqlite:$WORK/$name-data/app.db") ;;
+    esac
+    case "$flags" in
+        *postgres*) [ -z "${DATABASE_URL:-}" ] || url_env=(env "DATABASE_URL=$(own_database "$DATABASE_URL" "$name")") ;;
+        *mysql*) [ -z "${MYSQL_URL:-}" ] || url_env=(env "DATABASE_URL=$(own_database "$MYSQL_URL" "$name")") ;;
     esac
     # The service needs its database to start: without one, no smoke run.
     missing=""

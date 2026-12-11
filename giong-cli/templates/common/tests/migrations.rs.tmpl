@@ -1,0 +1,282 @@
+{{#file-if sql_server}}
+//! The migrations the service applies at start, against the database named
+//! by `DATABASE_URL`, from the environment or from `.env` (`giong db up`
+//! writes it). Without it the tests print `SKIPPED` and pass. Besides
+//! applying `migrations/`, as the service would, they only touch tables of
+//! their own, dropped at the end, so a development database is fine.
+
+{{#if postgres}}
+use giong_postgres::{Client, Config};
+{{/if}}
+{{#if mysql}}
+use giong_mysql::{Client, Config};
+{{/if}}
+use {{crate}}::migrations::{self, checksum, Migration, MIGRATIONS};
+
+/// A variable from the environment, else from `.env` in the project.
+fn setting(name: &str) -> Option<String> {
+    if let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+        return Some(v);
+    }
+    let env = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.env")).ok()?;
+    env.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once('=')?;
+        let value = value.trim().trim_matches('"');
+        (key.trim() == name && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// The database, or `None` (and a line saying so) without one.
+fn config() -> Option<Config> {
+    let Some(url) = setting("DATABASE_URL") else {
+        eprintln!("SKIPPED: DATABASE_URL is not set (run giong db up, or set it)");
+        return None;
+    };
+    Some(Config::from_url(&url).unwrap())
+}
+
+/// Runs `copies` migrations at once, each on a thread and a connection of
+/// its own, as copies of the service starting together do, and gives the
+/// files each one applied.
+fn at_once(
+    copies: usize,
+    config: &Config,
+    migrate: fn(Config) -> Result<Vec<&'static str>, String>,
+) -> Vec<Vec<&'static str>> {
+    let threads: Vec<_> = (0..copies)
+        .map(|_| {
+            let config = config.clone();
+            std::thread::spawn(move || migrate(config))
+        })
+        .collect();
+    threads
+        .into_iter()
+        .map(|t| t.join().unwrap().unwrap())
+        .collect()
+}
+
+/// Every file of `migrations/` is in the binary and applied once, recorded
+/// as `giong db migrate` records it, however many copies start at once.
+#[test]
+fn migrations_apply_once() {
+    let Some(config) = config() else { return };
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+    let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f.ends_with(".sql"))
+        .collect();
+    on_disk.sort();
+    let mut embedded: Vec<&str> = MIGRATIONS.iter().map(|m| m.file).collect();
+    embedded.sort();
+    assert_eq!(embedded, on_disk);
+
+    let runs = at_once(4, &config, |c| giong::block_on(migrations::apply(&c)));
+    let mut applied = runs.concat();
+    applied.sort();
+    let all = applied.len();
+    applied.dedup();
+    assert_eq!(applied.len(), all, "a file was applied twice: {runs:?}");
+    assert!(
+        giong::block_on(migrations::apply(&config))
+            .unwrap()
+            .is_empty(),
+        "applied again"
+    );
+
+    // SHA-256 of the file, as giong db migrate records it.
+    assert_eq!(
+        checksum("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let recorded = giong::block_on(async {
+        let client = Client::connect(&config).await.unwrap();
+        let rows = client
+            .query("SELECT version, name, checksum FROM giong_migrations", &[])
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|r| {
+                let version: i64 = r.get(0).unwrap();
+                let name: String = r.get(1).unwrap();
+                let sum: String = r.get(2).unwrap();
+                (version, name, sum)
+            })
+            .collect::<Vec<_>>()
+    });
+    for m in MIGRATIONS {
+        let row = recorded.iter().find(|(v, _, _)| *v == m.version);
+        let (_, name, sum) = row.unwrap_or_else(|| panic!("{} is not recorded", m.file));
+        assert_eq!((name.as_str(), sum.clone()), (m.name, checksum(m.sql)));
+    }
+}
+
+/// Text that lives as long as the test binary, for the test's migrations.
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// The tables of one test, dropped when it ends, failed or not.
+struct Tables {
+    config: Config,
+    names: Vec<String>,
+}
+
+impl Drop for Tables {
+    fn drop(&mut self) {
+        let config = self.config.clone();
+        let names = std::mem::take(&mut self.names);
+        // On a thread of its own: a test that failed may be inside block_on.
+        let _ = std::thread::spawn(move || {
+            giong::block_on(async {
+                let client = Client::connect(&config).await.unwrap();
+                for name in names {
+                    let _ = client
+                        .batch_execute(&format!("DROP TABLE IF EXISTS {name}"))
+                        .await;
+                }
+            })
+        })
+        .join();
+    }
+}
+
+/// The test's migrations, recorded in a table of its own: one that fails if
+/// it runs twice, one that counts its runs, slowly, so the copies overlap,
+/// and one of several statements outside a transaction.
+fn test_migrations(runs: &str) -> &'static [Migration] {
+    let list = vec![
+        Migration {
+            version: 1,
+            name: "create",
+            file: "0001_create.sql",
+            sql: leak(format!(
+                "-- Fails if it runs twice.\nCREATE TABLE {runs} (n INT NOT NULL);\n"
+            )),
+        },
+        Migration {
+            version: 2,
+            name: "count",
+            file: "0002_count.sql",
+{{#if postgres}}
+            sql: leak(format!(
+                "INSERT INTO {runs} (n) VALUES (1);\nSELECT pg_sleep(0.3);\n"
+            )),
+{{/if}}
+{{#if mysql}}
+            sql: leak(format!(
+                "INSERT INTO {runs} (n) VALUES (1);\nDO SLEEP(0.3);\n"
+            )),
+{{/if}}
+        },
+        Migration {
+            version: 3,
+            name: "index",
+            file: "0003_index.sql",
+{{#if postgres}}
+            // Two statements that cannot run in a transaction, nor in one
+            // query: the service sends them one by one.
+            sql: leak(format!(
+                "-- giong:no-transaction\nCREATE INDEX CONCURRENTLY {runs}_a ON {runs} (n);\n\
+                 CREATE INDEX CONCURRENTLY {runs}_b ON {runs} (n);\n"
+            )),
+{{/if}}
+{{#if mysql}}
+            sql: leak(format!(
+                "CREATE INDEX {runs}_a ON {runs} (n);\nCREATE INDEX {runs}_b ON {runs} (n);\n"
+            )),
+{{/if}}
+        },
+    ];
+    Box::leak(list.into_boxed_slice())
+}
+
+/// Copies that start at once take turns: each migration runs once, in one
+/// copy, and the others find it recorded. An applied file that changed is
+/// refused with the code `giong db migrate` gives it.
+#[test]
+fn copies_take_turns() {
+    let Some(config) = config() else { return };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tag = format!("{}x{nanos}", std::process::id());
+    let (runs, table) = (format!("runs_{tag}"), format!("migrations_{tag}"));
+    let _drop = Tables {
+        config: config.clone(),
+        names: vec![runs.clone(), table.clone()],
+    };
+    static TEST: std::sync::OnceLock<(&'static [Migration], &'static str)> =
+        std::sync::OnceLock::new();
+    TEST.set((test_migrations(&runs), leak(table.clone())))
+        .unwrap_or_else(|_| panic!("set once"));
+    let migrate = |c: Config| {
+        let (list, table) = *TEST.get().unwrap();
+        giong::block_on(migrations::apply_to(&c, list, table))
+    };
+
+    let runs_by_copy = at_once(4, &config, migrate);
+    let mut applied = runs_by_copy.concat();
+    applied.sort();
+    assert_eq!(
+        applied,
+        ["0001_create.sql", "0002_count.sql", "0003_index.sql"],
+        "{runs_by_copy:?}"
+    );
+    let (count, recorded) = giong::block_on(async {
+        let client = Client::connect(&config).await.unwrap();
+        let count = client
+            .query_one(&format!("SELECT COUNT(*) FROM {runs}"), &[])
+            .await
+            .unwrap();
+        let recorded = client
+            .query(&format!("SELECT version FROM {table}"), &[])
+            .await
+            .unwrap();
+        let count: i64 = count.get(0).unwrap();
+        (count, recorded.len())
+    });
+    assert_eq!((count, recorded), (1, 3));
+
+    // An applied file that changed stops the start.
+    giong::block_on(async {
+        let client = Client::connect(&config).await.unwrap();
+        let edit = format!(
+            "UPDATE {table} SET checksum = '{}' WHERE version = 2",
+            "0".repeat(64)
+        );
+        client.batch_execute(&edit).await.unwrap();
+    });
+    let refused = migrate(config.clone()).unwrap_err();
+    assert!(
+        refused.starts_with("GIONG-E5043: migrations/0002_count.sql changed"),
+        "{refused}"
+    );
+}
+{{#if postgres}}
+
+/// A file outside a transaction runs statement by statement, split where
+/// psql splits it.
+#[test]
+fn statements_split_as_psql_splits_them() {
+    let sql = "-- giong:no-transaction\nCREATE INDEX CONCURRENTLY a ON t (x);\n\
+               SELECT 'a;b', E'it\\'s;', \"c;d\" FROM t; -- e;f\n\
+               CREATE FUNCTION f() RETURNS int AS $body$ SELECT 1; $body$ LANGUAGE sql;\n\
+               SELECT $$;$$ /* g; /* h; */ i; */;\nSELECT $1;\n-- the end;\n";
+    let got: Vec<&str> = migrations::statements(sql)
+        .into_iter()
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "-- giong:no-transaction\nCREATE INDEX CONCURRENTLY a ON t (x)",
+            "SELECT 'a;b', E'it\\'s;', \"c;d\" FROM t",
+            "-- e;f\nCREATE FUNCTION f() RETURNS int AS $body$ SELECT 1; $body$ LANGUAGE sql",
+            "SELECT $$;$$ /* g; /* h; */ i; */",
+            "SELECT $1",
+        ]
+    );
+}
+{{/if}}
