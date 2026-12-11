@@ -8,6 +8,411 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.18] - 2026-12-11
+
+The runtime's core does less work per event, and `giong dev` becomes a tool an agent can
+wait on. On epoll a TCP round trip takes 9.8% fewer instructions and an HTTP/1.1 request
+6.4% fewer; io_uring handles completions in place (TCP -4.0%, HTTP/1.1 -2.1%, database
+queries two kernel entries instead of three). A task's waker now lives in its own block
+(a burst of spawns makes 0.04 allocations per spawn instead of 0.49; 1,000 to 128,000
+tasks woken at random 5 to 8.5% faster), a wake on the task's own worker takes no atomic
+read-modify-write (`yield_now` 3 to 0, a two-task `mpsc` round trip 21 to 12; instruction
+counts of `yield` and `channel` rise 1.9% while their wall time falls), and an idle
+connection holds 16 bytes less. Five bugs are fixed: a task aborted while its future
+panics in `Drop` no longer leaves its `JoinHandle` waiting for good, `interval` with a
+huge period no longer panics, `Notify::notify_one` racing `notify_waiters` no longer loses
+a wake-up, `Semaphore::acquire_many(0)` no longer waits, and a giong-http HTTP/3
+client request that must wait for the handshake no longer gets `425 Too Early` when a
+request started after it went out in 0-RTT data. For agents, `giong dev wait`
+returns once the files as they are now serve or have failed, `giong dev status` lists the
+last panics with their request, `giong dev logs --follow` streams the output, `giong dev
+--warm` (off by default) prepares `giong check` and `giong test` in the background, and
+Postgres and MySQL projects from `giong new` apply their migrations at start under a
+database lock. giong-postgres and giong-redis gain a `tls` feature, on by default: without
+it a project builds 28% faster in debug and a remote host is never reached in clear text
+unless asked. Behaviour changes: giong-web refuses a `:name` route segment with
+`GIONG-E1201` (write `{name}`), `giong mcp`'s tools take named parameters (`words` is
+deprecated), `giong dev` no longer restarts for an identical binary, and `giong fix`
+refuses a repository without a commit.
+
+### Added
+
+- **giong-cli**: `giong dev logs --follow` (`-f`) prints the service's last lines, then
+  every new one as it comes, until Ctrl-C or `giong dev` stops; the log moving to
+  `.giong/dev.log.1` at 16 MB loses and repeats no line. With `--json` it prints one
+  `{"event": "line", "line": ...}` object per line, then the report. It is not a tool of
+  `giong mcp` (it does not return).
+- **giong-cli**: `giong dev status` (text and `--json`) has two new fields:
+  `recent_errors`, the last 5 panics of the build that serves, read from the service's
+  output, each with its message, `file`, `line` and `column`, and the request (`method`,
+  `path`, `route`, `request_id`) when giong-web's `Logger` logged the `500` it answered
+  with; and `warnings`, the `count` of the last build's compiler warnings and the `first`
+  5. An agent whose request got a `500` no longer has to search `giong dev logs` for the
+  panic.
+- **giong-cli**: `giong dev wait [--timeout S]` returns once the build of the files as they
+  are now serves, or has failed: exit status 0 with the status's document, or 1 with the
+  compiler's errors or the service's failure. An agent saves, runs `giong dev wait --json`,
+  then sends its requests, and no longer gets answers from the build before its change
+  (right after a save, `giong dev status` could still say `serving` for the old code). The
+  runner looks at the files the moment it is asked, so a save made just before counts.
+  No `giong dev` running is `GIONG-E5057`, and a build that takes longer than `--timeout`
+  (120 s) is the new `GIONG-E5029`. It is also an action of the `dev` tool of `giong mcp`,
+  and the agent files `giong ai init` writes tell agents to use it after each edit.
+- **giong-cli**: when a save builds a binary identical to the one that serves and
+  `giong dev` keeps that build serving, it now also prints the `ready` event (with
+  `"kept": true`; a new build's has `"kept": false`), so an agent that follows the
+  `--json` events after a save gets `ready` either way. Before, it got `built` and a
+  `note` only.
+- **giong-cli**: `giong dev --warm` (off by default). Once a build serves and nothing has
+  changed for a second, the runner runs what `giong check` and `giong test` build first
+  (`cargo clippy --workspace --all-targets`, or `cargo check` without clippy, then `cargo
+  test --no-run` with the variables of `.env`), with the same arguments, environment and
+  target directory, in the background at low priority (`nice -n 19`; below normal on
+  Windows), so the next `giong check` and `giong test` find their work done. A save stops
+  the warm build at once, with every process it started, before the save's own build;
+  nothing warms while a dev build runs, and each state that serves is warmed once. Its
+  output is thrown away (a failure is silent: `giong check` reports it), and
+  `.giong/dev.json` and `giong dev status --json` carry its state in `warm` (`state`:
+  `idle`, `running`, `done`, `failed` or `cancelled`; `step`; `took_ms`), `null` without the
+  flag. It works with `--background`; `--once` ignores it. `giong check` and `giong test`
+  ask a warm build that runs to stop before they start cargo, rather than wait behind a
+  build at low priority (measured without this, on a busy machine, `giong check` waited over
+  14 minutes), and it starts again once the runner is idle, keeping what it finished. On a
+  `giong new` web project with SQLite, the first `giong check` and `giong test` of a
+  session, 30 s after `giong dev --background`, took 0.17 s and 0.31 s instead of 11.1 s and
+  14.1 s; after an edit, 10 s after `giong dev wait`, 0.18 s and 0.32 s instead of 0.42 s
+  and 1.03 s. Run at once they take as long as before; the cost is CPU when nothing uses the
+  result (2.3 s per save on that project).
+- **giong-postgres**: a `tls` feature, on by default, holds TLS (giong-tls and rustls):
+  `Tls::Verify`, `TlsConnector` and the `sslmode`s that ask for it. A service that reaches
+  PostgreSQL only over a Unix socket, on this machine or on a network it trusts can build
+  with `default-features = false`: the project `giong new --db postgres` writes then builds
+  from clean in 28% less time in debug. Without the feature, `sslmode=require`,
+  `verify-ca`, `verify-full` and `sslrootcert` are refused when the URL is read, and a TCP
+  connection to anything but a loopback address without `sslmode=disable` when it opens,
+  both with `GIONG-E3001` naming the feature; a remote host is never reached in clear text
+  unless the configuration says so. `sslmode=prefer` and `allow` stay refused. With default
+  features nothing changes.
+- **giong-redis**: a `tls` feature, on by default, holds TLS (giong-tls, rustls and *ring*):
+  `Tls::Verify`, `TlsConnector` and `rediss://`. With `default-features = false`, a
+  `rediss://` or `rediss+sentinel://` URL fails with `GIONG-E3201` naming the feature;
+  everything else works as before. With default features nothing changes.
+
+### Changed
+
+- **giong-cli**: SHA-256 (image layer digests, migration checksums) reads its input in place
+  instead of copying it first: `giong image` peaks lower by the size of the layer (29 MiB
+  less for a 30 MB input), and hashing is about 20% faster.
+- **giong-cli**: the command's sorts share one compiled sort instead of one per kind of list:
+  the Linux binary is 113 KB (2.8%) smaller, and the `giong dev` runner's resident memory
+  0.14 MB lower.
+- **giong-cli**: the prebuilt binaries on GitHub Releases are stripped of their symbol table:
+  382 KB (9.5%) smaller on x86-64 Linux. Panic messages keep file and line; `RUST_BACKTRACE=1`
+  output loses function names. The embedded crate list for `cargo audit bin` stays.
+- **giong-cli**: on Linux `giong dev` learns of a save from the kernel (inotify) instead of
+  looking at the files every 250 ms, and starts the build once the files have been quiet
+  for 30 ms after every written file was closed or renamed into place (120 ms while one is
+  still open for writing), so an editor's "save all" or a formatter's rewrite is still one
+  build. From the save to the "changed" event went from a median of 307 ms to 32 ms, and
+  from the save to the new build's first response on a `giong new` project from 1314 ms to
+  965 ms (21 saves each, interleaved, on a loaded 4-vCPU machine;
+  `bench/results/dev-loop`). Everything is still looked at every 2 s in case an event was
+  missed. It keeps polling on macOS and Windows, on network file systems (NFS, SMB, 9p,
+  FUSE), when the inotify watches are used up (a note names `fs.inotify.max_user_watches`),
+  and with `GIONG_DEV_WATCH=poll`; the `watching` event says which (`watch`).
+- **giong-cli**: `giong dev` takes `LISTEN` from `.env.example` when neither `--listen`,
+  the environment nor `.env` has it (not with `--once`), as in a project fresh from
+  `giong new`, which has no `.env`. It then hands the socket down to each build, so a save
+  no longer closes the port while the old build stops: on such a project, 0 failed
+  requests over 20 saves under 16 looping clients instead of 2,055 refused, and the save
+  to the new code's first response went from 1013 ms to 608 ms (median of 21;
+  `bench/results/dev-loop`). `giong dev status` shows the address. A value there that is
+  not an IP address and port is left aside with a note.
+- **giong-cli**: `giong env init --json` says why it wrote nothing when `.env` already exists:
+  `data.reason` is `"exists"` next to `"written": false`.
+- **giong-cli**: the PostgreSQL and MySQL services `giong new` writes (`web` and `worker`)
+  apply every file of `migrations/` when they start, in order, each once, as the SQLite
+  service does, recording each in `giong_migrations` exactly as `giong db migrate` does
+  (version, name, SHA-256), so the command and the service each skip what the other
+  applied. Before, they ran only `0001_init.sql`, every time, and a migration added with
+  `giong db new` waited for `giong db migrate`. Copies that start at once, replicas of a
+  deployment, take turns through a lock in the database for the whole step (a PostgreSQL
+  advisory lock on a connection of its own, MySQL's `GET_LOCK`), waiting at most 60 s
+  with an error that says who holds it, so each file runs once. On PostgreSQL each file
+  runs in a transaction with its record (a `-- giong:no-transaction` file statement by
+  statement, as psql runs it); on MySQL, which commits DDL as it runs, a file is recorded
+  after its last statement succeeded. An applied file that changed stops the start with
+  `GIONG-E5043`, and a failing file with `GIONG-E5044` (the SQLite service's messages now
+  carry the same codes). The step costs about 3.6 ms more than the statements it replaces
+  on PostgreSQL (10.7 ms against 7.2 ms, median of 11, a new connection included) and
+  0.4 ms more on MySQL (3.9 ms against 3.5 ms) when nothing is pending. Without `psql` or
+  `mysql` installed, `giong db migrate` and `giong db status` now say that such a
+  project's service applies the migrations itself.
+- **giong-cli**: the worker `giong new --template worker` writes reads its jobs and writes
+  its log lines with giong-json, which giong-mcp already brings, instead of serde_json: a
+  clean debug build of the timer worker took 8.60 s instead of 9.71 s (median of 6,
+  interleaved), the PostgreSQL and Redis workers about the same (12.05 s against 12.36 s,
+  11.75 s against 11.93 s). The keys of a log line now come in the order written
+  (`{"event":..,"detail":..}`).
+- **giong-cli**: `giong mcp`'s tools take named parameters, so an agent no longer has to know
+  the order of a command's words: `explain` takes a required `code`
+  (`{"code": "GIONG-E5009"}`); `dev` an `action` (`status`, `logs`, `stop`, `wait`) and an
+  integer `lines`; `db`, `env`, `record` and `cache` an `action` from their subcommands, with
+  `name` for `db new`, `exchanges` for `record show` and `save`, and `dirs` for
+  `cache share`. This changes the tools' input schemas. What each tool may do is unchanged:
+  an action its policy refuses is refused as before. A call with arguments a tool does not
+  take is refused with the parameters it takes, and its JSON-RPC error carries
+  `data.code: "GIONG-E5000"` and the command's usage.
+- **giong-mcp**: the `web` feature no longer depends on giong-web. giong-web hands the
+  route lists of its live apps to giong-mcp through a hidden hook in giong
+  (`giong::observe::register_route_lists` and `route_lists`, internal to the workspace and
+  outside the semver promise), so giong-mcp compiles beside giong-web instead of after it.
+  A clean debug build of a new web project with `--db none` is about 0.7 s (8%) faster:
+  8.90 s to 8.14 s in the quietest of three interleaved batches, -0.74 s per round over
+  all 22 rounds (4 vCPU; `bench/results/devkit/mcp-without-web-2026-12-10/`). A SQLite
+  project waits for its bundled SQLite instead and builds no measurably faster. The
+  `routes` tool answers the same text as before, and a service without giong-web gets the
+  same empty list and note. Keep giong-web as new as giong-mcp: an older giong-web
+  registers nothing, and the tool then lists no app.
+- **giong-cli**: `giong mcp`'s tool list is about 40% smaller: each tool's description is now
+  the command's summary, what the tool may read and write and what it never does, and
+  "Run `giong <command> --help` for details", without the usage paragraph; a flag's schema
+  description leaves out its default. The raw `tools/list` line went from 26,300 to 15,617
+  bytes read-only and from 32,317 to 19,316 with `--allow-writes`, the new named parameters
+  included. The usage is not lost: a
+  call with arguments a tool does not take is refused (-32602) with the command's usage in the
+  error's `data.usage`.
+- **giong**: the epoll driver tests inline whether a descriptor is registered already
+  (every socket operation asks), and no longer drains empty lists of waiting tasks for
+  every event or calls out to look for blocking-thread results on every wait; a worker
+  with timers armed looks at the timer wheel on a turn only once its next check time has
+  passed (one comparison instead of a call that built and dropped an empty list). On
+  epoll a TCP round trip takes 9.8% fewer instructions, a UDP one 8.4%, an HTTP/1.1
+  request 6.4%, giong-redis commands 6.4% and giong-web routes 4.7%; on io_uring
+  HTTP/1.1 requests 1.0% and giong-redis commands 1.9%. Cases without timers are
+  unchanged (callgrind, `scripts/instr.py`).
+- **giong**: a spawned task keeps its result for its `JoinHandle` in 16 fewer bytes (32
+  instead of 48 for a task without output): 16 bytes less heap per idle connection
+  (`idle-http1` -1.5%, `idle-h2` -0.7%, both drivers; callgrind,
+  `scripts/instr.py`).
+- **giong**: a spawned task's waker state lives in the task's own block, as a header in its
+  first cache line, instead of in a reference-counted allocation of its own: a wake-up and
+  the poll after it touch one place fewer. Instructions per operation: `spawn` -1.2%,
+  `channel` -0.9%, `tcp-echo` -0.3 to -0.4%, the database cases -0.3 to -0.5%, the others
+  within 0.2%; with 2,000 tasks woken in a random order, 0.6 fewer L1 data misses per
+  wake-up and poll in callgrind's cache simulator (-7%), and a burst of 2,000 spawns makes
+  0.04 allocations per spawn instead of 0.49 (no pool of spare waker states, capped at 1,024,
+  any more). An idle connection holds 16 bytes and one allocation less; with 1,000 to
+  128,000 tasks woken in a random order on one worker a wake-up and poll takes 5 to 8.5%
+  less time (`bench/prefetch.sh`, cloud VM). A waker kept after its task finished no longer wakes the task that takes the
+  finished task's slot next. A waker kept that long now holds the task's block (its future
+  already dropped) instead of 64 bytes.
+- **giong**: the io_uring driver handles each completion straight from the completion
+  ring instead of copying every batch into a scratch list first (the 4 KiB list per worker
+  is gone), and a busy event loop no longer enters the kernel only to submit queued
+  receives: they go with the next submission, at most four polls later. A TCP round trip
+  takes 4.0% fewer instructions, a UDP one 3.4%, an HTTP/1.1 request 2.1%; giong-redis,
+  giong-postgres and giong-mysql queries make two `io_uring_enter` calls instead of three
+  (redis-get -2.0%, postgres-query -3.1% wall clock on a loopback benchmark).
+- **giong**: waking a task on its own worker takes no atomic read-modify-write any more:
+  the wake-up sets a flag only that worker reads, with a plain store, while wakers on other
+  threads keep the atomic swap they need. The event loop also looks at its doorbell with a
+  plain load before swapping it, the `block_on` future is polled with a borrowed waker as
+  spawned tasks are, and an `mpsc` receiver (unbounded and bounded) that finds its channel
+  empty waits without taking the channel's lock when the waker it stored is still there.
+  Atomic read-modify-writes per operation (counted with callgrind and objdump, both
+  drivers): `yield_now` 3 to 0, `spawn` and await 6 to 2, a round trip between two tasks
+  of one worker over `mpsc` channels 21 to 12, `tcp-echo` 24 to 19, an HTTP/1.1 request
+  20 to 15. Each costs about 20 to 40 cycles on x86, which instruction counts do not
+  show: those rise slightly instead (`yield` +6, +1.9%; `channel` +26, +1.9%; `spawn` +7,
+  +0.8%; the other cases +0.3% or less). A task woken from its own worker and from another thread between
+  two polls may now be polled once more than it needed.
+- **giong-cli**: the agent skill `giong ai init` writes points at `giong::sync` (locks,
+  semaphores, `watch`, `broadcast`) instead of Tokio's `sync` module, `giong::time::interval`,
+  giong-http's WebSocket, and giong-web's metrics, rate limits, JWT, multipart and OTLP
+  middleware ([#834](https://github.com/giong-run/Giong/pull/834)).
+- **giong-cli**: in text output, a finding repeated at three places or more (one misplaced
+  `use` gave sixteen `E0753` errors, about 300 lines) is shown once in full, followed by
+  `The same 15 more times:` and where the others are. The JSON document still lists every
+  finding.
+- **giong-web**: a route pattern with a segment that is `:` followed by a parameter name,
+  such as `/hello/:name`, now panics where the route is added with `GIONG-E1201`:
+  "segment `:name` is plain text here; a parameter is written `{name}` (`/hello/{name}`)".
+  Other routers (Express, axum before 0.8) write a parameter that way, and agents carry
+  the habit over, but giong-web read the segment as plain text: the route was added
+  without complaint and answered only a request for the literal path `/hello/:name`, so
+  `/hello/ana` got a `404` with no hint why. A `:` anywhere else in a segment stays plain
+  text (`/a:b`, `/:`, `/:1`, `/::name`), and the router's documentation now says exactly
+  which spelling is refused. A service that really serves a literal `:name` segment can
+  no longer route it with plain text; a parameter (`/hello/{name}`) that checks the value
+  does the same.
+- **giong-cli**: a web project on SQLite (`giong new`'s default) compiles the bundled
+  SQLite at `-O2` instead of `-O3` in release builds
+  (`[profile.release.package.libsqlite3-sys] opt-level = 2` in its `Cargo.toml`). The C
+  amalgamation was the longest step of `cargo build --release`: a clean release build of a
+  new project took 55.9 s and now takes 48.3 s (median of 3, 4 vCPU), the binary is 9%
+  smaller, and a SQLite workload of inserts, point reads, a `GROUP BY` scan and updates ran
+  as fast (1.235 s against 1.217 s of CPU, within the noise). Existing projects can add the
+  two lines themselves.
+
+### Deprecated
+
+- **giong-cli**: the `words` argument of `giong mcp`'s tools that now have named parameters.
+  It is still accepted alone and does what it did; given together with the named parameters
+  it is refused as a usage error (`GIONG-E5000`).
+
+### Fixed
+
+- **giong-cli**: `giong cache` says "just now" only for a build less than a minute old; a build
+  of 60 to 119 seconds ago read "just now" too.
+- **giong-cli**: `giong check` reports cargo's own warnings about a manifest, such as
+  `unused dependency serde_json` (`cargo::unused_dependencies`, Cargo 1.100), as
+  `GIONG-E5023` warnings at the `Cargo.toml` line. Cargo writes them as text, not JSON, and
+  `giong check` said "No problems found" while `cargo build` showed them.
+- **giong-cli**: `giong dashboard` without `--port` serves on the first free port of 7700 and
+  the nine after it, as `giong dev --ui` does, instead of failing with `GIONG-E5053` when 7700
+  is taken. `--port N` still takes that port or fails.
+- **giong-cli**: a `giong db up` whose container never starts (a pull refused by Docker Hub's
+  rate limit, a bad image) removes the volume it made for it. The next `giong db up` used to
+  refuse that volume as data "whose password is no longer known (.giong/db.json was removed)"
+  until `giong db down --volumes`. A pull refused with `429 Too Many Requests` now suggests the
+  same official image from `mirror.gcr.io/library/`.
+- **giong-cli**: `giong record list`, `show` and `save` read only `.giong/dev.log`, so the
+  requests recorded before `giong dev` moved the log to `.giong/dev.log.1` (at 16 MB) could
+  no longer be listed or saved. They now read `dev.log.1` first, then `dev.log`, numbering
+  the exchanges from the oldest kept.
+- **giong-cli**: `giong dev` restarted the service on every save, also when only a README,
+  a file under `docs/` or `tests/`, or a comment changed and the binary came out the same,
+  losing the service's state each time. It now keeps the build that serves when cargo's
+  new binary has the same bytes and nothing else changed that a service could read while
+  it runs (`.env`, a template, a static file or a migration read at start-up still
+  restart it); a note says so.
+- **giong-cli**: right after a save, `giong dev status` said `serving` while the old build
+  still answered: until the files settled (up to 2 s while a file was still being
+  written), while the build store's pass stopped, and between the end of the build and the
+  start of the new one. It now says `building` from the moment the change is seen until
+  the new build starts (`starting`) and serves.
+- **giong-cli**: `giong dev stop` stopped the project's database container from
+  `giong db up`, but the next `giong dev` did not start it again: the service failed at
+  start-up (`GIONG-E3002`, then `GIONG-E5017` with advice to fix the code). `giong dev`
+  now starts again, with `giong db up`, the containers `giong dev stop` stopped (they stay
+  listed in `.giong/processes.json`), and a service that stops because its database does
+  not answer or its `DATABASE_URL` or `REDIS_URL` is not set is told to run `giong db up`.
+- **giong-cli**: `giong dev`'s failure findings now carry `file`, `line` and `column`, as
+  `giong check`'s do: the first compiler error's for a build that failed, the panic's for a
+  service that panicked, whose title is now the panic's message instead of "the service
+  stopped with status 101". Their last lines, and `giong dev logs` for people, keep only
+  the project's own frames of a backtrace (`.giong/dev.log` and `logs --json` keep every
+  line), so the message no longer scrolls away under a hundred frames. `giong dev logs`
+  also gives the compiler's errors when the last build failed, as `giong dev status` does.
+- **giong-cli**: `.giong/dev.log` grew without bound while `giong dev` ran (60 MB after a
+  5 s `giong bench` against it), and everything that reads it slowed down with it. Past
+  16 MB its older part now moves to `.giong/dev.log.1`, replacing the one before, and
+  `giong dev logs` reads into it when the new file has fewer lines than asked for.
+- **giong-cli**: for a service with no address known to `giong dev` (the `worker`
+  template, which serves nothing), `giong dev status` said it "serves at the address the
+  service chose"; it now says that `giong dev` runs the service. The JSON is unchanged.
+- **giong-cli**: a service that failed its first start and then started, once `giong db up`
+  or an edit had put what it needed into `.env`, kept showing `0 restarts` in
+  `giong dev status`. A start after any earlier one, failed or not, now counts.
+- **giong-cli**: files that changed again after `giong dev` had waited 2 s for a save to
+  settle were built but left out of the change's list, so a change to `.env` followed by
+  one to the code in that window could restart the old binary without building.
+- **giong-cli**: `giong dev` counted a program with no address as started once it was still
+  up 300 ms after it began, so a service whose `main` panicked could be reported
+  `serving` (and `giong dev --background` returned 0) while its panic hook was still
+  printing, as seen on a slow Windows runner. A `thread 'main' panicked at` line in the
+  service's output now means it has not started: `giong dev` waits for it to exit and
+  reports the panic. A service that catches such a panic still starts: at once when it
+  accepts or binds after the panic, at `--ready-timeout` at the latest.
+- **giong-cli**: with the sockets `giong dev` hands down, the old build kept taking new
+  connections for the 200 ms in which `giong dev` watches a new build after it binds, so
+  clients got old code after the new code had already answered: 8,914 such responses over
+  20 saves with 16 clients looping on a `giong new` project, against 20 now (in 2 of the
+  20 saves; `bench/results/dev-loop`). The old build is now told to stop accepting as soon
+  as the new one binds; it still finishes what it took, the 200 ms watch for a build that
+  binds and then fails is unchanged, and no request failed in either run. Without the
+  hand-off, `giong dev` also sees the old build exit within 5 ms instead of 20 ms before it
+  starts the new one.
+- **giong-cli**: `giong doctor` no longer warns (`GIONG-E5014`) that the port in `.env` is in
+  use when the project's own `giong dev` serves there. When another process holds it, the fix
+  names that process (and its project when it is another `giong dev`), as `giong dev` does,
+  rather than suggesting `ss -ltnp`.
+- **giong-cli**: `giong doctor`'s text starts with what it checked (the Rust version, the
+  system and its I/O driver, CPUs, the open-files limit, the project and its giong release),
+  so "nothing wrong" no longer reads like "nothing looked at"; the JSON document already had
+  these. `giong doctor --help` names `--offline` in its usage line.
+- **giong-cli**: the fix of `GIONG-E5058` (the service's giong-mcp has no `routes` tool) names
+  the command's own release (`giong-mcp = { version = "1.6", features = ["web"] }`) rather
+  than 1.5, and says that a gRPC service has no giong-web routes to list.
+- **giong-cli**: `giong env check` no longer asks to add `GIONG_RECORD_*` keys to
+  `.env.example`: they hold the secrets of recorded requests for `giong record replay`, which
+  the service never reads and others should not be told to set.
+- **giong-cli**: `giong explain E0425`, a Rust compiler code that giong itself prints (`[E0425]`
+  in `giong check`), answers with `rustc --explain E0425` instead of "GIONG-E0425 has no page".
+  A giong page of the same number still wins, with a line on how to get the compiler's. The fix
+  for a code from a newer release says `giong upgrade --self` rather than
+  `cargo install giong-cli`.
+- **giong**: the `JoinHandle` of a task aborted while its future panics in `Drop` now resolves (to `JoinError::Panic`, as for a future that panics while dropped after finishing); it used to stay unfinished, and an await on it waited for good.
+- **giong-http**: with HTTP/3 early data on, a request that must not go out in 0-RTT data
+  (a POST, or any request with a body) that started before a GET on a resumed connection
+  got `425 Too Early` from a server that takes early data. It opened its stream at once and
+  waited for the handshake to write it, so its stream took a lower number than the GET's,
+  which went out in 0-RTT data, and the server counted the lower stream as opened early too
+  (RFC 9000, section 3.2). It now waits for the handshake before it opens its stream. No
+  request went out in early data that should not have.
+- **giong**: `time::interval` with a period too long for an `Instant` (such as `Duration::MAX`, for a timer that never ticks again) no longer panics on its second tick or on `reset`: the next tick saturates thirty years ahead, as `sleep` does.
+- **giong**: a `sync::Notify::notify_one` that runs while a `notify_waiters` on another thread is under way no longer spends itself on a waiter that call already notified: it goes to the next waiter or is kept as a permit, so a waiter that queued meanwhile is not left waiting.
+- **giong**: `Semaphore::acquire_many(0)` succeeds at once while other tasks wait, as documented; it used to queue behind them.
+- **giong-cli**: `giong fix` writes nothing while the code does not compile. It used to apply
+  the suggestions of a failed build, turning every `//!` into `//` after a misplaced `use`
+  (rustc's E0753) and `if v.len() == 0 {}` into `v.len(); 0;`, and only then report
+  `GIONG-E5081`. A round of fixes after which the code no longer compiles is now taken back.
+  It also counts files git does not track, and a repository without a commit (as `giong new`
+  leaves it), as changes that are not committed (`GIONG-E5080` unless `--allow-dirty`), since
+  git could not restore them.
+- **giong-cli**: the `web --db none` and `web --db redis` projects of `giong new` no longer
+  list serde_json as a dependency they never use (cargo warned `unused dependency` in
+  their builds); the `--db none` tests, which read JSON answers, have it as a
+  dev-dependency.
+- **giong-cli**: the SQLite service `giong new` writes applies every file of `migrations/`
+  when it starts, in order, each once, recording it in `giong_migrations` exactly as
+  `giong db migrate` does (version, name, SHA-256), so the two take turns and an applied
+  file that changed is refused by both. Before, it ran only `0001_init.sql`, and a migration
+  made with `giong db new` needed the `sqlite3` shell, despite "nothing to install". The
+  files are built into the binary by a small `build.rs`, so `giong image` and the
+  Dockerfile's container apply them too; a file with no statement yet waits. Without the
+  `sqlite3` shell, `giong db migrate` and `giong db status` now say that such a project's
+  service applies the migrations itself.
+- **giong-cli**: the docs of a gRPC project no longer say to try it with curl, which cannot
+  call gRPC: its README shows the `grpcurl` lines (the service has reflection on) and the
+  generated client, and the `AGENTS.md` that `giong ai init` writes tells an agent to call
+  it with `grpcurl`; for a project that serves nothing, such as a worker, it points at
+  `giong dev logs` instead.
+- **giong-cli**: the timer worker `giong new --template worker` writes logs a `start` line
+  at once instead of first at its first tick (10 s later by default), and its
+  `.env.example` lists `INTERVAL_SECS`, which `src/main.rs` documented but `.env.example`
+  left out; the queue workers' `.env.example` lists `QUEUE` (and `POLL_MS`), commented out.
+- **giong-cli**: every project `giong new` writes passes `cargo fmt --check` and
+  `cargo clippy -- -D warnings` again (the timer worker's `map_or(true, ..)`, an unused
+  import in the PostgreSQL and MySQL workers' tests), and the PostgreSQL worker's tests no
+  longer fail now and then on a fresh database, where two of them created the tables at
+  once.
+- **giong-cli**: an option a `giong mcp` tool does not have, such as `dev` with
+  `{"args": ["logs"]}`, is refused with the parameters the tool takes.
+- **giong-cli**: the README and `giong help` no longer say that `giong mcp` serves every
+  command as a tool. `test` is deliberately not one (it runs the project's own code), nor are
+  `new`, `ai`, `dashboard`, `help` and `version`; the README now says which commands are tools
+  and which only with `--allow-writes`.
+- **giong-cli**: a misspelt subcommand of `giong db`, `giong env`, `giong cache` and `giong ai`
+  gets a did-you-mean (`giong db stats`: "did you mean giong db status?"), as misspelt
+  commands and flags already did.
+- **giong-cli**: a failing test's `GIONG-E5083` finding has the `file`, `line` and `column`
+  where it panicked (`panicked at tests/service.rs:81:9`), and its fix runs the test again
+  through `giong test --quick -- <name> -- --nocapture`, which reads `.env`, instead of bare
+  `cargo test`. The second run (epoll) streams only its progress and results, so the output of
+  each failure is no longer printed twice before the summary.
+
 ## [1.6.17] - 2026-12-09
 
 A service can now stay under its container's memory limit instead of being killed, and
@@ -6228,7 +6633,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.17...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.18...HEAD
+[1.6.18]: https://github.com/giong-run/Giong/compare/v1.6.17...v1.6.18
 [1.6.17]: https://github.com/giong-run/Giong/compare/v1.6.16...v1.6.17
 [1.6.16]: https://github.com/giong-run/Giong/compare/v1.6.15...v1.6.16
 [1.6.15]: https://github.com/giong-run/Giong/compare/v1.6.14...v1.6.15

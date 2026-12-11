@@ -281,7 +281,9 @@ struct Service {
     started: Option<String>,
     /// Its main thread panicked (its output said so): the process is on its
     /// way out, so it has not started, however long it stays up while the
-    /// panic hook prints a backtrace.
+    /// panic hook prints a backtrace. Cleared when it first accepts or binds:
+    /// a panic it caught before that did not end it. A process still up at
+    /// --ready-timeout after one caught it too.
     main_panicked: Arc<AtomicBool>,
     /// The file it was started from (on Windows a copy of cargo's).
     #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux reads /proc/<pid>/exe
@@ -1508,16 +1510,27 @@ impl Dev {
             // (the backtrace can take a while on Windows) instead of calling
             // a program that is still printing it started.
             let panicked = service.main_panicked.load(Ordering::Relaxed);
-            if settle_until.is_some_and(|t| now >= t) && !panicked {
+            let settled = settle_until.is_some_and(|t| now >= t);
+            if settled && !panicked {
                 break;
             }
             if panicked && now > deadline {
+                // Still up at --ready-timeout, and it would have started
+                // without the panic: it caught it (its panic line can reach
+                // us after it accepts, on a busy Windows machine).
+                if settled {
+                    break;
+                }
                 let _ = service.child.kill();
                 let status = service.child.wait().ok();
                 return Err(self.exited_finding(&service, status));
             }
             if settle_until.is_none() {
                 if accepts(&probes) {
+                    // A main-thread panic it printed before this was caught
+                    // (it would have ended the process, not let it accept);
+                    // one printed from here on still counts.
+                    service.main_panicked.store(false, Ordering::Relaxed);
                     // A build that binds and then fails in its start-up
                     // must not count as started either.
                     settle_until = Some(floor.max(Instant::now() + SETTLE_AFTER_READY));
@@ -1610,6 +1623,9 @@ impl Dev {
                 binds += buf[..n].iter().filter(|b| **b == b'\n').count();
             }
             if binds > 0 && settle_until.is_none() {
+                // As in `start`: a main-thread panic before the first bind
+                // was caught, one after it still counts.
+                service.main_panicked.store(false, Ordering::Relaxed);
                 settle_until = Some(Instant::now() + SETTLE_AFTER_READY);
                 if let Some(old) = self.current.as_mut() {
                     Self::stop_accepting(old);
@@ -1621,12 +1637,15 @@ impl Dev {
                 }
                 return Err(self.exited_finding(service, Some(status)));
             }
-            if settle_until.is_some_and(|t| Instant::now() >= t)
-                && !service.main_panicked.load(Ordering::Relaxed)
-            {
+            let settled = settle_until.is_some_and(|t| Instant::now() >= t);
+            if settled && !service.main_panicked.load(Ordering::Relaxed) {
                 return Ok(binds);
             }
             if Instant::now() > deadline {
+                // Bound, and still up after a main-thread panic: it caught it.
+                if settled {
+                    return Ok(binds);
+                }
                 let _ = service.child.kill();
                 let _ = service.child.wait();
                 return Err(self.not_ready(service, &self.listen));

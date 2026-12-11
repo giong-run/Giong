@@ -301,6 +301,48 @@ fn a_resumed_client_sends_safe_requests_in_early_data_and_waits_with_the_others(
 }
 
 #[test]
+fn a_post_started_before_an_early_get_is_not_taken_for_early_data() {
+    run(|| async {
+        let (server_tls, client_tls) = tls();
+        let url = early_server(server_tls);
+        let quic = ClientConfig::new(client_tls).unwrap().early_data(true);
+        let client = || {
+            Client::builder()
+                .http3_prior_knowledge(quic.clone())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .build()
+        };
+        let early = |client: &Client, post: bool| {
+            let url = format!("{url}/early");
+            let req = if post {
+                client.post(&url).body("x")
+            } else {
+                client.get(&url)
+            };
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status(), res.text().unwrap().to_owned())
+            }
+        };
+        let first = client();
+        assert_eq!(early(&first, false).await, (200, "false".into()));
+        drop(first);
+
+        // The POST starts first, so a stream it opened at once would take
+        // a lower number than the GET's, which goes out in 0-RTT data; the
+        // server would count the POST's stream as opened early too and
+        // answer it 425 Too Early. It waits for the handshake before it
+        // opens its stream instead.
+        let second = client();
+        let post = giong::spawn(early(&second, true));
+        let get = giong::spawn(early(&second, false));
+        assert_eq!(post.await.unwrap(), (200, "false".into()));
+        assert_eq!(get.await.unwrap(), (200, "true".into()));
+    });
+}
+
+#[test]
 fn a_burst_of_requests_shares_one_connection() {
     run(|| async {
         let (url, client) = served();

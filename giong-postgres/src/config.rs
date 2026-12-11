@@ -4,14 +4,19 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "tls")]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::secret::Wiped;
+#[cfg(feature = "tls")]
 use giong_tls::TlsConnector;
 
 use crate::auth::KeyCache;
-use crate::error::{Error, ErrorKind};
+use crate::error::Error;
+#[cfg(feature = "tls")]
+use crate::error::ErrorKind;
 
 /// A way for the server to check who connects, for
 /// [`Config::require_auth`].
@@ -46,6 +51,9 @@ impl AuthMethod {
 ///
 /// Non-exhaustive, so that other ways to check a server (pinning a
 /// certificate, say) can be added without breaking a `match`.
+///
+/// `Verify` needs the `tls` feature (on by default); without
+/// it, `Disable` is the only variant.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Tls {
@@ -55,6 +63,7 @@ pub enum Tls {
     /// TLS, checking the server's certificate with this connector: against
     /// its trusted authorities, and against the host name the client connects
     /// to. The connection fails if the server does not support TLS.
+    #[cfg(feature = "tls")]
     Verify(TlsConnector),
 }
 
@@ -62,6 +71,7 @@ impl fmt::Debug for Tls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Tls::Disable => f.write_str("Disable"),
+            #[cfg(feature = "tls")]
             Tls::Verify(_) => f.write_str("Verify(..)"),
         }
     }
@@ -159,6 +169,7 @@ impl std::ops::Deref for Password {
 /// use std::time::Duration;
 /// use giong_postgres::Config;
 ///
+/// # #[cfg(feature = "tls")] // sslmode=verify-full needs it
 /// let config = Config::from_url("postgres://app:secret@db.internal:5432/shop?sslmode=verify-full")?;
 ///
 /// let same_place = Config::new()
@@ -178,6 +189,13 @@ impl std::ops::Deref for Password {
 /// server's certificate against the certificate authorities installed on the
 /// machine; connections over a Unix socket or to a loopback address do not
 /// use TLS.
+///
+/// Without the `tls` feature (on by default), no connection uses TLS: one
+/// that would (a remote host without `sslmode=disable` or
+/// [`Tls::Disable`], or `sslmode=require`, `verify-ca`, `verify-full` or
+/// `sslrootcert` in a URL) fails with [`ErrorKind::Config`](crate::ErrorKind::Config)
+/// (`GIONG-E3001`), which names the feature. `sslmode=prefer` and `allow`
+/// are refused with or without it.
 #[derive(Clone)]
 pub struct Config {
     pub(crate) host: Host,
@@ -195,6 +213,7 @@ pub struct Config {
     pub(crate) application_name: Option<String>,
     pub(crate) params: Vec<(String, String)>,
     tls: Option<Tls>,
+    #[cfg(feature = "tls")]
     system_roots: Arc<OnceLock<Result<TlsConnector, String>>>,
     /// The authentication methods the server may use; any when `None`.
     pub(crate) require_auth: Option<Vec<AuthMethod>>,
@@ -265,6 +284,7 @@ impl Config {
             application_name: None,
             params: Vec::new(),
             tls: None,
+            #[cfg(feature = "tls")]
             system_roots: Arc::new(OnceLock::new()),
             require_auth: None,
             scram_keys: Arc::default(),
@@ -673,6 +693,7 @@ impl Config {
     }
 
     /// The connector to use, or `None` for no TLS.
+    #[cfg(feature = "tls")]
     pub(crate) fn tls_connector(&self) -> Result<Option<TlsConnector>, Error> {
         match (&self.tls, &self.host) {
             (_, Host::Unix(_)) | (Some(Tls::Disable), _) => Ok(None),
@@ -695,6 +716,22 @@ impl Config {
                     )),
                 }
             }
+        }
+    }
+
+    /// Without the `tls` feature: `Ok` when this connection goes without
+    /// TLS, the error naming the feature when it would need it.
+    #[cfg(not(feature = "tls"))]
+    pub(crate) fn check_plain(&self) -> Result<(), Error> {
+        match (&self.tls, &self.host) {
+            (_, Host::Unix(_)) | (Some(Tls::Disable), _) => Ok(()),
+            (None, _) if self.is_local() => Ok(()),
+            (None, Host::Tcp(host)) => Err(Error::config(format!(
+                "a connection to {host} uses TLS (the default for a host that is not this \
+                 machine), but giong-postgres was built without its `tls` feature; turn the \
+                 feature on (it is on by default: remove default-features = false), or add \
+                 sslmode=disable (Config::tls(Tls::Disable)) if the network is trusted"
+            ))),
         }
     }
 }
@@ -929,6 +966,19 @@ fn parse(url: &str) -> Result<Config, Error> {
         config = config.fallback_host(&host, port.unwrap_or(5432));
     }
 
+    #[cfg(not(feature = "tls"))]
+    let verify = || -> Result<Tls, Error> {
+        let what = match (&sslmode, &sslrootcert) {
+            (Some(mode), _) => format!("sslmode={mode}"),
+            (None, _) => "sslrootcert".to_owned(),
+        };
+        Err(Error::config(format!(
+            "{what} asks for TLS, but giong-postgres was built without its `tls` feature; \
+             turn the feature on (it is on by default: remove default-features = false), or \
+             use sslmode=disable if the network is trusted"
+        )))
+    };
+    #[cfg(feature = "tls")]
     let verify = || -> Result<Tls, Error> {
         match sslrootcert.as_deref() {
             None | Some("system") => Ok(Tls::Verify(TlsConnector::with_system_roots().map_err(
@@ -1040,6 +1090,14 @@ fn parse_port(port: &str) -> Result<u16, Error> {
 mod tests {
     use super::*;
 
+    /// Whether a connection with `c` goes without TLS.
+    fn plain(c: &Config) -> bool {
+        #[cfg(feature = "tls")]
+        return c.tls_connector().unwrap().is_none();
+        #[cfg(not(feature = "tls"))]
+        return c.check_plain().is_ok();
+    }
+
     #[test]
     fn several_hosts_are_tried_in_order() {
         let hosts =
@@ -1090,7 +1148,7 @@ mod tests {
         assert_eq!(c.password.as_deref(), Some("secret"));
         assert_eq!((&bare.host, bare.port), (&c.host, c.port));
         assert_eq!(bare.user, c.user);
-        assert!(bare.tls_connector().unwrap().is_none());
+        assert!(plain(&bare));
     }
 
     #[test]
@@ -1106,7 +1164,7 @@ mod tests {
         assert_eq!(c.dbname.as_deref(), Some("shop db"));
         assert_eq!(c.application_name.as_deref(), Some("api"));
         assert_eq!(c.connect_timeout, Duration::from_secs(3));
-        assert!(c.tls_connector().unwrap().is_none());
+        assert!(plain(&c));
         assert!(!format!("{c:?}").contains("p:ss@w"));
     }
 
@@ -1137,6 +1195,7 @@ mod tests {
         assert_eq!(c.host, Host::Unix("/tmp".into()));
     }
 
+    #[cfg(feature = "tls")]
     #[test]
     fn tls_is_on_for_remote_hosts_unless_disabled() {
         assert!(Config::new()
@@ -1186,8 +1245,46 @@ mod tests {
         // A sign is not a hex digit (u8::from_str_radix takes "+5").
         assert!(err("postgres://u:%+5@h/db").contains("%25"));
         assert!(err("postgres://u@h/db?connect_timeout=0").contains("above zero"));
+        #[cfg(feature = "tls")]
         assert!(err("postgres://u@h/db?sslrootcert=/nonexistent/ca.pem").contains("cannot read"));
         assert!(err("postgres://u@h/db?flag").contains("no value"));
+    }
+
+    /// Without the `tls` feature, what would need TLS fails with
+    /// GIONG-E3001 naming the feature; the rest goes in plain text.
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn without_the_tls_feature_what_needs_tls_names_the_feature() {
+        use crate::ErrorKind;
+        use giong::error::Code;
+        let needs = |e: Error| {
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert_eq!(e.giong_code(), Code::PostgresConfig);
+            let text = e.to_string();
+            assert!(text.contains("`tls` feature"), "{text}");
+            text
+        };
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let url = format!("postgres://u@db.internal/db?sslmode={mode}");
+            let text = needs(Config::from_url(&url).unwrap_err());
+            assert!(text.contains(&format!("sslmode={mode}")), "{text}");
+        }
+        needs(Config::from_url("postgres://u@db.internal/db?sslrootcert=/ca.pem").unwrap_err());
+        // Refused for the same reason as with the feature.
+        let prefer = Config::from_url("postgres://u@db.internal/db?sslmode=prefer").unwrap_err();
+        assert!(prefer.to_string().contains("silently"));
+
+        // A remote host uses TLS unless told not to: refused when connecting.
+        let remote = Config::from_url("postgres://u@db.internal/db").unwrap();
+        let text = needs(remote.check_plain().unwrap_err());
+        assert!(text.contains("db.internal"), "{text}");
+        assert!(plain(&Config::new().host("10.1.2.3").tls(Tls::Disable)));
+        assert!(plain(
+            &Config::from_url("postgres://u@db.internal/db?sslmode=disable").unwrap()
+        ));
+        assert!(plain(&Config::new().host("127.0.0.1")));
+        assert!(plain(&Config::new().host("localhost")));
+        assert!(plain(&Config::new().host("/tmp")));
     }
 
     #[test]

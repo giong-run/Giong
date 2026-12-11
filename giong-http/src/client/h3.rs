@@ -95,6 +95,10 @@ struct Shared {
     quic: Rc<giong_quic::Connection>,
     state: Rc<State>,
     max_head_size: usize,
+    /// The connection began in 0-RTT data and its handshake may not be
+    /// over yet: a request that must not go out early waits for it before
+    /// it opens its stream (see `open`).
+    early: Cell<bool>,
 }
 
 impl Drop for Shared {
@@ -155,6 +159,7 @@ impl Connection {
                 quic,
                 state,
                 max_head_size,
+                early: Cell::new(early),
             }),
         })
     }
@@ -265,6 +270,22 @@ impl Connection {
         if let Some(why) = state.closed.borrow().as_ref() {
             return Err(StreamError::Refused(why.clone()));
         }
+        // Early data can be replayed (RFC 8470), so only a request that is
+        // harmless to repeat goes out in it; others wait for the handshake.
+        let bodiless = req.body.is_none() && !streamed;
+        let safe = bodiless && matches!(req.method, "GET" | "HEAD" | "OPTIONS");
+        if !safe && shared.early.get() {
+            // Before the stream is opened, not after: a stream opened now
+            // takes a lower number than one a safe request opens next and
+            // sends in 0-RTT data, and the server, seeing the higher one
+            // in early data, counts every lower stream as opened early too
+            // (RFC 9000, section 3.2) and would answer this one 425.
+            if let Err(e) = shared.quic.handshake().await {
+                state.lost(&e);
+                return Err(StreamError::Refused(e.to_string()));
+            }
+            shared.early.set(false);
+        }
         let (send, recv) = match shared.quic.open_bi().await {
             Ok(pair) => pair,
             Err(e) => {
@@ -282,11 +303,8 @@ impl Connection {
                 "the server is going away (GOAWAY)".into(),
             ));
         }
-        // Early data can be replayed (RFC 8470), so only a request that is
-        // harmless to repeat goes out in it; others wait for the handshake.
         let mut early = send.is_early();
-        let bodiless = req.body.is_none() && !streamed;
-        if early && !(bodiless && matches!(req.method, "GET" | "HEAD" | "OPTIONS")) {
+        if early && !safe {
             if let Err(e) = shared.quic.handshake().await {
                 state.lost(&e);
                 return Err(StreamError::Refused(e.to_string()));

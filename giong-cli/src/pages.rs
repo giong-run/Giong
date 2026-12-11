@@ -2916,6 +2916,7 @@ The configuration or the connection URL is not valid. The message names the sett
 
 - The URL form is `postgres://user:password@host:port/database?sslmode=...`; percent-encode special characters in the password.
 - `sslmode=prefer` and `allow` are refused on purpose (they silently fall back to clear text): use `disable`, `require`, `verify-ca` or `verify-full`.
+- giong-postgres built without its `tls` feature (`default-features = false`) cannot use TLS: `sslmode=require`, `verify-ca`, `verify-full` and `sslrootcert` are refused when the URL is read, and a TCP connection to anything but a loopback address is refused when it opens, unless it says `sslmode=disable` (`Config::tls(Tls::Disable)`). Turn the feature on (remove `default-features = false`), or turn TLS off if the network is trusted.
 
 [All error codes](README.md)
 "#),
@@ -3330,6 +3331,7 @@ The configuration or the connection URL is not valid. The message names the sett
 - The parameters understood are `db`, `client-name`, `connect-timeout`, `response-timeout`, `cacert` (for `rediss://` only), `tls=disable` and `sentinel-password` (for `redis+sentinel://` only); any other parameter is refused rather than ignored.
 - A `redis+sentinel://` URL (feature `sentinel`) lists the sentinels and names the master in its path: `redis+sentinel://:password@s1:26379,s2:26379,s3/mymaster/0`; the port is 26379 unless given. Without the feature, such a URL is refused with this code.
 - A password is not sent in clear text to another machine: with a password, a `redis://` connection to anything but a loopback address or a Unix socket is refused when it opens. Use `rediss://` (TLS); on a network you trust, add `?tls=disable` to the URL, or `Config::tls(Tls::Disable)` in code.
+- giong-redis built without its `tls` feature (`default-features = false`) refuses a `rediss://` or `rediss+sentinel://` URL: turn the feature on (remove `default-features = false`), or write `redis://` on a network you trust.
 - A user name needs a password: Redis logs in an ACL user with both.
 - A client name cannot contain spaces (Redis refuses it).
 - `Config::sentinels` needs at least one sentinel, each `host:port`, `host` or `[ipv6]:port`, and the name of the master they monitor; a sentinel's password is sent in clear text to another machine only with `Tls::Disable`, as the server's.

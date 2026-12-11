@@ -956,6 +956,34 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     );
 }
 
+/// A service whose main thread panics and catches it (`catch_unwind`)
+/// before it binds is still running: once it accepts at its address it has
+/// started, though its output said its main thread panicked. Where the
+/// panic line is read only after the first accept (seen on Windows), it
+/// starts at --ready-timeout.
+#[test]
+fn a_main_panic_caught_before_the_bind_still_starts() {
+    if !has_command("dev") || !toolchain("a_main_panic_caught_before_the_bind_still_starts") {
+        return;
+    }
+    let dir = project("devctl-caught-panic");
+    let _stop = StopOnDrop(&dir);
+    dir.write(
+        "src/main.rs",
+        &SERVICE.replace(
+            "fn main() {",
+            "fn main() {\n    let _ = std::panic::catch_unwind(|| panic!(\"caught before the bind\"));",
+        ),
+    );
+    let port = free_port();
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
+    let out = dev(&dir, &["--background", "--ready-timeout", "20"], port).run();
+    assert_eq!(out.code(), 0, "{}", out.dump());
+    assert!(answers(port));
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+}
+
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
 /// behind. Its pid can belong to any other process of this user later; giong
 /// must not report it as giong dev, refuse to start because of it, or signal

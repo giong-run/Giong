@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
-use giong_postgres::{AuthMethod, Client, Config, ErrorKind, Tls, TlsConnector};
+#[cfg(feature = "tls")]
+use giong_postgres::TlsConnector;
+use giong_postgres::{AuthMethod, Client, Config, ErrorKind, Tls};
 
 use crate::run;
 use crate::server::{CLEAR_USER, MD5_USER, SCRAM_USER, TLS_USER};
@@ -87,6 +89,7 @@ fn md5_and_clear_text_passwords() {
     });
 }
 
+#[cfg(feature = "tls")]
 #[test]
 fn tls_is_verified_against_the_given_authority() {
     run(|s| async move {
@@ -207,6 +210,7 @@ fn a_server_that_never_answers_hits_the_connect_timeout() {
 }
 
 /// A fake server that answers the TLS request with `answer`.
+#[cfg(feature = "tls")]
 async fn tls_answer(answer: &'static [u8]) -> giong_postgres::Error {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -234,6 +238,7 @@ async fn tls_answer(answer: &'static [u8]) -> giong_postgres::Error {
     Client::connect(&config).await.unwrap_err()
 }
 
+#[cfg(feature = "tls")]
 #[test]
 fn a_server_without_tls_or_with_extra_bytes_is_refused() {
     run(|_| async move {
@@ -243,6 +248,34 @@ fn a_server_without_tls_or_with_extra_bytes_is_refused() {
         // Bytes after the 'S' would be taken as coming through TLS.
         let e = tls_answer(b"SX").await;
         assert_eq!(e.kind(), ErrorKind::Protocol, "{e}");
+    });
+}
+
+/// Without the `tls` feature, a connection that would use TLS is refused
+/// before anything is sent, with GIONG-E3001 naming the feature; one told
+/// not to use TLS goes through.
+#[cfg(not(feature = "tls"))]
+#[test]
+fn without_the_tls_feature_a_remote_host_needs_sslmode_disable() {
+    run(|s| async move {
+        // TEST-NET-1: nothing answers there, and nothing is tried.
+        let started = Instant::now();
+        let e = Client::connect(&Config::new().host("192.0.2.1").user("u"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+        assert!(e.to_string().contains("`tls` feature"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let e = Client::connect(&s.tcp(SCRAM_USER).host("192.0.2.1").port(5432))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+
+        // Loopback goes in plain text, as with the feature.
+        let client = Client::connect(&s.tcp(SCRAM_USER).tls(Tls::Disable))
+            .await
+            .unwrap();
+        assert_eq!(one(&client).await, 1);
     });
 }
 
