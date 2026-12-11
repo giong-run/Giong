@@ -1,0 +1,357 @@
+//! `giong dev --warm`: once a build serves and nothing changed for a moment,
+//! the runner builds what `giong check` and `giong test` start with, so that
+//! they find it done; a save stops that build at once, every process of it,
+//! so the dev build of the save never waits behind it.
+//!
+//! The service is a std-only binary with a library and a test, so a build
+//! takes about a second. Unix only: the second test stands a shell script
+//! in for cargo.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use giong_json::Value;
+
+use crate::harness::*;
+
+const LIB: &str = "pub fn greeting() -> &'static str {\n    \"warm-ok\"\n}\n";
+
+const SERVICE: &str = r#"use std::io::{Read, Write};
+fn main() {
+    let port = std::env::var("E2E_PORT").expect("E2E_PORT");
+    let l = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf);
+        let body = devwarm::greeting();
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    }
+}
+"#;
+
+const TEST: &str =
+    "#[test]\nfn greets() {\n    assert!(devwarm::greeting().starts_with(\"warm\"));\n}\n";
+
+fn project(tag: &str) -> TempDir {
+    let dir = TempDir::new(tag);
+    new_package(&dir, "devwarm", "");
+    dir.write("src/lib.rs", LIB);
+    dir.write("src/main.rs", SERVICE);
+    dir.write("tests/greets.rs", TEST);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    dir
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// `giong <command> <words>` in the project, isolated from this machine's
+/// runners and from the outer build's target directory.
+fn in_project(dir: &TempDir, command: &str, words: &[&str], port: u16) -> Run {
+    let mut run = giong([command]);
+    for w in words {
+        run = run.arg(w);
+    }
+    run.arg("--json")
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env("E2E_PORT", port.to_string())
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+}
+
+fn status(dir: &TempDir, port: u16) -> Value {
+    in_project(dir, "dev", &["status"], port)
+        .run()
+        .report("dev")
+}
+
+fn answers(port: u16, body: &str) -> bool {
+    let Ok(mut s) =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500))
+    else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out.ends_with(body)
+}
+
+fn wait_for(what: &str, dir: &TempDir, timeout: Duration, mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(
+            start.elapsed() < timeout,
+            "timed out waiting for {what}; the runner's log:\n{}",
+            std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stops the runner, even when a test fails half-way.
+struct StopOnDrop<'a>(&'a TempDir);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = in_project(self.0, "dev", &["stop"], 0)
+            .timeout(Duration::from_secs(90))
+            .run();
+    }
+}
+
+/// Whether `pid` runs: a zombie (killed, not yet reaped) does not.
+fn alive(pid: u32) -> bool {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let state = stat
+            .rfind(')')
+            .and_then(|i| stat[i + 1..].split_whitespace().next());
+        if state == Some("Z") {
+            return false;
+        }
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Runs `cargo <args>` in the project as `giong check` and `giong test`
+/// would (the same environment) and gives the artifacts it had to build:
+/// none when warm builds did the work.
+fn rebuilt(dir: &TempDir, args: &[&str]) -> Vec<String> {
+    // The cargo on PATH, without the test run's own build settings (under
+    // TSan its RUSTFLAGS, which no project's dependencies are built with),
+    // as giong runs it.
+    let mut cmd = Command::new("cargo");
+    for k in NOT_IN_A_SHELL {
+        cmd.env_remove(k);
+    }
+    let out = cmd
+        .args(args)
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .expect("cargo runs");
+    assert!(out.status.success(), "cargo {args:?} failed");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let artifacts: Vec<Value> = text
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["reason"] == "compiler-artifact")
+        .collect();
+    assert!(
+        !artifacts.is_empty(),
+        "cargo {args:?} built nothing:\n{text}"
+    );
+    artifacts
+        .iter()
+        .filter(|v| v["fresh"] != true)
+        .map(|v| v["target"]["name"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+fn clippy_installed() -> bool {
+    Command::new("cargo")
+        .args(["clippy", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// After an edit, once the warm builds are done, the commands `giong check`
+/// and `giong test` run first have nothing left to compile, and both
+/// commands succeed.
+#[test]
+fn after_a_warm_cycle_check_and_test_find_their_builds_done() {
+    if !has_command("dev") || !toolchain("after_a_warm_cycle_check_and_test_find_their_builds_done")
+    {
+        return;
+    }
+    let dir = project("devwarm-reuse");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    in_project(&dir, "dev", &["--background", "--warm"], port)
+        .run()
+        .expect_code(0);
+    let v = status(&dir, port);
+    assert!(v["data"]["warm"].is_object(), "{v:#}");
+
+    dir.write("src/lib.rs", &LIB.replace("warm-ok", "warm-ok-2"));
+    in_project(&dir, "dev", &["wait"], port)
+        .run()
+        .expect_code(0);
+    assert!(answers(port, "warm-ok-2"));
+    wait_for("the warm builds", &dir, Duration::from_secs(240), || {
+        let v = status(&dir, port);
+        assert_ne!(v["data"]["warm"]["state"], "failed", "{v:#}");
+        v["data"]["warm"]["state"] == "done"
+    });
+
+    let check = if clippy_installed() {
+        "clippy"
+    } else {
+        "check"
+    };
+    let left = rebuilt(
+        &dir,
+        &[
+            check,
+            "--message-format=json-diagnostic-rendered-ansi",
+            "--workspace",
+            "--all-targets",
+        ],
+    );
+    assert!(left.is_empty(), "giong check would still build {left:?}");
+    let left = rebuilt(
+        &dir,
+        &[
+            "test",
+            "--no-fail-fast",
+            "--no-run",
+            "--message-format=json",
+        ],
+    );
+    assert!(left.is_empty(), "giong test would still build {left:?}");
+
+    let out = in_project(&dir, "check", &[], port).run();
+    out.expect_code(0);
+    let out = in_project(&dir, "test", &["--quick"], port).run();
+    out.expect_code(0);
+    assert_eq!(out.report("test")["data"]["runs"][0]["passed"], 1);
+}
+
+/// A save while a warm build runs stops it at once, the processes it
+/// started too, before the save's own build; the next state that serves is
+/// warmed again. A request to make way (what `giong check` and `giong test`
+/// send) stops it too, and `giong dev stop` stops what runs. The stand-in for
+/// cargo builds for the runner and sleeps for the warm builds.
+#[test]
+fn an_edit_stops_the_running_warm_build_and_all_it_started() {
+    if !has_command("dev") || !toolchain("an_edit_stops_the_running_warm_build_and_all_it_started")
+    {
+        return;
+    }
+    let dir = project("devwarm-cancel");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let tools = TempDir::new("devwarm-cancel-bin");
+    let fake = fake_tool(
+        tools.path(),
+        "cargo",
+        r#"case "$1" in
+  clippy|check|test)
+    if [ "$2" = "--version" ]; then exec "$REAL_CARGO" "$@"; fi
+    echo $$ > "$WARM_DIR/warm.pid.tmp" && mv "$WARM_DIR/warm.pid.tmp" "$WARM_DIR/warm.pid"
+    sleep 600 &
+    echo $! > "$WARM_DIR/sleep.pid.tmp" && mv "$WARM_DIR/sleep.pid.tmp" "$WARM_DIR/sleep.pid"
+    wait
+    exit 1
+    ;;
+esac
+exec "$REAL_CARGO" "$@""#,
+        "",
+    );
+    // Outside the project: a file written there would be a change.
+    let w = TempDir::new("devwarm-cancel-pids");
+    let run = |words: &[&str]| {
+        in_project(&dir, "dev", words, port)
+            .env("CARGO", &fake)
+            .env("REAL_CARGO", &real)
+            .env("WARM_DIR", w.path())
+    };
+    run(&["--background", "--warm"]).run().expect_code(0);
+    let pids = || -> Option<(u32, u32)> {
+        let read = |name: &str| {
+            std::fs::read_to_string(w.join(name))
+                .ok()?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        };
+        Some((read("warm.pid")?, read("sleep.pid")?))
+    };
+    let mut first = None;
+    wait_for("a warm build", &dir, Duration::from_secs(240), || {
+        first = pids();
+        first.is_some()
+    });
+    let (cargo, sleep) = first.unwrap();
+    assert!(alive(cargo) && alive(sleep));
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["warm"]["state"], "running", "{v:#}");
+    assert_eq!(v["data"]["warm"]["step"], "check", "{v:#}");
+
+    let _ = std::fs::remove_file(w.join("warm.pid"));
+    let _ = std::fs::remove_file(w.join("sleep.pid"));
+    dir.write("src/lib.rs", &LIB.replace("warm-ok", "warm-ok-2"));
+    // `dev wait` returns once the save's build serves: the warm build was
+    // stopped before that build began.
+    let out = run(&["wait"]).run();
+    out.expect_code(0);
+    assert!(answers(port, "warm-ok-2"));
+    assert!(!alive(cargo), "the warm cargo {cargo} still runs");
+    assert!(
+        !alive(sleep),
+        "what the warm cargo started ({sleep}) still runs"
+    );
+
+    // The new state is warmed in its turn.
+    let mut second = None;
+    wait_for("the next warm build", &dir, Duration::from_secs(60), || {
+        second = pids();
+        second.is_some()
+    });
+    let (cargo, sleep) = second.unwrap();
+    assert!(alive(cargo) && alive(sleep));
+
+    // `giong check` and `giong test` ask it to make way before they start
+    // cargo (with this stand-in for cargo they would wait on it, so the
+    // request is made as they make it): it stops, then starts again once
+    // the runner has been idle.
+    let _ = std::fs::remove_file(w.join("warm.pid"));
+    let _ = std::fs::remove_file(w.join("sleep.pid"));
+    dir.write(".giong/warm-yield", "");
+    wait_for(
+        "the warm build to make way",
+        &dir,
+        Duration::from_secs(30),
+        || !alive(cargo) && !alive(sleep),
+    );
+    let mut third = None;
+    wait_for(
+        "the warm build to start again",
+        &dir,
+        Duration::from_secs(60),
+        || {
+            third = pids();
+            third.is_some()
+        },
+    );
+    let (cargo, sleep) = third.unwrap();
+    assert!(alive(cargo) && alive(sleep));
+
+    // giong dev stop stops it too.
+    run(&["stop"]).run().expect_code(0);
+    wait_for(
+        "the warm build to stop",
+        &dir,
+        Duration::from_secs(30),
+        || !alive(cargo) && !alive(sleep),
+    );
+}

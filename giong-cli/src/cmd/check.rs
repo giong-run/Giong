@@ -40,6 +40,9 @@ pub const COMMAND: Command = Command {
 fn run(args: &Args) -> Result<Report, Failure> {
     let project = Project::here()?;
     let clippy = !args.has("no-clippy") && clippy_installed(&project.root);
+    // `giong dev --warm` runs the same command ahead (src/cmd/warm.rs); a
+    // warm build that runs now makes way rather than hold cargo's lock.
+    super::warm::make_way(&project.root);
     let mut r = Report::new("check");
     let (cargo_findings, took) = cargo_findings(
         &project,
@@ -99,9 +102,7 @@ fn cargo_findings(
     subcommand: &str,
     cargo_args: &[String],
 ) -> Result<(Vec<Finding>, std::time::Duration), Failure> {
-    let mut args = vec!["--workspace".to_string(), "--all-targets".to_string()];
-    args.extend(cargo_args.iter().cloned());
-    let outcome = build::run(&project.root, subcommand, &args)?;
+    let outcome = build::run(&project.root, subcommand, &cargo_args_with(cargo_args))?;
     // The same warning comes once per target that compiles the file (lib and
     // test builds): keep one.
     let mut seen = std::collections::HashSet::new();
@@ -115,6 +116,15 @@ fn cargo_findings(
         })
         .collect();
     Ok((findings, outcome.took))
+}
+
+/// What `giong check` gives cargo after the subcommand and
+/// [`build::MESSAGE_FORMAT`]: every target of the workspace, then the
+/// arguments after `--`.
+pub(crate) fn cargo_args_with(extra: &[String]) -> Vec<String> {
+    let mut args = vec!["--workspace".to_string(), "--all-targets".to_string()];
+    args.extend(extra.iter().cloned());
+    args
 }
 
 /// Clippy's lints that one of giong's checks reports at the same line, with
@@ -170,7 +180,7 @@ pub fn source_findings(project: &Project) -> Vec<Finding> {
     out
 }
 
-fn clippy_installed(dir: &Path) -> bool {
+pub(crate) fn clippy_installed(dir: &Path) -> bool {
     host::output_in(dir, "cargo", &["clippy", "--version"]).is_some()
 }
 
