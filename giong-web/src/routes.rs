@@ -73,6 +73,9 @@ impl RouteList {
             routes: routes.into_boxed_slice(),
         });
         let alive = Rc::new(Alive);
+        // giong-mcp's `routes` tool reads the lists through giong, so that
+        // it need not depend on this crate. Registering again is a load.
+        giong::observe::register_route_lists(live_json);
         // Fails only while the thread is being torn down: the list is then
         // not reported, which is all that can go wrong.
         let _ = LIVE.try_with(|live| {
@@ -134,6 +137,12 @@ impl RouteList {
         out.push_str("]}");
         out
     }
+}
+
+/// [`RouteList::live`] as JSON, one object per app: what giong-mcp's
+/// `routes` tool gets through `giong::observe::route_lists`.
+fn live_json() -> Vec<String> {
+    RouteList::live().iter().map(|l| l.to_json()).collect()
 }
 
 impl RouteEntry {

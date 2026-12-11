@@ -718,8 +718,6 @@ pub(crate) struct Worker {
     /// The injector's last buffer, drained and kept for the next swap: other
     /// threads push into it without allocating, and the worker frees nothing.
     injected: Cell<Vec<Inject>>,
-    /// Waker states of finished tasks, reused by the next spawns.
-    pub(crate) spare_wakers: RefCell<Vec<Arc<crate::executor::TaskWaker>>>,
     /// Datagrams sent in this turn of the loop, for one `sendmmsg` at its end.
     pub(crate) sends: RefCell<crate::net::SendQueue>,
     /// Work for the end of each turn's batch of tasks, read on every turn
@@ -1058,7 +1056,6 @@ impl Worker {
             late: RefCell::new(VecDeque::new()),
             late_running: Cell::new(false),
             injected: Cell::new(Vec::new()),
-            spare_wakers: RefCell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
             turn_end: Cell::new(0),
             timers: RefCell::new(timers),
@@ -1162,14 +1159,15 @@ impl Worker {
         // teardown runs and its in-flight I/O is cancelled through the driver.
         let mut fut = pin!(fut);
         let main = TaskWaker::main(self.shared.clone());
-        let waker = Waker::from(main.clone());
+        // Lent to each poll without a count of its own; `main` outlives it.
+        let waker = main.lend();
         let mut output = None;
         self.queue.borrow_mut().push_back(MAIN_TASK);
 
         self.drive(
             &mut || {
                 if output.is_none() {
-                    main.clear_queued();
+                    main.start_poll();
                     let mut cx = Context::from_waker(&waker);
                     if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
                         output = Some(value);
@@ -1185,7 +1183,7 @@ impl Worker {
 
     /// Graceful shutdown: after the main future is done, keeps running the
     /// remaining tasks until none are left or the grace period is over.
-    fn drain(&self, main: &TaskWaker, waker: &Waker) {
+    fn drain(&self, main: &Arc<TaskWaker>, waker: &Waker) {
         if self.shutdown_grace.is_zero() || self.tasks.borrow().len() == 0 {
             return;
         }
@@ -1201,7 +1199,7 @@ impl Worker {
         self.drive(
             &mut || {
                 if !expired {
-                    main.clear_queued();
+                    main.start_poll();
                     let mut cx = Context::from_waker(waker);
                     expired = deadline.as_mut().poll(&mut cx).is_ready();
                 }
@@ -3404,13 +3402,6 @@ fn raise_open_files_limit() {}
 /// workspace, not part of the API.
 #[doc(hidden)]
 pub fn release_free_memory() -> bool {
-    let spare = try_with_worker(|w| {
-        w.spare_wakers
-            .try_borrow_mut()
-            .map(|mut s| std::mem::take(&mut *s))
-            .unwrap_or_default()
-    });
-    drop(spare);
     crate::taskbox::release();
     trim_heap()
 }

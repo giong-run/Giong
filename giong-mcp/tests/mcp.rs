@@ -1231,6 +1231,87 @@ fn routes_lists_the_apps_on_every_worker() {
     server.stop();
 }
 
+/// The `routes` answer, byte for byte, when giong-web serves an app on
+/// both workers: giong-web hands its route lists to giong-mcp through a
+/// hook in giong, and the text must be what it was when giong-mcp read
+/// `giong_web::RouteList::live` itself.
+#[cfg(feature = "web")]
+#[test]
+fn routes_answer_text_is_unchanged() {
+    use giong_web::{Error, Req, Response, Router};
+
+    async fn ok(_req: Req) -> Result<Response, Error> {
+        Ok(Response::text("ok"))
+    }
+
+    let rt = giong::Builder::new().workers(2).build().unwrap();
+    let handle = rt.handle();
+    let server = open().start(&handle).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let h = handle.clone();
+    let test = thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(|| {
+            ready_rx.recv().unwrap();
+            ready_rx.recv().unwrap();
+            let reply = rpc(
+                addr,
+                "tools/call",
+                json!({ "name": "routes", "arguments": {} }),
+            );
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            // Where the routes were added is this file's line and column,
+            // which edits above move: read them back, then compare the rest.
+            let parsed: Value = giong_json::parse(text).unwrap();
+            let at = |i: usize| {
+                let at = parsed["apps"][0]["routes"][i]["added_at"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(at.starts_with(&format!("{}:", file!())), "{at}");
+                // As the answer's JSON text writes it: a Windows path's
+                // backslashes are escaped there.
+                at.replace('\\', "\\\\")
+            };
+            let (get_at, put_at) = (at(0), at(1));
+            let expected = format!(
+                "{{\"apps\":[{{\"workers\":[0,1],\"routes\":[\
+                 {{\"method\":\"GET\",\"pattern\":\"/users/{{id}}\",\"params\":[\"id\"],\
+                 \"catch_all\":false,\"stream_limit\":4096,\"middleware\":1,\
+                 \"added_at\":\"{get_at}\"}},\
+                 {{\"method\":\"PUT\",\"pattern\":\"/files/{{*path}}\",\"params\":[\"path\"],\
+                 \"catch_all\":true,\"stream_limit\":4096,\"middleware\":1,\
+                 \"added_at\":\"{put_at}\"}}]}}],\"unanswered\":[]}}"
+            );
+            assert_eq!(text, expected);
+        });
+        h.shutdown();
+        let _ = done_tx.send(());
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    });
+    rt.run(move |_| {
+        let ready = ready_tx.clone();
+        async move {
+            let app = Router::new()
+                .get("/users/{id}", ok)
+                .put("/files/{*path}", ok)
+                .stream_bodies(4096)
+                .layer(giong_web::middleware::RequestId::new())
+                .build(());
+            ready.send(()).unwrap();
+            giong::shutdown_signal().await;
+            drop(app);
+        }
+    })
+    .unwrap();
+    done_rx.recv().unwrap();
+    test.join().unwrap();
+    server.stop();
+}
+
 /// Without any giong-web app the answer says why the list is empty.
 #[cfg(feature = "web")]
 #[test]

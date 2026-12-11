@@ -471,6 +471,57 @@ fn mistakes_in_the_routes_panic_with_a_code_and_where() {
     assert!(msg.contains("a prefix cannot end with `/`"), "{msg}");
 }
 
+/// `:name` is a parameter in other routers (Express, axum before 0.8);
+/// here it would be plain text that only a request for the literal `:name`
+/// matches, so it is refused where the route is added.
+#[test]
+#[should_panic(
+    expected = "GIONG-E1201: invalid route pattern \"/hello/:name\": segment `:name` is plain text \
+                here; a parameter is written `{name}` (`/hello/{name}`)"
+)]
+fn a_colon_parameter_panics_with_its_braces_spelling() {
+    let _ = Router::<()>::new().get("/hello/:name", me);
+}
+
+#[test]
+#[should_panic(
+    expected = "GIONG-E1201: invalid route pattern \"/users/:id/files/:_path2\": segment `:id` is \
+                plain text here; a parameter is written `{id}` (`/users/{id}/files/{_path2}`)"
+)]
+fn the_suggestion_spells_every_colon_parameter_with_braces() {
+    let _ = Router::<()>::new().get("/users/:id/files/:_path2", me);
+}
+
+#[test]
+#[should_panic(
+    expected = "GIONG-E1201: invalid route pattern \"/api/:version\": segment `:version` is plain \
+                text here; a parameter is written `{version}` (`/api/{version}`)"
+)]
+fn a_colon_parameter_in_a_nest_prefix_panics_too() {
+    let _ = Router::<()>::new().nest("/api/:version", Router::new().get("/users", me));
+}
+
+/// `:` stays plain text where it does not start a parameter name.
+#[test]
+fn a_colon_that_starts_no_parameter_name_is_plain_text() {
+    let app = Router::new()
+        .get("/a:b", me)
+        .get("/x/:", me)
+        .get("/y/:1", me)
+        .get("/z/::name", me)
+        .get("/w/name:", me)
+        .build(());
+    for target in ["/a:b", "/x/:", "/y/:1", "/z/::name", "/w/name:"] {
+        let resp = call(&app, "GET", target);
+        assert_eq!(
+            (resp.status(), body(&resp)),
+            (200, "me".to_string()),
+            "{target}"
+        );
+    }
+    assert_eq!(call(&app, "GET", "/y/2").status(), 404);
+}
+
 /// Parameters come out the same whatever form the target has (a path, a
 /// whole URL, a URL with no path) and however many the pattern has.
 #[test]

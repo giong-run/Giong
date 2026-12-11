@@ -1622,13 +1622,16 @@ mod tests {
         // Following the chain used to rescan every record for every name
         // found: about 18 s for one 64 KiB TCP answer of 2,300 records, on
         // the worker thread, with no timer or other task running meanwhile.
+        // Miri checks no time, so a smaller answer there: the same paths
+        // run, and 2,300 records took minutes.
+        let records = if cfg!(miri) { 200 } else { 2_300 };
         let start = std::time::Instant::now();
-        let r = chain_response(2_300, 0);
+        let r = chain_response(records, 0);
         let err = parse_response(&r, 3, "c0.example", TYPE_A).unwrap_err();
         assert_eq!(crate::error::code(&err), Some(Code::DnsBadResponse));
         assert!(err.to_string().contains("more than 16 CNAME"), "{err}");
         // Thousands of records with a short chain among them.
-        let r = chain_response(3, 2_300);
+        let r = chain_response(3, records);
         let answer = parse_response(&r, 3, "c0.example", TYPE_A).unwrap();
         assert_eq!(answer.addrs, [IpAddr::from([192, 0, 2, 7])]);
         // 0.01 s in a debug build, but 0.9 s under ThreadSanitizer alone and

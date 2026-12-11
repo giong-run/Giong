@@ -26,6 +26,17 @@ impl Drop for Setup {
         for &pid in &self.pids {
             kill(pid);
         }
+        // A failed test prints what the servers and sentinels logged: a
+        // sentinel that gave up a failover says why there (#858).
+        if std::thread::panicking() {
+            let ports = [self.primary, self.replica]
+                .into_iter()
+                .chain(self.sentinels.iter().copied());
+            for port in ports {
+                let log = std::fs::read_to_string(self.dir.join(format!("{port}.log")));
+                eprintln!("--- {port} log:\n{}", log.unwrap_or_default());
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -133,7 +144,7 @@ impl Setup {
                 "port {port}\nbind 127.0.0.1\ndir {}\n\
                  sentinel monitor {MASTER} 127.0.0.1 {} 2\n\
                  sentinel down-after-milliseconds {MASTER} 1000\n\
-                 sentinel failover-timeout {MASTER} 4000\n",
+                 sentinel failover-timeout {MASTER} 15000\n",
                 dir.display(),
                 setup.primary
             );
@@ -191,9 +202,42 @@ impl Setup {
     /// sentinel names the replica.
     async fn failover(&self) {
         let s = direct(plain(self.sentinels[0])).await;
-        s.query::<()>(&cmd("SENTINEL").arg("FAILOVER").arg(MASTER))
-            .await
-            .unwrap();
+        // The sentinel gives up a failover whose replica it has not seen
+        // promoted within failover-timeout, and does not try again by
+        // itself, so a slow runner could leave the primary where it was
+        // (#858). Ask again whenever no failover is in progress.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        'asked: loop {
+            if let Err(e) = s
+                .query::<()>(&cmd("SENTINEL").arg("FAILOVER").arg(MASTER))
+                .await
+            {
+                // INPROG: one is already running. NOGOODSLAVE: the
+                // sentinel has not yet seen the replica since an abort.
+                let e = e.to_string();
+                assert!(e.contains("INPROG") || e.contains("NOGOODSLAVE"), "{e}");
+            }
+            loop {
+                // In this order: a failover that ends between the two reads
+                // shows as the new address, never as an abort.
+                let running = failover_in_progress(&s).await;
+                let at: Vec<String> = s
+                    .query(&cmd("SENTINEL").arg("GET-MASTER-ADDR-BY-NAME").arg(MASTER))
+                    .await
+                    .unwrap();
+                if at[1] == self.replica.to_string() {
+                    break 'asked;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the sentinel never failed the primary over"
+                );
+                giong::time::sleep(Duration::from_millis(100)).await;
+                if !running {
+                    continue 'asked;
+                }
+            }
+        }
         for &port in &self.sentinels {
             let s = direct(plain(port)).await;
             wait_until("every sentinel to name the new primary", || async {
@@ -212,6 +256,27 @@ impl Setup {
         })
         .await;
     }
+}
+
+/// Whether the sentinel `s` is failing the primary over now.
+async fn failover_in_progress(s: &Client) -> bool {
+    let master: giong_redis::Value = s
+        .query(&cmd("SENTINEL").arg("MASTER").arg(MASTER))
+        .await
+        .unwrap();
+    let pairs: Vec<(giong_redis::Value, giong_redis::Value)> = match master {
+        giong_redis::Value::Map(pairs) => pairs,
+        giong_redis::Value::Array(items) => {
+            let mut items = items.into_iter();
+            std::iter::from_fn(|| Some((items.next()?, items.next()?))).collect()
+        }
+        other => panic!("SENTINEL MASTER answered {other:?}"),
+    };
+    pairs
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("flags"))
+        .and_then(|(_, v)| v.as_str())
+        .is_some_and(|flags| flags.contains("failover_in_progress"))
 }
 
 fn run<F, Fut>(sentinel_password: Option<&'static str>, f: F)

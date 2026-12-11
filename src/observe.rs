@@ -68,6 +68,7 @@ use std::panic;
 use std::ptr;
 use std::rc::Weak;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::runtime;
@@ -757,6 +758,36 @@ pub fn memory_gauge() -> Option<MemoryGauge> {
     runtime::try_with_worker(|w| w.rt.memory.clone().map(MemoryGauge)).flatten()
 }
 
+/// The function [`register_route_lists`] was given, if any.
+static ROUTE_LISTS: OnceLock<fn() -> Vec<String>> = OnceLock::new();
+
+/// For the crates of this workspace; not part of the API (it may change or
+/// go in any release). giong-web calls it when it builds its first app,
+/// with a function that returns the route lists of the apps alive on the
+/// calling thread, one JSON object each (`giong_web::RouteList::live`, each
+/// list's `to_json`). giong-mcp's `routes` tool calls it on every worker
+/// through [`route_lists`].
+///
+/// The hook is here, in the one crate both depend on directly, so that
+/// giong-mcp need not depend on giong-web: the two then compile side by
+/// side instead of one after the other. It is per process; the function
+/// it holds reads per-thread state, so called on a worker it answers for
+/// that worker. The first function registered stays: a later call (a
+/// second copy of giong-web in the process) changes nothing.
+#[doc(hidden)]
+pub fn register_route_lists(lists: fn() -> Vec<String>) {
+    let _ = ROUTE_LISTS.set(lists);
+}
+
+/// For the crates of this workspace; not part of the API. The route lists
+/// of the giong-web apps alive on the calling thread, one JSON object each,
+/// oldest first; empty when giong-web is not in the process or has built
+/// no app yet. See [`register_route_lists`].
+#[doc(hidden)]
+pub fn route_lists() -> Vec<String> {
+    ROUTE_LISTS.get().map_or_else(Vec::new, |lists| lists())
+}
+
 /// Describes the current worker in detail.
 ///
 /// To look at another worker, run it there:
@@ -879,13 +910,25 @@ mod tests {
     }
 
     #[test]
+    fn route_lists_come_from_the_first_function_registered() {
+        // Nothing else in this test binary registers one.
+        assert!(route_lists().is_empty());
+        register_route_lists(|| vec![r#"{"routes":[]}"#.to_owned()]);
+        assert_eq!(route_lists(), vec![r#"{"routes":[]}"#.to_owned()]);
+        register_route_lists(Vec::new);
+        assert_eq!(route_lists().len(), 1);
+    }
+
+    #[test]
     fn dropped_sources_do_not_pile_up_without_snapshots() {
         let local = Local::default();
         let live: Vec<Rc<Dummy>> = (0..10).map(|_| Rc::new(Dummy)).collect();
         for source in &live {
             local.register(Rc::downgrade(source) as Weak<dyn Source>);
         }
-        for _ in 0..100_000 {
+        // Pruned every few dozen entries, so 2 000 under Miri still prunes
+        // a hundred times; 100 000 took minutes there.
+        for _ in 0..if cfg!(miri) { 2_000 } else { 100_000 } {
             let gone = Rc::new(Dummy);
             local.register(Rc::downgrade(&gone) as Weak<dyn Source>);
         }
