@@ -64,6 +64,11 @@ pub const CASES: &[Case] = &[
         udp_echo
     ),
     case!(
+        "conn-churn",
+        "connect, accept, one byte each way, close: a short-lived TCP connection",
+        conn_churn
+    ),
+    case!(
         "file-read",
         "read 4 KiB at an offset of an open file (page cache)",
         file_read
@@ -324,6 +329,40 @@ async fn tcp_echo(m: &Meter) {
             got += data.len();
         }
     }
+    drop(stream);
+    let _ = server.await;
+}
+
+/// One short-lived connection per operation: the client connects, sends a
+/// byte, reads the answer and closes; the server task accepts, answers and
+/// closes. What a connection costs to set up and tear down, both ends.
+async fn conn_churn(m: &Meter) {
+    let (listener, addr) = listen();
+    let server = giong::spawn(async move {
+        loop {
+            let Ok(stream) = listener.accept().await else {
+                return;
+            };
+            let Ok(data) = stream.recv().await else {
+                return;
+            };
+            if data.is_empty() {
+                return;
+            }
+            drop(data);
+            if stream.write_all(&b"y"[..]).await.0.is_err() {
+                return;
+            }
+        }
+    });
+    for _ in m.iter() {
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(&b"x"[..]).await.0.expect("write");
+        let data = stream.recv().await.expect("recv");
+        assert_eq!(data.len(), 1);
+    }
+    // A connection that sends nothing ends the server task.
+    let stream = TcpStream::connect(addr).await.expect("connect");
     drop(stream);
     let _ = server.await;
 }

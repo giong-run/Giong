@@ -51,6 +51,7 @@ instructions per request.
 | `timeout` | a timeout around a future that is ready at once | 98 | 98 |
 | `tcp-echo` | 64 bytes to an echo task and back over TCP | 3,196 | 4,134 |
 | `udp-echo` | a 64-byte datagram to an echo task and back | 3,712 | 4,454 |
+| `conn-churn` | connect, accept, one byte each way, close: a short-lived TCP connection | 9,191 | 8,115 |
 | `file-read` | read 4 KiB at an offset of an open file (page cache) | 190 | 242 |
 | `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,419 | 7,238 |
 | `http1-browser` | the same with a browser's request: 15 header fields, 767 bytes | 13,958 | 14,737 |

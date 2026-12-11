@@ -439,6 +439,11 @@
 # within the 1% tolerance, but on top of main the epoll row left too little
 # room (CI measured 868.1 against 857.6). Like yield, spawn trades these
 # instructions for atomic RMWs (6 to 2 per spawn).
+# conn-churn (new case: connect, accept, a byte each way, close, both ends in
+# one worker): main 70a94633 measured locally, scripts/instr.py, 3 rounds
+# (rustc 1.97.0, valgrind 3.22.0, Linux 7.0 VM): io_uring 9189.2, 9190.8,
+# 9194.4; epoll 8108.6, 8114.7, 8114.6. It moves by up to 0.1% between rounds
+# (what the kernel has done by the time each call is made).
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
@@ -454,6 +459,8 @@ io_uring,tcp-echo,instructions,3079.0,1
 io_uring,tcp-echo,allocations,1.000,1
 io_uring,udp-echo,instructions,3613.4,1
 io_uring,udp-echo,allocations,1.000,1
+io_uring,conn-churn,instructions,9190.8,1
+io_uring,conn-churn,allocations,8.000,1
 io_uring,file-read,instructions,189.8,1
 io_uring,file-read,allocations,0.000,1
 io_uring,http1,instructions,6197.7,1
@@ -502,6 +509,8 @@ epoll,tcp-echo,instructions,3679.4,1
 epoll,tcp-echo,allocations,1.000,1
 epoll,udp-echo,instructions,4099.7,1
 epoll,udp-echo,allocations,1.000,1
+epoll,conn-churn,instructions,8114.6,1
+epoll,conn-churn,allocations,7.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
 epoll,http1,instructions,6801.1,1
