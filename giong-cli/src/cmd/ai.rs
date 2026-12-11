@@ -206,15 +206,15 @@ impl Serves {
         }
     }
 
-    /// Step 3 of the local development flow.
+    /// How step 3 of the local development flow tries the service.
     fn try_it(self) -> &'static str {
         match self {
             Serves::Http => {
-                "3. Try it with `curl` on the printed address. Refused, or not what you expected: ask\n   \
+                "Try it with `curl` on the printed address. Refused, or not what you expected: ask\n   \
                  `giong dev status --json`.\n"
             }
             Serves::Grpc => {
-                "3. Call it with `grpcurl` (curl cannot speak gRPC): reflection is on, so\n   \
+                "Call it with `grpcurl` (curl cannot speak gRPC): reflection is on, so\n   \
                  `grpcurl -plaintext 127.0.0.1:PORT list` names its services and\n   \
                  `grpcurl -plaintext -d '{\"name\": \"Ada\"}' 127.0.0.1:PORT <package>.<Service>/<Method>`\n   \
                  calls one (`src/main.rs` has the exact line; PORT is the printed address's). The tests\n   \
@@ -222,7 +222,7 @@ impl Serves {
                  `giong dev status --json`.\n"
             }
             Serves::Nothing => {
-                "3. It listens on no address: `giong dev logs --lines 100` shows what it does. Not what\n   \
+                "It listens on no address: `giong dev logs --lines 100` shows what it does. Not what\n   \
                  you expected: ask `giong dev status --json`.\n"
             }
         }
@@ -245,10 +245,13 @@ fn dev_flow(offer: &Offer, serves: Serves) -> String {
      2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing\n   \
      a connection. A change that does not compile or does not start stops the service: no old\n   \
      build answers, a request is refused until the code works, and the next save serves again.\n\
+     3. After each edit, run `giong dev wait --json`: it returns once the build of the files as\n   \
+     they are now serves (exit 0), or with the error that stopped it (exit 1). Then:\n   \
      {try_it}\
      4. `giong dev status --json` says whether it is building, starting, serving or failed\n   \
      (`state`) and its `urls`; when it failed, `failure` says why: `code`, `title`, the\n   \
-     compiler's errors or the service's last lines in `detail`, and `fix`.\n   \
+     compiler's errors or the service's last lines in `detail`, and `fix`. A request that\n   \
+     answered `500`: `recent_errors` holds the last panics, with the route and `file`:`line`.\n   \
      `giong dev logs --lines 100` shows the service's output and requests.\n\
      5. `giong dev stop` when you are done. `--all` on `status` and `stop` covers every project\n   \
      on this machine.\n\n\

@@ -68,13 +68,17 @@ pub const COMMAND: Command = Command {
             [--workers N] [--prod-like] [--once] [--grace S] [--ready-timeout S] \
             [--ui] [--ui-port N] [-- service arguments]\n\
             giong dev status [--all]\n\
-            giong dev logs [--lines N]\n\
+            giong dev wait [--timeout S]\n\
+            giong dev logs [--lines N] [--follow]\n\
             giong dev stop [--all]\n\n\
             One giong dev per project serves it on localhost and rebuilds on every save; there \
             is no other way to run the service while developing (not cargo run, cargo build --release \
             or a container). --background starts it detached from the terminal and returns once \
             it serves, with its address; status says what runs (with --all: on this machine), \
-            logs prints the service's last lines, and stop stops it and what giong started for \
+            wait returns once the build of the files as they are now serves or has failed \
+            (after an edit: giong dev wait --json, then send requests), \
+            logs prints the service's last lines (--follow, -f: and every new one until \
+            Ctrl-C or giong dev stops), and stop stops it and what giong started for \
             the project (a database container, its data kept).\n\n\
             Builds the service and runs it; on every save it builds again and swaps the new build \
             in once it accepts connections, so no request is refused. It never serves code older \
@@ -109,6 +113,17 @@ pub const COMMAND: Command = Command {
             name: "lines",
             kind: Kind::Value,
             help: "with logs: how many of the last lines to print (default 50)",
+        },
+        Flag {
+            name: "follow",
+            kind: Kind::Switch,
+            help: "with logs: keep printing new lines until Ctrl-C or giong dev stops (also -f)",
+        },
+        Flag {
+            name: "timeout",
+            kind: Kind::Value,
+            help: "with wait: the most seconds to wait for the build to serve or fail (default \
+                   120)",
         },
         Flag {
             name: "release",
@@ -172,6 +187,9 @@ pub const COMMAND: Command = Command {
 /// taking new connections at the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
+/// The file in `.giong/` by which `giong dev wait` asks the runner to look
+/// at the files now ([`Dev::wait_asked`]).
+pub(crate) const WAIT_FILE: &str = "wait";
 /// The last lines of a service's output kept for a report, once its
 /// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
@@ -182,22 +200,27 @@ const TAIL_RAW: usize = 400;
 fn run(args: &Args) -> Result<Report, Failure> {
     match args.words.first().map(String::as_str) {
         Some("status") => return devctl::status(args),
+        Some("wait") => return devctl::wait(args),
         Some("logs") => return devctl::logs(args),
         Some("stop") => return devctl::stop(args),
         Some(word) => {
             return Err(Failure::new(
                 Code::USAGE,
                 format!("giong dev has no word {word:?}"),
-                "the words are status, logs and stop; arguments for the service go after --",
+                "the words are status, wait, logs and stop; arguments for the service go after --",
             ))
         }
         None => {}
     }
-    if args.has("all") || args.value("lines").is_some() {
+    if args.has("all")
+        || args.has("follow")
+        || args.value("lines").is_some()
+        || args.value("timeout").is_some()
+    {
         return Err(Failure::new(
             Code::USAGE,
-            "--all and --lines go with a word: giong dev status --all, giong dev stop --all, \
-             giong dev logs --lines N",
+            "--all, --lines, --follow and --timeout go with a word: giong dev status --all, giong \
+             dev stop --all, giong dev logs --lines N --follow, giong dev wait --timeout S",
             "add the word",
         ));
     }
@@ -321,6 +344,14 @@ struct Dev {
     failure: Option<Failed>,
     /// A build is being started (until it serves or fails).
     starting: bool,
+    /// The services' last panics, read from their output by [`Dev::tee`].
+    recent_errors: Arc<Mutex<RecentErrors>>,
+    /// The first warnings of the last build (code, title, place).
+    warnings: Vec<Value>,
+    /// When the last look at the files that `giong dev wait` asked for
+    /// began (Unix ms), written once what it found was built and served or
+    /// failed: a waiter that asked before then has its answer.
+    synced_at: Option<u64>,
     report: Report,
     /// `--background` started this runner (its events go to
     /// `.giong/runner.log`, and it has a process group of its own).
@@ -570,6 +601,9 @@ impl Dev {
             build: BuildState::default(),
             failure: None,
             starting: false,
+            synced_at: None,
+            recent_errors: Arc::new(Mutex::new(RecentErrors::default())),
+            warnings: Vec::new(),
             report: Report::new("dev"),
             background: std::env::var_os(devctl::BACKGROUND_VAR).is_some_and(|v| v == "1"),
             store_pass: None,
@@ -687,11 +721,25 @@ impl Dev {
             json!({"watch": watcher.mode()}),
         );
         loop {
+            // `giong dev wait` asked: the files are looked at now, and once
+            // what changed is built and served (or failed), the time of the
+            // look goes to dev.json, so the waiter knows that every save
+            // made before it asked has had its build.
+            let asked = self.wait_asked();
             // From the moment a change is seen, the build that serves is
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
             let before = self.build.state;
-            let changes = watcher.next_with(POLL, &mut || self.change_seen());
+            let changes = if asked.is_some() {
+                watcher.look_now(&mut || self.change_seen())
+            } else {
+                // Given up as soon as `giong dev wait` asks, which then
+                // waits for a look at the files rather than for this wait.
+                let request = state::dir(&self.project.root).join(WAIT_FILE);
+                let mut asked = || state::exists(&request);
+                let mut seen = || self.change_seen();
+                watcher.next_until(POLL, &mut seen, &mut asked)
+            };
             for note in watcher.take_notes() {
                 self.say("note", note, json!({}));
             }
@@ -700,51 +748,72 @@ impl Dev {
             }
             self.reap();
             self.check_current();
-            let Some(changes) = changes else {
-                continue;
-            };
-            let changed_at = changes.seen_at;
-            let changed = changes.files;
-            let shown: Vec<String> = changed
-                .iter()
-                .take(3)
-                .map(|p| {
-                    p.strip_prefix(&self.project.root)
-                        .unwrap_or(p)
-                        .display()
-                        .to_string()
-                })
-                .collect();
-            let more = changed.len().saturating_sub(3);
-            self.say(
-                "changed",
-                format!(
-                    "{}{} changed",
-                    shown.join(", "),
-                    if more > 0 {
-                        format!(" and {more} more")
-                    } else {
-                        String::new()
-                    }
-                ),
-                json!({"files": changed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
-            );
-            match watch::classify(&changed) {
-                // Without a binary of the code as it is (the last build
-                // failed), a change to .env builds: the binary before the
-                // failure is old code.
-                Some(Change::Env) if self.exe.is_some() => {
-                    // No build: the last one stands.
-                    self.build.state = before;
-                    self.restart(changed_at);
-                }
-                Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed),
-                None => {
-                    self.build.state = before;
-                    self.write_state();
-                }
+            self.write_state_on_errors();
+            if let Some(changes) = changes {
+                self.changed(changes, before);
+            }
+            if let Some(at) = asked {
+                self.synced_at = Some(at);
+                self.write_state();
             }
         }
+    }
+
+    /// Builds or restarts for what changed, as the change asks.
+    fn changed(&mut self, changes: watch::Changes, before: &'static str) {
+        let changed_at = changes.seen_at;
+        let changed = changes.files;
+        let shown: Vec<String> = changed
+            .iter()
+            .take(3)
+            .map(|p| {
+                p.strip_prefix(&self.project.root)
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        let more = changed.len().saturating_sub(3);
+        self.say(
+            "changed",
+            format!(
+                "{}{} changed",
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ),
+            json!({"files": changed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
+        );
+        match watch::classify(&changed) {
+            // Without a binary of the code as it is (the last build
+            // failed), a change to .env builds: the binary before the
+            // failure is old code.
+            Some(Change::Env) if self.exe.is_some() => {
+                // No build: the last one stands.
+                self.build.state = before;
+                self.restart(changed_at);
+            }
+            Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed),
+            None => {
+                self.build.state = before;
+                self.write_state();
+            }
+        }
+    }
+
+    /// `giong dev wait` asked (`.giong/wait`): the request is taken, and the
+    /// time it was taken at is given. Every save the waiter made before it
+    /// asked is on disk by then, so the look that follows sees it.
+    fn wait_asked(&self) -> Option<u64> {
+        let request = state::dir(&self.project.root).join(WAIT_FILE);
+        if !state::exists(&request) {
+            return None;
+        }
+        let _ = fs::remove_file(&request);
+        Some(unix_ms())
     }
 
     /// Starts again the database containers the last `giong dev stop`
@@ -866,9 +935,39 @@ impl Dev {
                 ),
                 json!({"pid": pid}),
             );
+            // The files as they are now serve: whoever follows the events
+            // after a save gets `ready`, whether or not it restarted.
+            self.say_ready(changed_at, pid, true);
             return;
         }
         self.restart(changed_at);
+    }
+
+    /// The `ready` event: the build of the files as they are now serves,
+    /// a new one (`kept` false) or the one that served, kept because the
+    /// new build came out the same.
+    fn say_ready(&self, changed_at: Instant, pid: u32, kept: bool) {
+        let took = changed_at.elapsed();
+        let addrs: Vec<String> = self.listen.iter().map(|a| a.to_string()).collect();
+        self.say(
+            "ready",
+            format!(
+                "ready in {:.1} s{}{}",
+                took.as_secs_f64(),
+                if addrs.is_empty() {
+                    String::new()
+                } else {
+                    format!(", on http://{}", addrs.join(", http://"))
+                },
+                if kept {
+                    " (the build that served is kept)"
+                } else {
+                    ""
+                }
+            ),
+            json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs,
+                   "restarts": self.restarts, "kept": kept}),
+        );
     }
 
     /// The pid of the build that serves, when `changed` holds only files a
@@ -928,6 +1027,7 @@ impl Dev {
             started_at: unix_ms(),
             ..BuildState::default()
         };
+        self.warnings.clear();
         self.write_state();
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
@@ -991,6 +1091,17 @@ impl Dev {
         self.build.took_ms = Some(changed_at.elapsed().as_millis() as u64);
         self.build.errors = errors;
         self.build.warnings = warnings;
+        self.warnings = outcome
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .take(FIRST_WARNINGS)
+            .map(|f| {
+                let v = f.to_json();
+                json!({"code": v["code"], "title": v["title"], "file": v["file"],
+                       "line": v["line"], "column": v["column"]})
+            })
+            .collect();
         if !self.json {
             // Errors first, as cargo would show them, in colour.
             let mut err = std::io::stderr().lock();
@@ -1098,21 +1209,7 @@ impl Dev {
                 self.served = true;
                 self.failure = None;
                 self.write_state();
-                let took = changed_at.elapsed();
-                let addrs: Vec<String> = self.listen.iter().map(|a| a.to_string()).collect();
-                self.say(
-                    "ready",
-                    format!(
-                        "ready in {:.1} s{}",
-                        took.as_secs_f64(),
-                        if addrs.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", on http://{}", addrs.join(", http://"))
-                        }
-                    ),
-                    json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs, "restarts": self.restarts}),
-                );
+                self.say_ready(changed_at, pid, false);
                 // After "ready", so clients do not wait for it; before any
                 // next build, which runs on this thread.
                 if let Some(s) = self.current.as_mut() {
@@ -1531,10 +1628,14 @@ impl Dev {
             let Some(stream) = stream else { continue };
             let log = Arc::clone(&self.log);
             let tail = Arc::clone(&service.tail);
+            let recent = Arc::clone(&self.recent_errors);
+            let root = self.project.root.clone();
+            let pid = service.pid;
             let echo = !self.json;
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
+                let mut scan = PanicScan::default();
                 loop {
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
@@ -1554,11 +1655,33 @@ impl Dev {
                             std::io::stdout().lock().write_all(&line)
                         };
                     }
+                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    match scan.feed(&text, &root) {
+                        Some(PanicLine::Panic(message, place)) => {
+                            if let Ok(mut r) = recent.lock() {
+                                r.push(RuntimeError {
+                                    pid,
+                                    at: unix_ms(),
+                                    message,
+                                    place,
+                                    ..RuntimeError::default()
+                                });
+                            }
+                        }
+                        Some(PanicLine::Answered(message, mut request)) => {
+                            request.pid = pid;
+                            request.at = unix_ms();
+                            if let Ok(mut r) = recent.lock() {
+                                r.answered(pid, &message, request);
+                            }
+                        }
+                        None => {}
+                    }
                     if let Ok(mut t) = tail.lock() {
                         if t.len() == TAIL_RAW {
                             t.pop_front();
                         }
-                        t.push_back(String::from_utf8_lossy(&line).trim_end().to_string());
+                        t.push_back(text);
                     }
                 }
             });
@@ -1723,6 +1846,32 @@ impl Dev {
         })
     }
 
+    /// The recent runtime errors of the build that serves (of every
+    /// build when none serves: the last one's tell why), oldest first.
+    fn recent_errors_json(&self) -> Value {
+        let serving = self.current.as_ref().map(|s| s.pid);
+        let Ok(mut recent) = self.recent_errors.lock() else {
+            return json!([]);
+        };
+        recent.changed = false;
+        Value::Array(
+            recent
+                .errors
+                .iter()
+                .filter(|e| serving.map_or(true, |pid| e.pid == pid))
+                .map(RuntimeError::to_json)
+                .collect(),
+        )
+    }
+
+    /// Runtime errors came since `.giong/dev.json` was written: written again.
+    fn write_state_on_errors(&self) {
+        let changed = self.recent_errors.lock().is_ok_and(|r| r.changed);
+        if changed {
+            self.write_state();
+        }
+    }
+
     /// `.giong/dev.json`, replaced in one step (written aside, then renamed).
     fn write_state(&self) {
         let dir = state::dir(&self.project.root);
@@ -1746,6 +1895,9 @@ impl Dev {
             "build": self.build_json(),
             "failure": self.failure.as_ref().map(Failed::to_json),
             "starting": self.starting,
+            "synced_at": self.synced_at,
+            "recent_errors": self.recent_errors_json(),
+            "warnings": {"count": self.build.warnings, "first": self.warnings},
         });
         let _ = state::replace(&dir.join("dev.json"), format!("{doc:#}\n").as_bytes());
     }
@@ -2251,6 +2403,18 @@ fn panic_of(lines: &[String], root: &Path) -> Option<Panic> {
             .find(|l| !l.is_empty())?;
         (message.to_string(), place)
     };
+    let (file, line, column) = place_of(place, root)?;
+    Some(Panic {
+        message: clip_message(&message),
+        file,
+        line,
+        column,
+    })
+}
+
+/// `src/main.rs:78:38` as file, line and column; a file under `root` is
+/// given relative to it.
+fn place_of(place: &str, root: &Path) -> Option<(String, u32, u32)> {
     let mut parts = place.rsplitn(3, ':');
     let column = parts.next()?.parse().ok()?;
     let line = parts.next()?.parse().ok()?;
@@ -2259,16 +2423,160 @@ fn panic_of(lines: &[String], root: &Path) -> Option<Panic> {
         .strip_prefix(root)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| file.to_string());
-    let mut message = message;
+    Some((file, line, column))
+}
+
+/// A panic's message, cut to 300 characters.
+fn clip_message(message: &str) -> String {
     if message.chars().count() > 300 {
-        message = message.chars().take(300).collect::<String>() + "...";
+        message.chars().take(300).collect::<String>() + "..."
+    } else {
+        message.to_string()
     }
-    Some(Panic {
-        message,
-        file,
-        line,
-        column,
-    })
+}
+
+/// How many of the last build's warnings `giong dev status` shows.
+const FIRST_WARNINGS: usize = 5;
+/// How many runtime errors `giong dev status` keeps (`recent_errors`).
+const RECENT_ERRORS: usize = 5;
+
+/// A panic of the running service, from its output: its message, where it
+/// happened, and the request it answered when giong-web's `Logger` said so
+/// (the `500` it logs for a caught panic, `GIONG-E1210`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RuntimeError {
+    pid: u32,
+    at: u64,
+    message: String,
+    place: Option<(String, u32, u32)>,
+    method: Option<String>,
+    path: Option<String>,
+    route: Option<String>,
+    request_id: Option<String>,
+}
+
+impl RuntimeError {
+    fn to_json(&self) -> Value {
+        json!({
+            "pid": self.pid,
+            "at": self.at,
+            "message": self.message,
+            "file": self.place.as_ref().map(|p| crate::report::portable(p.0.clone())),
+            "line": self.place.as_ref().map(|p| p.1),
+            "column": self.place.as_ref().map(|p| p.2),
+            "method": self.method,
+            "path": self.path,
+            "route": self.route,
+            "request_id": self.request_id,
+        })
+    }
+}
+
+/// The last [`RECENT_ERRORS`] runtime errors of the services, and whether
+/// any came since `.giong/dev.json` was last written.
+#[derive(Debug, Default)]
+struct RecentErrors {
+    errors: VecDeque<RuntimeError>,
+    changed: bool,
+}
+
+impl RecentErrors {
+    fn push(&mut self, e: RuntimeError) {
+        if self.errors.len() == RECENT_ERRORS {
+            self.errors.pop_front();
+        }
+        self.errors.push_back(e);
+        self.changed = true;
+    }
+
+    /// A request's log line for a caught panic: fills in the request of
+    /// the panic it is about (the panic hook printed that first), or is
+    /// one of its own when the hook's lines were not seen.
+    fn answered(&mut self, pid: u32, message: &str, request: RuntimeError) {
+        let found = self.errors.iter_mut().rev().find(|e| {
+            e.pid == pid && e.message == message && e.method.is_none() && e.path.is_none()
+        });
+        match found {
+            Some(e) => {
+                e.method = request.method;
+                e.path = request.path;
+                e.route = request.route;
+                e.request_id = request.request_id;
+                self.changed = true;
+            }
+            None => self.push(request),
+        }
+    }
+}
+
+/// Finds panics in one output stream of a service, a line at a time.
+#[derive(Debug, Default)]
+struct PanicScan {
+    /// `panicked at <place>:` seen, its message comes on the next line.
+    pending: Option<Option<(String, u32, u32)>>,
+}
+
+/// What a line of a service's output says about a panic.
+#[derive(Debug, PartialEq, Eq)]
+enum PanicLine {
+    /// The panic hook's: message and place.
+    Panic(String, Option<(String, u32, u32)>),
+    /// giong-web's `Logger` line for the `500` of a caught panic: the
+    /// message, and the request as a [`RuntimeError`].
+    Answered(String, RuntimeError),
+}
+
+impl PanicScan {
+    fn feed(&mut self, line: &str, root: &Path) -> Option<PanicLine> {
+        let line = line.trim_end();
+        if let Some(place) = self.pending.take() {
+            let message = line.trim();
+            if message.is_empty() {
+                self.pending = Some(place);
+                return None;
+            }
+            return Some(PanicLine::Panic(clip_message(message), place));
+        }
+        if line.starts_with("thread ") {
+            let at = line.find("panicked at ")?;
+            let rest = &line[at + "panicked at ".len()..];
+            if let Some(quoted) = rest.strip_prefix('\'') {
+                // Before Rust 1.73: panicked at 'message', src/main.rs:78:38
+                let (message, place) = quoted.rsplit_once("', ")?;
+                return Some(PanicLine::Panic(
+                    clip_message(message),
+                    place_of(place, root),
+                ));
+            }
+            let place = rest.strip_suffix(':').unwrap_or(rest);
+            self.pending = Some(place_of(place, root));
+            return None;
+        }
+        let json = line.trim_start();
+        if !json.starts_with('{') || !json.contains("GIONG-E1210") {
+            return None;
+        }
+        let v = giong_json::parse(json).ok()?;
+        if v["error"]["code"] != "GIONG-E1210" {
+            return None;
+        }
+        let cause = v["error"]["cause"].as_str()?;
+        let message = ["the handler panicked: ", "a middleware panicked: "]
+            .iter()
+            .find_map(|p| cause.strip_prefix(p))?;
+        let text = |k: &str| v[k].as_str().map(String::from);
+        Some(PanicLine::Answered(
+            clip_message(message),
+            RuntimeError {
+                message: clip_message(message),
+                method: text("method"),
+                path: text("path"),
+                route: text("route"),
+                request_id: text("request_id"),
+                ..RuntimeError::default()
+            },
+        ))
+    }
 }
 
 /// `lines` with each backtrace (`RUST_BACKTRACE=1`, which giong dev sets)
@@ -3266,5 +3574,101 @@ mod tests {
             Some((Version(1, 4, 0), false))
         );
         assert_eq!(lock_version(both, "giong"), Some((Version(1, 5, 0), false)));
+    }
+
+    /// A panic in a handler: the hook's lines on stderr (either form of
+    /// Rust's), then giong-web's `Logger` line for the `500` on stdout,
+    /// which names the request. Bounded, oldest out first.
+    #[test]
+    fn runtime_panics_are_read_from_the_output_with_their_request() {
+        let root = Path::new("/home/me/shop");
+        let mut err = PanicScan::default();
+        let mut out = PanicScan::default();
+        let mut recent = RecentErrors::default();
+        let feed = |scan: &mut PanicScan, recent: &mut RecentErrors, line: &str| match scan
+            .feed(line, root)
+        {
+            Some(PanicLine::Panic(message, place)) => recent.push(RuntimeError {
+                pid: 7,
+                message,
+                place,
+                ..RuntimeError::default()
+            }),
+            Some(PanicLine::Answered(message, mut request)) => {
+                request.pid = 7;
+                recent.answered(7, &message, request);
+            }
+            None => {}
+        };
+        feed(&mut out, &mut recent, "listening on 127.0.0.1:8080");
+        feed(
+            &mut err,
+            &mut recent,
+            "thread 'giong-worker-0' panicked at /home/me/shop/src/routes.rs:12:5:",
+        );
+        assert!(recent.errors.is_empty());
+        feed(&mut err, &mut recent, "no user 7");
+        feed(
+            &mut err,
+            &mut recent,
+            "note: run with `RUST_BACKTRACE=1` ...",
+        );
+        assert_eq!(recent.errors.len(), 1);
+        assert!(recent.changed);
+        feed(
+            &mut out,
+            &mut recent,
+            r#"{"ts":"2026-12-10T08:40:01.123456Z","level":"error","event":"request","method":"GET","path":"/users/7","route":"/users/{id}","status":500,"duration_us":153,"bytes":64,"request_id":"5f3a","peer":"127.0.0.1:5","worker":0,"error":{"code":"GIONG-E1210","detail":"internal error","cause":"the handler panicked: no user 7"}}"#,
+        );
+        assert_eq!(recent.errors.len(), 1);
+        let e = &recent.errors[0];
+        assert_eq!(e.message, "no user 7");
+        assert_eq!(e.place, Some(("src/routes.rs".to_string(), 12, 5)));
+        assert_eq!(e.method.as_deref(), Some("GET"));
+        assert_eq!(e.path.as_deref(), Some("/users/7"));
+        assert_eq!(e.route.as_deref(), Some("/users/{id}"));
+        assert_eq!(e.request_id.as_deref(), Some("5f3a"));
+        let v = e.to_json();
+        assert_eq!(v["file"], "src/routes.rs");
+        assert_eq!(v["line"], 12);
+
+        // Rust before 1.73, and a Logger line whose hook output was not
+        // seen: an error of its own, without a place.
+        feed(
+            &mut err,
+            &mut recent,
+            "thread 'main' panicked at 'index out of bounds', src/main.rs:3:9",
+        );
+        assert_eq!(
+            recent.errors[1].place,
+            Some(("src/main.rs".to_string(), 3, 9))
+        );
+        assert_eq!(recent.errors[1].message, "index out of bounds");
+        feed(
+            &mut out,
+            &mut recent,
+            r#"{"level":"error","method":"POST","path":"/x","route":null,"status":500,"error":{"code":"GIONG-E1210","cause":"a middleware panicked: lost"}}"#,
+        );
+        assert_eq!(recent.errors.len(), 3);
+        assert_eq!(recent.errors[2].message, "lost");
+        assert_eq!(recent.errors[2].place, None);
+        assert_eq!(recent.errors[2].route, None);
+        assert_eq!(recent.errors[2].method.as_deref(), Some("POST"));
+        // Other 500s, other lines, are not panics.
+        for line in [
+            r#"{"level":"error","status":500,"error":{"code":"GIONG-E1201","cause":"db down"}}"#,
+            "a log line says panicked at noon",
+            "{not json GIONG-E1210",
+        ] {
+            assert_eq!(out.feed(line, root), None, "{line}");
+        }
+        for i in 0..10 {
+            recent.push(RuntimeError {
+                message: format!("m{i}"),
+                ..RuntimeError::default()
+            });
+        }
+        assert_eq!(recent.errors.len(), RECENT_ERRORS);
+        assert_eq!(recent.errors[0].message, "m5");
     }
 }

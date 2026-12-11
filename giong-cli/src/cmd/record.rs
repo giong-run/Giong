@@ -3,10 +3,11 @@
 //!
 //! The service records with giong-web's `Record` middleware (one `exchange`
 //! JSON line per answered request); `giong dev` keeps the service's output
-//! in `.giong/dev.log`, which is where `list` and `save` read by default.
+//! in `.giong/dev.log` (its older part in `dev.log.1`), which is where
+//! `list`, `show` and `save` read by default.
 
 use std::collections::BTreeSet;
-use std::io::{BufReader, IsTerminal};
+use std::io::{BufReader, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -35,7 +36,8 @@ pub const COMMAND: Command = Command {
             The service records with giong-web's Record middleware: one `exchange` line per \
             answered request, headers and bodies included, secret headers redacted. `list` \
             numbers the exchanges in the log (default: the log of `giong dev` here, \
-            .giong/dev.log; --from reads another file, - reads standard input). `save` writes \
+            .giong/dev.log after its older part .giong/dev.log.1; --from reads another file, - \
+            reads standard input). `save` writes \
             the chosen ones to tests/recorded/<name>.json (default name: recorded) as cases: \
             the request, and the status, content type, Location and body expected, with dates, \
             UUIDs, tokens and ids the service made replaced by placeholders, and ids that a \
@@ -215,9 +217,27 @@ fn source(args: &Args) -> Result<Source, Failure> {
                      or pass --from <log file>",
                 )
             })?;
+            // The older part first (`dev.log.1`, where giong dev moves the
+            // log at 16 MB), when there is one, so the numbers run from the
+            // oldest exchange kept. Opened first: a move between the two
+            // opens can then only leave lines out, never read them twice.
+            let older = super::dev::rotated(&log);
+            let before = match crate::state::open_read(&older) {
+                Ok(f) => Some(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(open_failed(&older, e)),
+            };
             // Never through a link: a repository can commit .giong/dev.log as one.
             let f = crate::state::open_read(&log).map_err(|e| open_failed(&log, e))?;
-            (log.display().to_string(), exchange::read(BufReader::new(f)))
+            match before {
+                Some(b) => (
+                    format!("{} (and {} before it)", log.display(), older.display()),
+                    // Each part ends with a whole line: the log moves only
+                    // between two.
+                    exchange::read(BufReader::new(b.chain(f))),
+                ),
+                None => (log.display().to_string(), exchange::read(BufReader::new(f))),
+            }
         }
     };
     let read = read.map_err(|e| {

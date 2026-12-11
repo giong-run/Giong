@@ -97,7 +97,7 @@ pub struct Finding {
 /// A finding's file in one form on every system: `/` between components, as
 /// agents and the JSON schema expect (Windows tools also accept it). Only on
 /// Windows, where `\` separates; elsewhere a `\` is part of a name.
-fn portable(file: String) -> String {
+pub(crate) fn portable(file: String) -> String {
     if cfg!(windows) && file.contains('\\') {
         file.replace('\\', "/")
     } else {

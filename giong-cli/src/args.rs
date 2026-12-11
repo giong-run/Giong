@@ -40,6 +40,10 @@ pub const GLOBAL: &[Flag] = &[
     },
 ];
 
+/// One-letter forms of flags, for the commands that have the flag: `-f`
+/// is `--follow` (`giong dev logs -f`, as `tail -f`).
+const SHORT: &[(&str, &str)] = &[("-f", "follow")];
+
 /// A parsed command line.
 #[derive(Debug, Default, Clone)]
 pub struct Args {
@@ -99,6 +103,17 @@ pub fn parse(argv: &[String], flags: &[Flag], max_words: usize) -> Result<Args, 
     let mut iter = argv.iter();
     let mut command_seen = false;
     while let Some(arg) = iter.next() {
+        let long;
+        let arg = match SHORT
+            .iter()
+            .find(|(short, name)| arg == short && flags.iter().any(|f| f.name == *name))
+        {
+            Some((_, name)) => {
+                long = format!("--{name}");
+                &long
+            }
+            None => arg,
+        };
         if arg == "--" {
             args.rest = iter.cloned().collect();
             break;
@@ -321,6 +336,25 @@ mod tests {
         assert!(e.what.contains("takes no value"));
         let e = parse(&argv("new -h"), FLAGS, 1).unwrap_err();
         assert!(e.fix.contains("--help"));
+    }
+
+    #[test]
+    fn a_short_form_stands_for_its_flag_where_the_command_has_it() {
+        let follow = &[Flag {
+            name: "follow",
+            kind: Kind::Switch,
+            help: "",
+        }];
+        let a = parse(&argv("dev logs -f"), follow, 1).unwrap();
+        assert!(a.has("follow"));
+        assert_eq!(a.words, ["logs"]);
+        // A command without the flag refuses it as before.
+        let e = parse(&argv("new -f"), FLAGS, 1).unwrap_err();
+        assert!(e.what.contains("-f"), "{}", e.what);
+        // After --, it is the service's.
+        let a = parse(&argv("dev -- -f"), follow, 1).unwrap();
+        assert!(!a.has("follow"));
+        assert_eq!(a.rest, ["-f"]);
     }
 
     #[test]

@@ -406,6 +406,7 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5026](E5026.md) | `EffectsDrift` | the service had an effect its manifest does not allow |
 | [GIONG-E5027](E5027.md) | `EffectsUnused` | the learning run did not use a manifest rule |
 | [GIONG-E5028](E5028.md) | `EffectsFile` | a manifest or learned file cannot be read |
+| [GIONG-E5029](E5029.md) | `DevWaitTimeout` | the build of the files did not serve or fail in time |
 | [GIONG-E5030](E5030.md) | `BadProjectName` | the project name is not valid |
 | [GIONG-E5031](E5031.md) | `TargetNotEmpty` | the directory for the new project is not empty |
 | [GIONG-E5032](E5032.md) | `BadTemplateChoice` | the template does not offer that choice |

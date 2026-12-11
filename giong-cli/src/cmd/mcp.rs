@@ -46,7 +46,7 @@ pub const COMMAND: Command = Command {
     usage: "giong mcp [--allow-writes]\n\n\
             Speaks the Model Context Protocol on standard input and output: one tool per giong \
             command (doctor, check, explain, clean, ...), each answering with the command's JSON \
-            document (dev: status and logs of the project's giong dev). Register it with your agent: \
+            document (dev: status, wait and logs of the project's giong dev). Register it with your agent: \
             claude mcp add giong -- giong mcp (giong ai init writes .mcp.json for you).\n\n\
             The tools only read unless --allow-writes is given; then they may also change the \
             project (dev --background and stop, clean, fix, env init, db up/migrate/new, record \
@@ -113,11 +113,13 @@ pub const POLICIES: &[Policy] = &[
     ),
     Policy {
         name: "dev",
-        reads: "status (what giong dev serves, its last build) and logs (the service's output)",
+        reads: "status (what giong dev serves, its last build), wait (returns once the build of \
+                the files as they are now serves or has failed) and logs (the service's output)",
         writes: "--background starts the project's giong dev and returns once it serves on \
                  localhost (it rebuilds on every save); stop stops it and what giong started for \
                  the project, data kept",
-        never: "giong dev in the foreground or with --once (they do not return), --lan, stop --all",
+        never: "giong dev in the foreground or with --once, and logs --follow (they do not \
+                return), --lan, stop --all",
         destructive: false,
         idempotent: true,
         access: |words, flags| {
@@ -125,7 +127,8 @@ pub const POLICIES: &[Policy] = &[
                 return Access::Never;
             }
             match words.first().copied() {
-                Some("status" | "logs" | "wait") => Access::Read,
+                Some("logs") if flags.contains(&"follow") => Access::Never,
+                Some("status" | "wait" | "logs") => Access::Read,
                 Some("stop") if flags.contains(&"all") => Access::Never,
                 Some("stop") => Access::Write,
                 None if flags.contains(&"background") => Access::Write,
@@ -472,7 +475,9 @@ pub fn handle(msg: &Value, writes: bool) -> Option<Value> {
                         db up/migrate/new, record save, bench, image, upgrade); db reset, db \
                         down, clean --all, upgrade --self and secrets are not tools: ask the person to run them. To run the \
                         service: dev with background once (it serves on localhost and rebuilds on \
-                        every save), then dev status and dev logs; dev stop when done. Not cargo \
+                        every save), then after each edit dev wait (it returns once the build of \
+                        the files serves or has failed), dev status and dev logs; dev stop when \
+                        done. Not cargo \
                         run, a release build or a container."
                     } else {
                         "giong's commands as tools. Each answers with the command's JSON \
@@ -481,8 +486,9 @@ pub fn handle(msg: &Value, writes: bool) -> Option<Value> {
                         The tools only read: for a change (giong fix, clean, env init, db up, ...) \
                         tell the person the command, or ask them to restart giong mcp with \
                         --allow-writes. The service runs under one giong dev per project (the \
-                        person starts it with giong dev --background): read it with dev status \
-                        and dev logs; do not start another with cargo run or a container."
+                        person starts it with giong dev --background): after an edit, dev wait \
+                        returns once the build of the files serves or has failed; read it with dev \
+                        status and dev logs; do not start another with cargo run or a container."
                     },
                 }),
             )
@@ -1331,6 +1337,8 @@ mod tests {
         assert_eq!(access("dev", &[], &["background"]), Access::Write);
         assert_eq!(access("dev", &["status"], &["all"]), Access::Read);
         assert_eq!(access("dev", &["logs"], &["lines"]), Access::Read);
+        assert_eq!(access("dev", &["wait"], &["timeout"]), Access::Read);
+        assert_eq!(access("dev", &["logs"], &["follow"]), Access::Never);
         assert_eq!(access("dev", &["stop"], &[]), Access::Write);
         assert_eq!(access("dev", &["stop"], &["all"]), Access::Never);
         for here in [

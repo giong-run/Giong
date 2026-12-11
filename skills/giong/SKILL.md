@@ -173,7 +173,9 @@ One project folder, one runner, on this machine, like `npm run dev`:
    watching: fix the code.
 2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing a
    connection.
-3. Try it with `curl` on the printed address.
+3. After each edit, `giong dev wait --json` returns once the build of the files as they are
+   now serves (exit 0), or with the error that stopped it (exit 1); then try it with `curl`
+   on the printed address.
 4. `giong dev status --json` says whether it is building, serving or failed (`state`), its
    `urls` and the last build's first error (`build.error`); `giong dev logs --lines 100` shows
    the service's output and requests.
