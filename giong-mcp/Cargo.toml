@@ -1,6 +1,6 @@
 [package]
 name = "giong-mcp"
-version = "1.6.17"
+version = "1.6.18"
 edition = "2021"
 rust-version = "1.80"
 description = "An MCP server that lets AI agents look inside a running giong service: workers, tasks, pools, profiles"
@@ -13,10 +13,10 @@ categories = ["development-tools::debugging", "asynchronous", "network-programmi
 exclude = ["fuzz/"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.17" }
-giong-http = { path = "../giong-http", version = "1.6.17" }
+giong = { path = "..", version = "1.6.18" }
+giong-http = { path = "../giong-http", version = "1.6.18" }
 # JSON-RPC messages.
-giong-json = { path = "../giong-json", version = "1.6.17" }
+giong-json = { path = "../giong-json", version = "1.6.18" }
 
 [features]
 # The `routes` tool, which lists the routes of the giong-web apps the
@@ -49,8 +49,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-giong-http = { path = "../giong-http", version = "1.6.17", features = ["client"] }
-giong-web = { path = "../giong-web", version = "1.6.17" }
+giong-http = { path = "../giong-http", version = "1.6.18", features = ["client"] }
+giong-web = { path = "../giong-web", version = "1.6.18" }
 
 # Unix sockets made outside giong-mcp in the tests: Windows' standard
 # library has none.

@@ -1,6 +1,6 @@
 [package]
 name = "giong-grpc"
-version = "1.6.17"
+version = "1.6.18"
 edition = "2021"
 rust-version = "1.80"
 description = "gRPC for the giong thread-per-core runtime: servers and clients over giong-http's HTTP/2, messages read as giong-proto views without copies"
@@ -12,13 +12,13 @@ keywords = ["grpc", "rpc", "protobuf", "io-uring", "async"]
 categories = ["network-programming", "asynchronous", "web-programming"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.17" }
-giong-http = { path = "../giong-http", version = "1.6.17", features = ["client"] }
-giong-proto = { path = "../giong-proto", version = "1.6.17" }
-giong-tls = { path = "../giong-tls", version = "1.6.17" }
+giong = { path = "..", version = "1.6.18" }
+giong-http = { path = "../giong-http", version = "1.6.18", features = ["client"] }
+giong-proto = { path = "../giong-proto", version = "1.6.18" }
+giong-tls = { path = "../giong-tls", version = "1.6.18" }
 # gzip message compression: giong's own deflate, already a dependency of
 # giong-http's client.
-giong-flate = { path = "../giong-flate", version = "1.6.17" }
+giong-flate = { path = "../giong-flate", version = "1.6.18" }
 
 [dev-dependencies]
 giong-grpc-build = { path = "../giong-grpc-build" }

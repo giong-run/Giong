@@ -1,6 +1,6 @@
 [package]
 name = "giong-cli"
-version = "1.6.17"
+version = "1.6.18"
 edition = "2021"
 rust-version = "1.80"
 description = "The giong command: start, run, check and ship services on the Gióng async runtime"
@@ -24,7 +24,7 @@ doc = false
 [dependencies]
 # Objects keep their keys in order: giong ai init adds its servers to .mcp.json
 # without reordering the keys a person wrote.
-giong-json = { path = "../giong-json", version = "1.6.17" }
+giong-json = { path = "../giong-json", version = "1.6.18" }
 
 # O_NOFOLLOW for giong's own files in .giong (src/state.rs), the listening
 # sockets giong dev hands to the service (src/devsock.rs), and the file
@@ -42,9 +42,9 @@ unsafe_code = "deny"
 # drive the `giong` binary against it. Unix only: giong-web does not build on
 # Windows. `dev` keeps giong-web's Record in the release test builds CI runs.
 [target.'cfg(unix)'.dev-dependencies]
-giong = { path = "..", version = "1.6.17" }
-giong-web = { path = "../giong-web", version = "1.6.17", features = ["dev"] }
-giong-mcp = { path = "../giong-mcp", version = "1.6.17", features = ["web"] }
+giong = { path = "..", version = "1.6.18" }
+giong-web = { path = "../giong-web", version = "1.6.18", features = ["dev"] }
+giong-mcp = { path = "../giong-mcp", version = "1.6.18", features = ["web"] }
 
 # The e2e tests hold a port bound without listening (tests/e2e/bench.rs),
 # which the standard library cannot do.
