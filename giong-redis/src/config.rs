@@ -3,10 +3,14 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+#[cfg(any(feature = "tls", feature = "sentinel"))]
+use std::sync::Arc;
+#[cfg(feature = "tls")]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::secret::Wiped;
+#[cfg(feature = "tls")]
 use giong_tls::TlsConnector;
 
 use crate::error::Error;
@@ -15,6 +19,9 @@ use crate::error::Error;
 ///
 /// Non-exhaustive, so that other ways to check a server (pinning a
 /// certificate, say) can be added without breaking a `match`.
+///
+/// `Verify` needs the `tls` feature (on by default); without it, `Disable`
+/// is the only variant.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Tls {
@@ -28,6 +35,7 @@ pub enum Tls {
     /// TLS, checking the server's certificate with this connector: against
     /// its trusted authorities, and against the host name the client
     /// connects to.
+    #[cfg(feature = "tls")]
     Verify(TlsConnector),
 }
 
@@ -35,6 +43,7 @@ impl fmt::Debug for Tls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Tls::Disable => f.write_str("Disable"),
+            #[cfg(feature = "tls")]
             Tls::Verify(_) => f.write_str("Verify(..)"),
         }
     }
@@ -70,6 +79,7 @@ impl std::ops::Deref for Password {
 /// use std::time::Duration;
 /// use giong_redis::Config;
 ///
+/// # #[cfg(feature = "tls")] // rediss:// needs it
 /// let config = Config::from_url("rediss://app:secret@cache.internal:6380/2")?;
 ///
 /// let same_place = Config::new()
@@ -90,7 +100,9 @@ impl std::ops::Deref for Password {
 /// [`tls`](Self::tls) asks for it: the server's certificate is checked
 /// against the certificate authorities installed on the machine (or those
 /// given), and against the host name. `redis://` and a Unix socket do not
-/// use TLS.
+/// use TLS. TLS needs the `tls` feature (on by default): without it, a
+/// `rediss://` URL fails with [`ErrorKind::Config`](crate::ErrorKind)
+/// (`GIONG-E3201`), which names the feature.
 ///
 /// **A password is not sent in clear text to another machine**: with a
 /// password, a `redis://` connection to anything but a loopback address
@@ -111,6 +123,7 @@ pub struct Config {
     pub(crate) database: u32,
     pub(crate) client_name: Option<String>,
     tls: Option<Tls>,
+    #[cfg(feature = "tls")]
     system_roots: Arc<OnceLock<Result<TlsConnector, String>>>,
     pub(crate) connect_timeout: Duration,
     pub(crate) response_timeout: Duration,
@@ -165,6 +178,7 @@ impl Config {
             database: 0,
             client_name: None,
             tls: None,
+            #[cfg(feature = "tls")]
             system_roots: Arc::new(OnceLock::new()),
             connect_timeout: Duration::from_secs(10),
             response_timeout: Duration::from_secs(30),
@@ -317,9 +331,11 @@ impl Config {
     /// ```
     /// use giong_redis::Config;
     ///
+    /// # #[cfg(feature = "tls")] // rediss:// needs it
     /// let config = Config::from_url("rediss://app:secret@cache")?
     ///     .sentinels("mymaster", &["10.0.0.1:26379", "10.0.0.2:26379", "10.0.0.3"]);
     /// // The same, as a URL:
+    /// # #[cfg(feature = "tls")]
     /// let same = Config::from_url(
     ///     "rediss+sentinel://app:secret@10.0.0.1:26379,10.0.0.2:26379,10.0.0.3/mymaster",
     /// )?;
@@ -459,22 +475,51 @@ impl Config {
     /// The connector to use, or `None` for no TLS. Without TLS chosen
     /// either way, a password bound for another machine is refused rather
     /// than sent in clear text.
+    #[cfg(feature = "tls")]
     pub(crate) fn tls_connector(&self) -> Result<Option<TlsConnector>, Error> {
         match (&self.tls, &self.host) {
-            (_, Host::Unix(_)) | (Some(Tls::Disable), _) => Ok(None),
-            (Some(Tls::Verify(connector)), _) => Ok(Some(connector.clone())),
+            (Some(Tls::Verify(connector)), Host::Tcp(_)) => Ok(Some(connector.clone())),
+            _ => self.check_plain().map(|()| None),
+        }
+    }
+
+    /// `Ok` when a connection with this configuration may go without TLS:
+    /// over a Unix socket, with TLS turned off, or with no password for
+    /// another machine. Without the `tls` feature, every connection is
+    /// checked with this alone.
+    pub(crate) fn check_plain(&self) -> Result<(), Error> {
+        match (&self.tls, &self.host) {
+            (_, Host::Unix(_)) | (Some(Tls::Disable), _) => Ok(()),
+            #[cfg(feature = "tls")]
+            (Some(Tls::Verify(_)), _) => Ok(()),
             (None, _) if self.has_password() && !self.is_local() => Err(Error::config(format!(
                 "giong-redis does not send a password in clear text to another machine ({}): \
-                 anyone on the path could read it. Use rediss:// (TLS), or, on a network you \
+                 anyone on the path could read it. Use rediss:// (TLS{}), or, on a network you \
                  trust, add ?tls=disable to the URL (Config::tls(Tls::Disable) in code)",
-                self.target()
+                self.target(),
+                if cfg!(feature = "tls") {
+                    ""
+                } else {
+                    ", which needs giong-redis's `tls` feature, on by default"
+                }
             ))),
-            (None, _) => Ok(None),
+            (None, _) => Ok(()),
         }
+    }
+
+    /// What a connection checks before it starts: `Ok(true)` when it goes
+    /// without TLS.
+    #[cfg(test)]
+    pub(crate) fn plain(&self) -> Result<bool, Error> {
+        #[cfg(feature = "tls")]
+        return self.tls_connector().map(|tls| tls.is_none());
+        #[cfg(not(feature = "tls"))]
+        return self.check_plain().map(|()| true);
     }
 
     /// TLS checked against the machine's certificate authorities, loaded
     /// once for all clones of this configuration.
+    #[cfg(feature = "tls")]
     fn system_tls(&self) -> Result<TlsConnector, Error> {
         let roots = self
             .system_roots
@@ -642,6 +687,13 @@ fn parse(url: &str) -> Result<Config, Error> {
     match scheme {
         "redis" | "rediss" | "redis+sentinel" | "rediss+sentinel" => {
             tls = scheme.starts_with("rediss");
+            if tls && cfg!(not(feature = "tls")) {
+                return Err(Error::config(format!(
+                    "a {scheme}:// URL asks for TLS, which needs giong-redis's `tls` feature: \
+                     it is on by default, so remove default-features = false from its line in \
+                     Cargo.toml (or write redis:// on a network you trust)"
+                )));
+            }
             let sentinel = scheme.ends_with("+sentinel");
             if sentinel && cfg!(not(feature = "sentinel")) {
                 return Err(Error::config(format!(
@@ -802,13 +854,21 @@ fn parse(url: &str) -> Result<Config, Error> {
                 "cacert is for TLS, which a redis:// URL does not use; write rediss://",
             ));
         }
-        let pem = std::fs::read(&path)
-            .map_err(|e| Error::config(format!("cannot read the cacert file {path}: {e}")))?;
-        let connector = TlsConnector::with_root_pem(&pem)
-            .map_err(|e| Error::config(format!("the cacert file {path} is not usable: {e}")))?;
-        config.tls = Some(Tls::Verify(connector));
+        #[cfg(not(feature = "tls"))]
+        let _ = path;
+        #[cfg(feature = "tls")]
+        {
+            let pem = std::fs::read(&path)
+                .map_err(|e| Error::config(format!("cannot read the cacert file {path}: {e}")))?;
+            let connector = TlsConnector::with_root_pem(&pem)
+                .map_err(|e| Error::config(format!("the cacert file {path} is not usable: {e}")))?;
+            config.tls = Some(Tls::Verify(connector));
+        }
     } else if tls {
-        config.tls = Some(Tls::Verify(config.system_tls()?));
+        #[cfg(feature = "tls")]
+        {
+            config.tls = Some(Tls::Verify(config.system_tls()?));
+        }
     }
     Ok(config)
 }
@@ -830,6 +890,36 @@ mod tests {
         assert_eq!(c.host, Host::Unix("C:/run/redis.sock".into()));
     }
 
+    /// Without the `tls` feature, a URL that asks for TLS fails with
+    /// GIONG-E3201 naming the feature; the rest works as with it.
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn without_the_tls_feature_rediss_names_the_feature() {
+        use giong::error::Code;
+        for url in [
+            "rediss://cache.internal",
+            "rediss://:pw@cache.internal/?cacert=/ca.pem",
+            "rediss+sentinel://s1/m",
+        ] {
+            let e = Config::from_url(url).unwrap_err();
+            assert_eq!(e.kind(), crate::ErrorKind::Config, "{url}");
+            assert_eq!(e.giong_code(), Code::RedisConfig, "{url}");
+            assert!(e.to_string().contains("`tls` feature"), "{url}: {e}");
+        }
+        // A password for another machine: refused, and the way to TLS named.
+        let c = Config::from_url("redis://:pw@cache.internal").unwrap();
+        let e = c.plain().unwrap_err();
+        assert!(e.to_string().contains("`tls` feature"), "{e}");
+        assert!(Config::from_url("redis://:pw@cache.internal/?tls=disable")
+            .unwrap()
+            .plain()
+            .unwrap());
+        assert!(Config::from_url("redis://cache.internal")
+            .unwrap()
+            .plain()
+            .unwrap());
+    }
+
     #[test]
     fn urls_are_read_strictly() {
         let c =
@@ -841,18 +931,18 @@ mod tests {
         assert_eq!(c.database, 3);
         assert_eq!(c.client_name.as_deref(), Some("web"));
         // A password for another machine is not sent in clear text...
-        let refused = c.tls_connector().unwrap_err();
+        let refused = c.plain().unwrap_err();
         assert_eq!(refused.kind(), crate::ErrorKind::Config);
         assert!(refused.to_string().contains("rediss://"), "{refused}");
         // ...unless the URL says the network is trusted,
         let c = Config::from_url("redis://:pw@cache.internal/?tls=disable").unwrap();
-        assert!(c.tls_connector().unwrap().is_none());
+        assert!(c.plain().unwrap());
         // or the code does.
         let c = Config::new()
             .host("10.0.0.7")
             .password("pw")
             .tls(Tls::Disable);
-        assert!(c.tls_connector().unwrap().is_none());
+        assert!(c.plain().unwrap());
         // Without a password, or to this machine, nothing secret goes out.
         for url in [
             "redis://cache.internal",
@@ -863,7 +953,7 @@ mod tests {
             "redis+unix:///run/redis.sock",
         ] {
             let c = Config::from_url(url).unwrap();
-            assert!(c.tls_connector().unwrap().is_none(), "{url}");
+            assert!(c.plain().unwrap(), "{url}");
         }
         assert!(Config::from_url("rediss://h/?tls=disable").is_err());
         assert!(Config::from_url("redis://h/?tls=verify").is_err());

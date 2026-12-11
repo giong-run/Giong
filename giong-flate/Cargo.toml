@@ -1,6 +1,6 @@
 [package]
 name = "giong-flate"
-version = "1.6.17"
+version = "1.6.18"
 edition = "2021"
 rust-version = "1.80"
 description = "deflate, zlib and gzip for giong: compression and decompression in safe Rust (vector checksums and a BMI2 decode loop aside), in steps or at once, with limits against decompression bombs"

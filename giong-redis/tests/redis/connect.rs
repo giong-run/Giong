@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use giong_redis::{cmd, Client, Config, ErrorKind, Tls, TlsConnector, Value};
+use giong_redis::{cmd, Client, Config, ErrorKind, Value};
+#[cfg(feature = "tls")]
+use giong_redis::{Tls, TlsConnector};
 
 use crate::server::{closed_port, APP};
 use crate::{key, run};
@@ -90,40 +92,18 @@ fn unix_sockets_and_tls() {
             assert_eq!(unix.get::<String>(&k).await.unwrap(), "u");
         }
 
-        for host in ["localhost", "127.0.0.1"] {
-            let tls = Client::connect(&server.tls(host)).await.unwrap();
-            assert_eq!(tls.get::<String>(&k).await.unwrap(), "u");
+        #[cfg(feature = "tls")]
+        tls(server, &k).await;
+        #[cfg(not(feature = "tls"))]
+        {
+            // Without the `tls` feature, rediss:// is refused before
+            // connecting, naming the feature.
+            let url = format!("rediss://localhost:{}/0", server.tls_port);
+            let e = Config::from_url(&url).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.to_string().contains("`tls` feature"), "{e}");
         }
-        let url = format!(
-            "rediss://localhost:{}/0?cacert={}",
-            server.tls_port,
-            server.ca_path().display()
-        );
-        let tls = Client::connect(&Config::from_url(&url).unwrap())
-            .await
-            .unwrap();
-        tls.ping().await.unwrap();
-
-        // Another authority does not vouch for the server.
-        let stranger = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let e = Client::connect(&server.tcp().host("localhost").port(server.tls_port).tls(
-            Tls::Verify(TlsConnector::with_root_pem(stranger.cert.pem().as_bytes()).unwrap()),
-        ))
-        .await
-        .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Connect);
-        assert!(e.to_string().contains("TLS handshake failed"), "{e}");
-        // TLS to the plain port, and plain to the TLS port, both fail.
-        // (The plain port waits for the end of a line that never comes.)
-        let e = Client::connect(
-            &server
-                .tls("localhost")
-                .port(server.port)
-                .connect_timeout(Duration::from_millis(500)),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Connect);
+        // Plain to the TLS port fails.
         let e = Client::connect(
             &server
                 .tcp()
@@ -134,6 +114,44 @@ fn unix_sockets_and_tls() {
         .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Connect);
     });
+}
+
+#[cfg(feature = "tls")]
+async fn tls(server: &crate::server::Server, k: &str) {
+    for host in ["localhost", "127.0.0.1"] {
+        let tls = Client::connect(&server.tls(host)).await.unwrap();
+        assert_eq!(tls.get::<String>(&k).await.unwrap(), "u");
+    }
+    let url = format!(
+        "rediss://localhost:{}/0?cacert={}",
+        server.tls_port,
+        server.ca_path().display()
+    );
+    let tls = Client::connect(&Config::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    tls.ping().await.unwrap();
+
+    // Another authority does not vouch for the server.
+    let stranger = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let e = Client::connect(&server.tcp().host("localhost").port(server.tls_port).tls(
+        Tls::Verify(TlsConnector::with_root_pem(stranger.cert.pem().as_bytes()).unwrap()),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Connect);
+    assert!(e.to_string().contains("TLS handshake failed"), "{e}");
+    // TLS to the plain port fails too. (The plain port waits for the
+    // end of a line that never comes.)
+    let e = Client::connect(
+        &server
+            .tls("localhost")
+            .port(server.port)
+            .connect_timeout(Duration::from_millis(500)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Connect);
 }
 
 #[test]

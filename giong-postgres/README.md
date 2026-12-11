@@ -4,8 +4,8 @@ A PostgreSQL client and connection pool for the [giong](../README.md) runtime. I
 
 ```toml
 [dependencies]
-giong = "1.6.17"
-giong-postgres = "1.6.17"
+giong = "1.6.18"
+giong-postgres = "1.6.18"
 ```
 
 ```rust,no_run
@@ -90,6 +90,14 @@ A URL is `postgres://user:password@host:port/dbname?param=value` (`postgresql://
 | Anywhere else | TLS, with the certificate checked against the certificate authorities installed on the machine and against the host name. |
 
 `sslmode=disable` turns TLS off. `require`, `verify-ca` and `verify-full` all check the certificate and the host name, which is stricter than libpq (libpq checks nothing for `require`). `prefer` and `allow` are refused, because they fall back to an unencrypted connection without saying so. `sslrootcert=/path/ca.pem` trusts only that authority; in code, use `Tls::Verify(TlsConnector::with_root_pem(..)?)`. When TLS is requested and the server does not support it, connecting fails.
+
+**Without TLS compiled in.** TLS is the `tls` feature, on by default. A service that only reaches PostgreSQL over a Unix socket, on this machine or on a network it trusts can leave it out, and giong-tls and rustls are then not compiled (a clean debug build of the project `giong new --db postgres` writes took 28% less time on a 4-core machine, 13.4 s against 9.6 s: [measurements](../bench/results/devkit/tls-feature-2026-12-11/README.md)):
+
+```toml
+giong-postgres = { version = "1.6", default-features = false }
+```
+
+Without it, `Tls::Verify` and `TlsConnector` do not exist, and a connection that would use TLS fails with [E3001](../docs/errors/E3001.md) naming the feature: `sslmode=require`, `verify-ca`, `verify-full` or `sslrootcert` in a URL when it is read, and a TCP connection to anything but a loopback address without `sslmode=disable` (`Config::tls(Tls::Disable)`) when it opens. A remote host is never reached in clear text unless the configuration says so. `sslmode=prefer` and `allow` stay refused: unlike libpq built without SSL, which takes `prefer` as clear text, a URL that works without the feature must mean the same with it.
 
 A clear-text password is never sent over an unencrypted connection to another machine: the connection fails with `ErrorKind::Auth` instead.
 

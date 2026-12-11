@@ -23,11 +23,14 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use giong_postgres::{Config, Tls, TlsConnector};
+use giong_postgres::Config;
+#[cfg(feature = "tls")]
+use giong_postgres::{Tls, TlsConnector};
 
 pub struct Server {
     pub port: u16,
     pub socket_dir: PathBuf,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     pub ca_pem: Vec<u8>,
 }
 
@@ -90,6 +93,7 @@ impl Server {
     }
 
     /// A user over TCP with TLS, trusting the test authority.
+    #[cfg(feature = "tls")]
     pub fn tls(&self, host: &str, (user, password): (&str, &str)) -> Config {
         Config::new()
             .host(host)

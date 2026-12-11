@@ -5,6 +5,7 @@ use crate::error::Error;
 use crate::types::Type;
 
 pub(crate) const PROTOCOL_3_0: i32 = 196_608;
+#[cfg(feature = "tls")]
 const SSL_REQUEST: i32 = 80_877_103;
 const CANCEL_REQUEST: i32 = 80_877_102;
 
@@ -64,6 +65,7 @@ pub(crate) fn startup(out: &mut Vec<u8>, params: &[(&str, &str)]) -> Result<(), 
     })
 }
 
+#[cfg(feature = "tls")]
 pub(crate) fn ssl_request(out: &mut Vec<u8>) {
     out.extend_from_slice(&8i32.to_be_bytes());
     out.extend_from_slice(&SSL_REQUEST.to_be_bytes());

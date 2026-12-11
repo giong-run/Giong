@@ -908,6 +908,7 @@ fn dropping_the_client_closes_the_session_and_leaks_nothing() {
     });
 }
 
+#[cfg(feature = "tls")]
 #[test]
 fn tls_and_tcp_connections_behave_the_same() {
     run(|s| async move {

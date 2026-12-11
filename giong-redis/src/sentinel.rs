@@ -582,23 +582,12 @@ mod tests {
         let c = Config::new()
             .sentinels("m", &["10.0.0.1"])
             .sentinel_password("sp");
-        let e = c
-            .for_sentinel("10.0.0.1", 26379)
-            .tls_connector()
-            .unwrap_err();
+        let e = c.for_sentinel("10.0.0.1", 26379).plain().unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Config);
         let c = c.tls(crate::Tls::Disable);
-        assert!(c
-            .for_sentinel("10.0.0.1", 26379)
-            .tls_connector()
-            .unwrap()
-            .is_none());
+        assert!(c.for_sentinel("10.0.0.1", 26379).plain().unwrap());
         // Without one, nothing secret goes to the sentinels.
         let c = Config::new().password("pw").sentinels("m", &["10.0.0.1"]);
-        assert!(c
-            .for_sentinel("10.0.0.1", 26379)
-            .tls_connector()
-            .unwrap()
-            .is_none());
+        assert!(c.for_sentinel("10.0.0.1", 26379).plain().unwrap());
     }
 }
