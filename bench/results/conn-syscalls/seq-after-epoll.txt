@@ -1,0 +1,121 @@
+T close(3)                          = 0
+T close(3)                          = 0
+T close(3)                          = 0
+T close(3)                          = 0
+T close(3)                          = 0
+T close(3)                          = 0
+T close(3)                          = 0
+T close(3)                          = 0
+T ioctl(4, FIONBIO, [1])            = 0
+T epoll_ctl(3, EPOLL_CTL_ADD, 4, {events=EPOLLIN, data={u32=4294967295, u64=18446744073709551615}}) = 0
+T epoll_ctl(3, EPOLL_CTL_ADD, 5, {events=EPOLLIN, data={u32=4294967294, u64=18446744073709551614}}) = 0
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP) = 6
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=4294967303}}) = 0
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+T ioctl(6, FIONBIO, [1])            = 0
+T epoll_ctl(3, EPOLL_CTL_ADD, 6, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=6, u64=8589934598}}) = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 8
+T epoll_ctl(3, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=8, u64=12884901896}}) = 0
+T recvfrom(8, 0x7f120f800000, 16384, MSG_DONTWAIT, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+T epoll_pwait2(3, [{events=EPOLLOUT, data={u32=7, u64=4294967303}}, {events=EPOLLOUT, data={u32=8, u64=12884901896}}], 1024, {tv_sec=0, tv_nsec=189284224}, NULL, 0) = 2
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+T sendto(7, "x", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T epoll_pwait2(3, [{events=EPOLLIN|EPOLLOUT, data={u32=8, u64=12884901896}}], 1024, NULL, NULL, 0) = 1
+T recvfrom(8, "x", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T sendto(8, "y", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T close(8)                          = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = -1 EAGAIN (Resource temporarily unavailable)
+T epoll_pwait2(3, [{events=EPOLLIN|EPOLLOUT|EPOLLRDHUP, data={u32=7, u64=4294967303}}], 1024, NULL, NULL, 0) = 1
+T recvfrom(7, "y", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T close(7)                          = 0
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=17179869191}}) = 0
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+T epoll_pwait2(3, [{events=EPOLLOUT, data={u32=7, u64=17179869191}}, {events=EPOLLIN, data={u32=6, u64=8589934598}}], 1024, {tv_sec=0, tv_nsec=188379642}, NULL, 0) = 2
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+T sendto(7, "x", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 8
+T epoll_ctl(3, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=8, u64=21474836488}}) = 0
+T recvfrom(8, "x", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T sendto(8, "y", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T close(8)                          = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = -1 EAGAIN (Resource temporarily unavailable)
+T epoll_pwait2(3, [{events=EPOLLIN|EPOLLOUT|EPOLLRDHUP, data={u32=7, u64=17179869191}}], 1024, NULL, NULL, 0) = 1
+T recvfrom(7, "y", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T close(7)                          = 0
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=25769803783}}) = 0
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+T epoll_pwait2(3, [{events=EPOLLOUT, data={u32=7, u64=25769803783}}, {events=EPOLLIN, data={u32=6, u64=8589934598}}], 1024, {tv_sec=0, tv_nsec=188134547}, NULL, 0) = 2
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+T sendto(7, "x", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 8
+T epoll_ctl(3, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=8, u64=30064771080}}) = 0
+T recvfrom(8, "x", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T sendto(8, "y", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T close(8)                          = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = -1 EAGAIN (Resource temporarily unavailable)
+T epoll_pwait2(3, [{events=EPOLLIN|EPOLLOUT|EPOLLRDHUP, data={u32=7, u64=25769803783}}], 1024, NULL, NULL, 0) = 1
+T recvfrom(7, "y", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T close(7)                          = 0
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=34359738375}}) = 0
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+T epoll_pwait2(3, [{events=EPOLLOUT, data={u32=7, u64=34359738375}}, {events=EPOLLIN, data={u32=6, u64=8589934598}}], 1024, {tv_sec=0, tv_nsec=187950560}, NULL, 0) = 2
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+T sendto(7, "x", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 8
+T epoll_ctl(3, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=8, u64=38654705672}}) = 0
+T recvfrom(8, "x", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T sendto(8, "y", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T close(8)                          = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = -1 EAGAIN (Resource temporarily unavailable)
+T epoll_pwait2(3, [{events=EPOLLIN|EPOLLOUT|EPOLLRDHUP, data={u32=7, u64=34359738375}}], 1024, NULL, NULL, 0) = 1
+T recvfrom(7, "y", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T close(7)                          = 0
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=42949672967}}) = 0
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+T epoll_pwait2(3, [{events=EPOLLOUT, data={u32=7, u64=42949672967}}, {events=EPOLLIN, data={u32=6, u64=8589934598}}], 1024, {tv_sec=0, tv_nsec=187740669}, NULL, 0) = 2
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+T sendto(7, "x", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 8
+T epoll_ctl(3, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=8, u64=47244640264}}) = 0
+T recvfrom(8, "x", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T sendto(8, "y", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T close(8)                          = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = -1 EAGAIN (Resource temporarily unavailable)
+T epoll_pwait2(3, [{events=EPOLLIN|EPOLLOUT|EPOLLRDHUP, data={u32=7, u64=42949672967}}], 1024, NULL, NULL, 0) = 1
+T recvfrom(7, "y", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T close(7)                          = 0
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=51539607559}}) = 0
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+T epoll_pwait2(3, [{events=EPOLLOUT, data={u32=7, u64=51539607559}}, {events=EPOLLIN, data={u32=6, u64=8589934598}}], 1024, {tv_sec=0, tv_nsec=187363389}, NULL, 0) = 2
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+T sendto(7, "x", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 8
+T epoll_ctl(3, EPOLL_CTL_ADD, 8, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=8, u64=55834574856}}) = 0
+T recvfrom(8, "x", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T sendto(8, "y", 1, MSG_DONTWAIT|MSG_NOSIGNAL, NULL, 0) = 1
+T close(8)                          = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = -1 EAGAIN (Resource temporarily unavailable)
+T epoll_pwait2(3, [{events=EPOLLIN|EPOLLOUT|EPOLLRDHUP, data={u32=7, u64=51539607559}}], 1024, NULL, NULL, 0) = 1
+T recvfrom(7, "y", 16384, MSG_DONTWAIT, NULL, NULL) = 1
+T close(7)                          = 0
+T socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=60129542151}}) = 0
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+T epoll_pwait2(3, [{events=EPOLLOUT, data={u32=7, u64=60129542151}}, {events=EPOLLIN, data={u32=6, u64=8589934598}}], 1024, {tv_sec=0, tv_nsec=186945737}, NULL, 0) = 2
+T connect(7, {sa_family=AF_INET, sin_port=htons(39925), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+T close(7)                          = 0
+T accept4(6, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 7
+T epoll_ctl(3, EPOLL_CTL_ADD, 7, {events=EPOLLIN|EPOLLPRI|EPOLLOUT|EPOLLRDHUP|EPOLLET, data={u32=7, u64=64424509447}}) = 0
+T recvfrom(7, "", 16384, MSG_DONTWAIT, NULL, NULL) = 0
+T close(7)                          = 0
+T close(6)                          = 0
+T close(3)                          = 0
+T close(5)                          = 0
+T close(4)                          = 0
+T +++ exited with 0 +++

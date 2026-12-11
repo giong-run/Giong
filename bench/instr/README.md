@@ -51,7 +51,7 @@ instructions per request.
 | `timeout` | a timeout around a future that is ready at once | 98 | 98 |
 | `tcp-echo` | 64 bytes to an echo task and back over TCP | 3,196 | 4,134 |
 | `udp-echo` | a 64-byte datagram to an echo task and back | 3,712 | 4,454 |
-| `conn-churn` | connect, accept, one byte each way, close: a short-lived TCP connection | 9,191 | 8,115 |
+| `conn-churn` | connect, accept, one byte each way, close: a short-lived TCP connection | 9,201 | 7,964 |
 | `file-read` | read 4 KiB at an offset of an open file (page cache) | 190 | 242 |
 | `http1` | giong-http server, `GET /json` over HTTP/1.1 keep-alive, raw client | 6,419 | 7,238 |
 | `http1-browser` | the same with a browser's request: 15 header fields, 767 bytes | 13,958 | 14,737 |
@@ -63,6 +63,15 @@ instructions per request.
 | `redis-get` | giong-redis `GET` against a fake server | 7,177 | 7,825 |
 | `postgres-query` | giong-postgres query, one parameter, one row, fake server | 9,542 | 10,368 |
 | `mysql-query` | giong-mysql query, one parameter, one row, fake server | 13,034 | 13,861 |
+
+On the epoll driver a TCP connection makes 15 system calls instead of 19: giong's sockets
+are made non-blocking where they are made (`SOCK_NONBLOCK`) instead of by an `ioctl`, a
+connect ends with a second `connect` instead of `getsockopt` and `getpeername`, and a new
+client stream skips a first receive that would find nothing
+(`changelog.d/perf-epoll-connection-syscalls.md`): `conn-churn` 8,113 to 7,962 on epoll
+(−1.9%) and 9,191 to 9,200 on io_uring (+0.1%, the driver's choice read on each connect and
+carried with each accepted socket), the other cases within 0.07%
+([`bench/results/conn-syscalls/`](../results/conn-syscalls/README.md)).
 
 The oneshot channel keeps its state in one atomic word instead of a mutex and two flags, and
 a task whose waker nobody else holds starts its poll with a plain store instead of an atomic
