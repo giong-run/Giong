@@ -826,13 +826,9 @@ fn grants(args: &Map) -> Result<Value, String> {
 
 #[cfg(feature = "web")]
 async fn routes(state: &State) -> Value {
-    let lists = ask_all(state, || async {
-        giong_web::RouteList::live()
-            .iter()
-            .map(|l| l.to_json())
-            .collect::<Vec<String>>()
-    })
-    .await;
+    // giong-web registers its route lists with giong; without giong-web in
+    // the process the lists are empty.
+    let lists = ask_all(state, || async { giong::observe::route_lists() }).await;
     // Keyed by the app's JSON, in the order first seen.
     let mut apps: Vec<(String, Vec<usize>)> = Vec::new();
     let mut unanswered = Vec::new();

@@ -17,13 +17,15 @@ giong = { path = "..", version = "1.6.17" }
 giong-http = { path = "../giong-http", version = "1.6.17" }
 # JSON-RPC messages.
 giong-json = { path = "../giong-json", version = "1.6.17" }
-# The `routes` tool: the routes of the giong-web apps the workers serve.
-giong-web = { path = "../giong-web", version = "1.6.17", optional = true }
 
 [features]
 # The `routes` tool, which lists the routes of the giong-web apps the
-# service's workers serve (`giong_web::RouteList::live`).
-web = ["dep:giong-web"]
+# service's workers serve (`giong_web::RouteList::live`). giong-web hands
+# them over through giong (`giong::observe::route_lists`, hidden), so this
+# feature does not pull giong-web in, and giong-mcp compiles beside it
+# instead of after it. Without giong-web in the service the tool answers
+# with an empty list and why.
+web = []
 # The `grants` tool, which lists the capability grants alive in the process
 # and their latest refusals (giong's `unstable-grants`). Off by default.
 unstable-grants = ["giong/unstable-grants"]
