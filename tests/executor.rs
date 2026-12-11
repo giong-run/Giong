@@ -499,12 +499,14 @@ fn tick() -> u64 {
 }
 
 /// `spawn_at_turn_end`'s task runs in the same turn, after the batch's
-/// other tasks; a plain spawn's runs in the next turn.
+/// other tasks; a plain spawn's runs in the next turn (without
+/// `Builder::lifo_slot`, which would poll it right after its spawner).
 #[test]
 fn a_task_spawned_for_the_turn_end_runs_after_the_batch_in_the_same_turn() {
     let log: Rc<RefCell<Vec<(&str, u64)>>> = Rc::default();
     let l = log.clone();
-    giong::block_on(async move {
+    let rt = giong::Builder::new().lifo_slot(false);
+    rt.block_on(async move {
         let (l1, l2) = (l.clone(), l.clone());
         let a = giong::spawn(async move {
             let l3 = l1.clone();
@@ -519,7 +521,8 @@ fn a_task_spawned_for_the_turn_end_runs_after_the_batch_in_the_same_turn() {
         let b = giong::spawn(async move { l2.borrow_mut().push(("b", tick())) });
         a.await.unwrap();
         b.await.unwrap();
-    });
+    })
+    .unwrap();
     let log = log.borrow();
     let names: Vec<&str> = log.iter().map(|e| e.0).collect();
     assert_eq!(names, ["a", "b", "late", "plain"], "{log:?}");
@@ -529,11 +532,13 @@ fn a_task_spawned_for_the_turn_end_runs_after_the_batch_in_the_same_turn() {
 
 /// `yield_to_turn_end` resumes after the batch's other tasks, in the same
 /// turn; at the batch's end already, or outside a task, it returns at once.
+/// (In the order of spawn: without `Builder::lifo_slot`.)
 #[test]
 fn yield_to_turn_end_resumes_after_the_batch_in_the_same_turn() {
     let log: Rc<RefCell<Vec<(&str, u64)>>> = Rc::default();
     let l = log.clone();
-    giong::block_on(async move {
+    let rt = giong::Builder::new().lifo_slot(false);
+    rt.block_on(async move {
         let (l1, l2) = (l.clone(), l.clone());
         let a = giong::spawn(async move {
             l1.borrow_mut().push(("a1", tick()));
@@ -546,7 +551,8 @@ fn yield_to_turn_end_resumes_after_the_batch_in_the_same_turn() {
         let b = giong::spawn(async move { l2.borrow_mut().push(("b", tick())) });
         a.await.unwrap();
         b.await.unwrap();
-    });
+    })
+    .unwrap();
     let log = log.borrow();
     let names: Vec<&str> = log.iter().map(|e| e.0).collect();
     assert_eq!(names, ["a1", "b", "a2", "a3"], "{log:?}");
@@ -772,7 +778,7 @@ fn short_polls_first_polls_a_long_task_after_the_short_ones() {
             })
             .unwrap()
     }
-    let fifo = log(giong::Builder::new());
+    let fifo = log(giong::Builder::new().lifo_slot(false));
     assert!(fifo.chunks(4).all(|t| t == [0, 1, 2, 3]), "{fifo:?}");
     // A short task's poll that the thread spends preempted (a busy runner,
     // ThreadSanitizer on arm64) takes over 50 us and is ranked long, as it
@@ -961,4 +967,369 @@ fn an_aborted_task_whose_future_panics_while_dropped_still_resolves_its_handle()
             result.as_ref().map_err(|e| e.is_panic())
         );
     });
+}
+
+// ------------------------------------------------------------ Builder::lifo_slot
+
+/// A task that waits until `ready` is set, keeping its waker in `waker`.
+fn wait_for(
+    ready: Rc<Cell<bool>>,
+    waker: Rc<RefCell<Option<std::task::Waker>>>,
+) -> impl Future<Output = ()> {
+    std::future::poll_fn(move |cx| {
+        if ready.get() {
+            return std::task::Poll::Ready(());
+        }
+        *waker.borrow_mut() = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    })
+}
+
+/// A consumer `c` waits; a producer `p` waits for the main future, then
+/// wakes `c`, logs `p` and (with `then_yield`) yields and logs `p2`. The
+/// main future spawns three fillers, each logging `f` once, and then starts
+/// `p`: the run queue holds the fillers, then `p`.
+fn hand_over_order(builder: giong::Builder, then_yield: bool, profile: bool) -> Vec<&'static str> {
+    builder
+        .block_on(async move {
+            if profile {
+                giong::handle().set_profiling(true);
+            }
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let ready = Rc::new(Cell::new(false));
+            let waker = Rc::new(RefCell::new(None::<std::task::Waker>));
+            let start = Rc::new(Cell::new(false));
+            let start_waker = Rc::new(RefCell::new(None::<std::task::Waker>));
+            let mut handles = Vec::new();
+            {
+                let (log, ready, waker) = (log.clone(), ready.clone(), waker.clone());
+                handles.push(giong::spawn(async move {
+                    wait_for(ready, waker).await;
+                    log.borrow_mut().push("c");
+                }));
+            }
+            {
+                let (log, ready, waker) = (log.clone(), ready.clone(), waker.clone());
+                let (start, start_waker) = (start.clone(), start_waker.clone());
+                handles.push(giong::spawn(async move {
+                    wait_for(start, start_waker).await;
+                    ready.set(true);
+                    waker.borrow_mut().take().expect("c waits").wake();
+                    log.borrow_mut().push("p");
+                    if then_yield {
+                        giong::yield_now().await;
+                        log.borrow_mut().push("p2");
+                    }
+                }));
+            }
+            // `c` and `p` wait from here on.
+            giong::yield_now().await;
+            giong::yield_now().await;
+            for _ in 0..3 {
+                let log = log.clone();
+                handles.push(giong::spawn(async move {
+                    log.borrow_mut().push("f");
+                }));
+            }
+            start.set(true);
+            start_waker.borrow_mut().take().expect("p waits").wake();
+            for h in handles {
+                h.await.unwrap();
+            }
+            if profile {
+                giong::handle().set_profiling(false);
+            }
+            let log = log.borrow().clone();
+            log
+        })
+        .unwrap()
+}
+
+/// With the slot, the task a poll wakes (or spawns) is polled right after
+/// that poll, ahead of the tasks queued before it; without, it waits for
+/// its turn behind them.
+#[test]
+fn lifo_slot_polls_a_woken_task_right_after_the_task_that_woke_it() {
+    let fifo = hand_over_order(giong::Builder::new().lifo_slot(false), false, false);
+    assert_eq!(fifo, ["f", "f", "f", "p", "c"]);
+    let lifo = hand_over_order(giong::Builder::new().lifo_slot(true), false, false);
+    assert_eq!(lifo, ["p", "c", "f", "f", "f"]);
+}
+
+/// A task that wakes another and then itself (`yield_now`) does not take
+/// the slot: the task it woke does, and it goes to the back of the queue.
+#[test]
+fn lifo_slot_leaves_a_task_that_wakes_itself_at_the_back_of_the_queue() {
+    let fifo = hand_over_order(giong::Builder::new().lifo_slot(false), true, false);
+    assert_eq!(fifo, ["f", "f", "f", "p", "c", "p2"]);
+    let lifo = hand_over_order(giong::Builder::new().lifo_slot(true), true, false);
+    assert_eq!(lifo, ["p", "c", "f", "f", "f", "p2"]);
+}
+
+/// Tasks that only yield keep their order with the slot: the last one
+/// spawned runs first (spawned by the main future's poll, it took the slot),
+/// and none is polled twice in a row, since a task that wakes itself goes to
+/// the back of the queue.
+#[test]
+fn lifo_slot_does_not_poll_a_yielding_task_twice_in_a_row() {
+    fn log(builder: giong::Builder) -> Vec<usize> {
+        builder
+            .block_on(async {
+                let log = Rc::new(RefCell::new(Vec::new()));
+                let handles: Vec<_> = (0..4usize)
+                    .map(|id| {
+                        let log = log.clone();
+                        giong::spawn(async move {
+                            for _ in 0..5 {
+                                log.borrow_mut().push(id);
+                                giong::yield_now().await;
+                            }
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.await.unwrap();
+                }
+                let log = log.borrow().clone();
+                log
+            })
+            .unwrap()
+    }
+    let fifo = log(giong::Builder::new().lifo_slot(false));
+    assert!(fifo.chunks(4).all(|t| t == [0, 1, 2, 3]), "{fifo:?}");
+    let lifo = log(giong::Builder::new().lifo_slot(true));
+    assert!(lifo.chunks(4).all(|t| t == [3, 0, 1, 2]), "{lifo:?}");
+}
+
+/// The slot with the turns of a worker with many tasks (prefetching) and
+/// of `max_send_delay`: every task still runs once a round, and only the
+/// task the main future woke last moves, to the front.
+#[test]
+fn many_tasks_woken_in_any_order_all_run_with_the_lifo_slot() {
+    wake_many_tasks_in_a_shuffled_order(giong::Builder::new().lifo_slot(true), false);
+    wake_many_tasks_in_a_shuffled_order(
+        giong::Builder::new()
+            .lifo_slot(true)
+            .max_send_delay(std::time::Duration::from_millis(1)),
+        false,
+    );
+}
+
+/// Two tasks that wake each other forever do not starve the worker: with
+/// the slot, the pair is polled at most four times (one entry from the run
+/// queue, then three from the slot) between two polls of a third task that
+/// keeps yielding, and a timer and a TCP round trip complete meanwhile.
+#[test]
+fn lifo_slot_ping_pong_does_not_starve_other_tasks_timers_or_io() {
+    for lifo in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let echo = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).unwrap();
+            stream.write_all(&buf).unwrap();
+        });
+        let (most, moves) = giong::Builder::new()
+            .lifo_slot(lifo)
+            .block_on(async move {
+                let stop = Rc::new(Cell::new(false));
+                // Whose turn it is (even: 0, odd: 1), and each side's waker.
+                let turn = Rc::new(Cell::new(0u64));
+                let wakers: Rc<RefCell<[Option<std::task::Waker>; 2]>> =
+                    Rc::new(RefCell::new([None, None]));
+                // Pair polls since the third task last ran, and the most seen.
+                let since = Rc::new(Cell::new(0u32));
+                let most = Rc::new(Cell::new(0u32));
+                let mut pair = Vec::new();
+                for side in 0..2u64 {
+                    let (stop, turn, wakers, since) =
+                        (stop.clone(), turn.clone(), wakers.clone(), since.clone());
+                    pair.push(giong::spawn(std::future::poll_fn(move |cx| {
+                        if stop.get() {
+                            return std::task::Poll::Ready(());
+                        }
+                        since.set(since.get() + 1);
+                        if turn.get() % 2 == side {
+                            turn.set(turn.get() + 1);
+                            let other = wakers.borrow_mut()[1 - side as usize].take();
+                            if let Some(w) = other {
+                                w.wake();
+                            }
+                        }
+                        wakers.borrow_mut()[side as usize] = Some(cx.waker().clone());
+                        std::task::Poll::Pending
+                    })));
+                }
+                let third = {
+                    let (stop, since, most) = (stop.clone(), since.clone(), most.clone());
+                    giong::spawn(async move {
+                        let mut polls = 0u64;
+                        while !stop.get() {
+                            // From its second poll on: both of the pair
+                            // were runnable before the first.
+                            let pair_polls = since.replace(0);
+                            if polls > 0 {
+                                most.set(most.get().max(pair_polls));
+                            }
+                            polls += 1;
+                            giong::yield_now().await;
+                        }
+                        polls
+                    })
+                };
+                let timer = giong::spawn(async {
+                    giong::time::sleep(Duration::from_millis(20)).await;
+                });
+                let io = giong::spawn(async move {
+                    let stream = giong::net::TcpStream::connect(addr).await.unwrap();
+                    stream.write_all(b"ping".to_vec()).await.0.unwrap();
+                    let mut got = Vec::new();
+                    while got.len() < 4 {
+                        let data = stream.recv().await.unwrap();
+                        assert!(!data.is_empty(), "closed early");
+                        got.extend_from_slice(&data);
+                    }
+                    got
+                });
+                let both = async {
+                    timer.await.unwrap();
+                    io.await.unwrap()
+                };
+                let got = giong::time::timeout(Duration::from_secs(30), both)
+                    .await
+                    .expect("the timer or the I/O starved");
+                assert_eq!(got, b"ping");
+                stop.set(true);
+                // Let the pair see `stop`.
+                for w in wakers.borrow_mut().iter_mut() {
+                    if let Some(w) = w.take() {
+                        w.wake();
+                    }
+                }
+                for p in pair {
+                    p.await.unwrap();
+                }
+                let third_polls = third.await.unwrap();
+                assert!(third_polls > 1, "the third task starved");
+                (most.get(), turn.get())
+            })
+            .unwrap();
+        echo.join().unwrap();
+        assert!(moves > 4, "lifo {lifo}: the pair made {moves} moves");
+        if lifo {
+            // One entry from the run queue, then three from the slot.
+            assert_eq!(most, 4, "pair polls between two polls of the third task");
+        } else {
+            assert!(
+                most <= 2,
+                "{most} pair polls between two polls of the third task"
+            );
+        }
+    }
+}
+
+/// A task woken into the slot and aborted by the task that woke it, in the
+/// same poll, is not polled and resolves as cancelled; a task spawned into
+/// its table slot meanwhile runs once to completion.
+#[test]
+fn lifo_slot_a_woken_task_aborted_by_its_waker_is_not_polled() {
+    giong::Builder::new()
+        .lifo_slot(true)
+        .block_on(async {
+            let polled = Rc::new(Cell::new(0u32));
+            let ready = Rc::new(Cell::new(false));
+            let waker = Rc::new(RefCell::new(None::<std::task::Waker>));
+            let victim = {
+                let (polled, ready, waker) = (polled.clone(), ready.clone(), waker.clone());
+                giong::spawn(async move {
+                    polled.set(polled.get() + 1);
+                    wait_for(ready, waker).await;
+                    polled.set(polled.get() + 100);
+                })
+            };
+            giong::yield_now().await;
+            assert_eq!(polled.get(), 1);
+            let ran = Rc::new(Cell::new(0u32));
+            let (late, handle) = {
+                let ran = ran.clone();
+                let waker = waker.clone();
+                giong::spawn(async move {
+                    ready.set(true);
+                    waker.borrow_mut().take().unwrap().wake();
+                    victim.abort();
+                    // Takes the aborted task's slot in the table.
+                    let late = giong::spawn(async move {
+                        ran.set(ran.get() + 1);
+                    });
+                    (late, victim)
+                })
+                .await
+                .unwrap()
+            };
+            late.await.unwrap();
+            assert_eq!(ran.get(), 1);
+            assert!(handle.await.unwrap_err().is_cancelled());
+            assert_eq!(polled.get(), 1, "the aborted task was polled again");
+        })
+        .unwrap();
+}
+
+/// The main future's last poll wakes a task: the runtime still ends, and
+/// drops that task's future once.
+#[test]
+fn lifo_slot_a_task_woken_by_the_main_futures_last_poll_is_dropped_once() {
+    struct Dropped(Rc<Cell<u32>>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let drops = Rc::new(Cell::new(0u32));
+    let d = drops.clone();
+    giong::Builder::new()
+        .lifo_slot(true)
+        .block_on(async move {
+            let ready = Rc::new(Cell::new(false));
+            let waker = Rc::new(RefCell::new(None::<std::task::Waker>));
+            {
+                let (ready, waker) = (ready.clone(), waker.clone());
+                giong::spawn(async move {
+                    let _guard = Dropped(d);
+                    wait_for(ready, waker).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+            giong::yield_now().await;
+            // Woken by the main future's last poll: polled once more from
+            // the slot, it waits for good, and the runtime ends.
+            ready.set(true);
+            waker.borrow_mut().take().unwrap().wake();
+        })
+        .unwrap();
+    assert_eq!(drops.get(), 1);
+}
+
+/// With `short_polls_first` the slot is ignored: the woken task waits for
+/// its turn, as without the slot.
+#[cfg(target_os = "linux")]
+#[test]
+fn lifo_slot_is_ignored_with_short_polls_first() {
+    let order = hand_over_order(
+        giong::Builder::new()
+            .lifo_slot(true)
+            .short_polls_first(true),
+        false,
+        false,
+    );
+    assert_eq!(order, ["f", "f", "f", "p", "c"]);
+}
+
+/// With profiling on (the timed copy of the batch) the slot works as
+/// without it.
+#[test]
+fn lifo_slot_works_while_profiling() {
+    let order = hand_over_order(giong::Builder::new().lifo_slot(true), true, true);
+    assert_eq!(order, ["p", "c", "f", "f", "f", "p2"]);
 }
