@@ -1,0 +1,155 @@
+== building bench/instr
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling zeroize v1.9.1
+   Compiling cc v1.11.2
+   Compiling untrusted v0.9.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling rustls v0.23.46
+   Compiling giong-tls v1.6.17 (/home/user/wt-E2/giong-tls)
+   Compiling once_cell v1.21.4
+   Compiling subtle v2.6.1
+   Compiling giong-flate v1.6.17 (/home/user/wt-E2/giong-flate)
+   Compiling num-conv v0.2.2
+   Compiling powerfmt v0.2.1
+   Compiling time-core v0.1.9
+   Compiling deranged v0.5.9
+   Compiling getrandom v0.2.17
+   Compiling ring v0.17.14
+   Compiling giong v1.6.17 (/home/user/wt-E2)
+   Compiling time v0.3.55
+   Compiling base64 v0.22.1
+   Compiling pem v3.0.6
+   Compiling yasna v0.5.2
+warning: methods `try_clone`, `type`, and `is_listener` are never used
+   --> /home/user/wt-E2/src/sys/socket.rs:521:19
+    |
+365 | impl Socket {
+    | ----------- methods in this implementation
+...
+521 |     pub(crate) fn try_clone(&self) -> io::Result<Self> {
+    |                   ^^^^^^^^^
+...
+528 |     pub(crate) fn r#type(&self) -> io::Result<Type> {
+    |                   ^^^^^^
+...
+534 |     pub(crate) fn is_listener(&self) -> io::Result<bool> {
+    |                   ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `SockRef` is never constructed
+   --> /home/user/wt-E2/src/sys/socket.rs:971:19
+    |
+971 | pub(crate) struct SockRef<'a> {
+    |                   ^^^^^^^
+
+   Compiling rustls-webpki v0.103.17
+   Compiling rcgen v0.13.2
+   Compiling giong-http v1.6.17 (/home/user/wt-E2/giong-http)
+warning: `giong` (lib) generated 2 warnings
+   Compiling giong-postgres v1.6.17 (/home/user/wt-E2/giong-postgres)
+   Compiling giong-web v1.6.17 (/home/user/wt-E2/giong-web)
+   Compiling giong-redis v1.6.17 (/home/user/wt-E2/giong-redis)
+   Compiling giong-mysql v1.6.17 (/home/user/wt-E2/giong-mysql)
+   Compiling bench-instr v0.1.0 (/home/user/wt-E2/bench/instr)
+    Finished `release` profile [optimized] target(s) in 2m 10s
+== round 1 of 1 done
+io_uring  spawn            instructions         901.4
+io_uring  spawn            allocations            0.0
+io_uring  yield            instructions         320.2
+io_uring  yield            allocations            0.0
+io_uring  oneshot          instructions         190.1
+io_uring  oneshot          allocations            0.0
+io_uring  channel          instructions        1379.4
+io_uring  channel          allocations            0.0
+io_uring  timeout          instructions          98.1
+io_uring  timeout          allocations            0.0
+io_uring  tcp-echo         instructions        3219.1
+io_uring  tcp-echo         allocations            1.0
+io_uring  udp-echo         instructions        3752.4
+io_uring  udp-echo         allocations            1.0
+io_uring  file-read        instructions         190.5
+io_uring  file-read        allocations            0.0
+io_uring  http1            instructions        6448.6
+io_uring  http1            allocations            0.0
+io_uring  http1-browser    instructions       13993.7
+io_uring  http1-browser    allocations            0.0
+io_uring  http1-client     instructions       16386.9
+io_uring  http1-client     allocations            6.0
+io_uring  h2               instructions       24639.5
+io_uring  h2               allocations           13.0
+io_uring  h2-streams       instructions      198455.2
+io_uring  h2-streams       allocations          130.0
+io_uring  https            instructions       23684.6
+io_uring  https            allocations            8.0
+io_uring  web              instructions        8935.2
+io_uring  web              allocations            2.0
+io_uring  redis-get        instructions        7185.1
+io_uring  redis-get        allocations            2.0
+io_uring  postgres-query   instructions        9327.6
+io_uring  postgres-query   allocations           14.0
+io_uring  mysql-query      instructions       12864.7
+io_uring  mysql-query      allocations           23.0
+io_uring  idle-http1       heap_bytes          1031.8
+io_uring  idle-http1       rss_bytes           1122.3
+io_uring  idle-http1       allocations            2.0
+io_uring  idle-h2          heap_bytes          2286.2
+io_uring  idle-h2          rss_bytes           2555.9
+io_uring  idle-h2          allocations           22.1
+io_uring  idle-https       heap_bytes           911.4
+io_uring  idle-https       rss_bytes           2930.7
+io_uring  idle-https       allocations          123.4
+io_uring  idle-h2-tls      heap_bytes          3250.1
+io_uring  idle-h2-tls      rss_bytes           4345.9
+io_uring  idle-h2-tls      allocations          141.7
+epoll     spawn            instructions         863.6
+epoll     spawn            allocations            0.0
+epoll     yield            instructions         301.3
+epoll     yield            allocations            0.0
+epoll     oneshot          instructions         190.1
+epoll     oneshot          allocations            0.0
+epoll     channel          instructions        1341.6
+epoll     channel          allocations            0.0
+epoll     timeout          instructions          98.1
+epoll     timeout          allocations            0.0
+epoll     tcp-echo         instructions        4081.4
+epoll     tcp-echo         allocations            1.0
+epoll     udp-echo         instructions        4449.7
+epoll     udp-echo         allocations            1.0
+epoll     file-read        instructions         242.0
+epoll     file-read        allocations            0.0
+epoll     http1            instructions        7291.6
+epoll     http1            allocations            0.0
+epoll     http1-browser    instructions       14791.4
+epoll     http1-browser    allocations            0.0
+epoll     http1-client     instructions       17322.6
+epoll     http1-client     allocations            6.0
+epoll     h2               instructions       25597.5
+epoll     h2               allocations           13.0
+epoll     h2-streams       instructions      199465.2
+epoll     h2-streams       allocations          130.0
+epoll     https            instructions       24613.5
+epoll     https            allocations            8.0
+epoll     web              instructions        9776.7
+epoll     web              allocations            2.0
+epoll     redis-get        instructions        7837.2
+epoll     redis-get        allocations            2.0
+epoll     postgres-query   instructions       10029.7
+epoll     postgres-query   allocations           14.0
+epoll     mysql-query      instructions       13567.7
+epoll     mysql-query      allocations           23.0
+epoll     idle-http1       heap_bytes          1088.2
+epoll     idle-http1       rss_bytes           1177.6
+epoll     idle-http1       allocations            2.0
+epoll     idle-h2          heap_bytes          2246.3
+epoll     idle-h2          rss_bytes           2467.8
+epoll     idle-h2          allocations           21.1
+epoll     idle-https       heap_bytes           968.1
+epoll     idle-https       rss_bytes           3063.8
+epoll     idle-https       allocations          122.4
+epoll     idle-h2-tls      heap_bytes          3210.8
+epoll     idle-h2-tls      rss_bytes           4276.2
+epoll     idle-h2-tls      allocations          140.7

@@ -1,0 +1,3 @@
+variant,pause_s,round,wait_s,check_s,check_took_ms,check_cpu_s,test_s,test_cpu_s,runner_cpu_s,warm_at_check,warm_took_ms,ok,load1
+off,10,1,31.51,19.597,19486,21.41,32.364,26.53,39.36,,None,True,8.02685546875
+warm,10,2,36.526,21.617,21498,19.21,23.609,26.1,42.43,running,24011,True,8.916015625

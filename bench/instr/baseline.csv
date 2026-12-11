@@ -439,6 +439,14 @@
 # within the 1% tolerance, but on top of main the epoll row left too little
 # room (CI measured 868.1 against 857.6). Like yield, spawn trades these
 # instructions for atomic RMWs (6 to 2 per spawn).
+# Idle heap rows moved by changelog.d/perf-smaller-task-result-slot.md (a task's result slot
+# 48 -> 32 bytes), measured on top of the wake-path change, 1 round each (heap counts are exact):
+#   io_uring idle-http1 heap_bytes -16.0
+#   io_uring idle-h2 heap_bytes -16.0
+#   io_uring idle-h2-tls heap_bytes -16.0
+#   epoll idle-http1 heap_bytes -16.0
+#   epoll idle-h2 heap_bytes -16.0
+#   epoll idle-h2-tls heap_bytes -16.0
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
@@ -476,16 +484,16 @@ io_uring,postgres-query,instructions,9147.5,1
 io_uring,postgres-query,allocations,14.000,1
 io_uring,mysql-query,instructions,12618.5,1
 io_uring,mysql-query,allocations,23.000,1
-io_uring,idle-http1,heap_bytes,1047.6,1
+io_uring,idle-http1,heap_bytes,1031.6,1
 io_uring,idle-http1,rss_bytes,1185.8,10
 io_uring,idle-http1,allocations,2.030,1
-io_uring,idle-h2,heap_bytes,2302.2,1
+io_uring,idle-h2,heap_bytes,2286.2,1
 io_uring,idle-h2,rss_bytes,2662.4,10
 io_uring,idle-h2,allocations,22.040,1
 io_uring,idle-https,heap_bytes,911.4,1
 io_uring,idle-https,rss_bytes,3882.9,10
 io_uring,idle-https,allocations,123.500,1
-io_uring,idle-h2-tls,heap_bytes,3266.1,1
+io_uring,idle-h2-tls,heap_bytes,3250.1,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,142.500,1
 epoll,spawn,instructions,864.6,1
@@ -524,15 +532,15 @@ epoll,postgres-query,instructions,9623.7,1
 epoll,postgres-query,allocations,14.000,1
 epoll,mysql-query,instructions,13093.7,1
 epoll,mysql-query,allocations,23.000,1
-epoll,idle-http1,heap_bytes,1104.2,1
+epoll,idle-http1,heap_bytes,1088.2,1
 epoll,idle-http1,rss_bytes,1232.9,10
 epoll,idle-http1,allocations,2.030,1
-epoll,idle-h2,heap_bytes,2262.3,1
+epoll,idle-h2,heap_bytes,2246.3,1
 epoll,idle-h2,rss_bytes,2605.1,10
 epoll,idle-h2,allocations,21.030,1
 epoll,idle-https,heap_bytes,968.1,1
 epoll,idle-https,rss_bytes,3708.9,10
 epoll,idle-https,allocations,122.400,1
-epoll,idle-h2-tls,heap_bytes,3226.8,1
+epoll,idle-h2-tls,heap_bytes,3210.8,1
 epoll,idle-h2-tls,rss_bytes,4401.6,10
 epoll,idle-h2-tls,allocations,141.600,1
