@@ -74,6 +74,22 @@ What the cases show:
   stream tasks, and they wake the writer. The slot changes the order in which the writer
   sees them and batches them, which costs more on epoll than on io_uring.
 
+## Order and batching
+
+Tasks spawned in one poll start last-first with the slot. In a release run of the whole
+workspace with `GIONG_LIFO_SLOT=1`, eleven tests failed every time and passed without the
+slot. They now set `.lifo_slot(false)`:
+
+- Two giong-http client tests that need one request to start before another.
+- The PostgreSQL fuzz seeds, which answer statements in spawn order.
+- The order a pool or a MySQL turn serves its waiters in.
+- Two giong-postgres `batch_reads` tests whose two statements no longer shared a batch.
+- giong-durable's group commit (its file and SQLite tests): three starts spawned at once took two commits instead of
+  one.
+
+The last two are a real cost, which is why the rustdoc says to leave the slot off for code
+that gathers the work of tasks spawned together into one batch.
+
 ## Design choices measured on the way
 
 - **A task's last poll hands no slot.** Before this rule, io_uring h2-streams cost +12%.

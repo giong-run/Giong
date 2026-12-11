@@ -2422,7 +2422,13 @@ impl Builder {
     /// instructions on io_uring, 9% on epoll). A worker that only
     /// ever has one task to run pays for the look after each poll:
     /// `yield_now` in a loop, 21% more; a TCP echo, 3% more;
-    /// HTTP/1.1, 2% more.
+    /// HTTP/1.1, 2% more. Leave it off, too, where code waits for tasks
+    /// spawned together to all get somewhere before it acts. Tasks spawned
+    /// in one poll start last-first. A task that gathers work from them in
+    /// one batch (a group commit, giong-postgres's `batch_reads`) may run
+    /// before the others have added theirs, so it makes smaller batches. In
+    /// giong-durable's test, three starts spawned at once took two commits
+    /// instead of one.
     ///
     /// How it works: after each poll the worker looks at the tasks that
     /// poll queued, and polls the last one at once, at most three times in

@@ -101,7 +101,10 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   instead of after every task already queued. A round trip between two tasks with 64
   others runnable took 66% fewer instructions; ten HTTP/2 requests at once on one
   connection took 1.5% more on io_uring and 9% more on epoll, so leave it off for
-  multiplexed connections ([results](../bench/results/lifo-slot/README.md)).
+  multiplexed connections. Leave it off also for code that gathers work from many tasks
+  spawned together into one batch, such as a group commit or giong-postgres's
+  `batch_reads`: the gathering task can run before the others have added their work
+  ([results](../bench/results/lifo-slot/README.md)).
 - To find a blocked worker, ask the service: giong-mcp's `overview` warns about it and
   names the line that spawned the task ([Observe](#observe-the-running-service)). To hear
   about stalls that end before anyone looks, turn on
