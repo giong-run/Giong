@@ -8,3 +8,4 @@
 #        prints under "failures:")
 836 cluster::.*
 858 sentinel::every_connection_goes_to_the_primary_and_follows_a_failover
+869 dev_ctl::a_start_after_a_failed_one_counts_as_a_restart
