@@ -261,10 +261,9 @@ enum Slot {
     /// A socket not registered yet that its owner made non-blocking where
     /// it made it (see `Driver::nonblocking_known`): its registration sets
     /// no mode. Gone when the descriptor is closed or released, like a
-    /// registration. `unconnected`: a stream socket that has not begun to
-    /// connect, which starts [`dry`](Registration::dry).
+    /// registration.
     #[cfg(target_os = "linux")]
-    NonBlocking { unconnected: bool },
+    NonBlocking,
 }
 
 /// One registered descriptor and the tasks waiting for it.
@@ -550,6 +549,17 @@ impl<P: Poller> Readiness<P> {
         self.register_new(fd)
     }
 
+    /// [`register`](Self::register) for a socket made non-blocking where it
+    /// was made, which is about to connect (see `Io::Connect`).
+    #[cfg(target_os = "linux")]
+    #[inline(always)]
+    fn register_connecting(&mut self, fd: RawFd) -> Result<(), i32> {
+        if let Some(Some(Slot::Pollable(_))) = self.fds.get(fd as usize) {
+            return Ok(());
+        }
+        self.register_unconnected(fd)
+    }
+
     /// [`register`](Self::register) for a descriptor not registered yet.
     #[cold]
     #[inline(never)]
@@ -557,37 +567,62 @@ impl<P: Poller> Readiness<P> {
         let Ok(i) = usize::try_from(fd) else {
             return Err(-libc::EBADF);
         };
-        // Made non-blocking already, and nothing to receive yet.
-        let (known, unconnected) = match self.fds.get(i) {
+        match self.fds.get(i) {
             Some(Some(Slot::Pollable(_))) => return Ok(()),
+            // Made non-blocking where it was made.
             #[cfg(target_os = "linux")]
-            Some(Some(Slot::NonBlocking { unconnected })) => (true, *unconnected),
-            _ => (false, false),
-        };
-        if !known {
-            set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
+            Some(Some(Slot::NonBlocking)) => {}
+            _ => set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?,
         }
+        self.add(i, fd, false)
+    }
+
+    /// [`register`](Self::register) for a socket made non-blocking where it
+    /// was made, which has not begun to connect (see `Io::Connect`): no
+    /// mode to set, and nothing can have been received on it.
+    #[cfg(target_os = "linux")]
+    #[cold]
+    #[inline(never)]
+    fn register_unconnected(&mut self, fd: RawFd) -> Result<(), i32> {
+        let Ok(i) = usize::try_from(fd) else {
+            return Err(-libc::EBADF);
+        };
+        if let Some(Some(Slot::Pollable(_))) = self.fds.get(i) {
+            return Ok(());
+        }
+        // Whatever arrives later raises an event on this registration,
+        // which clears `dry`: the first receive (a client's answer, mostly
+        // not there yet) waits for that instead of a `recv` that finds
+        // nothing.
+        self.add(i, fd, true)
+    }
+
+    /// Adds `fd` (number `i`), not registered yet and non-blocking, to the
+    /// poller's set.
+    #[inline(always)]
+    fn add(&mut self, i: usize, fd: RawFd, dry: bool) -> Result<(), i32> {
         let gen = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
         self.poller
             .register(fd, (u64::from(gen) << 32) | u64::from(fd as u32))?;
-        self.set_slot(
-            i,
-            Slot::Pollable(Registration {
-                gen,
-                readers: Readers::default(),
-                writers: Vec::new(),
-                armed: true,
-                datagrams: 0,
-                // A socket that has not begun to connect has nothing to
-                // receive: whatever comes later raises an event on this
-                // registration, which clears it. Its first receive (a
-                // client's answer, mostly not there yet) then makes no
-                // system call that would find nothing.
-                dry: unconnected,
-                stops_short: false,
-            }),
-        );
+        let slot = Slot::Pollable(Registration {
+            gen,
+            readers: Readers::default(),
+            writers: Vec::new(),
+            armed: true,
+            datagrams: 0,
+            dry,
+            stops_short: false,
+        });
+        match self.fds.get_mut(i) {
+            // The mark holds nothing to drop: no call to drop it.
+            #[cfg(target_os = "linux")]
+            Some(old @ Some(Slot::NonBlocking)) => {
+                mem::forget(old.replace(slot));
+                self.pollable += 1;
+            }
+            _ => self.set_slot(i, slot),
+        }
         Ok(())
     }
 
@@ -635,12 +670,14 @@ impl<P: Poller> Readiness<P> {
     /// (see `Driver::nonblocking_known`). A number this driver already
     /// knows otherwise is left as it is.
     #[cfg(target_os = "linux")]
-    pub(crate) fn nonblocking_known(&mut self, fd: RawFd, unconnected: bool) {
+    pub(crate) fn nonblocking_known(&mut self, fd: RawFd) {
         let Ok(i) = usize::try_from(fd) else {
             return;
         };
-        if matches!(self.fds.get(i), None | Some(None)) {
-            self.set_slot(i, Slot::NonBlocking { unconnected });
+        match self.fds.get_mut(i) {
+            Some(slot @ None) => *slot = Some(Slot::NonBlocking),
+            Some(Some(_)) => {}
+            None => self.set_slot(i, Slot::NonBlocking),
         }
     }
 
@@ -771,7 +808,14 @@ impl<P: Poller> Readiness<P> {
             | Io::Write { fd, .. } => fd,
             _ => unreachable!("file operations go to the blocking threads"),
         };
-        if let Err(e) = self.register(fd) {
+        let registered = match *io {
+            #[cfg(target_os = "linux")]
+            Io::Connect {
+                nonblocking: true, ..
+            } => self.register_connecting(fd),
+            _ => self.register(fd),
+        };
+        if let Err(e) = registered {
             return Attempt::Done(e);
         }
         #[cfg(giong_inject_enobufs)]
@@ -787,7 +831,7 @@ impl<P: Poller> Readiness<P> {
         // non-blocking.
         let (res, dir) = unsafe {
             match *io {
-                Io::Connect { fd, addr, len } => {
+                Io::Connect { fd, addr, len, .. } => {
                     if *connecting {
                         let res = connect_result(fd, addr, len);
                         #[cfg(giong_inject_enobufs)]

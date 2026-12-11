@@ -375,12 +375,10 @@ impl Accepted {
 /// Whether the sockets giong makes for the current worker are made
 /// non-blocking where they are made (see `Driver::nonblocking_sockets`).
 /// Never outside Linux, where the old paths stay.
+#[inline]
 pub(crate) fn nonblocking_sockets() -> bool {
     #[cfg(target_os = "linux")]
-    return runtime::try_with_worker(|w| {
-        w.driver.try_borrow().is_ok_and(|d| d.nonblocking_sockets())
-    })
-    .unwrap_or(false);
+    return runtime::nonblocking_sockets();
     #[cfg(not(target_os = "linux"))]
     false
 }
@@ -403,14 +401,13 @@ pub(crate) fn new_socket(
 
 /// Tells the current worker's driver that `sock`, which a stream or
 /// datagram socket of this worker now owns, is non-blocking already (see
-/// `Driver::nonblocking_known`). `unconnected`: a stream socket not
-/// connected yet, so that nothing can have been received on it.
+/// `Driver::nonblocking_known`).
 #[cfg(target_os = "linux")]
-pub(crate) fn nonblocking_known(sock: &Socket, unconnected: bool) {
+pub(crate) fn nonblocking_known(sock: &Socket) {
     let fd = sock.as_raw_fd();
     runtime::try_with_worker(|w| {
         if let Ok(mut driver) = w.driver.try_borrow_mut() {
-            driver.nonblocking_known(fd, unconnected);
+            driver.nonblocking_known(fd);
         }
     });
 }
@@ -653,7 +650,7 @@ impl StreamSocket {
     /// A stream for a connection just accepted (see [`Accepted`]).
     pub(crate) fn accepted(accepted: Accepted) -> Self {
         if accepted.nonblocking {
-            Self::nonblocking(accepted.sock, false)
+            Self::nonblocking(accepted.sock)
         } else {
             Self::new(accepted.sock)
         }
@@ -661,12 +658,9 @@ impl StreamSocket {
 
     /// A stream for `sock`, which was made non-blocking where it was made
     /// (see [`nonblocking_sockets`]): the driver is told, and sets no mode.
-    /// `unconnected`: a socket about to connect.
-    fn nonblocking(sock: Socket, unconnected: bool) -> Self {
+    fn nonblocking(sock: Socket) -> Self {
         #[cfg(target_os = "linux")]
-        nonblocking_known(&sock, unconnected);
-        #[cfg(not(target_os = "linux"))]
-        let _ = unconnected;
+        nonblocking_known(&sock);
         let stream = Self::new(sock);
         stream.nonblocking.set(true);
         stream
@@ -760,9 +754,9 @@ impl StreamSocket {
         addr: SockAddr,
     ) -> io::Result<Self> {
         let nonblocking = nonblocking_sockets();
-        let make = || make(nonblocking);
         #[cfg(any(target_os = "macos", giong_inject_enobufs))]
         {
+            let make = || make(nonblocking);
             let mut backoff = nobufs::Backoff::new();
             let mut res = match nobufs::socket(&make) {
                 Ok(sock) => Self::connect(sock, nonblocking, addr.clone()).await,
@@ -790,7 +784,7 @@ impl StreamSocket {
             }
         }
         #[cfg(not(any(target_os = "macos", giong_inject_enobufs)))]
-        Self::connect(make()?, nonblocking, addr).await
+        Self::connect(make(nonblocking)?, nonblocking, addr).await
     }
 
     /// Connects `sock` to `addr` through the driver. `nonblocking`: `sock`
@@ -807,17 +801,16 @@ impl StreamSocket {
             fd: sock.as_raw_fd(),
             addr: addr.get().as_ptr() as *const crate::sys::SockAddr,
             len: addr.get().len(),
+            // The driver takes it from here, at the connect's first step.
+            nonblocking,
         };
         // Owned as a stream from here on, so that a connect that fails, or
         // whose future is dropped, still closes the socket through the
         // driver. The epoll driver registered the descriptor for the
         // attempt; closed behind its back, the number would stay marked as
         // registered, and the next socket to get it would never be woken.
-        let stream = if nonblocking {
-            Self::nonblocking(sock, true)
-        } else {
-            Self::new(sock)
-        };
+        let stream = Self::new(sock);
+        stream.nonblocking.set(nonblocking);
         // SAFETY: the operation's only pointer is to the address in its
         // `KernelBox`.
         let (res, _, _addr) = unsafe { Op::new(io, addr) }.await;
