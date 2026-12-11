@@ -12,6 +12,12 @@ keywords = ["redis", "valkey", "io-uring", "async", "cache"]
 categories = ["database", "network-programming", "asynchronous"]
 
 [features]
+default = ["tls"]
+# TLS through giong-tls (rustls and *ring*): `Tls::Verify`, `TlsConnector`
+# and `rediss://` URLs. On by default. Without it, giong-tls, rustls and ring
+# are not compiled; a URL or configuration that asks for TLS fails with
+# GIONG-E3201.
+tls = ["dep:giong-tls"]
 # `Cluster`: a Redis Cluster, each command sent to the node serving its keys.
 cluster = []
 # `Config::sentinels`: find the primary through Redis Sentinel, before each
@@ -19,11 +25,11 @@ cluster = []
 sentinel = []
 # `Config::password_secret`: the password as a capability grant's secret,
 # revealed only to the server it is bound to (giong's `unstable-grants`).
-unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
+unstable-grants = ["giong/unstable-grants", "giong-tls?/unstable-grants"]
 
 [dependencies]
 giong = { path = "..", version = "1.6.17" }
-giong-tls = { path = "../giong-tls", version = "1.6.17" }
+giong-tls = { path = "../giong-tls", version = "1.6.17", optional = true }
 
 [dev-dependencies]
 # Test sockets made by another implementation than giong's.

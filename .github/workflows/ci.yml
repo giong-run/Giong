@@ -171,6 +171,17 @@ jobs:
       - run: cargo clippy -p giong --all-targets -- -D warnings
       - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && cargo test -p giong
       - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && GIONG_DRIVER=epoll cargo test -p giong
+      # giong-postgres and giong-redis without their default `tls` feature
+      # (no giong-tls, rustls or ring), alone and with their other features:
+      # what needs TLS is refused with a coded error instead. Their tests
+      # against real servers run with every feature in `test` and `servers`.
+      - run: |
+          cargo clippy -p giong-postgres -p giong-redis --all-targets --no-default-features -- -D warnings
+          cargo clippy -p giong-postgres --all-targets --no-default-features --features listen,copy,stream,unstable-grants -- -D warnings
+          cargo clippy -p giong-redis --all-targets --no-default-features --features cluster,sentinel,unstable-grants -- -D warnings
+      - run: |
+          cargo test -p giong-postgres -p giong-redis --no-default-features --lib
+          cargo test -p giong-postgres -p giong-redis --no-default-features --doc
 
   # The release build of every test binary, once for the whole run: fat LTO
   # makes it the slowest step by far, and the jobs `test`, `fallback`, `docker`

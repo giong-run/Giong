@@ -89,6 +89,14 @@ A connection logs in, names itself and selects its database once, when it opens 
 
 **TLS** is used for `rediss://` and when `Config::tls` asks for it: the server's certificate is checked against the certificate authorities installed on the machine, or the ones given (`Tls::Verify(TlsConnector::with_root_pem(..)?)`), and against the host name. There is no setting that skips the check. `redis://` and Unix sockets do not use TLS.
 
+**Without TLS compiled in.** TLS is the `tls` feature, on by default. A service that reaches Redis only over a Unix socket, on this machine or on a network it trusts can leave it out, and giong-tls, rustls and *ring* are then not compiled:
+
+```toml
+giong-redis = { version = "1.6", default-features = false }
+```
+
+Without it, `Tls::Verify` and `TlsConnector` do not exist, and a `rediss://` URL (or `rediss+sentinel://`) fails with [E3201](../docs/errors/E3201.md) naming the feature. Everything else works as with it, the refusal to send a password in clear text to another machine included.
+
 **A password is not sent in clear text to another machine.** With a password, a `redis://` connection to anything but a loopback address or a Unix socket fails as it opens ([E3201](../docs/errors/E3201.md)), since anyone on the path could read the `AUTH`. Use `rediss://`, or, on a network you trust, say so: `?tls=disable` in the URL, `Config::tls(Tls::Disable)` in code.
 
 ## Sharing a connection

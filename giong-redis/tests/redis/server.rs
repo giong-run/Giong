@@ -12,17 +12,21 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use giong_redis::{Config, Tls, TlsConnector};
+use giong_redis::Config;
+#[cfg(feature = "tls")]
+use giong_redis::{Tls, TlsConnector};
 
 pub struct Server {
     pub port: u16,
     pub tls_port: u16,
     pub socket: PathBuf,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     pub ca_pem: Vec<u8>,
     /// `redis` or `valkey`, as the server's answer to `HELLO` says.
     pub name: String,
     /// The version the server's answer to `HELLO` gives.
     pub version: String,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     dir: PathBuf,
 }
 
@@ -76,6 +80,7 @@ impl Server {
     }
 
     /// The default user over TLS, trusting the test authority.
+    #[cfg(feature = "tls")]
     pub fn tls(&self, host: &str) -> Config {
         Config::new()
             .host(host)
@@ -85,6 +90,7 @@ impl Server {
             ))
     }
 
+    #[cfg(feature = "tls")]
     pub fn ca_path(&self) -> PathBuf {
         self.dir.join("ca.pem")
     }

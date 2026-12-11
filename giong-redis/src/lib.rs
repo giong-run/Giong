@@ -101,5 +101,7 @@ pub use pubsub::{Message, PubSub};
 pub use value::{ArgWriter, FromValue, ToArg, Value};
 
 /// The TLS connector type, re-exported so that [`Tls::Verify`] can be built
-/// without depending on `giong-tls` directly.
+/// without depending on `giong-tls` directly. Needs the `tls` feature (on by
+/// default).
+#[cfg(feature = "tls")]
 pub use giong_tls::TlsConnector;

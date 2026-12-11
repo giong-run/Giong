@@ -12,12 +12,18 @@ keywords = ["postgres", "postgresql", "database", "io-uring", "async"]
 categories = ["database", "network-programming", "asynchronous"]
 
 [features]
+default = ["tls"]
+# TLS through giong-tls (rustls and *ring*): `Tls::Verify`, `TlsConnector`,
+# `sslmode=require`, `verify-ca` and `verify-full`, and TLS by default for
+# remote hosts. On by default. Without it, giong-tls and rustls are not
+# compiled; a connection that would need TLS fails with GIONG-E3001.
+tls = ["dep:giong-tls"]
 # `Client::query_in` and `Pool::query_in`: a result's rows in a
 # `giong::arena::Arena`. Needs Rust 1.100 (the stable `Allocator` API).
 allocator-api = ["giong/allocator-api"]
 # `Config::password_secret`: the password as a capability grant's secret,
 # revealed only to the server it is bound to (giong's `unstable-grants`).
-unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
+unstable-grants = ["giong/unstable-grants", "giong-tls?/unstable-grants"]
 # `Pool::listen`: a `Listener` that receives `NOTIFY` notifications on a
 # connection of its own. Off by default; without it, notifications are thrown
 # away as before and nothing of it is compiled.
@@ -33,9 +39,9 @@ stream = []
 
 [dependencies]
 giong = { path = "..", version = "1.6.17" }
-giong-tls = { path = "../giong-tls", version = "1.6.17" }
+giong-tls = { path = "../giong-tls", version = "1.6.17", optional = true }
 # SCRAM-SHA-256 (PBKDF2, HMAC, SHA-256) and its nonce. Already compiled in
-# through rustls, so it adds nothing to the build.
+# through rustls when `tls` is on.
 ring = "0.17.14"
 
 [dev-dependencies]

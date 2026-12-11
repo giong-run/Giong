@@ -160,13 +160,16 @@ pub(crate) mod flags {
     pub const TRANSACTION: u8 = 16;
     /// `COPY ... FROM STDIN` of more than its buffer holds, then
     /// `COPY ... TO STDOUT` read to the end (with the `copy` feature).
+    #[cfg_attr(not(feature = "copy"), allow(dead_code))]
     pub const COPY: u8 = 32;
     /// With [`COPY`]: the `CopyIn` is dropped instead of finished, and the
     /// `CopyOut` after its first chunk. With [`STREAM`]: the `RowStream` is
     /// dropped after its first row.
+    #[cfg_attr(not(any(feature = "copy", feature = "stream")), allow(dead_code))]
     pub const COPY_DROPPED: u8 = 64;
     /// A statement streamed with `query_stream`, its rows read to the end
     /// (with the `stream` feature).
+    #[cfg_attr(not(feature = "stream"), allow(dead_code))]
     pub const STREAM: u8 = 128;
 }
 
