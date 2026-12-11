@@ -782,7 +782,7 @@ impl<P: Poller> Readiness<P> {
             match *io {
                 Io::Connect { fd, addr, len } => {
                     if *connecting {
-                        let res = connect_result(fd);
+                        let res = connect_result(fd, addr, len);
                         #[cfg(giong_inject_enobufs)]
                         let res = nobufs::inject::connected(res, connecting);
                         return Attempt::Done(res).or_wait(fd, Dir::Write);
@@ -1888,12 +1888,46 @@ impl Attempt {
 }
 
 /// The outcome of a connect in progress: `0` once connected, `-errno` if it
-/// failed, `-ENOTCONN` while it is still going on.
+/// failed, `-ENOTCONN` while it is still going on (a wake-up that came
+/// before the handshake ended).
+///
+/// On Linux one system call answers: `connect` again, to the same address.
+/// A TCP socket whose connect is under way (the only kind that gets here:
+/// a Unix socket's connect ends at once) gives `EALREADY` while the
+/// handshake goes on; `0` once it is over, or `EISCONN` if a call before
+/// already said so; and when the handshake failed, the error that ended it,
+/// which it takes from the socket as reading `SO_ERROR` does (ECONNABORTED
+/// when the socket closed without one). It never starts a connect: the
+/// socket is connecting until it reports success or an error, and the
+/// operation ends there.
+///
+/// # Safety
+///
+/// `fd` must be an open socket, and `addr` valid for `len` bytes: the
+/// address the connect began with.
+#[cfg(target_os = "linux")]
+unsafe fn connect_result(fd: RawFd, addr: *const sys::SockAddr, len: sys::SockLen) -> i32 {
+    loop {
+        if libc::connect(fd, addr, len) == 0 {
+            return 0;
+        }
+        return match neg_errno() {
+            e if e == -libc::EISCONN => 0,
+            e if e == -libc::EALREADY || e == -libc::EINPROGRESS => -libc::ENOTCONN,
+            e if e == -libc::EINTR => continue,
+            e => e,
+        };
+    }
+}
+
+/// The outcome of a connect in progress, as on Linux: `SO_ERROR`, and
+/// `getpeername` to tell a socket still connecting from a connected one.
 ///
 /// # Safety
 ///
 /// `fd` must be an open socket.
-unsafe fn connect_result(fd: RawFd) -> i32 {
+#[cfg(not(target_os = "linux"))]
+unsafe fn connect_result(fd: RawFd, _addr: *const sys::SockAddr, _len: sys::SockLen) -> i32 {
     let mut err: libc::c_int = 0;
     let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
     if libc::getsockopt(
