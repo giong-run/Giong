@@ -1227,6 +1227,7 @@ fn status_names_recent_panics_and_the_builds_warnings() {
 
 /// SERVICE that prints a line per request with its path, and on `/flood` 180,000 lines
 /// (18 MB), past the 16 MB at which `.giong/dev.log` moves to `dev.log.1`.
+#[cfg(unix)]
 const CHATTY: &str = r#"use std::io::{Read, Write};
 fn main() {
     let port = std::env::var("E2E_PORT").expect("E2E_PORT");
@@ -1251,6 +1252,7 @@ fn main() {
 }
 "#;
 
+#[cfg(unix)]
 fn get(port: u16, path: &str) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
