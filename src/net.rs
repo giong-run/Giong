@@ -758,14 +758,14 @@ impl StreamSocket {
         {
             let make = || make(nonblocking);
             let mut backoff = nobufs::Backoff::new();
-            let mut res = match nobufs::socket(&make) {
+            let mut res = match nobufs::socket(make) {
                 Ok(sock) => Self::connect(sock, nonblocking, addr.clone()).await,
                 Err(e) => Err(e),
             };
             loop {
                 match res {
                     Err(e) if nobufs::is_exhausted(&e) && backoff.wait().await => {
-                        res = match nobufs::socket(&make) {
+                        res = match nobufs::socket(make) {
                             Ok(sock) => {
                                 let connect = Self::connect(sock, nonblocking, addr.clone());
                                 match crate::time::timeout(backoff.left(), connect).await {
