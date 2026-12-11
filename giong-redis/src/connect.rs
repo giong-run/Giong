@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::secret::Wipe;
 use giong::net::{Keepalive, TcpStream, UnixStream};
 use giong::RecvBuf;
+#[cfg(feature = "tls")]
 use giong_tls::TlsStream;
 
 use crate::cmd::{cmd, Cmd};
@@ -36,6 +37,7 @@ const READ_ROOM: usize = 64 * 1024;
 pub(crate) enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
+    #[cfg(feature = "tls")]
     Tls(Box<TlsStream>),
     /// No socket: for driving a connection's reply matching from the fuzz
     /// target and the tests, without a runtime.
@@ -46,6 +48,7 @@ pub(crate) enum Stream {
 /// Received bytes, from whichever socket.
 pub(crate) enum Chunk {
     Pooled(RecvBuf),
+    #[cfg(feature = "tls")]
     Owned(Vec<u8>),
 }
 
@@ -54,6 +57,7 @@ impl Deref for Chunk {
     fn deref(&self) -> &[u8] {
         match self {
             Chunk::Pooled(b) => b,
+            #[cfg(feature = "tls")]
             Chunk::Owned(v) => v,
         }
     }
@@ -65,6 +69,7 @@ impl Stream {
         match self {
             Stream::Tcp(s) => s.recv().await.map(Chunk::Pooled),
             Stream::Unix(s) => s.recv().await.map(Chunk::Pooled),
+            #[cfg(feature = "tls")]
             Stream::Tls(s) => s.recv().await.map(|r| Chunk::Owned(r.into_vec())),
             #[cfg(any(test, fuzzing))]
             Stream::Detached => std::future::pending().await,
@@ -81,6 +86,7 @@ impl Stream {
     pub(crate) async fn read_into(&self, buf: &mut ReadBuf) -> io::Result<usize> {
         let tail = match self {
             Stream::Tcp(_) | Stream::Unix(_) => buf.lend(READ_ROOM),
+            #[cfg(any(feature = "tls", test, fuzzing))]
             _ => {
                 let chunk = self.recv().await?;
                 buf.extend(&chunk);
@@ -90,6 +96,7 @@ impl Stream {
         let (result, tail) = match self {
             Stream::Tcp(s) => s.read(tail).await,
             Stream::Unix(s) => s.read(tail).await,
+            #[cfg(any(feature = "tls", test, fuzzing))]
             _ => unreachable!("only sockets read in place"),
         };
         let n = giong::IoBuf::len(&tail);
@@ -101,6 +108,7 @@ impl Stream {
         match self {
             Stream::Tcp(s) => s.write_all(buf).await,
             Stream::Unix(s) => s.write_all(buf).await,
+            #[cfg(feature = "tls")]
             Stream::Tls(s) => s.write_all(buf).await,
             #[cfg(any(test, fuzzing))]
             Stream::Detached => (Ok(()), buf),
@@ -113,6 +121,7 @@ impl Stream {
         let _ = match self {
             Stream::Tcp(s) => s.shutdown(how),
             Stream::Unix(s) => s.shutdown(how),
+            #[cfg(feature = "tls")]
             Stream::Tls(s) => s.tcp().shutdown(how),
             #[cfg(any(test, fuzzing))]
             Stream::Detached => Ok(()),
@@ -123,6 +132,7 @@ impl Stream {
     /// (its expanded record keys, about 1.1 KiB): the pool's connection has
     /// been idle a while. Nothing for other sockets.
     pub(crate) fn idle(&self) {
+        #[cfg(feature = "tls")]
         if let Stream::Tls(s) = self {
             s.idle();
         }
@@ -218,12 +228,18 @@ pub(crate) async fn open_stream(config: &Config) -> Result<Stream, Error> {
             Stream::Unix(stream)
         }
         Host::Tcp(host) => {
+            #[cfg(feature = "tls")]
             let tls = config.tls_connector()?;
+            #[cfg(not(feature = "tls"))]
+            config.check_plain()?;
             let tcp = TcpStream::connect((host.as_str(), config.port))
                 .await
                 .map_err(|e| connect_error(config, "is the server running and reachable?", e))?;
             tune(&tcp).map_err(|e| connect_error(config, "cannot set socket options", e))?;
-            match tls {
+            #[cfg(not(feature = "tls"))]
+            let stream = Stream::Tcp(tcp);
+            #[cfg(feature = "tls")]
+            let stream = match tls {
                 None => Stream::Tcp(tcp),
                 Some(connector) => {
                     let tls = connector.connect(host, tcp).await.map_err(|e| {
@@ -236,7 +252,8 @@ pub(crate) async fn open_stream(config: &Config) -> Result<Stream, Error> {
                     })?;
                     Stream::Tls(Box::new(tls))
                 }
-            }
+            };
+            stream
         }
     })
 }
@@ -315,6 +332,7 @@ impl giong::grant::Destination for Stream {
     fn peer(&self) -> Option<&giong::grant::Peer> {
         match self {
             Stream::Tcp(tcp) => tcp.peer(),
+            #[cfg(feature = "tls")]
             Stream::Tls(tls) => tls.peer(),
             _ => None,
         }
