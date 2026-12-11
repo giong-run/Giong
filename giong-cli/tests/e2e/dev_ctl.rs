@@ -887,6 +887,10 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
         ),
     );
     let port = free_port();
+    // With its address known, the start counts only once the service
+    // accepts there, which one that panics never does, however slowly the
+    // machine starts it (#861).
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
@@ -899,6 +903,39 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
     let v = status(&dir, port);
     assert_eq!(v["data"]["state"], "serving", "{v:#}");
     assert_eq!(v["data"]["restarts"], 1, "{v:#}");
+}
+
+/// A program with no address whose main thread panics, and whose panic
+/// hook then takes its time (a backtrace on a slow Windows machine): it
+/// is still up after the moment that counts as started for a program
+/// without an address, but it has not started. `--background` waits for
+/// it to exit and returns the panic (#861).
+#[test]
+fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
+    if !has_command("dev")
+        || !toolchain("a_main_panic_without_an_address_is_no_start_however_long_it_takes")
+    {
+        return;
+    }
+    let dir = project("devctl-slow-panic");
+    let _stop = StopOnDrop(&dir);
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let hook = std::panic::take_hook();\n    \
+         std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
+         std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
+         std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
+    );
+    let port = free_port();
+    let out = dev(&dir, &["--background"], port)
+        .env_remove("E2E_NEEDED")
+        .run();
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    assert!(
+        out.stdout.contains("E2E_NEEDED is not set"),
+        "{}",
+        out.dump()
+    );
 }
 
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
