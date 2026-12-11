@@ -6,7 +6,7 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v2.2** (2026-12-03): v2.1 with Linux arm64 in the merge queue.
+**Current: Workflow v2.4** (2026-12-10): v2.3 with Miri in five parts side by side.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -196,6 +196,14 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v2.4** (2026-12-10): `miri` runs as five jobs side by side (`miri (lib)`,
+  `miri (tests)`, `miri (crates)`, `miri (tls)`, `miri (flate)`;
+  `scripts/check.sh miri <part>`), gathered by a `miri` job as `tsan` gathers its
+  runs; the same tests. As one job it took 43 to 69 minutes in the merge queue on
+  2026-12-10 and once ran past its 75, ejecting #843. Seven tests that only repeat the
+  same steps run fewer of them under Miri (giong's unit tests 798-1,480 s to 435 s,
+  tests/executor.rs 468-812 s to 99 s). Measured on the pull request: 8 to 9 minutes
+  per part, the longest (giong-tls and giong-flate in one part) 15, now two parts.
 - **v2.3** (2026-12-04): `constant-time` on every pull request with code: giong's own
   ML-KEM-768 and SHA-3 under Valgrind's memcheck with their secrets marked undefined,
   release profile (`scripts/ct.sh`, a few minutes).

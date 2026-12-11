@@ -83,6 +83,13 @@ impl Db {
         lock(&self.inner.writer).execute_batch(sql)
     }
 
+    /// Applies the files of `migrations/` that are not applied yet, in this
+    /// thread, and gives their names: at startup, before any worker serves
+    /// (see `src/migrations.rs`).
+    pub fn migrate(&self) -> Result<Vec<&'static str>, String> {
+        crate::migrations::apply(&mut lock(&self.inner.writer))
+    }
+
     /// Runs `f` with a read connection, on the blocking lane, and gives its
     /// result back to the worker. A `rusqlite::Error` turns into a `500`
     /// with `?`.

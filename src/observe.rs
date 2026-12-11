@@ -885,7 +885,9 @@ mod tests {
         for source in &live {
             local.register(Rc::downgrade(source) as Weak<dyn Source>);
         }
-        for _ in 0..100_000 {
+        // Pruned every few dozen entries, so 2 000 under Miri still prunes
+        // a hundred times; 100 000 took minutes there.
+        for _ in 0..if cfg!(miri) { 2_000 } else { 100_000 } {
             let gone = Rc::new(Dummy);
             local.register(Rc::downgrade(&gone) as Weak<dyn Source>);
         }

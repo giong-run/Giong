@@ -335,14 +335,222 @@ fn the_env_tool_never_hands_a_secret_to_the_model() {
                 json!({"name": "env", "arguments": {"words": ["get", "E2E_MCP_TOKEN"]}}),
             ),
             req(4, "tools/call", json!({"name": "env", "arguments": {}})),
+            req(
+                5,
+                "tools/call",
+                json!({"name": "env", "arguments": {"action": "get"}}),
+            ),
+            req(
+                6,
+                "tools/call",
+                json!({"name": "env", "arguments": {"action": "show", "reveal": true}}),
+            ),
         ],
     );
     out.expect_code(0);
-    for id in [2, 3, 4] {
+    for id in [5, 6] {
+        let m = by_id(&msgs, id);
+        assert!(
+            m.get("error").is_some() || m["result"]["isError"] == true,
+            "request {id} was not refused: {m:#}"
+        );
+    }
+    for id in [2, 3, 4, 5, 6] {
         let m = by_id(&msgs, id).to_string();
         assert!(
             !m.contains("mcp-secret-77"),
             "request {id} leaked the secret: {m}"
         );
     }
+}
+
+/// Every agent session loads the tool list, so it holds each tool's summary
+/// and what it may do, not the usage: that comes with an error about the
+/// arguments, and from `giong <command> --help`. The raw tools/list line
+/// was 26,300 bytes read-only and 32,317 with `--allow-writes` while the
+/// usage was in it.
+#[test]
+fn the_tool_list_is_small_and_the_usage_comes_with_an_error() {
+    if !has_command("mcp") {
+        return;
+    }
+    let dir = TempDir::new("mcp-small");
+    for (flags, budget) in [(&[][..], 16_384), (&["--allow-writes"][..], 20_480)] {
+        let mut input = [initialize(), req(2, "tools/list", json!({}))].join("\n");
+        input.push('\n');
+        let mut run = giong(["mcp"]);
+        for f in flags {
+            run = run.arg(f);
+        }
+        let out = run.dir(dir.path()).stdin(input.into_bytes()).run();
+        out.expect_code(0);
+        let line = out
+            .stdout
+            .lines()
+            .find(|l| l.contains("\"id\":2"))
+            .unwrap_or_else(|| panic!("no tools/list answer\n{}", out.dump()));
+        assert!(
+            line.len() <= budget,
+            "tools/list {flags:?} is {} bytes, over {budget}",
+            line.len()
+        );
+        let v: Value = giong_json::parse(line).unwrap();
+        for t in v["result"]["tools"].as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            let text = t["description"].as_str().unwrap();
+            if name != "dev_status" {
+                assert!(
+                    text.ends_with(&format!("Run `giong {name} --help` for details.")),
+                    "{text}"
+                );
+            }
+        }
+    }
+    let (_, msgs) = session(
+        dir.path(),
+        &[
+            initialize(),
+            req(
+                2,
+                "tools/call",
+                json!({"name": "doctor", "arguments": {"no_such_option": true}}),
+            ),
+        ],
+    );
+    let e = &by_id(&msgs, 2)["error"];
+    assert_eq!(e["code"], -32602, "{e:#}");
+    let usage = e["data"]["usage"].as_str().unwrap_or("");
+    assert!(usage.starts_with("giong doctor"), "{e:#}");
+    let help = giong(["doctor", "--help"]).dir(dir.path()).run();
+    assert!(
+        help.stdout.contains(usage.lines().next().unwrap()),
+        "{}",
+        help.dump()
+    );
+}
+
+/// The tools take named parameters: `code` for explain, `action` and the
+/// words after it for the commands with subcommands. `words`, the older
+/// form, is still taken alone and answers the same.
+#[test]
+fn tools_take_named_parameters_and_still_take_words() {
+    if !has_command("mcp") || !has_command("env") {
+        return;
+    }
+    let dir = TempDir::new("mcp-named");
+    new_package(&dir, "mcpnamed", "");
+    dir.write(".env.example", "E2E_NAMED=\n");
+    dir.write(".env", "E2E_NAMED=1\n");
+    let (out, msgs) = session(
+        dir.path(),
+        &[
+            initialize(),
+            req(2, "tools/list", json!({})),
+            req(
+                3,
+                "tools/call",
+                json!({"name": "explain", "arguments": {"code": "E5000"}}),
+            ),
+            req(
+                4,
+                "tools/call",
+                json!({"name": "env", "arguments": {"action": "check"}}),
+            ),
+            req(
+                5,
+                "tools/call",
+                json!({"name": "env", "arguments": {"words": ["check"]}}),
+            ),
+        ],
+    );
+    out.expect_code(0);
+    let tools = by_id(&msgs, 2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let schema = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]
+            .clone()
+    };
+    assert_eq!(schema("explain")["required"], json!(["code"]));
+    let dev = schema("dev");
+    for a in ["status", "logs", "stop"] {
+        let actions = dev["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.contains(&json!(a)), "{dev:#}");
+    }
+    assert_eq!(dev["properties"]["lines"]["type"], "integer", "{dev:#}");
+    for name in ["db", "env", "record", "cache"] {
+        assert!(
+            schema(name)["properties"]["action"]["enum"].is_array(),
+            "{name}"
+        );
+    }
+    for t in &tools {
+        let required = t["inputSchema"]["required"].as_array().cloned();
+        assert!(
+            !required.unwrap_or_default().contains(&json!("words")),
+            "{t:#}"
+        );
+    }
+    let report = |id: u64, command: &str| {
+        let r = &by_id(&msgs, id)["result"];
+        let text = r["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("request {id}: no text content: {r:#}"));
+        let v: Value = giong_json::parse(text).unwrap();
+        crate::schema::check_report(&v, command).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        v
+    };
+    assert_eq!(report(3, "explain")["data"]["code"], "GIONG-E5000");
+    let by_name = report(4, "env");
+    assert_eq!(by_name["data"]["action"], "check", "{by_name:#}");
+    assert_eq!(by_name, report(5, "env"));
+}
+
+/// The named parameters and `words` at once are a usage error (the agent
+/// meant one of them), coded GIONG-E5000 and with the command's usage.
+#[test]
+fn named_parameters_and_words_together_are_refused() {
+    if !has_command("mcp") {
+        return;
+    }
+    let dir = TempDir::new("mcp-both");
+    let (out, msgs) = session(
+        dir.path(),
+        &[
+            initialize(),
+            req(
+                2,
+                "tools/call",
+                json!({"name": "dev", "arguments": {"action": "logs", "words": ["status"]}}),
+            ),
+            req(
+                3,
+                "tools/call",
+                json!({"name": "dev", "arguments": {"action": "restart"}}),
+            ),
+            req(4, "tools/list", json!({})),
+        ],
+    );
+    out.expect_code(0);
+    for id in [2, 3] {
+        let e = &by_id(&msgs, id)["error"];
+        assert_eq!(e["code"], -32602, "{e:#}");
+        assert_eq!(e["data"]["code"], "GIONG-E5000", "{e:#}");
+        assert!(
+            e["data"]["usage"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("giong dev"),
+            "{e:#}"
+        );
+    }
+    assert!(by_id(&msgs, 2)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not both"));
+    assert!(by_id(&msgs, 4)["result"]["tools"].is_array());
 }
