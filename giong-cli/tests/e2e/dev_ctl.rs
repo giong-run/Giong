@@ -940,7 +940,9 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
 
 /// A service whose main thread panics and catches it (`catch_unwind`)
 /// before it binds is still running: once it accepts at its address it has
-/// started, though its output said its main thread panicked.
+/// started, though its output said its main thread panicked. Where the
+/// panic line is read only after the first accept (seen on Windows), it
+/// starts at --ready-timeout.
 #[test]
 fn a_main_panic_caught_before_the_bind_still_starts() {
     if !has_command("dev") || !toolchain("a_main_panic_caught_before_the_bind_still_starts") {
@@ -957,7 +959,7 @@ fn a_main_panic_caught_before_the_bind_still_starts() {
     );
     let port = free_port();
     dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
-    let out = dev(&dir, &["--background"], port).run();
+    let out = dev(&dir, &["--background", "--ready-timeout", "20"], port).run();
     assert_eq!(out.code(), 0, "{}", out.dump());
     assert!(answers(port));
     let v = status(&dir, port);
