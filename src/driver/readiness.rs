@@ -1956,7 +1956,7 @@ impl Attempt {
 ///
 /// `fd` must be an open socket, and `addr` valid for `len` bytes: the
 /// address the connect began with.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 unsafe fn connect_result(fd: RawFd, addr: *const sys::SockAddr, len: sys::SockLen) -> i32 {
     loop {
         if libc::connect(fd, addr, len) == 0 {
@@ -1973,11 +1973,13 @@ unsafe fn connect_result(fd: RawFd, addr: *const sys::SockAddr, len: sys::SockLe
 
 /// The outcome of a connect in progress, as on Linux: `SO_ERROR`, and
 /// `getpeername` to tell a socket still connecting from a connected one.
+/// Under Miri too, whose sockets answer a second `connect` with `EALREADY`
+/// even once the handshake is over.
 ///
 /// # Safety
 ///
 /// `fd` must be an open socket.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), miri))]
 unsafe fn connect_result(fd: RawFd, _addr: *const sys::SockAddr, _len: sys::SockLen) -> i32 {
     let mut err: libc::c_int = 0;
     let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
