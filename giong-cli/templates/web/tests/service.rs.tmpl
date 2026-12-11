@@ -91,6 +91,15 @@ fn state() -> Option<State> {
         eprintln!("SKIPPED: DATABASE_URL is not set (run giong db up, or set it)");
         return None;
     };
+{{#if postgres}}
+    let db = giong_postgres::Config::from_url(&db_url).unwrap();
+{{/if}}
+{{#if mysql}}
+    let db = giong_mysql::Config::from_url(&db_url).unwrap();
+{{/if}}
+    // The tables, as the service makes them at start. The tests run at
+    // once: they take turns, as copies of the service do.
+    giong::block_on({{crate}}::migrations::apply(&db)).unwrap();
 {{/if}}
 {{#if redis}}
     let Some(redis_url) = setting("REDIS_URL") else {
@@ -111,10 +120,10 @@ fn state() -> Option<State> {
 {{#else}}
     Some(State {
 {{#if postgres}}
-        db: giong_postgres::Pool::new(giong_postgres::Config::from_url(&db_url).unwrap(), 2),
+        db: giong_postgres::Pool::new(db, 2),
 {{/if}}
 {{#if mysql}}
-        db: giong_mysql::Pool::new(giong_mysql::Config::from_url(&db_url).unwrap(), 2),
+        db: giong_mysql::Pool::new(db, 2),
 {{/if}}
 {{#if redis & sql}}
         cache: giong_redis::Pool::new(giong_redis::Config::from_url(&redis_url).unwrap(), 1),
@@ -243,8 +252,6 @@ fn users_from_create_to_delete() {
     let Some(state) = state() else { return };
     let tag = run_tag();
     giong::block_on(async {
-        let setup = &state.db;
-        setup.batch_execute({{crate}}::SCHEMA).await.unwrap();
 {{/if}}
         let (base, client) = (serve(state), client());
         let url = |path: &str| format!("{base}{path}");
