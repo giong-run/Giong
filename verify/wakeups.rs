@@ -4,7 +4,9 @@
 //! gives threads (a thread that can run eventually runs). See docs/verus.md.
 //!
 //! This is a model, not the code: the protocol of `src/notify.rs` (`RunFlag`,
-//! `Doorbell`), `TaskWaker::wake_by_ref`, `Worker::run_batch` and
+//! `Doorbell`), `waker_wake_by_ref` and `start_poll` (`src/executor.rs`, a
+//! spawned task's waker on its block's head; `TaskWaker::wake_by_ref` for the
+//! main future), `Worker::run_batch` and
 //! `Worker::drive`'s sleep, and `WorkerShared::inject` / `drain_injected`, one
 //! atomic step per atomic operation, under sequential consistency (loom checks
 //! the same handshakes under the C++ memory model, for small bounds).
@@ -23,8 +25,11 @@ verus! {
 
 /// Where the worker thread is in `Worker::drive` / `run_batch`.
 pub enum Pc {
-    /// Top of the event loop: `drain_injected` calls `Doorbell::take`.
+    /// Top of the event loop: `drain_injected` calls `Doorbell::take`, which
+    /// first loads `pending`.
     Loop,
+    /// `take`'s load saw `pending` set: its swap clears it.
+    Take,
     /// `take` returned true: about to take the injector's contents.
     Draining,
     /// `run_batch` reads its budget (the queue's length).
@@ -66,8 +71,11 @@ pub enum WPc {
 pub struct Task {
     /// Not finished.
     pub live: bool,
-    /// `RunFlag`.
+    /// `RunFlag::queued`: set by wakers on any thread with a swap.
     pub queued: bool,
+    /// `RunFlag::local`: set by wake-ups on the worker's own thread with a
+    /// plain store, read and written by the worker's thread only.
+    pub local: bool,
     /// How many wake-ups (state changes the task waits for) were published.
     pub events: nat,
     /// `events` as the task's last poll read it.
@@ -149,8 +157,17 @@ pub open spec fn running(s: State) -> bool {
 
 pub open spec fn worker_next(s: State, choice: bool) -> State {
     match s.pc {
-        // drain_injected: `if !self.shared.bell.take() { return; }`
+        // drain_injected: `if !self.shared.bell.take() { return; }`. `take`
+        // loads `pending` first and returns false without a write when it is
+        // clear,
         Pc::Loop => if s.pending {
+            State { pc: Pc::Take, ..s }
+        } else {
+            State { pc: Pc::BatchStart, ..s }
+        },
+        // and swaps it to false when it was set (only the worker clears it,
+        // so the swap finds it still set).
+        Pc::Take => if s.pending {
             State { pending: false, pc: Pc::Draining, ..s }
         } else {
             State { pc: Pc::BatchStart, ..s }
@@ -166,16 +183,18 @@ pub open spec fn worker_next(s: State, choice: bool) -> State {
             let u = s.q[0];
             let q = s.q.drop_first();
             if live(s, u) {
-                // `task.state.start_poll()` before the poll: `begin_poll`'s
-                // swap, or, when the worker holds the only reference to the
-                // task's waker state, `begin_poll_unshared`'s plain store.
-                // Both set the flag to false in one atomic step and nothing
-                // reads what the swap returned, so under sequential
-                // consistency they are this same step; the store's ordering
-                // (an acquire fence after the count, then a relaxed store)
-                // is checked by loom (`run_flag_unshared_*` in src/notify.rs).
+                // `start_poll(head)` before the poll: `begin_poll`'s swap,
+                // or, when no waker of the task exists (the head's count is
+                // the executor's alone), `begin_poll_unshared`'s plain store.
+                // Both clear the worker-only `local` with a plain store,
+                // which no other thread reads, and set `queued` to false in
+                // one atomic step; nothing reads what the swap returned, so
+                // under sequential consistency they are this same step. The
+                // store's ordering (an acquire fence after the count, then
+                // a relaxed store) is checked by loom (`run_flag_unshared_*`,
+                // `run_flag_here_*` and `task_head_*` in src/notify.rs).
                 State {
-                    tasks: s.tasks.insert(u, Task { queued: false, ..s.tasks[u] }),
+                    tasks: s.tasks.insert(u, Task { queued: false, local: false, ..s.tasks[u] }),
                     q,
                     pc: Pc::Polling { t: u, left: (left - 1) as nat },
                     ..s
@@ -217,17 +236,23 @@ pub open spec fn worker_next(s: State, choice: bool) -> State {
     }
 }
 
-/// `wake_by_ref` on the worker's thread: publish, `try_enqueue`, and on true
-/// push onto the local run queue.
+/// `waker_wake_by_ref` on the worker's thread: publish, then
+/// `RunFlag::try_enqueue_here`: load `local` and `queued`, and with both
+/// clear store `true` into `local` and push onto the local run queue.
+/// `queued` is only read: a waker on another thread may enqueue the task as
+/// well. One step: the loads and the store are the worker's own, and the
+/// store is to a flag no other thread reads, so a waker's swap of `queued`
+/// between the load and the store changes nothing the step did.
 pub open spec fn local_wake(s: State, u: nat) -> State {
     if live(s, u) {
         let tk = s.tasks[u];
+        let push = !tk.local && !tk.queued;
         State {
-            tasks: s.tasks.insert(u, Task { events: tk.events + 1, queued: true, ..tk }),
-            q: if tk.queued {
-                s.q
-            } else {
+            tasks: s.tasks.insert(u, Task { events: tk.events + 1, local: tk.local || push, ..tk }),
+            q: if push {
                 s.q.push(u)
+            } else {
+                s.q
             },
             ..s
         }
@@ -239,7 +264,10 @@ pub open spec fn local_wake(s: State, u: nat) -> State {
 /// `spawn`: a new task, queued, with one wake-up to see (its first poll).
 pub open spec fn spawn(s: State) -> State {
     State {
-        tasks: s.tasks.insert(s.next_id, Task { live: true, queued: true, events: 1, seen: 0 }),
+        tasks: s.tasks.insert(
+            s.next_id,
+            Task { live: true, queued: true, local: false, events: 1, seen: 0 },
+        ),
         next_id: s.next_id + 1,
         q: s.q.push(s.next_id),
         ..s
@@ -257,7 +285,7 @@ pub open spec fn waker_next(s: State, w: nat, t: nat) -> State {
         } else {
             s
         },
-        // `if !self.queued.try_enqueue() { return; }`: a swap.
+        // `else if head.queued.try_enqueue()`: a swap.
         WPc::Published { t } => if s.tasks.dom().contains(t) && !s.tasks[t].queued {
             State {
                 tasks: s.tasks.insert(t, Task { queued: true, ..s.tasks[t] }),
@@ -325,9 +353,10 @@ pub open spec fn polling(s: State, t: nat) -> bool {
 }
 
 /// A wake-up the task has not seen will be seen by a poll: the task is
-/// queued, a waker is about to `try_enqueue` it, or it is being polled.
+/// queued (by either flag), a waker is about to `try_enqueue` it, or it is
+/// being polled.
 pub open spec fn covered(s: State, t: nat) -> bool {
-    s.tasks[t].queued || some_waker(s, WPc::Published { t }) || polling(s, t)
+    s.tasks[t].queued || s.tasks[t].local || some_waker(s, WPc::Published { t }) || polling(s, t)
 }
 
 pub open spec fn some_waker(s: State, p: WPc) -> bool {
@@ -354,14 +383,21 @@ pub open spec fn inv_queued(s: State) -> bool {
     forall|t: nat| #[trigger] live(s, t) && s.tasks[t].queued ==> in_flight(s, t)
 }
 
+/// RunFlag's worker-only half: a task it marks is in the run queue.
+pub open spec fn inv_local(s: State) -> bool {
+    forall|t: nat| #[trigger] live(s, t) && s.tasks[t].local ==> s.q.contains(t)
+}
+
 /// RunFlag and begin_poll: no unseen wake-up is left uncovered.
 pub open spec fn inv_covered(s: State) -> bool {
     forall|t: nat| #[trigger] live(s, t) && s.tasks[t].seen < s.tasks[t].events ==> covered(s, t)
 }
 
-/// Doorbell: injected work is announced, or about to be.
+/// Doorbell: injected work is announced, or about to be; `take`'s swap
+/// finds what its load saw.
 pub open spec fn inv_inj(s: State) -> bool {
-    s.inj.len() > 0 ==> s.pending || s.pc is Draining || some_waker(s, WPc::Ring)
+    &&& s.inj.len() > 0 ==> s.pending || s.pc is Draining || some_waker(s, WPc::Ring)
+    &&& s.pc is Take ==> s.pending
 }
 
 /// Doorbell: a worker about to sleep, or asleep, is woken by the eventfd.
@@ -380,6 +416,7 @@ pub open spec fn inv(s: State) -> bool {
     &&& inv_ids(s)
     &&& inv_seen(s)
     &&& inv_queued(s)
+    &&& inv_local(s)
     &&& inv_covered(s)
     &&& inv_inj(s)
     &&& inv_sleep(s)
@@ -452,6 +489,23 @@ proof fn lemma_waker_frame(s: State, w: nat, t: nat)
     }
 }
 
+/// A step that keeps every entry of the run queue (adding some behind) and
+/// marks no task with the worker-only flag keeps `inv_local`.
+proof fn lemma_local_kept(s: State, s2: State)
+    requires
+        inv_local(s),
+        s.q.len() <= s2.q.len(),
+        forall|k: int| 0 <= k < s.q.len() ==> s2.q[k] == s.q[k],
+        forall|t: nat| #[trigger] live(s2, t) && s2.tasks[t].local ==> live(s, t) && s.tasks[t].local,
+    ensures
+        inv_local(s2),
+{
+    assert forall|t: nat| #[trigger] live(s2, t) && s2.tasks[t].local implies s2.q.contains(t) by {
+        assert(live(s, t) && s.tasks[t].local);
+        lemma_contains_append(s.q, s2.q, t);
+    }
+}
+
 /// Every step keeps the invariant.
 proof fn lemma_next(s: State, a: Action, s2: State)
     requires
@@ -472,6 +526,7 @@ proof fn lemma_next(s: State, a: Action, s2: State)
                 assert(live(s, t) && s.tasks[t].queued);
                 assert(in_flight(s, t));
             }
+            lemma_local_kept(s, s2);
         },
         Action::LocalWake { u } => lemma_local_wake(s, u),
         Action::Spawn => lemma_spawn(s),
@@ -491,6 +546,7 @@ proof fn lemma_worker(s: State, choice: bool)
     lemma_same_wakers(s, s2);
     match s.pc {
         Pc::Draining => {
+            lemma_local_kept(s, s2);
             assert forall|t: nat| #[trigger] in_flight(s, t) implies in_flight(s2, t) by {
                 if s.q.contains(t) {
                     let k = choose|k: int| 0 <= k < s.q.len() && s.q[k] == t;
@@ -515,6 +571,13 @@ proof fn lemma_worker(s: State, choice: bool)
                 assert forall|k: int| 0 <= k < s2.q.len() implies #[trigger] s2.q[k] < s2.next_id by {
                     assert(s2.q[k] == s.q[k + 1]);
                 }
+                assert forall|t: nat| #[trigger] live(s2, t) && s2.tasks[t].local implies s2.q.contains(t) by {
+                    assert(t != u || !live(s, u));
+                    assert(live(s, t) && s.tasks[t].local);
+                    let k = choose|k: int| 0 <= k < s.q.len() && s.q[k] == t;
+                    assert(k != 0);
+                    assert(s2.q[k - 1] == t);
+                }
                 assert forall|t: nat| #[trigger] live(s2, t) && s2.tasks[t].queued implies in_flight(s2, t) by {
                     assert(live(s, t) && s.tasks[t].queued);
                     assert(in_flight(s, t));
@@ -536,6 +599,7 @@ proof fn lemma_worker(s: State, choice: bool)
             }
         },
         Pc::Polling { t: u, left } => {
+            lemma_local_kept(s, s2);
             assert forall|t: nat| #[trigger] live(s2, t) && s2.tasks[t].seen < s2.tasks[t].events implies covered(s2, t) by {
                 assert(t != u);
                 assert(live(s, t) && s.tasks[t].seen < s.tasks[t].events);
@@ -550,6 +614,7 @@ proof fn lemma_worker(s: State, choice: bool)
     }
     if s2.tasks == s.tasks && s2.q == s.q && s2.inj == s.inj && !(s.pc is Polling) {
         // Only the worker's own flags moved, and nobody was being polled.
+        lemma_local_kept(s, s2);
         assert forall|t: nat| #[trigger] live(s2, t) && s2.tasks[t].seen < s2.tasks[t].events implies covered(s2, t) by {
             assert(live(s, t) && s.tasks[t].seen < s.tasks[t].events);
             assert(covered(s, t));
@@ -587,8 +652,14 @@ proof fn lemma_local_wake(s: State, u: nat)
                 assert(s2.q[k] == t);
             }
         }
-        if !s.tasks[u].queued {
+        if !s.tasks[u].local && !s.tasks[u].queued {
             assert(s2.q[s.q.len() as int] == u);
+        }
+        assert forall|t: nat| #[trigger] live(s2, t) && s2.tasks[t].local implies s2.q.contains(t) by {
+            if t != u || s.tasks[u].local {
+                assert(live(s, t) && s.tasks[t].local);
+                lemma_contains_append(s.q, s2.q, t);
+            }
         }
         assert forall|k: int| 0 <= k < s2.q.len() implies #[trigger] s2.q[k] < s2.next_id by {
             if k < s.q.len() {
@@ -618,6 +689,8 @@ proof fn lemma_spawn(s: State)
     let s2 = spawn(s);
     let n = s.next_id;
     lemma_same_wakers(s, s2);
+    assert forall|k: int| 0 <= k < s.q.len() implies s2.q[k] == s.q[k] by {}
+    lemma_local_kept(s, s2);
     assert forall|t: nat| #[trigger] in_flight(s, t) implies in_flight(s2, t) by {
         if s.q.contains(t) {
             let k = choose|k: int| 0 <= k < s.q.len() && s.q[k] == t;
@@ -650,6 +723,7 @@ proof fn lemma_waker(s: State, w: nat, t0: nat)
 {
     let s2 = waker_next(s, w, t0);
     let x = wpc(s2, w);
+    lemma_local_kept(s, s2);
     if s2.wakers == s.wakers {
         lemma_same_wakers(s, s2);
         return;
@@ -973,14 +1047,15 @@ pub open spec fn rank_pop(s: State) -> nat {
         Pc::Batch { left } => if left > 0 && s.q.len() > 0 {
             0
         } else {
-            5
+            6
         },
         Pc::BatchStart => 1,
         Pc::Draining => 2,
-        Pc::Loop => 3,
-        Pc::AfterBatch => 4,
-        Pc::Polling { .. } => 6,
-        _ => 7,
+        Pc::Take => 3,
+        Pc::Loop => 4,
+        Pc::AfterBatch => 5,
+        Pc::Polling { .. } => 7,
+        _ => 8,
     }
 }
 
@@ -1135,7 +1210,7 @@ proof fn lemma_inj_frame(s: State, a: Action, s2: State, t: nat)
         s.inj.contains(t),
     ensures
         s2.inj.contains(t) || (s.pc is Draining && s2.q.contains(t)),
-        s.pending && !(s.pc is Loop) ==> s2.pending,
+        s.pending && !(s.pc is Take) ==> s2.pending,
         !s.pending && !(a is Waker) ==> !s2.pending,
         s.q.contains(t) && !(a is Worker) ==> s2.q.contains(t),
 {
@@ -1213,14 +1288,15 @@ proof fn lemma_step_worker_inj(s: State, f: bool, t: nat)
 /// doorbell rung: (major, minor), compared lexicographically.
 pub open spec fn rank_take(s: State) -> (nat, nat) {
     match s.pc {
-        Pc::Loop => (1, 0),
-        Pc::Unpark => (2, 0),
-        Pc::ParkRead => (3, 0),
-        Pc::ParkSet => (4, 0),
-        Pc::AfterBatch => (5, 0),
-        Pc::Batch { left } => (6, 2 * left + 1),
-        Pc::Polling { left, .. } => (6, 2 * left + 2),
-        Pc::BatchStart => (7, 0),
+        Pc::Take => (1, 0),
+        Pc::Loop => (2, 0),
+        Pc::Unpark => (3, 0),
+        Pc::ParkRead => (4, 0),
+        Pc::ParkSet => (5, 0),
+        Pc::AfterBatch => (6, 0),
+        Pc::Batch { left } => (7, 2 * left + 1),
+        Pc::Polling { left, .. } => (7, 2 * left + 2),
+        Pc::BatchStart => (8, 0),
         _ => (0, 0),
     }
 }
@@ -1695,13 +1771,14 @@ proof fn lemma_published(ex: Ex, t: nat, e: nat, i: nat, w: nat) -> (j: nat)
 }
 
 /// A queued task is in the run queue, in the injector, or about to be
-/// pushed into it; follow it to a poll.
+/// pushed into it (one marked by the worker-only flag is in the run queue);
+/// follow it to a poll.
 proof fn lemma_queued(ex: Ex, t: nat, e: nat, i: nat) -> (j: nat)
     requires
         valid(ex),
         fair(ex),
         pend((ex.st)(i), t, e),
-        (ex.st)(i).tasks[t].queued || polling((ex.st)(i), t),
+        (ex.st)(i).tasks[t].queued || (ex.st)(i).tasks[t].local || polling((ex.st)(i), t),
     ensures
         j >= i,
         goal((ex.st)(j), t, e),
@@ -1757,7 +1834,7 @@ pub proof fn never_forgets_a_task(ex: Ex, i: nat, t: nat, e: nat)
     let s = (ex.st)(i);
     lemma_always(ex, i);
     assert(live(s, t) && s.tasks[t].seen < s.tasks[t].events);
-    let j = if s.tasks[t].queued || polling(s, t) {
+    let j = if s.tasks[t].queued || s.tasks[t].local || polling(s, t) {
         lemma_queued(ex, t, e, i)
     } else {
         let w = choose|w: nat| #[trigger] wpc(s, w) == (WPc::Published { t });

@@ -25,6 +25,8 @@
 mod alloc;
 mod cases;
 mod db;
+#[cfg(feature = "lanes")]
+mod lanes;
 mod vg;
 
 use std::cell::Cell;

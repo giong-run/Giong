@@ -588,3 +588,123 @@ fn receives_off_a_worker_never_run_out_of_budget() {
         ));
     }
 }
+
+/// Counts the wake-ups it gets.
+struct CountWake(AtomicUsize);
+
+impl std::task::Wake for CountWake {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn counting_waker() -> (Arc<CountWake>, std::task::Waker) {
+    let count = Arc::new(CountWake(AtomicUsize::new(0)));
+    (count.clone(), std::task::Waker::from(count))
+}
+
+/// A receive that took the last queued value leaves its waker in the
+/// channel and waits for the next one without the lock; polled again from
+/// another task (another waker), it must store that waker instead, and the
+/// next value must wake the task that waits now.
+#[test]
+fn mpsc_receivers_moved_to_another_waker_are_woken() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    // Unbounded.
+    let (tx, mut rx) = mpsc::unbounded::<u32>();
+    let (a, wa) = counting_waker();
+    let (b, wb) = counting_waker();
+    tx.send(1).unwrap();
+    {
+        let mut recv = std::pin::pin!(rx.recv());
+        assert_eq!(
+            recv.as_mut().poll(&mut Context::from_waker(&wa)),
+            Poll::Ready(Some(1))
+        );
+    }
+    {
+        let mut recv = std::pin::pin!(rx.recv());
+        assert!(recv
+            .as_mut()
+            .poll(&mut Context::from_waker(&wa))
+            .is_pending());
+        assert!(recv
+            .as_mut()
+            .poll(&mut Context::from_waker(&wb))
+            .is_pending());
+        tx.send(2).unwrap();
+        assert_eq!(a.0.load(Ordering::SeqCst), 0);
+        assert_eq!(b.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recv.as_mut().poll(&mut Context::from_waker(&wb)),
+            Poll::Ready(Some(2))
+        );
+    }
+    drop(tx);
+    let mut recv = std::pin::pin!(rx.recv());
+    assert_eq!(
+        recv.as_mut().poll(&mut Context::from_waker(&wb)),
+        Poll::Ready(None)
+    );
+
+    // Bounded.
+    let (tx, mut rx) = mpsc::bounded::<u32>(4);
+    let (a, wa) = counting_waker();
+    let (b, wb) = counting_waker();
+    tx.try_send(1).unwrap();
+    {
+        let mut recv = std::pin::pin!(rx.recv());
+        assert_eq!(
+            recv.as_mut().poll(&mut Context::from_waker(&wa)),
+            Poll::Ready(Some(1))
+        );
+    }
+    {
+        let mut recv = std::pin::pin!(rx.recv());
+        assert!(recv
+            .as_mut()
+            .poll(&mut Context::from_waker(&wa))
+            .is_pending());
+        assert!(recv
+            .as_mut()
+            .poll(&mut Context::from_waker(&wb))
+            .is_pending());
+        tx.try_send(2).unwrap();
+        assert_eq!(a.0.load(Ordering::SeqCst), 0);
+        assert_eq!(b.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recv.as_mut().poll(&mut Context::from_waker(&wb)),
+            Poll::Ready(Some(2))
+        );
+    }
+    drop(tx);
+    let mut recv = std::pin::pin!(rx.recv());
+    assert_eq!(
+        recv.as_mut().poll(&mut Context::from_waker(&wb)),
+        Poll::Ready(None)
+    );
+}
+
+/// A receiver waiting without the lock still hears that every sender is
+/// gone.
+#[test]
+fn mpsc_armed_receivers_see_the_last_sender_go() {
+    giong::block_on(async {
+        let (tx, mut rx) = mpsc::unbounded::<u32>();
+        let (btx, mut brx) = mpsc::bounded::<u32>(2);
+        tx.send(1).unwrap();
+        btx.send(1).await.unwrap();
+        let senders = giong::spawn(async move {
+            giong::yield_now().await;
+            drop(tx);
+            drop(btx);
+        });
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(rx.recv().await, None);
+        assert_eq!(brx.recv().await, Some(1));
+        assert_eq!(brx.recv().await, None);
+        senders.await.unwrap();
+    });
+}

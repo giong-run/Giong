@@ -118,6 +118,68 @@ pub const CASES: &[Case] = &[
         "giong-mysql query with one parameter and one row, fake server",
         crate::db::mysql_query
     ),
+    // Built only with `--features lanes`: wake-path studies, not in the
+    // baseline.
+    #[cfg(feature = "lanes")]
+    case!(
+        "pingpong",
+        "a round trip over two unbounded mpsc channels",
+        crate::lanes::pingpong
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "pingpong-local",
+        "pingpong over sync::local unbounded channels",
+        crate::lanes::pingpong_local
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "mpsc-stream",
+        "one value streamed over an unbounded mpsc channel, yield every 64",
+        crate::lanes::mpsc_stream
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "mpsc-stream-local",
+        "mpsc-stream over sync::local",
+        crate::lanes::mpsc_stream_local
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "bounded4",
+        "one value from 4 producers through a bounded(128) channel",
+        crate::lanes::bounded4
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "bounded4-local",
+        "bounded4 over sync::local",
+        crate::lanes::bounded4_local
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "channel-local",
+        "the channel case over sync::local",
+        crate::lanes::channel_local
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "mutex",
+        "giong::sync::Mutex lock and unlock, uncontended",
+        crate::lanes::mutex
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "notify",
+        "Notify::notify_one then notified().await",
+        crate::lanes::notify
+    ),
+    #[cfg(feature = "lanes")]
+    case!(
+        "rr-busy",
+        "pingpong while 64 other tasks keep yielding",
+        crate::lanes::rr_busy
+    ),
     // Built only with `--features arena` (Rust 1.100), by bench/arena.sh:
     // not in the baseline, whose compiler is older.
     #[cfg(feature = "arena")]
