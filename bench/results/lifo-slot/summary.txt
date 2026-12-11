@@ -1,0 +1,49 @@
+micro: bench-instr cases, ns per operation (setup included), 5 rounds
+case                       off median    on median    on/off
+rr-busy                        2566.0       1057.0    -58.8%   min     2342.0      949.0  max     6250.0     1629.0  ns/op
+pingpong                        172.0        156.0     -9.3%   min      154.0      145.0  max      246.0      182.0  ns/op
+channel                         168.0        157.0     -6.5%   min      158.0      152.0  max      224.0      179.0  ns/op
+spawn                            77.0         73.0     -5.2%   min       74.0       70.0  max       86.0       88.0  ns/op
+yield                            29.0         32.0    +10.3%   min       26.0       30.0  max       37.0       38.0  ns/op
+tcp-echo                       4183.0       4704.0    +12.5%   min     3842.0     3890.0  max     5282.0     7025.0  ns/op
+http1                          5513.0       5073.0     -8.0%   min     4865.0     4589.0  max     6338.0     6240.0  ns/op
+h2                             9422.0       8098.0    -14.1%   min     7993.0     7920.0  max    10670.0    10678.0  ns/op
+h2-streams                    37299.0      41014.0    +10.0%   min    34908.0    37969.0  max    44130.0    58052.0  ns/op
+redis-get                      5671.0       5662.0     -0.2%   min     5163.0     4963.0  max     9309.0     7473.0  ns/op
+
+core: bench/core Gióng workloads, wall ns per operation, 5 rounds (cpu: median cpu ns/op)
+workload                   off median    on median    on/off
+spawn                            54.2         61.2    +12.9%   min       50.0       53.6  max       64.5       84.5  ns/op
+spawn (cpu)                      52.5         59.7    +13.6%   min       49.5       52.9  max       64.1       62.3  cpu ns/op
+yield                            16.9         18.8    +11.6%   min       16.5       17.1  max       23.1       22.8  ns/op
+yield (cpu)                      16.7         18.6    +11.8%   min       16.4       16.9  max       20.2       19.0  cpu ns/op
+pingpong                        164.0        162.2     -1.1%   min      152.0      145.1  max      249.7      296.6  ns/op
+pingpong (cpu)                  162.4        161.0     -0.9%   min      149.0      143.5  max      186.8      173.5  cpu ns/op
+mpsc                             26.6         26.0     -2.2%   min       24.9       24.3  max       46.7       34.0  ns/op
+mpsc (cpu)                       26.0         25.9     -0.5%   min       24.4       24.3  max       26.6       33.8  cpu ns/op
+bounded                          46.9         47.4     +1.1%   min       44.1       44.7  max       51.3       56.0  ns/op
+bounded (cpu)                    46.6         46.6     +0.0%   min       43.9       43.7  max       50.6       53.9  cpu ns/op
+oneshot                         135.3        125.8     -7.0%   min      125.2      119.6  max      176.7      168.5  ns/op
+oneshot (cpu)                   132.7        122.0     -8.1%   min      123.9      117.1  max      176.3      168.2  cpu ns/op
+chain                            91.9         90.4     -1.7%   min       84.3       89.5  max      118.1      112.3  ns/op
+chain (cpu)                      86.9         88.8     +2.2%   min       83.9       86.9  max      118.0      110.7  cpu ns/op
+timers                          777.8        795.7     +2.3%   min      715.9      691.3  max      825.4      979.7  ns/op
+timers (cpu)                    748.5        787.0     +5.1%   min      707.9      682.7  max      821.0      974.7  cpu ns/op
+timeout                          38.0         37.4     -1.6%   min       35.9       34.8  max       42.3       40.1  ns/op
+timeout (cpu)                    36.3         36.9     +1.7%   min       35.6       34.4  max       41.4       39.1  cpu ns/op
+xthread                          49.7         52.4     +5.5%   min       48.2       50.3  max       58.2       67.1  ns/op
+xthread (cpu)                    49.0         50.0     +2.1%   min       48.0       48.1  max       57.9       55.9  cpu ns/op
+tcp-rr                         5421.1       4427.5    -18.3%   min     4355.5     4376.6  max     6205.4     5531.2  ns/op
+tcp-rr (cpu)                   4663.0       4399.5     -5.7%   min     4284.3     4299.9  max     6196.8     4763.9  cpu ns/op
+
+http: bench-giong-http, one worker, 5 rounds
+load                       off median    on median    on/off
+wrk-64 requests               37192.7      31372.2    -15.6%   min    35229.4    27151.1  max    47562.6    37386.0  req/s
+wrk-64 mean                    2450.0       2990.0    +22.0%   min     1850.0     2380.0  max     2500.0     3320.0  us mean latency
+wrk-64 server                     3.0          2.7    -11.5%   min        2.8        2.4  max        3.6        3.0  server CPU s
+h2-16x10 requests            109935.5      91742.1    -16.5%   min    76257.7    88481.2  max   150964.5   118777.3  req/s
+h2-16x10 mean                  1340.0       1650.0    +23.1%   min      911.0     1220.0  max     1930.0     1680.0  us mean latency
+h2-16x10 server                   2.4          2.3     -3.4%   min        2.1        2.2  max        3.4        2.5  server CPU s
+h2-2x100 requests            149341.4     138560.4     -7.2%   min   107039.8   119424.1  max   160574.1   191225.6  req/s
+h2-2x100 mean                  1270.0       1340.0     +5.5%   min     1140.0      990.0  max     1790.0     1610.0  us mean latency
+h2-2x100 server                   2.4          2.2     -8.4%   min        2.1        1.8  max        2.8        2.8  server CPU s

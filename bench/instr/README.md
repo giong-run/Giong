@@ -190,6 +190,11 @@ malloc, since the resident set they report is the allocator's as much as giong's
 environment variables (`GIONG_*`): where the stack starts depends on the size of the path and
 of the environment, and that alone moved `web` by 0.2%.
 
+Since it passes `GIONG_*` through, `GIONG_LIFO_SLOT=1 scripts/instr.py measure` counts the
+cases with `Builder::lifo_slot` on (the runtime reads it when the builder does not set the
+slot; bench-instr builds its runtime with `Builder::new()`): the baseline is with it off.
+`bench/results/lifo-slot` has both.
+
 Each case also records heap allocations per operation (counted by a global allocator in the
 benchmark), with the same 1% limit: one more allocation per request fails.
 
