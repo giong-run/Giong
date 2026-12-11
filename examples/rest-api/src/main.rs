@@ -1,5 +1,5 @@
 //! Starts the service: reads the configuration from the environment,
-//! creates the tables, then serves on every core.
+//! applies the migrations, then serves on every core.
 //!
 //! | Variable | Default | |
 //! |---|---|---|
@@ -22,7 +22,7 @@ use giong_postgres::Config as DbConfig;
 use giong_redis::Config as CacheConfig;
 use giong_tls::{Certificates, TlsAcceptor};
 use giong_web::Server;
-use rest_api::{app, AccessLog, State, SCHEMA};
+use rest_api::{app, AccessLog, State};
 
 struct Settings {
     db: DbConfig,
@@ -84,15 +84,14 @@ fn settings() -> Result<Settings, String> {
     })
 }
 
-/// Creates the tables, once, before the workers start. The statements of
-/// `migrations/0001_init.sql` only create what is missing; `giong db migrate`
-/// applies that file and the ones you add after it.
+/// Applies the files of `migrations/` that are not applied yet, once,
+/// before the workers start: `giong db new <name>` writes the next one.
+/// Copies of the service starting at once take turns (src/migrations.rs).
 fn migrate(db: &DbConfig) -> Result<(), String> {
-    giong::block_on(async {
-        let pool = giong_postgres::Pool::new(db.clone(), 1);
-        pool.batch_execute(SCHEMA).await
-    })
-    .map_err(|e| format!("creating the tables: {e}"))
+    for file in giong::block_on(rest_api::migrations::apply(db))? {
+        eprintln!("rest-api: applied migrations/{file}");
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

@@ -73,6 +73,7 @@ codes! {
     EFFECTS_DRIFT = 5026, "EffectsDrift", "the service had an effect its manifest does not allow";
     EFFECTS_UNUSED = 5027, "EffectsUnused", "the learning run did not use a manifest rule";
     EFFECTS_FILE = 5028, "EffectsFile", "a manifest or learned file cannot be read";
+    DEV_WAIT_TIMEOUT = 5029, "DevWaitTimeout", "the build of the files did not serve or fail in time";
     BAD_NAME = 5030, "BadProjectName", "the project name is not valid";
     TARGET_NOT_EMPTY = 5031, "TargetNotEmpty", "the directory for the new project is not empty";
     BAD_TEMPLATE_CHOICE = 5032, "BadTemplateChoice", "the template does not offer that choice";

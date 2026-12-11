@@ -221,7 +221,7 @@ fn is_build_setting(key: &str) -> bool {
 
 /// The `.env` variables the environment does not set already, and the names
 /// of those left out because they are build settings.
-fn env_from_dotenv(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
+pub(crate) fn env_from_dotenv(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
     let Some((vars, _bad)) = dotenv::read(&root.join(".env")) else {
         return (Vec::new(), Vec::new());
     };
@@ -393,6 +393,17 @@ fn panic_place(text: &str) -> Option<(String, u32, u32)> {
     relative.then(|| (file.replace('\\', "/"), line, column))
 }
 
+/// The words after `cargo` that start a run, before the arguments after
+/// `--`. `giong dev --warm` builds what the first run (`cargo test`, the
+/// environment of [`env_from_dotenv`]) needs ahead, with `--no-run`.
+pub(crate) fn cargo_words(nextest: bool) -> &'static [&'static str] {
+    if nextest {
+        &["nextest", "run", "--no-fail-fast"]
+    } else {
+        &["test", "--no-fail-fast"]
+    }
+}
+
 /// Runs the suite once, streaming what `echo` says to stderr.
 fn run_once(
     root: &Path,
@@ -404,12 +415,8 @@ fn run_once(
     timeout: Option<Duration>,
 ) -> Result<(RunResult, String, f64), Failure> {
     let mut cmd = cargo();
-    if nextest {
-        cmd.args(["nextest", "run", "--no-fail-fast"]);
-    } else {
-        cmd.args(["test", "--no-fail-fast"]);
-    }
-    cmd.args(extra)
+    cmd.args(cargo_words(nextest))
+        .args(extra)
         .current_dir(root)
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdout(Stdio::piped())
@@ -548,6 +555,9 @@ fn run(args: &Args) -> Result<Report, Failure> {
         secs => Some(Duration::from_secs(secs)),
     };
     let (env, build_settings) = env_from_dotenv(&project.root);
+    // A warm build of `giong dev --warm` that runs now makes way rather
+    // than hold cargo's lock (src/cmd/warm.rs).
+    super::warm::make_way(&project.root);
     let mut r = Report::new("test");
     r.data(
         "dotenv",

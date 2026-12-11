@@ -5,10 +5,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::task::{Poll, Waker};
 
-use super::mpsc::{SendError, TryRecvError};
+use super::mpsc::{arm, take_waker, Armed, Copied, SendError, TryRecvError};
+use super::shim::{Mutex, MutexGuard};
 
 struct State<T> {
     queue: VecDeque<T>,
@@ -55,11 +56,15 @@ impl<T> State<T> {
     }
 }
 
-struct Shared<T>(Mutex<State<T>>);
+struct Shared<T> {
+    state: Mutex<State<T>>,
+    /// Whether a receive may wait without the lock (see [`Armed`]).
+    armed: Armed,
+}
 
 impl<T> Shared<T> {
     fn lock(&self) -> MutexGuard<'_, State<T>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -111,22 +116,28 @@ pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         capacity > 0,
         "a bounded channel needs a capacity of at least 1"
     );
-    let shared = Arc::new(Shared(Mutex::new(State {
-        queue: VecDeque::with_capacity(capacity.min(1024)),
-        capacity,
-        rx_waker: None,
-        senders: 1,
-        rx_alive: true,
-        order: VecDeque::new(),
-        wakers: HashMap::new(),
-        granted: Vec::new(),
-        next_id: 0,
-    })));
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            queue: VecDeque::with_capacity(capacity.min(1024)),
+            capacity,
+            rx_waker: None,
+            senders: 1,
+            rx_alive: true,
+            order: VecDeque::new(),
+            wakers: HashMap::new(),
+            granted: Vec::new(),
+            next_id: 0,
+        }),
+        armed: Armed::new(),
+    });
     (
         Sender {
             shared: shared.clone(),
         },
-        Receiver { shared },
+        Receiver {
+            shared,
+            stored: Copied::none(),
+        },
     )
 }
 
@@ -139,6 +150,8 @@ pub struct Sender<T> {
 /// The receiving half of a [`bounded`] channel.
 pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
+    /// The waker last stored in the channel (see [`Armed`]).
+    stored: Copied,
 }
 
 /// Why [`Sender::try_send`] did not send; holds the value.
@@ -251,7 +264,7 @@ impl<T> Sender<T> {
                 state
                     .queue
                     .push_back(value.take().expect("polled after completion"));
-                return Poll::Ready(Ok(state.rx_waker.take()));
+                return Poll::Ready(Ok(take_waker(&mut state.rx_waker, &self.shared.armed)));
             }
             let id = *waiting.id.get_or_insert_with(|| {
                 let id = state.next_id;
@@ -287,7 +300,7 @@ impl<T> Sender<T> {
                 return Err(TrySendError::Full(value));
             }
             state.queue.push_back(value);
-            state.rx_waker.take()
+            take_waker(&mut state.rx_waker, &self.shared.armed)
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -321,7 +334,7 @@ impl<T> Drop for Sender<T> {
             let mut state = self.shared.lock();
             state.senders -= 1;
             if state.senders == 0 {
-                state.rx_waker.take()
+                take_waker(&mut state.rx_waker, &self.shared.armed)
             } else {
                 None
             }
@@ -349,6 +362,11 @@ impl<T> Receiver<T> {
     pub async fn recv(&mut self) -> Option<T> {
         let mut wake = Vec::new();
         let value = poll_fn(|cx| {
+            // Nothing came since this task last stored its waker: wait,
+            // without the lock.
+            if self.shared.armed.still(&self.stored, cx.waker()) {
+                return Poll::Pending;
+            }
             let mut state = self.shared.lock();
             if !state.queue.is_empty() {
                 // A value that is ready at once counts against the task's
@@ -358,15 +376,27 @@ impl<T> Receiver<T> {
                 }
                 let value = state.queue.pop_front();
                 state.grant(&mut wake);
+                // The last value: store the waker already, so that the next
+                // receive can wait without the lock.
+                if state.queue.is_empty() && state.senders > 0 {
+                    arm(
+                        &mut state.rx_waker,
+                        &self.shared.armed,
+                        &mut self.stored,
+                        cx.waker(),
+                    );
+                }
                 return Poll::Ready(value);
             }
             if state.senders == 0 {
                 return Poll::Ready(None);
             }
-            match &state.rx_waker {
-                Some(w) if w.will_wake(cx.waker()) => {}
-                _ => state.rx_waker = Some(cx.waker().clone()),
-            }
+            arm(
+                &mut state.rx_waker,
+                &self.shared.armed,
+                &mut self.stored,
+                cx.waker(),
+            );
             Poll::Pending
         })
         .await;

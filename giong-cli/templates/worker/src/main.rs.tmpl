@@ -1,6 +1,6 @@
 //! Starts the workers: reads the configuration from the environment,
 {{#if sql}}
-//! creates the tables, then runs the job loop on every core.
+//! applies the migrations, then runs the job loop on every core.
 {{/if}}
 {{#if redis}}
 //! then runs the job loop on every core.
@@ -67,23 +67,18 @@ fn run() -> Result<(), String> {
     let url = var("DATABASE_URL")
         .ok_or("DATABASE_URL is not set; give postgres://user:password@host/db")?;
     let db = giong_postgres::Config::from_url(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
-    giong::block_on(async {
-        let pool = giong_postgres::Pool::new(db.clone(), 1);
-        pool.batch_execute({{crate}}::SCHEMA).await
-    })
-    .map_err(|e| format!("creating the tables: {e}"))?;
 {{/if}}
 {{#if mysql}}
     let url =
         var("DATABASE_URL").ok_or("DATABASE_URL is not set; give mysql://user:password@host/db")?;
     let db = giong_mysql::Config::from_url(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
-    giong::block_on(async {
-        let pool = giong_mysql::Pool::new(db.clone(), 1);
-        pool.batch_execute({{crate}}::SCHEMA).await
-    })
-    .map_err(|e| format!("creating the tables: {e}"))?;
 {{/if}}
 {{#if sql}}
+    // The files of migrations/ not applied yet, once, before the workers
+    // start; copies starting at once take turns (src/migrations.rs).
+    for file in giong::block_on({{crate}}::migrations::apply(&db))? {
+        eprintln!("{{name}}: applied migrations/{file}");
+    }
     let queue = var("QUEUE").unwrap_or_else(|| "default".into());
     let poll = Duration::from_millis(number("POLL_MS", 500)?);
 {{/if}}

@@ -359,6 +359,26 @@ fn wait_failed(dir: &TempDir, port: u16, stage: &str) {
     }
 }
 
+/// Waits until the state is `serving`, and says what the status was and
+/// what the runner and the service printed when it never is (#869).
+fn wait_serving(dir: &TempDir, port: u16) {
+    let start = Instant::now();
+    loop {
+        let v = status(dir, port);
+        if v["data"]["state"] == "serving" {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(240),
+            "timed out waiting for the service to serve; the last status: {v:#}\n\
+             the runner's log:\n{}\nthe service's log:\n{}",
+            std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default(),
+            std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// K's rule for development: a change that breaks the service shows the
 /// error, it does not leave an old build answering. Each way a change can
 /// fail (it does not compile, it stops at start-up, it stops later, its port
@@ -581,6 +601,20 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     assert_eq!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
     assert_eq!(v["data"]["restarts"], 0, "{v:#}");
     assert!(answers(port));
+    // Whoever follows the events after a save gets `ready` either way: the
+    // first start's and this build's, kept.
+    wait_for("the kept build's ready", Duration::from_secs(10), || {
+        events(&dir, "ready") == 2
+    });
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    let ready: Vec<giong_json::Value> = log
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == "ready")
+        .collect();
+    assert_eq!(ready[0]["kept"], false, "{log}");
+    assert_eq!(ready[1]["kept"], true, "{log}");
+    assert_eq!(ready[1]["pid"].as_u64(), Some(first), "{log}");
 
     // A file outside the code that the service could read when it starts.
     dir.write("static/page.html", "<p>hello</p>\n");
@@ -873,18 +907,53 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
         ),
     );
     let port = free_port();
+    // With its address known, the start counts only once the service
+    // accepts there, which one that panics never does, however slowly the
+    // machine starts it (#861).
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
     assert_eq!(out.code(), 1, "{}", out.dump());
     dir.write(".env", "E2E_NEEDED=1\n");
-    wait_for("the service to serve", Duration::from_secs(240), || {
-        status(&dir, port)["data"]["state"] == "serving"
-    });
+    wait_serving(&dir, port);
     assert!(answers(port));
     let v = status(&dir, port);
     assert_eq!(v["data"]["state"], "serving", "{v:#}");
     assert_eq!(v["data"]["restarts"], 1, "{v:#}");
+}
+
+/// A program with no address whose main thread panics, and whose panic
+/// hook then takes its time (a backtrace on a slow Windows machine): it
+/// is still up after the moment that counts as started for a program
+/// without an address, but it has not started. `--background` waits for
+/// it to exit and returns the panic (#861).
+#[test]
+fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
+    if !has_command("dev")
+        || !toolchain("a_main_panic_without_an_address_is_no_start_however_long_it_takes")
+    {
+        return;
+    }
+    let dir = project("devctl-slow-panic");
+    let _stop = StopOnDrop(&dir);
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let hook = std::panic::take_hook();\n    \
+         std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
+         std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
+         std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
+    );
+    let port = free_port();
+    let out = dev(&dir, &["--background"], port)
+        .env_remove("E2E_NEEDED")
+        .run();
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    assert!(
+        out.stdout.contains("E2E_NEEDED is not set"),
+        "{}",
+        out.dump()
+    );
 }
 
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`
@@ -981,4 +1050,353 @@ fn a_stale_state_file_never_touches_a_process_that_reused_the_pid() {
         }
     }
     drop((a, b));
+}
+
+/// What the service answers, made from SERVICE with another body.
+fn service_saying(body: &str) -> String {
+    assert_eq!(body.len(), 10, "SERVICE sends a Content-Length of 10");
+    SERVICE.replace("dev-ctl-ok", body)
+}
+
+/// The body the service on `port` answers, if it answers.
+fn body_of(port: u16) -> Option<String> {
+    let mut s =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500))
+            .ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
+}
+
+/// `giong dev wait` with no runner is a coded failure that says to start one.
+#[test]
+fn wait_without_a_runner_says_to_start_one() {
+    if !has_command("dev") || !toolchain("wait_without_a_runner_says_to_start_one") {
+        return;
+    }
+    let dir = project("devctl-wait-idle");
+    let out = dev(&dir, &["wait"], 0).run();
+    let v = out.report("dev");
+    out.expect_code(2);
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+    assert!(
+        v["error"]["fix"]
+            .as_str()
+            .unwrap_or("")
+            .contains("giong dev --background"),
+        "{}",
+        out.dump()
+    );
+    // Nothing was asked of a runner that is not there.
+    assert!(!dir.join(".giong/wait").exists());
+}
+
+/// The loop an agent runs: save, `giong dev wait`, send a request. Right
+/// after the save, with no pause, `wait` returns only once the build of the
+/// saved files serves, so the request gets the new answer, never the old
+/// one; a save that does not compile comes back as the compiler's error
+/// (exit 1); one that builds the same binary returns as soon as that is
+/// known.
+#[test]
+fn wait_returns_once_the_saved_files_serve_or_fail() {
+    if !has_command("dev") || !toolchain("wait_returns_once_the_saved_files_serve_or_fail") {
+        return;
+    }
+    let dir = project("devctl-wait");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    // Nothing changed: it answers at once.
+    let out = dev(&dir, &["wait"], port).run();
+    let v = out.report("dev");
+    out.expect_code(0);
+    assert_eq!(v["data"]["state"], "serving", "{}", out.dump());
+    assert!(v["data"]["waited_ms"].is_u64(), "{}", out.dump());
+
+    for (round, body) in ["dev-wait-1", "dev-wait-2", "dev-wait-3"]
+        .into_iter()
+        .enumerate()
+    {
+        dir.write("src/main.rs", &service_saying(body));
+        let out = dev(&dir, &["wait"], port).run();
+        let v = out.report("dev");
+        out.expect_code(0);
+        assert_eq!(v["data"]["state"], "serving", "{}", out.dump());
+        assert_eq!(
+            body_of(port).as_deref(),
+            Some(body),
+            "round {round}: the request right after wait got another answer: {}",
+            out.dump()
+        );
+    }
+
+    // A save that does not compile: the compiler's error, coded.
+    dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+    let out = dev(&dir, &["wait"], port).run();
+    let v = out.report("dev");
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    assert_eq!(v["data"]["state"], "failed", "{}", out.dump());
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{}", out.dump());
+
+    // Fixed: it serves again.
+    dir.write("src/main.rs", &service_saying("dev-wait-4"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
+
+    // The same binary: the build that serves is kept, and wait says so.
+    dir.write("README.md", "# devctl\n");
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(0);
+    assert_eq!(out.report("dev")["data"]["state"], "serving");
+    assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
+}
+
+/// A build that takes longer than `--timeout` ends the wait with a coded
+/// error that says what giong dev is doing; the runner goes on.
+#[test]
+fn wait_ends_at_its_timeout_with_a_coded_error() {
+    if !has_command("dev") || !toolchain("wait_ends_at_its_timeout_with_a_coded_error") {
+        return;
+    }
+    let dir = project("devctl-wait-slow");
+    let _stop = StopOnDrop(&dir);
+    // A build script that takes 20 s once the file `slow` is there.
+    dir.write(
+        "build.rs",
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=slow\");\n    if \
+         std::path::Path::new(\"slow\").exists() {\n        \
+         std::thread::sleep(std::time::Duration::from_secs(20));\n    }\n}\n",
+    );
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    dir.write("slow", "1\n");
+    // 3 s: on a slow Windows runner the look at the files and the
+    // start of the build can take more than a second.
+    let out = dev(&dir, &["wait", "--timeout", "3"], port).run();
+    let v = out.report("dev");
+    out.expect_code(2);
+    assert_eq!(v["error"]["code"], "GIONG-E5029", "{}", out.dump());
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("building"),
+        "{}",
+        out.dump()
+    );
+    // A longer wait sees it through.
+    let out = dev(&dir, &["wait", "--timeout", "120"], port).run();
+    out.expect_code(0);
+    assert!(answers(port));
+}
+
+/// SERVICE with a handler that panics on `/boom`, caught and answered with
+/// a `500` and the line giong-web's `Logger` writes for it, and a warning
+/// in its code.
+const PANICKY: &str = r##"use std::io::{Read, Write};
+fn main() {
+    let unused_here = 1;
+    let port = std::env::var("E2E_PORT").expect("E2E_PORT");
+    let l = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    println!("dev-ctl service listening on {port}");
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).unwrap_or(0);
+        if buf[..n].starts_with(b"GET /boom") {
+            let caught = std::panic::catch_unwind(|| -> () { panic!("no user 7") });
+            assert!(caught.is_err());
+            println!(r#"{{"level":"error","event":"request","method":"GET","path":"/boom","route":"/boom","status":500,"error":{{"code":"GIONG-E1210","detail":"internal error","cause":"the handler panicked: no user 7"}}}}"#);
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"##;
+
+/// After a request panics in a handler, `giong dev status` names the panic,
+/// where it happened and the request (`recent_errors`), and the last
+/// build's warnings; a new build that serves starts with none.
+#[test]
+fn status_names_recent_panics_and_the_builds_warnings() {
+    if !has_command("dev") || !toolchain("status_names_recent_panics_and_the_builds_warnings") {
+        return;
+    }
+    let dir = project("devctl-panics");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", PANICKY);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
+    let warnings = &v["data"]["warnings"];
+    assert!(warnings["count"].as_u64() >= Some(1), "{v:#}");
+    assert!(
+        warnings["first"][0]["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unused_here"),
+        "{v:#}"
+    );
+    assert_eq!(warnings["first"][0]["file"], "src/main.rs", "{v:#}");
+
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+    let mut v = status(&dir, port);
+    wait_for("the panic in status", Duration::from_secs(10), || {
+        v = status(&dir, port);
+        v["data"]["recent_errors"][0]["route"] == "/boom"
+    });
+    let e = &v["data"]["recent_errors"][0];
+    assert_eq!(e["message"], "no user 7", "{v:#}");
+    assert_eq!(e["method"], "GET", "{v:#}");
+    assert_eq!(e["file"], "src/main.rs", "{v:#}");
+    assert_eq!(e["line"], 12, "{v:#}");
+    // A new build that serves starts with no panics, and no warnings.
+    dir.write(
+        "src/main.rs",
+        &PANICKY.replace("    let unused_here = 1;\n", ""),
+    );
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
+    assert_eq!(v["data"]["warnings"]["count"], 0, "{v:#}");
+}
+
+/// SERVICE that prints a line per request with its path, and on `/flood` 180,000 lines
+/// (18 MB), past the 16 MB at which `.giong/dev.log` moves to `dev.log.1`.
+#[cfg(unix)]
+const CHATTY: &str = r#"use std::io::{Read, Write};
+fn main() {
+    let port = std::env::var("E2E_PORT").expect("E2E_PORT");
+    let l = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    println!("dev-ctl service listening on {port}");
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        let mut buf = [0u8; 1024];
+        let got = s.read(&mut buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(&buf[..got]);
+        let path = head.split(' ').nth(1).unwrap_or("").to_string();
+        if path == "/flood" {
+            let mut out = std::io::stdout().lock();
+            for i in 0..180_000 {
+                writeln!(out, "flood {i:06} {}", "x".repeat(86)).unwrap();
+            }
+        } else {
+            println!("request {path}");
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+#[cfg(unix)]
+fn get(port: u16, path: &str) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    // One write: the service reads the request in one read.
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+}
+
+/// `giong dev logs --follow` prints every new line as it comes, through
+/// the log moving to `dev.log.1` without losing or repeating one, and
+/// ends when giong dev stops.
+#[cfg(unix)]
+#[test]
+fn logs_follow_prints_new_lines_across_the_move_until_dev_stops() {
+    if !has_command("dev")
+        || !toolchain("logs_follow_prints_new_lines_across_the_move_until_dev_stops")
+    {
+        return;
+    }
+    use std::io::BufRead;
+    let dir = project("devctl-follow");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", CHATTY);
+    let port = free_port();
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let mut child = Command::new(GIONG)
+        .args(["dev", "logs", "-f", "--json", "--lines", "1000"])
+        .current_dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // Waits for a printed log line that satisfies `ok`, keeping count of
+    // the flood lines seen on the way.
+    let mut floods = Vec::new();
+    let mut doc = giong_json::Value::Null;
+    let mut until = |what: &str, ok: &dyn Fn(&str) -> bool, floods: &mut Vec<u32>| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+            let v = giong_json::parse(&line).unwrap();
+            if v.get("command").is_some() {
+                doc = v;
+                assert!(ok(""), "the report came before {what}: {doc:#}");
+                return;
+            }
+            let text = v["line"].as_str().unwrap().to_string();
+            if let Some(n) = text.strip_prefix("flood ") {
+                floods.push(n[..6].parse().unwrap());
+            }
+            if ok(&text) {
+                return;
+            }
+        }
+    };
+    get(port, "/one");
+    until("request /one", &|l| l == "request /one", &mut floods);
+    get(port, "/flood");
+    get(port, "/two");
+    until("request /two", &|l| l == "request /two", &mut floods);
+    assert!(
+        dir.join(".giong/dev.log.1").exists(),
+        "the log did not move aside"
+    );
+    assert_eq!(floods.len(), 180_000, "lines were lost or repeated");
+    assert!(floods.windows(2).all(|w| w[1] == w[0] + 1));
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    until("the report", &|l| l.is_empty(), &mut floods);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert_eq!(doc["command"], "dev", "{doc:#}");
+    reader.join().unwrap();
 }

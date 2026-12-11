@@ -333,3 +333,42 @@ fn a_saved_case_holds_no_secret_from_a_body_or_a_query() {
         assert_eq!(leaked(&text), Vec::<&str>::new(), "{text}");
     }
 }
+
+/// `giong dev` moves its log to `.giong/dev.log.1` at 16 MB: `list`, `show`
+/// and `save` read that older part first, so an exchange recorded before
+/// the move is still there, numbered before the newer ones.
+#[test]
+fn the_older_part_of_giong_devs_log_is_read_first() {
+    if !has_command("record") {
+        return;
+    }
+    let dir = TempDir::new("record-rotated");
+    new_package(&dir, "rec", "");
+    dir.write(".giong/dev.json", r#"{"log":".giong/dev.log"}"#);
+    let one = exchange("GET", "/older", json!([]), "", 200, "{}");
+    let two = exchange("GET", "/newer", json!([]), "", 200, "{}");
+    dir.write(".giong/dev.log.1", &format!("starting\n{one}\n"));
+    dir.write(".giong/dev.log", &format!("{two}\n"));
+    let out = giong(["record", "list", "--json"]).dir(dir.path()).run();
+    let v = out.report("record");
+    out.expect_code(0);
+    let paths: Vec<&str> = v["data"]["exchanges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["target"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(paths, ["/older", "/newer"], "{}", out.dump());
+    assert_eq!(v["data"]["total"], 2, "{}", out.dump());
+    // The numbers list gives are the ones show takes.
+    let out = giong(["record", "show", "1", "--json"])
+        .dir(dir.path())
+        .run();
+    out.expect_code(0);
+    assert!(out.stdout.contains("/older"), "{}", out.dump());
+    // Without the older part, the log alone, as before.
+    std::fs::remove_file(dir.join(".giong/dev.log.1")).unwrap();
+    let out = giong(["record", "list", "--json"]).dir(dir.path()).run();
+    let v = out.report("record");
+    assert_eq!(v["data"]["total"], 1, "{}", out.dump());
+}

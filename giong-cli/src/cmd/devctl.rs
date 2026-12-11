@@ -15,7 +15,7 @@
 //! process is gone is removed by the next reader.
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
@@ -253,6 +253,18 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
         "background": background,
         "started_at": if running { state["started_at"].clone() } else { Value::Null },
         "processes": processes,
+        // The last panics of the build that serves, read from its output
+        // (with the request when giong-web's Logger said which), and the
+        // first warnings of the last build.
+        "recent_errors": if running && state["recent_errors"].is_array() {
+            state["recent_errors"].clone()
+        } else {
+            json!([])
+        },
+        "warnings": if running { state["warnings"].clone() } else { Value::Null },
+        // `giong dev --warm`: where the builds of giong check and giong
+        // test run ahead are (null without --warm).
+        "warm": if running { state["warm"].clone() } else { Value::Null },
     });
     (doc, findings)
 }
@@ -348,6 +360,35 @@ fn status_lines(p: &Value) -> Vec<String> {
             },
             p["restarts"].as_u64().unwrap_or(0),
         ));
+        for e in p["recent_errors"].as_array().into_iter().flatten() {
+            out.push(format!("  Panicked: {}", runtime_error_line(e)));
+        }
+        let warnings = p["warnings"]["count"].as_u64().unwrap_or(0);
+        if warnings > 0 {
+            let first: Vec<String> = p["warnings"]["first"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .map(|w| {
+                    let at = match (w["file"].as_str(), w["line"].as_u64()) {
+                        (Some(f), Some(l)) => format!(" ({f}:{l})"),
+                        _ => String::new(),
+                    };
+                    format!("{}{at}", w["title"].as_str().unwrap_or(""))
+                })
+                .collect();
+            out.push(format!(
+                "  The last build has {warnings} {}: {}{} (giong check lists them)",
+                if warnings == 1 { "warning" } else { "warnings" },
+                first.join("; "),
+                if warnings as usize > first.len() {
+                    "; ..."
+                } else {
+                    ""
+                }
+            ));
+        }
         out.push("  Output: giong dev logs. Stop: giong dev stop.".to_string());
     } else {
         out.push(format!("giong dev does not run in {root}"));
@@ -367,6 +408,23 @@ fn status_lines(p: &Value) -> Vec<String> {
         ));
     }
     out
+}
+
+/// One runtime error of `recent_errors`, for people: the request when it
+/// is known, the message and the place.
+fn runtime_error_line(e: &Value) -> String {
+    let request = match (e["method"].as_str(), e["path"].as_str()) {
+        (Some(m), Some(p)) => match e["route"].as_str() {
+            Some(r) if r != p => format!("{m} {p} (route {r}): "),
+            _ => format!("{m} {p}: "),
+        },
+        _ => String::new(),
+    };
+    let at = match (e["file"].as_str(), e["line"].as_u64()) {
+        (Some(f), Some(l)) => format!(" at {f}:{l}:{}", e["column"].as_u64().unwrap_or(1)),
+        _ => String::new(),
+    };
+    format!("{request}{}{at}", e["message"].as_str().unwrap_or(""))
 }
 
 /// `giong dev status [--all]`.
@@ -407,11 +465,123 @@ pub fn status(args: &Args) -> Result<Report, Failure> {
     Ok(report)
 }
 
+/// How long `giong dev wait` waits by default.
+const WAIT_DEFAULT: u64 = 120;
+
+/// `giong dev wait [--timeout S]`: returns once the build of the files as
+/// they are now serves (a new build, or the one that served kept because
+/// the new one came out the same), or has failed, with the status.
+///
+/// Without a race: the waiter takes the time, then asks the runner
+/// (`.giong/wait`) to look at the files now. The runner takes the request,
+/// looks, builds and serves what changed (or fails), and only then writes
+/// the time it took the request at as `synced_at`. A `synced_at` at or
+/// after the waiter's time means a look that began after every save the
+/// waiter made before it asked, with its outcome in the same `dev.json`.
+pub fn wait(args: &Args) -> Result<Report, Failure> {
+    let limit = Duration::from_secs(
+        args.number::<u64>("timeout")?
+            .unwrap_or(WAIT_DEFAULT)
+            .min(86_400),
+    );
+    let root = root_here()?;
+    let not_running = |what: String| {
+        Failure::new(
+            Code::NO_SERVICE,
+            what,
+            "start giong dev (giong dev --background in this project), then giong dev wait",
+        )
+    };
+    let started = Instant::now();
+    let state = read_state(&root).unwrap_or(Value::Null);
+    if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+        return Err(not_running(format!(
+            "giong dev does not run in {}, so there is no build to wait for",
+            root.display()
+        )));
+    }
+    if state.get("synced_at").is_none() {
+        return Err(Failure::new(
+            Code::USAGE,
+            "the giong dev running here was started by an older giong, which cannot be waited for",
+            "giong dev stop, then giong dev --background with this giong",
+        ));
+    }
+    let asked = unix_ms();
+    let request = state::dir(&root).join(super::dev::WAIT_FILE);
+    state::create(&request).map_err(|e| {
+        Failure::new(
+            Code::USAGE,
+            format!("{} cannot be written: {e}", request.display()),
+            "check that the project directory is writable and that .giong is a folder of its own, not a link",
+        )
+    })?;
+    loop {
+        let state = read_state(&root).unwrap_or(Value::Null);
+        if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+            return Err(not_running(format!(
+                "giong dev stopped in {} before the build of the files served",
+                root.display()
+            )));
+        }
+        // A build of a later save already under way: its outcome is the
+        // answer (the files changed again after the waiter asked).
+        let settled = state["build"]["state"] != "building" && state["starting"] != true;
+        if settled && state["synced_at"].as_u64().is_some_and(|at| at >= asked) {
+            break;
+        }
+        if started.elapsed() >= limit {
+            let _ = fs::remove_file(&request);
+            let (p, _) = project_status(&root);
+            return Err(Failure::new(
+                Code::DEV_WAIT_TIMEOUT,
+                format!(
+                    "the build of the files did not serve or fail within {} s (giong dev is {})",
+                    limit.as_secs(),
+                    p["state"].as_str().unwrap_or("running")
+                ),
+                "giong dev status says where it is and giong dev logs what the service printed; for a build that takes longer, give a larger --timeout",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let waited = started.elapsed();
+    let (p, findings) = project_status(&root);
+    let mut report = Report::new("dev");
+    report.line(if findings.is_empty() {
+        format!(
+            "The files as they are now serve (waited {:.1} s).",
+            waited.as_secs_f64()
+        )
+    } else {
+        format!(
+            "The build of the files as they are now did not serve (waited {:.1} s):",
+            waited.as_secs_f64()
+        )
+    });
+    for l in status_lines(&p) {
+        report.line(l);
+    }
+    for f in findings {
+        report.push(f);
+    }
+    if let Value::Object(fields) = p {
+        for (k, v) in fields {
+            report.data(&k, v);
+        }
+    }
+    report.data("waited_ms", json!(waited.as_millis() as u64));
+    Ok(report)
+}
+
 /// `giong dev logs [--lines N]`: the end of the service's output.
 pub fn logs(args: &Args) -> Result<Report, Failure> {
     let n = args.number::<usize>("lines")?.unwrap_or(50).min(100_000);
     let root = root_here()?;
     let path = state::dir(&root).join("dev.log");
+    if args.has("follow") && project_status(&root).0["running"] == true {
+        return follow(&root, &path, n, args.json());
+    }
     let mut report = Report::new("dev");
     let text = match log_text(&path, n) {
         Ok(text) => text,
@@ -444,6 +614,12 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
     }
     report.data("log", json!(path.display().to_string()));
     report.data("lines", json!(tail));
+    if args.has("follow") {
+        report.line(format!(
+            "giong dev does not run in {}, so no new lines will come",
+            root.display()
+        ));
+    }
     // A build that failed wrote nothing to the service's output: its
     // errors come as the finding giong dev status gives.
     let (p, _) = project_status(&root);
@@ -453,6 +629,145 @@ pub fn logs(args: &Args) -> Result<Report, Failure> {
         }
     }
     Ok(report)
+}
+
+/// How often `giong dev logs --follow` looks for new output.
+const FOLLOW_POLL: Duration = Duration::from_millis(100);
+
+/// `giong dev logs --follow`: the last `n` lines, then every new one as it
+/// comes, until giong dev stops (or Ctrl-C). The log moving to
+/// `dev.log.1` ([`super::dev::rotated`]) is followed: the old file is read
+/// to its end, then the new one from its start. With `--json`, one
+/// `{"event": "line", "line": ...}` object per line, then the report.
+fn follow(root: &Path, path: &Path, n: usize, json: bool) -> Result<Report, Failure> {
+    let cannot = |e: std::io::Error| {
+        Failure::new(
+            Code::USAGE,
+            format!("{} cannot be read: {e}", path.display()),
+            "remove it and run giong dev again: giong writes its own .giong files",
+        )
+    };
+    let mut file = state::open_read(path).map_err(cannot)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(cannot)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    // A last line still being written is printed once it ends.
+    let mut partial = match text.rfind('\n') {
+        Some(end) => text.split_off(end + 1).into_bytes(),
+        None => std::mem::take(&mut text).into_bytes(),
+    };
+    if text.lines().count() < n {
+        if let Ok(older) = state::read(&super::dev::rotated(path)) {
+            let mut all = String::from_utf8_lossy(&older).into_owned();
+            if !all.is_empty() && !all.ends_with('\n') {
+                all.push('\n');
+            }
+            all.push_str(&text);
+            text = all;
+        }
+    }
+    let all: Vec<&str> = text.lines().collect();
+    // Written in batches, flushed after each read of the log: a line per
+    // system call cannot keep up with a service that prints a lot.
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut shown = 0usize;
+    let mut emit = |out: &mut std::io::BufWriter<std::io::StdoutLock>, line: &str| -> bool {
+        shown += 1;
+        if json {
+            writeln!(out, "{}", json!({"event": "line", "line": line})).is_ok()
+        } else {
+            writeln!(out, "{line}").is_ok()
+        }
+    };
+    for line in &all[all.len().saturating_sub(n)..] {
+        if !emit(&mut out, line) {
+            return Ok(Report::new("dev").quiet());
+        }
+    }
+    if out.flush().is_err() {
+        return Ok(Report::new("dev").quiet());
+    }
+    let mut checked = Instant::now();
+    loop {
+        let mut chunk = Vec::new();
+        let _ = file.read_to_end(&mut chunk);
+        partial.extend_from_slice(&chunk);
+        // Every whole line, then what is left kept for the next read (taken
+        // off the front once: a read can bring megabytes).
+        let mut start = 0;
+        while let Some(len) = partial[start..].iter().position(|b| *b == b'\n') {
+            let line = String::from_utf8_lossy(&partial[start..start + len]);
+            if !emit(&mut out, line.trim_end_matches('\r')) {
+                return Ok(Report::new("dev").quiet());
+            }
+            start += len + 1;
+        }
+        partial.drain(..start);
+        if out.flush().is_err() {
+            return Ok(Report::new("dev").quiet());
+        }
+        if !chunk.is_empty() {
+            continue;
+        }
+        if moved_aside(&file, path) {
+            // The old file is complete: the runner writes only to the new.
+            if let Ok(f) = state::open_read(path) {
+                let mut rest = Vec::new();
+                let _ = file.read_to_end(&mut rest);
+                partial.extend_from_slice(&rest);
+                if !partial.is_empty() && !partial.ends_with(b"\n") {
+                    partial.push(b'\n');
+                }
+                file = f;
+                continue;
+            }
+        }
+        if checked.elapsed() >= Duration::from_millis(500) {
+            checked = Instant::now();
+            if project_status(root).0["running"] != true {
+                // What it wrote last, then the end.
+                let mut rest = Vec::new();
+                let _ = file.read_to_end(&mut rest);
+                partial.extend_from_slice(&rest);
+                for line in String::from_utf8_lossy(&partial).lines() {
+                    if !emit(&mut out, line) {
+                        return Ok(Report::new("dev").quiet());
+                    }
+                }
+                let _ = out.flush();
+                break;
+            }
+        }
+        std::thread::sleep(FOLLOW_POLL);
+    }
+    drop(out);
+    let mut report = Report::new("dev");
+    report.line(format!("giong dev stopped in {}.", root.display()));
+    report.data("log", json!(path.display().to_string()));
+    report.data("followed", json!(shown));
+    Ok(report)
+}
+
+/// Whether the log at `path` is no longer the file `file` reads: it moved
+/// to `dev.log.1` and a new one took its place.
+fn moved_aside(file: &fs::File, path: &Path) -> bool {
+    let (Ok(now), Ok(ours)) = (fs::symlink_metadata(path), file.metadata()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (now.dev(), now.ino()) != (ours.dev(), ours.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        // No file id in std here: the new file is shorter than what was
+        // read of the old one (it moves at 16 MB, and is checked ten times
+        // a second).
+        let _ = ours;
+        let mut read = file;
+        std::io::Seek::stream_position(&mut read).is_ok_and(|at| now.len() < at)
+    }
 }
 
 /// The text of the log at `path`, with the end of its older part
@@ -1143,6 +1458,74 @@ mod tests {
     }
 
     #[test]
+    fn status_lines_show_recent_panics_and_warnings() {
+        let p = json!({"root": "/p", "running": true, "pid": 7, "service_pid": 8,
+                       "state": "serving", "urls": ["http://127.0.0.1:8080"], "restarts": 0,
+                       "background": true, "failure": null, "processes": [],
+                       "recent_errors": [
+                           {"message": "no user 7", "file": "src/routes.rs", "line": 12,
+                            "column": 5, "method": "GET", "path": "/users/7",
+                            "route": "/users/{id}"},
+                           {"message": "lost", "file": null, "line": null, "column": null,
+                            "method": null, "path": null, "route": null}],
+                       "warnings": {"count": 4, "first": [
+                           {"code": "GIONG-E5023", "title": "unused variable: `x`",
+                            "file": "src/main.rs", "line": 3, "column": 9}]}});
+        let lines = status_lines(&p);
+        assert!(
+            lines.contains(
+                &"  Panicked: GET /users/7 (route /users/{id}): no user 7 at \
+                                 src/routes.rs:12:5"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"  Panicked: lost".to_string()),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(
+                &"  The last build has 4 warnings: unused variable: `x` \
+                                 (src/main.rs:3); ... (giong check lists them)"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+        // None: nothing said.
+        let mut quiet = p.clone();
+        quiet["recent_errors"] = json!([]);
+        quiet["warnings"] = json!({"count": 0, "first": []});
+        assert_eq!(status_lines(&quiet).len(), 2, "{:#?}", status_lines(&quiet));
+    }
+
+    #[test]
+    fn a_log_moved_aside_is_told_from_one_that_grew() {
+        let dir = std::env::temp_dir().join(format!("giong-devctl-moved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("dev.log");
+        fs::write(&log, "a\nb\n").unwrap();
+        let mut file = fs::File::open(&log).unwrap();
+        let mut seen = String::new();
+        file.read_to_string(&mut seen).unwrap();
+        assert!(!moved_aside(&file, &log));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"c\n")
+            .unwrap();
+        assert!(!moved_aside(&file, &log));
+        fs::rename(&log, dir.join("dev.log.1")).unwrap();
+        // Between the move and the new file: nothing to switch to yet.
+        assert!(!moved_aside(&file, &log));
+        fs::write(&log, "d\n").unwrap();
+        assert!(moved_aside(&file, &log));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn logs_reach_into_the_older_part_of_the_log() {
         let dir = std::env::temp_dir().join(format!("giong-devctl-log-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1177,6 +1560,8 @@ mod tests {
         let (p, findings) = project_status(&root);
         assert_eq!(p["running"], false);
         assert_eq!(p["state"], "stopped");
+        assert_eq!(p["recent_errors"], json!([]));
+        assert_eq!(p["warnings"], Value::Null);
         assert!(findings.is_empty());
         // A dev.json whose process is gone.
         fs::write(

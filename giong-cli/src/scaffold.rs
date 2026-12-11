@@ -565,18 +565,43 @@ mod tests {
             assert!(paths.iter().any(|p| p.starts_with("tests/")), "{o:?}");
             let sql = o.has(Db::Postgres) || o.has(Db::Mysql) || o.has(Db::Sqlite);
             assert_eq!(paths.contains(&"migrations/0001_init.sql"), sql, "{o:?}");
-            // A SQLite service applies every migration itself, from the
+            // A SQL service applies every migration itself, from the
             // binary: nothing to install, and a container has them too.
-            let sqlite = o.has(Db::Sqlite);
-            assert_eq!(paths.contains(&"src/migrations.rs"), sqlite, "{o:?}");
-            if sqlite {
+            assert_eq!(paths.contains(&"src/migrations.rs"), sql, "{o:?}");
+            if sql {
                 let build = &files.iter().find(|f| f.path == "build.rs").unwrap().text;
                 assert!(
                     build.contains("cargo:rerun-if-changed=migrations"),
                     "{build}"
                 );
                 let main = &files.iter().find(|f| f.path == "src/main.rs").unwrap().text;
-                assert!(main.contains("db.migrate()") && !main.contains("SCHEMA"));
+                let applies = if o.has(Db::Sqlite) {
+                    "db.migrate()"
+                } else {
+                    "migrations::apply("
+                };
+                assert!(main.contains(applies) && !main.contains("SCHEMA"), "{main}");
+                let lib = &files.iter().find(|f| f.path == "src/lib.rs").unwrap().text;
+                assert!(lib.contains("pub mod migrations;"), "{lib}");
+                // Replicas starting at once take turns through a lock.
+                let migrations = &files
+                    .iter()
+                    .find(|f| f.path == "src/migrations.rs")
+                    .unwrap()
+                    .text;
+                let lock = if o.has(Db::Postgres) {
+                    "pg_try_advisory_lock"
+                } else if o.has(Db::Mysql) {
+                    "GET_LOCK"
+                } else {
+                    "TransactionBehavior::Immediate"
+                };
+                assert!(migrations.contains(lock), "{o:?}");
+                assert_eq!(
+                    paths.contains(&"tests/migrations.rs"),
+                    !o.has(Db::Sqlite),
+                    "{o:?}"
+                );
             }
             for f in &files {
                 let tag_left = f.text.match_indices("{{").any(|(i, _)| {
@@ -935,6 +960,8 @@ mod tests {
             "src/main.rs",
             "src/lib.rs",
             "src/users.rs",
+            "src/migrations.rs",
+            "build.rs",
             "migrations/0001_init.sql",
         ] {
             let mut want = files.iter().find(|f| f.path == path).unwrap().text.clone();
