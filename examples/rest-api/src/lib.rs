@@ -20,6 +20,7 @@ use std::time::Duration;
 use giong_web::middleware::{Compression, Logger, RequestId, Timeout};
 use giong_web::{App, Error, Req, Response, Router, Sink};
 
+pub mod migrations;
 mod users;
 
 /// What every handler of a worker shares: its own pools, nothing locked.
@@ -29,9 +30,6 @@ pub struct State {
     /// How long a user stays in the cache.
     pub cache_ttl: Duration,
 }
-
-/// The tables, created at startup when they are missing.
-pub const SCHEMA: &str = include_str!("../migrations/0001_init.sql");
 
 async fn health(_req: Req<State>) -> Result<Response, Error> {
     Ok(Response::text("ok"))
