@@ -41,23 +41,16 @@ fn queue_name() -> String {
 }
 {{#if sql}}
 
-/// Creates the tables, once for all the tests: PostgreSQL can fail two
-/// `CREATE TABLE IF NOT EXISTS` of one table run at once.
+/// Applies the migrations, as the service does at start. The tests run at
+/// once: they take turns, as copies of the service do.
 fn create_tables(url: &str) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        giong::block_on(async {
 {{#if postgres}}
-            let config = giong_postgres::Config::from_url(url).unwrap();
-            let db = giong_postgres::Pool::new(config, 1);
+    let config = giong_postgres::Config::from_url(url).unwrap();
 {{/if}}
 {{#if mysql}}
-            let config = giong_mysql::Config::from_url(url).unwrap();
-            let db = giong_mysql::Pool::new(config, 1);
+    let config = giong_mysql::Config::from_url(url).unwrap();
 {{/if}}
-            db.batch_execute({{crate}}::SCHEMA).await.unwrap();
-        })
-    });
+    giong::block_on({{crate}}::migrations::apply(&config)).unwrap();
 }
 {{/if}}
 

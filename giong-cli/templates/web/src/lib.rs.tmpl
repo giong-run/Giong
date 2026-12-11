@@ -75,9 +75,9 @@ use giong_web::{App, Error, Req, Response, Router, Sink};
 
 {{#if sqlite}}
 pub mod db;
-pub mod migrations;
 {{/if}}
 {{#if sql}}
+pub mod migrations;
 mod users;
 {{/if}}
 {{#if redis & !sql}}
@@ -113,11 +113,6 @@ pub struct State {
 {{/if}}
 }
 
-{{#if sql_server}}
-/// The tables, created at startup when they are missing.
-pub const SCHEMA: &str = include_str!("../migrations/0001_init.sql");
-
-{{/if}}
 async fn health(_req: Req<State>) -> Result<Response, Error> {
     Ok(Response::text("ok"))
 }

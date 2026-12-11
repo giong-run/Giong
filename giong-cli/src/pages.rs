@@ -4898,11 +4898,11 @@ Raised by the `giong` command (giong-cli): `giong db` migrate and status. In JSO
 "#),
     (5043, r#"# GIONG-E5043: an applied migration was changed
 
-Raised by the `giong` command (giong-cli): `giong db` migrate and status. In JSON output: `"code": "GIONG-E5043"`.
+Raised by the `giong` command (giong-cli): `giong db` migrate and status; and, at the start of its message, by a service from `giong new` (SQLite, PostgreSQL or MySQL) when it starts and finds an applied file changed. In JSON output: `"code": "GIONG-E5043"`.
 
 ## What happened
 
-A file in `migrations/` was edited after it was applied: its SHA-256 checksum differs from the one recorded in `giong_migrations`. The database does not have the change, and applying it again could fail or duplicate data, so `giong db migrate` applies nothing until it is resolved.
+A file in `migrations/` was edited after it was applied: its SHA-256 checksum differs from the one recorded in `giong_migrations`. The database does not have the change, and applying it again could fail or duplicate data, so `giong db migrate` applies nothing until it is resolved, and a service from `giong new`, which applies `migrations/` itself when it starts, does not start.
 
 ## How to fix it
 
@@ -4913,7 +4913,7 @@ A file in `migrations/` was edited after it was applied: its SHA-256 checksum di
 "#),
     (5044, r#"# GIONG-E5044: a migration failed
 
-Raised by the `giong` command (giong-cli): `giong db` migrate and reset. In JSON output: `"code": "GIONG-E5044"`.
+Raised by the `giong` command (giong-cli): `giong db` migrate and reset; and, at the start of its message, by a service from `giong new` (SQLite, PostgreSQL or MySQL) that fails to apply a file of `migrations/` when it starts. In JSON output: `"code": "GIONG-E5044"`.
 
 ## What happened
 
@@ -4921,7 +4921,7 @@ The database refused a statement of a migration. The finding points at the file 
 
 ## How to fix it
 
-- Fix the SQL and run `giong db migrate` again.
+- Fix the SQL and run `giong db migrate` again, or start the service again.
 - On MySQL or a no-transaction file, make the statements safe to run twice (`CREATE TABLE IF NOT EXISTS`, `DROP ... IF EXISTS`) or undo the applied ones by hand first.
 
 [All error codes](README.md)
@@ -4953,7 +4953,8 @@ Raised by the `giong` command (giong-cli): `giong db` migrate, status and reset.
 
 - Install the client: `postgresql-client` (`brew install libpq` on a Mac) or `mysql-client` / `mariadb-client`.
 - Or let `giong db up` start the development database.
-- SQLite: install the `sqlite3` shell (`apt install sqlite3`, `brew install sqlite`; macOS has it). The service of a SQLite project from `giong new` does not need it: it applies the files of `migrations/` itself when it starts (`src/migrations.rs`), so `giong dev` applies a new migration when you save it, and `giong db status` only reports the shell missing, as a warning.
+- SQLite: install the `sqlite3` shell (`apt install sqlite3`, `brew install sqlite`; macOS has it).
+- The service of a SQL project from `giong new` (SQLite, PostgreSQL or MySQL) needs no client: it applies the files of `migrations/` itself when it starts (`src/migrations.rs`), so `giong dev` applies a new migration when you save it, and `giong db status` only reports the client missing, as a warning.
 
 [All error codes](README.md)
 "#),

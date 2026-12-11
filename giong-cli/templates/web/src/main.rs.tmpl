@@ -1,9 +1,6 @@
 //! Starts the service: reads the configuration from the environment,
-{{#if sqlite}}
+{{#if sql}}
 //! applies the migrations, then serves on every core.
-{{/if}}
-{{#if sql_server}}
-//! creates the tables, then serves on every core.
 {{/if}}
 {{#if !sql}}
 //! then serves on every core.
@@ -76,11 +73,7 @@ use giong_web::Server;
 {{#if sqlite}}
 use {{crate}}::db::Db;
 {{/if}}
-{{#if sql_server}}
-use {{crate}}::{app, AccessLog, State, SCHEMA};
-{{#else}}
 use {{crate}}::{app, AccessLog, State};
-{{/if}}
 
 struct Settings {
 {{#if sql_server}}
@@ -196,29 +189,15 @@ fn settings() -> Result<Settings, String> {
     })
 }
 
-{{#if postgres}}
-/// Creates the tables, once, before the workers start. The statements of
-/// `migrations/0001_init.sql` only create what is missing; `giong db migrate`
-/// applies that file and the ones you add after it.
+{{#if sql_server}}
+/// Applies the files of `migrations/` that are not applied yet, once,
+/// before the workers start: `giong db new <name>` writes the next one.
+/// Copies of the service starting at once take turns (src/migrations.rs).
 fn migrate(db: &DbConfig) -> Result<(), String> {
-    giong::block_on(async {
-        let pool = giong_postgres::Pool::new(db.clone(), 1);
-        pool.batch_execute(SCHEMA).await
-    })
-    .map_err(|e| format!("creating the tables: {e}"))
-}
-
-{{/if}}
-{{#if mysql}}
-/// Creates the tables, once, before the workers start. The statements of
-/// `migrations/0001_init.sql` only create what is missing; `giong db migrate`
-/// applies that file and the ones you add after it.
-fn migrate(db: &DbConfig) -> Result<(), String> {
-    giong::block_on(async {
-        let pool = giong_mysql::Pool::new(db.clone(), 1);
-        pool.batch_execute(SCHEMA).await
-    })
-    .map_err(|e| format!("creating the tables: {e}"))
+    for file in giong::block_on({{crate}}::migrations::apply(db))? {
+        eprintln!("{{name}}: applied migrations/{file}");
+    }
+    Ok(())
 }
 
 {{/if}}
