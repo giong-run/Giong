@@ -8,6 +8,31 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+The runtime's core does less work per event, and `giong dev` becomes a tool an agent can
+wait on. On epoll a TCP round trip takes 9.8% fewer instructions and an HTTP/1.1 request
+6.4% fewer; io_uring handles completions in place (TCP -4.0%, HTTP/1.1 -2.1%, database
+queries two kernel entries instead of three). A task's waker now lives in its own block
+(a burst of spawns makes 0.04 allocations per spawn instead of 0.49; 1,000 to 128,000
+tasks woken at random 5 to 8.5% faster), a wake on the task's own worker takes no atomic
+read-modify-write (`yield_now` 3 to 0, a two-task `mpsc` round trip 21 to 12; instruction
+counts of `yield` and `channel` rise 1.9% while their wall time falls), and an idle
+connection holds 16 bytes less. Five bugs are fixed: a task aborted while its future
+panics in `Drop` no longer leaves its `JoinHandle` waiting for good, `interval` with a
+huge period no longer panics, `Notify::notify_one` racing `notify_waiters` no longer loses
+a wake-up, `Semaphore::acquire_many(0)` no longer waits, and a giong-http HTTP/3
+client request that must wait for the handshake no longer gets `425 Too Early` when a
+request started after it went out in 0-RTT data. For agents, `giong dev wait`
+returns once the files as they are now serve or have failed, `giong dev status` lists the
+last panics with their request, `giong dev logs --follow` streams the output, `giong dev
+--warm` (off by default) prepares `giong check` and `giong test` in the background, and
+Postgres and MySQL projects from `giong new` apply their migrations at start under a
+database lock. giong-postgres and giong-redis gain a `tls` feature, on by default: without
+it a project builds 28% faster in debug and a remote host is never reached in clear text
+unless asked. Behaviour changes: giong-web refuses a `:name` route segment with
+`GIONG-E1201` (write `{name}`), `giong mcp`'s tools take named parameters (`words` is
+deprecated), `giong dev` no longer restarts for an identical binary, and `giong fix`
+refuses a repository without a commit.
+
 ## [1.6.17] - 2026-12-09
 
 A service can now stay under its container's memory limit instead of being killed, and
