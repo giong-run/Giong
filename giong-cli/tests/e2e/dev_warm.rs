@@ -132,11 +132,16 @@ fn alive(pid: u32) -> bool {
 /// would (the same environment) and gives the artifacts it had to build:
 /// none when warm builds did the work.
 fn rebuilt(dir: &TempDir, args: &[&str]) -> Vec<String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let out = Command::new(cargo)
+    // The cargo on PATH, without the test run's own build settings (under
+    // TSan its RUSTFLAGS, which no project's dependencies are built with),
+    // as giong runs it.
+    let mut cmd = Command::new("cargo");
+    for k in NOT_IN_A_SHELL {
+        cmd.env_remove(k);
+    }
+    let out = cmd
         .args(args)
         .current_dir(dir.path())
-        .env_remove("CARGO_TARGET_DIR")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

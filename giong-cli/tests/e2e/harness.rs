@@ -21,6 +21,17 @@ pub const GIONG: &str = env!("CARGO_BIN_EXE_giong");
 /// The version every JSON document must carry.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Cargo sets these for the test binary (and a sanitizer job sets
+/// RUSTFLAGS for it); a person's shell does not, so giong runs without them.
+/// Tests that want them set them again.
+pub const NOT_IN_A_SHELL: [&str; 5] = [
+    "CARGO",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "CARGO_TARGET_DIR",
+    "RUSTFLAGS",
+];
+
 /// How long a command may run before the test calls it hung. Commands that
 /// are expected to be quick (everything but a build) must finish well inside.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -144,15 +155,7 @@ impl Run {
     pub fn run(self) -> Out {
         let mut cmd = Command::new(GIONG);
         cmd.args(&self.args);
-        // Cargo sets these for the test binary; a person's shell does not.
-        // Tests that want them set them again.
-        for k in [
-            "CARGO",
-            "RUSTC",
-            "RUSTC_WRAPPER",
-            "CARGO_TARGET_DIR",
-            "RUSTFLAGS",
-        ] {
+        for k in NOT_IN_A_SHELL {
             cmd.env_remove(k);
         }
         cmd.env("NO_COLOR", "1");
