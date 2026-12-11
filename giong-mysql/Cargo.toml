@@ -1,6 +1,6 @@
 [package]
 name = "giong-mysql"
-version = "1.6.17"
+version = "1.6.18"
 edition = "2021"
 rust-version = "1.80"
 description = "A MySQL client and connection pool for the giong thread-per-core runtime"
@@ -23,8 +23,8 @@ stream = []
 unstable-grants = ["giong/unstable-grants", "giong-tls/unstable-grants"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.17" }
-giong-tls = { path = "../giong-tls", version = "1.6.17" }
+giong = { path = "..", version = "1.6.18" }
+giong-tls = { path = "../giong-tls", version = "1.6.18" }
 # SHA-1 and SHA-256 for the password scrambles, and the random padding of
 # RSA-OAEP. Already compiled in through rustls, so it adds nothing to the
 # build.
