@@ -262,6 +262,9 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
             json!([])
         },
         "warnings": if running { state["warnings"].clone() } else { Value::Null },
+        // `giong dev --warm`: where the builds of giong check and giong
+        // test run ahead are (null without --warm).
+        "warm": if running { state["warm"].clone() } else { Value::Null },
     });
     (doc, findings)
 }

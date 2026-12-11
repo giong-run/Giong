@@ -317,6 +317,28 @@ impl fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
+/// A task's result as its [`JoinHandle`] will see it, with whether the
+/// task has finished and whether the result was taken folded into the same
+/// tag: for a task without output, one word and its tag (16 bytes) where an
+/// `Option<Result<(), JoinError>>` and a flag took 32. Every idle connection
+/// of a server is such a task.
+///
+/// The tags are ordered so that each test is one comparison: finished
+/// (not 0), nothing to take (below 2), something to drop (from 3).
+#[repr(u8)]
+enum Outcome<T> {
+    /// The task has not finished.
+    Running = 0,
+    /// The handle took the result.
+    Taken = 1,
+    /// The usual error (an abort, a shutdown), kept without an allocation.
+    Cancelled = 2,
+    Value(T) = 3,
+    /// Any other error, boxed: a panic's payload is a wide pointer, and
+    /// `JoinError` may grow variants.
+    Failed(Box<JoinError>) = 4,
+}
+
 struct JoinState<T> {
     /// Written once by [`complete`](Self::complete), moved out once by
     /// [`take`](Self::take): plain cells, not `RefCell`s, as the task and its
@@ -324,42 +346,91 @@ struct JoinState<T> {
     /// holds a reference into them. `ManuallyDrop` so that the usual drop,
     /// of a result already taken and no waker, is two tests inlined into
     /// the task's drop (see `Drop`).
-    result: ManuallyDrop<UnsafeCell<Option<Result<T, JoinError>>>>,
+    outcome: ManuallyDrop<UnsafeCell<Outcome<T>>>,
     waker: ManuallyDrop<Cell<Option<Waker>>>,
-    finished: Cell<bool>,
 }
 
 impl<T> JoinState<T> {
     fn new() -> Self {
         Self {
-            result: ManuallyDrop::new(UnsafeCell::new(None)),
+            outcome: ManuallyDrop::new(UnsafeCell::new(Outcome::Running)),
             waker: ManuallyDrop::new(Cell::new(None)),
-            finished: Cell::new(false),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn complete(&self, result: Result<T, JoinError>) {
-        if self.finished.replace(true) {
+        if self.is_finished() {
             return;
         }
-        // SAFETY: `finished` was false, so no result was written yet (the
-        // write drops nothing), and no reference into the cell is alive
-        // (`take` keeps none).
-        unsafe { std::ptr::write(self.result.get(), Some(result)) };
+        let outcome = match result {
+            Ok(value) => Outcome::Value(value),
+            Err(error) => Self::failed(error),
+        };
+        // SAFETY: the task was running, so the cell holds `Running`, which
+        // owns nothing (the write drops nothing), and no reference into the
+        // cell is alive (`take` and `is_finished` keep none).
+        unsafe { std::ptr::write(self.outcome.get(), outcome) };
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
     }
 
+    /// The outcome for an error: out of line, so that `complete` stays
+    /// small enough to be inlined into the task's poll.
+    #[cold]
+    #[inline(never)]
+    fn failed(error: JoinError) -> Outcome<T> {
+        match error {
+            JoinError::Cancelled => Outcome::Cancelled,
+            error => Outcome::Failed(Box::new(error)),
+        }
+    }
+
+    #[inline(always)]
     fn is_finished(&self) -> bool {
-        self.finished.get()
+        // SAFETY: as in `complete`: one thread, no reference kept.
+        !matches!(unsafe { &*self.outcome.get() }, Outcome::Running)
+    }
+
+    /// Marks a task that had not finished as cancelled (the executor let
+    /// go of it): `complete` with the usual error, without its call.
+    #[inline(always)]
+    fn cancel(&self) {
+        if self.is_finished() {
+            return;
+        }
+        // SAFETY: as in `complete`.
+        unsafe { std::ptr::write(self.outcome.get(), Outcome::Cancelled) };
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
     }
 
     #[inline(always)]
     fn take(&self) -> Option<Result<T, JoinError>> {
         // SAFETY: as in `complete`: one thread, no reference kept.
-        unsafe { (*self.result.get()).take() }
+        let outcome = unsafe { &mut *self.outcome.get() };
+        match outcome {
+            Outcome::Value(_) => match std::mem::replace(outcome, Outcome::Taken) {
+                Outcome::Value(value) => Some(Ok(value)),
+                // SAFETY: matched just above.
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            },
+            Outcome::Running | Outcome::Taken => None,
+            _ => Some(Err(Self::take_error(outcome))),
+        }
+    }
+
+    /// [`take`](Self::take) of an error, out of line.
+    #[cold]
+    #[inline(never)]
+    fn take_error(outcome: &mut Outcome<T>) -> JoinError {
+        match std::mem::replace(outcome, Outcome::Taken) {
+            Outcome::Cancelled => JoinError::Cancelled,
+            Outcome::Failed(error) => *error,
+            _ => unreachable!("take_error without an error"),
+        }
     }
 }
 
@@ -368,7 +439,11 @@ impl<T> Drop for JoinState<T> {
     fn drop(&mut self) {
         // A handle that awaited its task took the result, and a finished
         // task's handle holds no waker: nothing to drop, and no call.
-        if self.result.get_mut().is_some() || self.waker.get_mut().is_some() {
+        let owns = matches!(
+            self.outcome.get_mut(),
+            Outcome::Value(_) | Outcome::Failed(_)
+        );
+        if owns || self.waker.get_mut().is_some() {
             self.drop_slowly();
         }
     }
@@ -380,7 +455,7 @@ impl<T> JoinState<T> {
     fn drop_slowly(&mut self) {
         // SAFETY: called once, from `drop`; the fields are not used after.
         unsafe {
-            ManuallyDrop::drop(&mut self.result);
+            ManuallyDrop::drop(&mut self.outcome);
             ManuallyDrop::drop(&mut self.waker);
         }
     }
@@ -452,14 +527,11 @@ impl<T> Future for JoinHandle<T> {
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(result) = self.state().take() {
-            return Poll::Ready(result);
-        }
-        assert!(
-            !self.state().is_finished(),
-            "JoinHandle polled after completion"
-        );
         let state = self.state();
+        if state.is_finished() {
+            let result = state.take();
+            return Poll::Ready(result.expect("JoinHandle polled after completion"));
+        }
         let old = state.waker.take();
         let new = match old {
             Some(w) if w.will_wake(cx.waker()) => w,
@@ -714,11 +786,10 @@ impl<F: Future> Runnable for LocalTask<F> {
         // handle still learns how the task ended: otherwise it would wait
         // for good.
         let dropped = panic::catch_unwind(AssertUnwindSafe(|| *self.fut.borrow_mut() = None));
-        let result = match dropped {
-            Ok(()) => Err(JoinError::Cancelled),
-            Err(payload) => Err(JoinError::Panic(payload)),
-        };
-        self.join.complete(result);
+        match dropped {
+            Ok(()) => self.join.cancel(),
+            Err(payload) => self.join.complete(Err(JoinError::Panic(payload))),
+        }
     }
 }
 
@@ -1585,5 +1656,14 @@ mod tests {
         let result = mem::size_of::<JoinState<[u8; 4096]>>();
         assert!(mem::size_of::<LocalTask<Big>>() <= future + result + 16);
         assert!(mem::size_of::<RemoteTask<Big>>() <= future + 32);
+    }
+
+    /// The result slot of a task without output is two words and a waker:
+    /// every idle connection's task has one.
+    #[test]
+    fn a_unit_task_keeps_its_result_in_two_words_and_a_waker() {
+        assert_eq!(mem::size_of::<Outcome<()>>(), 16);
+        assert_eq!(mem::size_of::<JoinState<()>>(), 32);
+        assert!(mem::size_of::<JoinState<std::io::Result<()>>>() <= 32);
     }
 }

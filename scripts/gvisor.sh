@@ -43,6 +43,10 @@ fi
 list="${1:-}"
 if [ -z "$list" ]; then
     list=target/gvisor-test-binaries.txt
+    # The shell opens the list before cargo has made target/: on a fresh
+    # checkout (CI's release build not fetched) the redirect failed, python
+    # never ran and cargo died of a broken pipe.
+    mkdir -p target
     # The same command and features as CI's shared release build, so that it
     # is found up to date there; then only giong's and giong-http's binaries.
     cargo test --release --workspace --all-features --no-run --message-format=json |

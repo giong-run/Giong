@@ -30,12 +30,16 @@ pub struct Outcome {
     pub manifest: Vec<Finding>,
 }
 
+/// How [`run`] asks cargo for its messages. `giong dev --warm` passes the
+/// same to the `giong check` it runs ahead.
+pub const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
+
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let mut cmd = cargo();
     cmd.arg(subcommand)
-        .arg("--message-format=json-diagnostic-rendered-ansi")
+        .arg(MESSAGE_FORMAT)
         .args(args)
         .current_dir(dir)
         .stdout(Stdio::piped())

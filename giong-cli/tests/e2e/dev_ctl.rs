@@ -359,6 +359,26 @@ fn wait_failed(dir: &TempDir, port: u16, stage: &str) {
     }
 }
 
+/// Waits until the state is `serving`, and says what the status was and
+/// what the runner and the service printed when it never is (#869).
+fn wait_serving(dir: &TempDir, port: u16) {
+    let start = Instant::now();
+    loop {
+        let v = status(dir, port);
+        if v["data"]["state"] == "serving" {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(240),
+            "timed out waiting for the service to serve; the last status: {v:#}\n\
+             the runner's log:\n{}\nthe service's log:\n{}",
+            std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default(),
+            std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// K's rule for development: a change that breaks the service shows the
 /// error, it does not leave an old build answering. Each way a change can
 /// fail (it does not compile, it stops at start-up, it stops later, its port
@@ -896,9 +916,7 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
         .run();
     assert_eq!(out.code(), 1, "{}", out.dump());
     dir.write(".env", "E2E_NEEDED=1\n");
-    wait_for("the service to serve", Duration::from_secs(240), || {
-        status(&dir, port)["data"]["state"] == "serving"
-    });
+    wait_serving(&dir, port);
     assert!(answers(port));
     let v = status(&dir, port);
     assert_eq!(v["data"]["state"], "serving", "{v:#}");
