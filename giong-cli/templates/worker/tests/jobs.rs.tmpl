@@ -7,8 +7,10 @@
 //! development database is fine.
 {{/if}}
 
+{{#if redis | !db}}
 use std::time::Duration;
 
+{{/if}}
 {{#if db}}
 use {{crate}}::{run_job, Outcome};
 
@@ -37,12 +39,41 @@ fn queue_name() -> String {
         .as_nanos();
     format!("test-{}x{nanos}-{n}", std::process::id())
 }
+{{#if sql}}
+
+/// Creates the tables, once for all the tests: PostgreSQL can fail two
+/// `CREATE TABLE IF NOT EXISTS` of one table run at once.
+fn create_tables(url: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        giong::block_on(async {
+{{#if postgres}}
+            let config = giong_postgres::Config::from_url(url).unwrap();
+            let db = giong_postgres::Pool::new(config, 1);
+{{/if}}
+{{#if mysql}}
+            let config = giong_mysql::Config::from_url(url).unwrap();
+            let db = giong_mysql::Pool::new(config, 1);
+{{/if}}
+            db.batch_execute({{crate}}::SCHEMA).await.unwrap();
+        })
+    });
+}
+{{/if}}
 
 #[test]
 fn jobs_by_kind() {
-    assert_eq!(run_job(r#"{"kind":"greet","name":"Ada"}"#).unwrap(), "Hello, Ada!");
-    assert_eq!(run_job(r#"{"kind":"greet"}"#).unwrap_err(), "greet needs a name");
-    assert!(run_job(r#"{"kind":"fly"}"#).unwrap_err().contains("no job of kind"));
+    assert_eq!(
+        run_job(r#"{"kind":"greet","name":"Ada"}"#).unwrap(),
+        "Hello, Ada!"
+    );
+    assert_eq!(
+        run_job(r#"{"kind":"greet"}"#).unwrap_err(),
+        "greet needs a name"
+    );
+    assert!(run_job(r#"{"kind":"fly"}"#)
+        .unwrap_err()
+        .contains("no job of kind"));
     assert!(run_job(r#"{}"#).unwrap_err().contains("no \"kind\""));
     assert!(run_job("not json").unwrap_err().starts_with("not JSON"));
 }
@@ -64,15 +95,27 @@ fn jobs_from_a_redis_list() {
             panic!("no Redis answers at REDIS_URL={url}: {e}");
         }
         for job in [r#"{"kind":"greet","name":"Ada"}"#, r#"{"kind":"fly"}"#] {
-            let _: i64 = pool.query(&cmd("LPUSH").arg(&queue.pending).arg(job)).await.unwrap();
+            let _: i64 = pool
+                .query(&cmd("LPUSH").arg(&queue.pending).arg(job))
+                .await
+                .unwrap();
         }
         let mut conn = pool.take().await.unwrap();
         let wait = Duration::from_secs(1);
-        let first = {{crate}}::run_next(&mut conn, &queue, wait).await.unwrap();
+        let first = {{crate}}::run_next(&mut conn, &queue, wait)
+            .await
+            .unwrap();
         assert_eq!(first, Outcome::Done("Hello, Ada!".into()));
-        let second = {{crate}}::run_next(&mut conn, &queue, wait).await.unwrap();
-        assert!(matches!(second, Outcome::Failed(ref e) if e.contains("fly")), "{second:?}");
-        let idle = {{crate}}::run_next(&mut conn, &queue, wait).await.unwrap();
+        let second = {{crate}}::run_next(&mut conn, &queue, wait)
+            .await
+            .unwrap();
+        assert!(
+            matches!(second, Outcome::Failed(ref e) if e.contains("fly")),
+            "{second:?}"
+        );
+        let idle = {{crate}}::run_next(&mut conn, &queue, wait)
+            .await
+            .unwrap();
         assert_eq!(idle, Outcome::Idle);
         drop(conn);
 
@@ -95,20 +138,28 @@ fn jobs_from_the_table() {
         return;
     };
     let queue = queue_name();
+    create_tables(&url);
     giong::block_on(async {
         let db = giong_postgres::Pool::new(giong_postgres::Config::from_url(&url).unwrap(), 2);
-        db.batch_execute({{crate}}::SCHEMA).await.unwrap();
         let ok = {{crate}}::enqueue(&db, &queue, r#"{"kind":"greet","name":"Ada"}"#)
             .await
             .unwrap();
-        let bad = {{crate}}::enqueue(&db, &queue, r#"{"kind":"fly"}"#).await.unwrap();
+        let bad = {{crate}}::enqueue(&db, &queue, r#"{"kind":"fly"}"#)
+            .await
+            .unwrap();
 
         let first = {{crate}}::run_next(&db, &queue).await.unwrap();
         assert_eq!(first, Outcome::Done("Hello, Ada!".into()));
         let second = {{crate}}::run_next(&db, &queue).await.unwrap();
-        assert!(matches!(second, Outcome::Failed(ref e) if e.contains("fly")), "{second:?}");
+        assert!(
+            matches!(second, Outcome::Failed(ref e) if e.contains("fly")),
+            "{second:?}"
+        );
         // The failed job waits before its next attempt.
-        assert_eq!({{crate}}::run_next(&db, &queue).await.unwrap(), Outcome::Idle);
+        assert_eq!(
+            {{crate}}::run_next(&db, &queue).await.unwrap(),
+            Outcome::Idle
+        );
 
         let row = db
             .query_one("SELECT state FROM jobs WHERE id = $1", &[&ok])
@@ -116,7 +167,10 @@ fn jobs_from_the_table() {
             .unwrap();
         assert_eq!(row.get::<&str>(0).unwrap(), "done");
         let row = db
-            .query_one("SELECT state, attempts, last_error FROM jobs WHERE id = $1", &[&bad])
+            .query_one(
+                "SELECT state, attempts, last_error FROM jobs WHERE id = $1",
+                &[&bad],
+            )
             .await
             .unwrap();
         assert_eq!(row.get::<&str>(0).unwrap(), "queued");
@@ -130,13 +184,19 @@ fn jobs_from_the_table() {
         )
         .await
         .unwrap();
-        assert!(matches!({{crate}}::run_next(&db, &queue).await.unwrap(), Outcome::Failed(_)));
+        assert!(matches!(
+            {{crate}}::run_next(&db, &queue).await.unwrap(),
+            Outcome::Failed(_)
+        ));
         let row = db
             .query_one("SELECT state FROM jobs WHERE id = $1", &[&bad])
             .await
             .unwrap();
         assert_eq!(row.get::<&str>(0).unwrap(), "failed");
-        assert_eq!({{crate}}::run_next(&db, &queue).await.unwrap(), Outcome::Idle);
+        assert_eq!(
+            {{crate}}::run_next(&db, &queue).await.unwrap(),
+            Outcome::Idle
+        );
 
         db.execute("DELETE FROM jobs WHERE queue = $1", &[&queue])
             .await
@@ -151,9 +211,9 @@ fn two_claimers_never_take_the_same_job() {
         return;
     };
     let queue = queue_name();
+    create_tables(&url);
     giong::block_on(async {
         let db = giong_postgres::Pool::new(giong_postgres::Config::from_url(&url).unwrap(), 4);
-        db.batch_execute({{crate}}::SCHEMA).await.unwrap();
         for n in 0..20 {
             let job = format!(r#"{{"kind":"greet","name":"n{n}"}}"#);
             {{crate}}::enqueue(&db, &queue, &job).await.unwrap();
@@ -191,20 +251,28 @@ fn jobs_from_the_table() {
         return;
     };
     let queue = queue_name();
+    create_tables(&url);
     giong::block_on(async {
         let db = giong_mysql::Pool::new(giong_mysql::Config::from_url(&url).unwrap(), 2);
-        db.batch_execute({{crate}}::SCHEMA).await.unwrap();
         let ok = {{crate}}::enqueue(&db, &queue, r#"{"kind":"greet","name":"Ada"}"#)
             .await
             .unwrap();
-        let bad = {{crate}}::enqueue(&db, &queue, r#"{"kind":"fly"}"#).await.unwrap();
+        let bad = {{crate}}::enqueue(&db, &queue, r#"{"kind":"fly"}"#)
+            .await
+            .unwrap();
 
         let first = {{crate}}::run_next(&db, &queue).await.unwrap();
         assert_eq!(first, Outcome::Done("Hello, Ada!".into()));
         let second = {{crate}}::run_next(&db, &queue).await.unwrap();
-        assert!(matches!(second, Outcome::Failed(ref e) if e.contains("fly")), "{second:?}");
+        assert!(
+            matches!(second, Outcome::Failed(ref e) if e.contains("fly")),
+            "{second:?}"
+        );
         // The failed job waits before its next attempt.
-        assert_eq!({{crate}}::run_next(&db, &queue).await.unwrap(), Outcome::Idle);
+        assert_eq!(
+            {{crate}}::run_next(&db, &queue).await.unwrap(),
+            Outcome::Idle
+        );
 
         let row = db
             .query_one("SELECT state FROM jobs WHERE id = ?", &[&ok])
@@ -212,7 +280,10 @@ fn jobs_from_the_table() {
             .unwrap();
         assert_eq!(row.get::<String>(0).unwrap(), "done");
         let row = db
-            .query_one("SELECT state, attempts, last_error FROM jobs WHERE id = ?", &[&bad])
+            .query_one(
+                "SELECT state, attempts, last_error FROM jobs WHERE id = ?",
+                &[&bad],
+            )
             .await
             .unwrap();
         assert_eq!(row.get::<String>(0).unwrap(), "queued");
@@ -226,13 +297,19 @@ fn jobs_from_the_table() {
         )
         .await
         .unwrap();
-        assert!(matches!({{crate}}::run_next(&db, &queue).await.unwrap(), Outcome::Failed(_)));
+        assert!(matches!(
+            {{crate}}::run_next(&db, &queue).await.unwrap(),
+            Outcome::Failed(_)
+        ));
         let row = db
             .query_one("SELECT state FROM jobs WHERE id = ?", &[&bad])
             .await
             .unwrap();
         assert_eq!(row.get::<String>(0).unwrap(), "failed");
-        assert_eq!({{crate}}::run_next(&db, &queue).await.unwrap(), Outcome::Idle);
+        assert_eq!(
+            {{crate}}::run_next(&db, &queue).await.unwrap(),
+            Outcome::Idle
+        );
 
         db.execute("DELETE FROM jobs WHERE queue = ?", &[&queue])
             .await
@@ -247,9 +324,9 @@ fn two_claimers_never_take_the_same_job() {
         return;
     };
     let queue = queue_name();
+    create_tables(&url);
     giong::block_on(async {
         let db = giong_mysql::Pool::new(giong_mysql::Config::from_url(&url).unwrap(), 4);
-        db.batch_execute({{crate}}::SCHEMA).await.unwrap();
         for n in 0..20 {
             let job = format!(r#"{{"kind":"greet","name":"n{n}"}}"#);
             {{crate}}::enqueue(&db, &queue, &job).await.unwrap();

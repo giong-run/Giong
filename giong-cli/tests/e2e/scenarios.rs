@@ -32,6 +32,7 @@ const CRATES: &[(&str, &str)] = &[
     ("giong-proto", "giong-proto"),
     ("giong-grpc", "giong-grpc"),
     ("giong-grpc-build", "giong-grpc-build"),
+    ("giong-json", "giong-json"),
 ];
 
 fn workspace() -> PathBuf {

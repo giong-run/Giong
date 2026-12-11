@@ -34,8 +34,9 @@ that has an open issue with a fix on the way, listed in .github/known-flakes.txt
 every failing test of every failed job is such a flake, the failed jobs are rerun once,
 and the run's summary and the status name the issue.
 
-The jobs that only collect others' results (`all-checks`, `fallback`, `tsan`, the macOS
-and Windows `*-checks`) fail with them and are rerun with them; they decide nothing here.
+The jobs that only collect others' results (`all-checks`, `fallback`, `tsan`, `miri`, the
+macOS and Windows `*-checks`) fail with them and are rerun with them; they decide nothing
+here.
 """
 import argparse
 import json

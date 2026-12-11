@@ -74,8 +74,8 @@ fn run() -> Result<(), String> {
     .map_err(|e| format!("creating the tables: {e}"))?;
 {{/if}}
 {{#if mysql}}
-    let url = var("DATABASE_URL")
-        .ok_or("DATABASE_URL is not set; give mysql://user:password@host/db")?;
+    let url =
+        var("DATABASE_URL").ok_or("DATABASE_URL is not set; give mysql://user:password@host/db")?;
     let db = giong_mysql::Config::from_url(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
     giong::block_on(async {
         let pool = giong_mysql::Pool::new(db.clone(), 1);
@@ -116,7 +116,10 @@ fn run() -> Result<(), String> {
 {{#if db}}
         .run(move |_worker| {
 {{#else}}
-        .run(move |worker| {
+        .run(move |worker| async move {
+            if worker == 0 {
+                {{crate}}::work(interval, None).await;
+            }
 {{/if}}
 {{#if postgres}}
             // One connection per worker is enough for a loop that runs one
@@ -136,13 +139,6 @@ fn run() -> Result<(), String> {
             let pool = giong_redis::Pool::new(redis.clone(), 1);
             let queue = queue.clone();
             {{crate}}::work(pool, queue)
-{{/if}}
-{{#if !db}}
-            async move {
-                if worker == 0 {
-                    {{crate}}::work(interval, None).await;
-                }
-            }
 {{/if}}
         })
         .map_err(|e| e.to_string())

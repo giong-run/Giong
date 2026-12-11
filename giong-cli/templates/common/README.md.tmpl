@@ -38,10 +38,28 @@ giong dev stop           # when you are done
 One `giong dev` per project, started once: edit the code and it swaps in the new build
 {{#if worker}}
 by itself.
-{{#else}}
+{{/if}}
+{{#if web}}
 without refusing a connection. Try the service on the address it prints. A change that
 does not compile or start stops it, so nothing old answers: `giong dev status` says why.
 {{/if}}
+{{#if grpc}}
+without refusing a connection. A change that does not compile or start stops it, so
+nothing old answers: `giong dev status` says why.
+{{/if}}
+{{/if}}
+{{#if grpc}}
+
+curl cannot call gRPC. [grpcurl](https://github.com/fullstorydev/grpcurl) can, with
+nothing but the port, as the service has reflection on:
+
+```sh
+grpcurl -plaintext 127.0.0.1:{{default_port}} list
+grpcurl -plaintext -d '{"name": "Ada"}' 127.0.0.1:{{default_port}} {{crate}}.v1.Greeter/SayHello
+```
+
+From Rust, call it with the client `build.rs` generates (`GreeterClient`), as
+`tests/grpc.rs` does.
 {{/if}}
 
 {{#if dev_background}}
@@ -63,6 +81,7 @@ Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`
 {{/if}}
 {{#if sqlite}}
 | `src/db.rs` | the SQLite database: queries on the blocking lane, one writer, several readers |
+| `src/migrations.rs`, `build.rs` | applies `migrations/` at start; `build.rs` puts the files in the binary |
 {{/if}}
 {{#if web & redis & !sql}}
 | `src/counters.rs` | `/counters` |
@@ -79,7 +98,10 @@ Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`
 | `src/main.rs` | reads the configuration, starts one worker per core |
 | `src/lib.rs` | the jobs and the loop that runs them |
 {{/if}}
-{{#if sql}}
+{{#if sqlite}}
+| `migrations/` | SQL applied in order, each file once, when the service starts |
+{{/if}}
+{{#if sql_server}}
 | `migrations/` | SQL applied in order by `giong db migrate` |
 {{/if}}
 | `tests/` | the service end to end |
@@ -98,9 +120,12 @@ Without `LISTEN` the service listens on `127.0.0.1` only; the Dockerfile sets
 ## The database
 
 SQLite, compiled into the service: the database is the file `data/{{crate}}.db`,
-made at the first start, so there is nothing to install or start. `giong db migrate`
-applies the files of `migrations/` (it needs the `sqlite3` shell), and `giong db
-reset --yes` empties the file. The tests use a file of their own each.
+made at the first start, so there is nothing to install or start. The service
+applies the files of `migrations/` when it starts, in order, each once: `giong db
+new add_age` writes the next file, and `giong dev` applies it when you save it.
+The files are built into the binary, so a container applies them too. `giong db
+status`, `giong db migrate` and `giong db reset --yes` (which empties the file) work
+from the shell; they need the `sqlite3` shell. The tests use a file of their own each.
 
 One process owns the file: run one copy of the service per database file (its
 workers share it). For several machines, `giong new --db postgres` writes the same

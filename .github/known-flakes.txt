@@ -7,3 +7,4 @@
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
 836 cluster::.*
+858 sentinel::every_connection_goes_to_the_primary_and_follows_a_failover

@@ -407,9 +407,12 @@ mod tests {
     /// live on keep their place.
     #[test]
     fn the_classes_of_dropped_budgets_are_forgotten() {
+        // 2 000 under Miri, still 15 sweeps past SWEEP_MIN: the whole run took
+        // minutes there.
+        let n: u64 = if cfg!(miri) { 2_000 } else { 10_000 };
         let mut q = Queue::default();
         let mut live = Vec::new();
-        for class in 1..=10_000u64 {
+        for class in 1..=n {
             let budget: Arc<dyn Send + Sync> = Arc::new(class);
             run_one(&mut q, class, Some(Arc::downgrade(&budget)));
             if class % 100 == 0 {
@@ -428,7 +431,7 @@ mod tests {
         }
         // Work outside any budget is remembered as long as the pool lives.
         run_one(&mut q, NO_CLASS, None);
-        for class in 10_001..=20_000u64 {
+        for class in n + 1..=2 * n {
             let budget: Arc<dyn Send + Sync> = Arc::new(class);
             run_one(&mut q, class, Some(Arc::downgrade(&budget)));
         }

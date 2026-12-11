@@ -172,8 +172,12 @@ pub const COMMAND: Command = Command {
 /// taking new connections at the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
-/// The last lines of a service's output kept for a report.
+/// The last lines of a service's output kept for a report, once its
+/// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
+/// The last lines kept to make those of: a panic's backtrace alone can be
+/// a hundred lines, and its message comes before them.
+const TAIL_RAW: usize = 400;
 
 fn run(args: &Args) -> Result<Report, Failure> {
     match args.words.first().map(String::as_str) {
@@ -242,6 +246,12 @@ struct Service {
     /// When it started ([`started`]): with the pid, names this process in
     /// `dev.json` even after the pid is reused.
     started: Option<String>,
+    /// The file it was started from (on Windows a copy of cargo's).
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux reads /proc/<pid>/exe
+    program: PathBuf,
+    /// What its binary holds, once it serves: a build that comes out the
+    /// same leaves it serving ([`Dev::same_build_serves`]).
+    fingerprint: Option<Fingerprint>,
 }
 
 /// Why nothing serves: the last change did not build or start, or the
@@ -294,10 +304,11 @@ struct Dev {
     listeners: Vec<std::os::fd::OwnedFd>,
     exe: Option<PathBuf>,
     log_path: PathBuf,
-    log: Arc<Mutex<File>>,
+    log: Arc<Mutex<DevLog>>,
     current: Option<Service>,
     retiring: Vec<Retiring>,
-    /// Builds started after the first one that served.
+    /// Builds that served after an earlier start: one that served, or one
+    /// that failed (a service that started once its `.env` was right).
     restarts: u64,
     /// A build has started once.
     served: bool,
@@ -320,6 +331,61 @@ struct Dev {
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
+}
+
+/// How large `.giong/dev.log` grows before its older part moves to
+/// `dev.log.1` (replacing the one before): a service under load writes
+/// tens of MB a minute, and `giong dev logs`, `giong record` and the
+/// dashboard read the file.
+const LOG_CAP: u64 = 16 << 20;
+
+/// `.giong/dev.log`: the services' output, its last [`LOG_CAP`] bytes and
+/// up to as many before them in `dev.log.1`.
+struct DevLog {
+    file: File,
+    path: PathBuf,
+    written: u64,
+    cap: u64,
+}
+
+impl DevLog {
+    /// A new log for this session (the last session's is removed).
+    fn create(path: &Path, cap: u64) -> std::io::Result<DevLog> {
+        let _ = fs::remove_file(rotated(path));
+        Ok(DevLog {
+            file: state::create(path)?,
+            path: path.to_path_buf(),
+            written: 0,
+            cap,
+        })
+    }
+
+    fn write_line(&mut self, line: &[u8]) {
+        if self.written >= self.cap {
+            // Moved aside whole, then a new file: a reader that holds the
+            // old one reads it to its end. Where the move fails, the file
+            // starts again empty.
+            let _ = fs::rename(&self.path, rotated(&self.path));
+            match state::create(&self.path) {
+                Ok(f) => {
+                    self.file = f;
+                    self.written = 0;
+                }
+                // Not writable now: stop counting until it is.
+                Err(_) => self.written = 0,
+            }
+        }
+        if self.file.write_all(line).is_ok() {
+            self.written += line.len() as u64;
+        }
+    }
+}
+
+/// Where the older part of a log goes: `dev.log.1`.
+pub(crate) fn rotated(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".1");
+    path.with_file_name(name)
 }
 
 /// "shop", or "shop and 2 other projects".
@@ -465,7 +531,7 @@ impl Dev {
         }
         let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
         let log_path = state_dir.join("dev.log");
-        let log = state::create(&log_path).map_err(|e| {
+        let log = DevLog::create(&log_path, LOG_CAP).map_err(|e| {
             Failure::new(
                 Code::USAGE,
                 format!("{} cannot be written: {e}", log_path.display()),
@@ -575,6 +641,8 @@ impl Dev {
 
     fn serve(&mut self) -> Result<Report, Failure> {
         devctl::register(&self.project.root);
+        // Before the files are first looked at: giong db up writes .env.
+        self.start_stopped_databases();
         let roots = vec![self.project.root.clone()];
         let mut watcher = Watcher::new(roots.clone());
         for note in watcher.take_notes() {
@@ -595,7 +663,7 @@ impl Dev {
             self.start_dashboard(port);
         }
         let changed_at = Instant::now();
-        self.rebuild(changed_at);
+        self.rebuild(changed_at, &[]);
         if self.once {
             return self.wait_once();
         }
@@ -619,7 +687,11 @@ impl Dev {
             json!({"watch": watcher.mode()}),
         );
         loop {
-            let changes = watcher.next(POLL);
+            // From the moment a change is seen, the build that serves is
+            // older than the files: status says so until the new one
+            // serves, though the files may take a while to settle.
+            let before = self.build.state;
+            let changes = watcher.next_with(POLL, &mut || self.change_seen());
             for note in watcher.take_notes() {
                 self.say("note", note, json!({}));
             }
@@ -661,10 +733,109 @@ impl Dev {
                 // Without a binary of the code as it is (the last build
                 // failed), a change to .env builds: the binary before the
                 // failure is old code.
-                Some(Change::Env) if self.exe.is_some() => self.restart(changed_at),
-                Some(Change::Env | Change::Code) => self.rebuild(changed_at),
-                None => {}
+                Some(Change::Env) if self.exe.is_some() => {
+                    // No build: the last one stands.
+                    self.build.state = before;
+                    self.restart(changed_at);
+                }
+                Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed),
+                None => {
+                    self.build.state = before;
+                    self.write_state();
+                }
             }
+        }
+    }
+
+    /// Starts again the database containers the last `giong dev stop`
+    /// stopped (`.giong/processes.json`), with `giong db up`, which waits
+    /// until they answer: the service would otherwise start without its
+    /// database. One that does not start is a warning with the fix.
+    fn start_stopped_databases(&mut self) {
+        let root = self.project.root.clone();
+        let stopped = crate::procs::stopped_by_dev(&root);
+        let names: Vec<String> = crate::procs::list(&root)
+            .into_iter()
+            .filter(|e| e.kind == "db" && e.is_safe() && stopped.contains(&e.name))
+            .map(|e| e.name)
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let shown = names.join(", ");
+        self.say(
+            "note",
+            format!("starting {shown} again, which giong dev stop stopped (giong db up)"),
+            json!({"containers": names}),
+        );
+        let ran = std::env::current_exe().and_then(|exe| {
+            Process::new(exe)
+                .args(["db", "up", "--json"])
+                .current_dir(&root)
+                .env_remove(devctl::BACKGROUND_VAR)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+        });
+        let doc = ran
+            .as_ref()
+            .ok()
+            .and_then(|o| giong_json::parse_bytes(&o.stdout).ok())
+            .unwrap_or(Value::Null);
+        if doc["ok"] == true {
+            for d in doc["data"]["databases"].as_array().into_iter().flatten() {
+                self.say(
+                    "note",
+                    format!(
+                        "{} {} ({}) on 127.0.0.1:{}",
+                        d["engine"].as_str().unwrap_or("database"),
+                        d["container"].as_str().unwrap_or(""),
+                        d["action"].as_str().unwrap_or("started"),
+                        d["port"]
+                    ),
+                    json!({"container": d["container"], "action": d["action"]}),
+                );
+            }
+            return;
+        }
+        let why = match &ran {
+            Err(e) => format!("giong db up cannot be run: {e}"),
+            Ok(_) => doc["error"]["message"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| {
+                    doc["findings"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|f| f["severity"] == "error")
+                        .and_then(|f| f["title"].as_str().map(String::from))
+                })
+                .unwrap_or_else(|| "giong db up failed".to_string()),
+        };
+        let finding = Finding::new(
+            Code::DB_START_FAILED,
+            Severity::Warning,
+            format!("{shown}, which giong dev stop stopped, did not start again: {why}"),
+        )
+        .fix(
+            "run giong db up and follow its fix; giong dev restarts the service when it \
+             writes .env",
+        );
+        self.say(
+            "warning",
+            finding.title.clone(),
+            json!({"code": finding.code.to_string(), "detail": finding.detail, "fix": finding.fix}),
+        );
+        self.report.push(finding);
+    }
+
+    /// A change was seen: until a build of it serves, `giong dev status`
+    /// says `building` (the files may still be settling, then cargo runs).
+    fn change_seen(&mut self) {
+        if self.build.state != "building" {
+            self.build.state = "building";
+            self.write_state();
         }
     }
 
@@ -679,11 +850,44 @@ impl Dev {
         true
     }
 
-    /// Builds, and restarts if the build worked.
-    fn rebuild(&mut self, changed_at: Instant) {
-        if self.build_once(changed_at) {
-            self.restart(changed_at);
+    /// Builds, and restarts if the build worked, unless the build is the
+    /// one that serves and nothing else `changed` that it may read.
+    fn rebuild(&mut self, changed_at: Instant, changed: &[PathBuf]) {
+        if !self.build_once(changed_at) {
+            return;
         }
+        if let Some(pid) = self.same_build_serves(changed) {
+            self.write_state();
+            self.say(
+                "note",
+                format!(
+                    "the new build is the same as the one that serves (pid {pid}), and nothing \
+                     else changed that a service reads: it keeps serving"
+                ),
+                json!({"pid": pid}),
+            );
+            return;
+        }
+        self.restart(changed_at);
+    }
+
+    /// The pid of the build that serves, when `changed` holds only files a
+    /// service cannot read while it runs ([`watch::build_only`]) and the
+    /// binary cargo just made has the same bytes as the one it runs: a
+    /// restart would start the same program with the same environment. In
+    /// any doubt (no fingerprint, a file it cannot read) it restarts.
+    fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
+        let current = self.current.as_ref()?;
+        let serving = current.fingerprint?;
+        if changed.is_empty()
+            || !changed
+                .iter()
+                .all(|p| watch::build_only(&self.project.root, p))
+        {
+            return None;
+        }
+        let built = fingerprint(self.exe.as_deref()?)?;
+        (built == serving).then_some(current.pid)
     }
 
     /// `--once`: the service runs until it exits.
@@ -715,11 +919,9 @@ impl Dev {
     /// Builds; on failure the diagnostics are shown and the build that
     /// served is stopped ([`Dev::fail`]).
     fn build_once(&mut self, changed_at: Instant) -> bool {
-        // Cargo would wait for the store's pass to let go of its lock.
-        self.stop_store_pass();
-        self.fill_from_store();
         // A failure before this change no longer says why nothing serves:
-        // this build will (or it serves).
+        // this build will (or it serves). Said before the store's pass
+        // stops, which can take a moment.
         self.failure = None;
         self.build = BuildState {
             state: "building",
@@ -727,6 +929,9 @@ impl Dev {
             ..BuildState::default()
         };
         self.write_state();
+        // Cargo would wait for the store's pass to let go of its lock.
+        self.stop_store_pass();
+        self.fill_from_store();
         self.say("build", "building".into(), json!({}));
         let mut cargo_args = vec![
             "--package".to_string(),
@@ -825,8 +1030,9 @@ impl Dev {
             return false;
         };
         self.exe = Some(exe);
+        // Written by the caller: until the new build serves (or the one
+        // that serves is kept), status still says `building`.
         self.build.state = "ok";
-        self.write_state();
         self.say(
             "built",
             format!(
@@ -886,7 +1092,7 @@ impl Dev {
                 if let Some(old) = self.current.replace(service) {
                     self.retire(old);
                 }
-                if self.served {
+                if self.served || self.starts > 1 {
                     self.restarts += 1;
                 }
                 self.served = true;
@@ -907,6 +1113,11 @@ impl Dev {
                     ),
                     json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs, "restarts": self.restarts}),
                 );
+                // After "ready", so clients do not wait for it; before any
+                // next build, which runs on this thread.
+                if let Some(s) = self.current.as_mut() {
+                    s.fingerprint = fingerprint(&running_binary(s));
+                }
                 self.start_store_pass();
             }
             Err(finding) => {
@@ -1092,6 +1303,8 @@ impl Dev {
             #[cfg(unix)]
             stopped_accepting: false,
             started: None,
+            program: program.clone(),
+            fingerprint: None,
         };
         service.started = started(u64::from(service.pid));
         self.tee(&mut service);
@@ -1332,7 +1545,7 @@ impl Dev {
                         line.push(b'\n');
                     }
                     if let Ok(mut f) = log.lock() {
-                        let _ = f.write_all(&line);
+                        f.write_line(&line);
                     }
                     if echo {
                         let _ = if is_err {
@@ -1342,7 +1555,7 @@ impl Dev {
                         };
                     }
                     if let Ok(mut t) = tail.lock() {
-                        if t.len() == TAIL {
+                        if t.len() == TAIL_RAW {
                             t.pop_front();
                         }
                         t.push_back(String::from_utf8_lossy(&line).trim_end().to_string());
@@ -1450,6 +1663,11 @@ impl Dev {
             None => "for an unknown reason".to_string(),
         };
         let tail = tail_text(service);
+        let panic = panic_of(&tail_lines(service), &self.project.root);
+        let place = |f: Finding| match &panic {
+            Some(p) => f.at(p.file.clone(), p.line, p.column),
+            None => f,
+        };
         if says_port_in_use(&tail) {
             let port = self.addresses.first().map(|a| a.port());
             let ours = port
@@ -1471,11 +1689,11 @@ impl Dev {
             } else {
                 port.and_then(devctl::port_owner_fix)
             };
-            return Finding::new(
+            return place(Finding::new(
                 Code::PORT_IN_USE,
                 Severity::Error,
                 format!("the service stopped {how}: its port is in use"),
-            )
+            ))
             .detail(tail)
             .fix(owner.unwrap_or_else(|| {
                 "another program listens on the service's port (a service started by hand?): \
@@ -1483,17 +1701,14 @@ impl Dev {
                     .to_string()
             }));
         }
-        Finding::new(
-            Code::SERVICE_EXITED,
-            Severity::Error,
-            format!("the service stopped {how}"),
-        )
-        .detail(tail)
-        .fix(format!(
-            "read its last lines (giong dev logs; all of them are in {}): a panic names the file \
-             and line. Fix the code and save: giong dev builds and starts it again",
-            self.log_path.display()
-        ))
+        let fix = exit_fix(&tail, &self.log_path);
+        let title = match &panic {
+            Some(p) => format!("the service panicked: {}", p.message),
+            None => format!("the service stopped {how}"),
+        };
+        place(Finding::new(Code::SERVICE_EXITED, Severity::Error, title))
+            .detail(tail)
+            .fix(fix)
     }
 
     fn build_json(&self) -> Value {
@@ -1726,6 +1941,68 @@ fn runnable(exe: &Path, n: u64) -> Result<PathBuf, Finding> {
     }
 }
 
+/// The file a started build runs. On Linux the kernel's link to the very
+/// file the process was started from, which stays that file even after
+/// cargo writes a new one in its place; elsewhere the file it was started
+/// from (on Windows a copy no build writes to).
+fn running_binary(service: &Service) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from(format!("/proc/{}/exe", service.pid))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        service.program.clone()
+    }
+}
+
+/// What a file holds, in brief: its length and two 64-bit hashes of its
+/// bytes. Not for an adversary, only to tell whether cargo wrote the same
+/// binary again (a debug build is tens of MB: this reads it at memory
+/// speed, where SHA-256 would take a tenth of a second).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    len: u64,
+    a: u64,
+    b: u64,
+}
+
+fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 1 << 20];
+    let (mut a, mut b, mut len) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64, 0u64);
+    loop {
+        // Fill the buffer, so that words never straddle two reads.
+        let mut filled = 0;
+        while filled < buf.len() {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        let data = &buf[..filled];
+        let mut words = data.chunks_exact(8);
+        for w in &mut words {
+            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+            b = (b ^ w.rotate_left(32))
+                .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+                .rotate_left(31);
+        }
+        for (i, byte) in words.remainder().iter().enumerate() {
+            a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        }
+        len += filled as u64;
+        if filled < buf.len() {
+            break;
+        }
+    }
+    Some(Fingerprint { len, a, b })
+}
+
 /// Removes the copies [`runnable`] made of `exe` (Windows): one whose
 /// process still runs cannot be removed and stays until the next call.
 fn remove_copies(exe: &Path) {
@@ -1825,7 +2102,7 @@ fn build_failure(findings: &[Finding], errors: usize) -> Finding {
             None => f.title.clone(),
         })
         .collect();
-    Finding::new(
+    let finding = Finding::new(
         Code::BUILD_FAILED,
         Severity::Error,
         format!(
@@ -1834,7 +2111,16 @@ fn build_failure(findings: &[Finding], errors: usize) -> Finding {
         ),
     )
     .detail(first.join("\n"))
-    .fix("fix the code and save: giong dev builds and starts it again")
+    .fix("fix the code and save: giong dev builds and starts it again");
+    // The first error's place, where giong check gives one.
+    match findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .find_map(|f| f.place.as_ref())
+    {
+        Some(p) => finding.at(p.file.clone(), p.line, p.column),
+        None => finding,
+    }
 }
 
 /// A service that returned from `main` (status 0) while giong dev watched.
@@ -1848,6 +2134,38 @@ fn exited_by_itself(service: &Service) -> Finding {
     .fix(
         "a service returns from main only when something ends it (a shutdown signal, a loop \
          that finishes): save a file to start it again",
+    )
+}
+
+/// What to do about a service that stopped, from its last lines: a missing
+/// database URL or a database that does not answer is fixed by `giong db
+/// up`, not by a change to the code.
+fn exit_fix(tail: &str, log: &Path) -> String {
+    let lower = tail.to_ascii_lowercase();
+    if let Some(key) = ["DATABASE_URL", "REDIS_URL"]
+        .into_iter()
+        .find(|k| tail.contains(&format!("{k} is not set")))
+    {
+        return format!(
+            "the service needs {key}: giong db up starts the project's database and writes \
+             {key} into .env (or set it there yourself); giong dev starts the service again \
+             when .env changes"
+        );
+    }
+    if tail.contains("GIONG-E3002")
+        || lower.contains("connection refused")
+        || lower.contains("cannot connect to")
+    {
+        return "the service could not reach a server it needs as it started, such as its \
+                database: giong db up starts the project's database (giong dev status lists \
+                the containers giong started), and giong dev starts the service again when \
+                .env changes, or at the next save"
+            .to_string();
+    }
+    format!(
+        "read its last lines (giong dev logs; all of them are in {}): a panic names the file \
+         and line. Fix the code and save: giong dev builds and starts it again",
+        log.display()
     )
 }
 
@@ -1875,6 +2193,18 @@ fn watch_limit() -> Finding {
 /// read everything (half a second at most: a program it started may hold
 /// its output open).
 fn tail_text(service: &Service) -> String {
+    let lines = tail_lines(service);
+    let trimmed = trim_backtraces(&lines, None);
+    trimmed[trimmed.len().saturating_sub(TAIL)..]
+        .join("\n")
+        .trim_matches('\n')
+        .to_string()
+}
+
+/// Every line kept of a service that ended ([`TAIL_RAW`]), once its
+/// output threads have read everything (half a second at most: a program
+/// it started may hold its output open).
+fn tail_lines(service: &Service) -> Vec<String> {
     let until = Instant::now() + Duration::from_millis(500);
     while service.readers.iter().any(|r| !r.is_finished()) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
@@ -1882,8 +2212,123 @@ fn tail_text(service: &Service) -> String {
     service
         .tail
         .lock()
-        .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
+        .map(|t| t.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+/// A panic in a service's output: its message and where it happened.
+#[derive(Debug, PartialEq, Eq)]
+struct Panic {
+    message: String,
+    file: String,
+    line: u32,
+    column: u32,
+}
+
+/// The first panic in `lines`: `thread 'x' panicked at src/main.rs:78:38:`
+/// with the message on the next line (Rust 1.73 and later), or `panicked at
+/// 'message', src/main.rs:78:38` (before). A file under `root` is given
+/// relative to it, as `giong check` gives places.
+fn panic_of(lines: &[String], root: &Path) -> Option<Panic> {
+    let (i, rest) = lines.iter().enumerate().find_map(|(i, l)| {
+        let at = l.find("panicked at ")?;
+        l.starts_with("thread ")
+            .then(|| (i, l[at + "panicked at ".len()..].trim_end()))
+    })?;
+    let (message, place) = if let Some(quoted) = rest.strip_prefix('\'') {
+        let (message, place) = quoted.rsplit_once("', ")?;
+        (message.to_string(), place)
+    } else {
+        let place = rest.strip_suffix(':').unwrap_or(rest);
+        let message = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .take_while(|l| {
+                !l.starts_with("note: ")
+                    && !l.starts_with("stack backtrace:")
+                    && !l.starts_with("thread ")
+            })
+            .find(|l| !l.is_empty())?;
+        (message.to_string(), place)
+    };
+    let mut parts = place.rsplitn(3, ':');
+    let column = parts.next()?.parse().ok()?;
+    let line = parts.next()?.parse().ok()?;
+    let file = parts.next()?;
+    let file = Path::new(file)
+        .strip_prefix(root)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| file.to_string());
+    let mut message = message;
+    if message.chars().count() > 300 {
+        message = message.chars().take(300).collect::<String>() + "...";
+    }
+    Some(Panic {
+        message,
+        file,
+        line,
+        column,
+    })
+}
+
+/// `lines` with each backtrace (`RUST_BACKTRACE=1`, which giong dev sets)
+/// cut to the frames of the project's own code: those whose file is
+/// relative (`at ./src/main.rs:78:38`) or under `root`. The standard
+/// library's and the dependencies' frames, often a hundred lines a panic,
+/// are counted in the backtrace's first line instead; `.giong/dev.log`
+/// keeps them all.
+pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<String> {
+    let frame = |l: &str| {
+        let t = l.trim_start();
+        t.split_once(": ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let location = |l: &str| l.trim_start().strip_prefix("at ").map(str::to_string);
+    let own = |path: &str| {
+        !path.starts_with('/')
+            && !path.starts_with('\\')
+            && !path.get(1..3).is_some_and(|p| p == ":\\")
+            || root.is_some_and(|r| Path::new(path).starts_with(r))
+    };
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() != "stack backtrace:" {
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        let mut kept = Vec::new();
+        let mut left_out = 0;
+        let mut j = i + 1;
+        while j < lines.len() && frame(&lines[j]) {
+            let at = lines.get(j + 1).and_then(|l| location(l));
+            if at.as_deref().is_some_and(own) {
+                kept.push(lines[j].clone());
+                kept.push(lines[j + 1].clone());
+            } else {
+                left_out += 1;
+            }
+            j += if at.is_some() { 2 } else { 1 };
+        }
+        if lines
+            .get(j)
+            .is_some_and(|l| l.trim_start().starts_with("note: Some details are omitted"))
+        {
+            j += 1;
+        }
+        out.push(if left_out == 0 {
+            lines[i].clone()
+        } else {
+            format!(
+                "stack backtrace ({left_out} frames of the standard library and dependencies \
+                 left out; .giong/dev.log has them):"
+            )
+        });
+        out.extend(kept);
+        i = j;
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -2590,6 +3035,176 @@ mod tests {
     }
 
     #[test]
+    fn a_fingerprint_tells_a_binary_written_again_from_a_changed_one() {
+        let dir = std::env::temp_dir().join(format!("giong-dev-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Past one read of the buffer, and not a whole number of words.
+        let bytes: Vec<u8> = (0..(1 << 20) + 13).map(|i| (i * 7 % 251) as u8).collect();
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        fs::write(&one, &bytes).unwrap();
+        fs::write(&two, &bytes).unwrap();
+        let fp = fingerprint(&one).unwrap();
+        assert_eq!(fp.len, bytes.len() as u64);
+        assert_eq!(Some(fp), fingerprint(&two));
+        for at in [0, 9, 1 << 20, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            fs::write(&two, &changed).unwrap();
+            assert_ne!(Some(fp), fingerprint(&two), "byte {at}");
+        }
+        // Two words swapped, and one byte more.
+        let mut swapped = bytes.clone();
+        swapped.swap(0, 8);
+        swapped.swap(1, 9);
+        fs::write(&two, &swapped).unwrap();
+        assert_ne!(Some(fp), fingerprint(&two));
+        let mut longer = bytes.clone();
+        longer.push(0);
+        fs::write(&two, &longer).unwrap();
+        assert_ne!(Some(fp), fingerprint(&two));
+        assert_eq!(fingerprint(&dir.join("missing")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_panic_gives_its_message_and_place() {
+        let root = Path::new("/home/k/api");
+        let new = lines(
+            "listening\n\
+             thread 'giong-worker-0' panicked at src/main.rs:78:38:\n\
+             bind LISTEN: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\n\
+             note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\
+             thread 'giong-worker-1' panicked at src/main.rs:78:38:\n\
+             bind LISTEN: second",
+        );
+        assert_eq!(
+            panic_of(&new, root),
+            Some(Panic {
+                message: "bind LISTEN: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }"
+                    .into(),
+                file: "src/main.rs".into(),
+                line: 78,
+                column: 38,
+            })
+        );
+        let old = lines("thread 'main' panicked at 'boom, really', /home/k/api/src/lib.rs:3:5");
+        assert_eq!(
+            panic_of(&old, root),
+            Some(Panic {
+                message: "boom, really".into(),
+                file: "src/lib.rs".into(),
+                line: 3,
+                column: 5,
+            })
+        );
+        let dep =
+            lines("thread 'main' panicked at /home/k/.cargo/registry/src/x/lib.rs:9:1:\noops");
+        assert_eq!(
+            panic_of(&dep, root).map(|p| p.file),
+            Some("/home/k/.cargo/registry/src/x/lib.rs".into())
+        );
+        assert_eq!(panic_of(&lines("Error: no database"), root), None);
+        assert_eq!(
+            panic_of(&lines("a log line says panicked at noon"), root),
+            None
+        );
+    }
+
+    #[test]
+    fn a_backtrace_keeps_only_the_projects_own_frames() {
+        let text = "thread 'main' panicked at src/main.rs:4:5:\n\
+                    boom\n\
+                    stack backtrace:\n\
+                    \x20  0: __rustc::rust_begin_unwind\n\
+                    \x20            at /rustc/abc/library/std/src/panicking.rs:676:5\n\
+                    \x20  1: core::panicking::panic_fmt\n\
+                    \x20            at /rustc/abc/library/core/src/panicking.rs:80:14\n\
+                    \x20  2: giong_web::router::dispatch\n\
+                    \x20  3: api::main\n\
+                    \x20            at ./src/main.rs:4:5\n\
+                    \x20  4: api::util::helper\n\
+                    \x20            at /home/k/api/src/util.rs:9:1\n\
+                    \x20  5: std::rt::lang_start\n\
+                    \x20            at /rustc/abc/library/std/src/rt.rs:206:5\n\
+                    note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n\
+                    after";
+        let out = trim_backtraces(&lines(text), Some(Path::new("/home/k/api")));
+        assert_eq!(
+            out,
+            lines(
+                "thread 'main' panicked at src/main.rs:4:5:\n\
+                 boom\n\
+                 stack backtrace (4 frames of the standard library and dependencies left out; .giong/dev.log has them):\n\
+                 \x20  3: api::main\n\
+                 \x20            at ./src/main.rs:4:5\n\
+                 \x20  4: api::util::helper\n\
+                 \x20            at /home/k/api/src/util.rs:9:1\n\
+                 after"
+            )
+        );
+        // Lines that only look like a backtrace's are kept.
+        let plain = lines("stack backtrace:\nnot a frame\n12: also kept");
+        assert_eq!(trim_backtraces(&plain, None), plain);
+    }
+
+    #[test]
+    fn the_log_keeps_its_last_part_within_the_cap() {
+        let dir = std::env::temp_dir().join(format!("giong-dev-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dev.log");
+        let mut log = DevLog::create(&path, 100).unwrap();
+        for n in 0..30 {
+            log.write_line(format!("line {n:02}\n").as_bytes());
+        }
+        // 8 bytes a line: a file is at most 100 bytes past one line, the
+        // older part in dev.log.1 and nothing older than that.
+        let now = fs::read_to_string(&path).unwrap();
+        let before = fs::read_to_string(dir.join("dev.log.1")).unwrap();
+        assert!(
+            now.len() <= 108 && before.len() <= 108,
+            "{now:?} {before:?}"
+        );
+        assert!(now.ends_with("line 29\n"), "{now:?}");
+        let both = format!("{before}{now}");
+        let numbers: Vec<u32> = both.lines().map(|l| l[5..].parse().unwrap()).collect();
+        assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1), "{both}");
+        assert!(numbers[0] > 0, "{both}");
+        // A new session starts both afresh.
+        let mut log = DevLog::create(&path, 100).unwrap();
+        log.write_line(b"new\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(!dir.join("dev.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_service_without_its_database_is_told_to_start_it() {
+        let log = Path::new(".giong/dev.log");
+        let fix = exit_fix(
+            "pg1: GIONG-E3002: cannot connect to 127.0.0.1:5432: Connection refused (os error 111)",
+            log,
+        );
+        assert!(fix.contains("giong db up"), "{fix}");
+        let fix = exit_fix(
+            "pg1: DATABASE_URL is not set; give postgres://user:password@host/db",
+            log,
+        );
+        assert!(
+            fix.contains("giong db up") && fix.contains("DATABASE_URL"),
+            "{fix}"
+        );
+        let fix = exit_fix("thread 'main' panicked at src/main.rs:3:5:\nboom", log);
+        assert!(fix.contains("a panic names the file"), "{fix}");
+        assert!(!fix.contains("giong db up"), "{fix}");
+    }
+
+    #[test]
     fn a_port_in_use_is_told_on_every_system() {
         for tail in [
             "called `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }",
@@ -2629,6 +3244,8 @@ mod tests {
             f.detail
         );
         assert!(!f.detail.contains("warning"));
+        let p = f.place.as_ref().expect("the first error's place");
+        assert_eq!((p.file.as_str(), p.line, p.column), ("src/main.rs", 1, 2));
         assert_eq!(
             build_failure(&errors[..1], 1).title,
             "the build failed (1 error)"
