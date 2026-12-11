@@ -16,7 +16,9 @@
 #                               every runtime in a best-effort sandbox
 #                               (GIONG_SANDBOX=read-write), so that an io_uring
 #                               operation without its rule in src/sandbox/linux.rs
-#                               fails
+#                               fails; or lifo: every runtime with
+#                               Builder::lifo_slot on (GIONG_LIFO_SLOT=1) unless
+#                               its builder turns it off
 #   scripts/check.sh epoll      the tests on the epoll driver only
 #   scripts/check.sh seccomp    the tests with io_uring blocked as in Docker's
 #                               default seccomp profile (scripts/no-io-uring.py),
@@ -95,12 +97,13 @@ run_fallback() {
         basic) GIONG_IO_URING_OFF=all GIONG_RING_TIER=basic repeat_tests "ring tier 'basic'" ;;
         epoll) run_epoll ;;
         sandbox) GIONG_SANDBOX=read-write repeat_tests "sandbox (read-write)" ;;
+        lifo) GIONG_LIFO_SLOT=1 repeat_tests "Builder::lifo_slot on" ;;
         all)
-            for tier in no-features coop basic epoll sandbox; do
+            for tier in no-features coop basic epoll sandbox lifo; do
                 run_fallback "$tier"
             done
             ;;
-        *) echo "usage: $0 fallback [no-features|coop|basic|epoll|sandbox]" >&2; exit 2 ;;
+        *) echo "usage: $0 fallback [no-features|coop|basic|epoll|sandbox|lifo]" >&2; exit 2 ;;
     esac
 }
 

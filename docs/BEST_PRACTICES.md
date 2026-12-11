@@ -95,6 +95,13 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   polls the tasks whose recent polls were short first: beside CPU-heavy requests on one
   core, short requests' p50 fell from 6.1 ms to 0.80 ms, for 7 to 11% of the heavy
   requests' rate ([results](../bench/results/short-first/README.md)).
+- A service whose requests go from task to task on one worker (a handler and a pool's
+  connection task, a channel to a worker task) while many other tasks are runnable can
+  turn on `Builder::lifo_slot(true)`: the task a poll wakes is polled right after it,
+  instead of after every task already queued. A round trip between two tasks with 64
+  others runnable took 68% fewer instructions; ten HTTP/2 requests at once on one
+  connection took 12% more, so leave it off for multiplexed connections
+  ([results](../bench/results/lifo-slot/README.md)).
 - To find a blocked worker, ask the service: giong-mcp's `overview` warns about it and
   names the line that spawned the task ([Observe](#observe-the-running-service)). To hear
   about stalls that end before anyone looks, turn on
