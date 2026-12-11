@@ -106,7 +106,14 @@ its own instead of polling it, without `begin_poll` (its flag stays set, so a wa
 meanwhile adds no second entry); the same turn polls that list, one task at a time with a
 non-blocking exchange of I/O and a batch of the newly runnable tasks between them, and
 puts back on the run queue any entry left in it, so no entry is lost or passed over
-before the turn ends. Tasks left for the end of
+before the turn ends. With `Builder::lifo_slot`, a turn runs `run_lifo`, a copy of
+`run_batch` (the same `poll_entry!`, so the same `start_poll` before each poll): after a
+poll, it may take the last entry that poll added to the run queue, from the back, and poll
+it at once, at most three times per entry popped from the front. Entries are only ever
+taken from behind the ones that were waiting, each one taken is polled right away, and the
+front still moves by one entry per step of the budget, so a task in the queue still gets
+nearer the front with each pop; an entry past the three stays where it was, at the back.
+The default turn (`run_batch` inlined in `drive`) does not change. Tasks left for the end of
 a batch (`spawn_at_turn_end`, `yield_to_turn_end`, for giong-http's WebSocket writer) are
 outside the model too: only the worker's own spawns and wake-ups are left there, never a
 wake-up from another thread; they wait in a list of their own, not in the run queue, so no
@@ -120,7 +127,8 @@ assumption with a task waiting, so the theorem is not vacuously true.
 
 The code it models is pinned: `verify/pins.txt` holds a hash of the tokens of each
 function the model describes (`RunFlag`, `Doorbell`, `waker_wake_by_ref`, `start_poll`,
-`TaskWaker`'s `wake_by_ref` and `start_poll` for the main future, `run_batch`, `inject`,
+`TaskWaker`'s `wake_by_ref` and `start_poll` for the main future, `run_batch` and the
+`poll_entry!` macro that holds its poll, `inject`,
 `drive`, `drain_injected`). A change to any of them fails the `lint`
 job's drift check until someone has checked the model against it and updated the line
 (`scripts/verus.py pins` prints the new ones). That is a prompt for review, not a proof

@@ -1,7 +1,8 @@
 # Functions that verify/wakeups.rs models (docs/verus.md), with a hash of their
 # tokens. `scripts/verus.py drift` fails when one changes: check the model
 # against the change, then replace the line with the one `scripts/verus.py pins`
-# prints. Format: <hash> <file> <Type::fn or fn>.
+# prints. Format: <hash> <file> <Type::fn, fn, or macro! for a macro_rules! whose
+# body a pinned function expands>.
 e2ea52d15f768c9e src/notify.rs RunFlag::try_enqueue
 9807ab3f72e5a716 src/notify.rs RunFlag::begin_poll
 a2d9acf5d3a1cb30 src/notify.rs RunFlag::try_enqueue_here
@@ -14,7 +15,8 @@ d210ba489ad42722 src/notify.rs Doorbell::prepare_park
 642accde17095477 src/executor.rs waker_wake_by_ref
 a3d5bb81f0eb42ae src/executor.rs start_poll
 d5f63dc14e6bae4a src/executor.rs TaskWaker::start_poll
-206b6ea9b8c2bc1e src/executor.rs Worker::run_batch
+115ddaebbc2250cc src/executor.rs Worker::run_batch
+f4c3a5640fa8598a src/executor.rs poll_entry!
 a2faa8844680e7b8 src/runtime.rs WorkerShared::inject
 486e418f21bba227 src/runtime.rs Worker::drive
 92a721aaf5327ba9 src/runtime.rs Worker::drain_injected
