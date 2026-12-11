@@ -518,3 +518,95 @@ impl H3Target {
         }
     }
 }
+
+/// Reads a QUIC varint at the start of `bytes`: its value and length.
+fn read_varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let first = *bytes.first()?;
+    let len = 1usize << (first >> 6);
+    let raw = bytes.get(..len)?;
+    let mut v = u64::from(first & 0x3f);
+    for &b in &raw[1..] {
+        v = v << 8 | u64::from(b);
+    }
+    Some((v, len))
+}
+
+/// Ranges of a file past its end over HTTP/3 (IIS2Bleed, CVE-2026-145705,
+/// whose over-read was in HTTP.sys's HTTP/2 and HTTP/3 paths only): each
+/// after a large response of `SECRET` on another stream of the same
+/// connection. The client gets the HEADERS frame, a DATA frame announcing
+/// the length asked for, what the file has from the offset and nothing
+/// else, then a reset stream. See `files.rs` for the HTTP/1.1 and HTTP/2
+/// tests.
+#[test]
+fn file_ranges_past_the_end_send_only_the_file_over_http3_iis2bleed() {
+    crate::served_file();
+    let target = H3Target::start(Server::new());
+    // A reset stream may drop what arrived before the reset unread (RFC
+    // 9000, section 3.2), and quinn does: small stream windows make the
+    // server send the file in steps the client reads as they come, before
+    // the reset.
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(512u32.into());
+    target.attack(transport, |conn| async move {
+        let _control = control(&conn).await;
+        let mut read = 0;
+        for &(offset, len) in crate::files::RANGES {
+            let what = format!("HTTP/3, {len} bytes from {offset}");
+            let secret = async {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                send.write_all(&headers_frame("GET", "/secret?n=300000"))
+                    .await
+                    .unwrap();
+                send.finish().unwrap();
+                recv.read_to_end(1 << 20).await.unwrap()
+            };
+            let got = secret.await;
+            assert!(got.len() > 300_000, "{what}: the secret response was cut");
+
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&headers_frame("GET", &format!("/file?o={offset}&n={len}")))
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            let mut got = Vec::new();
+            let reset = loop {
+                match tokio::time::timeout(
+                    Duration::from_secs(20),
+                    recv.read_chunk(64 * 1024, true),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{what}: the stream is still open"))
+                {
+                    Ok(Some(chunk)) => got.extend_from_slice(&chunk.bytes),
+                    Ok(None) => break false,
+                    Err(_) => break true,
+                }
+            };
+            assert!(reset, "{what}: a body cut short ended as if it were whole");
+            eprintln!("{what}: {} bytes before the reset", got.len());
+            read += got.len();
+            if got.is_empty() {
+                continue;
+            }
+            // HEADERS, then the DATA frame's type and length.
+            let (kind, a) = read_varint(&got).unwrap();
+            let (headers_len, b) = read_varint(&got[a..]).unwrap();
+            assert_eq!(kind, 0x01, "{what}: no HEADERS frame first");
+            let rest = &got[a + b + headers_len as usize..];
+            if rest.is_empty() {
+                continue;
+            }
+            let (kind, a) = read_varint(rest).unwrap();
+            let (data_len, b) = read_varint(&rest[a..]).unwrap();
+            assert_eq!(
+                (kind, data_len),
+                (0x00, len),
+                "{what}: not one DATA frame of the range"
+            );
+            crate::files::only_the_file(&rest[a + b..], offset, &what);
+        }
+        // Else the test checked nothing.
+        assert!(read > 0, "no range came before its reset");
+    });
+}
