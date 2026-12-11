@@ -2404,25 +2404,25 @@ impl Builder {
     /// turn. With this on, when a poll wakes (or spawns) tasks on its own
     /// worker, the last of them is polled at once, while what it needs is
     /// still in the core's caches, as with Tokio's LIFO slot. A request
-    /// handed from one task to another (a channel, a pool's connection, a
-    /// `JoinHandle`) and its answer then go through within one turn,
-    /// however long the run queue is.
+    /// handed from one task to another (a channel, a pool's connection) and
+    /// its answer then go through within one turn, however long the run
+    /// queue is.
     ///
     /// Use it for request/response-heavy services whose workers have long
     /// run queues. Measured in instructions per operation on io_uring
     /// (`bench/instr`, bench/results/lifo-slot): a round trip between two
-    /// tasks over channels while 64 other tasks are runnable, 68% fewer; the
-    /// same round trip with nothing else runnable, 13% fewer; a spawn and
-    /// its join, 17% fewer; a Redis `GET` through giong-redis, 4% fewer.
+    /// tasks over channels while 64 other tasks are runnable, 66% fewer;
+    /// the same round trip with nothing else runnable, 12% fewer; a
+    /// Redis `GET` through giong-redis, 4% fewer.
     ///
-    /// Leave it off for multiplexed connections, such as HTTP/2 with many
-    /// streams on one connection: the connection's task is then woken by
-    /// each stream in turn and polled once per stream, where it otherwise
-    /// gathers the work of all its streams in one poll (ten requests at
-    /// once on one HTTP/2 connection: 12% more instructions). A worker that
-    /// only ever has one task to run pays for the look after each poll:
-    /// `yield_now` in a loop, 21% more; a TCP echo, 3% more; HTTP/1.1, 2%
-    /// more.
+    /// It changes the order tasks run in, and a task can be polled more
+    /// often: leave it off for multiplexed connections, such as HTTP/2 with
+    /// many streams on one connection, whose task is woken by each stream
+    /// in turn (ten requests at once on one connection: 1.5% more
+    /// instructions on io_uring, 9% on epoll). A worker that only
+    /// ever has one task to run pays for the look after each poll:
+    /// `yield_now` in a loop, 21% more; a TCP echo, 3% more;
+    /// HTTP/1.1, 2% more.
     ///
     /// How it works: after each poll the worker looks at the tasks that
     /// poll queued, and polls the last one at once, at most three times in
@@ -2430,11 +2430,14 @@ impl Builder {
     /// run queue, so two tasks that keep waking each other cannot keep the
     /// worker from its other tasks, its timers or its I/O. A task that
     /// wakes itself ([`yield_now`](crate::yield_now)) goes to the back of
-    /// the queue, as without this. Wake-ups from other threads, from I/O
-    /// and from timers arrive between batches of tasks and are not affected.
-    /// Each poll from the slot is a poll like any other: it gets its own
-    /// budget of immediate operations, and the
-    /// [hang guard](Self::hang_guard) and profiles see it. With
+    /// the queue, as without this, and so does what a task wakes in its
+    /// last poll: most often a task joining it, which may be waiting for
+    /// more (a loop over `JoinHandle`s), and finds them done in one poll at
+    /// the back of the queue rather than being polled once per task.
+    /// Wake-ups from other threads, from I/O and from timers arrive between
+    /// batches of tasks and are not affected. Each poll from the slot is a
+    /// poll like any other: it gets its own budget of immediate operations,
+    /// and the [hang guard](Self::hang_guard) and profiles see it. With
     /// [`short_polls_first`](Self::short_polls_first), which orders each
     /// turn by the tasks' recent poll time, and while a recording is made
     /// or replayed, the slot is not used. Off, it costs nothing.

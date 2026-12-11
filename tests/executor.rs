@@ -985,11 +985,22 @@ fn wait_for(
     })
 }
 
+/// What the producer of [`hand_over_order`] does after it woke the consumer.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    /// Waits for the consumer's answer, then logs `p2`.
+    Answer,
+    /// Yields, then logs `p2`.
+    Yield,
+    /// Returns.
+    Finish,
+}
+
 /// A consumer `c` waits; a producer `p` waits for the main future, then
-/// wakes `c`, logs `p` and (with `then_yield`) yields and logs `p2`. The
-/// main future spawns three fillers, each logging `f` once, and then starts
-/// `p`: the run queue holds the fillers, then `p`.
-fn hand_over_order(builder: giong::Builder, then_yield: bool, profile: bool) -> Vec<&'static str> {
+/// wakes `c`, logs `p` and does what `then` says; `c` logs `c` and answers.
+/// The main future spawns three fillers, each logging `f` once, and then
+/// starts `p`: the run queue holds the fillers, then `p`.
+fn hand_over_order(builder: giong::Builder, then: Then, profile: bool) -> Vec<&'static str> {
     builder
         .block_on(async move {
             if profile {
@@ -998,14 +1009,21 @@ fn hand_over_order(builder: giong::Builder, then_yield: bool, profile: bool) -> 
             let log = Rc::new(RefCell::new(Vec::new()));
             let ready = Rc::new(Cell::new(false));
             let waker = Rc::new(RefCell::new(None::<std::task::Waker>));
+            let answer = Rc::new(Cell::new(false));
+            let answer_waker = Rc::new(RefCell::new(None::<std::task::Waker>));
             let start = Rc::new(Cell::new(false));
             let start_waker = Rc::new(RefCell::new(None::<std::task::Waker>));
             let mut handles = Vec::new();
             {
                 let (log, ready, waker) = (log.clone(), ready.clone(), waker.clone());
+                let (answer, answer_waker) = (answer.clone(), answer_waker.clone());
                 handles.push(giong::spawn(async move {
                     wait_for(ready, waker).await;
                     log.borrow_mut().push("c");
+                    answer.set(true);
+                    if let Some(w) = answer_waker.borrow_mut().take() {
+                        w.wake();
+                    }
                 }));
             }
             {
@@ -1016,10 +1034,12 @@ fn hand_over_order(builder: giong::Builder, then_yield: bool, profile: bool) -> 
                     ready.set(true);
                     waker.borrow_mut().take().expect("c waits").wake();
                     log.borrow_mut().push("p");
-                    if then_yield {
-                        giong::yield_now().await;
-                        log.borrow_mut().push("p2");
+                    match then {
+                        Then::Answer => wait_for(answer, answer_waker).await,
+                        Then::Yield => giong::yield_now().await,
+                        Then::Finish => return,
                     }
+                    log.borrow_mut().push("p2");
                 }));
             }
             // `c` and `p` wait from here on.
@@ -1047,23 +1067,64 @@ fn hand_over_order(builder: giong::Builder, then_yield: bool, profile: bool) -> 
 
 /// With the slot, the task a poll wakes (or spawns) is polled right after
 /// that poll, ahead of the tasks queued before it; without, it waits for
-/// its turn behind them.
+/// its turn behind them. Here a request and its answer: `c`'s answer
+/// finishes `c`, so `p` waits for its turn behind the fillers.
 #[test]
 fn lifo_slot_polls_a_woken_task_right_after_the_task_that_woke_it() {
-    let fifo = hand_over_order(giong::Builder::new().lifo_slot(false), false, false);
-    assert_eq!(fifo, ["f", "f", "f", "p", "c"]);
-    let lifo = hand_over_order(giong::Builder::new().lifo_slot(true), false, false);
-    assert_eq!(lifo, ["p", "c", "f", "f", "f"]);
+    let fifo = hand_over_order(giong::Builder::new().lifo_slot(false), Then::Answer, false);
+    assert_eq!(fifo, ["f", "f", "f", "p", "c", "p2"]);
+    let lifo = hand_over_order(giong::Builder::new().lifo_slot(true), Then::Answer, false);
+    assert_eq!(lifo, ["p", "c", "f", "f", "f", "p2"]);
 }
 
 /// A task that wakes another and then itself (`yield_now`) does not take
 /// the slot: the task it woke does, and it goes to the back of the queue.
 #[test]
 fn lifo_slot_leaves_a_task_that_wakes_itself_at_the_back_of_the_queue() {
-    let fifo = hand_over_order(giong::Builder::new().lifo_slot(false), true, false);
+    let fifo = hand_over_order(giong::Builder::new().lifo_slot(false), Then::Yield, false);
     assert_eq!(fifo, ["f", "f", "f", "p", "c", "p2"]);
-    let lifo = hand_over_order(giong::Builder::new().lifo_slot(true), true, false);
+    let lifo = hand_over_order(giong::Builder::new().lifo_slot(true), Then::Yield, false);
     assert_eq!(lifo, ["p", "c", "f", "f", "f", "p2"]);
+}
+
+/// A task that wakes another in its last poll hands the slot to no one:
+/// the task it woke waits for its turn.
+#[test]
+fn lifo_slot_is_not_handed_over_by_a_task_that_finished() {
+    let lifo = hand_over_order(giong::Builder::new().lifo_slot(true), Then::Finish, false);
+    assert_eq!(lifo, ["p", "f", "f", "f", "c"]);
+}
+
+/// A task that spawns eight others and then awaits each in turn is polled
+/// as often with the slot as without (twice): each of them wakes it as it
+/// finishes, which hands it no slot, so it finds them all done at once.
+#[test]
+fn lifo_slot_a_task_joining_many_is_not_polled_once_per_task() {
+    fn joiner_polls(builder: giong::Builder) -> u32 {
+        builder
+            .block_on(async {
+                let polls = Rc::new(Cell::new(0u32));
+                let p = polls.clone();
+                let mut join = Box::pin(async {
+                    let handles: Vec<_> =
+                        (0..8u64).map(|i| giong::spawn(async move { i })).collect();
+                    let mut sum = 0;
+                    for h in handles {
+                        sum += h.await.unwrap();
+                    }
+                    sum
+                });
+                let joiner = giong::spawn(std::future::poll_fn(move |cx| {
+                    p.set(p.get() + 1);
+                    join.as_mut().poll(cx)
+                }));
+                assert_eq!(joiner.await.unwrap(), 28);
+                polls.get()
+            })
+            .unwrap()
+    }
+    assert_eq!(joiner_polls(giong::Builder::new().lifo_slot(false)), 2);
+    assert_eq!(joiner_polls(giong::Builder::new().lifo_slot(true)), 2);
 }
 
 /// Tasks that only yield keep their order with the slot: the last one
@@ -1320,16 +1381,16 @@ fn lifo_slot_is_ignored_with_short_polls_first() {
         giong::Builder::new()
             .lifo_slot(true)
             .short_polls_first(true),
-        false,
+        Then::Answer,
         false,
     );
-    assert_eq!(order, ["f", "f", "f", "p", "c"]);
+    assert_eq!(order, ["f", "f", "f", "p", "c", "p2"]);
 }
 
 /// With profiling on (the timed copy of the batch) the slot works as
 /// without it.
 #[test]
 fn lifo_slot_works_while_profiling() {
-    let order = hand_over_order(giong::Builder::new().lifo_slot(true), true, true);
+    let order = hand_over_order(giong::Builder::new().lifo_slot(true), Then::Yield, true);
     assert_eq!(order, ["p", "c", "f", "f", "f", "p2"]);
 }

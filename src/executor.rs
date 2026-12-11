@@ -1348,8 +1348,19 @@ impl Worker {
     /// With [`Builder::lifo_slot`](crate::Builder::lifo_slot), after the
     /// poll of `id`, during which the run queue held `queued` entries: the
     /// task to poll at once, taken from the back of the run queue, if that
-    /// poll woke or spawned one other than `id` itself, and fewer than
-    /// [`LIFO_POLLS`] polls in a row came from the slot.
+    /// poll woke or spawned one other than `id` itself, `id` did not finish
+    /// in it, and fewer than [`LIFO_POLLS`] polls in a row came from the
+    /// slot.
+    ///
+    /// A task that finished hands the slot to no one, unlike Tokio's: the
+    /// task it woke is most often one that joins it, and may be waiting for
+    /// several more (a loop over `JoinHandle`s, an HTTP/2 connection whose
+    /// streams answer). Polled at once, such a task would be polled once
+    /// per task that finishes, where at the back of the queue it finds them
+    /// all done in one poll (`bench/instr` on io_uring: ten HTTP/2 requests
+    /// at once on one connection, 12% more instructions than without the
+    /// slot with the hand-over, 1.7% without it; a spawn and its join gain
+    /// 5% instead of 17%).
     ///
     /// The tasks a poll queued are the last entries of the run queue, in the
     /// order they were queued: the last of them is polled now, those before
@@ -1369,6 +1380,12 @@ impl Worker {
         let mut queue = self.queue.borrow_mut();
         let len = queue.len();
         if len <= queued {
+            return None;
+        }
+        if id != MAIN_TASK && self.tasks.borrow().get(id).is_none() {
+            // Its last poll: what it woke, most often a task joining it and
+            // maybe others, waits at the back, where it finds more of them
+            // done when its turn comes.
             return None;
         }
         let next = if queue[len - 1] != id {
