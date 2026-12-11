@@ -549,15 +549,31 @@ impl<P: Poller> Readiness<P> {
         self.register_new(fd)
     }
 
-    /// [`register`](Self::register) for a socket made non-blocking where it
-    /// was made, which is about to connect (see `Io::Connect`).
-    #[cfg(target_os = "linux")]
+    /// [`register`](Self::register) for the descriptor of `io`. The
+    /// operation is looked at only when `fd` is not registered yet, so the
+    /// path every operation takes stays as it was.
     #[inline(always)]
-    fn register_connecting(&mut self, fd: RawFd) -> Result<(), i32> {
+    fn register_for(&mut self, fd: RawFd, io: &Io) -> Result<(), i32> {
         if let Some(Some(Slot::Pollable(_))) = self.fds.get(fd as usize) {
             return Ok(());
         }
-        self.register_unconnected(fd)
+        self.register_new_for(fd, io)
+    }
+
+    /// [`register_for`](Self::register_for) for a descriptor not registered
+    /// yet: a connect says whether its socket was made non-blocking.
+    #[cold]
+    #[inline(never)]
+    fn register_new_for(&mut self, fd: RawFd, io: &Io) -> Result<(), i32> {
+        #[cfg(target_os = "linux")]
+        if let Io::Connect {
+            nonblocking: true, ..
+        } = *io
+        {
+            return self.register_unconnected(fd);
+        }
+        let _ = io;
+        self.register_new(fd)
     }
 
     /// [`register`](Self::register) for a descriptor not registered yet.
@@ -581,8 +597,7 @@ impl<P: Poller> Readiness<P> {
     /// was made, which has not begun to connect (see `Io::Connect`): no
     /// mode to set, and nothing can have been received on it.
     #[cfg(target_os = "linux")]
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn register_unconnected(&mut self, fd: RawFd) -> Result<(), i32> {
         let Ok(i) = usize::try_from(fd) else {
             return Err(-libc::EBADF);
@@ -808,14 +823,7 @@ impl<P: Poller> Readiness<P> {
             | Io::Write { fd, .. } => fd,
             _ => unreachable!("file operations go to the blocking threads"),
         };
-        let registered = match *io {
-            #[cfg(target_os = "linux")]
-            Io::Connect {
-                nonblocking: true, ..
-            } => self.register_connecting(fd),
-            _ => self.register(fd),
-        };
-        if let Err(e) = registered {
+        if let Err(e) = self.register_for(fd, io) {
             return Attempt::Done(e);
         }
         #[cfg(giong_inject_enobufs)]
