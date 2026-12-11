@@ -34,6 +34,7 @@ pub mod test;
 pub mod top;
 pub mod upgrade;
 pub mod version;
+pub mod warm;
 
 /// A command of `giong`.
 pub struct Command {

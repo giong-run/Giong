@@ -359,6 +359,26 @@ fn wait_failed(dir: &TempDir, port: u16, stage: &str) {
     }
 }
 
+/// Waits until the state is `serving`, and says what the status was and
+/// what the runner and the service printed when it never is (#869).
+fn wait_serving(dir: &TempDir, port: u16) {
+    let start = Instant::now();
+    loop {
+        let v = status(dir, port);
+        if v["data"]["state"] == "serving" {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(240),
+            "timed out waiting for the service to serve; the last status: {v:#}\n\
+             the runner's log:\n{}\nthe service's log:\n{}",
+            std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default(),
+            std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// K's rule for development: a change that breaks the service shows the
 /// error, it does not leave an old build answering. Each way a change can
 /// fail (it does not compile, it stops at start-up, it stops later, its port
@@ -887,18 +907,53 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
         ),
     );
     let port = free_port();
+    // With its address known, the start counts only once the service
+    // accepts there, which one that panics never does, however slowly the
+    // machine starts it (#861).
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
     assert_eq!(out.code(), 1, "{}", out.dump());
     dir.write(".env", "E2E_NEEDED=1\n");
-    wait_for("the service to serve", Duration::from_secs(240), || {
-        status(&dir, port)["data"]["state"] == "serving"
-    });
+    wait_serving(&dir, port);
     assert!(answers(port));
     let v = status(&dir, port);
     assert_eq!(v["data"]["state"], "serving", "{v:#}");
     assert_eq!(v["data"]["restarts"], 1, "{v:#}");
+}
+
+/// A program with no address whose main thread panics, and whose panic
+/// hook then takes its time (a backtrace on a slow Windows machine): it
+/// is still up after the moment that counts as started for a program
+/// without an address, but it has not started. `--background` waits for
+/// it to exit and returns the panic (#861).
+#[test]
+fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
+    if !has_command("dev")
+        || !toolchain("a_main_panic_without_an_address_is_no_start_however_long_it_takes")
+    {
+        return;
+    }
+    let dir = project("devctl-slow-panic");
+    let _stop = StopOnDrop(&dir);
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let hook = std::panic::take_hook();\n    \
+         std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
+         std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
+         std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
+    );
+    let port = free_port();
+    let out = dev(&dir, &["--background"], port)
+        .env_remove("E2E_NEEDED")
+        .run();
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    assert!(
+        out.stdout.contains("E2E_NEEDED is not set"),
+        "{}",
+        out.dump()
+    );
 }
 
 /// A runner killed with SIGKILL (or a reboot) leaves `.giong/dev.json`

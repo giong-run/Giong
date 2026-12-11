@@ -50,7 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use giong_json::{json, Value};
 
-use super::{devctl, Command};
+use super::{devctl, warm, Command};
 use crate::args::{Args, Flag, Kind};
 use crate::build;
 use crate::code::Code;
@@ -66,7 +66,7 @@ pub const COMMAND: Command = Command {
     summary: "build and run the service, and restart it on every save without refusing a request",
     usage: "giong dev [--background] [--bin NAME] [--release] [--listen ADDR[,ADDR]] [--lan] \
             [--workers N] [--prod-like] [--once] [--grace S] [--ready-timeout S] \
-            [--ui] [--ui-port N] [-- service arguments]\n\
+            [--ui] [--ui-port N] [--warm] [-- service arguments]\n\
             giong dev status [--all]\n\
             giong dev wait [--timeout S]\n\
             giong dev logs [--lines N] [--follow]\n\
@@ -91,7 +91,10 @@ pub const COMMAND: Command = Command {
             The listening addresses come from --listen or LISTEN (environment, then .env, then \
             .env.example); \
             0.0.0.0 or [::] is served on loopback (127.0.0.1, ::1) unless --lan is given. \
-            --ui also serves the dashboard (giong dashboard) on 127.0.0.1:7700 or a port after it.",
+            --ui also serves the dashboard (giong dashboard) on 127.0.0.1:7700 or a port after it. \
+            --warm builds what giong check and giong test need in the background, at low \
+            priority, once a build serves and nothing changed for a second; a save stops it at \
+            once.",
     flags: &[
         Flag {
             name: "bin",
@@ -175,6 +178,13 @@ pub const COMMAND: Command = Command {
             name: "ui-port",
             kind: Kind::Value,
             help: "the dashboard's port, or the first of ten to try (default 7700; implies --ui)",
+        },
+        Flag {
+            name: "warm",
+            kind: Kind::Switch,
+            help: "once a build serves and nothing changed for a second, run what giong check and \
+                   giong test build first, in the background at low priority, so they find it \
+                   done; a save stops it at once (not with --once)",
         },
     ],
     max_words: 1,
@@ -269,6 +279,10 @@ struct Service {
     /// When it started ([`started`]): with the pid, names this process in
     /// `dev.json` even after the pid is reused.
     started: Option<String>,
+    /// Its main thread panicked (its output said so): the process is on its
+    /// way out, so it has not started, however long it stays up while the
+    /// panic hook prints a backtrace.
+    main_panicked: Arc<AtomicBool>,
     /// The file it was started from (on Windows a copy of cargo's).
     #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux reads /proc/<pid>/exe
     program: PathBuf,
@@ -362,6 +376,9 @@ struct Dev {
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
+    /// `--warm`: the builds of giong check and giong test, run ahead
+    /// (src/cmd/warm.rs). Not with `--once`, which watches nothing.
+    warm: Option<warm::Warm>,
 }
 
 /// How large `.giong/dev.log` grows before its older part moves to
@@ -608,10 +625,13 @@ impl Dev {
             background: std::env::var_os(devctl::BACKGROUND_VAR).is_some_and(|v| v == "1"),
             store_pass: None,
             filled_for: None,
+            warm: (args.has("warm") && !args.has("once")).then(|| warm::Warm::new(&project.root)),
             project,
         };
-        // A stop asked of a runner that had already gone.
+        // A stop asked of a runner that had already gone, and a warm build
+        // asked to make way.
         let _ = fs::remove_file(state_dir.join("stop"));
+        let _ = fs::remove_file(state_dir.join(warm::YIELD_FILE));
         for note in notes {
             dev.say("note", note, json!({}));
         }
@@ -726,6 +746,7 @@ impl Dev {
             // look goes to dev.json, so the waiter knows that every save
             // made before it asked has had its build.
             let asked = self.wait_asked();
+            let self_warms = self.warm.is_some();
             // From the moment a change is seen, the build that serves is
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
@@ -734,9 +755,13 @@ impl Dev {
                 watcher.look_now(&mut || self.change_seen())
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
-                // waits for a look at the files rather than for this wait.
+                // waits for a look at the files rather than for this wait,
+                // or `giong check` or `giong test` asks the warm build to
+                // make way.
                 let request = state::dir(&self.project.root).join(WAIT_FILE);
-                let mut asked = || state::exists(&request);
+                let make_way = state::dir(&self.project.root).join(warm::YIELD_FILE);
+                let mut asked =
+                    || state::exists(&request) || (self_warms && state::exists(&make_way));
                 let mut seen = || self.change_seen();
                 watcher.next_until(POLL, &mut seen, &mut asked)
             };
@@ -748,6 +773,8 @@ impl Dev {
             }
             self.reap();
             self.check_current();
+            self.make_way_if_asked();
+            self.tick_warm();
             self.write_state_on_errors();
             if let Some(changes) = changes {
                 self.changed(changes, before);
@@ -902,8 +929,38 @@ impl Dev {
     /// A change was seen: until a build of it serves, `giong dev status`
     /// says `building` (the files may still be settling, then cargo runs).
     fn change_seen(&mut self) {
-        if self.build.state != "building" {
+        // The warm build stops at once: it must not hold cargo's lock when
+        // the build of this change wants it.
+        let stopped = self.warm.as_mut().is_some_and(warm::Warm::interrupt);
+        if self.build.state != "building" || stopped {
             self.build.state = "building";
+            self.write_state();
+        }
+    }
+
+    /// `giong check` or `giong test` is about to start cargo: the warm
+    /// build stops now and starts again once the runner has been idle.
+    fn make_way_if_asked(&mut self) {
+        let Some(w) = self.warm.as_mut() else { return };
+        let request = state::dir(&self.project.root).join(warm::YIELD_FILE);
+        if !state::exists(&request) {
+            return;
+        }
+        let _ = fs::remove_file(&request);
+        if w.interrupt() {
+            self.write_state();
+        }
+    }
+
+    /// `--warm`: reaps the warm build that ended and starts the next one
+    /// once the runner is idle. Waits while the build store's pass holds
+    /// cargo's lock on the build directory.
+    fn tick_warm(&mut self) {
+        let busy = self
+            .store_pass
+            .as_ref()
+            .is_some_and(|(handle, _)| !handle.is_finished());
+        if self.warm.as_mut().is_some_and(|w| w.tick(busy)) {
             self.write_state();
         }
     }
@@ -946,7 +1003,12 @@ impl Dev {
     /// The `ready` event: the build of the files as they are now serves,
     /// a new one (`kept` false) or the one that served, kept because the
     /// new build came out the same.
-    fn say_ready(&self, changed_at: Instant, pid: u32, kept: bool) {
+    fn say_ready(&mut self, changed_at: Instant, pid: u32, kept: bool) {
+        // `--warm`: this state is warmed once the runner has been idle.
+        if let Some(w) = self.warm.as_mut() {
+            w.settled();
+            self.write_state();
+        }
         let took = changed_at.elapsed();
         let addrs: Vec<String> = self.listen.iter().map(|a| a.to_string()).collect();
         self.say(
@@ -1028,6 +1090,10 @@ impl Dev {
             ..BuildState::default()
         };
         self.warnings.clear();
+        // Nothing warms while the runner builds.
+        if let Some(w) = self.warm.as_mut() {
+            w.building();
+        }
         self.write_state();
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
@@ -1402,6 +1468,7 @@ impl Dev {
             started: None,
             program: program.clone(),
             fingerprint: None,
+            main_panicked: Arc::new(AtomicBool::new(false)),
         };
         service.started = started(u64::from(service.pid));
         self.tee(&mut service);
@@ -1437,8 +1504,17 @@ impl Dev {
                 return Err(self.exited_finding(&service, Some(status)));
             }
             let now = Instant::now();
-            if settle_until.is_some_and(|t| now >= t) {
+            // A main thread that panicked ends the process: wait for that
+            // (the backtrace can take a while on Windows) instead of calling
+            // a program that is still printing it started.
+            let panicked = service.main_panicked.load(Ordering::Relaxed);
+            if settle_until.is_some_and(|t| now >= t) && !panicked {
                 break;
+            }
+            if panicked && now > deadline {
+                let _ = service.child.kill();
+                let status = service.child.wait().ok();
+                return Err(self.exited_finding(&service, status));
             }
             if settle_until.is_none() {
                 if accepts(&probes) {
@@ -1545,7 +1621,9 @@ impl Dev {
                 }
                 return Err(self.exited_finding(service, Some(status)));
             }
-            if settle_until.is_some_and(|t| Instant::now() >= t) {
+            if settle_until.is_some_and(|t| Instant::now() >= t)
+                && !service.main_panicked.load(Ordering::Relaxed)
+            {
                 return Ok(binds);
             }
             if Instant::now() > deadline {
@@ -1632,6 +1710,7 @@ impl Dev {
             let root = self.project.root.clone();
             let pid = service.pid;
             let echo = !self.json;
+            let main_panicked = Arc::clone(&service.main_panicked);
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
@@ -1656,6 +1735,11 @@ impl Dev {
                         };
                     }
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    // `thread 'main' panicked at`, or `thread 'main' (id)
+                    // panicked at` from newer Rust.
+                    if text.starts_with("thread 'main' ") && text.contains(" panicked at ") {
+                        main_panicked.store(true, Ordering::Relaxed);
+                    }
                     match scan.feed(&text, &root) {
                         Some(PanicLine::Panic(message, place)) => {
                             if let Ok(mut r) = recent.lock() {
@@ -1898,6 +1982,8 @@ impl Dev {
             "synced_at": self.synced_at,
             "recent_errors": self.recent_errors_json(),
             "warnings": {"count": self.build.warnings, "first": self.warnings},
+            // `--warm` (null without): state, step, took_ms.
+            "warm": self.warm.as_ref().map(warm::Warm::to_json),
         });
         let _ = state::replace(&dir.join("dev.json"), format!("{doc:#}\n").as_bytes());
     }
@@ -2037,6 +2123,9 @@ impl Dev {
 
     /// Stops everything it started and removes its state file.
     fn shutdown(&mut self) {
+        if let Some(w) = self.warm.as_mut() {
+            w.stop();
+        }
         self.stop_store_pass();
         if let Some(s) = self.current.take() {
             self.stop_now(s);
