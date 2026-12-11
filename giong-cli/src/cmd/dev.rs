@@ -269,6 +269,10 @@ struct Service {
     /// When it started ([`started`]): with the pid, names this process in
     /// `dev.json` even after the pid is reused.
     started: Option<String>,
+    /// Its main thread panicked (its output said so): the process is on its
+    /// way out, so it has not started, however long it stays up while the
+    /// panic hook prints a backtrace.
+    main_panicked: Arc<AtomicBool>,
     /// The file it was started from (on Windows a copy of cargo's).
     #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux reads /proc/<pid>/exe
     program: PathBuf,
@@ -1402,6 +1406,7 @@ impl Dev {
             started: None,
             program: program.clone(),
             fingerprint: None,
+            main_panicked: Arc::new(AtomicBool::new(false)),
         };
         service.started = started(u64::from(service.pid));
         self.tee(&mut service);
@@ -1437,8 +1442,17 @@ impl Dev {
                 return Err(self.exited_finding(&service, Some(status)));
             }
             let now = Instant::now();
-            if settle_until.is_some_and(|t| now >= t) {
+            // A main thread that panicked ends the process: wait for that
+            // (the backtrace can take a while on Windows) instead of calling
+            // a program that is still printing it started.
+            let panicked = service.main_panicked.load(Ordering::Relaxed);
+            if settle_until.is_some_and(|t| now >= t) && !panicked {
                 break;
+            }
+            if panicked && now > deadline {
+                let _ = service.child.kill();
+                let status = service.child.wait().ok();
+                return Err(self.exited_finding(&service, status));
             }
             if settle_until.is_none() {
                 if accepts(&probes) {
@@ -1545,7 +1559,9 @@ impl Dev {
                 }
                 return Err(self.exited_finding(service, Some(status)));
             }
-            if settle_until.is_some_and(|t| Instant::now() >= t) {
+            if settle_until.is_some_and(|t| Instant::now() >= t)
+                && !service.main_panicked.load(Ordering::Relaxed)
+            {
                 return Ok(binds);
             }
             if Instant::now() > deadline {
@@ -1632,6 +1648,7 @@ impl Dev {
             let root = self.project.root.clone();
             let pid = service.pid;
             let echo = !self.json;
+            let main_panicked = Arc::clone(&service.main_panicked);
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
@@ -1656,6 +1673,11 @@ impl Dev {
                         };
                     }
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    // `thread 'main' panicked at`, or `thread 'main' (id)
+                    // panicked at` from newer Rust.
+                    if text.starts_with("thread 'main' ") && text.contains(" panicked at ") {
+                        main_panicked.store(true, Ordering::Relaxed);
+                    }
                     match scan.feed(&text, &root) {
                         Some(PanicLine::Panic(message, place)) => {
                             if let Ok(mut r) = recent.lock() {
