@@ -116,7 +116,11 @@ fn a_duplicate_start_fails_alone_and_leaves_its_batch_written() {
     use giong_durable::Code;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
-    giong::block_on(async {
+    // The three starts must reach the journal before its flush: they do in
+    // the order they were spawned, which the LIFO slot changes (with
+    // `GIONG_LIFO_SLOT=1` the last start and the flush it spawns run first).
+    let rt = giong::Builder::new().lifo_slot(false);
+    rt.block_on(async {
         let d = Durable::new(SqliteJournal::open(&path).unwrap());
         d.start(1, &1u64).await.unwrap();
         // Three starts in one batch, the middle one a duplicate.
@@ -139,7 +143,8 @@ fn a_duplicate_start_fails_alone_and_leaves_its_batch_written() {
             1,
             "the first start's input stays"
         );
-    });
+    })
+    .unwrap();
 }
 
 #[test]

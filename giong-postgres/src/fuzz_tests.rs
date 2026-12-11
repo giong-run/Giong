@@ -298,6 +298,17 @@ fn session_seed() -> (u8, Vec<Vec<u8>>) {
     (flags, answers)
 }
 
+/// Runs `session` on a runtime without `Builder::lifo_slot`: the seeds answer
+/// the statements in the order the session spawns them, which is the order
+/// they start in only without the slot (`GIONG_LIFO_SLOT=1` would start the
+/// last one first).
+fn in_spawn_order<T>(session: impl std::future::Future<Output = T>) -> T {
+    giong::Builder::new()
+        .lifo_slot(false)
+        .block_on(session)
+        .unwrap()
+}
+
 #[test]
 fn the_session_seed_is_a_conversation_that_works() {
     // Otherwise the mutations below would start from a session that fails
@@ -307,7 +318,7 @@ fn the_session_seed_is_a_conversation_that_works() {
     // ThreadSanitizer on a busy machine.
     let (flags, answers) = session_seed();
     let patience = std::time::Duration::from_secs(4);
-    let outcomes = giong::block_on(session_with(flags, answers.clone(), patience));
+    let outcomes = in_spawn_order(session_with(flags, answers.clone(), patience));
     assert_eq!(outcomes.len(), 6, "{outcomes:?}");
     for (i, outcome) in outcomes.iter().enumerate() {
         match i {
@@ -354,7 +365,7 @@ fn copy_seed() -> (u8, Vec<Vec<u8>>) {
 fn the_copy_seed_is_a_conversation_that_works() {
     let (flags, answers) = copy_seed();
     let patience = std::time::Duration::from_secs(4);
-    let outcomes = giong::block_on(session_with(flags, answers.clone(), patience));
+    let outcomes = in_spawn_order(session_with(flags, answers.clone(), patience));
     assert_eq!(outcomes.len(), 4, "{outcomes:?}");
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     // Dropped: the server answers the `CopyFail` with an error.
@@ -364,7 +375,7 @@ fn the_copy_seed_is_a_conversation_that_works() {
         ready(b'I'),
     ]
     .concat();
-    let outcomes = giong::block_on(session_with(flags | flags::COPY_DROPPED, dropped, patience));
+    let outcomes = in_spawn_order(session_with(flags | flags::COPY_DROPPED, dropped, patience));
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
 }
 
@@ -422,10 +433,10 @@ fn stream_seed() -> (u8, Vec<Vec<u8>>) {
 fn the_stream_seed_is_a_conversation_that_works() {
     let (flags, answers) = stream_seed();
     let patience = std::time::Duration::from_secs(4);
-    let outcomes = giong::block_on(session_with(flags, answers.clone(), patience));
+    let outcomes = in_spawn_order(session_with(flags, answers.clone(), patience));
     assert_eq!(outcomes.len(), 4, "{outcomes:?}");
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-    let outcomes = giong::block_on(session_with(flags | flags::COPY_DROPPED, answers, patience));
+    let outcomes = in_spawn_order(session_with(flags | flags::COPY_DROPPED, answers, patience));
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
 }
 
