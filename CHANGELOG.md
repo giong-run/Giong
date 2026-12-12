@@ -8,6 +8,24 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+One worker on io_uring keeps up with a busy core, and an idle one shows as idle. On Linux
+6.13 and newer the kernel hands a waiting thread at most 20 to 40 deferred completions per
+`io_uring_enter`; a worker now enters again while the kernel holds more back, so one worker
+serving `/json` over 64 connections answers 16% more requests a second than 1.6.19 (ahead
+in 14 of 18 alternating rounds) and is level with Monoio there (0.998 per round) instead of
+17% behind. Still behind Monoio on one core: 16 KB answers and 1 KB uploads over 16
+connections, by 4% to 6%. **Default change on Linux 6.15 and newer:** an idle worker on
+io_uring is counted as idle, no longer as waiting for I/O (4 idle workers for 4 seconds:
+1,599 idle ticks and 0 of `iowait`, the reverse before); `GIONG_IOWAIT=on` keeps the
+kernel's default. **Behaviour change for `Builder::lifo_slot`** (opt-in since 1.6.19, off by
+default): the slot takes a woken task only when it is the only one the running poll woke,
+and tasks woken together run in order, so ten HTTP/2 requests at once cost 0.5% more
+instructions with it instead of up to 8.7%, and batches keep their size; `yield_now` in a
+loop still takes 21% more with it on. ML-DSA's AVX2 transform holds no division instruction
+on Rust 1.80 to 1.85 either (the operands were public), and CI now runs the constant-time
+checks on three compilers. `giong dev status` lists a panic once, whichever of its two
+lines the dev server reads first.
+
 ## [1.6.19] - 2026-12-12
 
 A new TCP connection on epoll makes fewer system calls, and a request handed between tasks
