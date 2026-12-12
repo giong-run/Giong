@@ -267,6 +267,14 @@ is loaded.
    misuse fails at compile time, or at run time with a coded error; every behaviour code
    relies on is documented; a release only adds, and never changes what existing code
    means. Prefer a new item to a new meaning for an old one.
+10. **The task model is part of the API.** What `spawn`, `Scope` and `TaskGroup` promise is
+    written as nine choices in [docs/guides/from-tokio.md](docs/guides/from-tokio.md#how-a-task-starts-ends-and-is-cancelled):
+    a call runs nothing, a ready `.await` does not yield, a detached task lives until its
+    worker ends, the runtime keeps it alive, what is left at shutdown is dropped, a panic
+    stays in its task, cancelling is a drop that travels from a future to what it awaits,
+    and a `Scope` ends with its children and passes their errors and panics up. A change to
+    any of the nine changes what existing code means: it needs the owner's decision and a
+    new item, not a new behaviour for an old one.
 
 ## Changes, commits and pull requests
 
