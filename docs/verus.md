@@ -108,8 +108,10 @@ non-blocking exchange of I/O and a batch of the newly runnable tasks between the
 puts back on the run queue any entry left in it, so no entry is lost or passed over
 before the turn ends. With `Builder::lifo_slot`, a turn runs `run_lifo`, a copy of
 `run_batch` (the same `poll_entry!`, so the same `start_poll` before each poll): after a
-poll, it may take the last entry that poll added to the run queue, from the back, and poll
-it at once, at most three times per entry popped from the front. Entries are only ever
+poll that added exactly one entry to the run queue besides the polled task's own, it may
+take that entry, from the back, and poll it at once, at most three times per entry popped
+from the front (and not while a fan-out, a poll that added more, still has entries ahead
+in the queue: then it only waits, which takes nothing out of order). Entries are only ever
 taken from behind the ones that were waiting, each one taken is polled right away, and the
 front still moves by one entry per step of the budget, so a task in the queue still gets
 nearer the front with each pop; an entry past the three stays where it was, at the back.

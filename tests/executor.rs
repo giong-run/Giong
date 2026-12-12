@@ -499,8 +499,11 @@ fn tick() -> u64 {
 }
 
 /// `spawn_at_turn_end`'s task runs in the same turn, after the batch's
-/// other tasks; a plain spawn's runs in the next turn (without
-/// `Builder::lifo_slot`, which would poll it right after its spawner).
+/// other tasks; a plain spawn's runs in the next turn. Without
+/// `Builder::lifo_slot`: the plain spawn is the only task its spawner's
+/// poll queues, so the slot could poll it right after its spawner. (It
+/// does not here, as `a` and `b` were spawned together and `b` is still
+/// waiting, but that is the slot's rule, not what this test is about.)
 #[test]
 fn a_task_spawned_for_the_turn_end_runs_after_the_batch_in_the_same_turn() {
     let log: Rc<RefCell<Vec<(&str, u64)>>> = Rc::default();
@@ -532,13 +535,11 @@ fn a_task_spawned_for_the_turn_end_runs_after_the_batch_in_the_same_turn() {
 
 /// `yield_to_turn_end` resumes after the batch's other tasks, in the same
 /// turn; at the batch's end already, or outside a task, it returns at once.
-/// (In the order of spawn: without `Builder::lifo_slot`.)
 #[test]
 fn yield_to_turn_end_resumes_after_the_batch_in_the_same_turn() {
     let log: Rc<RefCell<Vec<(&str, u64)>>> = Rc::default();
     let l = log.clone();
-    let rt = giong::Builder::new().lifo_slot(false);
-    rt.block_on(async move {
+    giong::block_on(async move {
         let (l1, l2) = (l.clone(), l.clone());
         let a = giong::spawn(async move {
             l1.borrow_mut().push(("a1", tick()));
@@ -551,8 +552,7 @@ fn yield_to_turn_end_resumes_after_the_batch_in_the_same_turn() {
         let b = giong::spawn(async move { l2.borrow_mut().push(("b", tick())) });
         a.await.unwrap();
         b.await.unwrap();
-    })
-    .unwrap();
+    });
     let log = log.borrow();
     let names: Vec<&str> = log.iter().map(|e| e.0).collect();
     assert_eq!(names, ["a1", "b", "a2", "a3"], "{log:?}");
@@ -778,7 +778,7 @@ fn short_polls_first_polls_a_long_task_after_the_short_ones() {
             })
             .unwrap()
     }
-    let fifo = log(giong::Builder::new().lifo_slot(false));
+    let fifo = log(giong::Builder::new());
     assert!(fifo.chunks(4).all(|t| t == [0, 1, 2, 3]), "{fifo:?}");
     // A short task's poll that the thread spends preempted (a busy runner,
     // ThreadSanitizer on arm64) takes over 50 us and is ranked long, as it
@@ -998,8 +998,10 @@ enum Then {
 
 /// A consumer `c` waits; a producer `p` waits for the main future, then
 /// wakes `c`, logs `p` and does what `then` says; `c` logs `c` and answers.
-/// The main future spawns three fillers, each logging `f` once, and then
-/// starts `p`: the run queue holds the fillers, then `p`.
+/// Three fillers yield until the main future starts `p`, then log `f` once:
+/// the run queue holds the fillers when the main future wakes `p` (their
+/// own wake-ups do not count for the slot, and the fan-out that spawned
+/// them all is over by then).
 fn hand_over_order(builder: giong::Builder, then: Then, profile: bool) -> Vec<&'static str> {
     builder
         .block_on(async move {
@@ -1042,15 +1044,18 @@ fn hand_over_order(builder: giong::Builder, then: Then, profile: bool) -> Vec<&'
                     log.borrow_mut().push("p2");
                 }));
             }
-            // `c` and `p` wait from here on.
-            giong::yield_now().await;
-            giong::yield_now().await;
             for _ in 0..3 {
-                let log = log.clone();
+                let (log, start) = (log.clone(), start.clone());
                 handles.push(giong::spawn(async move {
+                    while !start.get() {
+                        giong::yield_now().await;
+                    }
                     log.borrow_mut().push("f");
                 }));
             }
+            // `c` and `p` wait from here on, and the fillers yield.
+            giong::yield_now().await;
+            giong::yield_now().await;
             start.set(true);
             start_waker.borrow_mut().take().expect("p waits").wake();
             for h in handles {
@@ -1127,10 +1132,10 @@ fn lifo_slot_a_task_joining_many_is_not_polled_once_per_task() {
     assert_eq!(joiner_polls(giong::Builder::new().lifo_slot(true)), 2);
 }
 
-/// Tasks that only yield keep their order with the slot: the last one
-/// spawned runs first (spawned by the main future's poll, it took the slot),
-/// and none is polled twice in a row, since a task that wakes itself goes to
-/// the back of the queue.
+/// Tasks spawned together (in one poll) start in the order they were
+/// spawned with the slot too, and tasks that only yield keep that order:
+/// none is polled twice in a row, since a task that wakes itself goes to the
+/// back of the queue.
 #[test]
 fn lifo_slot_does_not_poll_a_yielding_task_twice_in_a_row() {
     fn log(builder: giong::Builder) -> Vec<usize> {
@@ -1159,7 +1164,141 @@ fn lifo_slot_does_not_poll_a_yielding_task_twice_in_a_row() {
     let fifo = log(giong::Builder::new().lifo_slot(false));
     assert!(fifo.chunks(4).all(|t| t == [0, 1, 2, 3]), "{fifo:?}");
     let lifo = log(giong::Builder::new().lifo_slot(true));
-    assert!(lifo.chunks(4).all(|t| t == [3, 0, 1, 2]), "{lifo:?}");
+    assert!(lifo.chunks(4).all(|t| t == [0, 1, 2, 3]), "{lifo:?}");
+}
+
+/// Tasks woken or spawned together (a fan-out: here by one poll of the
+/// main future) that each hand work to one gatherer and wake it: the
+/// gatherer is polled once, after all of them, with the slot as without it,
+/// and finds their work in one batch. Each producer's wake is the only one
+/// its poll makes, but the gatherer waits until the last task of the
+/// fan-out has been polled (a group commit, an HTTP/2 connection's writer).
+#[test]
+fn lifo_slot_tasks_woken_together_feed_their_gatherer_in_one_batch() {
+    fn batches(builder: giong::Builder, spawned: bool) -> Vec<usize> {
+        builder
+            .block_on(async move {
+                let work = Rc::new(RefCell::new(Vec::new()));
+                let gatherer_waker = Rc::new(RefCell::new(None::<std::task::Waker>));
+                let batches = Rc::new(RefCell::new(Vec::new()));
+                let gatherer = {
+                    let (work, gatherer_waker, batches) =
+                        (work.clone(), gatherer_waker.clone(), batches.clone());
+                    giong::spawn(std::future::poll_fn(move |cx| {
+                        let got = work.borrow_mut().split_off(0).len();
+                        if got > 0 {
+                            batches.borrow_mut().push(got);
+                        }
+                        if batches.borrow().iter().sum::<usize>() == 4 {
+                            return std::task::Poll::Ready(());
+                        }
+                        *gatherer_waker.borrow_mut() = Some(cx.waker().clone());
+                        std::task::Poll::Pending
+                    }))
+                };
+                let go = Rc::new(Cell::new(false));
+                let go_wakers = Rc::new(RefCell::new(Vec::<std::task::Waker>::new()));
+                let producer = |n: usize| {
+                    let (work, gatherer_waker) = (work.clone(), gatherer_waker.clone());
+                    let (go, go_wakers) = (go.clone(), go_wakers.clone());
+                    async move {
+                        if !spawned {
+                            std::future::poll_fn(|cx| {
+                                if go.get() {
+                                    return std::task::Poll::Ready(());
+                                }
+                                go_wakers.borrow_mut().push(cx.waker().clone());
+                                std::task::Poll::Pending
+                            })
+                            .await;
+                        }
+                        work.borrow_mut().push(n);
+                        if let Some(w) = gatherer_waker.borrow_mut().take() {
+                            w.wake();
+                        }
+                        // Not its last poll: a task that finishes hands the
+                        // slot to no one anyway.
+                        giong::yield_now().await;
+                    }
+                };
+                // The gatherer waits from here on.
+                giong::yield_now().await;
+                let producers: Vec<_> = if spawned {
+                    (0..4).map(|n| giong::spawn(producer(n))).collect()
+                } else {
+                    let producers: Vec<_> = (0..4).map(|n| giong::spawn(producer(n))).collect();
+                    // The producers wait from here on; then one poll wakes
+                    // them all.
+                    giong::yield_now().await;
+                    go.set(true);
+                    for w in go_wakers.borrow_mut().drain(..) {
+                        w.wake();
+                    }
+                    producers
+                };
+                for p in producers {
+                    p.await.unwrap();
+                }
+                gatherer.await.unwrap();
+                let batches = batches.borrow().clone();
+                batches
+            })
+            .unwrap()
+    }
+    for spawned in [true, false] {
+        assert_eq!(
+            batches(giong::Builder::new().lifo_slot(false), spawned),
+            [4]
+        );
+        assert_eq!(batches(giong::Builder::new().lifo_slot(true), spawned), [4]);
+    }
+}
+
+/// A task spawned alone by a poll takes the slot, as a task woken alone
+/// does: it runs right after the poll that spawned it, ahead of the tasks
+/// already queued.
+#[test]
+fn lifo_slot_polls_a_task_spawned_alone_right_after_its_spawner() {
+    fn order(builder: giong::Builder) -> Vec<&'static str> {
+        builder
+            .block_on(async {
+                let log = Rc::new(RefCell::new(Vec::new()));
+                let start = Rc::new(Cell::new(false));
+                let fillers: Vec<_> = (0..3)
+                    .map(|_| {
+                        let (log, start) = (log.clone(), start.clone());
+                        giong::spawn(async move {
+                            while !start.get() {
+                                giong::yield_now().await;
+                            }
+                            log.borrow_mut().push("f");
+                        })
+                    })
+                    .collect();
+                giong::yield_now().await;
+                giong::yield_now().await;
+                start.set(true);
+                let child = {
+                    let log = log.clone();
+                    giong::spawn(async move { log.borrow_mut().push("s") })
+                };
+                child.await.unwrap();
+                for f in fillers {
+                    f.await.unwrap();
+                }
+                let log = log.borrow().clone();
+                log
+            })
+            .unwrap()
+    }
+    assert_eq!(
+        order(giong::Builder::new().lifo_slot(false)),
+        ["f", "f", "f", "s"]
+    );
+    assert_eq!(
+        order(giong::Builder::new().lifo_slot(true)),
+        ["s", "f", "f", "f"]
+    );
 }
 
 /// The slot with the turns of a worker with many tasks (prefetching) and

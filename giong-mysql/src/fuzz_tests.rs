@@ -263,7 +263,14 @@ fn session_scripts() -> Vec<(&'static str, [u8; 2], Vec<u8>)> {
 
 #[test]
 fn a_scripted_server_is_read_like_a_real_one() {
-    giong::block_on(async {
+    // The script answers the execute as soon as the reader asks, before the
+    // writer task has copied the execute to `output`. Without the LIFO slot
+    // the writer was queued first and runs before this task resumes; with it
+    // (`GIONG_LIFO_SLOT=1`), the reader wakes this task alone and yields, so
+    // the slot polls this task first and the check below runs before the
+    // write.
+    let rt = giong::Builder::new().lifo_slot(false);
+    rt.block_on(async {
         let (_, _, script) = &session_scripts()[0];
         let output = Rc::new(RefCell::new(Vec::new()));
         let memory = Memory::new(reads(script), output.clone());
@@ -274,7 +281,8 @@ fn a_scripted_server_is_read_like_a_real_one() {
         let written = output.borrow();
         assert_eq!(written[4], 0x16);
         assert_eq!(written[4 + 4 + "SELECT ?".len() + 1], 0x17);
-    });
+    })
+    .unwrap();
 }
 
 /// What a server answers a procedure that runs two `SELECT`s: two sets,

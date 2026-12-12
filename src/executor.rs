@@ -1294,10 +1294,18 @@ impl Worker {
         // The slot and nothing else: no other mode to look at. Both calls
         // are tail calls, so that this test is all a turn pays here.
         if mode == runtime::LIFO_SLOT {
-            self.run_lifo::<false, false, false>(poll_main, 0, budget);
+            self.run_lifo_turn(poll_main, budget);
         } else {
             self.run_modes(poll_main, mode, budget);
         }
+    }
+
+    /// [`run_lifo`](Self::run_lifo) for a turn with the slot and no other
+    /// mode, in a function of its own: the turns of the other modes stay out
+    /// of its way (registers, stack), and it of theirs.
+    #[inline(never)]
+    fn run_lifo_turn(&self, poll_main: &mut dyn FnMut(), budget: usize) {
+        self.run_lifo::<false, false, false>(poll_main, 0, budget);
     }
 
     /// [`run_long_or_measured`](Self::run_long_or_measured) for every mode
@@ -1364,10 +1372,13 @@ impl Worker {
 
     /// A turn with [`Builder::lifo_slot`](crate::Builder::lifo_slot):
     /// [`run_batch`](Self::run_batch) over the run queue, where after each
-    /// poll the task it woke or spawned, if any, is polled at once (see
-    /// [`lifo_next`](Self::lifo_next)). A copy of its own, out of line, so
+    /// poll the task it woke or spawned, if it is the only one, is polled
+    /// at once (see [`lifo_next`](Self::lifo_next)). A copy of its own, so
     /// that a runtime without the slot runs the code it ran before.
-    #[inline(never)]
+    ///
+    /// One borrow of the run queue per poll: the look at what the poll
+    /// queued and the next entry, from the back (the slot) or the front.
+    #[inline(always)]
     fn run_lifo<const TIMED: bool, const FLUSH: bool, const PREFETCH: bool>(
         &self,
         poll_main: &mut dyn FnMut(),
@@ -1384,91 +1395,160 @@ impl Worker {
         } else {
             LongPolls::default()
         };
-        for _ in 0..budget {
-            let Some(mut id) = self.queue.borrow_mut().pop_front() else {
+        if budget == 0 {
+            return;
+        }
+        let mut left = budget;
+        let mut fanned = self.fanned.get();
+        // The entry to poll, and the length of the queue without it: what
+        // a poll queued is what the queue holds past that.
+        let (mut id, mut queued) = {
+            let mut queue = self.queue.borrow_mut();
+            let Some(id) = queue.pop_front() else {
+                return;
+            };
+            (id, queue.len())
+        };
+        fanned = fanned.saturating_sub(1);
+        if PREFETCH {
+            self.prefetch_ahead(&self.queue);
+        }
+        let mut lifo_polls = 0;
+        loop {
+            crate::driver::refill_budget();
+            'entry: {
+                poll_entry!(
+                    self,
+                    id,
+                    counters,
+                    poll_main,
+                    measuring,
+                    heavy_from,
+                    marks,
+                    break 'entry
+                );
+            }
+            let mut queue = self.queue.borrow_mut();
+            if let Some(next) = self.lifo_next(&mut queue, id, queued, lifo_polls, &mut fanned) {
+                lifo_polls += 1;
+                id = next;
+                queued = queue.len();
+                continue;
+            }
+            // The next entry from the front: one more of the turn's budget.
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+            let Some(next) = queue.pop_front() else {
                 break;
             };
-            crate::driver::refill_budget();
+            id = next;
+            queued = queue.len();
+            drop(queue);
+            fanned = fanned.saturating_sub(1);
+            lifo_polls = 0;
             if PREFETCH {
                 self.prefetch_ahead(&self.queue);
             }
-            let mut lifo_polls = 0;
-            loop {
-                let queued = self.queue.borrow().len();
-                'entry: {
-                    poll_entry!(
-                        self,
-                        id,
-                        counters,
-                        poll_main,
-                        measuring,
-                        heavy_from,
-                        marks,
-                        break 'entry
-                    );
-                }
-                let Some(next) = self.lifo_next(id, queued, &mut lifo_polls) else {
-                    break;
-                };
-                id = next;
-                crate::driver::refill_budget();
-            }
         }
+        self.fanned.set(fanned);
     }
 
     /// With [`Builder::lifo_slot`](crate::Builder::lifo_slot), after the
-    /// poll of `id`, during which the run queue held `queued` entries: the
-    /// task to poll at once, taken from the back of the run queue, if that
-    /// poll woke or spawned one other than `id` itself, `id` did not finish
-    /// in it, and fewer than [`LIFO_POLLS`] polls in a row came from the
-    /// slot.
+    /// poll of `id`, which found `queued` entries in the run queue: the
+    /// task to poll at once, taken from the back of the run queue. That is
+    /// the task the poll woke or spawned if it was the only one besides
+    /// `id` itself, `id` did not finish, fewer than [`LIFO_POLLS`] polls in
+    /// a row came from the slot (`lifo_polls`), and no task of a fan-out is
+    /// still waiting (`fanned`).
+    ///
+    /// One task woken: a hand-over (a request sent over a channel, its
+    /// answer, a pool's connection), whose next step is that task's poll.
+    /// Several: a fan-out (an HTTP/2 connection waking its streams, a loop
+    /// spawning a batch), whose tasks run in the order they were woken, as
+    /// without the slot. They often all feed one task, which gathers their
+    /// work (a connection's writer, a group commit), so until the last of
+    /// them has been polled (`fanned` counts the entries the queue's front
+    /// gives until then) what they wake waits at the back too, and finds
+    /// all of their work in one poll (`bench/instr` on epoll: ten HTTP/2
+    /// requests at once on one connection, 8.7% more instructions than
+    /// without the slot when each stream's wake took it, 0.4% with this
+    /// rule).
     ///
     /// A task that finished hands the slot to no one, unlike Tokio's: the
     /// task it woke is most often one that joins it, and may be waiting for
-    /// several more (a loop over `JoinHandle`s, an HTTP/2 connection whose
-    /// streams answer). Polled at once, such a task would be polled once
-    /// per task that finishes, where at the back of the queue it finds them
-    /// all done in one poll (`bench/instr` on io_uring: ten HTTP/2 requests
-    /// at once on one connection, 12% more instructions than without the
-    /// slot with the hand-over, 1.7% without it; a spawn and its join gain
-    /// 5% instead of 17%).
+    /// several more (a loop over `JoinHandle`s). Polled at once, such a task
+    /// would be polled once per task that finishes, where at the back of
+    /// the queue it finds them all done in one poll (a spawn and its join
+    /// gain 5% instead of 17% in `bench/instr`).
     ///
-    /// The tasks a poll queued are the last entries of the run queue, in the
-    /// order they were queued: the last of them is polled now, those before
-    /// it wait their turn, as with Tokio's slot when a poll wakes several
-    /// (each new one sends the one before to the queue). The task's own
-    /// wake-up (`yield_now`) is never taken; when it is the last entry, the
-    /// one before it is, if the same poll queued it. Past the cap, the entry
-    /// stays where it is, at the back of the queue. Wake-ups from other
-    /// threads, I/O and timers are queued between batches
-    /// (`drain_injected`, the driver, `fire_timers`), never during a poll,
-    /// so they never come here.
+    /// The task's own wake-up (`yield_now`) is never taken and does not
+    /// count: a task that wakes one other and itself hands that one the
+    /// slot. Past the cap, the entry stays where it is, at the back of the
+    /// queue. Wake-ups from other threads, I/O and timers are queued between
+    /// batches (`drain_injected`, the driver, `fire_timers`), never during a
+    /// poll, so they never come here.
     #[inline(always)]
-    fn lifo_next(&self, id: usize, queued: usize, lifo_polls: &mut u32) -> Option<usize> {
-        if *lifo_polls == LIFO_POLLS {
-            return None;
-        }
-        let mut queue = self.queue.borrow_mut();
+    fn lifo_next(
+        &self,
+        queue: &mut VecDeque<usize>,
+        id: usize,
+        queued: usize,
+        lifo_polls: u32,
+        fanned: &mut usize,
+    ) -> Option<usize> {
         let len = queue.len();
-        if len <= queued {
+        let pushed = len.wrapping_sub(queued);
+        if pushed != 1 {
+            if pushed == 0 || pushed > len {
+                return None;
+            }
+            return self.lifo_after_several(queue, id, pushed, lifo_polls, fanned);
+        }
+        let last = *queue.back()?;
+        if last == id || *fanned != 0 || lifo_polls == LIFO_POLLS || self.finished(id) {
             return None;
         }
-        if id != MAIN_TASK && self.tasks.borrow().get(id).is_none() {
-            // Its last poll: what it woke, most often a task joining it and
-            // maybe others, waits at the back, where it finds more of them
-            // done when its turn comes.
-            return None;
-        }
-        let next = if queue[len - 1] != id {
-            queue.pop_back()
-        } else if len - queued >= 2 {
-            // Its own wake-up last: the entry before it.
-            queue.remove(len - 2)
+        queue.truncate(len - 1);
+        Some(last)
+    }
+
+    /// [`lifo_next`](Self::lifo_next) after a poll that queued `pushed`
+    /// entries, two or more: the task's own wake-up and one other task, or
+    /// a fan-out. Out of line: most polls queue none or one.
+    #[cold]
+    #[inline(never)]
+    fn lifo_after_several(
+        &self,
+        queue: &mut VecDeque<usize>,
+        id: usize,
+        pushed: usize,
+        lifo_polls: u32,
+        fanned: &mut usize,
+    ) -> Option<usize> {
+        let len = queue.len();
+        let at = if pushed == 2 && queue[len - 1] == id {
+            len - 2
+        } else if pushed == 2 && queue[len - 2] == id {
+            len - 1
         } else {
-            None
+            // A fan-out: its last task is the queue's last entry.
+            *fanned = len;
+            return None;
         };
-        *lifo_polls += 1;
-        next
+        if *fanned != 0 || lifo_polls == LIFO_POLLS || self.finished(id) {
+            return None;
+        }
+        queue.remove(at)
+    }
+
+    /// Whether the poll of `id` that just ended was its last: what it woke,
+    /// most often a task joining it and maybe others, then waits at the
+    /// back, where it finds more of them done when its turn comes.
+    #[inline(always)]
+    fn finished(&self, id: usize) -> bool {
+        id != MAIN_TASK && self.tasks.borrow().get(id).is_none()
     }
 
     /// A turn with [`Builder::short_polls_first`](crate::Builder::short_polls_first):
