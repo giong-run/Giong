@@ -1,0 +1,59 @@
+diff --git a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/QuicFrameLayer.java b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/QuicFrameLayer.java
+index 53c33a7..abf97ee 100644
+--- a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/QuicFrameLayer.java
++++ b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/QuicFrameLayer.java
+@@ -155,7 +155,22 @@ public class QuicFrameLayer
+                                         packetLayerHint.getQuicPacketType(),
+                                         data,
+                                         givenCryptoFrames);
+-                        sendFrames(frames, packetLayerHint);
++                        // Local change for the probes against Giong: frames of other types
++                        // configured beside the CRYPTO frames are sent with them, in the
++                        // configured order, in place of being left for a later packet.
++                        List<QuicFrame> all = new ArrayList<>();
++                        for (QuicFrame given : givenFrames) {
++                            if (given instanceof CryptoFrame && !frames.contains(given)) {
++                                continue;
++                            }
++                            all.add(given);
++                        }
++                        for (CryptoFrame frame : frames) {
++                            if (!all.contains(frame)) {
++                                all.add(frame);
++                            }
++                        }
++                        sendFrames(all, packetLayerHint);
+                     } else {
+                         List<CryptoFrame> frames =
+                                 getEnoughCryptoFrames(packetLayerHint.getQuicPacketType(), data);
+diff --git a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/quic/packet/QuicPacketCryptoComputations.java b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/quic/packet/QuicPacketCryptoComputations.java
+index 0305c80..035318e 100644
+--- a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/quic/packet/QuicPacketCryptoComputations.java
++++ b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/quic/packet/QuicPacketCryptoComputations.java
+@@ -373,9 +373,11 @@ public class QuicPacketCryptoComputations extends ModifiableVariableHolder {
+             throws CryptoException, NoSuchAlgorithmException {
+         LOGGER.debug("Initialize Quic 0-RTT Secrets");
+         QuicContext quicContext = context.getQuicContext();
+-        quicContext.setZeroRTTCipherSuite(context.getTlsContext().getEarlyDataCipherSuite());
++        quicContext.setZeroRTTCipherSuite(
++                context.getTlsContext().getChooser().getEarlyDataCipherSuite());
+         quicContext.setZeroRTTAeadCipher(
+                 context.getTlsContext()
++                        .getChooser()
+                         .getEarlyDataCipherSuite()
+                         .getCipherAlgorithm()
+                         .getJavaName());
+diff --git a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/state/quic/QuicContext.java b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/state/quic/QuicContext.java
+index 369bcc1..f6f22e4 100644
+--- a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/state/quic/QuicContext.java
++++ b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/state/quic/QuicContext.java
+@@ -265,6 +265,9 @@ public class QuicContext extends LayerContext {
+     }
+ 
+     public byte[] getDestinationConnectionId() {
++        if (destinationConnectionId == null) {
++            return firstDestinationConnectionId;
++        }
+         return destinationConnectionId;
+     }
+ 
