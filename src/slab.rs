@@ -106,6 +106,13 @@ impl<T> Slab<T> {
 
     /// Puts `val` in the slot [`vacant_key`](Self::vacant_key) returned,
     /// which must be called first, with nothing else inserted in between.
+    ///
+    /// `make` must not panic. The slot leaves the free list before `make`
+    /// runs, so that the value is written once and in place; a panic in
+    /// `make` would leave the slot vacant and off the list, lost until the
+    /// slab is dropped, with `len` one too high. Nothing unsound would
+    /// follow (the slot still reads as vacant), and the one caller builds a
+    /// struct from values it already holds.
     #[inline(always)]
     pub(crate) fn fill_vacant(&mut self, make: impl FnOnce() -> T) -> usize {
         let key = self.next;
