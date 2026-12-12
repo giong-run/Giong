@@ -9,7 +9,7 @@ name: Instr drift
 # add up to belongs to nobody, until a change that adds next to nothing fails in
 # the merge queue on a row that main had already used up: two runs of one tree
 # differ by up to 0.13% a row. That happened to the io_uring http1 row
-# (bench/results/instr/http1-drift.txt: 44 commits, no single owner). This run
+# (bench/results/instr/http1-drift.txt: 55 commits, no single owner). This run
 # says so while a row still has half its room, so that the steps are named and
 # the row re-measured in a pull request of its own.
 #
