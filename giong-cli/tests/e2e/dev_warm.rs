@@ -354,4 +354,41 @@ exec "$REAL_CARGO" "$@""#,
         Duration::from_secs(30),
         || !alive(cargo) && !alive(sleep),
     );
+
+    // The warm build is a process group of its own, which Ctrl-C in the
+    // runner's terminal does not signal, and a runner that a signal ends
+    // stops nothing itself: the build ends with its runner all the same.
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(w.join("warm.pid"));
+        let _ = std::fs::remove_file(w.join("sleep.pid"));
+        run(&["--background", "--warm"]).run().expect_code(0);
+        let mut fourth = None;
+        wait_for(
+            "a warm build of the new runner",
+            &dir,
+            Duration::from_secs(240),
+            || {
+                fourth = pids();
+                fourth.is_some()
+            },
+        );
+        let (cargo, sleep) = fourth.unwrap();
+        assert!(alive(cargo) && alive(sleep));
+        let v = status(&dir, port);
+        let runner = v["data"]["pid"].as_u64().expect("the runner's pid") as u32;
+        // What Ctrl-C sends: SIGINT to the runner's group (--background
+        // made the runner lead one, with the service in it).
+        let sent = Command::new("kill")
+            .args(["-s", "INT", "--", &format!("-{runner}")])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "no process group {runner}: {v:#}");
+        wait_for(
+            "the warm build to end with its runner",
+            &dir,
+            Duration::from_secs(30),
+            || !alive(runner) && !alive(cargo) && !alive(sleep),
+        );
+    }
 }
