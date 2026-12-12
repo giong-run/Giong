@@ -444,7 +444,10 @@ fn kill_tree(child: &mut Child) {
     }
 }
 
-/// SIGKILL to every process of `group`. False when it has none.
+/// SIGKILL to every process of `group`. False when it has none, and from
+/// BusyBox's `kill` always: it signals the group, but answers with a failure
+/// for the `--` before it, which it takes for a process id it cannot read.
+/// Only the repeats off Linux go by the answer.
 #[cfg(unix)]
 fn signal_group(group: u32) -> bool {
     Process::new("kill")
@@ -688,16 +691,38 @@ mod tests {
         }
     }
 
-    /// The process group of `pid`, as `ps` gives it.
-    #[cfg(unix)]
-    fn group_of(pid: u32) -> Option<u32> {
+    /// The process group of `pid`: from `/proc` on Linux, where `ps` may be
+    /// BusyBox's, which cannot be asked about one process; from `ps`
+    /// elsewhere. Panics when it cannot tell, so that no check passes on an
+    /// answer that is missing.
+    #[cfg(target_os = "linux")]
+    fn group_of(pid: u32) -> u32 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_else(|e| panic!("no /proc/{pid}/stat: {e}"));
+        // After the command name, which may hold spaces and ')': the
+        // state, the parent, then the group.
+        let rest = &stat[stat.rfind(')').expect("a command name") + 1..];
+        rest.split_whitespace()
+            .nth(2)
+            .and_then(|w| w.parse().ok())
+            .unwrap_or_else(|| panic!("no process group in {stat:?}"))
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn group_of(pid: u32) -> u32 {
         let out = Process::new("ps")
             .args(["-o", "pgid=", "-p", &pid.to_string()])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+            .expect("ps runs");
+        let told = String::from_utf8_lossy(&out.stdout);
+        told.trim().parse().unwrap_or_else(|_| {
+            panic!(
+                "ps gave no process group for {pid}: {:?}, {told:?}, {:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
     }
 
     /// The tree stops whole: a child's children too. It is a process group
@@ -708,9 +733,9 @@ mod tests {
     fn kill_tree_stops_the_children_of_children() {
         let (mut child, under) = tree();
         let root = child.id();
-        assert_ne!(group_of(std::process::id()), Some(root));
+        assert_ne!(group_of(std::process::id()), root);
         for pid in &under {
-            assert_eq!(group_of(*pid), Some(root), "process {pid}");
+            assert_eq!(group_of(*pid), root, "process {pid}");
         }
         kill_tree(&mut child);
         assert_all_gone(&under);
