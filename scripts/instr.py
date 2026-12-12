@@ -7,6 +7,10 @@ bench/instr/baseline.csv.
     scripts/instr.py update    measure and write the baseline (keeps each limit)
     scripts/instr.py measure   measure only
 
+A check also writes drift.md beside its counts when rows are past half their
+limit (and removes one left there when none is): what the weekly run on main
+puts into the `instr-drift` issue (.github/workflows/instr-drift.yml).
+
 Options: --rounds N (default 3; the median of the rounds counts), --out DIR
 (default target/instr), --cases a,b (default all). BENCH_INSTR=path uses a
 binary built already instead of building bench/instr.
@@ -234,7 +238,7 @@ def check(args):
     write_baseline(os.path.join(args.out, "baseline.csv"), env, medians, base, args)
     lines = ["| driver | case | metric | baseline | now | change | limit | |",
              "|---|---|---|---:|---:|---:|---:|---|"]
-    failures, mismatched, close = [], [], []
+    failures, mismatched, close, drifted = [], [], [], []
     for k in COMPARABLE:
         if base_env.get(k) != env.get(k):
             mismatched.append(f"{k}: baseline `{base_env.get(k)}`, now `{env.get(k)}`")
@@ -249,11 +253,14 @@ def check(args):
             failures.append(f"{key[1]} ({key[0]}) {key[2]}: {value:g} -> {now:.1f} ({change:+.2f}%, limit {tol:g}%)")
         elif abs(change) > tol / 2:
             close.append(f"{key[1]} ({key[0]}) {key[2]}: {value:g} -> {now:.1f} ({change:+.2f}%, limit {tol:g}%)")
+        if abs(change) > tol / 2:
+            drifted.append((key, value, now, change, tol))
         lines.append(f"| {key[0]} | {key[1]} | {key[2]} | {value:g} | {now:.1f} | {change:+.2f}% | "
                      f"±{tol:g}% | {'ok' if ok else '**FAIL**'} |")
     for key in base:
         if key not in medians and not args.cases:
             failures.append(f"{'/'.join(key)} is in the baseline but was not measured")
+    write_drift(os.path.join(args.out, "drift.md"), drifted)
     report = ["## Instructions per operation and memory per idle connection", ""]
     if mismatched:
         report += ["The baseline was measured with another setup, so the counts cannot be compared:", ""]
@@ -284,6 +291,41 @@ def check(args):
         with open(os.path.join(args.out, "baseline.csv")) as f:
             print(f.read(), file=sys.stderr)
         sys.exit(1)
+
+
+def write_drift(path, drifted):
+    """The rows past half their limit, as the text of the `instr-drift` issue.
+
+    Each change passes its own check, so nobody owns what they add up to: a
+    row moves with every one of them and is only ever shifted by a change's
+    own difference, until a change that adds next to nothing fails on it (two
+    runs of one tree differ by up to 0.13% a row). On main this says so while
+    there is still room. The first line names the rows without their numbers,
+    so that a reader can tell whether the list changed.
+    """
+    if not drifted:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    names = " ".join(sorted(f"{d}/{c}/{m}{'+' if change > 0 else '-'}" for (d, c, m), _, _, change, _ in drifted))
+    lines = [f"<!-- rows {names} -->",
+             "Rows of `bench/instr/baseline.csv` that this commit is past half their limit from:", "",
+             "| driver | case | metric | baseline | now | change | limit |",
+             "|---|---|---|---:|---:|---:|---:|"]
+    for (d, c, m), value, now, change, tol in drifted:
+        lines.append(f"| {d} | {c} | {m} | {value:g} | {now:.1f} | {change:+.2f}% | ±{tol:g}% |")
+    lines += ["",
+              "Every change passed its own check; these rows are what they add up to. A row this "
+              "far from its baseline fails by chance on a change that adds nothing, since two "
+              "runs of one tree differ by up to 0.13% a row.", "",
+              "For each row: find when it was last a measurement (`git log -S'<the row>' -- "
+              "bench/instr/baseline.csv`), run `scripts/instr.py measure --cases <case>` at the "
+              "commits since that changed the code under it, and name the steps "
+              "(`bench/results/instr/http1-drift.txt` is such a table). A step that is waste gets "
+              "fixed. What remains is re-measured, in a pull request that changes only "
+              "`bench/instr/baseline.csv`, with the steps in the file's header.", ""]
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
 
 
 def update(args):

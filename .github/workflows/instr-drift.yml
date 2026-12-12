@@ -1,0 +1,88 @@
+name: Instr drift
+
+# Every Monday, and on demand: scripts/instr.py check on main, and the rows of
+# bench/instr/baseline.csv that main is past half their limit from go into the
+# issue labelled `instr-drift`.
+#
+# Why: the `instr` job of ci.yml passes a change that stays within a row's limit
+# (1% for most), and so do the next ones, each against the same row. What they
+# add up to belongs to nobody, until a change that adds next to nothing fails in
+# the merge queue on a row that main had already used up: two runs of one tree
+# differ by up to 0.13% a row. That happened to the io_uring http1 row
+# (bench/results/instr/http1-drift.txt: 44 commits, no single owner). This run
+# says so while a row still has half its room, so that the steps are named and
+# the row re-measured in a pull request of its own.
+#
+# The run writes to the issue only when the list of rows changes, and never
+# closes it: the pull request that re-measures the rows does ("Fixes #N").
+
+on:
+  schedule:
+    - cron: "47 2 * * 1"   # Monday 02:47 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instr-drift
+  cancel-in-progress: false
+
+jobs:
+  drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write   # the `instr-drift` issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          # The compiler of the baseline: bench/instr/rust-toolchain.toml
+          # (scripts/instr.py refuses to run with another).
+          toolchain: 1.97.0
+      - name: "net: install valgrind"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: valgrind
+      - run: uname -r
+      # Fails when a row is outside its limit, which the merge queue should
+      # have caught: then the issue below gets that row too.
+      - run: scripts/instr.py check
+      - name: Open or update the instr-drift issue
+        if: always() && hashFiles('target/instr/drift.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create instr-drift --color FBCA04 \
+              --description "main is past half the limit of a row of bench/instr/baseline.csv" 2>/dev/null || true
+          # The first line names the rows without their numbers, so that a run
+          # every week writes again only when the list changes.
+          mark="$(head -n 1 target/instr/drift.md)"
+          n=$(gh issue list --label instr-drift --state open --json number --jq '.[0].number')
+          if [ -n "$n" ] && gh issue view "$n" --json body,comments \
+                  --jq '[.body] + [.comments[].body] | .[]' | grep -qF -- "$mark"; then
+              echo "issue #$n already holds this list of rows"
+              exit 0
+          fi
+          {
+              cat target/instr/drift.md
+              echo
+              echo "Measured on $GITHUB_SHA: $RUN"
+          } > body.md
+          if [ -n "$n" ]; then
+              gh issue comment "$n" --body-file body.md
+          else
+              gh issue create --title "Instr: main has drifted from rows of the baseline" \
+                  --label instr-drift --body-file body.md
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: instr-drift
+          path: target/instr/
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
