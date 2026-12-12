@@ -1,6 +1,6 @@
 [package]
 name = "giong-web"
-version = "1.6.19"
+version = "1.6.20"
 edition = "2021"
 rust-version = "1.80"
 description = "A router, middleware and JSON for HTTP services on the giong thread-per-core runtime"
@@ -42,33 +42,33 @@ otlp = ["giong-http/client", "dep:giong-proto"]
 websocket = ["giong-http/websocket"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.19" }
-giong-http = { path = "../giong-http", version = "1.6.19" }
+giong = { path = "..", version = "1.6.20" }
+giong-http = { path = "../giong-http", version = "1.6.20" }
 # gzip for the Compression middleware: giong's own deflate, also the one
 # giong-http's client decodes with.
-giong-flate = { path = "../giong-flate", version = "1.6.19" }
+giong-flate = { path = "../giong-flate", version = "1.6.20" }
 # The `fast-gzip` feature: libdeflate, built from source by libdeflate-sys.
 libdeflater = { version = "1.26.1", default-features = false, optional = true }
 serde = { version = "1.0.200", optional = true }
-giong-json = { path = "../giong-json", version = "1.6.19", features = ["serde"], optional = true }
+giong-json = { path = "../giong-json", version = "1.6.20", features = ["serde"], optional = true }
 # The `otlp` feature: the protobuf wire writer for the spans.
-giong-proto = { path = "../giong-proto", version = "1.6.19", optional = true }
+giong-proto = { path = "../giong-proto", version = "1.6.20", optional = true }
 # The `jwt` feature: ES384 tokens checked with giong-tls's own P-384, three
 # times as fast as ring's.
-giong-tls = { path = "../giong-tls", version = "1.6.19", optional = true }
+giong-tls = { path = "../giong-tls", version = "1.6.20", optional = true }
 # The `jwt` feature: signature checks (Ed25519, P-256, RSA, HMAC). ring is
 # already in the tree for giong-tls.
 ring = { version = "0.17.14", default-features = false, features = ["alloc"], optional = true }
 tracing = { version = "0.1.40", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
-giong-http = { path = "../giong-http", version = "1.6.19", features = ["client"] }
+giong-http = { path = "../giong-http", version = "1.6.20", features = ["client"] }
 miniz_oxide = "0.9"
 # Signs the tokens the `jwt` tests verify.
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.200", features = ["derive"] }
 # Reads the log lines, route tables and recordings in the tests.
-giong-json = { path = "../giong-json", version = "1.6.19", features = ["serde"] }
+giong-json = { path = "../giong-json", version = "1.6.20", features = ["serde"] }
 
 [[test]]
 name = "websocket"
