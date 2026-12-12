@@ -127,14 +127,16 @@ const BUSY_ON_MAX: u16 = 1536;
 /// busy (see [`Uring::note_busy`]).
 const BUSY_BATCH: u32 = 16;
 
-/// Completions a park must bring, beyond one per SQE it submitted, before
-/// [`Uring::drain_deferred`] looks for more: the deferred task work Linux
-/// 6.13 and newer run in one pass (`IO_LOCAL_TW_DEFAULT_MAX`). A park that
-/// brought fewer did not stop at that limit, and what the kernel flags then
-/// arrived during the enter: it is the next park's, as it always was.
+/// Completions a park must bring before [`Uring::drain_deferred`] looks for
+/// more: the deferred task work Linux 6.13 and newer run in one pass
+/// (`IO_LOCAL_TW_DEFAULT_MAX`), so every park that stopped at that limit
+/// looks. A park that brought fewer did not stop there, and what the kernel
+/// flags then arrived during the enter: it is the next park's, as it always
+/// was. Completions of any kind count, a busy turn's sends too: such a
+/// park looks as well, and the receives that arrived meanwhile join its
+/// turn (see `drain_deferred` for what that measured).
 const DRAIN_MIN: u32 = 20;
-/// The most extra enters [`Uring::drain_deferred`] makes in one park, each
-/// of which brings 20 deferred completions or more.
+/// The most extra enters [`Uring::drain_deferred`] makes in one park.
 const DRAIN_ENTERS_MAX: u32 = 16;
 
 /// Whether a worker is saturated (see [`Uring::recv_once`]): the score of
@@ -476,10 +478,6 @@ pub(crate) struct Uring {
     /// Busy polls that left queued receives for the next `io_uring_enter`
     /// since the last one (see [`Uring::defer_receives`]).
     poll_deferred: u32,
-    /// SQEs the last `io_uring_enter` submitted: the most of its
-    /// completions that were posted as it submitted them, and not as
-    /// deferred task work (see [`Uring::drain_deferred`]).
-    submitted: u32,
 }
 
 /// The most busy polls in a row that leave queued receives for the next
@@ -1441,7 +1439,6 @@ impl Uring {
             closing: false,
             ordered_mark,
             poll_deferred: 0,
-            submitted: 0,
         };
         Ok((uring, sandbox_lines))
     }
@@ -2313,14 +2310,9 @@ impl Uring {
         // completions (one that brought none changes nothing).
         let ready = self.ring.cq_len();
         if ready != 0 {
-            // A full pass of the kernel's, with more flagged: the rest of
-            // the batch is collected now (see `drain_deferred`). What the
-            // enter submitted may have completed at once, which is no
-            // deferred work: those do not count towards a full pass.
-            if ready >= DRAIN_MIN
-                && ready.saturating_sub(self.submitted) >= DRAIN_MIN
-                && self.ring.taskrun()
-            {
+            // As many as a full pass of the kernel's, with more flagged:
+            // the rest of the batch is collected now (see `drain_deferred`).
+            if ready >= DRAIN_MIN && self.ring.taskrun() {
                 self.drain_deferred();
             }
             self.reap_now();
@@ -2348,17 +2340,17 @@ impl Uring {
     /// the other ring tiers run all their task work in one enter and never
     /// leave the flag up, so nothing changes there.
     ///
-    /// Only a park that brought a full pass ([`DRAIN_MIN`]) looks: the flag
+    /// Only a park that brought [`DRAIN_MIN`] completions looks: the flag
     /// is also up when work arrived while the enter ran (an accepted
     /// connection's first bytes, the answer to a send), and fetching that
     /// at once would add an enter to turns that have little to do, one per
-    /// connection made and closed in the `conn-churn` count. A full pass
-    /// is 20 completions of deferred work, so the completions of what the
-    /// enter itself submitted are left out (at most one each: a send that
-    /// went out at once): with 16 busy connections a park brings 16 sends'
-    /// completions and a few receives, no pass was full, and an extra enter
-    /// there fetched one to three receives, split the batch and woke the
-    /// peer more often.
+    /// connection made and closed in the `conn-churn` count. In a turn
+    /// that large the enter is a small part, and it pays there too: with
+    /// 16 busy connections no pass is full, but a park that brought 16
+    /// sends' completions and a few receives fetches the receives that
+    /// came meanwhile, and the p99 of 1 KB answers was 11% lower
+    /// (`bench/results/defer-drain/`, which also has the gates that were
+    /// tried and dropped).
     ///
     /// Bounded: the flag can stay set after the work has run (see
     /// [`has_completions`](Self::has_completions)), so an enter that brings
@@ -2387,7 +2379,6 @@ impl Uring {
     fn enter(&mut self, want: u32, timeout: Option<Duration>) -> io::Result<()> {
         self.poll_deferred = 0;
         let to_submit = self.ring.sq_len() as u32;
-        self.submitted = to_submit;
         let pending = self.ring.kernel_holds_work();
         let (fd, mut flags) = match self.registered_ring {
             Some(index) => (index as i32, ENTER_REGISTERED_RING),
