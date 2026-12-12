@@ -465,19 +465,21 @@
 # and the change merged with it 6255.9 (scripts/instr.py, 5 rounds each, the
 # same VM, rustc and valgrind as the rows above; the merge queue's run of
 # eb384e0b gave 6252.0). The change itself costs 4.0 instructions per request
-# on io_uring (+0.06%; tcp-echo and redis-get move by the same 4.0, epoll by
+# on io_uring (+0.06%; tcp-echo and redis-get move by the same 4, epoll by
 # none): two parks per request, each with one more compare and branch. The
 # other 54.2 were in main already: the row said 6197.7 because it had only
 # ever been moved by each change's own difference, and it was 13.8 under the
 # measurement on the day it was set (#711). Since then, per commit
-# (bench/results/instr/http1-drift.csv, 44 commits of main, 3 rounds each):
-# #766 +3.0, #769 +2.9, #777 +7.6, #794 +6.0, #820 +14.0, #831 +5.1, #852
-# +3.1, #849 +6.4, 1.6.19's version change +2.9, #880 -3.8, #883 +3.0 and
-# smaller ones either way, none past 0.25%, against -65.5, -133.2 and -12.1
-# for #846, #847 and #848, whose rows moved by 64.2, 130.3 and 13.5 (the
-# offset went through them unchanged). Two CI runs of one tree
-# differ by up to 0.13% a row (http1 6254.6 and 6260.2 for this change before
-# the merge), so a row 0.9% off fails by chance.
+# (bench/results/instr/http1-drift.csv with http1-drift.txt: the 53 commits
+# of main that changed src/ or giong-http/src/ and two more, 3 rounds each):
+# #820 +13.0, #777 +7.6, #849 +6.4, #831 +6.3, #794 +6.0, #739 -5.1, #880
+# -3.8, the largest 0.20%, and steps of 3.2 or less both ways, which is what
+# commits that change no code under the case move it by (#854, a test: +2.4;
+# #855, a CI file: -2.3), against -65.5, -132.3 and -12.2 for #846, #847 and
+# #848, whose rows moved
+# by 64.2, 130.3 and 13.5 (the offset went through them unchanged). Two CI
+# runs of one tree differ by up to 0.13% a row (http1 6254.6 and 6260.2 for
+# this change before the merge), so a row 0.9% off fails by chance.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
