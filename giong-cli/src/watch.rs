@@ -1128,13 +1128,14 @@ mod tests {
             writer.join().unwrap();
             assert_eq!(changes.files, [d.join("notes.md")]);
             let told = told.expect("the change was not told before it settled");
-            // Told within a poll of the first write, not once the 1 s of
-            // writing settles. (How long before the end it was told
-            // depends on the writer thread's sleeps, which a loaded
-            // runner stretches past the settle time.)
+            // Told before the wait for the files to settle, not after it:
+            // that wait is at least SETTLE_CLOSED long, whatever the
+            // machine's load does to the writer's sleeps and to the polls.
+            // (No bound on how soon after the first write it is told: a
+            // loaded Windows runner took 865 ms for a 250 ms poll.)
             assert!(
-                told.duration_since(start) < Duration::from_millis(600),
-                "told {:?} after the writing began, {:?} before the end ({})",
+                returned.duration_since(told) >= SETTLE_CLOSED,
+                "told {:?} after the writing began, only {:?} before the end ({})",
                 told.duration_since(start),
                 returned.duration_since(told),
                 w.mode()
