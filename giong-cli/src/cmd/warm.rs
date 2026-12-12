@@ -315,36 +315,18 @@ impl Warm {
             }
         }
         let cargo = crate::project::cargo().get_program().to_os_string();
-        let command = |low: bool| {
-            let mut cmd = if low && cfg!(unix) {
-                let mut nice = Process::new("nice");
-                nice.args(["-n", "19"]).arg(&cargo);
-                nice
-            } else {
-                Process::new(&cargo)
-            };
-            cmd.args(&words)
-                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                // giong check and giong test run in the user's shell, not
-                // in a runner that --background started.
-                .env_remove(super::devctl::BACKGROUND_VAR)
-                .current_dir(&self.root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(test)]
-            super::test::without_outer_build(&mut cmd);
-            #[cfg(windows)]
-            if low {
-                use std::os::windows::process::CommandExt;
-                // Its children (rustc) get the same class.
-                const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-                cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
-            }
-            cmd
-        };
-        // Without `nice` (a minimal image), at the normal priority.
-        command(true).spawn().or_else(|_| command(false).spawn())
+        let mut cmd = leashed(&cargo);
+        cmd.args(&words)
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            // giong check and giong test run in the user's shell, not
+            // in a runner that --background started.
+            .env_remove(super::devctl::BACKGROUND_VAR)
+            .current_dir(&self.root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(test)]
+        super::test::without_outer_build(&mut cmd);
+        cmd.spawn()
     }
 
     fn kill(&mut self) {
@@ -375,27 +357,80 @@ pub(crate) fn make_way(root: &Path) {
     }
 }
 
+/// What [`leashed`] has `sh` run before the build. The build's standard
+/// input is a pipe whose other end only the runner holds, and a process of
+/// the build's group reads it: when the runner goes, however it goes, the
+/// read ends and the whole group is killed. The build itself reads nothing,
+/// and runs at the lowest priority where there is a `nice`.
+#[cfg(unix)]
+const LEASH: &str = r#"exec 3<&0 </dev/null
+(read -r _ <&3; kill -KILL 0) &
+exec 3<&-
+command -v nice >/dev/null 2>&1 && exec nice -n 19 "$@"
+exec "$@"
+"#;
+
+/// The command that runs `program` as a warm build: at low priority, in a
+/// process group of its own, so that [`kill_tree`] stops all of it with one
+/// signal to the group and no signal reaches the runner's group.
+///
+/// On Unix the group is on a leash ([`LEASH`]): outside the runner's group,
+/// Ctrl-C in the terminal no longer reaches the build, so the build ends
+/// when the runner's end of its standard input closes (the runner exits,
+/// or drops the [`Child`]).
+fn leashed(program: &std::ffi::OsStr) -> Process {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Process::new("sh");
+        cmd.args(["-c", LEASH, "sh"])
+            .arg(program)
+            .stdin(Stdio::piped())
+            .process_group(0);
+        cmd
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cmd = Process::new(program);
+        cmd.stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Its children (rustc) get the same class.
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        cmd
+    }
+}
+
 /// Stops `child` and every process under it (cargo, rustc, a build script,
-/// the linker), and reaps it. It stays in the runner's process group, so
-/// Ctrl-C and `giong dev stop` reach it too.
+/// the linker), and reaps it.
+///
+/// On Unix `child` leads a process group ([`leashed`]), and the group is
+/// killed, with no process stopped first. Stopping the tree, to walk it by
+/// parent, is what this did before, inside the runner's own group, and it
+/// could end the runner: a group that the kernel finds orphaned while it
+/// has a stopped member gets SIGHUP, every process of it. On macOS the
+/// kernel can find that when a process whose parent was just killed exits,
+/// and a test process that stopped and killed such a tree died of SIGHUP.
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        let root = child.id();
-        // Stopped first, top down, so that none starts another process
-        // between the look and the kill; looked at again until no new one.
-        let mut all = vec![root];
-        signal("-STOP", &all);
-        for _ in 0..4 {
-            let found = descendants(root);
-            let new: Vec<u32> = found.into_iter().filter(|p| !all.contains(p)).collect();
-            if new.is_empty() {
+        let group = child.id();
+        signal_group(group);
+        let _ = child.kill();
+        let _ = child.wait();
+        // Off Linux, a process forked while the signal went to the group
+        // can miss it (on Linux a fork with a fatal signal pending fails):
+        // again until the group is empty, a few times at most.
+        #[cfg(not(target_os = "linux"))]
+        for _ in 0..10 {
+            if !signal_group(group) {
                 break;
             }
-            signal("-STOP", &new);
-            all.extend(new);
+            std::thread::sleep(Duration::from_millis(2));
         }
-        signal("-KILL", &all);
     }
     #[cfg(not(unix))]
     {
@@ -404,28 +439,26 @@ fn kill_tree(child: &mut Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
+/// SIGKILL to every process of `group`. False when it has none.
 #[cfg(unix)]
-fn signal(which: &str, pids: &[u32]) {
-    if pids.is_empty() {
-        return;
-    }
-    let _ = Process::new("kill")
-        .arg(which)
-        .arg("--")
-        .args(pids.iter().map(|p| p.to_string()))
+fn signal_group(group: u32) -> bool {
+    Process::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{group}")])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Every process under `root`, by parent: from `/proc` on Linux, from
 /// `ps` elsewhere.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn descendants(root: u32) -> Vec<u32> {
     let pairs = parents();
     let mut out = Vec::new();
@@ -442,7 +475,7 @@ fn descendants(root: u32) -> Vec<u32> {
 }
 
 /// (pid, parent pid) of every process.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn parents() -> Vec<(u32, u32)> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -460,7 +493,7 @@ fn parents() -> Vec<(u32, u32)> {
         .collect()
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(test, unix, not(target_os = "linux")))]
 fn parents() -> Vec<(u32, u32)> {
     let Ok(out) = Process::new("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid="])
@@ -603,17 +636,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The tree stops whole: a child's children too, before they can
-    /// start more.
+    /// A tree as a warm build makes one: a child with children of its own,
+    /// started as [`leashed`] starts cargo. Gives it with every process
+    /// under it (the four of the tree and the one that holds the leash).
     #[cfg(unix)]
-    #[test]
-    fn kill_tree_stops_the_children_of_children() {
-        let mut child = Process::new("sh")
+    fn tree() -> (Child, Vec<u32>) {
+        let mut cmd = leashed(std::ffi::OsStr::new("sh"));
+        let child = cmd
             .args([
                 "-c",
                 "sh -c 'sleep 600 & sleep 600 & wait' & sleep 600 & wait",
             ])
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -621,31 +654,93 @@ mod tests {
         let root = child.id();
         let start = Instant::now();
         let mut under = Vec::new();
-        while under.len() < 4 && start.elapsed() < Duration::from_secs(20) {
+        while under.len() < 5 && start.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(20));
             under = descendants(root);
         }
-        assert_eq!(under.len(), 4, "{under:?}");
-        kill_tree(&mut child);
-        let gone = |pid: u32| {
-            // Killed, and a zombie at most until init reaps it.
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            let state = stat
-                .rfind(')')
-                .and_then(|i| stat[i + 1..].split_whitespace().next().map(String::from));
-            !Process::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-                || state.as_deref() == Some("Z")
-        };
+        assert_eq!(under.len(), 5, "{under:?}");
+        (child, under)
+    }
+
+    /// Killed, and a zombie at most until init reaps it.
+    #[cfg(unix)]
+    fn gone(pid: u32) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat
+            .rfind(')')
+            .and_then(|i| stat[i + 1..].split_whitespace().next().map(String::from));
+        !Process::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            || state.as_deref() == Some("Z")
+    }
+
+    #[cfg(unix)]
+    fn assert_all_gone(pids: &[u32]) {
         let start = Instant::now();
-        while !under.iter().all(|p| gone(*p)) && start.elapsed() < Duration::from_secs(20) {
+        while !pids.iter().all(|p| gone(*p)) && start.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        for pid in under {
-            assert!(gone(pid), "process {pid} still runs");
+        for pid in pids {
+            assert!(gone(*pid), "process {pid} still runs");
+        }
+    }
+
+    /// The process group of `pid`, as `ps` gives it.
+    #[cfg(unix)]
+    fn group_of(pid: u32) -> Option<u32> {
+        let out = Process::new("ps")
+            .args(["-o", "pgid=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+
+    /// The tree stops whole: a child's children too. It is a process group
+    /// of its own, apart from the one that kills it, so that no signal for
+    /// it (and none the kernel sends its group) reaches the runner.
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_stops_the_children_of_children() {
+        let (mut child, under) = tree();
+        let root = child.id();
+        assert_ne!(group_of(std::process::id()), Some(root));
+        for pid in &under {
+            assert_eq!(group_of(*pid), Some(root), "process {pid}");
+        }
+        kill_tree(&mut child);
+        assert_all_gone(&under);
+    }
+
+    /// Outside the runner's group, Ctrl-C in the terminal does not reach
+    /// the warm build, and a runner that is killed stops nothing itself:
+    /// the build ends when the runner's end of its standard input closes,
+    /// which is all a runner that died does.
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_build_ends_when_its_runner_is_gone() {
+        use std::os::unix::process::ExitStatusExt;
+        let (mut child, under) = tree();
+        drop(child.stdin.take());
+        assert_all_gone(&under);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(9), "{status:?}");
+    }
+
+    /// Killing trees must not end the process that does it: when it stopped
+    /// them first, inside its own group, a kill on macOS could leave that
+    /// group, this process with it, with SIGHUP from the kernel.
+    #[cfg(unix)]
+    #[test]
+    fn killing_trees_over_and_over_leaves_this_process_alone() {
+        for _ in 0..20 {
+            let (mut child, under) = tree();
+            kill_tree(&mut child);
+            assert_all_gone(&under);
         }
     }
 }
