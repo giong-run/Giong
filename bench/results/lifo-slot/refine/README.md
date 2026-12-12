@@ -55,6 +55,9 @@ bench-instr built with `--features lanes`. "873" is the slot of #873 (core/lane-
 | epoll | yield | 301 | +22.3% | +21.6% |
 
 Raw: `instr-873-off.csv`, `instr-873-on.csv`, `instr-off.csv`, `instr-on.csv` (every case).
+`instr-gate-off.csv` is `scripts/instr.py check --rounds 3` on this branch (default build,
+slot off): every instruction row is within the 1% limit of `baseline.csv`; the only rows
+that fail are `idle-https` rss_bytes on both drivers, which fail on main on this VM too.
 
 - **h2-streams** (ten HTTP/2 requests at once on one connection): the reader wakes the ten
   stream tasks in one poll, a fan-out. Each stream then wakes the connection's writer, the
