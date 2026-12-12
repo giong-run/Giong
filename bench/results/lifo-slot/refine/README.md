@@ -130,6 +130,16 @@ opt out. In giong's own tests, two of the three order tests that opted out no lo
 `.lifo_slot(false)`: it passes with the slot, but only because its two tasks were spawned
 together, and the test is about `spawn_at_turn_end`, not the slot.
 
+The whole workspace in release with `GIONG_LIFO_SLOT=1` passes except one test the new rule
+breaks: giong-mysql's `a_scripted_server_is_read_like_a_real_one` (it passes with #873's
+slot and without the slot). Its scripted server answers the execute as soon as the reader
+asks, before the writer task has copied the execute to the output (also without the slot:
+the reader reads the answer when 13 of the 39 bytes are written). Without the slot the
+writer was queued first and runs before the test resumes; with the new rule the reader wakes
+only the test's task and yields, so the slot polls that task first and its check runs before
+the write. A real server cannot answer a request it has not received, so the test now builds
+its runtime with `.lifo_slot(false)`.
+
 Rerun:
 
 ```sh
