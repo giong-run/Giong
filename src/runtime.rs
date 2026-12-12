@@ -225,9 +225,9 @@ pub(crate) const MANY_TASKS: u8 = 1 << 5;
 /// turn polls the tasks whose recent polls were short before the others
 /// (see `Worker::run_short_first`).
 pub(crate) const SHORT_FIRST: u8 = 1 << 6;
-/// In [`WorkerShared::mode`]: [`Builder::lifo_slot`] is on, so a task woken
-/// (or spawned) by the task being polled is polled right after it (see
-/// `Worker::run_lifo`).
+/// In [`WorkerShared::mode`]: [`Builder::lifo_slot`] is on, so a task that
+/// is the only one the task being polled woke (or spawned) is polled right
+/// after it (see `Worker::run_lifo`).
 pub(crate) const LIFO_SLOT: u8 = 1 << 7;
 /// The size of the task table, in slots, at which a worker sets
 /// [`MANY_TASKS`]: about where the tasks' memory outgrows the core's own
@@ -720,6 +720,11 @@ pub(crate) struct Worker {
     /// being polled.
     pub(crate) late: RefCell<VecDeque<usize>>,
     pub(crate) late_running: Cell<bool>,
+    /// With [`Builder::lifo_slot`]: how many more entries the run queue's
+    /// front gives before the last task of the latest fan-out (a poll that
+    /// woke or spawned several tasks) is polled; the slot waits until then
+    /// (see `Worker::lifo_next`).
+    pub(crate) fanned: Cell<usize>,
     /// The injector's last buffer, drained and kept for the next swap: other
     /// threads push into it without allocating, and the worker frees nothing.
     injected: Cell<Vec<Inject>>,
@@ -1081,6 +1086,7 @@ impl Worker {
             queue: RefCell::new(VecDeque::with_capacity(256)),
             late: RefCell::new(VecDeque::new()),
             late_running: Cell::new(false),
+            fanned: Cell::new(0),
             injected: Cell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
             turn_end: Cell::new(0),
@@ -2423,52 +2429,55 @@ impl Builder {
     ///
     /// A worker polls every task that was ready when its turn began; a task
     /// woken meanwhile waits behind every task already queued, for the next
-    /// turn. With this on, when a poll wakes (or spawns) tasks on its own
-    /// worker, the last of them is polled at once, while what it needs is
-    /// still in the core's caches, as with Tokio's LIFO slot. A request
-    /// handed from one task to another (a channel, a pool's connection) and
-    /// its answer then go through within one turn, however long the run
-    /// queue is.
+    /// turn. With this on, when a poll wakes (or spawns) exactly one other
+    /// task on its own worker, that task is polled at once, while what it
+    /// needs is still in the core's caches, as with Tokio's LIFO slot. A
+    /// request handed from one task to another (a channel, a pool's
+    /// connection) and its answer then go through within one turn, however
+    /// long the run queue is.
     ///
     /// Use it for request/response-heavy services whose workers have long
     /// run queues. Measured in instructions per operation on io_uring
     /// (`bench/instr`, bench/results/lifo-slot): a round trip between two
-    /// tasks over channels while 64 other tasks are runnable, 66% fewer;
-    /// the same round trip with nothing else runnable, 12% fewer; a
-    /// Redis `GET` through giong-redis, 4% fewer.
+    /// tasks over channels while 64 other tasks are runnable, 68% fewer;
+    /// the same round trip with nothing else runnable, 11% fewer; a
+    /// Redis `GET` through giong-redis, 3.6% fewer.
     ///
-    /// It changes the order tasks run in, and a task can be polled more
-    /// often: leave it off for multiplexed connections, such as HTTP/2 with
-    /// many streams on one connection, whose task is woken by each stream
-    /// in turn (ten requests at once on one connection: 1.5% more
-    /// instructions on io_uring, 9% on epoll). A worker that only
-    /// ever has one task to run pays for the look after each poll:
-    /// `yield_now` in a loop, 21% more; a TCP echo, 3% more;
-    /// HTTP/1.1, 2% more. Leave it off, too, where code waits for tasks
-    /// spawned together to all get somewhere before it acts. Tasks spawned
-    /// in one poll start last-first. A task that gathers work from them in
-    /// one batch (a group commit, giong-postgres's `batch_reads`) may run
-    /// before the others have added theirs, so it makes smaller batches. In
-    /// giong-durable's test, three starts spawned at once took two commits
-    /// instead of one.
+    /// A poll that wakes or spawns several tasks (a fan-out: an HTTP/2
+    /// connection waking its streams, a loop spawning a batch) leaves them
+    /// all in the order they were woken, as without the slot, and until the
+    /// last of them has been polled, what they wake waits its turn too.
+    /// Such tasks often all feed one task that gathers their work (a
+    /// connection's writer, a group commit, giong-postgres's `batch_reads`),
+    /// which then finds all of it in one poll, as without the slot: ten
+    /// HTTP/2 requests at once on one connection cost 0.5% more
+    /// instructions with the slot, and tasks spawned together start in the
+    /// order they were spawned. A worker that only ever has one task to run
+    /// pays for the look after each poll: `yield_now` in a loop, 21% more; a
+    /// TCP echo, 3% more; HTTP/1.1, 2% more. It changes the order tasks run
+    /// in, and a task woken alone can run before tasks that were woken
+    /// earlier by other polls.
     ///
     /// How it works: after each poll the worker looks at the tasks that
-    /// poll queued, and polls the last one at once, at most three times in
-    /// a row; after the third, what the poll woke waits at the back of the
-    /// run queue, so two tasks that keep waking each other cannot keep the
-    /// worker from its other tasks, its timers or its I/O. A task that
-    /// wakes itself ([`yield_now`](crate::yield_now)) goes to the back of
-    /// the queue, as without this, and so does what a task wakes in its
-    /// last poll: most often a task joining it, which may be waiting for
-    /// more (a loop over `JoinHandle`s), and finds them done in one poll at
-    /// the back of the queue rather than being polled once per task.
-    /// Wake-ups from other threads, from I/O and from timers arrive between
-    /// batches of tasks and are not affected. Each poll from the slot is a
-    /// poll like any other: it gets its own budget of immediate operations,
-    /// and the [hang guard](Self::hang_guard) and profiles see it. With
-    /// [`short_polls_first`](Self::short_polls_first), which orders each
-    /// turn by the tasks' recent poll time, and while a recording is made
-    /// or replayed, the slot is not used. Off, it costs nothing.
+    /// poll queued; if it is one task, other than the one that was polled,
+    /// it polls it at once, at most three times in a row; after the third,
+    /// what the poll woke waits at the back of the run queue, so two tasks
+    /// that keep waking each other cannot keep the worker from its other
+    /// tasks, its timers or its I/O. A task that wakes itself
+    /// ([`yield_now`](crate::yield_now)) goes to the back of the queue, as
+    /// without this, and does not count, so a task that wakes one other and
+    /// itself hands the slot to that one. What a task wakes in its last
+    /// poll goes to the back as well: most often a task joining it, which
+    /// may be waiting for more (a loop over `JoinHandle`s), and finds them
+    /// done in one poll at the back of the queue rather than being polled
+    /// once per task. Wake-ups from other threads, from I/O and from timers
+    /// arrive between batches of tasks and are not affected. Each poll from
+    /// the slot is a poll like any other: it gets its own budget of
+    /// immediate operations, and the [hang guard](Self::hang_guard) and
+    /// profiles see it. With [`short_polls_first`](Self::short_polls_first),
+    /// which orders each turn by the tasks' recent poll time, and while a
+    /// recording is made or replayed, the slot is not used. Off, it costs
+    /// nothing.
     pub fn lifo_slot(mut self, on: bool) -> Self {
         self.lifo_slot = Some(on);
         self

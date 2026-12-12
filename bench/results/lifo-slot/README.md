@@ -4,6 +4,12 @@
 that task's poll, up to 3 times in a row. Off is the default. These files are the
 measurements behind its rustdoc, the changelog and `docs/BEST_PRACTICES.md`.
 
+**The slot's rule was refined after these measurements** (see [refine/](refine/README.md)):
+it now takes a task only when the poll woke or spawned that one task alone, and a fan-out
+(a poll that queued several) keeps its order and holds the slot back until all of its
+tasks have run. The sections below describe the first version (#873); the eleven tests in
+"Order and batching" pass with the slot on again and no longer opt out.
+
 Machine: a 4-vCPU VM (Intel Xeon @ 2.10GHz, Linux 6.18), shared with other builds. The
 load average was 8-11 during the wall-clock runs.
 

@@ -440,6 +440,9 @@ pub(crate) struct Uring {
     /// The ring's index in this thread's registered ring table, with
     /// [`IoUringFeature::RegisteredRing`].
     registered_ring: Option<u32>,
+    /// The flags of an enter that asks for completions (see
+    /// [`getevents_flags`]).
+    getevents: u32,
     /// The smallest send that goes out without a copy, with
     /// [`IoUringFeature::ZeroCopySend`].
     zero_copy_min: Option<usize>,
@@ -1124,11 +1127,34 @@ fn has_zero_copy_send(ring: &Ring) -> bool {
 /// `IORING_REGISTER_RING_FDS` and `IORING_UNREGISTER_RING_FDS`.
 const REGISTER_RING_FDS: libc::c_uint = 20;
 const UNREGISTER_RING_FDS: libc::c_uint = 21;
-/// `IORING_ENTER_GETEVENTS`, `IORING_ENTER_EXT_ARG` and
-/// `IORING_ENTER_REGISTERED_RING`.
+/// `IORING_ENTER_GETEVENTS`, `IORING_ENTER_EXT_ARG`,
+/// `IORING_ENTER_REGISTERED_RING` and `IORING_ENTER_NO_IOWAIT`.
 const ENTER_GETEVENTS: u32 = 1 << 0;
 const ENTER_EXT_ARG: u32 = 1 << 3;
 const ENTER_REGISTERED_RING: u32 = 1 << 4;
+const ENTER_NO_IOWAIT: u32 = 1 << 7;
+
+/// The flags of an `io_uring_enter` that asks for completions.
+///
+/// A thread that sleeps in `io_uring_enter` with requests pending is counted
+/// as waiting for I/O, and a worker always has requests pending (its wake-up
+/// read, its accepts and receives): the kernel then reports every idle
+/// worker's CPU as 100% `iowait` and 0% idle, in `/proc/stat` and in every
+/// tool that reads it, and keeps that CPU's frequency raised for I/O that is
+/// not coming. A worker waiting for a client is idle, not waiting for a
+/// disk: where the kernel can be told so (Linux 6.15,
+/// `IORING_FEAT_NO_IOWAIT`), giong tells it.
+///
+/// Test and benchmark hook: `GIONG_IOWAIT=on` leaves the kernel's default,
+/// to compare the two on one machine.
+fn getevents_flags(features: u32) -> u32 {
+    let kept = matches!(std::env::var("GIONG_IOWAIT").as_deref(), Ok("on"));
+    if features & uring::feat::NO_IOWAIT != 0 && !kept {
+        ENTER_GETEVENTS | ENTER_NO_IOWAIT
+    } else {
+        ENTER_GETEVENTS
+    }
+}
 
 /// `struct io_uring_rsrc_update`, the argument of both.
 #[repr(C)]
@@ -1398,6 +1424,7 @@ impl Uring {
             workarounds,
             features,
             registered_ring,
+            getevents: getevents_flags(ring.params().features()),
             zero_copy_min,
             send_to,
             ring,
@@ -2387,7 +2414,7 @@ impl Uring {
         // Deferred task work and overflowed completions are only processed
         // by an enter that asks for completions.
         if want > 0 || pending {
-            flags |= ENTER_GETEVENTS;
+            flags |= self.getevents;
         }
         let ts;
         let arg;
@@ -3095,6 +3122,101 @@ mod tests {
         // SAFETY: the ring just made, closed once.
         unsafe { libc::close(fd as i32) };
         params[14] as usize
+    }
+
+    /// Only a kernel that reports `IORING_FEAT_NO_IOWAIT` is passed
+    /// `IORING_ENTER_NO_IOWAIT`: an older one refuses an enter with a flag it
+    /// does not know (`EINVAL`), which would stop the event loop.
+    #[test]
+    fn only_a_kernel_that_knows_the_flag_is_told_a_waiting_worker_is_idle() {
+        let kept = matches!(std::env::var("GIONG_IOWAIT").as_deref(), Ok("on"));
+        let told = if kept { 0 } else { ENTER_NO_IOWAIT };
+        assert_eq!(getevents_flags(0), ENTER_GETEVENTS);
+        assert_eq!(
+            getevents_flags(uring::feat::SINGLE_MMAP | uring::feat::RECVSEND_BUNDLE),
+            ENTER_GETEVENTS
+        );
+        assert_eq!(
+            getevents_flags(uring::feat::NO_IOWAIT),
+            ENTER_GETEVENTS | told
+        );
+        assert_eq!(
+            getevents_flags(u32::MAX),
+            ENTER_GETEVENTS | told,
+            "no other feature changes the flags"
+        );
+    }
+
+    /// The `iowait` ticks of every CPU, from the `cpu` line of `/proc/stat`.
+    fn iowait_ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/stat").unwrap();
+        let line = stat.lines().next().unwrap();
+        // cpu user nice system idle iowait ...
+        line.split_ascii_whitespace()
+            .nth(5)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// A worker that sleeps in `io_uring_enter` with its wake-up read pending
+    /// is idle: the kernel must not count its CPU as waiting for I/O. Before
+    /// the flag, a second of sleep added a second of `iowait` (100 ticks) on
+    /// an idle machine, with a timeout or without one.
+    ///
+    /// It reads the whole machine's counters, which any other process's disk
+    /// I/O moves too, so it runs only when asked:
+    /// `cargo test -p giong --lib idle_not_as_waiting_for_io -- --ignored`.
+    #[test]
+    #[ignore = "reads the machine's /proc/stat: run it alone, on a quiet machine"]
+    fn a_sleeping_worker_is_counted_as_idle_not_as_waiting_for_io() {
+        use crate::driver::Driver;
+
+        let told = crate::runtime::Builder::new()
+            .workers(1)
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                if crate::runtime::driver_kind() != crate::DriverKind::IoUring {
+                    return false;
+                }
+                crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                    Driver::Uring(d) => d.getevents & ENTER_NO_IOWAIT != 0,
+                    _ => unreachable!(),
+                })
+            });
+        if !matches!(told, Ok(true)) {
+            eprintln!("skipped: no io_uring here, or a kernel before 6.15");
+            return;
+        }
+        // With a timeout: the worker sleeps until its timer.
+        let before = iowait_ticks();
+        crate::runtime::Builder::new()
+            .workers(1)
+            .driver(crate::DriverKind::IoUring)
+            .block_on(crate::time::sleep(Duration::from_secs(1)))
+            .unwrap();
+        let timed = iowait_ticks() - before;
+        // Without one: only another thread's wake-up ends the sleep.
+        let before = iowait_ticks();
+        crate::runtime::Builder::new()
+            .workers(1)
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                let (tx, rx) = crate::sync::oneshot::channel::<()>();
+                let waker = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let _ = tx.send(());
+                });
+                let _ = rx.await;
+                waker.join().unwrap();
+            })
+            .unwrap();
+        let untimed = iowait_ticks() - before;
+        assert!(
+            timed < 30 && untimed < 30,
+            "a worker asleep for a second was counted as waiting for I/O: \
+             {timed} ticks with a timeout, {untimed} without (100 = all of it)"
+        );
     }
 
     /// A deferred-work flag the kernel left set with no work behind it is
