@@ -182,6 +182,13 @@ const SHORT_PASS: u8 = 1;
 /// `run_batch`'s `SHORT`: the second pass, over those tasks.
 const HEAVY_PASS: u8 = 2;
 
+/// With [`Builder::lifo_slot`](crate::Builder::lifo_slot): how many polls
+/// in a row may come from the slot after a task taken from the front of the
+/// run queue (Tokio's `MAX_LIFO_POLLS_PER_TICK`). Two tasks that keep waking
+/// each other are then polled at most four times per entry they take from
+/// the queue, and the rest of the queue, the timers and I/O still come round.
+const LIFO_POLLS: u32 = 3;
+
 impl TaskWaker {
     /// The waker state of the main future (enqueued by the caller).
     pub(crate) fn main(shared: Arc<WorkerShared>) -> Arc<Self> {
@@ -982,6 +989,117 @@ fn granted(task: TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable> {
     }
 }
 
+/// The poll of entry `id` of a batch: [`Worker::run_batch`]'s and
+/// [`Worker::run_lifo`]'s, written once and expanded into each, so that
+/// `run_batch`, which the event loop inlines, is the same code it was
+/// before the slot had a batch of its own. `$skip` leaves the entry: an
+/// entry whose task is gone (a stale wake-up) or that the short pass leaves
+/// for the heavy one.
+macro_rules! poll_entry {
+    (
+        $w:ident, $id:ident, $counters:ident, $poll_main:ident, $measuring:ident,
+        $heavy_from:ident, $marks:ident, $($skip:tt)+
+    ) => {
+        if $id == MAIN_TASK {
+            let location = $w.main_location();
+            $counters.polling(location);
+            let start = if TIMED {
+                $w.timing($id, $measuring)
+            } else {
+                None
+            };
+            $poll_main();
+            if let Some(start) = start {
+                $w.timed(location, start, $measuring);
+            }
+            #[cfg(target_os = "linux")]
+            if FLUSH {
+                $w.submit_after_long_poll(&mut $marks);
+            }
+            $($skip)+;
+        }
+        let (task, location) = {
+            let mut tasks = $w.tasks.borrow_mut();
+            let Some(slot) = tasks.get_mut($id) else {
+                $($skip)+;
+            };
+            if SHORT == SHORT_PASS && slot.service >= $heavy_from && slot.task.is_some() {
+                // Long recent polls: after the short ones (`run_short_first`).
+                drop(tasks);
+                $w.heavy.borrow_mut().push_back($id);
+                $($skip)+;
+            }
+            (slot.task.take(), slot.location)
+        };
+        // A stale wake-up for a slot that is empty (or being polled).
+        let Some(task) = task else { $($skip)+ };
+        #[cfg(target_os = "linux")]
+        let polled_at = if SHORT != 0 {
+            crate::driver::ticks()
+        } else {
+            0
+        };
+
+        let head = task.fut.0.head();
+        start_poll(head);
+        $counters.polling(location);
+        let start = if TIMED {
+            $w.timing($id, $measuring)
+        } else {
+            None
+        };
+        let finished = {
+            // SAFETY: a waker that borrows the executor's reference to the
+            // task's block: no count of its own, and never dropped
+            // (`ManuallyDrop`), so the count stays balanced. Its clones
+            // count as usual. `task` outlives the poll.
+            let waker = ManuallyDrop::new(unsafe {
+                Waker::from_raw(RawWaker::new(
+                    task.fut.0.head_ptr().as_ptr().cast_const().cast::<()>(),
+                    &TASK_WAKER,
+                ))
+            });
+            let mut cx = Context::from_waker(&waker);
+            // The task wrapper already catches panics from the user's future;
+            // this guards the wrapper's own cleanup (destructors).
+            match panic::catch_unwind(AssertUnwindSafe(|| task.fut.0.run(&mut cx))) {
+                Ok(Poll::Pending) => false,
+                Ok(Poll::Ready(())) | Err(_) => true,
+            }
+        };
+        if let Some(start) = start {
+            $w.timed(location, start, $measuring);
+        }
+        #[cfg(target_os = "linux")]
+        let took = if SHORT != 0 {
+            crate::driver::ticks().wrapping_sub(polled_at)
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let took = 0u32;
+
+        {
+            let mut tasks = $w.tasks.borrow_mut();
+            let abort = tasks.get($id).map(|slot| slot.abort).unwrap_or(true);
+            if finished || abort {
+                tasks.remove($id);
+                drop(tasks);
+                $w.retire(task);
+            } else if let Some(slot) = tasks.get_mut($id) {
+                slot.task = Some(task);
+                if SHORT != 0 {
+                    slot.service = slot.service / 2 + took / 2;
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if FLUSH {
+            $w.submit_after_long_poll(&mut $marks);
+        }
+    };
+}
+
 impl Worker {
     pub(crate) fn spawn_local<F>(&self, fut: F, location: Location) -> JoinHandle<F::Output>
     where
@@ -1173,13 +1291,44 @@ impl Worker {
     /// test for all of them.
     #[inline(never)]
     fn run_long_or_measured(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
+        // The slot and nothing else: no other mode to look at. Both calls
+        // are tail calls, so that this test is all a turn pays here.
+        if mode == runtime::LIFO_SLOT {
+            self.run_lifo::<false, false, false>(poll_main, 0, budget);
+        } else {
+            self.run_modes(poll_main, mode, budget);
+        }
+    }
+
+    /// [`run_long_or_measured`](Self::run_long_or_measured) for every mode
+    /// but the slot alone.
+    #[inline(never)]
+    fn run_modes(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
         // With `Builder::max_send_delay`, in a turn of several tasks a long
         // poll may hand what the turn queued to the kernel at once (see
         // `submit_after_long_poll`); a turn of one or two has little to gain.
         let flush = budget > 2 && self.send_delay_ticks.is_some();
-        let timed = mode & !(runtime::SENDS_EARLY | runtime::MANY_TASKS | runtime::SHORT_FIRST);
+        let timed = mode
+            & !(runtime::SENDS_EARLY
+                | runtime::MANY_TASKS
+                | runtime::SHORT_FIRST
+                | runtime::LIFO_SLOT);
+        // `short_polls_first` orders each turn itself: the slot is left out.
+        let lifo = mode & (runtime::LIFO_SLOT | runtime::SHORT_FIRST) == runtime::LIFO_SLOT;
         if timed != 0 {
             self.set_tracing(timed & runtime::TRACING != 0);
+            // A recording (and its replay) polls without the slot: a replay
+            // polls exactly the tasks the recording names, one at a time.
+            #[cfg(feature = "unstable-record")]
+            let lifo = lifo && timed & runtime::RECORDING == 0;
+            if lifo {
+                if flush {
+                    self.run_lifo::<true, true, false>(poll_main, timed, budget);
+                } else {
+                    self.run_lifo::<true, false, false>(poll_main, timed, budget);
+                }
+                return;
+            }
             if flush {
                 self.run_batch::<true, false, true, false, 0>(poll_main, timed, budget);
             } else {
@@ -1196,12 +1345,130 @@ impl Worker {
         let prefetch = mode & runtime::MANY_TASKS != 0
             && budget >= PREFETCH_MIN_BATCH
             && self.tasks.borrow().len() >= runtime::MANY_TASKS_SLOTS;
+        if lifo {
+            match (flush, prefetch) {
+                (true, true) => self.run_lifo::<false, true, true>(poll_main, 0, budget),
+                (true, false) => self.run_lifo::<false, true, false>(poll_main, 0, budget),
+                (false, true) => self.run_lifo::<false, false, true>(poll_main, 0, budget),
+                (false, false) => self.run_lifo::<false, false, false>(poll_main, 0, budget),
+            }
+            return;
+        }
         match (flush, prefetch) {
             (true, true) => self.run_batch::<false, false, true, true, 0>(poll_main, 0, budget),
             (true, false) => self.run_batch::<false, false, true, false, 0>(poll_main, 0, budget),
             (false, true) => self.run_batch::<false, false, false, true, 0>(poll_main, 0, budget),
             (false, false) => self.run_batch::<false, false, false, false, 0>(poll_main, 0, budget),
         }
+    }
+
+    /// A turn with [`Builder::lifo_slot`](crate::Builder::lifo_slot):
+    /// [`run_batch`](Self::run_batch) over the run queue, where after each
+    /// poll the task it woke or spawned, if any, is polled at once (see
+    /// [`lifo_next`](Self::lifo_next)). A copy of its own, out of line, so
+    /// that a runtime without the slot runs the code it ran before.
+    #[inline(never)]
+    fn run_lifo<const TIMED: bool, const FLUSH: bool, const PREFETCH: bool>(
+        &self,
+        poll_main: &mut dyn FnMut(),
+        measuring: u8,
+        budget: usize,
+    ) {
+        // `poll_entry!`'s, for the run queue's batch.
+        const SHORT: u8 = 0;
+        let heavy_from = u32::MAX;
+        let counters = &self.shared.counters;
+        #[cfg(target_os = "linux")]
+        let mut marks = if FLUSH {
+            LongPolls::new(self.send_delay_ticks.unwrap_or(0))
+        } else {
+            LongPolls::default()
+        };
+        for _ in 0..budget {
+            let Some(mut id) = self.queue.borrow_mut().pop_front() else {
+                break;
+            };
+            crate::driver::refill_budget();
+            if PREFETCH {
+                self.prefetch_ahead(&self.queue);
+            }
+            let mut lifo_polls = 0;
+            loop {
+                let queued = self.queue.borrow().len();
+                'entry: {
+                    poll_entry!(
+                        self,
+                        id,
+                        counters,
+                        poll_main,
+                        measuring,
+                        heavy_from,
+                        marks,
+                        break 'entry
+                    );
+                }
+                let Some(next) = self.lifo_next(id, queued, &mut lifo_polls) else {
+                    break;
+                };
+                id = next;
+                crate::driver::refill_budget();
+            }
+        }
+    }
+
+    /// With [`Builder::lifo_slot`](crate::Builder::lifo_slot), after the
+    /// poll of `id`, during which the run queue held `queued` entries: the
+    /// task to poll at once, taken from the back of the run queue, if that
+    /// poll woke or spawned one other than `id` itself, `id` did not finish
+    /// in it, and fewer than [`LIFO_POLLS`] polls in a row came from the
+    /// slot.
+    ///
+    /// A task that finished hands the slot to no one, unlike Tokio's: the
+    /// task it woke is most often one that joins it, and may be waiting for
+    /// several more (a loop over `JoinHandle`s, an HTTP/2 connection whose
+    /// streams answer). Polled at once, such a task would be polled once
+    /// per task that finishes, where at the back of the queue it finds them
+    /// all done in one poll (`bench/instr` on io_uring: ten HTTP/2 requests
+    /// at once on one connection, 12% more instructions than without the
+    /// slot with the hand-over, 1.7% without it; a spawn and its join gain
+    /// 5% instead of 17%).
+    ///
+    /// The tasks a poll queued are the last entries of the run queue, in the
+    /// order they were queued: the last of them is polled now, those before
+    /// it wait their turn, as with Tokio's slot when a poll wakes several
+    /// (each new one sends the one before to the queue). The task's own
+    /// wake-up (`yield_now`) is never taken; when it is the last entry, the
+    /// one before it is, if the same poll queued it. Past the cap, the entry
+    /// stays where it is, at the back of the queue. Wake-ups from other
+    /// threads, I/O and timers are queued between batches
+    /// (`drain_injected`, the driver, `fire_timers`), never during a poll,
+    /// so they never come here.
+    #[inline(always)]
+    fn lifo_next(&self, id: usize, queued: usize, lifo_polls: &mut u32) -> Option<usize> {
+        if *lifo_polls == LIFO_POLLS {
+            return None;
+        }
+        let mut queue = self.queue.borrow_mut();
+        let len = queue.len();
+        if len <= queued {
+            return None;
+        }
+        if id != MAIN_TASK && self.tasks.borrow().get(id).is_none() {
+            // Its last poll: what it woke, most often a task joining it and
+            // maybe others, waits at the back, where it finds more of them
+            // done when its turn comes.
+            return None;
+        }
+        let next = if queue[len - 1] != id {
+            queue.pop_back()
+        } else if len - queued >= 2 {
+            // Its own wake-up last: the entry before it.
+            queue.remove(len - 2)
+        } else {
+            None
+        };
+        *lifo_polls += 1;
+        next
     }
 
     /// A turn with [`Builder::short_polls_first`](crate::Builder::short_polls_first):
@@ -1331,103 +1598,7 @@ impl Worker {
             if PREFETCH {
                 self.prefetch_ahead(source);
             }
-            if id == MAIN_TASK {
-                let location = self.main_location();
-                counters.polling(location);
-                let start = if TIMED {
-                    self.timing(id, measuring)
-                } else {
-                    None
-                };
-                poll_main();
-                if let Some(start) = start {
-                    self.timed(location, start, measuring);
-                }
-                #[cfg(target_os = "linux")]
-                if FLUSH {
-                    self.submit_after_long_poll(&mut marks);
-                }
-                continue;
-            }
-            let (task, location) = {
-                let mut tasks = self.tasks.borrow_mut();
-                let Some(slot) = tasks.get_mut(id) else {
-                    continue;
-                };
-                if SHORT == SHORT_PASS && slot.service >= heavy_from && slot.task.is_some() {
-                    // Long recent polls: after the short ones (`run_short_first`).
-                    drop(tasks);
-                    self.heavy.borrow_mut().push_back(id);
-                    continue;
-                }
-                (slot.task.take(), slot.location)
-            };
-            // A stale wake-up for a slot that is empty (or being polled).
-            let Some(task) = task else { continue };
-            #[cfg(target_os = "linux")]
-            let polled_at = if SHORT != 0 {
-                crate::driver::ticks()
-            } else {
-                0
-            };
-
-            let head = task.fut.0.head();
-            start_poll(head);
-            counters.polling(location);
-            let start = if TIMED {
-                self.timing(id, measuring)
-            } else {
-                None
-            };
-            let finished = {
-                // SAFETY: a waker that borrows the executor's reference to the
-                // task's block: no count of its own, and never dropped
-                // (`ManuallyDrop`), so the count stays balanced. Its clones
-                // count as usual. `task` outlives the poll.
-                let waker = ManuallyDrop::new(unsafe {
-                    Waker::from_raw(RawWaker::new(
-                        task.fut.0.head_ptr().as_ptr().cast_const().cast::<()>(),
-                        &TASK_WAKER,
-                    ))
-                });
-                let mut cx = Context::from_waker(&waker);
-                // The task wrapper already catches panics from the user's future;
-                // this guards the wrapper's own cleanup (destructors).
-                match panic::catch_unwind(AssertUnwindSafe(|| task.fut.0.run(&mut cx))) {
-                    Ok(Poll::Pending) => false,
-                    Ok(Poll::Ready(())) | Err(_) => true,
-                }
-            };
-            if let Some(start) = start {
-                self.timed(location, start, measuring);
-            }
-            #[cfg(target_os = "linux")]
-            let took = if SHORT != 0 {
-                crate::driver::ticks().wrapping_sub(polled_at)
-            } else {
-                0
-            };
-            #[cfg(not(target_os = "linux"))]
-            let took = 0u32;
-
-            {
-                let mut tasks = self.tasks.borrow_mut();
-                let abort = tasks.get(id).map(|slot| slot.abort).unwrap_or(true);
-                if finished || abort {
-                    tasks.remove(id);
-                    drop(tasks);
-                    self.retire(task);
-                } else if let Some(slot) = tasks.get_mut(id) {
-                    slot.task = Some(task);
-                    if SHORT != 0 {
-                        slot.service = slot.service / 2 + took / 2;
-                    }
-                }
-            }
-            #[cfg(target_os = "linux")]
-            if FLUSH {
-                self.submit_after_long_poll(&mut marks);
-            }
+            poll_entry!(self, id, counters, poll_main, measuring, heavy_from, marks, continue);
         }
     }
 

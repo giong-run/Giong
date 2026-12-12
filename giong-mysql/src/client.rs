@@ -2326,7 +2326,10 @@ mod tests {
 
     #[test]
     fn the_turn_goes_in_order_and_skips_tasks_that_gave_up() {
-        giong::block_on(async {
+        // The tasks queue for the turn in the order they were spawned only
+        // without the LIFO slot (`GIONG_LIFO_SLOT=1` would start the last first).
+        let rt = giong::Builder::new().lifo_slot(false);
+        rt.block_on(async {
             let turn = Rc::new(Turn::default());
             let order = Rc::new(RefCell::new(Vec::new()));
             let first = turn.take().await;
@@ -2363,6 +2366,7 @@ mod tests {
             next.await.unwrap();
             assert_eq!(*order.borrow(), [1, 3, 5]);
             assert!(!turn.busy());
-        });
+        })
+        .unwrap();
     }
 }

@@ -225,6 +225,10 @@ pub(crate) const MANY_TASKS: u8 = 1 << 5;
 /// turn polls the tasks whose recent polls were short before the others
 /// (see `Worker::run_short_first`).
 pub(crate) const SHORT_FIRST: u8 = 1 << 6;
+/// In [`WorkerShared::mode`]: [`Builder::lifo_slot`] is on, so a task woken
+/// (or spawned) by the task being polled is polled right after it (see
+/// `Worker::run_lifo`).
+pub(crate) const LIFO_SLOT: u8 = 1 << 7;
 /// The size of the task table, in slots, at which a worker sets
 /// [`MANY_TASKS`]: about where the tasks' memory outgrows the core's own
 /// caches, measured per architecture (`bench/prefetch.sh`,
@@ -629,6 +633,7 @@ struct Config {
     spin_busy: Option<Duration>,
     send_delay: Option<Duration>,
     short_first: bool,
+    lifo_slot: bool,
     ring_entries: u32,
     buf_count: u16,
     buf_size: usize,
@@ -1052,6 +1057,9 @@ impl Worker {
         };
         if short_first_ticks.is_some() {
             shared.mode.fetch_or(SHORT_FIRST, Ordering::Relaxed);
+        }
+        if cfg.lifo_slot {
+            shared.mode.fetch_or(LIFO_SLOT, Ordering::Relaxed);
         }
         if send_delay_ticks.is_some() {
             rt.set_measuring(SENDS_EARLY, true);
@@ -2163,6 +2171,9 @@ pub struct Builder {
     spin_busy: Option<Duration>,
     send_delay: Option<Duration>,
     short_first: bool,
+    /// `None`: off, unless the `GIONG_LIFO_SLOT` test hook turns it on (see
+    /// [`Builder::lifo_slot`]).
+    lifo_slot: Option<bool>,
     shutdown_grace: Duration,
     max_blocking_threads: usize,
     /// `None`: the CPU budget (see [`Builder::compute_threads`]).
@@ -2213,6 +2224,7 @@ impl Builder {
             spin_busy: None,
             send_delay: None,
             short_first: false,
+            lifo_slot: None,
             shutdown_grace: Duration::ZERO,
             max_blocking_threads: crate::lane::DEFAULT_MAX_BLOCKING,
             compute_threads: None,
@@ -2402,6 +2414,63 @@ impl Builder {
     /// this is ignored.
     pub fn short_polls_first(mut self, on: bool) -> Self {
         self.short_first = on;
+        self
+    }
+
+    /// Poll a task right after the task that woke it, instead of at the
+    /// back of the run queue (default: `false`, every task in the order it
+    /// was woken).
+    ///
+    /// A worker polls every task that was ready when its turn began; a task
+    /// woken meanwhile waits behind every task already queued, for the next
+    /// turn. With this on, when a poll wakes (or spawns) tasks on its own
+    /// worker, the last of them is polled at once, while what it needs is
+    /// still in the core's caches, as with Tokio's LIFO slot. A request
+    /// handed from one task to another (a channel, a pool's connection) and
+    /// its answer then go through within one turn, however long the run
+    /// queue is.
+    ///
+    /// Use it for request/response-heavy services whose workers have long
+    /// run queues. Measured in instructions per operation on io_uring
+    /// (`bench/instr`, bench/results/lifo-slot): a round trip between two
+    /// tasks over channels while 64 other tasks are runnable, 66% fewer;
+    /// the same round trip with nothing else runnable, 12% fewer; a
+    /// Redis `GET` through giong-redis, 4% fewer.
+    ///
+    /// It changes the order tasks run in, and a task can be polled more
+    /// often: leave it off for multiplexed connections, such as HTTP/2 with
+    /// many streams on one connection, whose task is woken by each stream
+    /// in turn (ten requests at once on one connection: 1.5% more
+    /// instructions on io_uring, 9% on epoll). A worker that only
+    /// ever has one task to run pays for the look after each poll:
+    /// `yield_now` in a loop, 21% more; a TCP echo, 3% more;
+    /// HTTP/1.1, 2% more. Leave it off, too, where code waits for tasks
+    /// spawned together to all get somewhere before it acts. Tasks spawned
+    /// in one poll start last-first. A task that gathers work from them in
+    /// one batch (a group commit, giong-postgres's `batch_reads`) may run
+    /// before the others have added theirs, so it makes smaller batches. In
+    /// giong-durable's test, three starts spawned at once took two commits
+    /// instead of one.
+    ///
+    /// How it works: after each poll the worker looks at the tasks that
+    /// poll queued, and polls the last one at once, at most three times in
+    /// a row; after the third, what the poll woke waits at the back of the
+    /// run queue, so two tasks that keep waking each other cannot keep the
+    /// worker from its other tasks, its timers or its I/O. A task that
+    /// wakes itself ([`yield_now`](crate::yield_now)) goes to the back of
+    /// the queue, as without this, and so does what a task wakes in its
+    /// last poll: most often a task joining it, which may be waiting for
+    /// more (a loop over `JoinHandle`s), and finds them done in one poll at
+    /// the back of the queue rather than being polled once per task.
+    /// Wake-ups from other threads, from I/O and from timers arrive between
+    /// batches of tasks and are not affected. Each poll from the slot is a
+    /// poll like any other: it gets its own budget of immediate operations,
+    /// and the [hang guard](Self::hang_guard) and profiles see it. With
+    /// [`short_polls_first`](Self::short_polls_first), which orders each
+    /// turn by the tasks' recent poll time, and while a recording is made
+    /// or replayed, the slot is not used. Off, it costs nothing.
+    pub fn lifo_slot(mut self, on: bool) -> Self {
+        self.lifo_slot = Some(on);
         self
     }
 
@@ -3008,6 +3077,7 @@ impl Builder {
             spin_busy: self.spin_busy,
             send_delay: self.send_delay,
             short_first: self.short_first,
+            lifo_slot: self.lifo_slot.unwrap_or_else(lifo_slot_from_env),
             ring_entries: self.ring_entries,
             buf_count: self.buf_count,
             buf_size: self.buf_size,
@@ -3949,6 +4019,14 @@ pub fn handle() -> Handle {
 /// Panics when called outside of a giong runtime.
 pub fn worker_id() -> usize {
     with_worker(|w| w.index)
+}
+
+/// [`Builder::lifo_slot`] for a builder that did not set it: `true` when
+/// `GIONG_LIFO_SLOT=1`. A test and benchmark hook, like `GIONG_RECV_MODE`:
+/// it runs a whole test suite (or a benchmark that builds its runtime with
+/// `Builder::new()`) with the slot on, without rebuilding it.
+fn lifo_slot_from_env() -> bool {
+    std::env::var_os("GIONG_LIFO_SLOT").is_some_and(|v| v == "1")
 }
 
 /// [`Builder::max_send_delay`] for a worker on `kind`, in the driver's ticks.

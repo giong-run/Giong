@@ -31,3 +31,21 @@ where
     };
     giong::block_on(f(server));
 }
+
+/// [`run`] without `Builder::lifo_slot`, for a test that relies on tasks
+/// starting in the order they were spawned (`GIONG_LIFO_SLOT=1` would start
+/// the last one first): the order a pool serves its waiters in, or two
+/// statements meant to share a batch.
+fn run_in_spawn_order<F, Fut>(f: F)
+where
+    F: FnOnce(&'static server::Server) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let Some(server) = server::server() else {
+        return;
+    };
+    giong::Builder::new()
+        .lifo_slot(false)
+        .block_on(f(server))
+        .unwrap();
+}

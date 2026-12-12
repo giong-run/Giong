@@ -448,8 +448,20 @@ def check_trusted(proof):
 
 
 def item_tokens(path, name):
-    """Tokens of the fn `name` ("Type::fn" or "fn") in `path`."""
+    """Tokens of the fn `name` ("Type::fn" or "fn") in `path`, or of the
+    macro `name` ("name!", a `macro_rules!` whose body a pinned fn expands)."""
     toks = tokens((ROOT / path).read_text())
+    if name.endswith("!"):
+        for k in range(len(toks) - 2):
+            if toks[k : k + 3] == ["macro_rules", "!", name[:-1]]:
+                j = k + 3
+                depth = 0
+                while True:
+                    depth += {"{": 1, "}": -1}.get(toks[j], 0)
+                    j += 1
+                    if depth == 0:
+                        return toks[k:j]
+        fail(f"{path}: no macro {name}")
     owner, _, fn = name.rpartition("::")
     start = 0
     if owner:

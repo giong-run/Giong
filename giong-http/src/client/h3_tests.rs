@@ -241,7 +241,13 @@ fn a_post_that_waited_for_the_handshake_is_not_sent_again_after_a_425() {
 
 #[test]
 fn a_resumed_client_sends_safe_requests_in_early_data_and_waits_with_the_others() {
-    run(|| async {
+    // The GET must open the resumed connection, before the POST: spawned
+    // tasks start in the order they were spawned only without the LIFO slot
+    // (`GIONG_LIFO_SLOT=1` would poll the POST first).
+    let rt = giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .lifo_slot(false);
+    rt.block_on(async {
         let (server_tls, client_tls) = tls();
         // A second server with the same certificate and a session cache of
         // its own, so that it cannot take the first one's tickets.
@@ -290,7 +296,8 @@ fn a_resumed_client_sends_safe_requests_in_early_data_and_waits_with_the_others(
         let third = client();
         let res = third.get(&format!("{other}/early")).send().await.unwrap();
         assert_eq!((res.status(), res.text().unwrap()), (200, "false"));
-    });
+    })
+    .unwrap();
 }
 
 #[test]
