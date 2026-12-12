@@ -1,6 +1,6 @@
 [package]
 name = "giong-postgres"
-version = "1.6.18"
+version = "1.6.19"
 edition = "2021"
 rust-version = "1.80"
 description = "A PostgreSQL client and connection pool for the giong thread-per-core runtime"
@@ -38,8 +38,8 @@ copy = []
 stream = []
 
 [dependencies]
-giong = { path = "..", version = "1.6.18" }
-giong-tls = { path = "../giong-tls", version = "1.6.18", optional = true }
+giong = { path = "..", version = "1.6.19" }
+giong-tls = { path = "../giong-tls", version = "1.6.19", optional = true }
 # SCRAM-SHA-256 (PBKDF2, HMAC, SHA-256) and its nonce. Already compiled in
 # through rustls when `tls` is on.
 ring = "0.17.14"

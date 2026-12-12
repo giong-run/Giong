@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.19] - 2026-12-12
+
 A new TCP connection on epoll makes fewer system calls, and a request handed between tasks
 can finish within one turn. On the epoll driver a short-lived connection costs 15 system
 calls instead of 19 (no `ioctl` to make a socket non-blocking, a connect checked with one
@@ -19,6 +21,29 @@ fewer with nothing else runnable. Its losses, stated in its docs: `yield_now` in
 takes 21% more instructions with it on, ten HTTP/2 requests at once on one connection 1.5%
 more on io_uring and 9% more on epoll, and batches gathered from tasks spawned together get
 smaller. No default changes.
+
+### Added
+
+- **giong**: `Builder::lifo_slot(bool)`, off by default: a task woken (or spawned) by the
+  task a worker is polling is polled right after it, instead of behind every task already
+  in the run queue, at most three times in a row, as with Tokio's LIFO slot. For
+  request/response services with long run queues: a round trip between two tasks while 64
+  others are runnable takes 66% fewer instructions, and 12% fewer with nothing else
+  runnable. It changes the order tasks run in: leave it off for multiplexed connections
+  (ten HTTP/2 requests at once on one connection take 1.5% more instructions on io_uring,
+  9% more on epoll), and for code that gathers the work of tasks spawned together into one
+  batch (a group commit, giong-postgres's `batch_reads`), whose batches get smaller. Off, it costs nothing. `GIONG_LIFO_SLOT=1` turns it on in every
+  runtime whose builder does not set it, for tests and benchmarks
+  (`scripts/check.sh fallback lifo`).
+
+### Changed
+
+- **giong**: a TCP connection on the epoll driver costs 15 system calls instead of 19 on
+  Linux. Sockets giong makes or accepts there are made non-blocking from the start instead
+  of with an `ioctl` each (a socket from `from_std` or `from_raw_fd` still gets one), a
+  connect ends with a second `connect` instead of `getsockopt` and `getpeername`, and a new
+  client stream skips the receive it would make before any data could have come. Errors
+  and results are as before; io_uring and the other systems are unchanged.
 
 ## [1.6.18] - 2026-12-11
 
@@ -6645,7 +6670,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.18...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.19...HEAD
+[1.6.19]: https://github.com/giong-run/Giong/compare/v1.6.18...v1.6.19
 [1.6.18]: https://github.com/giong-run/Giong/compare/v1.6.17...v1.6.18
 [1.6.17]: https://github.com/giong-run/Giong/compare/v1.6.16...v1.6.17
 [1.6.16]: https://github.com/giong-run/Giong/compare/v1.6.15...v1.6.16
