@@ -17,7 +17,7 @@ from the root one. The API reference is on [docs.rs](https://docs.rs/giong).
 | [verus.md](verus.md) | The Verus proofs (no bounds): the IPC ring against any peer, a worker never forgets a task; how the proofs follow the code. |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | How a change goes from an item to a merge with several agents at once: preflight checks, changelog entries, avoiding conflicts in the merge queue, handoff. |
 | [RELEASING.md](RELEASING.md) | How a release is cut and published (maintainers). |
-| [reviews/](reviews/) | Written reviews: the 1.0 API freeze, API portability, giong-tls's security review, the gaps a general runtime still has. |
+| [reviews/](reviews/) | Written reviews: the 1.0 API freeze, API portability, giong-tls's security review, the gaps a general runtime still has, panic safety of the unsafe core. |
 
 Elsewhere in the repository:
 
