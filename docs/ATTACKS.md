@@ -93,6 +93,8 @@ hand in [`h2wire.rs`](../giong-http/tests/attacks/h2wire.rs).
 | A file range past the end of the file, after a large response on another stream | IIS2Bleed, CVE-2026-145705 | `file_ranges_past_the_end_send_only_the_file_over_http2_iis2bleed` ([`files.rs`](../giong-http/tests/attacks/files.rs)) | only the file's own bytes, the stream reset without END_STREAM | pass |
 | A negative window opened wide again | RFC 9113 6.9.2 | `a_negative_window_opened_wide_sends_the_response_exactly` | response exact | pass |
 | Slow read of large responses | CVE-2019-9511, 9517 | `slow_read_of_large_responses_cve_2019_9511_9517` | 80 MiB for 100 streams of 1 MiB | 8.4 MB, 3.3 ms |
+| An initial window of exactly 0, 100 streams of 1 MB on each of 4 connections, then the connections closed | HTTP2Crash (Okta, August 2026; CVE-2026-59762, 59173, 44909, 11897, 13474) | `zero_initial_window_http2crash` | 16 MiB and 500 ms while held, at most 16 handlers started, no body byte sent; the close within 1 MiB and 50 ms, nothing left held | 8.4 MB, 3.7 ms; the close 896 B, 4.1 ms |
+| The same, then the client closes its side only and keeps reading | HTTP2Crash | `zero_initial_window_then_a_half_close_http2crash` | the requests that waited run within the same budget (1 MiB more at most, 400 ms), each answer reset once blocked, GOAWAY without an error, closed within 25 s | 9 KB, 22 ms for the 392 handlers left, closed after 23 ms |
 | Streams beyond the concurrency limit | RFC 9113 5.1.2 | `streams_beyond_the_concurrency_limit` | refused; 4 MiB | 141 KB |
 | Thousands of cookie crumbs (split `cookie` fields) | header-count DoS | `thousands_of_cookie_crumbs` | 1 MiB, 100 ms | 15 KB, 0.2 ms |
 | Header table sizes beyond any limit | CVE-2016-1544 class | `header_table_sizes_beyond_any_limit` | 1 MiB | 63 KB |
@@ -152,6 +154,14 @@ version floor, and RUSTSEC-2026-0523 also by
 | Transport parameters with invalid values | quinn-proto RUSTSEC-2026-0037 | fuzz target `params` ([`giong-quic/fuzz`](../giong-quic/fuzz)) | no panic | fuzzed |
 | PATH_CHALLENGE floods | RFC 9000 8.2 | `path_challenge_floods` | 64 KiB, 1 s | 1 KB, 24 ms for a million |
 | CRYPTO data far ahead, and gapped | RFC 9000 7.5 | `crypto_frames_far_ahead_and_gapped` | CRYPTO_BUFFER_EXCEEDED; 512 KiB | 88 KB, 0.2 ms |
+| A frame type the packet type forbids (17 types in Initial and Handshake packets, first or after an allowed frame; NEW_TOKEN and HANDSHAKE_DONE from a client) | QUIC-Attacker F1 to F9 (USENIX Security 2026); XQUIC CVE-2026-6328, Kwik, Neqo | `frames_the_packet_type_forbids_quic_attacker` | PROTOCOL_VIOLATION, no stream opened, not established; 64 KiB, 10 ms | 110 B to 3.7 KB, under 8 µs each |
+| STOP_SENDING or RESET_STREAM with STREAM for one stream, either order, one packet or two; a skipped stream ID; sizes that contradict; frames for streams only the server opens | QUIC-Attacker S1 to S9; crashes in Neqo, quiche, LSQUIC | `stream_frames_in_conflicting_orders_quic_attacker` | no close, the data read or the reset seen, the next stream served; FINAL_SIZE_ERROR and STREAM_STATE_ERROR for the last two; 128 KiB, 10 ms | 69 KB (64 KiB of it the test's own datagram buffer), under 25 µs |
+
+The same probes went over the wire to both engines from TLS-Attacker 7.8.0, a QUIC stack
+that shares no code with either (196 probes each, 2026-12-12): the same outcome on both,
+every forbidden frame the server could read refused with PROTOCOL_VIOLATION, no crash, and a
+fresh request answered after every probe. Method, the 28 probes a server cannot read, and
+the raw results: [bench/results/quic-attacker](../bench/results/quic-attacker/README.md).
 
 ## TLS
 

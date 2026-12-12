@@ -144,6 +144,13 @@ impl Meter {
         (self.peak.load(Ordering::Relaxed) - mark.live).max(0) as u64
     }
 
+    /// What the thread holds now above `mark`, in bytes (negative when it
+    /// has freed more than it allocated since): what an attack left behind
+    /// once it is over.
+    pub fn held_since(&self, mark: &Mark) -> i64 {
+        self.live.load(Ordering::Relaxed) - mark.live
+    }
+
     /// The thread's CPU time since `mark`; `None` where it cannot be read.
     pub fn cpu_since(&self, mark: &Mark) -> Option<Duration> {
         Some(self.cpu_now()?.saturating_sub(mark.cpu?))

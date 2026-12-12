@@ -2,7 +2,8 @@
 //! quinn-proto advisory of 2023-2026 (RUSTSEC-2023-0063, 2026-0037,
 //! 0185, 0338, 0339, 0341, 0342, 0523, 0524) and the frame floods any
 //! peer can send, with a bound on the heap the attacked connection holds
-//! and the time it spends. `docs/ATTACKS.md` lists them.
+//! and the time it spends; and the frame probes of QUIC-Attacker (USENIX
+//! Security 2026). `docs/ATTACKS.md` lists them.
 //!
 //! The hostile peer's frames go straight into the server's frame
 //! handling, as if they came in authenticated packets (the AEAD is not
@@ -155,11 +156,17 @@ impl Pair {
     /// `payload` as the frames of an authenticated 1-RTT packet from the
     /// client, as `fuzz_frames` hands them in.
     fn inject(&mut self, pn: u64, payload: &[u8]) {
+        self.inject_in(SpaceId::Data, Kind::Short, pn, payload);
+    }
+
+    /// `payload` as the frames of an authenticated packet of `kind` from
+    /// the client.
+    fn inject_in(&mut self, space: SpaceId, kind: Kind, pn: u64, payload: &[u8]) {
         let conn = &mut self.server;
         if matches!(conn.state, State::Draining | State::Closed | State::Closing) {
             return;
         }
-        if let Err(e) = conn.handle_payload(self.now, SpaceId::Data, Kind::Short, pn, payload) {
+        if let Err(e) = conn.handle_payload(self.now, space, kind, pn, payload) {
             conn.fail(e);
         }
     }
@@ -581,4 +588,236 @@ fn crypto_frames_far_ahead_and_gapped() {
         }
     }
     m.within(512 * KIB, 1_000 * MS, "gapped CRYPTO");
+}
+
+/// QUIC-Attacker (USENIX Security 2026), probes F1 to F9: a frame type the
+/// packet type does not allow (RFC 9000, table 3) beside the normal
+/// payload. Kwik and XQUIC (CVE-2026-6328) acted on such frames in Initial
+/// packets, before the client had proved anything; Neqo crashed on a
+/// NEW_TOKEN frame in a 1-RTT packet. During the handshake each of them,
+/// first in the packet or after an allowed frame, must close the
+/// connection with PROTOCOL_VIOLATION and open no stream. So must the two
+/// frames only a server may send, in a client's 1-RTT packet.
+#[test]
+fn frames_the_packet_type_forbids_quic_attacker() {
+    type Build = fn(&mut Vec<u8>);
+    let frames: [(&str, Build); 17] = [
+        ("STREAM", |o| fr(o, 0x0a, &[0, 1], b"x")),
+        ("RESET_STREAM", |o| fr(o, 0x04, &[0, 0, 0], &[])),
+        ("STOP_SENDING", |o| fr(o, 0x05, &[0, 0], &[])),
+        ("NEW_TOKEN", |o| fr(o, 0x07, &[4], b"abcd")),
+        ("MAX_DATA", |o| fr(o, 0x10, &[1 << 20], &[])),
+        ("MAX_STREAM_DATA", |o| fr(o, 0x11, &[0, 1 << 20], &[])),
+        ("MAX_STREAMS", |o| fr(o, 0x12, &[100], &[])),
+        ("DATA_BLOCKED", |o| fr(o, 0x14, &[1 << 20], &[])),
+        ("STREAM_DATA_BLOCKED", |o| fr(o, 0x15, &[0, 1 << 20], &[])),
+        ("STREAMS_BLOCKED", |o| fr(o, 0x16, &[100], &[])),
+        ("NEW_CONNECTION_ID", |o| fr(o, 0x18, &[1, 0, 8], &[9; 24])),
+        ("RETIRE_CONNECTION_ID", |o| fr(o, 0x19, &[0], &[])),
+        ("PATH_CHALLENGE", |o| fr(o, 0x1a, &[], &[1; 8])),
+        ("PATH_RESPONSE", |o| fr(o, 0x1b, &[], &[1; 8])),
+        ("CONNECTION_CLOSE of the application", |o| {
+            fr(o, 0x1d, &[0, 0], &[])
+        }),
+        ("HANDSHAKE_DONE", |o| fr(o, 0x1e, &[], &[])),
+        ("DATAGRAM", |o| fr(o, 0x31, &[1], b"x")),
+    ];
+    let spaces = [
+        ("Initial", SpaceId::Initial, Kind::Initial),
+        ("Handshake", SpaceId::Handshake, Kind::Handshake),
+    ];
+    for (name, build) in frames {
+        for (packet, space, kind) in spaces {
+            for first in [true, false] {
+                // The server has the client's first Initial and nothing
+                // else: both packet types are still expected.
+                let mut p = pair(Config::default());
+                let m = mark();
+                let mut payload = Vec::new();
+                if !first {
+                    fr(&mut payload, 0x01, &[], &[]);
+                }
+                build(&mut payload);
+                if first {
+                    fr(&mut payload, 0x01, &[], &[]);
+                }
+                p.inject_in(space, kind, PN, &payload);
+                let what = format!("{name}, {packet} packet (first in it: {first})");
+                assert_eq!(
+                    p.server_closed_with(),
+                    Some(code::PROTOCOL_VIOLATION),
+                    "{what}"
+                );
+                assert!(p.server.accept_stream().is_none(), "{what}: a stream");
+                assert!(!p.server.is_established(), "{what}: established");
+                m.within(64 * KIB, 10 * MS, &what);
+            }
+        }
+    }
+
+    let from_a_server: [(&str, Build); 2] = [
+        ("NEW_TOKEN", |o| fr(o, 0x07, &[4], b"abcd")),
+        ("HANDSHAKE_DONE", |o| fr(o, 0x1e, &[], &[])),
+    ];
+    for (name, build) in from_a_server {
+        for first in [true, false] {
+            let mut p = Pair::established(Config::default());
+            let m = mark();
+            let request = |o: &mut Vec<u8>| fr(o, 0x0b, &[client_bidi(0), 5], b"hello");
+            let mut payload = Vec::new();
+            if !first {
+                request(&mut payload);
+            }
+            build(&mut payload);
+            if first {
+                request(&mut payload);
+            }
+            p.inject(PN, &payload);
+            let what = format!("{name} from a client (first: {first})");
+            assert_eq!(
+                p.server_closed_with(),
+                Some(code::PROTOCOL_VIOLATION),
+                "{what}"
+            );
+            m.within(64 * KIB, 10 * MS, &what);
+        }
+    }
+}
+
+/// QUIC-Attacker, probes S1 to S9: frames for one stream that do not go
+/// together, in one packet or in two. STOP_SENDING and STREAM for the
+/// same stream crashed Neqo and Cloudflare's quiche (S1 to S3) and LSQUIC
+/// (S3); a STREAM frame on a stream whose lower-numbered streams were
+/// never used (S9) made s2n-quic close those. None of them is an error:
+/// the connection stays open, the data arrives where the stream was not
+/// reset, and the server is told of the stop or the reset. The same
+/// frames with sizes that contradict each other, and frames for streams
+/// only the server may open, end the connection with the error RFC 9000
+/// names.
+#[test]
+fn stream_frames_in_conflicting_orders_quic_attacker() {
+    let id = client_bidi(0);
+    let stop = |o: &mut Vec<u8>| fr(o, 0x05, &[id, 0x10c], &[]);
+    let reset = |o: &mut Vec<u8>, size: u64| fr(o, 0x04, &[id, 0x10c, size], &[]);
+    // LEN and FIN: the whole request.
+    let stream = |o: &mut Vec<u8>| fr(o, 0x0b, &[id, 5], b"hello");
+
+    for two_packets in [false, true] {
+        for stream_first in [false, true] {
+            for with_reset in [false, true] {
+                let mut p = Pair::established(Config::default());
+                let m = mark();
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                if with_reset {
+                    reset(&mut a, 5);
+                } else {
+                    stop(&mut a);
+                }
+                stream(&mut b);
+                if stream_first {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                if two_packets {
+                    p.inject(PN, &a);
+                    p.inject(PN + 1, &b);
+                } else {
+                    a.extend_from_slice(&b);
+                    p.inject(PN, &a);
+                }
+                let what = format!(
+                    "{} and STREAM (STREAM first: {stream_first}, two packets: {two_packets})",
+                    if with_reset {
+                        "RESET_STREAM"
+                    } else {
+                        "STOP_SENDING"
+                    }
+                );
+                assert_eq!(p.server_closed_with(), None, "{what}");
+                assert_eq!(p.server.accept_stream(), Some(StreamId(id)), "{what}");
+                assert_eq!(p.server.accept_stream(), None, "{what}");
+                if with_reset {
+                    assert_eq!(p.server.recv_reset(StreamId(id)), Some(0x10c), "{what}");
+                } else {
+                    assert_eq!(p.server.stop_requested(StreamId(id)), Some(0x10c), "{what}");
+                    let mut read = Vec::new();
+                    p.server.read(StreamId(id), |b| read.extend_from_slice(b));
+                    assert_eq!(read, b"hello", "{what}");
+                }
+                // The connection still works: the answers go out, and a
+                // second stream is served.
+                p.run(|_, _| {});
+                assert_eq!(p.server_closed_with(), None, "{what}, after the answers");
+                let mut next = Vec::new();
+                fr(&mut next, 0x0b, &[client_bidi(1), 2], b"hi");
+                p.inject(PN + 2, &next);
+                assert_eq!(
+                    p.server.accept_stream(),
+                    Some(StreamId(client_bidi(1))),
+                    "{what}"
+                );
+                // `run` holds a 64 KiB datagram buffer of its own.
+                m.within(128 * KIB, 10 * MS, &what);
+            }
+        }
+    }
+
+    // S9: stream 8 first. Streams 0 and 4 open with it (RFC 9000, 3.2).
+    let mut p = Pair::established(Config::default());
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x0b, &[client_bidi(2), 5], b"hello");
+    p.inject(PN, &payload);
+    assert_eq!(p.server_closed_with(), None, "a skipped stream id");
+    let mut opened = Vec::new();
+    while let Some(s) = p.server.accept_stream() {
+        opened.push(s.0);
+    }
+    assert_eq!(opened, [0, 4, 8], "a skipped stream id");
+    let mut read = Vec::new();
+    p.server
+        .read(StreamId(client_bidi(2)), |b| read.extend_from_slice(b));
+    assert_eq!(read, b"hello");
+
+    type Build = fn(&mut Vec<u8>);
+    let refused: [(&str, u64, Build); 5] = [
+        (
+            "RESET_STREAM with a final size below the data received",
+            code::FINAL_SIZE_ERROR,
+            |o| {
+                fr(o, 0x0a, &[0, 5], b"hello");
+                fr(o, 0x04, &[0, 0x10c, 1], &[]);
+            },
+        ),
+        (
+            "STREAM data past the final size of a reset",
+            code::FINAL_SIZE_ERROR,
+            |o| {
+                fr(o, 0x04, &[0, 0x10c, 0], &[]);
+                fr(o, 0x0a, &[0, 5], b"hello");
+            },
+        ),
+        (
+            "STREAM on a stream only the server may open",
+            code::STREAM_STATE_ERROR,
+            |o| fr(o, 0x0a, &[3, 5], b"hello"),
+        ),
+        (
+            "STOP_SENDING for a server stream never opened",
+            code::STREAM_STATE_ERROR,
+            |o| fr(o, 0x05, &[1, 0], &[]),
+        ),
+        (
+            "MAX_STREAM_DATA for a server stream never opened",
+            code::STREAM_STATE_ERROR,
+            |o| fr(o, 0x11, &[1, 1 << 20], &[]),
+        ),
+    ];
+    for (name, error, build) in refused {
+        let mut p = Pair::established(Config::default());
+        let m = mark();
+        let mut payload = Vec::new();
+        build(&mut payload);
+        p.inject(PN, &payload);
+        assert_eq!(p.server_closed_with(), Some(error), "{name}");
+        m.within(64 * KIB, 10 * MS, name);
+    }
 }

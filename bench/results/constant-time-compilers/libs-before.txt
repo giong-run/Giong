@@ -1,0 +1,14 @@
+== giong-tls: division instructions in src/pq, the library as Rust 1.80.0 builds it
+0000000000000000 <giong_tls::pq::mldsa::avx2::ntt>::   55:	div    %r10d
+0000000000000000 <giong_tls::pq::mldsa::avx2::inverse_ntt>::  236:	div    %r8w
+0000000000000000 <giong_tls::pq::mldsa::avx2::inverse_ntt>::  257:	div    %r9d
+giong-tls: a division in ML-KEM, SHA-3, ML-DSA, X25519 or P-384 (its time depends on its operands)
+== giong-quic: division instructions in src/pq, the library as Rust 1.85.0 builds it
+0000000000000000 <giong_quic::pq::mldsa::avx2::ntt>::   53:	div    %r11d
+0000000000000000 <giong_quic::pq::mldsa::avx2::inverse_ntt>::  21a:	div    %r9w
+0000000000000000 <giong_quic::pq::mldsa::avx2::inverse_ntt>::  230:	div    %esi
+giong-quic: a division in ML-KEM, SHA-3, ML-DSA, X25519 or P-384 (its time depends on its operands)
+== giong-tls: division instructions in src/pq, the library as Rust 1.100.1 builds it
+none
+== giong-quic: division instructions in src/pq, the library as Rust 1.100.1 builds it
+none
