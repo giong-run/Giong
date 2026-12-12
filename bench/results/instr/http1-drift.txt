@@ -1,0 +1,36 @@
+Where the io_uring http1 row of bench/instr/baseline.csv had drifted (2026-12-12).
+
+The row said 6197.7 instructions per request and main measured 6251.9 (+0.87%),
+so the check failed by chance on changes that add next to nothing: the merge
+queue measured 6260.2 (+1.01%) for a tree whose pull-request run had measured
+6254.6, and two CI runs of one tree differ by up to 0.13% a row.
+
+http1-drift.csv: scripts/instr.py measure --rounds 3 --cases
+http1,redis-get,web,tcp-echo,https at 44 commits of main, every one between
+#711 (which set the row to 6405.7) and #883 that changed src/ or giong-http/src/,
+on one 4-vCPU cloud VM (Intel Xeon 2.30 GHz, Linux 6.18.44, rustc 1.97.0,
+valgrind 3.22.0). Each line is the median of the rounds; baseline_io_uring_http1
+is the row as it stood at that commit.
+
+What it shows for io_uring http1:
+
+- The row was 13.8 under this VM's measurement on the day it was set (6405.7
+  against 6419.5 at #711).
+- No single change is behind the rest. The larger steps: #820 +14.0 (overload
+  control, off by default: the checks whether it is on), #777 +7.6 and #794
+  +6.0 (fixes in the stream ring and the send queue), #849 +6.4 (the wake path
+  without atomic read-modify-writes), #831 +5.1, #852 +3.1, #766 +3.0, #769
+  +2.9, #883 +3.0, the version change of 1.6.19 +2.9 (no source change: the
+  count moves by about 3 with the layout of the binary), against #880 -3.8,
+  #802 -2.0, #739 -2.0. None is past 0.25%, and each passed its own check.
+- #846, #847 and #848 lowered the row by their own measured difference (-64.2,
+  -130.3, -13.5 against -65.5, -133.2, -12.1 measured here), which carried the
+  offset through: +45.9 before them, +43.1 after.
+
+The row is now a measurement again: 6255.9, main eb384e0b (6251.9, 5 rounds)
+with the deferred-completion drain merged (+4.0 a request: one compare and
+branch more in each of a request's two parks).
+
+Rows of the same kind that are past half their tolerance on main (the merge
+queue's run of eb384e0b): io_uring redis-get +0.73%, mysql-query +0.67%; epoll
+redis-get +0.69%, mysql-query +0.79%; io_uring channel -0.94%.

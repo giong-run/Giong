@@ -120,11 +120,15 @@ req/s), 1 MB uploads (7,976 against 8,430) and the p99 of 1 KB uploads (172 agai
 201 µs). None of the three holds over 14 rounds: 1.024 (9) in the table above, 0.999 (7)
 with p99.9 1.000 (6) in `ab-upload-1mb.csv`, and a p99 of 0.985 (6).
 
-Instructions (`instr-check.txt`, one round): every instructions and allocations row
-within its limit of the baseline (`idle-https` resident memory reads 21% to 25% under the
-baseline on this VM, with 1.6.19 too; CI's runner is the reference for that row);
-`conn-churn` makes 63,008 `io_uring_enter` for 20,000 connections as on 1.6.19, `http1`
-42,014 and `tcp-echo` 42,008.
+Instructions (`instr-check.txt`, three rounds, with main eb384e0b merged): the change
+costs 4.0 instructions per operation on io_uring, a compare and a branch in each of the
+two parks an operation makes (`http1` 6251.9 to 6255.9, +0.06%; `tcp-echo` 3087.1 to
+3091.1; `redis-get` 6889.4 to 6893.6; five rounds each), and none on epoll. `conn-churn`
+makes 63,008 `io_uring_enter` for 20,000 connections as on 1.6.19, `http1` 42,014 and
+`tcp-echo` 42,008. The `http1` row of the baseline is re-measured here (6255.9): main was
+0.87% over it before this change, for the reasons `bench/results/instr/http1-drift.txt`
+lists commit by commit, and the merge queue measured +1.01% on a tree whose pull-request
+run had measured +0.92%.
 
 ## What it costs, and what is still behind
 

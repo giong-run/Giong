@@ -3,17 +3,14 @@
 Within the limits, but past half of one. If this pull request is not meant to move these, say in its description where the difference comes from:
 
 - channel (io_uring) instructions: 1384.4 -> 1371.4 (-0.94%, limit 1%)
-- http1 (io_uring) instructions: 6197.7 -> 6253.0 (+0.89%, limit 1%)
-- redis-get (io_uring) instructions: 6839.6 -> 6891.6 (+0.76%, limit 1%)
+- redis-get (io_uring) instructions: 6839.6 -> 6893.3 (+0.79%, limit 1%)
 - mysql-query (io_uring) instructions: 12618.5 -> 12707.6 (+0.71%, limit 1%)
 - idle-http1 (io_uring) rss_bytes: 1185.8 -> 1122.3 (-5.36%, limit 10%)
-- idle-h2-tls (io_uring) rss_bytes: 4682.8 -> 4364.3 (-6.80%, limit 10%)
-- idle-h2-tls (io_uring) allocations: 142.5 -> 141.7 (-0.55%, limit 1%)
+- idle-h2-tls (io_uring) allocations: 142.5 -> 141.4 (-0.74%, limit 1%)
 - udp-echo (epoll) instructions: 4099.7 -> 4075.8 (-0.58%, limit 1%)
-- redis-get (epoll) instructions: 7284.7 -> 7335.4 (+0.70%, limit 1%)
+- redis-get (epoll) instructions: 7284.7 -> 7334.7 (+0.69%, limit 1%)
 - mysql-query (epoll) instructions: 13093.7 -> 13197.7 (+0.79%, limit 1%)
-- idle-h2 (epoll) rss_bytes: 2605.1 -> 2451.5 (-5.90%, limit 10%)
-- idle-h2-tls (epoll) allocations: 141.6 -> 140.7 (-0.67%, limit 1%)
+- idle-h2-tls (epoll) allocations: 141.6 -> 140.4 (-0.85%, limit 1%)
 
 | driver | case | metric | baseline | now | change | limit | |
 |---|---|---|---:|---:|---:|---:|---|
@@ -31,25 +28,25 @@ Within the limits, but past half of one. If this pull request is not meant to mo
 | io_uring | tcp-echo | allocations | 1 | 1.0 | +0.00% | ±1% | ok |
 | io_uring | udp-echo | instructions | 3613.4 | 3625.4 | +0.33% | ±1% | ok |
 | io_uring | udp-echo | allocations | 1 | 1.0 | +0.00% | ±1% | ok |
-| io_uring | conn-churn | instructions | 9200.6 | 9200.7 | +0.00% | ±1% | ok |
+| io_uring | conn-churn | instructions | 9200.6 | 9201.3 | +0.01% | ±1% | ok |
 | io_uring | conn-churn | allocations | 8 | 8.0 | +0.00% | ±1% | ok |
 | io_uring | file-read | instructions | 189.8 | 190.0 | +0.13% | ±1% | ok |
 | io_uring | file-read | allocations | 0 | 0.0 | +0.00% | ±1% | ok |
-| io_uring | http1 | instructions | 6197.7 | 6253.0 | +0.89% | ±1% | ok |
+| io_uring | http1 | instructions | 6255.9 | 6256.1 | +0.00% | ±1% | ok |
 | io_uring | http1 | allocations | 0 | 0.0 | +0.00% | ±1% | ok |
-| io_uring | http1-browser | instructions | 13764.9 | 13802.1 | +0.27% | ±1% | ok |
+| io_uring | http1-browser | instructions | 13764.9 | 13800.6 | +0.26% | ±1% | ok |
 | io_uring | http1-browser | allocations | 0 | 0.0 | +0.00% | ±1% | ok |
-| io_uring | http1-client | instructions | 16140.7 | 16193.1 | +0.32% | ±1% | ok |
+| io_uring | http1-client | instructions | 16140.7 | 16193.7 | +0.33% | ±1% | ok |
 | io_uring | http1-client | allocations | 6.008 | 6.0 | +0.00% | ±1% | ok |
-| io_uring | h2 | instructions | 24380.6 | 24384.8 | +0.02% | ±1% | ok |
+| io_uring | h2 | instructions | 24380.6 | 24386.5 | +0.02% | ±1% | ok |
 | io_uring | h2 | allocations | 13.001 | 13.0 | -0.01% | ±1% | ok |
-| io_uring | h2-streams | instructions | 198450 | 198039.4 | -0.21% | ±0.5% | ok |
-| io_uring | h2-streams | allocations | 130.004 | 130.0 | +0.00% | ±0.5% | ok |
-| io_uring | https | instructions | 23389.8 | 23500.0 | +0.47% | ±1% | ok |
+| io_uring | h2-streams | instructions | 198450 | 197983.5 | -0.24% | ±0.5% | ok |
+| io_uring | h2-streams | allocations | 130.004 | 130.0 | -0.00% | ±0.5% | ok |
+| io_uring | https | instructions | 23389.8 | 23497.7 | +0.46% | ±1% | ok |
 | io_uring | https | allocations | 8.035 | 8.0 | +0.01% | ±1% | ok |
-| io_uring | web | instructions | 8717.8 | 8743.2 | +0.29% | ±1% | ok |
+| io_uring | web | instructions | 8717.8 | 8744.2 | +0.30% | ±1% | ok |
 | io_uring | web | allocations | 2 | 2.0 | +0.00% | ±1% | ok |
-| io_uring | redis-get | instructions | 6839.6 | 6891.6 | +0.76% | ±1% | ok |
+| io_uring | redis-get | instructions | 6839.6 | 6893.3 | +0.79% | ±1% | ok |
 | io_uring | redis-get | allocations | 2 | 2.0 | +0.00% | ±1% | ok |
 | io_uring | postgres-query | instructions | 9147.5 | 9170.5 | +0.25% | ±1% | ok |
 | io_uring | postgres-query | allocations | 14 | 14.0 | +0.00% | ±1% | ok |
@@ -62,11 +59,11 @@ Within the limits, but past half of one. If this pull request is not meant to mo
 | io_uring | idle-h2 | rss_bytes | 2662.4 | 2572.3 | -3.38% | ±10% | ok |
 | io_uring | idle-h2 | allocations | 22.04 | 22.1 | +0.14% | ±1% | ok |
 | io_uring | idle-https | heap_bytes | 911.4 | 911.4 | +0.00% | ±1% | ok |
-| io_uring | idle-https | rss_bytes | 3882.9 | 2912.3 | -25.00% | ±10% | **FAIL** |
-| io_uring | idle-https | allocations | 123.5 | 123.4 | -0.09% | ±1% | ok |
+| io_uring | idle-https | rss_bytes | 3882.9 | 3778.6 | -2.69% | ±10% | ok |
+| io_uring | idle-https | allocations | 123.5 | 123.4 | -0.05% | ±1% | ok |
 | io_uring | idle-h2-tls | heap_bytes | 3250.1 | 3250.1 | +0.00% | ±1% | ok |
-| io_uring | idle-h2-tls | rss_bytes | 4682.8 | 4364.3 | -6.80% | ±10% | ok |
-| io_uring | idle-h2-tls | allocations | 142.5 | 141.7 | -0.55% | ±1% | ok |
+| io_uring | idle-h2-tls | rss_bytes | 4682.8 | 4692.0 | +0.20% | ±10% | ok |
+| io_uring | idle-h2-tls | allocations | 142.5 | 141.4 | -0.74% | ±1% | ok |
 | epoll | spawn | instructions | 864.6 | 867.1 | +0.29% | ±1% | ok |
 | epoll | spawn | allocations | 0 | 0.0 | +0.00% | ±1% | ok |
 | epoll | yield | instructions | 301.3 | 301.1 | -0.08% | ±1% | ok |
@@ -81,25 +78,25 @@ Within the limits, but past half of one. If this pull request is not meant to mo
 | epoll | tcp-echo | allocations | 1 | 1.0 | +0.00% | ±1% | ok |
 | epoll | udp-echo | instructions | 4099.7 | 4075.8 | -0.58% | ±1% | ok |
 | epoll | udp-echo | allocations | 1 | 1.0 | +0.00% | ±1% | ok |
-| epoll | conn-churn | instructions | 7964.1 | 7957.3 | -0.09% | ±1% | ok |
+| epoll | conn-churn | instructions | 7964.1 | 7953.5 | -0.13% | ±1% | ok |
 | epoll | conn-churn | allocations | 7 | 7.0 | +0.00% | ±1% | ok |
-| epoll | file-read | instructions | 242.1 | 242.1 | +0.01% | ±3% | ok |
+| epoll | file-read | instructions | 242.1 | 242.1 | -0.00% | ±3% | ok |
 | epoll | file-read | allocations | 0.016 | 0.0 | +0.00% | ±1% | ok |
-| epoll | http1 | instructions | 6801.1 | 6830.2 | +0.43% | ±1% | ok |
+| epoll | http1 | instructions | 6801.1 | 6826.7 | +0.38% | ±1% | ok |
 | epoll | http1 | allocations | 0 | 0.0 | +0.00% | ±1% | ok |
-| epoll | http1-browser | instructions | 14272.6 | 14322.7 | +0.35% | ±1% | ok |
+| epoll | http1-browser | instructions | 14272.6 | 14324.2 | +0.36% | ±1% | ok |
 | epoll | http1-browser | allocations | 0 | 0.0 | +0.00% | ±1% | ok |
-| epoll | http1-client | instructions | 16854.2 | 16823.0 | -0.19% | ±1% | ok |
+| epoll | http1-client | instructions | 16854.2 | 16827.3 | -0.16% | ±1% | ok |
 | epoll | http1-client | allocations | 6 | 6.0 | +0.00% | ±1% | ok |
-| epoll | h2 | instructions | 25120.1 | 25008.9 | -0.44% | ±1% | ok |
-| epoll | h2 | allocations | 13 | 13.0 | +0.01% | ±1% | ok |
-| epoll | h2-streams | instructions | 198483 | 198732.8 | +0.13% | ±0.5% | ok |
+| epoll | h2 | instructions | 25120.1 | 25013.1 | -0.43% | ±1% | ok |
+| epoll | h2 | allocations | 13 | 13.0 | +0.00% | ±1% | ok |
+| epoll | h2-streams | instructions | 198483 | 198605.2 | +0.06% | ±0.5% | ok |
 | epoll | h2-streams | allocations | 130.004 | 130.0 | -0.00% | ±0.5% | ok |
-| epoll | https | instructions | 24086.2 | 24124.4 | +0.16% | ±1% | ok |
+| epoll | https | instructions | 24086.2 | 24122.8 | +0.15% | ±1% | ok |
 | epoll | https | allocations | 8 | 8.0 | +0.00% | ±1% | ok |
-| epoll | web | instructions | 9273 | 9312.2 | +0.42% | ±1% | ok |
+| epoll | web | instructions | 9273 | 9313.3 | +0.43% | ±1% | ok |
 | epoll | web | allocations | 2 | 2.0 | +0.00% | ±1% | ok |
-| epoll | redis-get | instructions | 7284.7 | 7335.4 | +0.70% | ±1% | ok |
+| epoll | redis-get | instructions | 7284.7 | 7334.7 | +0.69% | ±1% | ok |
 | epoll | redis-get | allocations | 2 | 2.0 | +0.00% | ±1% | ok |
 | epoll | postgres-query | instructions | 9623.7 | 9659.7 | +0.37% | ±1% | ok |
 | epoll | postgres-query | allocations | 14 | 14.0 | +0.00% | ±1% | ok |
@@ -109,131 +106,12 @@ Within the limits, but past half of one. If this pull request is not meant to mo
 | epoll | idle-http1 | rss_bytes | 1232.9 | 1177.6 | -4.49% | ±10% | ok |
 | epoll | idle-http1 | allocations | 2.03 | 2.0 | +0.00% | ±1% | ok |
 | epoll | idle-h2 | heap_bytes | 2246.3 | 2246.3 | +0.00% | ±1% | ok |
-| epoll | idle-h2 | rss_bytes | 2605.1 | 2451.5 | -5.90% | ±10% | ok |
+| epoll | idle-h2 | rss_bytes | 2605.1 | 2484.2 | -4.64% | ±10% | ok |
 | epoll | idle-h2 | allocations | 21.03 | 21.1 | +0.19% | ±1% | ok |
 | epoll | idle-https | heap_bytes | 968.1 | 968.1 | +0.00% | ±1% | ok |
-| epoll | idle-https | rss_bytes | 3708.9 | 2928.6 | -21.04% | ±10% | **FAIL** |
-| epoll | idle-https | allocations | 122.4 | 122.4 | -0.03% | ±1% | ok |
+| epoll | idle-https | rss_bytes | 3708.9 | 3803.1 | +2.54% | ±10% | ok |
+| epoll | idle-https | allocations | 122.4 | 122.4 | +0.00% | ±1% | ok |
 | epoll | idle-h2-tls | heap_bytes | 3210.8 | 3210.8 | +0.00% | ±1% | ok |
-| epoll | idle-h2-tls | rss_bytes | 4401.6 | 4216.8 | -4.20% | ±10% | ok |
-| epoll | idle-h2-tls | allocations | 141.6 | 140.7 | -0.67% | ±1% | ok |
-
-Outside the limits. If the change is meant to cost or save this much, take the new baseline this job measured (the `instr` artifact, `baseline.csv`, also printed below) and commit it as `bench/instr/baseline.csv` in the same pull request, saying why in its description. Otherwise, find what made the hot path slower: `callgrind_annotate` on a dump from `bench/instr` (README) shows where.
-
-idle-https (io_uring) rss_bytes: 3882.9 -> 2912.3 (-25.00%, limit 10%)
-idle-https (epoll) rss_bytes: 3708.9 -> 2928.6 (-21.04%, limit 10%)
-
-== the baseline measured now:
-
-# scripts/instr.py, 1 rounds, 2000 operations after 500 of warm-up, 2000 idle connections
-# rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
-# valgrind: valgrind-3.22.0
-# kernel: 6.18.44-fc-v1607
-# driver io_uring: io_uring (named by GIONG_DRIVER), using packed-buffers, registered-ring, zero-copy-send, linked-deadlines
-# driver epoll: epoll (named by GIONG_DRIVER)
-# cpu: Intel(R) Xeon(R) Processor @ 2.30GHz
-# The median of the rounds; a measurement more than tolerance_pct away from
-# value, either way, fails `scripts/instr.py check`. Raw rounds:
-# bench/results/instr/raw.csv. Refresh: bench/instr/README.md.
-driver,case,metric,value,tolerance_pct
-io_uring,spawn,instructions,897.4,1
-io_uring,spawn,allocations,0.000,1
-io_uring,yield,instructions,316.2,1
-io_uring,yield,allocations,0.000,1
-io_uring,oneshot,instructions,190.1,1
-io_uring,oneshot,allocations,0.000,1
-io_uring,channel,instructions,1371.4,1
-io_uring,channel,allocations,0.000,1
-io_uring,timeout,instructions,98.1,1
-io_uring,timeout,allocations,0.000,1
-io_uring,tcp-echo,instructions,3091.1,1
-io_uring,tcp-echo,allocations,1.000,1
-io_uring,udp-echo,instructions,3625.4,1
-io_uring,udp-echo,allocations,1.000,1
-io_uring,conn-churn,instructions,9200.7,1
-io_uring,conn-churn,allocations,8.000,1
-io_uring,file-read,instructions,190.0,1
-io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6253.0,1
-io_uring,http1,allocations,0.000,1
-io_uring,http1-browser,instructions,13802.1,1
-io_uring,http1-browser,allocations,0.000,1
-io_uring,http1-client,instructions,16193.1,1
-io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,24384.8,1
-io_uring,h2,allocations,13.000,1
-io_uring,h2-streams,instructions,198039.4,0.5
-io_uring,h2-streams,allocations,130.005,0.5
-io_uring,https,instructions,23500.0,1
-io_uring,https,allocations,8.036,1
-io_uring,web,instructions,8743.2,1
-io_uring,web,allocations,2.000,1
-io_uring,redis-get,instructions,6891.6,1
-io_uring,redis-get,allocations,2.000,1
-io_uring,postgres-query,instructions,9170.5,1
-io_uring,postgres-query,allocations,14.000,1
-io_uring,mysql-query,instructions,12707.6,1
-io_uring,mysql-query,allocations,23.000,1
-io_uring,idle-http1,heap_bytes,1031.8,1
-io_uring,idle-http1,rss_bytes,1122.3,10
-io_uring,idle-http1,allocations,2.030,1
-io_uring,idle-h2,heap_bytes,2286.2,1
-io_uring,idle-h2,rss_bytes,2572.3,10
-io_uring,idle-h2,allocations,22.070,1
-io_uring,idle-https,heap_bytes,911.4,1
-io_uring,idle-https,rss_bytes,2912.3,10
-io_uring,idle-https,allocations,123.390,1
-io_uring,idle-h2-tls,heap_bytes,3250.1,1
-io_uring,idle-h2-tls,rss_bytes,4364.3,10
-io_uring,idle-h2-tls,allocations,141.710,1
-epoll,spawn,instructions,867.1,1
-epoll,spawn,allocations,0.000,1
-epoll,yield,instructions,301.1,1
-epoll,yield,allocations,0.000,1
-epoll,oneshot,instructions,190.1,1
-epoll,oneshot,allocations,0.000,1
-epoll,channel,instructions,1341.1,1
-epoll,channel,allocations,0.000,1
-epoll,timeout,instructions,98.1,1
-epoll,timeout,allocations,0.000,1
-epoll,tcp-echo,instructions,3683.4,1
-epoll,tcp-echo,allocations,1.000,1
-epoll,udp-echo,instructions,4075.8,1
-epoll,udp-echo,allocations,1.000,1
-epoll,conn-churn,instructions,7957.3,1
-epoll,conn-churn,allocations,7.000,1
-epoll,file-read,instructions,242.1,3
-epoll,file-read,allocations,0.016,1
-epoll,http1,instructions,6830.2,1
-epoll,http1,allocations,0.000,1
-epoll,http1-browser,instructions,14322.7,1
-epoll,http1-browser,allocations,0.000,1
-epoll,http1-client,instructions,16823.0,1
-epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,25008.9,1
-epoll,h2,allocations,13.001,1
-epoll,h2-streams,instructions,198732.8,0.5
-epoll,h2-streams,allocations,130.003,0.5
-epoll,https,instructions,24124.4,1
-epoll,https,allocations,8.000,1
-epoll,web,instructions,9312.2,1
-epoll,web,allocations,2.000,1
-epoll,redis-get,instructions,7335.4,1
-epoll,redis-get,allocations,2.000,1
-epoll,postgres-query,instructions,9659.7,1
-epoll,postgres-query,allocations,14.000,1
-epoll,mysql-query,instructions,13197.7,1
-epoll,mysql-query,allocations,23.000,1
-epoll,idle-http1,heap_bytes,1088.2,1
-epoll,idle-http1,rss_bytes,1177.6,10
-epoll,idle-http1,allocations,2.030,1
-epoll,idle-h2,heap_bytes,2246.3,1
-epoll,idle-h2,rss_bytes,2451.5,10
-epoll,idle-h2,allocations,21.070,1
-epoll,idle-https,heap_bytes,968.1,1
-epoll,idle-https,rss_bytes,2928.6,10
-epoll,idle-https,allocations,122.360,1
-epoll,idle-h2-tls,heap_bytes,3210.8,1
-epoll,idle-h2-tls,rss_bytes,4216.8,10
-epoll,idle-h2-tls,allocations,140.650,1
+| epoll | idle-h2-tls | rss_bytes | 4401.6 | 4603.9 | +4.60% | ±10% | ok |
+| epoll | idle-h2-tls | allocations | 141.6 | 140.4 | -0.85% | ±1% | ok |
 
