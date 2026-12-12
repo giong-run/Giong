@@ -480,6 +480,23 @@
 # by 64.2, 130.3 and 13.5 (the offset went through them unchanged). Two CI
 # runs of one tree differ by up to 0.13% a row (http1 6254.6 and 6260.2 for
 # this change before the merge), so a row 0.9% off fails by chance.
+# redis-get and mysql-query instructions, both drivers, re-measured: main
+# f1af247d read redis-get 6893.4 (io_uring) and 7334.8 (epoll) and mysql-query
+# 12707.6 and 13197.7 (scripts/instr.py, 5 rounds, the VM of the note above),
+# 0.69% to 0.79% over rows that had only ever been moved by a change's own
+# difference. Per commit (bench/results/instr/db-rows-drift.csv with
+# db-rows-drift.txt, 58 commits of main from #711 to #883): redis-get #809
+# +37.0 on both drivers, #739 +37.1 (io_uring), #849 +15, #794 +9.9
+# (io_uring), #766 +9.0, #820 +6.4 (io_uring), #881 +4.0 (io_uring), #831 -28;
+# mysql-query #827 +73.0 on both drivers, #739 +37.0 (io_uring), #849 +15.0,
+# #794 +9.9 and #777 +6.0 (io_uring), #766 +9.0, #881 +4.0 (io_uring), #831
+# -30.0 and -28.0, and steps of exactly 14.0 either way at seven commits that
+# change nothing under the case (the layout of the binary). #809's step was a
+# second future around every Redis command, taken out with this re-measure
+# (changelog.d/perf-redis-one-future.md): redis-get 6893.4 to 6861.4 and
+# 7334.8 to 7302.7, the new rows. The others are what the changes do (#739:
+# a linked deadline's own user_data; #827: result sets kept one by one), so
+# the mysql-query rows are main as measured.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
@@ -513,11 +530,11 @@ io_uring,https,instructions,23389.8,1
 io_uring,https,allocations,8.035,1
 io_uring,web,instructions,8717.8,1
 io_uring,web,allocations,2.000,1
-io_uring,redis-get,instructions,6839.6,1
+io_uring,redis-get,instructions,6861.4,1
 io_uring,redis-get,allocations,2.000,1
 io_uring,postgres-query,instructions,9147.5,1
 io_uring,postgres-query,allocations,14.000,1
-io_uring,mysql-query,instructions,12618.5,1
+io_uring,mysql-query,instructions,12707.6,1
 io_uring,mysql-query,allocations,23.000,1
 io_uring,idle-http1,heap_bytes,1031.6,1
 io_uring,idle-http1,rss_bytes,1185.8,10
@@ -563,11 +580,11 @@ epoll,https,instructions,24086.2,1
 epoll,https,allocations,8.000,1
 epoll,web,instructions,9273.0,1
 epoll,web,allocations,2.000,1
-epoll,redis-get,instructions,7284.7,1
+epoll,redis-get,instructions,7302.7,1
 epoll,redis-get,allocations,2.000,1
 epoll,postgres-query,instructions,9623.7,1
 epoll,postgres-query,allocations,14.000,1
-epoll,mysql-query,instructions,13093.7,1
+epoll,mysql-query,instructions,13197.7,1
 epoll,mysql-query,allocations,23.000,1
 epoll,idle-http1,heap_bytes,1088.2,1
 epoll,idle-http1,rss_bytes,1232.9,10

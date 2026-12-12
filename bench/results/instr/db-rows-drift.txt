@@ -1,0 +1,56 @@
+Where the redis-get and mysql-query rows of bench/instr/baseline.csv had drifted
+(2026-12-12). The same question as http1-drift.txt, for the database clients.
+
+On main f1af247d the rows were off by +0.79% (io_uring redis-get, 6839.6 against
+6893.4 measured), +0.69% (epoll redis-get, 7284.7 against 7334.8), +0.71%
+(io_uring mysql-query, 12618.5 against 12707.6) and +0.79% (epoll mysql-query,
+13093.7 against 13197.7): past half their limit of 1%, where a change that adds
+nothing fails by chance (two CI runs of one tree differ by up to 0.13% a row).
+
+db-rows-drift.csv: scripts/instr.py measure --rounds 3 --cases
+redis-get,mysql-query,postgres-query at the 58 commits of main from #711 to #883
+that changed src/, giong-redis/src/, giong-mysql/src/ or giong-postgres/src/
+(git log 15f4f6a3^..eb384e0b -- src giong-redis/src giong-mysql/src
+giong-postgres/src), in the order of main, on the VM of http1-drift.txt. Each
+line is the median of the rounds; the baseline_ columns are the rows as they
+stood at that commit. The rows were not measurements at #711 either: redis-get
+32.2 over (io_uring) and 19.6 under (epoll), mysql-query 38.0 over and 27.9
+under.
+
+Steps of 3.3 instructions or more, per case (io_uring / epoll where they differ):
+
+- redis-get: #739 +37.1 / 0, #766 +9.0, #794 +9.9 / -5.0, #796 -6.9 / -5.0,
+  #809 +37.0, #820 +6.4 / +0.9, #831 -28.0 / -26.3, #846 -136.1 / -507.4,
+  #847 -161.2 / +4.1, #848 -38.5 / -36.1, #849 +15.
+- mysql-query: #739 +37.0 / 0, #766 +9.0, #777 +6.0 / 0, #794 +9.9 / -2.1,
+  #820 +4.0, #827 +73.0, #831 -30.0 / -28.0, #846 0 / -371.0, #847 -161.1 /
+  +4.0, #848 -34.0 / -36.0, #849 +15.0. And a step of exactly 14.0, up or
+  down, on both drivers at seven commits that change nothing the case runs
+  (#719, #720, #736, #763, #778, #785, #807; #721 and #798 hold one too): the
+  count has two values 14.0 apart with the layout of the binary.
+- postgres-query (rows within half their limit, +0.25% and +0.37%, left as
+  they are): #739 +37.0 / 0, #762 +8.0, #766 +9.0, #777 +6.0 / 0, #794 +9.9 /
+  -2.1, #796 +8.0 / +12.0, #820 +4.0, #831 -28.0, #846 0 / -371.0, #847
+  -161.1 / +4.0, #848 -31.0, #849 +15.0.
+- #881, after the table: +4.0 on io_uring for each case.
+
+What each large step is:
+
+- #809 (Redis Cluster) +37.0 on every Redis command: Conn::send became an
+  async fn that only awaits send_with, which takes one more argument for the
+  cluster client. A second future around the first, moved and polled for every
+  command. Waste: send now returns send_with's future (redis-get 6893.4 to
+  6861.4 on io_uring, 7334.8 to 7302.7 on epoll, 5 rounds each).
+- #739 +37 on io_uring for every database operation, which all run under a
+  response timeout: an operation with a linked deadline carries a user_data of
+  its own, so that a late cancel cannot hit the operation that took its slot.
+  A fix, and its cost.
+- #827 (query_sets and row streaming) +73.0 per MySQL query: the statement is
+  made ready in a function both kinds of query share, a slot keeps its result
+  sets one by one, and the reader asks which kind it serves. What the feature
+  does; not trimmed.
+- #849 +15 everywhere: the wake path without atomic read-modify-writes (fewer
+  cycles for more instructions, recorded with that change).
+
+The four rows are measurements again: redis-get with the second future gone,
+mysql-query as main measured.
