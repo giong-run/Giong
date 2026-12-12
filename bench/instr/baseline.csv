@@ -480,6 +480,19 @@
 # by 64.2, 130.3 and 13.5 (the offset went through them unchanged). Two CI
 # runs of one tree differ by up to 0.13% a row (http1 6254.6 and 6260.2 for
 # this change before the merge), so a row 0.9% off fails by chance.
+# io_uring channel and epoll udp-echo instructions, re-measured on main
+# 49d0915e (1.6.20; scripts/instr.py measure, 5 rounds, the same VM, rustc and
+# valgrind as the rows above; CI reads both to the same decimal): 1384.4 ->
+# 1371.4 and 4099.7 -> 4075.8. Neither was a measurement any more
+# (bench/results/instr/core-rows-drift.csv with core-rows-drift.txt, 28
+# commits of main). #831 made every wake 7 instructions cheaper on both
+# drivers (channel -14.0, udp-echo -14.0: the compiler stopped putting the
+# hand-off to another thread inside the waker, which had made the waker save
+# three more registers on every wake; `WorkerShared::inject` is now marked
+# never to be inlined, the same machine code as main) and moved four other
+# rows, not these two. epoll udp-echo was also 12.9 lower since #769 (stated
+# in its README, row left), and moved by -5.0, +4.0, -6.0, +9.0 and +1.0 up to
+# #802, #820, #848, #849 and #853 with the row left each time.
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,900.4,1
 io_uring,spawn,allocations,0.000,1
@@ -487,7 +500,7 @@ io_uring,yield,instructions,316.2,1
 io_uring,yield,allocations,0.000,1
 io_uring,oneshot,instructions,190.1,1
 io_uring,oneshot,allocations,0.000,1
-io_uring,channel,instructions,1384.4,1
+io_uring,channel,instructions,1371.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
@@ -543,7 +556,7 @@ epoll,timeout,instructions,98.1,1
 epoll,timeout,allocations,0.000,1
 epoll,tcp-echo,instructions,3679.4,1
 epoll,tcp-echo,allocations,1.000,1
-epoll,udp-echo,instructions,4099.7,1
+epoll,udp-echo,instructions,4075.8,1
 epoll,udp-echo,allocations,1.000,1
 epoll,conn-churn,instructions,7964.1,1
 epoll,conn-churn,allocations,7.000,1

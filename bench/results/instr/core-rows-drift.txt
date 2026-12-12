@@ -1,0 +1,55 @@
+Where the io_uring channel and epoll udp-echo rows of bench/instr/baseline.csv
+had drifted (2026-12-12).
+
+The rows said 1384.4 and 4099.7 instructions per operation and main (1.6.20,
+49d0915e) measures 1371.4 (-0.94%) and 4075.8 (-0.58%). channel does no I/O
+and reads the same to the decimal on every CI runner and on this VM, so that
+row could not fail by chance, but a change that took one more instruction off
+a channel operation would have failed the check for it.
+
+core-rows-drift.csv: scripts/instr.py measure --cases
+channel,yield,spawn,oneshot,udp-echo at 28 commits of main, in the order of
+main: the 15 from #846 to #881 that changed src/ (git log f9b5a2b4^..f1af247d
+-- src), 12 earlier points back to #673 that bracket the steps, and 1.6.20.
+3 rounds each, 5 on 1.6.20; one 4-vCPU cloud VM (Intel Xeon 2.30 GHz, Linux
+6.18.44, rustc 1.97.0, valgrind 3.22.0). Each line is the median of the
+rounds; a row_ column is the baseline row as it stood at that commit. Before
+#846 the lines are not neighbours on main, so a step between two of them can
+belong to a commit in between; the two steps named below have their parent
+measured (#831: bb6f6bc0) or the change's own data in the repository (#769:
+bench/results/quiet-release/instr-main.csv and instr-change.csv).
+
+What it shows:
+
+- #831 (the memory limit) made every wake 7 instructions cheaper on both
+  drivers: yield -7.0, spawn -7.0, channel -14.0, udp-echo -14.0 (and -28 on a
+  redis-get, a mysql-query and a postgres-query, four wakes each:
+  db-rows-drift.csv). It moved the rows of io_uring yield and of epoll spawn,
+  yield and channel, and left io_uring channel and epoll udp-echo where they
+  were (io_uring spawn too: 3.0 off today, inside half its tolerance).
+- #831 changes no code a wake runs. callgrind on the yield case (2000 yields)
+  at its parent and at it: 642,479 -> 628,479 instructions, all of it in
+  `TaskWaker::wake_by_ref`, 110,000 -> 96,000 (55 -> 48 a wake); every other
+  function counts the same. Up to #831 the compiler put
+  `WorkerShared::inject` (the hand-off to another thread's worker: a lock, a
+  push, the doorbell) inside the waker, and the waker then saved five
+  registers on entry instead of two, on every wake, though a wake on the
+  task's own thread never runs that code. #831 added one more caller of
+  `inject` (`RuntimeShared::run_on_each`) and the compiler has kept it a
+  function of its own since.
+- That was the compiler's choice, so it could turn back with any change. This
+  change marks `inject` `#[inline(never)]`: bench-instr built from main and
+  from main with the attribute disassembles to the same text (objdump -d,
+  8,287,048 bytes both), so nothing moves today and the 7 instructions stay.
+- epoll udp-echo, since #770 took its row from main (4470.6): #769 -12.9
+  (its own README says so and calls it the compiler's layout; the row stayed),
+  -5.0 between #780 and #802, +4.0 between #802 and #820, #831 -14.0, #848
+  -6.0, #849 +9.0, #853 +1.0, none of which moved the row; #766 +3.0 and #846
+  -373.9 moved it by as much. Sum of the first seven: -23.9, the distance
+  today.
+- io_uring channel, since the row was a measurement (1375.4 from #673 to
+  #739): #769 +1.0 and #831 -14.0 did not move the row; #766 +3.0, #847 -8.0,
+  #848 -12.0 and #849 +26.0 moved it by as much. Sum of the first two: -13.0,
+  the distance today.
+
+Both rows are measurements again: 1371.4 and 4075.8 on 49d0915e, 5 rounds.
