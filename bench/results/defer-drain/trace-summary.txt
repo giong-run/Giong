@@ -1,0 +1,45 @@
+# 1 s of kernel events on the server's CPU (tracefs), per response; server on 1 core, 64 connections, closed loop.
+# Events: raw_syscalls:sys_enter (426 = io_uring_enter), io_uring:io_uring_submit_req, io_uring_complete, sched:sched_waking.
+
+## giong-1.6.19 (adaptive receives: single-shot here)
+  io_uring_complete                                    2.000/response
+  submit RECV                                          1.000/response
+  submit SEND                                          1.000/response
+  waking lab-loadgen                                   0.127/response
+  syscall 426                                          0.031/response
+  sends per io_uring_enter: mean 32.0 p10 29 p50 31 p90 34; enters with 0 sends 0
+
+## giong-this-branch (adaptive receives: multishot here)
+  io_uring_complete                                    2.002/response
+  submit SEND                                          1.000/response
+  io_uring_local_work_run                              0.063/response
+  waking lab-loadgen                                   0.061/response
+  syscall 426                                          0.047/response
+  sends per io_uring_enter: mean 63.3 p10 64 p50 64 p90 64; enters with 0 sends 7492
+
+## monoio-0.2.4
+  io_uring_complete                                    2.000/response
+  submit RECV                                          1.000/response
+  submit SEND                                          1.000/response
+  waking lab-loadgen                                   0.091/response
+  syscall 426                                          0.031/response
+  sends per io_uring_enter: mean 32.0 p10 14 p50 29 p90 50; enters with 0 sends 1
+
+## giong-1.6.19, GIONG_RECV_MODE=multishot
+  waking lab-loadgen                                   0.244/response
+  syscall 426                                          0.025/response
+  sends per io_uring_enter: mean 40.1 p10 40 p50 40 p90 40; enters with 0 sends 1
+  io_uring_local_work_run by count, in 1 s: 5967 runs of 20, 242 of 21, 2 of 19
+
+## giong-this-branch, GIONG_RECV_MODE=single
+  submit RECV                                          1.000/response
+  waking lab-loadgen                                   0.107/response
+  syscall 426                                          0.031/response
+  sends per io_uring_enter: mean 32.0 p10 29 p50 32 p90 35; enters with 0 sends 0
+  io_uring_local_work_run by count, in 1 s: 7 runs of 2, 3 of 1, 2 of 5
+
+## giong-this-branch (adaptive), a second run
+  waking lab-loadgen                                   0.053/response
+  syscall 426                                          0.047/response
+  sends per io_uring_enter: mean 63.4 p10 64 p50 64 p90 64; enters with 0 sends 5144
+  io_uring_local_work_run by count, in 1 s: 7512 runs of 20, 2326 of 4, 180 of 3
