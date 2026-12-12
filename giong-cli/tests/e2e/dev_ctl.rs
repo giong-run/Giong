@@ -1288,10 +1288,18 @@ fn status_names_recent_panics_and_the_builds_warnings() {
     let _ = s.read_to_string(&mut out);
     assert!(out.starts_with("HTTP/1.1 500"), "{out}");
     let mut v = status(&dir, port);
+    // Both halves of it: the request from the log line on stdout, the place
+    // from the panic hook's lines on stderr, read in either order.
     wait_for("the panic in status", Duration::from_secs(10), || {
         v = status(&dir, port);
-        v["data"]["recent_errors"][0]["route"] == "/boom"
+        let e = &v["data"]["recent_errors"][0];
+        e["route"] == "/boom" && !e["file"].is_null()
     });
+    assert_eq!(
+        v["data"]["recent_errors"].as_array().map(Vec::len),
+        Some(1),
+        "{v:#}"
+    );
     let e = &v["data"]["recent_errors"][0];
     assert_eq!(e["message"], "no user 7", "{v:#}");
     assert_eq!(e["method"], "GET", "{v:#}");
