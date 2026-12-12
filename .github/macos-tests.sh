@@ -32,7 +32,9 @@ limited() {
 cargo test --workspace --all-features --no-run --message-format=json 2>/dev/null \
   | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
            | [.package_id, .target.name, .executable, .manifest_path] | @tsv' \
-  > logs/binaries.tsv
+  > logs/binaries.all.tsv
+# Scratch branch: giong-cli only.
+grep giong-cli logs/binaries.all.tsv > logs/binaries.tsv
 
 status=0
 total_p=0; total_f=0; total_i=0; total_h=0
