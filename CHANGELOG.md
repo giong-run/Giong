@@ -23,9 +23,8 @@ and tasks woken together run in order, so ten HTTP/2 requests at once cost 0.5% 
 instructions with it instead of up to 8.7%, and batches keep their size; `yield_now` in a
 loop still takes 21% more with it on. ML-DSA's AVX2 transform holds no division instruction
 on Rust 1.80 to 1.85 either (the operands were public), and CI now runs the constant-time
-checks on three compilers. `giong dev status` lists a panic once whichever line arrives
-first, and `giong dev --warm` no longer risks a `SIGHUP` to the whole service on macOS when
-it stops a warm build.
+checks on three compilers. `giong dev status` lists a panic once, whichever of its two
+lines the dev server reads first.
 
 ## [1.6.19] - 2026-12-12
 
