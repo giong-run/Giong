@@ -887,6 +887,12 @@ impl Ring {
         self.cq_head_local == self.cq_tail()
     }
 
+    /// How many completions wait in the completion queue.
+    #[inline]
+    pub(crate) fn cq_len(&self) -> u32 {
+        self.cq_tail().wrapping_sub(self.cq_head_local)
+    }
+
     /// The kernel's completion tail, for [`next_cqe`](Self::next_cqe):
     /// completions up to it are written.
     #[inline]

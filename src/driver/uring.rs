@@ -127,6 +127,12 @@ const BUSY_ON_MAX: u16 = 1536;
 /// busy (see [`Uring::note_busy`]).
 const BUSY_BATCH: u32 = 16;
 
+/// Completions a park must bring before [`Uring::drain_deferred`] looks for
+/// more: the deferred task work Linux 6.13 and newer run in one pass
+/// (`IO_LOCAL_TW_DEFAULT_MAX`). A park that brought fewer did not stop at
+/// that limit, and what the kernel flags then arrived during the enter: it
+/// is the next park's, as it always was.
+const DRAIN_MIN: u32 = 20;
 /// The most extra enters [`Uring::drain_deferred`] makes in one park, each
 /// of which brings 20 deferred completions or more.
 const DRAIN_ENTERS_MAX: u32 = 16;
@@ -2298,13 +2304,15 @@ impl Uring {
                 _ => super::event_loop_failed("io_uring_enter", e),
             }
         }
-        // The kernel may have left completions behind: see `drain_deferred`.
-        if self.ring.taskrun() {
-            self.drain_deferred();
-        }
         // `reap`, and the saturation score of a park that brought
         // completions (one that brought none changes nothing).
-        if !self.ring.cq_is_empty() {
+        let ready = self.ring.cq_len();
+        if ready != 0 {
+            // A full pass of the kernel's, with more flagged: the rest of
+            // the batch is collected now (see `drain_deferred`).
+            if ready >= DRAIN_MIN && self.ring.taskrun() {
+                self.drain_deferred();
+            }
             self.reap_now();
             self.note_busy(waiting);
         }
@@ -2329,6 +2337,12 @@ impl Uring {
     /// on one core (`bench/results/defer-drain/`). Kernels before 6.13 and
     /// the other ring tiers run all their task work in one enter and never
     /// leave the flag up, so nothing changes there.
+    ///
+    /// Only a park that brought a full pass ([`DRAIN_MIN`]) looks: the flag
+    /// is also up when work arrived while the enter ran (an accepted
+    /// connection's first bytes, the answer to a send), and fetching that
+    /// at once would add an enter to turns that have little to do, one per
+    /// connection made and closed in the `conn-churn` count.
     ///
     /// Bounded: the flag can stay set after the work has run (see
     /// [`has_completions`](Self::has_completions)), so an enter that brings
