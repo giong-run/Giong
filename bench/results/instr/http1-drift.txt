@@ -1,0 +1,45 @@
+Where the io_uring http1 row of bench/instr/baseline.csv had drifted (2026-12-12).
+
+The row said 6197.7 instructions per request and main measured 6251.9 (+0.87%),
+so the check failed by chance on changes that add next to nothing: the merge
+queue measured 6260.2 (+1.01%) for a tree whose pull-request run had measured
+6254.6, and two CI runs of one tree differ by up to 0.13% a row.
+
+http1-drift.csv: scripts/instr.py measure --rounds 3 --cases
+http1,redis-get,web,tcp-echo,https at 55 commits of main: the 53 from #711
+(which set the row to 6405.7) to #883 that changed src/ or giong-http/src/
+(git log 15f4f6a3^..eb384e0b -- src giong-http/src), and #780 and #882, which
+changed neither. One 4-vCPU cloud VM (Intel Xeon 2.30 GHz, Linux 6.18.44,
+rustc 1.97.0, valgrind 3.22.0). Each line is the median of the rounds, in the
+order of main; baseline_io_uring_http1 is the row as it stood at that commit.
+The other columns are there for the cases that share the path; commits that
+changed only giong-web, giong-redis or giong-tls are not in the list, so a
+step in those columns can belong to a commit between two lines.
+
+What it shows for io_uring http1:
+
+- The row was 13.8 under this VM's measurement on the day it was set (6405.7
+  against 6419.5 at #711).
+- No single change is behind the rest. The steps past 3.2: #820 +13.0
+  (overload control, off by default: the checks whether it is on, +13.0 on
+  epoll too), #777 +7.6 and #794 +6.0 (fixes in the stream ring and the send
+  queue, io_uring only), #849 +6.4 (the wake path without atomic
+  read-modify-writes), #831 +6.3 (the memory limit, off by default), against
+  #739 -5.1 and #880 -3.8. The largest is 0.20%, and each passed its own check.
+- Steps of 3.2 or less cannot be given to a change: the count moves that much
+  at commits that change no code the case runs (#854, a test: +2.4; #855, a CI
+  file: -2.3; #735: +3.1; the 1.6.19 release and #882 in giong-cli: +2.9),
+  with the layout of the binary. #766, #769, #852, #874, #872 and #883 are of
+  that size.
+- #846, #847 and #848 lowered the row by their own measured difference (-64.2,
+  -130.3, -13.5 against -65.5, -132.3, -12.2 measured here), which carried the
+  offset through: +45.9 before them, +43.1 after.
+
+The row is now a measurement again: 6255.9, main eb384e0b (6251.9, 5 rounds)
+with the deferred-completion drain merged (+4.0 a request: one compare and
+branch more in each of a request's two parks; the same 4.0 on tcp-echo and
+4.2 on redis-get, nothing on epoll).
+
+Rows of the same kind that are past half their tolerance on main (the merge
+queue's run of eb384e0b): io_uring redis-get +0.73%, mysql-query +0.67%; epoll
+redis-get +0.69%, mysql-query +0.79%; io_uring channel -0.94%.
