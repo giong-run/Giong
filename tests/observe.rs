@@ -278,6 +278,10 @@ fn a_profile_times_polls_by_spawn_location() {
         assert!(observe::take_profile().is_empty());
         h.set_profiling(true);
         assert!(h.is_profiling());
+        // Workers notice at their next batch of tasks: from there on every
+        // poll of `busy` is timed, its first too, which `Builder::lifo_slot`
+        // (`GIONG_LIFO_SLOT=1`) runs right after this poll.
+        giong::yield_now().await;
         let line = line!() + 1;
         let busy = giong::spawn(async {
             for _ in 0..20 {
