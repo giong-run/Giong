@@ -289,6 +289,14 @@ counts and a ready `baseline.csv` as the run's `instr` artifact.
 - **It passes, with rows listed above the table:** those moved by more than half their limit.
   If the pull request is not meant to move them, look before merging; a step that passes
   still stays in every later comparison.
+- **A row listed in the `instr-drift` issue:** every Monday `.github/workflows/instr-drift.yml`
+  runs the check on `main` and lists the rows `main` is past half their limit from. No single
+  change did that: each passed, and a row is otherwise only moved by a change's own
+  difference, so what they add up to stays until a change that adds nothing fails on it in
+  the merge queue (two runs of one tree differ by up to 0.13% a row). Name the steps first
+  (`scripts/instr.py measure --cases <case>` at each commit since the row was last a
+  measurement; `bench/results/instr/http1-drift.txt` is such a table), fix a step that is
+  waste, then re-measure the row in a pull request that changes only the baseline.
 - **It is not:** find what got slower. Run the case under callgrind and annotate it:
 
   ```sh
