@@ -883,7 +883,7 @@ fn cancel_single<S: SingleSlot>(
 fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
     let cwd = libc::AT_FDCWD;
     match *io {
-        Io::Connect { fd, addr, len } => Sqe::connect(fd, addr, len),
+        Io::Connect { fd, addr, len, .. } => Sqe::connect(fd, addr, len),
         Io::Recv { fd, buf, len } => Sqe::recv(fd, buf, len),
         Io::Send {
             fd,
@@ -3605,6 +3605,7 @@ mod tests {
                 fd: 3,
                 addr: p.cast(),
                 len: 0,
+                nonblocking: false,
             },
             Io::Recv {
                 fd: 3,

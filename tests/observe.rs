@@ -377,9 +377,12 @@ fn requests_are_split_into_phases_and_grouped_by_route() {
     use observe::{RequestTrace, Route, Wait};
     static CHECKOUT: Route = Route::from_static("POST /checkout");
     // The slow request's pool wait. Short sleeps can end tens of
-    // milliseconds late (a 2 ms one took 45 ms under TSan on macOS), so the
-    // slow request must stand out by far more than that.
-    const SLOW: u64 = 250;
+    // milliseconds late (a 2 ms one took 45 ms under TSan on macOS), and a
+    // Windows runner stalled a fast request for 324 ms in all (a 1 ms pool
+    // wait took 171 ms, its write 85 ms) during two hours of repeated
+    // suites, which made it the slowest one. So the slow request must stand
+    // out by far more than that.
+    const SLOW: u64 = 1000;
     let report = giong::block_on(async {
         let h = giong::handle();
         assert!(!h.is_request_tracing());

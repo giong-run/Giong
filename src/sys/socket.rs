@@ -375,14 +375,10 @@ impl Socket {
 
     /// `socket(2)`: a new socket, closed on exec.
     pub(crate) fn new(domain: Domain, ty: Type, protocol: Option<Protocol>) -> io::Result<Self> {
-        let protocol = protocol.map_or(0, |p| p.0);
         #[cfg(target_os = "linux")]
-        {
-            // SAFETY: no pointers.
-            let fd = check(unsafe { libc::socket(domain.0, ty.0 | libc::SOCK_CLOEXEC, protocol) })?;
-            // SAFETY: a new descriptor the call returned.
-            Ok(unsafe { Self::from_raw_fd(fd) })
-        }
+        return Self::new_flags(domain, ty, protocol, libc::SOCK_CLOEXEC);
+        #[cfg(not(target_os = "linux"))]
+        let protocol = protocol.map_or(0, |p| p.0);
         #[cfg(all(unix, not(target_os = "linux")))]
         {
             // SAFETY: no pointers.
@@ -417,6 +413,39 @@ impl Socket {
             // SAFETY: a new socket the call returned.
             Ok(unsafe { Self::from_raw_socket(s as RawSocket) })
         }
+    }
+
+    /// [`new`](Self::new), non-blocking from the start (`SOCK_NONBLOCK`, in
+    /// the same call): for the epoll driver, which is then told so and sets
+    /// no mode of its own (see `Driver::nonblocking_sockets`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_nonblocking(
+        domain: Domain,
+        ty: Type,
+        protocol: Option<Protocol>,
+    ) -> io::Result<Self> {
+        Self::new_flags(
+            domain,
+            ty,
+            protocol,
+            libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+        )
+    }
+
+    /// `socket(2)` with `flags` (`SOCK_CLOEXEC`, `SOCK_NONBLOCK`) added to
+    /// the type.
+    #[cfg(target_os = "linux")]
+    fn new_flags(
+        domain: Domain,
+        ty: Type,
+        protocol: Option<Protocol>,
+        flags: Int,
+    ) -> io::Result<Self> {
+        let protocol = protocol.map_or(0, |p| p.0);
+        // SAFETY: no pointers.
+        let fd = check(unsafe { libc::socket(domain.0, ty.0 | flags, protocol) })?;
+        // SAFETY: a new descriptor the call returned.
+        Ok(unsafe { Self::from_raw_fd(fd) })
     }
 
     /// `socketpair(2)`: two connected sockets, closed on exec.

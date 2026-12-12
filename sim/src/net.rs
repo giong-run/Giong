@@ -606,6 +606,16 @@ impl World {
             Some(State::Fresh) => {}
             Some(State::Connecting) => return Err(libc::EALREADY),
             Some(State::Connected { .. }) => return Err(libc::EISCONN),
+            // A connect that failed: as on Linux, connecting again answers
+            // the pending error and clears it, as SO_ERROR would (giong's
+            // epoll driver ends a connect this way).
+            Some(State::Dead) => {
+                let s = self.net.sock_mut(id).unwrap();
+                if s.so_error != 0 {
+                    return Err(std::mem::take(&mut s.so_error));
+                }
+                return Err(libc::EINVAL);
+            }
             Some(_) => return Err(libc::EINVAL),
         }
         if let Addr::Unix(path) = &to {

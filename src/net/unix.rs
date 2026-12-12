@@ -77,6 +77,18 @@ fn new_socket() -> io::Result<Socket> {
     Socket::new(Domain::UNIX, Type::STREAM, None)
 }
 
+/// A stream socket to connect, non-blocking from the start if
+/// `nonblocking` (see `StreamSocket::connect_new`).
+#[cfg(unix)]
+fn connect_socket(nonblocking: bool) -> io::Result<Socket> {
+    super::new_socket(Domain::UNIX, Type::STREAM, None, nonblocking)
+}
+
+#[cfg(windows)]
+fn connect_socket(_nonblocking: bool) -> io::Result<crate::sys::socket::Socket> {
+    new_socket()
+}
+
 /// Checks connecting or sending to the Unix socket at `path` against the
 /// capability grant in force.
 #[cfg(feature = "unstable-grants")]
@@ -272,7 +284,7 @@ impl UnixStream {
         #[cfg(feature = "unstable-grants")]
         grant_peer_path(path.as_ref())?;
         let addr = socket_addr(path.as_ref())?;
-        let inner = StreamSocket::connect_new(new_socket, addr).await?;
+        let inner = StreamSocket::connect_new(connect_socket, addr).await?;
         Ok(Self::wrap(inner))
     }
 
@@ -285,7 +297,7 @@ impl UnixStream {
         #[cfg(feature = "unstable-grants")]
         grant_peer_addr(addr)?;
         let addr = fds::sock_addr(addr)?;
-        let inner = StreamSocket::connect_new(new_socket, addr).await?;
+        let inner = StreamSocket::connect_new(connect_socket, addr).await?;
         Ok(Self::wrap(inner))
     }
 
@@ -617,34 +629,46 @@ impl UnixDatagram {
         }
     }
 
-    fn new_socket() -> io::Result<Socket> {
-        Socket::new(Domain::UNIX, Type::DGRAM, None)
+    /// A new socket: non-blocking from the start under epoll (see
+    /// `Driver::nonblocking_sockets`), and whether it is.
+    fn new_socket() -> io::Result<(Socket, bool)> {
+        let nonblocking = super::nonblocking_sockets();
+        let sock = super::new_socket(Domain::UNIX, Type::DGRAM, None, nonblocking)?;
+        Ok((sock, nonblocking))
+    }
+
+    /// Wraps a socket of [`new_socket`](Self::new_socket).
+    fn wrap_new((sock, nonblocking): (Socket, bool)) -> Self {
+        if nonblocking {
+            super::nonblocking_known(&sock);
+        }
+        Self::wrap(sock)
     }
 
     /// Creates the socket file `path` and receives on it. Like
     /// [`UnixListener::bind`], fails with `AddrInUse` if the file exists.
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let sock = Self::new_socket()?;
+        let new = Self::new_socket()?;
         #[cfg(feature = "unstable-grants")]
         grant_bind_path(path.as_ref())?;
-        sock.bind(&SockAddr::unix(path)?)?;
-        Ok(Self::wrap(sock))
+        new.0.bind(&SockAddr::unix(path)?)?;
+        Ok(Self::wrap_new(new))
     }
 
     /// Binds to `addr`: a path, or on Linux an abstract name (see
     /// [`UnixListener::bind_addr`]).
     pub fn bind_addr(addr: &SocketAddr) -> io::Result<Self> {
-        let sock = Self::new_socket()?;
+        let new = Self::new_socket()?;
         #[cfg(feature = "unstable-grants")]
         grant_bind_addr(addr)?;
-        sock.bind(&fds::sock_addr(addr)?)?;
-        Ok(Self::wrap(sock))
+        new.0.bind(&fds::sock_addr(addr)?)?;
+        Ok(Self::wrap_new(new))
     }
 
     /// A socket bound to no address, for sending. Peers see it as unnamed
     /// and cannot answer it unless it is connected to them.
     pub fn unbound() -> io::Result<Self> {
-        Ok(Self::wrap(Self::new_socket()?))
+        Ok(Self::wrap_new(Self::new_socket()?))
     }
 
     /// Creates two connected sockets.

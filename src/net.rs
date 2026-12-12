@@ -351,6 +351,67 @@ pub(crate) fn close_socket(sock: &mut ManuallyDrop<Socket>, slot: &MultiSlot) {
     }
 }
 
+/// A connection just accepted, not yet tied to a worker.
+pub(crate) struct Accepted {
+    pub(crate) sock: Socket,
+    /// The accept made it non-blocking (`accept4` with `SOCK_NONBLOCK`, the
+    /// epoll driver's), so the worker that takes it need not (see
+    /// `Driver::nonblocking_known`). It travels with the socket: a balanced
+    /// listener may hand the socket to another worker.
+    pub(crate) nonblocking: bool,
+}
+
+impl Accepted {
+    /// A socket that may be blocking.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn unknown(sock: Socket) -> Self {
+        Self {
+            sock,
+            nonblocking: false,
+        }
+    }
+}
+
+/// Whether the sockets giong makes for the current worker are made
+/// non-blocking where they are made (see `Driver::nonblocking_sockets`).
+/// Never outside Linux, where the old paths stay.
+#[inline]
+pub(crate) fn nonblocking_sockets() -> bool {
+    #[cfg(target_os = "linux")]
+    return runtime::nonblocking_sockets();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// A new socket, non-blocking from the start if `nonblocking` (see
+/// [`nonblocking_sockets`]; Linux only, ignored elsewhere).
+pub(crate) fn new_socket(
+    domain: Domain,
+    ty: Type,
+    protocol: Option<Protocol>,
+    nonblocking: bool,
+) -> io::Result<Socket> {
+    #[cfg(target_os = "linux")]
+    if nonblocking {
+        return Socket::new_nonblocking(domain, ty, protocol);
+    }
+    let _ = nonblocking;
+    Socket::new(domain, ty, protocol)
+}
+
+/// Tells the current worker's driver that `sock`, which a stream or
+/// datagram socket of this worker now owns, is non-blocking already (see
+/// `Driver::nonblocking_known`).
+#[cfg(target_os = "linux")]
+pub(crate) fn nonblocking_known(sock: &Socket) {
+    let fd = sock.as_raw_fd();
+    runtime::try_with_worker(|w| {
+        if let Ok(mut driver) = w.driver.try_borrow_mut() {
+            driver.nonblocking_known(fd);
+        }
+    });
+}
+
 // ---------------------------------------------------------------- shared core
 
 /// A listening stream socket: what [`TcpListener`] and [`UnixListener`] share.
@@ -394,11 +455,11 @@ impl ListenSocket {
     }
 
     pub(crate) async fn accept(&self) -> io::Result<StreamSocket> {
-        poll_fn(|cx| self.poll_accept(cx).map_ok(StreamSocket::new)).await
+        poll_fn(|cx| self.poll_accept(cx).map_ok(StreamSocket::accepted)).await
     }
 
     /// The next accepted socket, not yet tied to this worker.
-    pub(crate) fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<Socket>> {
+    pub(crate) fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<Accepted>> {
         runtime::with_worker(|w| {
             #[cfg(unix)]
             if let Some(accepting) = &self.inherited {
@@ -416,9 +477,13 @@ impl ListenSocket {
             loop {
                 match driver.poll_multi(key, cx.waker()) {
                     MultiPoll::Item(res) if res >= 0 => {
-                        // SAFETY: a fresh descriptor returned by accept.
-                        return Poll::Ready(Ok(unsafe {
-                            Socket::from_raw_fd(res as crate::sys::RawSock)
+                        return Poll::Ready(Ok(Accepted {
+                            // SAFETY: a fresh descriptor returned by accept.
+                            sock: unsafe { Socket::from_raw_fd(res as crate::sys::RawSock) },
+                            #[cfg(target_os = "linux")]
+                            nonblocking: driver.nonblocking_sockets(),
+                            #[cfg(not(target_os = "linux"))]
+                            nonblocking: false,
                         }));
                     }
                     MultiPoll::Item(res) => return Poll::Ready(Err(os_err(res))),
@@ -438,7 +503,7 @@ impl ListenSocket {
 impl ListenSocket {
     /// The connection the accept this listener has in the driver still
     /// takes, if it has one there; no further accept is started.
-    pub(crate) fn poll_last_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<Socket>> {
+    pub(crate) fn poll_last_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<Accepted>> {
         let accepting = runtime::with_worker(|w| {
             let active = self.accept.is_active(w);
             if active {
@@ -582,6 +647,25 @@ impl StreamSocket {
         }
     }
 
+    /// A stream for a connection just accepted (see [`Accepted`]).
+    pub(crate) fn accepted(accepted: Accepted) -> Self {
+        if accepted.nonblocking {
+            Self::nonblocking(accepted.sock)
+        } else {
+            Self::new(accepted.sock)
+        }
+    }
+
+    /// A stream for `sock`, which was made non-blocking where it was made
+    /// (see [`nonblocking_sockets`]): the driver is told, and sets no mode.
+    fn nonblocking(sock: Socket) -> Self {
+        #[cfg(target_os = "linux")]
+        nonblocking_known(&sock);
+        let stream = Self::new(sock);
+        stream.nonblocking.set(true);
+        stream
+    }
+
     /// A Unix socket: the kernel cannot send from it without a copy, and its
     /// multishot receive can miss the end of the stream (see
     /// [`end_was_missed`](Self::end_was_missed)).
@@ -662,23 +746,28 @@ impl StreamSocket {
     /// socket. All of it stays within the 2 s the driver waits for buffers:
     /// a connect on a new socket gets what is left of them, not 2 s of its
     /// own.
+    ///
+    /// `make` is told whether to make the socket non-blocking (see
+    /// [`nonblocking_sockets`]; [`new_socket`] does as it says).
     pub(crate) async fn connect_new(
-        make: impl Fn() -> io::Result<Socket>,
+        make: impl Fn(bool) -> io::Result<Socket>,
         addr: SockAddr,
     ) -> io::Result<Self> {
+        let nonblocking = nonblocking_sockets();
         #[cfg(any(target_os = "macos", giong_inject_enobufs))]
         {
+            let make = || make(nonblocking);
             let mut backoff = nobufs::Backoff::new();
-            let mut res = match nobufs::socket(&make) {
-                Ok(sock) => Self::connect(sock, addr.clone()).await,
+            let mut res = match nobufs::socket(make) {
+                Ok(sock) => Self::connect(sock, nonblocking, addr.clone()).await,
                 Err(e) => Err(e),
             };
             loop {
                 match res {
                     Err(e) if nobufs::is_exhausted(&e) && backoff.wait().await => {
-                        res = match nobufs::socket(&make) {
+                        res = match nobufs::socket(make) {
                             Ok(sock) => {
-                                let connect = Self::connect(sock, addr.clone());
+                                let connect = Self::connect(sock, nonblocking, addr.clone());
                                 match crate::time::timeout(backoff.left(), connect).await {
                                     Ok(res) => res,
                                     // Out of time while the driver waited for
@@ -695,11 +784,16 @@ impl StreamSocket {
             }
         }
         #[cfg(not(any(target_os = "macos", giong_inject_enobufs)))]
-        Self::connect(make()?, addr).await
+        Self::connect(make(nonblocking)?, nonblocking, addr).await
     }
 
-    /// Connects `sock` to `addr` through the driver.
-    pub(crate) async fn connect(sock: Socket, addr: SockAddr) -> io::Result<Self> {
+    /// Connects `sock` to `addr` through the driver. `nonblocking`: `sock`
+    /// was made non-blocking (see [`nonblocking_sockets`]).
+    pub(crate) async fn connect(
+        sock: Socket,
+        nonblocking: bool,
+        addr: SockAddr,
+    ) -> io::Result<Self> {
         // On the heap so the address the operation points at does not move
         // with the future.
         let addr = KernelBox::new(addr);
@@ -707,6 +801,8 @@ impl StreamSocket {
             fd: sock.as_raw_fd(),
             addr: addr.get().as_ptr() as *const crate::sys::SockAddr,
             len: addr.get().len(),
+            // The driver takes it from here, at the connect's first step.
+            nonblocking,
         };
         // Owned as a stream from here on, so that a connect that fails, or
         // whose future is dropped, still closes the socket through the
@@ -714,6 +810,7 @@ impl StreamSocket {
         // attempt; closed behind its back, the number would stay marked as
         // registered, and the next socket to get it would never be woken.
         let stream = Self::new(sock);
+        stream.nonblocking.set(nonblocking);
         // SAFETY: the operation's only pointer is to the address in its
         // `KernelBox`.
         let (res, _, _addr) = unsafe { Op::new(io, addr) }.await;
@@ -1742,7 +1839,7 @@ impl TcpListener {
             Some(member) => poll_fn(|cx| member.poll_accept(cx, |cx| self.poll_next(cx))).await?,
         };
         Ok(TcpStream {
-            inner: StreamSocket::new(inner),
+            inner: StreamSocket::accepted(inner),
             #[cfg(feature = "unstable-grants")]
             peer: None,
         })
@@ -1750,7 +1847,7 @@ impl TcpListener {
 
     /// The next connection of this listener's socket, or of its share of
     /// one where the workers share a socket.
-    fn poll_next(&self, cx: &mut Context<'_>) -> Poll<io::Result<Socket>> {
+    fn poll_next(&self, cx: &mut Context<'_>) -> Poll<io::Result<Accepted>> {
         #[cfg(windows)]
         if let Some(member) = &self.spread {
             return member.poll_accept(cx, &self.inner);
@@ -1994,7 +2091,14 @@ impl TcpStream {
 
     /// Connects to exactly this address, without name resolution.
     pub(crate) async fn connect_addr(addr: SocketAddr) -> io::Result<Self> {
-        let make = || Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP));
+        let make = |nonblocking| {
+            new_socket(
+                Domain::for_address(addr),
+                Type::STREAM,
+                Some(Protocol::TCP),
+                nonblocking,
+            )
+        };
         let inner = StreamSocket::connect_new(make, addr.into()).await?;
         Ok(Self {
             inner,

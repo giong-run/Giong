@@ -258,6 +258,12 @@ enum Slot {
     /// A regular file, a directory or a device: its reads and writes go to
     /// the blocking threads.
     Blocking,
+    /// A socket not registered yet that its owner made non-blocking where
+    /// it made it (see `Driver::nonblocking_known`): its registration sets
+    /// no mode. Gone when the descriptor is closed or released, like a
+    /// registration.
+    #[cfg(target_os = "linux")]
+    NonBlocking,
 }
 
 /// One registered descriptor and the tasks waiting for it.
@@ -543,6 +549,33 @@ impl<P: Poller> Readiness<P> {
         self.register_new(fd)
     }
 
+    /// [`register`](Self::register) for the descriptor of `io`. The
+    /// operation is looked at only when `fd` is not registered yet, so the
+    /// path every operation takes stays as it was.
+    #[inline(always)]
+    fn register_for(&mut self, fd: RawFd, io: &Io) -> Result<(), i32> {
+        if let Some(Some(Slot::Pollable(_))) = self.fds.get(fd as usize) {
+            return Ok(());
+        }
+        self.register_new_for(fd, io)
+    }
+
+    /// [`register_for`](Self::register_for) for a descriptor not registered
+    /// yet: a connect says whether its socket was made non-blocking.
+    #[cold]
+    #[inline(never)]
+    fn register_new_for(&mut self, fd: RawFd, io: &Io) -> Result<(), i32> {
+        #[cfg(target_os = "linux")]
+        if let Io::Connect {
+            nonblocking: true, ..
+        } = *io
+        {
+            return self.register_unconnected(fd);
+        }
+        let _ = io;
+        self.register_new(fd)
+    }
+
     /// [`register`](Self::register) for a descriptor not registered yet.
     #[cold]
     #[inline(never)]
@@ -550,26 +583,61 @@ impl<P: Poller> Readiness<P> {
         let Ok(i) = usize::try_from(fd) else {
             return Err(-libc::EBADF);
         };
-        if matches!(self.fds.get(i), Some(Some(Slot::Pollable(_)))) {
+        match self.fds.get(i) {
+            Some(Some(Slot::Pollable(_))) => return Ok(()),
+            // Made non-blocking where it was made.
+            #[cfg(target_os = "linux")]
+            Some(Some(Slot::NonBlocking)) => {}
+            _ => set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?,
+        }
+        self.add(i, fd, false)
+    }
+
+    /// [`register`](Self::register) for a socket made non-blocking where it
+    /// was made, which has not begun to connect (see `Io::Connect`): no
+    /// mode to set, and nothing can have been received on it.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn register_unconnected(&mut self, fd: RawFd) -> Result<(), i32> {
+        let Ok(i) = usize::try_from(fd) else {
+            return Err(-libc::EBADF);
+        };
+        if let Some(Some(Slot::Pollable(_))) = self.fds.get(i) {
             return Ok(());
         }
-        set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
+        // Whatever arrives later raises an event on this registration,
+        // which clears `dry`: the first receive (a client's answer, mostly
+        // not there yet) waits for that instead of a `recv` that finds
+        // nothing.
+        self.add(i, fd, true)
+    }
+
+    /// Adds `fd` (number `i`), not registered yet and non-blocking, to the
+    /// poller's set.
+    #[inline(always)]
+    fn add(&mut self, i: usize, fd: RawFd, dry: bool) -> Result<(), i32> {
         let gen = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
         self.poller
             .register(fd, (u64::from(gen) << 32) | u64::from(fd as u32))?;
-        self.set_slot(
-            i,
-            Slot::Pollable(Registration {
-                gen,
-                readers: Readers::default(),
-                writers: Vec::new(),
-                armed: true,
-                datagrams: 0,
-                dry: false,
-                stops_short: false,
-            }),
-        );
+        let slot = Slot::Pollable(Registration {
+            gen,
+            readers: Readers::default(),
+            writers: Vec::new(),
+            armed: true,
+            datagrams: 0,
+            dry,
+            stops_short: false,
+        });
+        match self.fds.get_mut(i) {
+            // The mark holds nothing to drop: no call to drop it.
+            #[cfg(target_os = "linux")]
+            Some(old @ Some(Slot::NonBlocking)) => {
+                mem::forget(old.replace(slot));
+                self.pollable += 1;
+            }
+            _ => self.set_slot(i, slot),
+        }
         Ok(())
     }
 
@@ -611,6 +679,21 @@ impl<P: Poller> Readiness<P> {
         }
         self.set_slot(i, Slot::Blocking);
         false
+    }
+
+    /// Notes that socket `fd`, not registered yet, is non-blocking already
+    /// (see `Driver::nonblocking_known`). A number this driver already
+    /// knows otherwise is left as it is.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn nonblocking_known(&mut self, fd: RawFd) {
+        let Ok(i) = usize::try_from(fd) else {
+            return;
+        };
+        match self.fds.get_mut(i) {
+            Some(slot @ None) => *slot = Some(Slot::NonBlocking),
+            Some(Some(_)) => {}
+            None => self.set_slot(i, Slot::NonBlocking),
+        }
     }
 
     /// Sends `fd`'s reads and writes to the blocking threads from now on,
@@ -740,7 +823,7 @@ impl<P: Poller> Readiness<P> {
             | Io::Write { fd, .. } => fd,
             _ => unreachable!("file operations go to the blocking threads"),
         };
-        if let Err(e) = self.register(fd) {
+        if let Err(e) = self.register_for(fd, io) {
             return Attempt::Done(e);
         }
         #[cfg(giong_inject_enobufs)]
@@ -756,9 +839,9 @@ impl<P: Poller> Readiness<P> {
         // non-blocking.
         let (res, dir) = unsafe {
             match *io {
-                Io::Connect { fd, addr, len } => {
+                Io::Connect { fd, addr, len, .. } => {
                     if *connecting {
-                        let res = connect_result(fd);
+                        let res = connect_result(fd, addr, len);
                         #[cfg(giong_inject_enobufs)]
                         let res = nobufs::inject::connected(res, connecting);
                         return Attempt::Done(res).or_wait(fd, Dir::Write);
@@ -1864,12 +1947,48 @@ impl Attempt {
 }
 
 /// The outcome of a connect in progress: `0` once connected, `-errno` if it
-/// failed, `-ENOTCONN` while it is still going on.
+/// failed, `-ENOTCONN` while it is still going on (a wake-up that came
+/// before the handshake ended).
+///
+/// On Linux one system call answers: `connect` again, to the same address.
+/// A TCP socket whose connect is under way (the only kind that gets here:
+/// a Unix socket's connect ends at once) gives `EALREADY` while the
+/// handshake goes on; `0` once it is over, or `EISCONN` if a call before
+/// already said so; and when the handshake failed, the error that ended it,
+/// which it takes from the socket as reading `SO_ERROR` does (ECONNABORTED
+/// when the socket closed without one). It never starts a connect: the
+/// socket is connecting until it reports success or an error, and the
+/// operation ends there.
+///
+/// # Safety
+///
+/// `fd` must be an open socket, and `addr` valid for `len` bytes: the
+/// address the connect began with.
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe fn connect_result(fd: RawFd, addr: *const sys::SockAddr, len: sys::SockLen) -> i32 {
+    loop {
+        if libc::connect(fd, addr, len) == 0 {
+            return 0;
+        }
+        return match neg_errno() {
+            e if e == -libc::EISCONN => 0,
+            e if e == -libc::EALREADY || e == -libc::EINPROGRESS => -libc::ENOTCONN,
+            e if e == -libc::EINTR => continue,
+            e => e,
+        };
+    }
+}
+
+/// The outcome of a connect in progress, as on Linux: `SO_ERROR`, and
+/// `getpeername` to tell a socket still connecting from a connected one.
+/// Under Miri too, whose sockets answer a second `connect` with `EALREADY`
+/// even once the handshake is over.
 ///
 /// # Safety
 ///
 /// `fd` must be an open socket.
-unsafe fn connect_result(fd: RawFd) -> i32 {
+#[cfg(any(not(target_os = "linux"), miri))]
+unsafe fn connect_result(fd: RawFd, _addr: *const sys::SockAddr, _len: sys::SockLen) -> i32 {
     let mut err: libc::c_int = 0;
     let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
     if libc::getsockopt(

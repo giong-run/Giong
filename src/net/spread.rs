@@ -28,7 +28,7 @@ use std::thread::JoinHandle;
 
 use crate::sys::socket::Socket;
 
-use super::ListenSocket;
+use super::{Accepted, ListenSocket};
 use crate::runtime::lock;
 use crate::sys::{accept_nowait, AcceptEvents, AcceptWake, RawSock};
 
@@ -166,11 +166,11 @@ impl Member {
         &self,
         cx: &mut Context<'_>,
         listener: &ListenSocket,
-    ) -> Poll<io::Result<Socket>> {
+    ) -> Poll<io::Result<Accepted>> {
         {
             let mut slot = lock(&self.inbox.slot);
             if let Some(sock) = slot.sockets.pop_front() {
-                return Poll::Ready(Ok(sock));
+                return Poll::Ready(Ok(Accepted::unknown(sock)));
             }
             match &slot.waiter {
                 Some(w) if w.will_wake(cx.waker()) => {}

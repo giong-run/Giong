@@ -771,7 +771,7 @@ impl Iocp {
         // its completion.
         let outcome: Result<(), i32> = unsafe {
             match *io {
-                Io::Connect { fd, addr, len } => {
+                Io::Connect { fd, addr, len, .. } => {
                     (*record).after = After::Connected { socket: fd };
                     self.connect(fd, addr, len, ov)
                 }

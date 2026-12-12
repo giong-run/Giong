@@ -618,10 +618,22 @@ impl UdpSocket {
         // and join the two. Datagrams for either socket would then be split
         // between them by a hash of the sender's address.
         let share = addr.port() != 0;
+        // Non-blocking from the start under epoll (see
+        // `Driver::nonblocking_sockets`).
+        let nonblocking = super::nonblocking_sockets();
         let bind = || -> io::Result<Self> {
             let (sock, held) = share::bind(share::Proto::Udp, addr, share, || {
-                Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))
+                super::new_socket(
+                    Domain::for_address(addr),
+                    Type::DGRAM,
+                    Some(Protocol::UDP),
+                    nonblocking,
+                )
             })?;
+            #[cfg(target_os = "linux")]
+            if nonblocking {
+                super::nonblocking_known(&sock);
+            }
             // macOS refuses a datagram longer than the socket's send buffer,
             // 9216 bytes unless changed (`net.inet.udp.maxdgram`): raised to
             // the longest datagram UDP has, so the limit is the protocol's,
