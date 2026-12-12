@@ -8,4 +8,5 @@
   (Linux 6.15); older kernels are entered as before. On real hardware this also ends the
   frequency boost the kernel gave every wake-up as if it followed disk I/O; that effect is
   not measured yet, and `GIONG_IOWAIT=on` keeps the kernel's default to compare
-  ([data](bench/results/iowait/README.md)).
+  ([data](bench/results/iowait/README.md),
+  [#883](https://github.com/giong-run/Giong/pull/883)).
