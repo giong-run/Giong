@@ -1,0 +1,4 @@
+case,cpus,seconds,idle_ticks,iowait_ticks
+io_uring (kernel default: GIONG_IOWAIT=on),4,4,0,1599
+io_uring,4,4,1599,0
+epoll,4,4,1598,0

@@ -333,6 +333,16 @@ if let Some(n) = std::env::var("WORKERS").ok().and_then(|n| n.parse().ok()) {
 }
 ```
 
+## Reading `iowait`
+
+On io_uring, Linux counts a thread asleep in the ring with requests pending as waiting for
+I/O, and a worker always has requests pending. giong tells the kernel that such a wait is
+idle time, which Linux 6.15 and later accept. On an older kernel an idle giong server shows
+as 100% `iowait` and 0% idle in `top`, `vmstat` and node_exporter: no disk is involved, and
+the CPUs are free. Alert on `iowait` there only together with real disk activity, or use the
+epoll driver, which is counted as idle on every kernel
+([measurements](../bench/results/iowait/README.md)).
+
 ## Thread and file limits
 
 Each worker is a thread, and so is each of up to 64 threads that run file operations on the

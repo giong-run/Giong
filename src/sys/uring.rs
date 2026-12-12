@@ -44,6 +44,8 @@ pub(crate) mod setup {
 pub(crate) mod feat {
     pub(crate) const SINGLE_MMAP: u32 = 1 << 0;
     pub(crate) const RECVSEND_BUNDLE: u32 = 1 << 14;
+    /// `IORING_ENTER_NO_IOWAIT` is understood (Linux 6.15).
+    pub(crate) const NO_IOWAIT: u32 = 1 << 17;
 }
 
 /// `IOSQE_*`: flags of one submission entry.

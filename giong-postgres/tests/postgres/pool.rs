@@ -7,7 +7,7 @@ use std::time::Duration;
 use giong::time::{sleep, timeout, Instant};
 use giong_postgres::{Client, ErrorKind, Pool};
 
-use crate::{run, run_in_spawn_order};
+use crate::run;
 
 #[test]
 fn shared_statements_spread_over_connections_up_to_the_maximum() {
@@ -505,7 +505,7 @@ fn get_is_served_while_shared_statements_keep_every_connection_busy() {
 
 #[test]
 fn shared_statements_keep_a_connection_while_gets_queue_up() {
-    run_in_spawn_order(|s| async move {
+    run(|s| async move {
         let pool = Pool::new(s.local(), 2).wait_timeout(Duration::from_secs(10));
         let (stop, done) = hammer(&pool, 8);
         sleep(Duration::from_millis(50)).await;
@@ -1077,7 +1077,7 @@ fn statements_before_a_failure_in_their_batch_run_again() {
 
 #[test]
 fn transaction_local_settings_stay_with_their_statement_unless_hidden() {
-    run_in_spawn_order(|s| async move {
+    run(|s| async move {
         // A setting made with `set_config(.., true)` lasts until the end of
         // the transaction. A statement that calls it runs alone, so the
         // setting reaches no other statement; a call inside a function is
@@ -1122,7 +1122,7 @@ fn transaction_local_settings_stay_with_their_statement_unless_hidden() {
 
 #[test]
 fn the_read_only_guard_is_prepared_again_after_a_deallocate() {
-    run_in_spawn_order(|s| async move {
+    run(|s| async move {
         let pool = Pool::new(s.local().batch_reads(true), 1);
         const NOW: &str = "SELECT now()::text || $1::int4::text";
         pool.query(NOW, &[&0i32]).await.unwrap();

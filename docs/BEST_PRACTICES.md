@@ -97,14 +97,16 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   requests' rate ([results](../bench/results/short-first/README.md)).
 - A service whose requests go from task to task on one worker (a handler and a pool's
   connection task, a channel to a worker task) while many other tasks are runnable can
-  turn on `Builder::lifo_slot(true)`: the task a poll wakes is polled right after it,
-  instead of after every task already queued. A round trip between two tasks with 64
-  others runnable took 66% fewer instructions; ten HTTP/2 requests at once on one
-  connection took 1.5% more on io_uring and 9% more on epoll, so leave it off for
-  multiplexed connections. Leave it off also for code that gathers work from many tasks
-  spawned together into one batch, such as a group commit or giong-postgres's
-  `batch_reads`: the gathering task can run before the others have added their work
-  ([results](../bench/results/lifo-slot/README.md)).
+  turn on `Builder::lifo_slot(true)`: a task that is the only one a poll wakes is polled
+  right after it, instead of after every task already queued. A round trip between two
+  tasks with 64 others runnable took 68% fewer instructions. Tasks woken or spawned
+  together by one poll (an HTTP/2 connection's streams, a batch of spawns) keep their
+  order, and what they wake waits until all of them have run, so code that gathers their
+  work into one batch (a group commit, giong-postgres's `batch_reads`, a connection's
+  writer) keeps its batches: ten HTTP/2 requests at once on one connection took 0.5% more
+  instructions. A worker with one task to run pays for the look after each poll (a TCP
+  echo, 3% more; a task that only yields, 21% more), so leave it off where run queues
+  stay short ([results](../bench/results/lifo-slot/README.md)).
 - To find a blocked worker, ask the service: giong-mcp's `overview` warns about it and
   names the line that spawned the task ([Observe](#observe-the-running-service)). To hear
   about stalls that end before anyone looks, turn on

@@ -1330,11 +1330,7 @@ fn relay(to: SocketAddr, drop_first: bool) -> (u16, Rc<Cell<usize>>) {
 
 #[test]
 fn a_failed_preconnect_hands_its_place_to_the_requests_waiting() {
-    // The preconnect must start first, to get the connection the proxy
-    // drops: spawned tasks start in the order they were spawned only without
-    // the LIFO slot (`GIONG_LIFO_SLOT=1` would poll the last request first).
-    let rt = giong::Builder::new().lifo_slot(false);
-    rt.block_on(async {
+    giong::block_on(async {
         let seen = Seen::default();
         let (acceptor, tls) = tls_pair();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1355,8 +1351,7 @@ fn a_failed_preconnect_hands_its_place_to_the_requests_waiting() {
         }
         assert_eq!((seen.connections(), seen.requests.get()), (1, 3));
         assert_eq!(client.connections(&base), (1, 1));
-    })
-    .unwrap();
+    });
 }
 
 #[test]
