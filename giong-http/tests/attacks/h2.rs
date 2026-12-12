@@ -607,6 +607,136 @@ fn slow_read_of_large_responses_cve_2019_9511_9517() {
     drop(conns);
 }
 
+/// Opens `conns` connections with SETTINGS_INITIAL_WINDOW_SIZE at exactly
+/// 0 and asks for 1 MB on 100 streams of each, then waits for the server
+/// to do what it will.
+fn zero_window_conns(target: &Target, conns: usize) -> Vec<Conn> {
+    let conns: Vec<Conn> = (0..conns)
+        .map(|_| {
+            let mut c = Conn::open(target.connect(), &[(INITIAL_WINDOW_SIZE, 0)]);
+            c.ack();
+            let mut out = Vec::new();
+            for _ in 0..100 {
+                let id = c.new_stream();
+                headers(&mut out, id, &request("GET", "/bytes?n=1000000"), true);
+            }
+            c.send(&out);
+            c
+        })
+        .collect();
+    std::thread::sleep(Duration::from_secs(2));
+    conns
+}
+
+/// A client that sets SETTINGS_INITIAL_WINDOW_SIZE to exactly 0, asks for
+/// a large response on every stream it may open and never opens a window
+/// ("HTTP2Crash", Okta, August 2026; CVE-2026-59762 and four more). No
+/// frame is malformed: RFC 9113 allows the value and asks for no bound
+/// on what waits. A server that builds every response and keeps it until
+/// the client takes it holds all that was asked for, then frees it in
+/// one burst when the connection closes. Here handlers wait once a
+/// connection holds its budget of unsent bytes, not one body byte goes
+/// out, and closing the connections costs little and leaves nothing
+/// behind.
+#[test]
+fn zero_initial_window_http2crash() {
+    let target = Target::start(Server::new());
+    let before = target.measure();
+    let mut conns = zero_window_conns(&target, 4);
+    // 4 connections x 100 streams x 1 MB asked for: 400 MB. Each
+    // connection may hold 1 MiB of responses not sent yet (the larger of
+    // `max_body_size` and 1 MiB), so two handlers of 1 MB ran on each.
+    target.heap_within(&before, 4 * 4 * MIB, "zero window, large responses");
+    target.cpu_within(&before, 500 * MS, "zero window, large responses");
+    let started = target.started();
+    assert!(started <= 4 * 4, "{started} handlers ran for 400 requests");
+    for c in &mut conns {
+        // What the server sent so far: response heads at most.
+        c.stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        while let Some(f) = c.read_frame() {
+            assert!(
+                !(f.kind == DATA && !f.payload.is_empty()),
+                "{} body bytes into a window of 0",
+                f.payload.len()
+            );
+            assert!(f.kind != GOAWAY, "the server gave up: {f:?}");
+        }
+    }
+
+    // The close: everything held goes at once.
+    let close = target.measure();
+    drop(conns);
+    let until = Instant::now() + Duration::from_secs(20);
+    while target.held_since(&before) > (64 * KIB) as i64 {
+        assert!(
+            Instant::now() < until,
+            "{} bytes still held after the connections closed",
+            target.held_since(&before)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    target.wait_idle();
+    target.heap_within(&close, MIB, "zero window, the close");
+    target.cpu_within(&close, 50 * MS, "zero window, the close");
+}
+
+/// The same client, which then closes its side only and goes on reading.
+/// Its requests were complete, so the ones that waited still run, as
+/// many at a time as the budget lets, and each answer is reset as soon
+/// as flow control blocks it, since no WINDOW_UPDATE can come any more:
+/// the server holds no more than before while it works through them,
+/// then ends the connection without an error. That work is what the 400
+/// requests cost when a client reads them, not more.
+#[test]
+fn zero_initial_window_then_a_half_close_http2crash() {
+    let target = Target::start(Server::new());
+    let before = target.measure();
+    let mut conns = zero_window_conns(&target, 4);
+    let close = target.measure();
+    for c in &conns {
+        c.stream.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    let asked = Instant::now();
+    for c in &mut conns {
+        match c.end(Duration::from_secs(30)) {
+            End::GoAway(0, _) => {}
+            other => panic!("the server ended the connection with {other:?}"),
+        }
+        // Then the resets of its streams, until the server closes.
+        while let Some(f) = c.read_frame() {
+            assert!(
+                !(f.kind == DATA && !f.payload.is_empty()),
+                "{} body bytes into a window of 0",
+                f.payload.len()
+            );
+        }
+    }
+    assert!(
+        asked.elapsed() < Duration::from_secs(25),
+        "the server kept the half-closed connections open"
+    );
+    target.wait_idle();
+    eprintln!(
+        "attack cost: zero window, the half close: {} handlers ran in {:?}",
+        target.started(),
+        asked.elapsed()
+    );
+    target.heap_within(&close, MIB, "zero window, the half close");
+    target.cpu_within(&close, 400 * MS, "zero window, the half close");
+    drop(conns);
+    let until = Instant::now() + Duration::from_secs(20);
+    while target.held_since(&before) > (64 * KIB) as i64 {
+        assert!(
+            Instant::now() < until,
+            "{} bytes still held after the connections closed",
+            target.held_since(&before)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Streams beyond SETTINGS_MAX_CONCURRENT_STREAMS once the client has
 /// acknowledged it: refused, and never more handlers at once than the
 /// limit.

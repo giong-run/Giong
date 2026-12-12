@@ -1,0 +1,9 @@
+== giong-tls: division instructions in src/pq, the library as Rust 1.80.0 builds it
+none
+== giong-quic: division instructions in src/pq, the library as Rust 1.85.0 builds it
+none
+== giong-tls: division instructions in src/pq, the library as Rust 1.100.1 builds it
+none
+== giong-quic: division instructions in src/pq, the library as Rust 1.100.1 builds it
+none
+constant-time check of the libraries: clean

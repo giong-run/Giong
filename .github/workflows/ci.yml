@@ -1022,21 +1022,42 @@ jobs:
   # one, and no division instruction may appear (scripts/ct.sh, src/pq/ct.rs). On every
   # pull request: a compiler or code change that adds a secret-dependent branch should
   # learn it before the merge queue, and the job takes a few minutes.
+  #
+  # The compiler is a variable: `stable` is the check above with the stable compiler,
+  # `older compilers` the same with the oldest compiler that builds the tests, then the
+  # scan for divisions on the libraries as the minimum supported compilers build them
+  # with cargo's default release profile (scripts/ct.sh says which and why).
   constant-time:
     needs: plan
     if: needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        compilers: [stable, older compilers]
+    name: constant-time (${{ matrix.compilers }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_STABLE }}
+      - name: "net: install the toolchains scripts/ct.sh names"
+        if: matrix.compilers == 'older compilers'
+        run: |
+          for v in $(scripts/ct.sh versions); do
+              scripts/ci-net.sh retry -n 4 -t 600 -- rustup toolchain install "$v" --profile minimal --no-self-update
+          done
       - name: "net: install valgrind"
         uses: ./.github/actions/apt-install
         with:
           packages: valgrind
-      - run: scripts/ct.sh
+      - if: matrix.compilers == 'stable'
+        run: scripts/ct.sh
+      - if: matrix.compilers == 'older compilers'
+        run: |
+          scripts/ct.sh old
+          scripts/ct.sh libs
 
   # Proofs with the Kani model checker for the unsafe core: the slab, the
   # receive buffer pool against a model of the kernel's buffer rings,

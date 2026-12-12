@@ -6,7 +6,7 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v2.4** (2026-12-10): v2.3 with Miri in five parts side by side.
+**Current: Workflow v2.5** (2026-12-12): v2.4 with the constant-time check on older compilers too.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -196,6 +196,18 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v2.5** (2026-12-12): `constant-time` runs as two jobs side by side. `constant-time
+  (stable)` is the check as it was. `constant-time (older compilers)` runs it again with
+  Rust 1.88, the oldest compiler that builds the tests, and then scans the libraries for
+  division instructions as Rust 1.80 (giong-tls) and 1.85 (giong-quic) build them with
+  cargo's default release profile, which is what a service on the minimum compiler links
+  (`scripts/ct.sh old`, `scripts/ct.sh libs`). Why: whether code is constant-time is a
+  property of the binary, not of the source, and one compiler shows one binary
+  (CVE-2026-22705 was a division only some optimisation levels emitted). The first run
+  found three: LLVM 18 and 19 worked out the number of blocks in a layer of ML-DSA's AVX2
+  transform with a `div`, where Rust 1.100 uses a shift. The operands are public (256
+  and the layer's length), so nothing leaked; the loops now count their blocks, and the
+  rule that the module has no division holds on every compiler checked.
 - **v2.4** (2026-12-10): `miri` runs as five jobs side by side (`miri (lib)`,
   `miri (tests)`, `miri (crates)`, `miri (tls)`, `miri (flate)`;
   `scripts/check.sh miri <part>`), gathered by a `miri` job as `tsan` gathers its

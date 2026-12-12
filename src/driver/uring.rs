@@ -127,6 +127,18 @@ const BUSY_ON_MAX: u16 = 1536;
 /// busy (see [`Uring::note_busy`]).
 const BUSY_BATCH: u32 = 16;
 
+/// Completions a park must bring before [`Uring::drain_deferred`] looks for
+/// more: the deferred task work Linux 6.13 and newer run in one pass
+/// (`IO_LOCAL_TW_DEFAULT_MAX`), so every park that stopped at that limit
+/// looks. A park that brought fewer did not stop there, and what the kernel
+/// flags then arrived during the enter: it is the next park's, as it always
+/// was. Completions of any kind count, a busy turn's sends too: such a
+/// park looks as well, and the receives that arrived meanwhile join its
+/// turn (see `drain_deferred` for what that measured).
+const DRAIN_MIN: u32 = 20;
+/// The most extra enters [`Uring::drain_deferred`] makes in one park.
+const DRAIN_ENTERS_MAX: u32 = 16;
+
 /// Whether a worker is saturated (see [`Uring::recv_once`]): the score of
 /// [`BUSY_ON`], with its hysteresis and back-off.
 #[derive(Debug)]
@@ -2323,11 +2335,65 @@ impl Uring {
         }
         // `reap`, and the saturation score of a park that brought
         // completions (one that brought none changes nothing).
-        if !self.ring.cq_is_empty() {
+        let ready = self.ring.cq_len();
+        if ready != 0 {
+            // As many as a full pass of the kernel's, with more flagged:
+            // the rest of the batch is collected now (see `drain_deferred`).
+            if ready >= DRAIN_MIN && self.ring.taskrun() {
+                self.drain_deferred();
+            }
             self.reap_now();
             self.note_busy(waiting);
         }
         mem::take(&mut self.graveyard)
+    }
+
+    /// Collects the completions an enter left as deferred task work.
+    ///
+    /// Under `DEFER_TASKRUN`, Linux 6.13 and newer run at most
+    /// `max(20, want)` items of a ring's deferred task work in a pass
+    /// (`IO_LOCAL_TW_DEFAULT_MAX`), and flag the rest with
+    /// `IORING_SQ_TASKRUN` for the next enter. An enter that asks for
+    /// completions makes one pass when it waits and one more when it also
+    /// submits, and a park waits for one completion, so it brought 20 or 40
+    /// of the receives that had data: a worker with 64 busy connections
+    /// answered 40 a turn, the others a turn late, and the flag left up
+    /// read as saturation
+    /// ([`note_busy`](Self::note_busy)), which moved the streams to
+    /// single-shot receives, two turns per request. Entering again while
+    /// the flag stays up and the enters bring completions gathers the whole
+    /// batch into the turn: 64 answers a turn, 15% more requests a second
+    /// on one core (`bench/results/defer-drain/`). Kernels before 6.13 and
+    /// the other ring tiers run all their task work in one enter and never
+    /// leave the flag up, so nothing changes there.
+    ///
+    /// Only a park that brought [`DRAIN_MIN`] completions looks: the flag
+    /// is also up when work arrived while the enter ran (an accepted
+    /// connection's first bytes, the answer to a send), and fetching that
+    /// at once would add an enter to turns that have little to do, one per
+    /// connection made and closed in the `conn-churn` count. In a turn
+    /// that large the enter is a small part, and it pays there too: with
+    /// 16 busy connections no pass is full, but a park that brought 16
+    /// sends' completions and a few receives fetches the receives that
+    /// came meanwhile, and the p99 of 1 KB answers was 11% lower
+    /// (`bench/results/defer-drain/`, which also has the gates that were
+    /// tried and dropped).
+    ///
+    /// Bounded: the flag can stay set after the work has run (see
+    /// [`has_completions`](Self::has_completions)), so an enter that brings
+    /// nothing ends the loop, and [`DRAIN_ENTERS_MAX`] ends it under a
+    /// flood.
+    #[inline(never)]
+    fn drain_deferred(&mut self) {
+        for _ in 0..DRAIN_ENTERS_MAX {
+            let tail = self.ring.cq_ready();
+            if self.enter(0, None).is_err() || self.ring.cq_ready() == tail {
+                break;
+            }
+            if !self.ring.taskrun() {
+                break;
+            }
+        }
     }
 
     /// `io_uring_enter`: submits every queued SQE, then waits until `want`
@@ -3276,6 +3342,67 @@ mod tests {
                     }
                 });
                 drop((a, b));
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
+    /// One park collects every completion the kernel has ready, however many
+    /// were deferred: Linux 6.13 and newer run at most 20 deferred ones in a
+    /// pass, and `drain_deferred` enters again for the rest. Without it, a
+    /// park brought 20 of these 60 receives, which all had data.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn one_park_collects_more_than_twenty_deferred_completions() {
+        use crate::driver::Driver;
+
+        const N: usize = 60;
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                if crate::runtime::driver_kind() != crate::DriverKind::IoUring {
+                    eprintln!("skipped: io_uring is not available");
+                    return;
+                }
+                // A sleep parks the worker once, which arms its wake-up read.
+                crate::time::sleep(Duration::from_millis(1)).await;
+                let pairs: Vec<_> = (0..N)
+                    .map(|_| std::os::unix::net::UnixStream::pair().unwrap())
+                    .collect();
+                // Outlive the receives: each completes before this block ends.
+                let mut bufs = vec![[0u8; 8]; N];
+                crate::runtime::with_worker(|w| {
+                    let mut driver = w.driver.borrow_mut();
+                    let Driver::Uring(d) = &mut *driver else {
+                        unreachable!()
+                    };
+                    d.submit_queued();
+                    d.reap();
+                    let before = d.inflight();
+                    for ((a, _), buf) in pairs.iter().zip(bufs.iter_mut()) {
+                        d.push(Sqe::recv(a.as_raw_fd(), buf.as_mut_ptr(), 8).user_data(UD_IGNORE));
+                    }
+                    // No data yet: every receive waits in the kernel.
+                    d.submit_queued();
+                    d.reap();
+                    assert_eq!(d.inflight(), before + N);
+                    // Data for all of them: each completion becomes deferred
+                    // task work of this ring.
+                    for (_, b) in &pairs {
+                        std::io::Write::write_all(&mut &*b, b"x").unwrap();
+                    }
+                    let _ = d.park(Park::Wait(Some(Duration::from_secs(10))));
+                    assert_eq!(
+                        d.inflight(),
+                        before,
+                        "one park left receives with data uncollected"
+                    );
+                });
+                drop(pairs);
             });
         match run {
             Err(e) if crate::driver::io_uring_unusable(&e) => {

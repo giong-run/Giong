@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "io-uring",
  "libc",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "giong-postgres"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "giong",
  "giong-tls",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "giong",
  "libc",
