@@ -843,10 +843,14 @@ mod avx2 {
     pub(super) unsafe fn ntt(f: &mut Poly) {
         let p = f.as_mut_ptr();
         let mut k = 1;
-        let mut len = 128;
+        // The blocks of a layer are counted, not found by stepping through
+        // the polynomial until its end: for that loop Rust 1.80 and 1.85
+        // worked out N / (2 * len) with a division instruction, and
+        // scripts/ct.sh allows none in this module, public operands or not.
+        let (mut len, mut blocks) = (128, 1);
         while len >= 16 {
-            let mut start = 0;
-            while start < N {
+            for block in 0..blocks {
+                let start = block * 2 * len;
                 let (z, zq) = (
                     _mm256_set1_epi32(ZETAS[k]),
                     _mm256_set1_epi32(ZETAS[k].wrapping_mul(QINV)),
@@ -857,9 +861,9 @@ mod avx2 {
                     store(p.add(j), a);
                     store(p.add(j + len), b);
                 }
-                start += 2 * len;
             }
             len /= 2;
+            blocks *= 2;
         }
         for g in 0..16 {
             let (x, y) = (load(p.add(16 * g)), load(p.add(16 * g + 8)));
@@ -935,11 +939,12 @@ mod avx2 {
             store(p.add(16 * g), _mm256_add_epi32(x, y));
             store(p.add(16 * g + 8), mul_by(_mm256_sub_epi32(x, y), zeta));
         }
-        let mut len = 16;
+        // As in `ntt`, the blocks are counted: N / len was a division
+        // instruction with Rust 1.80 and 1.85.
+        let (mut len, mut blocks) = (16, N / 32);
         while len <= 128 {
-            let blocks = N / (2 * len);
             for block in 0..blocks {
-                let zeta = -ZETAS[N / len - 1 - block];
+                let zeta = -ZETAS[2 * blocks - 1 - block];
                 let (z, zq) = (
                     _mm256_set1_epi32(zeta),
                     _mm256_set1_epi32(zeta.wrapping_mul(QINV)),
@@ -952,6 +957,7 @@ mod avx2 {
                 }
             }
             len *= 2;
+            blocks /= 2;
         }
         for j in (0..N).step_by(8) {
             store(p.add(j), mul_by(load(p.add(j)), INVERSE_SCALE));
