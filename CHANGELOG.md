@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.20] - 2026-12-12
+
 One worker on io_uring keeps up with a busy core, and an idle one shows as idle. On Linux
 6.13 and newer the kernel hands a waiting thread at most 20 to 40 deferred completions per
 `io_uring_enter`; a worker now enters again while the kernel holds more back, so one worker
@@ -25,6 +27,58 @@ loop still takes 21% more with it on. ML-DSA's AVX2 transform holds no division 
 on Rust 1.80 to 1.85 either (the operands were public), and CI now runs the constant-time
 checks on three compilers. `giong dev status` lists a panic once, whichever of its two
 lines the dev server reads first.
+
+### Changed
+
+- **giong-tls**, **giong-quic**: ML-DSA's AVX2 transform has no division instruction when
+  built with Rust 1.80 to 1.85 either. Those compilers worked out how many blocks a layer
+  of the transform has with a `div` (three in all); the operands were public, the size of
+  a polynomial and the layer's length, so no secret was exposed, but the rule for giong's
+  own cryptography is that it holds no division at all. CI now checks that rule, and the
+  constant-time run under Valgrind, on older compilers as well as the stable one
+  (`scripts/ct.sh old`, `scripts/ct.sh libs`).
+- **giong**: `Builder::lifo_slot` polls a woken task at once only when it is the only task
+  the running poll woke or spawned (a request handed to another task, its answer). Tasks
+  woken or spawned together by one poll (an HTTP/2 connection's streams, a batch of
+  spawns) now run in the order they were woken, as without the slot, and what they wake
+  waits until all of them have run, so a task that gathers their work (a group commit,
+  giong-postgres's `batch_reads`, a connection's writer) finds all of it in one poll. Ten
+  HTTP/2 requests at once on one connection now take 0.5% more instructions with the slot
+  than without it (1.5% on io_uring and 8.7% on epoll before), giong-durable's group
+  commit keeps its batches, and tasks spawned together start in the order they were
+  spawned. A round trip between two tasks while 64 others are runnable takes 68% fewer
+  instructions than without the slot (66% before).
+- **giong**: on Linux 6.13 and newer, a worker on io_uring collects every completion the
+  kernel has ready in one turn of its event loop. Those kernels hand over at most 20 to
+  40 deferred completions per `io_uring_enter` that waits for one, so a worker with more
+  busy connections than that answered part of them a turn late, and took the work left
+  behind for saturation, which moved its streams to the slower single-shot receives. A
+  park that brought 20 completions now enters again while the kernel flags work it held
+  back. One worker serving `/json` over 64 connections answers 16% more requests a second
+  than 1.6.19 (18 alternating rounds, ahead in 14; 218,411 against 184,366 in the
+  benchmark lab), which puts it level with Monoio there (0.998 per round) instead of 17%
+  behind; over 16 connections the p99 of 1 KB answers is 11% lower. Nothing changes on
+  older kernels, on the epoll driver, or for a worker whose parks bring fewer
+  completions. Measurements, the kernel trace, what was tried and dropped, and what is
+  still behind: `bench/results/defer-drain/`.
+
+### Fixed
+
+- **giong-cli**: `giong dev status` lists a handler's panic once, with its request and its
+  `file`:`line`, whichever of the two the dev server read first. The panic hook writes to
+  stderr and the request's log line goes to stdout; when the log line was read first (a
+  loaded machine), `recent_errors` held two entries for one panic, the first without a
+  place.
+- **giong**: an idle worker on io_uring is counted as idle. Linux counts a thread asleep in
+  `io_uring_enter` with requests pending as waiting for I/O, and a worker always has requests
+  pending, so an idle giong server showed as 100% `iowait` and 0% idle in `top`, `vmstat` and
+  node_exporter (4 idle workers for 4 seconds: 0 idle ticks, 1,599 of `iowait`; now 1,599
+  idle, 0 of `iowait`). giong passes `IORING_ENTER_NO_IOWAIT` where the kernel announces it
+  (Linux 6.15); older kernels are entered as before. On real hardware this also ends the
+  frequency boost the kernel gave every wake-up as if it followed disk I/O; that effect is
+  not measured yet, and `GIONG_IOWAIT=on` keeps the kernel's default to compare
+  ([data](bench/results/iowait/README.md),
+  [#883](https://github.com/giong-run/Giong/pull/883)).
 
 ## [1.6.19] - 2026-12-12
 
@@ -6688,7 +6742,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.19...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.20...HEAD
+[1.6.20]: https://github.com/giong-run/Giong/compare/v1.6.19...v1.6.20
 [1.6.19]: https://github.com/giong-run/Giong/compare/v1.6.18...v1.6.19
 [1.6.18]: https://github.com/giong-run/Giong/compare/v1.6.17...v1.6.18
 [1.6.17]: https://github.com/giong-run/Giong/compare/v1.6.16...v1.6.17
