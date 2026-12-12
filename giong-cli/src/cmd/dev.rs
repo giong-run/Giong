@@ -1762,7 +1762,7 @@ impl Dev {
                     match scan.feed(&text, &root) {
                         Some(PanicLine::Panic(message, place)) => {
                             if let Ok(mut r) = recent.lock() {
-                                r.push(RuntimeError {
+                                r.panicked(RuntimeError {
                                     pid,
                                     at: unix_ms(),
                                     message,
@@ -2597,9 +2597,30 @@ impl RecentErrors {
         self.changed = true;
     }
 
+    /// A panic the hook reported: fills in the place of the request whose
+    /// log line was read first, or is an error of its own. The hook writes
+    /// to stderr and the log line goes to stdout, two pipes read by two
+    /// threads, so the two arrive in either order.
+    fn panicked(&mut self, panic: RuntimeError) {
+        let found = self.errors.iter_mut().rev().find(|e| {
+            e.pid == panic.pid
+                && e.message == panic.message
+                && e.place.is_none()
+                && (e.method.is_some() || e.path.is_some())
+        });
+        match found {
+            Some(e) => {
+                e.place = panic.place;
+                self.changed = true;
+            }
+            None => self.push(panic),
+        }
+    }
+
     /// A request's log line for a caught panic: fills in the request of
-    /// the panic it is about (the panic hook printed that first), or is
-    /// one of its own when the hook's lines were not seen.
+    /// the panic it is about (the panic hook printed that first, and its
+    /// lines were read first), or is one of its own when the hook's lines
+    /// were not seen, or not yet (see [`panicked`](Self::panicked)).
     fn answered(&mut self, pid: u32, message: &str, request: RuntimeError) {
         let found = self.errors.iter_mut().rev().find(|e| {
             e.pid == pid && e.message == message && e.method.is_none() && e.path.is_none()
@@ -3696,7 +3717,7 @@ mod tests {
         let feed = |scan: &mut PanicScan, recent: &mut RecentErrors, line: &str| match scan
             .feed(line, root)
         {
-            Some(PanicLine::Panic(message, place)) => recent.push(RuntimeError {
+            Some(PanicLine::Panic(message, place)) => recent.panicked(RuntimeError {
                 pid: 7,
                 message,
                 place,
@@ -3762,6 +3783,34 @@ mod tests {
         assert_eq!(recent.errors[2].place, None);
         assert_eq!(recent.errors[2].route, None);
         assert_eq!(recent.errors[2].method.as_deref(), Some("POST"));
+        // The two pipes the other way round: the Logger line is read
+        // before the hook's lines, and they are still one error. (The
+        // request without a place above keeps its own message's panics.)
+        feed(
+            &mut out,
+            &mut recent,
+            r#"{"level":"error","method":"GET","path":"/boom","route":"/boom","status":500,"error":{"code":"GIONG-E1210","cause":"the handler panicked: late hook"}}"#,
+        );
+        assert_eq!(recent.errors.len(), 4);
+        assert_eq!(recent.errors[3].place, None);
+        feed(
+            &mut err,
+            &mut recent,
+            "thread 'giong-worker-0' panicked at /home/me/shop/src/main.rs:12:62:",
+        );
+        feed(&mut err, &mut recent, "late hook");
+        feed(
+            &mut err,
+            &mut recent,
+            "note: run with `RUST_BACKTRACE=1` ...",
+        );
+        assert_eq!(recent.errors.len(), 4, "one panic became two errors");
+        assert_eq!(
+            recent.errors[3].place,
+            Some(("src/main.rs".to_string(), 12, 62))
+        );
+        assert_eq!(recent.errors[3].route.as_deref(), Some("/boom"));
+        assert_eq!(recent.errors[2].place, None);
         // Other 500s, other lines, are not panics.
         for line in [
             r#"{"level":"error","status":500,"error":{"code":"GIONG-E1201","cause":"db down"}}"#,
