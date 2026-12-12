@@ -259,6 +259,11 @@ impl Target {
         peak
     }
 
+    /// [`Meter::held_since`], from a [`measure`](Self::measure).
+    pub fn held_since(&self, mark: &TargetMark) -> i64 {
+        self.meter.held_since(&mark.mark)
+    }
+
     /// [`Meter::cpu_within`], from a [`measure`](Self::measure).
     pub fn cpu_within(
         &self,
