@@ -8,6 +8,18 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+A new TCP connection on epoll makes fewer system calls, and a request handed between tasks
+can finish within one turn. On the epoll driver a short-lived connection costs 15 system
+calls instead of 19 (no `ioctl` to make a socket non-blocking, a connect checked with one
+call instead of two, no empty first receive), 1.86% fewer instructions per connection;
+io_uring is unchanged. `Builder::lifo_slot` (off by default, costs nothing off) polls a
+task right after the task that woke it, as Tokio's LIFO slot does: a round trip between
+two tasks over channels while 64 others are runnable takes 66% fewer instructions, 12%
+fewer with nothing else runnable. Its losses, stated in its docs: `yield_now` in a loop
+takes 21% more instructions with it on, ten HTTP/2 requests at once on one connection 1.5%
+more on io_uring and 9% more on epoll, and batches gathered from tasks spawned together get
+smaller. No default changes.
+
 ## [1.6.18] - 2026-12-11
 
 The runtime's core does less work per event, and `giong dev` becomes a tool an agent can
