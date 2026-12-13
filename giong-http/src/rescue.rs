@@ -43,6 +43,18 @@
 //! request to refuse), it hands the connection back with the bytes it read
 //! and did not answer, which the owner then reads first.
 //!
+//! # Idle time
+//!
+//! The owner still keeps the connection's deadlines, and it sees nothing
+//! of a request another worker answered. So a visit that answered
+//! something writes the time it ended into the link before it gives the
+//! connection back, and an owner whose wait for the next request reaches
+//! its deadline looks there first (`Transport::answered_elsewhere`): the
+//! idle timeout counts from the last answer, whoever gave it, and a
+//! connection whose first request was answered elsewhere has had its first
+//! request. While another worker has the connection, it is not idle at
+//! all.
+//!
 //! # Finding connections
 //!
 //! Each worker's connections are in an epoll set of its own (its
@@ -81,7 +93,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -115,6 +127,19 @@ const LAZIEST: u32 = 64;
 /// The shortest tick: `rescue_after` below it is raised to it.
 pub(crate) const SHORTEST: Duration = Duration::from_micros(100);
 
+/// What [`stamp`] counts from: the first time anything here asked.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Now, in microseconds from [`epoch`], and never zero: a time every
+/// thread reads the same way, in one word of a [`Link`].
+fn stamp() -> u64 {
+    let since = Instant::now().saturating_duration_since(epoch());
+    (since.as_micros() as u64).max(1)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -129,6 +154,10 @@ struct Link {
     handed: AtomicBool,
     /// The owner found the connection `RESCUED` and waits for the hand-back.
     waiting: AtomicBool,
+    /// When a visit of another worker that answered something last ended,
+    /// as [`stamp`] counts time; zero for never. The owner's idle timeout
+    /// counts from it.
+    answered: AtomicU64,
     peer: Option<SocketAddr>,
     back: Mutex<Back>,
 }
@@ -459,6 +488,7 @@ impl Joined {
             state: AtomicU8::new(BUSY),
             handed: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            answered: AtomicU64::new(0),
             peer: stream.peer_addr().ok(),
             back: Mutex::new(Back::default()),
         });
@@ -471,6 +501,7 @@ impl Joined {
                     member,
                     token,
                     waker: RefCell::new(None),
+                    answered: Cell::new(0),
                 },
             }),
             Err(_) => Err(stream),
@@ -548,6 +579,8 @@ struct Own {
     /// The waker `link` holds, to tell without its lock that it is still
     /// the task's.
     waker: RefCell<Option<Waker>>,
+    /// `link.answered` when the owner last asked.
+    answered: Cell<u64>,
 }
 
 impl Own {
@@ -731,7 +764,33 @@ impl Transport for Shared {
 
     #[inline]
     fn awaits_request(&self) {
-        self.own.link.state.store(IDLE, SeqCst);
+        // From `BUSY` only: a wait that starts again (see
+        // `answered_elsewhere`) finds the connection idle already, or
+        // another worker's for now, and that worker's it stays.
+        let _ = self
+            .own
+            .link
+            .state
+            .compare_exchange(BUSY, IDLE, SeqCst, SeqCst);
+    }
+
+    fn served_elsewhere(&self) -> bool {
+        // Written before the connection came back to its owner.
+        self.own.link.answered.load(Relaxed) != 0
+    }
+
+    fn answered_elsewhere(&self) -> Option<Instant> {
+        let link = &*self.own.link;
+        // The state first: a visit writes its time before it gives the
+        // connection back, so one that is over by now has written it.
+        if link.state.load(SeqCst) == RESCUED {
+            return Some(Instant::now());
+        }
+        let answered = link.answered.load(SeqCst);
+        if self.own.answered.replace(answered) == answered {
+            return None;
+        }
+        Some(epoch() + Duration::from_micros(answered))
     }
 }
 
@@ -744,6 +803,8 @@ pub(crate) struct Rescued {
     mine: Rc<Mine>,
     /// Handed back already.
     back: Cell<bool>,
+    /// Something was sent on this visit.
+    answered: Cell<bool>,
 }
 
 impl Drop for Rescued {
@@ -751,7 +812,7 @@ impl Drop for Rescued {
         if !self.back.get() {
             // Closed by this worker, or dropped with its task: its owner
             // closes it.
-            self.link.release(&[], true);
+            self.release(&[], true);
         }
         self.mine.active.set(self.mine.active.get() - 1);
         // One of the socket's descriptors, not its last unless the owner
@@ -765,6 +826,21 @@ impl Drop for Rescued {
 impl Rescued {
     fn stream(&self) -> &TcpStream {
         self.stream.as_ref().expect("taken only by `drop`")
+    }
+
+    /// The stream, to send an answer on.
+    fn answering(&self) -> &TcpStream {
+        self.answered.set(true);
+        self.stream()
+    }
+
+    /// The connection goes back to its owner, which learns when it was
+    /// last answered if this visit answered anything.
+    fn release(&self, unread: &[u8], dead: bool) {
+        if self.answered.get() {
+            self.link.answered.store(stamp(), SeqCst);
+        }
+        self.link.release(unread, dead);
     }
 }
 
@@ -791,16 +867,16 @@ impl Transport for Rescued {
 
     fn hand_back(&self, unread: &[u8]) {
         if !self.back.replace(true) {
-            self.link.release(unread, false);
+            self.release(unread, false);
         }
     }
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
-        self.stream().write_all(buf)
+        self.answering().write_all(buf)
     }
 
     async fn write_all_with_body(&self, head: Vec<u8>, body: Body) -> (io::Result<()>, Vec<u8>) {
-        <TcpStream as Transport>::write_all_with_body(self.stream(), head, body).await
+        <TcpStream as Transport>::write_all_with_body(self.answering(), head, body).await
     }
 
     async fn write_all_with_file(
@@ -810,7 +886,8 @@ impl Transport for Rescued {
         offset: u64,
         len: u64,
     ) -> (io::Result<()>, Vec<u8>) {
-        <TcpStream as Transport>::write_all_with_file(self.stream(), head, file, offset, len).await
+        <TcpStream as Transport>::write_all_with_file(self.answering(), head, file, offset, len)
+            .await
     }
 
     async fn close_write(&self) {
@@ -874,6 +951,7 @@ impl Mine {
                     link,
                     mine: self.clone(),
                     back: Cell::new(false),
+                    answered: Cell::new(false),
                 });
             }
             if (n as usize) < room {

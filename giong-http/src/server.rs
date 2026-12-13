@@ -334,6 +334,27 @@ pub trait Transport: 'static {
     #[inline(always)]
     fn awaits_request(&self) {}
 
+    /// Whether another worker has ever answered a request on the
+    /// connection: it has had its first request then, though its own
+    /// worker saw none. Not part of the API.
+    #[doc(hidden)]
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    #[inline(always)]
+    fn served_elsewhere(&self) -> bool {
+        false
+    }
+
+    /// When another worker last answered a request on the connection, if
+    /// one has since this was last asked (now, while one is answering): the
+    /// connection was not idle until then, whatever its own worker saw of
+    /// it. Not part of the API.
+    #[doc(hidden)]
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    #[inline(always)]
+    fn answered_elsewhere(&self) -> Option<Instant> {
+        None
+    }
+
     /// With [`RESCUED`](Self::RESCUED): what the socket holds right now,
     /// `WouldBlock` for nothing. Not part of the API.
     #[doc(hidden)]
@@ -3901,6 +3922,18 @@ impl<T: Transport> Conn<T> {
                 self.scanned = 0;
                 blank_lines += 1;
             }
+            // Not the connection's first bytes if another worker answered a
+            // request on it before, and not its first request: this one
+            // has `request_timeout` from its first bytes, not what is left
+            // of `first_request_timeout`.
+            #[cfg(all(feature = "rescue", target_os = "linux"))]
+            if self.first && self.stream.served_elsewhere() {
+                self.first = false;
+                if self.head_deadline {
+                    self.head_deadline = false;
+                    self.deadline = None;
+                }
+            }
             let data = &self.buf[self.pos..];
             if self.first && self.cfg.http2 && self.cfg.http2_prior_knowledge && !data.is_empty() {
                 // HTTP/2 with prior knowledge: the preface, before anything
@@ -4217,28 +4250,55 @@ impl<T: Transport> Conn<T> {
             // it is still idle after `cfg.park_after` (see `Parking`): the
             // wait then ends at the park time, and goes on parked until the
             // idle timeout.
-            let (deadline, mode) = match self.deadline {
-                Some(deadline) => (deadline, Idle::Wait),
-                None => {
-                    let mode = self.idle_mode();
-                    let wait = if mode == Idle::Wait {
-                        self.cfg.idle_timeout
-                    } else {
-                        self.cfg.park_after
-                    };
-                    (giong::time::turn_clock() + wait, mode)
-                }
-            };
-            // Shutting down: a request that was already on its way is still
-            // answered (with `Connection: close`, as every response once the
-            // shutdown has begun), then the connection closes.
-            // Nothing received and nothing owed: with `rescue_after`, the
-            // connection's next request may be another worker's from here.
+            // The deadline of a wait that started again: the idle timeout
+            // from the last request another worker answered.
             #[cfg(all(feature = "rescue", target_os = "linux"))]
-            self.stream.awaits_request();
-            let waited = self
-                .recv_until(deadline, Some(self.cfg.shutdown_linger), mode)
-                .await;
+            let mut since_elsewhere = None;
+            #[cfg(not(all(feature = "rescue", target_os = "linux")))]
+            let since_elsewhere = None;
+            // Once: the wait starts again only for a connection that other
+            // workers answered meanwhile (`rescue_after`).
+            #[cfg_attr(
+                not(all(feature = "rescue", target_os = "linux")),
+                allow(clippy::never_loop)
+            )]
+            let waited = loop {
+                let (deadline, mode) = match self.deadline.or(since_elsewhere) {
+                    Some(deadline) => (deadline, Idle::Wait),
+                    None => {
+                        let mode = self.idle_mode();
+                        let wait = if mode == Idle::Wait {
+                            self.cfg.idle_timeout
+                        } else {
+                            self.cfg.park_after
+                        };
+                        (giong::time::turn_clock() + wait, mode)
+                    }
+                };
+                // Shutting down: a request that was already on its way is
+                // still answered (with `Connection: close`, as every
+                // response once the shutdown has begun), then the
+                // connection closes.
+                // Nothing received and nothing owed: with `rescue_after`,
+                // the connection's next request may be another worker's
+                // from here.
+                #[cfg(all(feature = "rescue", target_os = "linux"))]
+                self.stream.awaits_request();
+                let waited = self
+                    .recv_until(deadline, Some(self.cfg.shutdown_linger), mode)
+                    .await;
+                // Not idle for that long if other workers answered requests
+                // on it meanwhile: the idle timeout counts from the last of
+                // those.
+                #[cfg(all(feature = "rescue", target_os = "linux"))]
+                if matches!(waited, Waited::TimedOut) {
+                    since_elsewhere = self.idle_since_elsewhere();
+                    if since_elsewhere.is_some() {
+                        continue;
+                    }
+                }
+                break waited;
+            };
             if let Some(slot) = &self._slot {
                 slot.set_idle(false);
             }
@@ -4274,6 +4334,34 @@ impl<T: Transport> Conn<T> {
             // Idle for too long, an I/O error, or closed by the peer.
             _ => Err(End::Close),
         }
+    }
+
+    /// The wait for the next request reached its deadline. If other
+    /// workers answered requests on the connection meanwhile
+    /// (`Transport::answered_elsewhere`), it was idle only since the last
+    /// of them: the deadline its wait goes on to, the idle timeout from
+    /// then, as after a request its own worker answered. It has had its
+    /// first request then. `None` if nobody did, or once a shutdown has
+    /// begun, which idle connections do not outlast.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    #[cold]
+    #[inline(never)]
+    fn idle_since_elsewhere(&mut self) -> Option<Instant> {
+        let answered = self.stream.answered_elsewhere()?;
+        if giong::is_shutting_down() {
+            return None;
+        }
+        self.first = false;
+        self.head_deadline = false;
+        self.deadline = None;
+        if let Some(slot) = &self._slot {
+            // Idle like any connection that has had a request: one the
+            // accept loop may ask to close at `max_connections`. It was
+            // refused that before the wait, as one still to be used.
+            slot.allow_idle();
+            slot.set_idle(true);
+        }
+        Some(answered + self.cfg.idle_timeout)
     }
 
     /// [`read_more`](Self::read_more) for a connection taken over from

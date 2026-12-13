@@ -149,6 +149,43 @@ impl TestServer {
         panic!("no worker accepted {n} of {} connections", 100 * n);
     }
 
+    /// The tasks alive on each worker.
+    fn tasks(&self) -> Vec<usize> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers = self.handle.workers();
+        for worker in 0..workers {
+            let tx = tx.clone();
+            drop(self.handle.spawn_on(worker, move || async move {
+                let _ = tx.send((worker, giong::observe::snapshot().tasks));
+            }));
+        }
+        let mut tasks = vec![0; workers];
+        for _ in 0..workers {
+            let (worker, alive) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            tasks[worker] = alive;
+        }
+        tasks
+    }
+
+    /// A connection that has sent nothing yet, and the worker that
+    /// accepted it: the one with a task more than before.
+    fn fresh(&self) -> (Client, usize) {
+        let before = self.tasks();
+        let client = self.client();
+        let start = Instant::now();
+        loop {
+            let now = self.tasks();
+            if let Some(worker) = (0..now.len()).find(|&w| now[w] > before[w]) {
+                return (client, worker);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no worker accepted the connection"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Two connections of one worker, and that worker.
     fn two_of_one_worker(&self) -> (Client, Client, usize) {
         let (mut two, worker) = self.of_one_worker(2);
@@ -655,6 +692,34 @@ fn http2_stays_with_the_connections_own_worker() {
     }
 }
 
+/// The HTTP/2 preface opens a connection or is no preface: after a first
+/// request that another worker answered, the connection's own worker
+/// reads it as the HTTP/1.1 request it is not, as it would after a request
+/// of its own.
+#[test]
+fn a_preface_after_a_request_answered_elsewhere_is_not_one() {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    for kind in drivers() {
+        let server = TestServer::start(kind, 2, rescuing());
+        let (mut fresh, home) = server.fresh();
+        let hold = server.hold_up(home);
+        assert_ne!(fresh.who(), home, "{kind:?}");
+        hold.end();
+        fresh.send_bytes(PREFACE);
+        let reply = fresh.reply();
+        assert!(
+            (400..600).contains(&reply.status),
+            "{kind:?}: {}",
+            reply.head
+        );
+        // The same after a request of the worker's own.
+        let (mut used, _) = server.fresh();
+        used.who();
+        used.send_bytes(PREFACE);
+        assert_eq!(used.reply().status, reply.status, "{kind:?}");
+    }
+}
+
 /// While no request arrives, no worker wakes up for this: the watchers
 /// sleep on the workers' sockets, without a timer.
 #[test]
@@ -743,5 +808,170 @@ fn every_response_answers_its_request_under_load() {
         assert_ne!(rescued, 0, "{kind:?}: none of {sent} was another worker's");
         drop(blockers);
         server.settles_at(before);
+    }
+}
+
+/// A connection whose requests other workers answered has not been idle:
+/// its own worker, held up past the idle timeout from the last request it
+/// answered itself, keeps the connection when it is free again.
+#[test]
+fn a_connection_answered_elsewhere_is_not_idle() {
+    for kind in drivers() {
+        let idle = Duration::from_millis(1500);
+        let server = TestServer::start(kind, 2, rescuing().idle_timeout(idle));
+        let (_spare, mut other, home) = server.two_of_one_worker();
+        let hold = server.hold_up(home);
+        // A request every fifth of the idle timeout, for twice as long.
+        let start = Instant::now();
+        while start.elapsed() < idle * 2 {
+            assert_ne!(other.who(), home, "{kind:?}");
+            std::thread::sleep(idle / 5);
+        }
+        hold.end();
+        std::thread::sleep(idle / 5);
+        own_again(&mut other, home);
+    }
+}
+
+/// The idle timeout counts from the last request answered, whichever
+/// worker answered it: not from the last one the connection's own worker
+/// answered (the connection would close early), and not from the moment
+/// that worker noticed (it would stay open for up to twice as long).
+#[test]
+fn the_idle_timeout_counts_from_an_answer_elsewhere() {
+    for kind in drivers() {
+        let idle = Duration::from_secs(3);
+        let server = TestServer::start(kind, 2, rescuing().idle_timeout(idle));
+        let (_spare, mut other, home) = server.two_of_one_worker();
+        let hold = server.hold_up(home);
+        std::thread::sleep(idle / 2);
+        let asked = Instant::now();
+        assert_ne!(other.who(), home, "{kind:?}");
+        let answered = Instant::now();
+        hold.end();
+        other.expect_closed();
+        let closed = Instant::now();
+        assert!(
+            closed >= asked + idle,
+            "{kind:?}: closed {:?} after a request, with an idle timeout of {idle:?}",
+            closed - asked
+        );
+        // Counted from the worker's look at its own deadline, half the
+        // idle timeout after the answer, it would be one and a half.
+        assert!(
+            closed <= answered + idle * 13 / 10,
+            "{kind:?}: closed {:?} after its last answer, with an idle timeout of {idle:?}",
+            closed - answered
+        );
+    }
+}
+
+/// A connection another worker is answering on stays that worker's when
+/// its own worker's idle deadline for it passes meanwhile: the request
+/// behind the one being answered waits its turn, and the responses come in
+/// the order of the requests.
+#[test]
+fn a_connection_being_answered_elsewhere_stays_there_past_its_idle_deadline() {
+    for kind in drivers() {
+        let idle = Duration::from_secs(1);
+        let server = TestServer::start(kind, 2, rescuing().idle_timeout(idle));
+        let (_spare, mut other, home) = server.two_of_one_worker();
+        let hold = server.hold_up(home);
+        // Taken by the other worker, which is then busy with it for longer
+        // than the idle timeout.
+        let asked = Instant::now();
+        other.get("/block/2500");
+        std::thread::sleep(Duration::from_millis(300));
+        hold.end();
+        // Past the deadline of the connection's own worker, which is free.
+        std::thread::sleep(idle * 3 / 2);
+        other.get("/who");
+        let first = other.reply();
+        assert_ne!(first.worker(), home, "{kind:?}");
+        assert!(
+            asked.elapsed() >= Duration::from_millis(2500),
+            "{kind:?}: answered after {:?}",
+            asked.elapsed()
+        );
+        assert_eq!(other.reply().status, 200, "{kind:?}");
+    }
+}
+
+/// A connection whose first request another worker answered has had its
+/// first request: `first_request_timeout` no longer closes it.
+#[test]
+fn a_first_request_answered_elsewhere_is_a_first_request() {
+    for kind in drivers() {
+        let first = Duration::from_millis(1500);
+        let server = TestServer::start(kind, 2, rescuing().first_request_timeout(first));
+        let (mut fresh, home) = server.fresh();
+        let connected = Instant::now();
+        let hold = server.hold_up(home);
+        assert_ne!(fresh.who(), home, "{kind:?}");
+        hold.end();
+        let past = connected + first + Duration::from_millis(300);
+        std::thread::sleep(past.saturating_duration_since(Instant::now()));
+        own_again(&mut fresh, home);
+    }
+}
+
+/// After a first request that another worker answered, the next request
+/// is not the first: it has the request timeout from its first bytes, not
+/// what is left of `first_request_timeout`. Sent in two pieces across the
+/// first-request deadline, it is answered, as after a first request of
+/// the worker's own.
+#[test]
+fn a_request_after_a_first_answered_elsewhere_has_the_request_timeout() {
+    for kind in drivers() {
+        for elsewhere in [true, false] {
+            let first = Duration::from_millis(1500);
+            let server = TestServer::start(kind, 2, rescuing().first_request_timeout(first));
+            let (mut fresh, home) = server.fresh();
+            let connected = Instant::now();
+            if elsewhere {
+                let hold = server.hold_up(home);
+                assert_ne!(fresh.who(), home, "{kind:?}");
+                hold.end();
+            } else {
+                assert_eq!(fresh.who(), home, "{kind:?}");
+            }
+            let at = connected + first - Duration::from_millis(300);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            fresh.send_bytes(b"GET /who HTTP/1.1\r\nHo");
+            std::thread::sleep(Duration::from_millis(700));
+            fresh.send_bytes(b"st: t\r\n\r\n");
+            let reply = fresh.reply();
+            assert_eq!(
+                reply.status, 200,
+                "{kind:?}, first request answered elsewhere: {elsewhere}: {}",
+                reply.head
+            );
+        }
+    }
+}
+
+/// A connection that only another worker has answered is idle like any
+/// that has had a request, once its own worker knows: at
+/// `max_connections` it is the one closed to make room for a new client.
+#[test]
+fn a_connection_only_answered_elsewhere_makes_room_at_the_limit() {
+    for kind in drivers() {
+        let first = Duration::from_millis(500);
+        let server = TestServer::start(
+            kind,
+            2,
+            rescuing().max_connections(1).first_request_timeout(first),
+        );
+        let (mut only, home) = server.fresh();
+        let connected = Instant::now();
+        let hold = server.hold_up(home);
+        assert_ne!(only.who(), home, "{kind:?}");
+        hold.end();
+        // Its worker has looked at its first-request deadline.
+        let past = connected + first + Duration::from_millis(300);
+        std::thread::sleep(past.saturating_duration_since(Instant::now()));
+        // New clients, some of them this worker's, which is at its limit.
+        let _new: Vec<Client> = (0..16).map(|_| server.client()).collect();
+        only.expect_closed();
     }
 }
