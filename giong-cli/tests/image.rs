@@ -265,11 +265,18 @@ fn get(port: u16) -> Option<String> {
     Some(out)
 }
 
-/// Builds with `extra` arguments, loads, runs and asks the image.
-fn load_and_run(rt: &str, p: &Project, tag: &str, extra: &[&str]) -> Value {
+/// Builds with `extra` arguments, loads, runs and asks the image. `None`
+/// where a container runtime answers but this machine builds no Linux
+/// binary (a Mac with Docker or Podman and without cargo zigbuild).
+fn load_and_run(rt: &str, p: &Project, tag: &str, extra: &[&str]) -> Option<Value> {
     let mut args = vec!["image", "--add", "static", "--load", "--tag", tag];
     args.extend_from_slice(extra);
     let (code, v) = giong(&p.dir, &args, &[]);
+    if cfg!(not(target_os = "linux")) && v["error"]["code"] == "GIONG-E5070" {
+        // macOS and Windows build Linux binaries only with cargo zigbuild.
+        eprintln!("skipped: this machine builds no Linux binary (cargo zigbuild is not installed)");
+        return None;
+    }
     assert_eq!(code, 0, "{v}");
     let name = format!("giongimg-run-{}", std::process::id());
     let _ = Command::new(rt).args(["rm", "-f", &name]).output();
@@ -323,7 +330,7 @@ fn load_and_run(rt: &str, p: &Project, tag: &str, extra: &[&str]) -> Value {
     );
     assert_eq!(String::from_utf8_lossy(&user.stdout).trim(), "65532:65532");
     assert!(!shell.status.success(), "the image has no shell");
-    v
+    Some(v)
 }
 
 #[test]
@@ -343,14 +350,17 @@ fn the_image_loads_runs_as_nonroot_and_serves() {
     let id = std::process::id();
     // The default (static with musl when installed), then glibc with this
     // machine's libraries.
-    load_and_run(&rt, &p, &format!("giongimg-test-a:{id}"), &[]);
+    if load_and_run(&rt, &p, &format!("giongimg-test-a:{id}"), &[]).is_none() {
+        return;
+    }
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         let v = load_and_run(
             &rt,
             &p,
             &format!("giongimg-test-b:{id}"),
             &["--target", "x86_64-unknown-linux-gnu"],
-        );
+        )
+        .expect("Linux builds its own binaries");
         assert_eq!(v["data"]["static"], false, "{v}");
         assert!(v["data"]["libraries"].as_array().unwrap().len() >= 2, "{v}");
     }
