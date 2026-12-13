@@ -239,6 +239,52 @@ Server::new()
     .await;
 ```
 
+## A worker held up by one handler
+
+A connection stays on the worker that accepted it, so a handler that computes or blocks for
+long (it should not: `giong::spawn_compute` and `giong::spawn_blocking` are for that) holds up
+every other connection of its worker, while other workers may have nothing to do. With the
+`rescue` feature (Linux, off by default) and `Server::rescue_after`, a worker that ran out of
+work answers the HTTP/1.1 requests waiting on the connections of a worker held up in one task,
+with its own copy of the handler, and gives each connection back. Nothing of a connection moves
+between threads, and responses keep the order of their requests.
+
+```toml
+giong-http = { version = "1.6.21", features = ["rescue"] }
+```
+
+```rust,ignore
+// Each worker looks at the others every millisecond while requests arrive.
+Server::new()
+    .rescue_after(Duration::from_millis(1))
+    .serve(listener, handler)
+    .await;
+```
+
+Measured on `bench/giong-http` on a 4-vCPU cloud VM, open loop, 5 rounds (method, raw data and
+the limits: `bench/results/rescue/`); p99 of the short requests:
+
+| One request in 1,000 computes for 40 ms | off | `rescue_after` 1 ms | 250 µs | axum (Tokio) |
+|---|---|---|---|---|
+| 3 workers, 12,000 requests/s | 33.1 ms | **1.10 ms** | **0.58 ms** | 30.6 ms |
+| 2 workers, 8,000 requests/s | 31.0 ms | 15.2 ms | 17.0 ms | 31.7 ms |
+
+- It costs something while it is on: requests are received with a system call each, so a
+  saturated server answers 0.839 and 0.861 times the requests per second on io_uring with one
+  and two workers (0.985 and 0.965 on epoll), and at 8,000 requests/s a request takes 6 µs more
+  CPU with a look every millisecond. Not set, it measures level with a server without it; without the feature, none
+  of it is compiled.
+- Handlers of about a millisecond that add up (1 in 20) gain only from a look finer than they
+  are: nothing at 1 ms, a p99 28 to 36% lower at 250 µs.
+- Another worker answers a request that has arrived in full between two requests of its
+  connection. A request still arriving, a body read as a stream, `Expect: 100-continue`, an
+  upgrade and HTTP/2 stay with the connection's own worker, as do the request that worker is in
+  and those behind it on the same connection. HTTPS, HTTP/3 and Unix sockets are served as
+  before, and connections are not parked or handed over on deploy while it is on.
+- With the io_uring driver on Linux 6.0, and on 6.1 before 6.1.7, it stays off: io_uring there
+  can lose a wait on a socket that two threads read from (fixed in 6.1.7 and 6.2). The epoll
+  driver rescues on those kernels too.
+
 ## HTTP/3
 
 The `http3` feature adds HTTP/3 (RFC 9114) on [`giong-quic`](../giong-quic/README.md), for

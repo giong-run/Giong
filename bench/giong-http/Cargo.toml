@@ -8,6 +8,11 @@ giong = { path = "../.." }
 giong-http = { path = "../../giong-http", features = ["tls"] }
 giong-tls = { path = "../../giong-tls" }
 
+[features]
+# `GIONG_RESCUE_AFTER_US`: giong-http's `rescue` feature, for
+# bench/results/rescue. Off, the server is the one every other benchmark uses.
+rescue = ["giong-http/rescue"]
+
 [profile.release]
 opt-level = 3
 lto = true

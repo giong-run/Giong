@@ -238,7 +238,7 @@ is now exact: it repeats within a byte per connection, and within 0.04% across G
 (Intel and AMD, two clouds; item 6 of [`conditions.txt`](../results/instr/conditions.txt)). Its
 limit is 1%, and the baseline's idle rows are taken from a CI run, not from a development
 machine. The resident set moves with the
-allocator's choices (2.7% between rounds for `idle-h2`); its limit is 10%. For `idle-h2` the child sends the preface, SETTINGS and
+allocator's choices (2.7% between rounds for `idle-h2`); its limit is 10%. It also moves with what else the machine is doing: measured while a `cargo build` ran beside it, `idle-https` read 2,763 and 2,753 resident bytes per connection (28% and 26% under the baseline) and failed the check, and 3,783 and 3,799 a few minutes later with the machine quiet (2026-12-13, 4-vCPU VM). Measure the memory rows on a machine that does nothing else. For `idle-h2` the child sends the preface, SETTINGS and
 one `GET /` on each connection and reads the answer, as `bench/h2.sh` does: until 0.9 it sent no
 request, and missed that 0.8.0 kept each connection's memory for streams for a second after a
 request (6,852 heap and 7,371 resident bytes per connection on 0.8.0 with the request, against

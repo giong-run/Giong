@@ -36,6 +36,8 @@ mod readiness;
 #[cfg(target_os = "linux")]
 mod uring;
 #[cfg(target_os = "linux")]
+pub(crate) use uring::tracks_every_poll;
+#[cfg(target_os = "linux")]
 pub(crate) use uring::{delay_ticks, long_poll_ticks, ticks};
 
 use std::any::Any;

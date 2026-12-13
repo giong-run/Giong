@@ -1,0 +1,64 @@
+Lost io_uring poll requests on Linux 6.0.19 (QEMU, 4 CPUs, Ubuntu mainline build
+6.0.19-060019-generic), found by giong-http/tests/rescue.rs
+every_response_answers_its_request_under_load in the merge queue of #900.
+
+1. The test, 40 runs in one guest (release build, io_uring driver, 3 workers)
+
+   30 of 40 runs failed in `settles_at`, 10 s after the last connection closed:
+     17 x  (tasks, operations) are (6, 7), and were (6, 6) before the test
+     10 x  (tasks, operations) are (6, 8), and were (6, 6) before the test
+      3 x  (tasks, operations) are (6, 9), and were (6, 6) before the test
+   The same binary on the host kernel (6.18.44) with the ring set up as on older
+   kernels (GIONG_RING_TIER=coop, then basic, 6 runs each): 12 of 12 passed.
+
+2. What stays (a build with a trace of every submission and completion)
+
+   Each operation left is an IORING_OP_POLL_ADD of an episode task on its duplicate
+   of the held-up worker's epoll set, in the driver's "dropped, waiting for the
+   kernel" state. One of them, times relative to the end of the wait of 10 s
+   (P = submitted, c = completed with result, C = cancel submitted, i = result of a
+   cancel):
+
+     key 18, descriptor 71 (anon_inode:[eventpoll], closed by then)
+       P @-11381406us   c @-11379462us (1)
+       P @-11378773us   c @-11377505us (1)
+       P @-11376567us   c @-11375091us (1)
+       P @-11374653us                        <- armed, the set ready again at once
+       C @-11353078us                        <- the 20 ms look ended, wait dropped
+       i @-11351586us (-2)                   <- ASYNC_CANCEL: ENOENT
+       (no completion for key 18 afterwards)
+
+   The two other traces taken (key 14 on worker 1, key 9 on worker 0) read the same:
+   a wait armed right after one that completed with an event, a cancel 21 to 38 ms
+   later answered -2, no completion.
+
+3. Without giong-http (one task, two threads)
+
+   A task waits with `timeout(2 ms, PipeReader::readable())` on a duplicate of an
+   epoll set holding one socket (EPOLLIN | EPOLLET), for 4 s, while one thread
+   writes a byte at a time to the socket's peer and another calls epoll_wait on the
+   set and reads the socket.
+
+     Linux 6.0.19:  14,669 waits ended with an event, 985 timed out;
+                    982 operations still tracked 80 ms later, and after the
+                    descriptor was closed
+     Linux 6.18.44: 383,851 waits ended with an event, 1 timed out; 0 tracked
+
+   tests/readable.rs waits_on_a_descriptor_others_read_from_all_end is this case
+   (500 ms). Built with `readable_when_shared` forced to `true`, it fails on 6.0.19
+   (17 operations left); as committed it passes there, 40 runs of 40, and so does
+   giong-http/tests/rescue.rs.
+
+4. The kernel source (__io_arm_poll_handler and io_poll_check_events, at the
+   stable tags read)
+
+     v6.0, v6.0.9 to v6.0.13, v6.0.15, v6.0.19 (the last 6.0), v6.1, v6.1.1,
+     v6.1.5, v6.1.6
+         a ready request that cannot finish inline returns without
+         io_poll_add_hash; no IOU_POLL_REISSUE
+     v6.1.7 to v6.1.10, v6.1.15, v6.1.20, v6.1.25, v6.1.30, v6.1.60, v6.2, v6.2.1,
+     v6.2.5, v6.2.9, v6.2.16, v6.3, v6.4
+         both fixes
+     v5.10.250, v5.15.86, v5.15.200, v5.18, v5.19
+         the arming side always owns the request
+         (atomic_set(&req->poll_refs, 1)): no such race

@@ -1248,6 +1248,74 @@ fn kernel_version(release: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// `uname`'s version string, which says when and by whom the kernel was
+/// built: `#1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01)`.
+fn kernel_build() -> String {
+    // SAFETY: `utsname` is plain data, for which all zeroes is a valid value.
+    let mut u: libc::utsname = unsafe { mem::zeroed() };
+    // SAFETY: `uname` fills the struct it is given, which is of its type.
+    if unsafe { libc::uname(&mut u) } != 0 {
+        return String::new();
+    }
+    // SAFETY: `version` is a NUL-terminated string inside `u`.
+    unsafe { std::ffi::CStr::from_ptr(u.version.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The highest `n` of the `6.1.n` versions named in `text`, zero if there
+/// are none.
+fn patch_of_6_1(text: &str) -> u32 {
+    let mut highest = 0;
+    for (at, _) in text.match_indices("6.1.") {
+        if text[..at].ends_with(|c: char| c.is_ascii_digit() || c == '.') {
+            continue;
+        }
+        let rest = &text[at + 4..];
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        highest = highest.max(rest[..digits].parse().unwrap_or(0));
+    }
+    highest
+}
+
+/// Whether a kernel keeps track of every `IORING_OP_POLL_ADD` it is given.
+/// Linux 6.0, and 6.1 before 6.1.7, can lose one: armed on a descriptor
+/// that is ready at that moment, while a wake-up for it runs on another
+/// CPU, the request is left out of the table a cancel looks in; and if
+/// another thread has taken what made the descriptor ready by the time the
+/// request looks again, it finds nothing to report and is in no wait queue
+/// any more. It then never completes and cannot be cancelled (the cancel
+/// answers `ENOENT`). Fixed by "io_uring/poll: add hash if ready poll
+/// request can't complete inline" (CVE-2023-52914) and "io_uring/poll:
+/// attempt request issue after racy poll wakeup", both in 6.1.7 and 6.2;
+/// kernels before 6.0 arm a poll request without that race.
+///
+/// Only a descriptor that several threads read from gets there: nobody
+/// takes away what its only reader was woken for. Decided by version, like
+/// [`defer_keeps_link_order`]: a race cannot be probed.
+///
+/// `release` and `build` are `uname`'s. Debian's release names an ABI
+/// (`6.1.0-18-amd64`) and its build string the version
+/// (`Debian 6.1.76-1`), so both are read. Where they do not tell, the
+/// answer is the safe one, that the kernel loses them: for a 6.1 kernel
+/// that says in neither that it is 6.1.7 or newer, and for a release that
+/// cannot be read at all. Wrongly `false` costs what the caller would have
+/// gained from sharing a descriptor; wrongly `true` costs a wake-up.
+fn tracks_polls(release: &str, build: &str) -> bool {
+    match kernel_version(release) {
+        Some((6, 0)) | None => false,
+        Some((6, 1)) => patch_of_6_1(release).max(patch_of_6_1(build)) >= 7,
+        Some(_) => true,
+    }
+}
+
+/// [`tracks_polls`] for the kernel this process runs on.
+pub(crate) fn tracks_every_poll() -> bool {
+    tracks_polls(&kernel_release(), &kernel_build())
+}
+
 /// The error for a kernel that would not register a buffer ring, even with
 /// the workarounds: too old if it is older than 6.0, refused otherwise.
 fn buffer_ring_error(release: &str, e: io::Error) -> io::Error {
@@ -3678,6 +3746,55 @@ mod tests {
         assert!(!defer_keeps_link_order((6, 7)));
         assert!(defer_keeps_link_order((6, 8)));
         assert!(defer_keeps_link_order((7, 0)));
+    }
+
+    /// Linux 6.0 and 6.1 up to 6.1.6 can lose a poll request (see
+    /// `tracks_polls`); Debian names its 6.1 in the build string.
+    #[test]
+    fn the_kernels_that_lose_poll_requests_are_6_0_and_early_6_1() {
+        for lost in [
+            ("6.0.0-060000-generic", "#202210022231 SMP PREEMPT_DYNAMIC"),
+            ("6.0.19-060019-generic", "#202301141033 SMP PREEMPT_DYNAMIC"),
+            ("6.1.0", "#1 SMP PREEMPT_DYNAMIC"),
+            ("6.1.6-arch1-1", "#1 SMP PREEMPT_DYNAMIC"),
+            (
+                "6.1.0-1-amd64",
+                "#1 SMP PREEMPT_DYNAMIC Debian 6.1.4-1 (2023-01-07)",
+            ),
+            // Nothing says which 6.1 it is, or which kernel at all: the
+            // safe answer.
+            ("6.1.0-1036-oem", "#36-Ubuntu SMP PREEMPT_DYNAMIC"),
+            ("6.1-custom", "#1 SMP"),
+            ("unknown", ""),
+            ("", ""),
+        ] {
+            assert!(!tracks_polls(lost.0, lost.1), "{lost:?}");
+        }
+        for kept in [
+            ("5.15.0-100-generic", "#110-Ubuntu SMP"),
+            (
+                "5.19.17-051917-generic",
+                "#202210240939 SMP PREEMPT_DYNAMIC",
+            ),
+            ("6.1.7", "#1 SMP PREEMPT_DYNAMIC"),
+            (
+                "6.1.155-0601155-generic",
+                "#202509281342 SMP PREEMPT_DYNAMIC",
+            ),
+            (
+                "6.1.0-18-amd64",
+                "#1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01)",
+            ),
+            ("6.2.0-39-generic", "#40~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC"),
+            ("6.18.44-fc-v445", "#1 SMP"),
+            ("6.1.21-v8+", "#1642 SMP PREEMPT"),
+            ("7.0.0-1017-azure", "#17-Ubuntu SMP"),
+        ] {
+            assert!(tracks_polls(kept.0, kept.1), "{kept:?}");
+        }
+        assert_eq!(patch_of_6_1("6.1.76-1"), 76);
+        assert_eq!(patch_of_6_1("Debian 6.1.4-1, not 16.1.9 or 5.6.1.8"), 4);
+        assert_eq!(patch_of_6_1("6.1"), 0);
     }
 
     #[test]

@@ -24,6 +24,10 @@ http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
 # WebSocket (RFC 6455) for servers, `giong_http::websocket`, with
 # permessage-deflate (RFC 7692) on giong-flate. Off by default.
 websocket = ["dep:giong-flate"]
+# `Server::rescue_after`: a worker with nothing to do answers the HTTP/1.1
+# requests that wait behind a held-up worker. Linux only. Off by default; off,
+# none of it is compiled.
+rescue = []
 # The name of `http3` before 1.6.0, kept for the rest of 1.x.
 unstable-http3 = ["http3"]
 # With `client`: `RequestBuilder::header_secret`, a header whose value is a
@@ -104,6 +108,10 @@ required-features = ["client"]
 [[test]]
 name = "h3"
 required-features = ["http3"]
+
+[[test]]
+name = "rescue"
+required-features = ["rescue"]
 
 [[test]]
 name = "websocket"

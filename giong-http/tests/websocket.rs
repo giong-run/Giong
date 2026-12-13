@@ -159,6 +159,10 @@ impl giong_http::Handler for App {
 }
 
 fn start() -> (SocketAddr, std::path::PathBuf) {
+    start_with(Server::new)
+}
+
+fn start_with(server: fn() -> Server) -> (SocketAddr, std::path::PathBuf) {
     let dir =
         std::env::temp_dir().join(format!("giong-ws-{}-{}", std::process::id(), rand_suffix()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -174,8 +178,7 @@ fn start() -> (SocketAddr, std::path::PathBuf) {
                 subscribers: Rc::default(),
             };
             let _ =
-                giong::time::timeout(Duration::from_secs(60), Server::new().serve(listener, app))
-                    .await;
+                giong::time::timeout(Duration::from_secs(60), server().serve(listener, app)).await;
         });
     });
     (rx.recv().unwrap(), log)
@@ -592,6 +595,56 @@ fn frames_sent_right_after_the_upgrade_request_are_read() {
         head.push(b[0]);
     }
     assert_eq!(raw.frame(), Some((1, b"hi".to_vec())));
+}
+
+/// With `Server::rescue_after`, a connection is one other workers can take
+/// waiting requests from until it is upgraded: the upgrade, the frames that
+/// came with it, and what follows are the WebSocket's as on any connection.
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+#[test]
+fn a_connection_that_could_be_rescued_upgrades_like_any_other() {
+    let (addr, _log) = start_with(|| Server::new().rescue_after(Duration::from_millis(1)));
+    let mut tcp = StdTcp::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // A request before the upgrade, then the upgrade and a first frame in
+    // one write.
+    write!(tcp, "GET /nothing HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tcp.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 0"),
+        "{head}"
+    );
+    let mut out = format!(
+        "GET /echo HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    .into_bytes();
+    let mask = [1u8, 2, 3, 4];
+    out.extend_from_slice(&[0x81, 0x82]);
+    out.extend_from_slice(&mask);
+    out.extend(b"hi".iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    tcp.write_all(&out).unwrap();
+    let mut raw = Raw(tcp);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        raw.0.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"), "{head:?}");
+    assert_eq!(raw.frame(), Some((1, b"hi".to_vec())));
+    // Frames after the upgrade, then the close handshake.
+    raw.send(true, 2, &[7u8; 300], true);
+    assert_eq!(raw.frame(), Some((2, vec![7u8; 300])));
+    raw.send(true, 8, &1000u16.to_be_bytes(), true);
+    assert_eq!(raw.frame(), Some((8, 1000u16.to_be_bytes().to_vec())));
+    assert!(raw.eof());
 }
 
 #[allow(dead_code)]

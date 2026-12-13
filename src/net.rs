@@ -124,6 +124,36 @@ pub(crate) async fn fd_readable(fd: RawFd) -> io::Result<()> {
     }
 }
 
+/// Whether, on the worker the caller runs on, [`TcpStream::readable`] and
+/// `PipeReader::readable` can be waited on for a descriptor that other
+/// threads read from too. Not with the io_uring driver on Linux 6.0, or on
+/// 6.1 before 6.1.7: those kernels can lose the driver's wait when another
+/// thread takes what the descriptor was ready with (a kernel bug, fixed in
+/// 6.1.7 and 6.2). The wait then never ends, not even when it is dropped:
+/// the driver keeps it for good, and what arrives later wakes nobody. A
+/// descriptor with one reader is not concerned, on any kernel.
+///
+/// Whoever gives a descriptor a second reader asks this first, and does
+/// not where it is `false`. `giong-http` reaches `readable` only through
+/// its rescue of unstarted requests, which shares its connections between
+/// workers and asks once per worker, before it shares anything: where this
+/// is `false` it stays off, and the server receives through the driver as
+/// it does without it.
+///
+/// Hidden from the documentation and outside the semver promise: it
+/// exists for `giong-http`.
+///
+/// # Panics
+///
+/// Panics when called outside of a giong runtime (`GIONG-E0011`).
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn readable_when_shared() -> bool {
+    runtime::with_worker(|w| {
+        w.driver.borrow().kind() != crate::DriverKind::IoUring || crate::driver::tracks_every_poll()
+    })
+}
+
 pub(crate) fn os_err(res: i32) -> io::Error {
     io::Error::from_raw_os_error(-res)
 }
@@ -2263,6 +2293,10 @@ impl TcpStream {
     ///
     /// Cancel safe: nothing is read, so nothing is lost.
     ///
+    /// Where another thread reads from the same socket, ask
+    /// [`readable_when_shared`] first: on a few kernels this wait can then
+    /// be lost.
+    ///
     /// Hidden from the documentation and outside the semver promise: it
     /// exists for `giong-http`, whose rescue of unstarted requests leaves a
     /// request in the socket until a worker claims its connection.
@@ -2292,6 +2326,28 @@ impl TcpStream {
     #[cfg(target_os = "linux")]
     pub fn recv_now(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
         self.inner.recv_now(buf)
+    }
+
+    /// Closes a stream whose descriptor is one of several for its socket (a
+    /// duplicate another thread or task keeps open). On the epoll driver, a
+    /// descriptor is in the worker's epoll set from its first operation on,
+    /// and the kernel takes it out by itself only when the last descriptor
+    /// of the socket is closed: dropped like any other stream, this one
+    /// would go on waking the worker for whatever arrives on the socket,
+    /// for as long as the other descriptor lives. This takes it out first.
+    /// On io_uring, the same as dropping the stream.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-http` (see [`readable`](Self::readable)).
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn close_copy(self) {
+        let fd = self.as_raw_fd();
+        runtime::try_with_worker(|w| {
+            if let Ok(mut driver) = w.driver.try_borrow_mut() {
+                driver.release_fd(fd);
+            }
+        });
     }
 
     /// The poll form of [`recv`](Self::recv), for futures written by hand

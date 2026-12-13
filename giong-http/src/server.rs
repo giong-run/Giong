@@ -316,6 +316,40 @@ pub trait Transport: 'static {
     fn peer_addr(&self) -> Option<SocketAddr> {
         None
     }
+
+    /// The transport is a connection of another worker, taken over by this
+    /// one for the requests that wait on it (`Server::rescue_after`, see
+    /// `crate::rescue`): it is served without ever waiting for input, and
+    /// handed back instead of closed. Not part of the API.
+    #[doc(hidden)]
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    const RESCUED: bool = false;
+
+    /// The connection is about to wait for its next request, with nothing
+    /// of it received and every response sent. Nothing by default; a
+    /// connection that can be rescued lets other workers take it from here
+    /// until its next `recv` returns. Not part of the API.
+    #[doc(hidden)]
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    #[inline(always)]
+    fn awaits_request(&self) {}
+
+    /// With [`RESCUED`](Self::RESCUED): what the socket holds right now,
+    /// `WouldBlock` for nothing. Not part of the API.
+    #[doc(hidden)]
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    fn recv_at_once(&self) -> io::Result<Self::Chunk> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// With [`RESCUED`](Self::RESCUED): the connection goes back to its
+    /// worker, with the bytes received and not answered. Not part of the
+    /// API.
+    #[doc(hidden)]
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    fn hand_back(&self, unread: &[u8]) {
+        let _ = unread;
+    }
 }
 
 impl Transport for TcpStream {
@@ -653,6 +687,11 @@ pub struct Server {
     /// See [`park_idle_after`](Self::park_idle_after). Only the accept loop
     /// needs it: its connections find it in their slot's `Parking`.
     park_idle_after: Duration,
+    /// See [`rescue_after`](Self::rescue_after); `Duration::ZERO` for off.
+    /// Only the accept loop needs it.
+    #[cfg(feature = "rescue")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    rescue_after: Duration,
     /// See [`handoff_path`](Self::handoff_path).
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     handoff: Option<std::path::PathBuf>,
@@ -697,6 +736,8 @@ impl Server {
             max_connections_per_ip: 0,
             first_request_timeout: Duration::ZERO,
             park_idle_after: Duration::from_secs(1),
+            #[cfg(feature = "rescue")]
+            rescue_after: Duration::ZERO,
             #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
             handoff: None,
             #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -810,6 +851,66 @@ impl Server {
     /// instead (about 1.1 KiB).
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
+        self
+    }
+
+    /// Lets a worker with nothing to do answer the HTTP/1.1 requests that
+    /// wait on the connections of a worker held up in one task for `after`
+    /// or longer (default: off). Needs the `rescue` feature, which is off by
+    /// default: without it, none of this is compiled.
+    ///
+    /// A connection stays on the worker that accepted it. A handler that
+    /// computes or blocks for long (it should not: see
+    /// `giong::spawn_compute` and `giong::spawn_blocking`) therefore holds
+    /// up every other connection of its worker, while other workers may
+    /// have nothing to do. With `rescue_after`, each worker of
+    /// [`serve`](Self::serve) looks at the others every `after` while
+    /// requests arrive. One found in the same poll of a task twice in a row
+    /// is held up: a worker that ran out of work of its own since its last
+    /// look then reads the requests waiting on that worker's connections,
+    /// answers them with its own copy of the handler, and gives each
+    /// connection back, until the worker moves on. So a waiting request is
+    /// taken up after between one and two times `after`. Responses keep the
+    /// order of their requests, and a connection is only ever taken between
+    /// two requests. Nothing of a connection moves to another thread: the
+    /// handler that answers is the one the other worker passed to its own
+    /// `serve`, so the workers must serve the same address with the same
+    /// handler, as they do in `Runtime::run`.
+    ///
+    /// What another worker answers is a request whose head and body have
+    /// arrived in full on a connection between requests. It leaves to the
+    /// connection's own worker: a request still arriving, a body the handler
+    /// reads as a stream ([`Handler::stream_body`]), `Expect: 100-continue`,
+    /// an upgrade (WebSocket), HTTP/2, and every request it would refuse.
+    /// The request the held-up worker is in, and those behind it on the
+    /// same connection, wait for that worker.
+    ///
+    /// It costs something while it is on. A connection's requests are
+    /// received with a system call each instead of through io_uring's
+    /// multishot receive (measured in `bench/results/rescue`), every
+    /// connection takes one more system call when it is accepted, the
+    /// connections are not parked ([`park_idle_after`](Self::park_idle_after)
+    /// has no effect) nor handed to a new process, and each worker wakes up
+    /// every `after` while requests arrive anywhere (never while none do).
+    /// Not set, it costs nothing as the server runs; the feature alone adds
+    /// the code of the mechanism to the program.
+    ///
+    /// `after` below 100 µs is raised to it; the looks are timed by a
+    /// kernel timer per worker, so it may be finer than the runtime's
+    /// timers are. Linux only (io_uring and epoll): elsewhere, and for
+    /// [`serve_unix`](Self::serve_unix), [`serve_tls`](Self::serve_tls) and
+    /// HTTP/3, it has no effect. Nor has it with the io_uring driver on
+    /// Linux 6.0 and on 6.1 before 6.1.7, whose io_uring can lose a wait on
+    /// a socket two threads read from (fixed in 6.1.7 and 6.2); the epoll
+    /// driver rescues on those kernels too. Zero turns it off.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// let server = giong_http::Server::new().rescue_after(Duration::from_millis(1));
+    /// ```
+    #[cfg(feature = "rescue")]
+    pub fn rescue_after(mut self, after: Duration) -> Self {
+        self.rescue_after = crate::bounded(after);
         self
     }
 
@@ -1269,6 +1370,12 @@ impl Server {
     /// connections already accepted go on as their own tasks.
     pub async fn serve<H: Handler>(&self, listener: TcpListener, handler: H) {
         let handler = Rc::new(handler);
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if !self.rescue_after.is_zero() {
+            if let Some(joined) = self.join_rescue(&listener, &handler) {
+                return self.serve_rescuable(&listener, handler, joined).await;
+            }
+        }
         // The waker of a parked connection names it in 64 bits, and its
         // deadline is kept in wrapping milliseconds (see `Parking`).
         let parks = cfg!(target_pointer_width = "64")
@@ -1309,6 +1416,66 @@ impl Server {
             },
             refuse,
             revive,
+        )
+        .await;
+    }
+
+    /// This worker's place among the workers that serve `listener`'s address
+    /// with [`rescue_after`](Self::rescue_after); `None` where there is none
+    /// to be had, and the accept loop goes on without.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    fn join_rescue<H: Handler>(
+        &self,
+        listener: &TcpListener,
+        handler: &Rc<H>,
+    ) -> Option<crate::rescue::Joined> {
+        let addr = listener.local_addr().ok()?;
+        let (cfg, handler) = (shared_config(&self.cfg), handler.clone());
+        // A connection of another worker, for the requests that wait on it:
+        // no slot (it has its own worker's) and no deadline for a first
+        // request (nothing of it is waited for here).
+        let run = move |stream: crate::rescue::Rescued| {
+            drop(giong::spawn(
+                Conn::new(stream, cfg.clone(), None).serve(handler.clone()),
+            ));
+        };
+        crate::rescue::join(addr, self.rescue_after, Box::new(run))
+    }
+
+    /// [`serve`](Self::serve) with [`rescue_after`](Self::rescue_after): the
+    /// connections are ones other workers can take waiting requests from
+    /// (`crate::rescue`), and are not parked.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    async fn serve_rescuable<H: Handler>(
+        &self,
+        listener: &TcpListener,
+        handler: Rc<H>,
+        joined: crate::rescue::Joined,
+    ) {
+        let cfg = shared_config(&self.cfg);
+        let first = self.first_request_timeout;
+        self.accept_loop(
+            || listener.accept(),
+            fd_of,
+            tcp_peer_ip,
+            |stream: TcpStream, slot| {
+                let _ = stream.set_nodelay(true);
+                match joined.share(stream) {
+                    Ok(stream) => drop(giong::spawn(
+                        Conn::new(stream, cfg.clone(), Some(slot))
+                            .first_request_by(first_deadline(first))
+                            .serve(handler.clone()),
+                    )),
+                    // Served as a connection like any other.
+                    Err(stream) => drop(giong::spawn(
+                        Conn::new(stream, cfg.clone(), Some(slot))
+                            .first_request_by(first_deadline(first))
+                            .serve(handler.clone()),
+                    )),
+                }
+            },
+            refuse,
+            None::<Revive<TcpStream>>,
         )
         .await;
     }
@@ -2580,6 +2747,11 @@ enum End {
     Busy,
     /// Idle long enough to park (see `Waited::Park`).
     Park(Reserved),
+    /// A connection taken over from another worker (`Transport::RESCUED`)
+    /// goes back to it: nothing more to read right now, or a request this
+    /// worker leaves to the connection's own (see `crate::rescue`).
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    HandBack,
     /// The handler answered `101`: the connection becomes a WebSocket once
     /// the head is sent.
     #[cfg(feature = "websocket")]
@@ -2863,6 +3035,14 @@ impl Drop for TracesAt {
 }
 
 impl<T: Transport> Conn<T> {
+    /// Whether the connection is another worker's, taken over by this one
+    /// (`Transport::RESCUED`): known when the code is compiled, and never
+    /// without the `rescue` feature.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    const RESCUED: bool = T::RESCUED;
+    #[cfg(not(all(feature = "rescue", target_os = "linux")))]
+    const RESCUED: bool = false;
+
     fn new(stream: T, cfg: Rc<Config>, slot: Option<Slot>) -> Self {
         Self {
             peer: stream.peer_addr(),
@@ -2984,7 +3164,12 @@ impl<T: Transport> Conn<T> {
     fn serve<H: Handler>(self, handler: Rc<H>) -> impl Future<Output = ()> {
         let mut conn = self;
         async move {
-            match conn.run(&*handler).await {
+            let ran = conn.run(&*handler).await;
+            if Self::RESCUED {
+                // Handed back, or closed: never another protocol's.
+                return;
+            }
+            match ran {
                 Ran::Done => {}
                 Ran::Http2(input) => conn.hand_over_to_h2(handler, input),
                 Ran::Park(reserved) => conn.park(reserved),
@@ -3090,6 +3275,18 @@ impl<T: Transport> Conn<T> {
             ..
         } = self;
         let detached = slot.is_some();
+        // A connection other workers could take requests from goes on as
+        // the TCP stream it is.
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        let stream = match crate::rescue::plain(stream) {
+            Ok(stream) => {
+                drop(giong::spawn(crate::websocket::serve(
+                    stream, peer, upgrade, input, slot,
+                )));
+                return None;
+            }
+            Err(stream) => stream,
+        };
         let task = giong::spawn(crate::websocket::serve(stream, peer, upgrade, input, slot));
         if detached {
             drop(task);
@@ -3115,6 +3312,24 @@ impl<T: Transport> Conn<T> {
         } = self
         else {
             unreachable!("only a connection with a slot is handed over");
+        };
+        // A connection other workers could take requests from goes on as
+        // the TCP stream it is: HTTP/2 is served by the code that serves it
+        // on every other TCP connection.
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        let stream = match crate::rescue::plain(stream) {
+            Ok(stream) => {
+                drop(giong::spawn(serve_h2(
+                    stream,
+                    cfg,
+                    peer,
+                    handler,
+                    slot,
+                    move || input,
+                )));
+                return;
+            }
+            Err(stream) => stream,
         };
         drop(giong::spawn(serve_h2(
             stream,
@@ -3312,7 +3527,22 @@ impl<T: Transport> Conn<T> {
                 return Ran::Done;
             }
         };
+        // A connection taken over from another worker goes back to it with
+        // what was not answered: a request this worker has no answer for (a
+        // malformed one, or one over a limit) is refused by the connection's
+        // own worker, which then closes it as it closes any other.
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if T::RESCUED {
+            let end = match end {
+                End::Status(_) | End::Busy => End::HandBack,
+                end => end,
+            };
+            return self.end_rescued(end, linger).await;
+        }
         match end {
+            // Only of a connection taken over, which ended above.
+            #[cfg(all(feature = "rescue", target_os = "linux"))]
+            End::HandBack => {}
             End::Close => {
                 if self.flush().await.is_ok() {
                     if linger {
@@ -3355,6 +3585,21 @@ impl<T: Transport> Conn<T> {
         Ran::Done
     }
 
+    /// The end of [`run`](Self::run) for a connection taken over from another
+    /// worker: it goes back to that worker with what was received and not
+    /// answered, or it is closed, which that worker then finds.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    async fn end_rescued(&mut self, end: End, linger: bool) -> Ran {
+        if self.flush().await.is_ok() {
+            match end {
+                End::Close if linger => self.lingering_close().await,
+                End::Close => self.close_write().await,
+                _ => self.stream.hand_back(&self.buf[self.pos..]),
+            }
+        }
+        Ran::Done
+    }
+
     /// Takes the WebSocket upgrade out of a `101` and writes its head, or
     /// returns what to answer instead: `503` once a shutdown has begun,
     /// `500` if the `101` is not an upgrade's or cannot be one here
@@ -3370,7 +3615,9 @@ impl<T: Transport> Conn<T> {
     ) -> Result<Box<crate::websocket::Upgrade>, Response> {
         match resp.take_extension::<crate::websocket::Upgrade>() {
             Some(_) if self.closing => Err(Response::new(503)),
-            Some(upgrade) if minor == 1 && body_read => {
+            // Never from a connection taken over from another worker, which
+            // goes back to it as an HTTP/1.1 connection.
+            Some(upgrade) if minor == 1 && body_read && !Self::RESCUED => {
                 self.reserve_out();
                 resp.write_upgrade_head(&mut self.out, &upgrade.accept);
                 Ok(upgrade)
@@ -3660,6 +3907,11 @@ impl<T: Transport> Conn<T> {
                 // else was sent on the connection.
                 let n = data.len().min(PREFACE.len());
                 if data[..n] == PREFACE[..n] {
+                    #[cfg(all(feature = "rescue", target_os = "linux"))]
+                    if T::RESCUED {
+                        // HTTP/2 is its own worker's to serve.
+                        return Err(End::HandBack);
+                    }
                     if n == PREFACE.len() {
                         return Err(End::Http2);
                     }
@@ -3713,6 +3965,10 @@ impl<T: Transport> Conn<T> {
             let stream_body =
                 catching(|| handler.stream_body(&req)).map_err(|()| End::Status(500))?;
             match stream_body {
+                // A body read as it arrives is waited for: by the
+                // connection's own worker.
+                #[cfg(all(feature = "rescue", target_os = "linux"))]
+                Some(_) if T::RESCUED => return Err(End::HandBack),
                 Some(limit) => {
                     let length = req.head.content_length;
                     if length.is_some_and(|len| len > limit) {
@@ -3793,6 +4049,12 @@ impl<T: Transport> Conn<T> {
             charge,
             early_data: false,
         };
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if T::RESCUED && req.header("upgrade").is_some() {
+            // A connection that may become something else (a WebSocket)
+            // stays with its own worker.
+            return Err(End::HandBack);
+        }
         self.pos += total;
         self.scanned = 0;
         self.deadline = None;
@@ -3907,7 +4169,9 @@ impl<T: Transport> Conn<T> {
 
     /// Answers `Expect: 100-continue` once, before waiting for the body.
     fn send_continue(&mut self, head: &crate::parse::Head, sent: &mut bool) {
-        if head.expect_continue && head.minor == 1 && !*sent {
+        // A connection taken over from another worker goes back to it for
+        // the body, and that worker says to go on.
+        if head.expect_continue && head.minor == 1 && !*sent && !Self::RESCUED {
             *sent = true;
             self.reserve_out();
             self.out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -3924,6 +4188,10 @@ impl<T: Transport> Conn<T> {
             self.release_read_buffer();
         }
         self.flush().await?;
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if T::RESCUED {
+            return self.read_more_rescued();
+        }
         if self.body_into && Rc::get_mut(&mut self.buf).is_some() {
             // Boxed, so that it adds nothing to the state every waiting
             // connection keeps.
@@ -3964,6 +4232,10 @@ impl<T: Transport> Conn<T> {
             // Shutting down: a request that was already on its way is still
             // answered (with `Connection: close`, as every response once the
             // shutdown has begun), then the connection closes.
+            // Nothing received and nothing owed: with `rescue_after`, the
+            // connection's next request may be another worker's from here.
+            #[cfg(all(feature = "rescue", target_os = "linux"))]
+            self.stream.awaits_request();
             let waited = self
                 .recv_until(deadline, Some(self.cfg.shutdown_linger), mode)
                 .await;
@@ -4000,6 +4272,27 @@ impl<T: Transport> Conn<T> {
                 self.account(0)
             }
             // Idle for too long, an I/O error, or closed by the peer.
+            _ => Err(End::Close),
+        }
+    }
+
+    /// [`read_more`](Self::read_more) for a connection taken over from
+    /// another worker: what the socket holds now, without waiting. With
+    /// nothing there, the connection goes back to its worker, which waits
+    /// for the rest (of a request too: its first bytes go back with it).
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    #[cold]
+    #[inline(never)]
+    fn read_more_rescued(&mut self) -> Result<(), End> {
+        match self.stream.recv_at_once() {
+            Ok(chunk) if !chunk.is_empty() => {
+                self.append(&chunk);
+                drop(chunk);
+                self.account(0)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(End::HandBack),
+            // The end of the stream or an error: the connection's worker
+            // finds the same, and closes it.
             _ => Err(End::Close),
         }
     }

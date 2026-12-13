@@ -114,6 +114,8 @@ mod priority;
 #[path = "../tests/support/quiet_panics.rs"]
 mod quiet_panics;
 mod request;
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+mod rescue;
 mod response;
 mod server;
 mod trailers;

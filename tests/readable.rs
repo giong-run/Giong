@@ -257,6 +257,37 @@ fn a_stream_read_this_way_still_writes_through_the_driver() {
     });
 }
 
+/// A stream on a duplicate of a socket's descriptor, closed with
+/// `close_copy` while the socket stays open: what arrives on the socket
+/// afterwards does not wake the worker. (Dropped instead, the duplicate
+/// stays in the epoll driver's set until the socket's last descriptor is
+/// closed, and every arrival wakes the worker for nothing.)
+#[test]
+fn a_closed_copy_of_a_descriptor_no_longer_wakes_the_worker() {
+    on_each_driver(|stream, mut peer| async move {
+        let copy: OwnedFd = stream.as_fd().try_clone_to_owned().unwrap();
+        let copy = TcpStream::from_std(std::net::TcpStream::from(copy));
+        // Used once, so that the driver knows it.
+        let (res, _) = copy.write_all(b"x".to_vec()).await;
+        res.unwrap();
+        let mut byte = [0u8; 1];
+        peer.read_exact(&mut byte).unwrap();
+        copy.close_copy();
+        // `stream` itself has not been used through the driver, so nothing
+        // of this socket is the driver's to watch: the worker sleeps once
+        // per `sleep`, whatever arrives meanwhile.
+        let parks = || giong::handle().pulse(giong::worker_id()).parks;
+        let before = parks();
+        for _ in 0..20 {
+            peer.write_all(b"y").unwrap();
+            sleep(Duration::from_millis(5)).await;
+        }
+        let slept = parks() - before;
+        assert!(slept < 30, "the worker went to sleep {slept} times");
+        assert_eq!(take(&stream, 20).await, [b'y'; 20]);
+    });
+}
+
 /// `PipeReader::readable` on a descriptor that is not read like a pipe: an
 /// epoll instance, readable while a socket in its set is.
 #[test]
@@ -293,5 +324,108 @@ fn an_epoll_instance_is_readable_while_a_member_of_its_set_is() {
         peer.write_all(b"y").unwrap();
         timeout(SOON, set.readable()).await.unwrap().unwrap();
         assert_eq!(take(&stream, 1).await, b"y");
+    });
+}
+
+/// A wait on a descriptor whose events other threads take always ends: with
+/// an event, or dropped and confirmed cancelled, so that nothing of it stays
+/// with the driver (`on_each_driver` checks that). Here the descriptor is an
+/// epoll set, one thread fills the socket in it and another takes the set's
+/// events and the socket's bytes, as `giong-http` has several workers do.
+///
+/// Not where `readable_when_shared` says the kernel can lose such a wait
+/// (io_uring on Linux 6.0, and on 6.1 before 6.1.7): there this test leaves
+/// hundreds of waits behind that never end and cannot be cancelled, so it
+/// only checks that the driver is the one concerned.
+#[test]
+fn waits_on_a_descriptor_others_read_from_all_end() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::Arc;
+
+    on_each_driver(|stream, mut peer| async move {
+        if !giong::net::readable_when_shared() {
+            assert_eq!(giong::driver_kind(), DriverKind::IoUring);
+            return;
+        }
+        // SAFETY: plain system calls; the new descriptor is owned at once.
+        let set = unsafe {
+            let fd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            Arc::new(OwnedFd::from_raw_fd(fd))
+        };
+        let mut event = libc::epoll_event {
+            events: (libc::EPOLLIN | libc::EPOLLET) as u32,
+            u64: 7,
+        };
+        // SAFETY: both descriptors are open, and `event` is initialized.
+        let added = unsafe {
+            libc::epoll_ctl(
+                set.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                stream.as_raw_fd(),
+                &mut event,
+            )
+        };
+        assert_eq!(added, 0, "{}", std::io::Error::last_os_error());
+
+        let (writing, taking) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let writer = {
+            let writing = writing.clone();
+            std::thread::spawn(move || {
+                while writing.load(Relaxed) {
+                    peer.write_all(b"x").unwrap();
+                    std::thread::yield_now();
+                }
+                peer
+            })
+        };
+        let taker = {
+            let (taking, set, socket) = (taking.clone(), set.clone(), stream.as_raw_fd());
+            std::thread::spawn(move || {
+                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+                let mut bytes = [0u8; 256];
+                while taking.load(Relaxed) {
+                    // SAFETY: both buffers are writable for the lengths
+                    // given, and the descriptors stay open until this
+                    // thread is joined.
+                    unsafe {
+                        libc::epoll_wait(set.as_raw_fd(), events.as_mut_ptr(), 4, 0);
+                        libc::recv(
+                            socket,
+                            bytes.as_mut_ptr().cast(),
+                            bytes.len(),
+                            libc::MSG_DONTWAIT,
+                        );
+                    }
+                }
+            })
+        };
+
+        // The task's own descriptor for the set, as each worker has one.
+        let own = set.as_fd().try_clone_to_owned().unwrap();
+        let waited = giong::process::PipeReader::from_owned_fd(own);
+        let start = std::time::Instant::now();
+        let mut woken = 0u32;
+        while start.elapsed() < Duration::from_millis(500) {
+            if timeout(Duration::from_millis(1), waited.readable())
+                .await
+                .is_ok()
+            {
+                woken += 1;
+            }
+        }
+        // The writer first: it may be waiting for room that the taker makes.
+        writing.store(false, Relaxed);
+        let peer = writer.join().unwrap();
+        taking.store(false, Relaxed);
+        taker.join().unwrap();
+        assert_ne!(woken, 0);
+        // Out of the driver's care before it is closed: it is not the last
+        // descriptor of the set (see `close_copy`).
+        drop(waited.into_owned_fd());
+        drop((stream, peer));
     });
 }

@@ -1,0 +1,15 @@
+System calls of the server (strace -f -c), epoll driver, 3 workers, /json at 12,000 requests/s
+over 192 connections for 6 s (72,000 requests). "before" is the build in which a duplicate of a
+descriptor stayed in the epoll driver's set after it was closed, "after" the build with
+TcpStream::close_copy and the watcher's descriptor in the driver only while it is waited on.
+
+                         epoll_pwait2   recvfrom   sendto   epoll_ctl
+rescue_after not set           50,327     72,229   72,002         205
+rescue_after 1 ms, before     106,683     72,321   72,000         494
+rescue_after 1 ms, after       59,825     72,193   72,000         419
+
+The same with 1 request in 1,000 computing for 40 ms (/json@999,/compute?n=35@1), rescue_after
+1 ms, after: epoll_pwait2 44,718, recvfrom 81,255, sendto 72,000, epoll_ctl 18,107, fcntl 8,845,
+ioctl 8,859, close 9,088, the rescue sets' own epoll_wait 4,966: about 8,850 visits to another
+worker's connection, each a duplicate descriptor made, registered, used, taken out and closed.
+(Timings under strace mean nothing: only the counts do.)

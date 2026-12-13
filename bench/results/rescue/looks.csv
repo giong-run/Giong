@@ -1,0 +1,11 @@
+build,server,cpu_us_per_req_round1,round2,round3
+wheel-from-1ms,off,21.22,22.26,21.83
+wheel-from-1ms,on-100000,23.73,25.02,25.39
+wheel-from-1ms,on-999,27.69,26.93,28.07
+wheel-from-1ms,on-1000,33.83,35.38,35.49
+wheel-from-1ms,on-250,35.36,36.10,37.48
+final,off,22.81,23.25,23.44
+final,on-1000,25.94,27.66,27.59
+final,on-250,34.62,36.28,36.82
+final,off-epoll,21.50,22.43,23.99
+final,on-1000-epoll,26.20,26.76,27.37

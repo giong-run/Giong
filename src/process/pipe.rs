@@ -185,6 +185,10 @@ impl PipeReader {
     ///
     /// Cancel safe: nothing is read.
     ///
+    /// Where another thread takes what the descriptor reports, ask
+    /// [`readable_when_shared`](crate::net::readable_when_shared) first: on
+    /// a few kernels this wait can then be lost.
+    ///
     /// Hidden from the documentation and outside the semver promise: it
     /// exists for `giong-http`.
     #[doc(hidden)]

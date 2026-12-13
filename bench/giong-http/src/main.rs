@@ -252,6 +252,13 @@ fn main() -> std::io::Result<()> {
                 if let Some(n) = std::env::var("GIONG_IDLE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()) {
                     server = server.idle_timeout(std::time::Duration::from_secs(n));
                 }
+                // GIONG_RESCUE_AFTER_US=N, built with `--features rescue`:
+                // `Server::rescue_after` of N µs, off without it
+                // (bench/results/rescue).
+                #[cfg(feature = "rescue")]
+                if let Some(us) = std::env::var("GIONG_RESCUE_AFTER_US").ok().and_then(|v| v.parse().ok()) {
+                    server = server.rescue_after(std::time::Duration::from_micros(us));
+                }
                 // Every port but the last is served by a task of its own.
                 let (last, others) = ports.split_last().expect("a port");
                 for &port in others {
