@@ -109,7 +109,11 @@ fn the_compute_lane_stays_below_workers_that_run_at_a_nice_value_of_their_own() 
                         // thread of its own, started from this one.
                         let (tx, rx) = std::sync::mpsc::channel();
                         let second = h.spawn_compute(move || tx.send(nice()).unwrap());
-                        let inner = rx.recv().unwrap();
+                        // Bounded, so that a second thread that never starts
+                        // fails this test by name instead of hanging it.
+                        let inner = rx
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("the second compute closure never ran");
                         drop(second);
                         (nice(), inner)
                     })
