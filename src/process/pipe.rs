@@ -178,6 +178,21 @@ impl PipeReader {
         }
     }
 
+    /// Waits until the descriptor has something to read, without reading
+    /// it: for a descriptor that reports input and is not read like a pipe,
+    /// such as an epoll instance, or a timerfd its owner reads itself. A
+    /// wake-up can be spurious.
+    ///
+    /// Cancel safe: nothing is read.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-http`.
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub async fn readable(&self) -> io::Result<()> {
+        self.end.ready(false).await
+    }
+
     /// Reads some bytes into `buf`, returning how many. **0 means end of
     /// file: every writer has closed its end** (for a child's stdout, the
     /// child has exited or closed it).

@@ -918,20 +918,42 @@ impl<P: Poller> Readiness<P> {
                     Dir::Read,
                 ),
                 Io::Readable { fd } => {
-                    // As `Writable`: wait for the next "readable" edge
-                    // (`connecting` marks a wait that has begun). A
-                    // descriptor that is readable already reports it at
-                    // once, since registering it raises the edge.
+                    // Waits for the next "readable" edge (`connecting`
+                    // marks a wait that has begun). A descriptor that is
+                    // readable already reports it at once, since
+                    // registering it raises the edge.
+                    //
+                    // A descriptor with nothing to read and no event since
+                    // (`Registration::dry`: a stream's receive found it
+                    // empty, or this asked the kernel) has nothing to
+                    // report: the wait starts without asking again, and a
+                    // wait polled again before its event (its task was
+                    // woken by something else, such as a deadline) goes on.
+                    let mut reg = match self.fds.get_mut(fd as usize) {
+                        Some(Some(Slot::Pollable(reg))) => Some(reg),
+                        _ => None,
+                    };
+                    let dry = reg.as_ref().is_some_and(|reg| reg.dry);
                     if *connecting {
+                        if dry {
+                            return Attempt::Wait(fd, Dir::Read);
+                        }
                         return Attempt::Done(0);
                     }
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    if libc::poll(&mut pfd, 1, 0) > 0 {
-                        return Attempt::Done(0);
+                    if !dry {
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        if libc::poll(&mut pfd, 1, 0) > 0 {
+                            return Attempt::Done(0);
+                        }
+                        // No data, no end of stream and no error: whatever
+                        // comes next raises an event, which clears this.
+                        if let Some(reg) = reg.as_mut() {
+                            reg.dry = !reg.stops_short;
+                        }
                     }
                     *connecting = true;
                     return Attempt::Wait(fd, Dir::Read);
@@ -1239,6 +1261,20 @@ impl<P: Poller> Readiness<P> {
         }) = self.ops.get_mut(key)
         {
             *tcp = false;
+        }
+    }
+
+    /// A receive the caller made itself on stream `fd` (`recv(2)` with
+    /// `MSG_DONTWAIT`, see `StreamSocket::recv_now`) came back short or
+    /// found nothing: the socket is empty until the poller reports data, as
+    /// after a short receive of the driver's own (see
+    /// [`Registration::dry`]). Must be called before anything else of the
+    /// driver runs after that receive: an event in between would be for
+    /// data this would then hide.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recv_came_short(&mut self, fd: RawFd) {
+        if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
+            reg.dry = !reg.stops_short;
         }
     }
 
@@ -2078,5 +2114,98 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// A connected loopback pair: the driver's side, non-blocking, and its
+    /// blocking peer.
+    #[cfg(target_os = "linux")]
+    fn stream_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_nonblocking(true).unwrap();
+        peer.set_nodelay(true).unwrap();
+        (sock, peer)
+    }
+
+    /// Blocks until `fd` is readable, without the driver.
+    #[cfg(target_os = "linux")]
+    fn until_readable(fd: RawFd) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized `pollfd`.
+        let n = unsafe { libc::poll(&mut pfd, 1, 10_000) };
+        assert_eq!(n, 1, "{}", io::Error::last_os_error());
+    }
+
+    /// A wait for a descriptor to become readable asks the kernel once
+    /// whether it is readable already. Once the answer was no, or a receive
+    /// found the stream empty, the driver knows without asking until the
+    /// poller reports an event: a wait polled again before that goes on, and
+    /// a new one starts without the system call. Seen from here by what a
+    /// wait makes of data the poller has not reported yet: asking the
+    /// kernel would find it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait")]
+    fn a_wait_to_read_asks_the_kernel_only_while_the_descriptor_may_hold_something() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        let (sock, mut peer) = stream_pair();
+        let fd = sock.as_raw_fd();
+        let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        driver.register(fd).unwrap();
+        let io = Io::Readable { fd };
+        let long = || Park::Wait(Some(Duration::from_secs(10)));
+
+        // Nothing to read: the kernel says so, and the wait begins.
+        let mut first = false;
+        assert!(matches!(
+            driver.attempt(&io, &mut first),
+            Attempt::Wait(_, Dir::Read)
+        ));
+        assert!(first);
+        // Its task woken by something else: the wait goes on.
+        assert!(matches!(
+            driver.attempt(&io, &mut first),
+            Attempt::Wait(_, Dir::Read)
+        ));
+        // Data the poller has not reported: a new wait does not ask.
+        peer.write_all(b"a").unwrap();
+        until_readable(fd);
+        let mut second = false;
+        assert!(matches!(
+            driver.attempt(&io, &mut second),
+            Attempt::Wait(_, Dir::Read)
+        ));
+        // The event ends both waits, and a new one asks again.
+        while matches!(driver.attempt(&io, &mut first), Attempt::Wait(..)) {
+            driver.park(long());
+        }
+        assert!(matches!(driver.attempt(&io, &mut second), Attempt::Done(0)));
+        assert!(matches!(driver.attempt(&io, &mut false), Attempt::Done(0)));
+
+        // A receive of the caller's own that came back short: empty again,
+        // without asking.
+        let mut byte = [0u8; 8];
+        // SAFETY: `byte` is writable, and `fd` is open.
+        let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), byte.len(), libc::MSG_DONTWAIT) };
+        assert_eq!(n, 1);
+        driver.recv_came_short(fd);
+        peer.write_all(b"b").unwrap();
+        until_readable(fd);
+        let mut third = false;
+        assert!(matches!(
+            driver.attempt(&io, &mut third),
+            Attempt::Wait(_, Dir::Read)
+        ));
+        while matches!(driver.attempt(&io, &mut third), Attempt::Wait(..)) {
+            driver.park(long());
+        }
+        driver.forget(fd);
     }
 }

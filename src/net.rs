@@ -111,6 +111,19 @@ const STREAM_SEND_MAX: usize = if cfg!(windows) {
 #[cfg(unix)]
 const SENDFILE_YIELD: u64 = 512 * 1024;
 
+/// Waits until `fd` has something to read (`POLLIN`, the end of a stream
+/// or an error), without reading it. A wake-up can be spurious.
+#[cfg(target_os = "linux")]
+pub(crate) async fn fd_readable(fd: RawFd) -> io::Result<()> {
+    // SAFETY: the operation points at no memory.
+    let (res, _, ()) = unsafe { Op::new(Io::Readable { fd }, ()) }.await;
+    if res < 0 {
+        Err(os_err(res))
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn os_err(res: i32) -> io::Error {
     io::Error::from_raw_os_error(-res)
 }
@@ -873,6 +886,51 @@ impl StreamSocket {
                 }
             }
         });
+    }
+
+    /// See [`TcpStream::readable`].
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn readable(&self) -> io::Result<()> {
+        fd_readable(self.sock.as_raw_fd()).await
+    }
+
+    /// See [`TcpStream::recv_now`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recv_now(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let fd = self.sock.as_raw_fd();
+        let free = buf.spare_capacity_mut();
+        let room = free.len();
+        let res = loop {
+            // SAFETY: `free` is writable for its length, and `fd` is this
+            // stream's open socket.
+            let n = unsafe { libc::recv(fd, free.as_mut_ptr().cast(), room, libc::MSG_DONTWAIT) };
+            if n >= 0 {
+                break Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(crate::sys::errno::EINTR) {
+                break Err(err);
+            }
+        };
+        // Nothing, or less than asked for: the socket is empty, which the
+        // epoll driver remembers so that `readable` need not ask. Not at
+        // the end of the stream (`Ok(0)`), which no event follows.
+        let short = match &res {
+            Ok(n) => {
+                // SAFETY: the kernel wrote `n` bytes into the free capacity.
+                unsafe { buf.set_len(buf.len() + *n) };
+                *n != 0 && *n < room
+            }
+            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+        };
+        if short && !self.unix.get() && !self.stops_short.get() {
+            runtime::try_with_worker(|w| {
+                if let Ok(mut driver) = w.driver.try_borrow_mut() {
+                    driver.recv_came_short(fd);
+                }
+            });
+        }
+        res
     }
 
     pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<io::Result<RecvBuf>> {
@@ -2191,6 +2249,49 @@ impl TcpStream {
     #[doc(hidden)]
     pub fn recv_stops_short(&self) {
         self.inner.recv_stops_short();
+    }
+
+    /// Waits until the stream has something to read (data, the end of the
+    /// stream or an error), without reading it: what is there stays in the
+    /// socket, for [`recv_now`](Self::recv_now) or for another holder of the
+    /// socket. A wake-up can be spurious, so the caller loops: `recv_now`,
+    /// and `readable` again when that would block.
+    ///
+    /// The stream must not be received from through the driver as well
+    /// ([`recv`](Self::recv), [`read`](Self::read),
+    /// [`recv_into`](Self::recv_into)): those take the data as it arrives.
+    ///
+    /// Cancel safe: nothing is read, so nothing is lost.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-http`, whose rescue of unstarted requests leaves a
+    /// request in the socket until a worker claims its connection.
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub async fn readable(&self) -> io::Result<()> {
+        self.inner.readable().await
+    }
+
+    /// Receives what the socket holds right now into the free capacity at
+    /// the end of `buf`, whose length grows by the count returned, with a
+    /// system call of its own (`recv(2)` with `MSG_DONTWAIT`) instead of
+    /// through the driver: `Ok(0)` is the end of the stream (or a `buf`
+    /// without free capacity), and `WouldBlock` means nothing has arrived
+    /// (wait with [`readable`](Self::readable)).
+    ///
+    /// On the epoll driver, a receive that comes back short tells the
+    /// driver the socket is empty, so that the `readable` that follows
+    /// waits for the next event without asking the kernel first.
+    ///
+    /// Must be called on the worker the stream is used on. Not recorded by
+    /// `unstable-record`.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-http` (see [`readable`](Self::readable)).
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn recv_now(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        self.inner.recv_now(buf)
     }
 
     /// The poll form of [`recv`](Self::recv), for futures written by hand

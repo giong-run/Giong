@@ -1429,6 +1429,16 @@ impl Driver {
         }
     }
 
+    /// The caller's own non-blocking receive on stream `fd` came back short
+    /// (see `Readiness::recv_came_short`). Only the epoll driver keeps
+    /// track of empty sockets.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recv_came_short(&mut self, fd: i32) {
+        if let Driver::Epoll(d) = self {
+            d.recv_came_short(fd);
+        }
+    }
+
     pub(crate) fn shrink_multi(&mut self, key: usize) {
         split!(self, d => d.shrink_multi(key), {
             let _ = key;
