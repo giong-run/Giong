@@ -18,6 +18,96 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The lines of the doc comment right above line `at`, nearest first, read
+/// past the attributes that stand between them. An attribute that rustfmt
+/// wrapped over several lines is skipped whole: from its closing `)]` up to
+/// the `#[` that opens it at the same indent. A `doc(hidden)` attribute counts
+/// as an answer, since nobody is shown the function.
+fn doc_above<'a>(lines: &[&'a str], at: usize) -> Vec<&'a str> {
+    fn indent(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+    let mut doc = Vec::new();
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        let above = lines[i].trim_start();
+        if let Some(text) = above.strip_prefix("///") {
+            doc.push(text.trim());
+            continue;
+        }
+        let mut hidden = above.contains("doc(hidden)");
+        if !above.starts_with("#[") {
+            // Only the last line of a wrapped attribute may stand here.
+            if above != ")]" {
+                break;
+            }
+            let close = indent(lines[i]);
+            let mut open = i;
+            while open > 0 && indent(lines[open - 1]) > close && !lines[open - 1].trim().is_empty()
+            {
+                open -= 1;
+                hidden |= lines[open].contains("doc(hidden)");
+            }
+            if open == 0 || indent(lines[open - 1]) != close {
+                break;
+            }
+            open -= 1;
+            if !lines[open].trim_start().starts_with("#[") {
+                break;
+            }
+            hidden |= lines[open].contains("doc(hidden)");
+            i = open;
+        }
+        if hidden {
+            doc.push("Cancel safe (hidden)");
+        }
+    }
+    doc
+}
+
+#[test]
+fn the_doc_comment_is_found_above_attributes_of_any_shape() {
+    let lines: Vec<&str> = "\
+    }
+
+    /// Reads into `buf`.
+    ///
+    /// Cancel safe: nothing is read when the future is dropped.
+    #[cfg_attr(unix, doc = \"[`a`]: Self::a\")]
+    #[cfg_attr(
+        not(target_os = \"linux\"),
+        doc = \"[`b`]: https://docs.rs/giong\"
+    )]
+    #[inline]
+    pub async fn recv(&self) {}
+
+    )]
+    pub async fn after_a_stray_close(&self) {}
+
+    #[cfg_attr(
+        feature = \"unstable\",
+        doc(hidden)
+    )]
+    pub async fn hidden(&self) {}
+"
+    .lines()
+    .collect();
+    let at = |name: &str| lines.iter().position(|l| l.contains(name)).unwrap();
+    assert_eq!(
+        doc_above(&lines, at("fn recv")),
+        [
+            "Cancel safe: nothing is read when the future is dropped.",
+            "",
+            "Reads into `buf`."
+        ]
+    );
+    // A `)]` that closes no attribute ends the walk; the comment further up
+    // belongs to another item.
+    assert!(doc_above(&lines, at("fn after_a_stray_close")).is_empty());
+    assert_eq!(doc_above(&lines, at("fn hidden")), ["Cancel safe (hidden)"]);
+}
+
 #[test]
 fn every_public_async_fn_says_whether_it_is_cancel_safe() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -46,18 +136,7 @@ fn every_public_async_fn_says_whether_it_is_cancel_safe() {
             if !line.trim_start().starts_with("pub async fn ") {
                 continue;
             }
-            // The doc comment and attributes right above the function.
-            let mut doc = Vec::new();
-            for above in lines[..i].iter().rev() {
-                let above = above.trim_start();
-                if let Some(text) = above.strip_prefix("///") {
-                    doc.push(text.trim());
-                } else if !above.starts_with("#[") {
-                    break;
-                } else if above.contains("doc(hidden)") {
-                    doc.push("Cancel safe (hidden)");
-                }
-            }
+            let doc = doc_above(&lines, i);
             seen += 1;
             let says = doc
                 .iter()
