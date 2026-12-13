@@ -143,6 +143,13 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
           components: clippy
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Docs (every crate)
+        # A link to an item that Windows does not have is broken here. Once
+        # is enough.
+        if: matrix.os == 'windows-2025'
+        run: cargo doc --workspace --all-features --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
       # The runners' images carry PostgreSQL (`PGBIN`): its tests must run
       # there. MySQL and Redis are not on them; their tests were run against
       # MariaDB 11.4 and Redis for Windows 8.10 by hand, and skip here.

@@ -249,9 +249,19 @@ impl std::fmt::Debug for UnixListener {
 /// A Unix domain stream connection. The API is that of
 /// [`TcpStream`](super::TcpStream).
 ///
-/// It can also pass open descriptors (files, sockets, pipes) to the process
-/// at the other end: [`send_with_fds`](Self::send_with_fds) and
-/// [`recv_with_fds`](Self::recv_with_fds).
+/// On Linux it can also pass open descriptors (files, sockets, pipes) to the
+/// process at the other end: [`send_with_fds`] and [`recv_with_fds`].
+///
+#[cfg_attr(target_os = "linux", doc = "[`send_with_fds`]: Self::send_with_fds")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    doc = "[`send_with_fds`]: https://docs.rs/giong/latest/giong/net/struct.UnixStream.html#method.send_with_fds"
+)]
+#[cfg_attr(target_os = "linux", doc = "[`recv_with_fds`]: Self::recv_with_fds")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    doc = "[`recv_with_fds`]: https://docs.rs/giong/latest/giong/net/struct.UnixStream.html#method.recv_with_fds"
+)]
 pub struct UnixStream {
     inner: StreamSocket,
     /// Set once descriptors have been received: from then on `recv`, whose
@@ -338,9 +348,15 @@ impl UnixStream {
     ///
     /// Cancel safe, like [`TcpStream::recv`](super::TcpStream::recv).
     ///
-    /// Not on a stream that receives descriptors: once
-    /// [`recv_with_fds`](Self::recv_with_fds) has been used, this fails with
+    /// Not on a stream that receives descriptors: once [`recv_with_fds`] has
+    /// been used, this fails with
     /// [`Code::MixedReads`](crate::error::Code::MixedReads).
+    ///
+    #[cfg_attr(target_os = "linux", doc = "[`recv_with_fds`]: Self::recv_with_fds")]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        doc = "[`recv_with_fds`]: https://docs.rs/giong/latest/giong/net/struct.UnixStream.html#method.recv_with_fds"
+    )]
     pub async fn recv(&self) -> io::Result<RecvBuf> {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }

@@ -159,11 +159,16 @@ codes! {
     /// already wait for a compute thread. The closure was dropped without
     /// running.
     ComputeBusy = 14, WouldBlock, "the compute lane is full";
-    /// [`signal::listen`](crate::signal::listen) was asked for a signal that
-    /// cannot be listened for: `SIGKILL` and `SIGSTOP`, which nobody can
-    /// catch, the signals that report a fault in the program itself
-    /// (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`), or a number that is not a
-    /// signal.
+    /// [`signal::listen`] was asked for a signal that cannot be listened for:
+    /// `SIGKILL` and `SIGSTOP`, which nobody can catch, the signals that
+    /// report a fault in the program itself (`SIGSEGV`, `SIGBUS`, `SIGILL`,
+    /// `SIGFPE`), or a number that is not a signal.
+    ///
+    #[cfg_attr(unix, doc = "[`signal::listen`]: crate::signal::listen")]
+    #[cfg_attr(
+        not(unix),
+        doc = "[`signal::listen`]: https://docs.rs/giong/latest/giong/signal/fn.listen.html"
+    )]
     SignalNotAllowed = 16, InvalidInput, "this signal cannot be listened for";
     /// Descriptors could not be passed over a Unix socket: too many for one
     /// message, none of the bytes they must travel with, or a received

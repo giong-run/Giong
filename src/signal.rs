@@ -70,7 +70,16 @@ impl SignalKind {
     /// `SIGUSR2`: yours to define.
     pub const USER2: Self = Self(libc::SIGUSR2);
     /// `SIGCHLD`: a child process exited or stopped. Listening does not reap
-    /// it; [`Child::wait`](crate::process::Child::wait) does.
+    /// it; [`Child::wait`] does.
+    ///
+    #[cfg_attr(
+        target_os = "linux",
+        doc = "[`Child::wait`]: crate::process::Child::wait"
+    )]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        doc = "[`Child::wait`]: https://docs.rs/giong/latest/giong/process/struct.Child.html#method.wait"
+    )]
     pub const CHILD: Self = Self(libc::SIGCHLD);
     /// `SIGWINCH`: the terminal changed size.
     pub const WINDOW_CHANGE: Self = Self(libc::SIGWINCH);
@@ -81,7 +90,16 @@ impl SignalKind {
     /// instead.
     pub const PIPE: Self = Self(libc::SIGPIPE);
     /// `SIGKILL`: ends the process at once; it cannot be listened for, only
-    /// sent ([`Child::signal`](crate::process::Child::signal)).
+    /// sent ([`Child::signal`]).
+    ///
+    #[cfg_attr(
+        target_os = "linux",
+        doc = "[`Child::signal`]: crate::process::Child::signal"
+    )]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        doc = "[`Child::signal`]: https://docs.rs/giong/latest/giong/process/struct.Child.html#method.signal"
+    )]
     pub const KILL: Self = Self(libc::SIGKILL);
 
     /// The signal with this number, such as `libc::SIGRTMIN() + 1` (Linux).

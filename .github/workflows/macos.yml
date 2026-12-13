@@ -76,6 +76,13 @@ jobs:
       - run: sw_vers && uname -a && sysctl -n hw.ncpu
       - name: Clippy (every crate, every target)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Docs (every crate)
+        # A link to an item that only Linux has is broken here, and fails
+        # `scripts/preflight.sh` on a Mac. Once is enough.
+        if: matrix.os == 'macos-15'
+        run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: Build the tests
         run: cargo test --workspace --all-features --no-run
       - name: Tests, binary by binary
