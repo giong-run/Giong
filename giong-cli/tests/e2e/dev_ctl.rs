@@ -941,6 +941,16 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
 /// is still up after the moment that counts as started for a program
 /// without an address, but it has not started. `--background` waits for
 /// it to exit and returns the panic (#861).
+///
+/// That is about a panic giong dev has read by that moment. Where the
+/// system holds a new program back before its first run, the program can
+/// reach main only after its start counted: giong dev then says "serving"
+/// first and "exited" a moment later, a known limit of a service without an
+/// address (#908), and there is nothing here to check. macOS does that on
+/// some machines, for about 0.3 s and longer when busy, and at every start:
+/// cargo writes the program as a new file at each build there, also when
+/// nothing changed. The program prints when its main begins, which is set
+/// against the time of the runner's `ready` event to tell the two apart.
 #[test]
 fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     if !has_command("dev")
@@ -952,32 +962,58 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     let _stop = StopOnDrop(&dir);
     dir.write(
         "src/main.rs",
-        "fn main() {\n    let hook = std::panic::take_hook();\n    \
+        "fn main() {\n    let now = std::time::SystemTime::now();\n    \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
+         eprintln!(\"main began at {}\", at.as_millis());\n    \
+         let hook = std::panic::take_hook();\n    \
          std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
          std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
          std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
     );
     let port = free_port();
-    // Not the first run of the program: where the system checks every new
-    // program before its first run (macOS, about 0.3 s on some machines),
-    // that run's panic can come after the moment that counts, which nothing
-    // tells apart from a program that runs: giong dev then says "serving"
-    // first and "exited" a moment later (#908, a known limit of a service
-    // without an address). So the build is started once, and where that
-    // start counted, the run is left to reach its end before it is stopped:
-    // stopped at once, it may never have reached main, and then the program
-    // has not been through its first run. The start looked at runs the same
-    // file.
-    let first = dev(&dir, &["--background"], port)
-        .env_remove("E2E_NEEDED")
-        .run();
-    if first.code() == 0 {
-        wait_failed(&dir, port, "exited");
-        let _ = dev(&dir, &["stop"], port).run();
-    }
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
+    if out.code() == 0 {
+        // The start counted. The program ends by itself two seconds after
+        // its panic; then its output and the runner's events say which of
+        // the two came first.
+        wait_failed(&dir, port, "exited");
+        let runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+        let service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
+        let ready = runner
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .filter(|v| v["event"] == "ready")
+            .filter_map(|v| v["time"].as_u64())
+            .next_back();
+        let began = service
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|ms| ms.parse::<u64>().ok())
+            .next_back();
+        let (Some(ready), Some(began)) = (ready, began) else {
+            panic!(
+                "the start counted, and the logs do not say when:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
+                out.dump()
+            );
+        };
+        // A panic printed a tenth of a second before the start counted was
+        // there to be read.
+        assert!(
+            began + 100 > ready,
+            "giong dev counted the start {} ms after the program's main thread began and \
+             panicked:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
+            ready - began,
+            out.dump()
+        );
+        eprintln!(
+            "the system held the program back: its main began {} ms after the start counted \
+             (#908); nothing to check",
+            began.saturating_sub(ready)
+        );
+        return;
+    }
     assert_eq!(out.code(), 1, "{}", out.dump());
     assert!(
         out.stdout.contains("E2E_NEEDED is not set"),
