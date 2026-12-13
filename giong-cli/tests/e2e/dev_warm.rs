@@ -185,6 +185,9 @@ fn after_a_warm_cycle_check_and_test_find_their_builds_done() {
     let dir = project("devwarm-reuse");
     let _stop = StopOnDrop(&dir);
     let port = free_port();
+    // The address, for a start that counts once the service accepts there
+    // (a request follows `dev wait` at once): see dev_ctl's `known_address`.
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
     in_project(&dir, "dev", &["--background", "--warm"], port)
         .run()
         .expect_code(0);
@@ -249,6 +252,9 @@ fn an_edit_stops_the_running_warm_build_and_all_it_started() {
     let dir = project("devwarm-cancel");
     let _stop = StopOnDrop(&dir);
     let port = free_port();
+    // The address, for a start that counts once the service accepts there
+    // (a request follows `dev wait` at once): see dev_ctl's `known_address`.
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
     let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let tools = TempDir::new("devwarm-cancel-bin");
     let fake = fake_tool(
