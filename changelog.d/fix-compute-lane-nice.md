@@ -5,4 +5,4 @@
   process started at `nice -n 15` as root, or with `CAP_SYS_NICE`, had its compute threads
   at nice 10, above its own workers; one started at `nice -n 5` had them only 5 below. A
   process started at nice 0 sees no change
-  ([#PRNUM](https://github.com/giong-run/Giong/pull/PRNUM)).
+  ([#902](https://github.com/giong-run/Giong/pull/902)).
