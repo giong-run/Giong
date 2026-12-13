@@ -381,12 +381,15 @@ exec "$REAL_CARGO" "$@""#,
         let v = status(&dir, port);
         let runner = v["data"]["pid"].as_u64().expect("the runner's pid") as u32;
         // To the runner's group, as Ctrl-C signals it (--background made
-        // the runner lead one, with the service in it).
-        let sent = Command::new("kill")
+        // the runner lead one, with the service in it). Whether the signal
+        // was sent is seen in the wait below, which wants the runner gone,
+        // and not in what `kill` answers: BusyBox's signals the group and
+        // answers with a failure, for the `--` it takes for a process id.
+        Command::new("kill")
             .args(["-s", "KILL", "--", &format!("-{runner}")])
+            .stderr(Stdio::null())
             .status()
             .expect("kill runs");
-        assert!(sent.success(), "no process group {runner}: {v:#}");
         wait_for(
             "the warm build to end with its runner",
             &dir,
