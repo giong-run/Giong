@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.22] - 2026-12-13
+
 A worker with nothing to do can now answer the requests that wait behind a worker held up in one
 handler: `Server::rescue_after` in giong-http, behind the new `rescue` feature (Linux, HTTP/1.1,
 off by default; without the feature none of it is compiled). With one request in 1,000 computing
@@ -22,6 +24,40 @@ or Unix sockets yet, and it stays off with the io_uring driver on Linux 6.0 and 
 rescues there); method, raw data and limits are in `bench/results/rescue/`. The feature changes
 nothing for a server that does not call `rescue_after`. Also fixed: `cargo doc` no longer
 reports broken links on macOS and Windows.
+
+### Added
+
+- **giong-http**: `Server::rescue_after(Duration)`, behind the new `rescue` feature
+  (Linux, off by default; without it none of it is compiled). A connection stays on the
+  worker that accepted it, so a handler that computes or blocks for long holds up every
+  other connection of its worker. With `rescue_after`, a worker that ran out of work
+  answers the HTTP/1.1 requests waiting on the connections of a worker held up in one
+  task, with its own copy of the handler, and gives each connection back; responses
+  keep the order of their requests. With one request in 1,000 computing for 40 ms on
+  three workers, the p99 of the short requests goes from 33.1 ms to 1.10 ms with a look
+  every millisecond and 0.58 ms with one every 250 µs (axum on Tokio: 30.6 ms); on two
+  workers from 31.0 ms to 15.2 ms. While it is on, requests are received with a system
+  call each: 0.839 and 0.861 of the requests per second at saturation on io_uring with
+  one and two workers (0.985 and 0.965 on epoll), and 6 µs more CPU a request at 8,000
+  requests/s with a look every millisecond. Not for HTTPS, HTTP/2, HTTP/3 or Unix sockets yet,
+  and off with the io_uring driver on Linux 6.0 and on 6.1 before 6.1.7, whose io_uring can
+  lose a wait on a socket two threads read from (the epoll driver rescues there). Method,
+  raw data and what it does not do: `bench/results/rescue/`
+  ([#900](https://github.com/giong-run/Giong/pull/900)).
+
+### Fixed
+
+- **giong**: `cargo doc` no longer reports broken links on macOS and Windows. Six links
+  to items that only Linux has (`UnixStream::send_with_fds` and `recv_with_fds`,
+  `process::Child`) and one to `signal::listen`, which Windows does not have, now point to
+  the item where it exists and to its page on docs.rs elsewhere
+  ([#906](https://github.com/giong-run/Giong/pull/906)).
+- **giong**: `spawn_compute` threads run at the workers' nice value plus 10 (19 at most) on
+  Linux, as documented, instead of at nice 10 whatever the process was started at. A
+  process started at `nice -n 15` as root, or with `CAP_SYS_NICE`, had its compute threads
+  at nice 10, above its own workers; one started at `nice -n 5` had them only 5 below. A
+  process started at nice 0 sees no change
+  ([#902](https://github.com/giong-run/Giong/pull/902)).
 
 ## [1.6.21] - 2026-12-13
 
@@ -6791,7 +6827,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.21...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.22...HEAD
+[1.6.22]: https://github.com/giong-run/Giong/compare/v1.6.21...v1.6.22
 [1.6.21]: https://github.com/giong-run/Giong/compare/v1.6.20...v1.6.21
 [1.6.20]: https://github.com/giong-run/Giong/compare/v1.6.19...v1.6.20
 [1.6.19]: https://github.com/giong-run/Giong/compare/v1.6.18...v1.6.19
