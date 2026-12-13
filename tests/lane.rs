@@ -65,8 +65,10 @@ fn a_compute_closure_runs_below_the_workers_priority() {
             .await
             .unwrap();
         assert_eq!(name, "giong-lane-cpu");
+        // Ten above the workers' nice value, whatever the process was
+        // started at (`nice -n 15 cargo test`), up to the highest there is.
         #[cfg(target_os = "linux")]
-        assert_eq!(prio, nice() + 10);
+        assert_eq!(prio, (nice() + 10).min(19));
         // Windows: one level below the workers' (`THREAD_PRIORITY_BELOW_NORMAL`).
         #[cfg(windows)]
         assert_eq!(prio, nice() - 1);
@@ -79,6 +81,50 @@ fn a_compute_closure_runs_below_the_workers_priority() {
             assert_eq!(qos, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
         }
     });
+}
+
+/// The compute lane's nice value is the workers' plus 10, not 10: a runtime
+/// whose workers run 5 above the test's own nice value has compute threads 15
+/// above it, and one whose workers run 15 above has them at 19, the highest
+/// there is, where 10 would be above its workers. A compute thread started
+/// by a compute closure gets the lane's value too, not ten more.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_compute_lane_stays_below_workers_that_run_at_a_nice_value_of_their_own() {
+    let start = nice();
+    for step in [5, 15] {
+        let base = (start + step).min(19);
+        std::thread::spawn(move || {
+            // A thread may always lower its own priority.
+            // SAFETY: plain syscall; `who == 0` is the calling thread.
+            assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, base) }, 0);
+            giong::Builder::new()
+                .workers(1)
+                .compute_threads(2)
+                .block_on(async move {
+                    assert_eq!(nice(), base, "the worker has its thread's nice value");
+                    let h = giong::handle();
+                    let (outer, inner) = giong::spawn_compute(move || {
+                        // This thread is busy, so the second closure gets a
+                        // thread of its own, started from this one.
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let second = h.spawn_compute(move || tx.send(nice()).unwrap());
+                        let inner = rx.recv().unwrap();
+                        drop(second);
+                        (nice(), inner)
+                    })
+                    .await
+                    .unwrap();
+                    let lane = (base + 10).min(19);
+                    assert_eq!(outer, lane, "workers at nice {base}");
+                    assert_eq!(inner, lane, "started by a compute thread");
+                    assert!(outer >= base, "above the workers");
+                })
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 /// A blocking-lane thread started by a compute-lane closure (through a
@@ -102,7 +148,7 @@ fn a_blocking_thread_started_from_the_compute_lane_gives_later_closures_normal_p
                 .await
                 .unwrap();
             // Raised back (CAP_SYS_NICE) or still the compute lane's.
-            assert!(first == base || first == base + 10, "{first}");
+            assert!(first == base || first == (base + 10).min(19), "{first}");
             // A thread still serving the queue may take the next closure:
             // what matters is that it does not stay.
             let deadline = Instant::now() + Duration::from_secs(5);

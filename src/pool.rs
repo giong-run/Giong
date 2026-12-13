@@ -33,10 +33,11 @@ pub(crate) struct PoolConfig {
     pub(crate) max_threads: usize,
     /// How long a thread waits for work before it ends.
     pub(crate) idle: Duration,
-    /// The nice value its threads take on start (0 leaves it alone). On
-    /// Linux the nice value belongs to each thread; on macOS, where it
-    /// belongs to the process, the threads take a lower quality-of-service
-    /// class instead (see `sys::lower_thread_priority`).
+    /// How far above the workers' nice value its threads' is, set on start
+    /// (0: the workers' own). On Linux the nice value belongs to each
+    /// thread; on macOS, where it belongs to the process, the threads take a
+    /// lower quality-of-service class instead (see
+    /// `sys::lower_thread_priority`).
     pub(crate) nice: i32,
     /// Stack size of its threads; `None` for the standard library's default.
     pub(crate) stack_size: Option<usize>,
@@ -209,13 +210,16 @@ pub struct PoolStats {
     pub max_threads: usize,
 }
 
+/// The highest nice value there is (the lowest priority).
+const NICE_MAX: i32 = 19;
+
 pub(crate) struct Pool {
     state: Mutex<State>,
     work: Condvar,
     cfg: PoolConfig,
     /// The nice value of the thread that made the pool (the one that built
-    /// the runtime, whose nice value the workers have too): what threads of
-    /// a pool whose `cfg.nice` is 0 run at, wherever they were started.
+    /// the runtime, whose nice value the workers have too): what the pool's
+    /// threads run at, plus `cfg.nice`, wherever they were started.
     base_nice: i32,
 }
 
@@ -325,7 +329,12 @@ impl Pool {
         // the process lacks, and a thread left below it serves the jobs
         // queued now and ends instead of waiting for more.
         let lowered = if self.cfg.nice != 0 {
-            crate::sys::lower_thread_priority(self.cfg.nice);
+            // From the workers' nice value, not from 0: a process started
+            // at nice 15 would otherwise run these threads above its
+            // workers. And not from this thread's own, which is already the
+            // lane's when a lane thread started it.
+            let nice = (self.base_nice + self.cfg.nice).min(NICE_MAX);
+            crate::sys::lower_thread_priority(nice);
             false
         } else {
             !crate::sys::set_thread_nice(self.base_nice)
