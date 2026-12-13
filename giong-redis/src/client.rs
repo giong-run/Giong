@@ -535,14 +535,17 @@ impl std::fmt::Debug for Client {
 impl Conn {
     /// Queues a command (or several) and waits for the outcome, within the
     /// response timeout when `timed`.
-    async fn send(
-        &self,
-        what: &str,
+    ///
+    /// Not an `async fn`: it would be a second future around
+    /// [`send_with`](Self::send_with)'s, moved and polled for every command.
+    fn send<'a>(
+        &'a self,
+        what: &'a str,
         shape: Shape,
         timed: bool,
-        encode: impl FnOnce(&mut Vec<u8>),
-    ) -> Result<Value, Error> {
-        self.send_with(what, shape, timed, false, encode).await
+        encode: impl FnOnce(&mut Vec<u8>) + 'a,
+    ) -> impl Future<Output = Result<Value, Error>> + 'a {
+        self.send_with(what, shape, timed, false, encode)
     }
 
     /// [`send`](Self::send), after `ASKING` when `asking`: a Redis Cluster
