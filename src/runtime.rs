@@ -3687,6 +3687,10 @@ impl Handle {
 
     /// [`spawn_blocking`](crate::spawn_blocking) on this runtime's blocking
     /// lane, from any thread, including threads outside the runtime.
+    ///
+    /// A closure of the blocking lane that calls this must not block until
+    /// the new closure has run: once the lane has no thread left, both wait
+    /// for ever. See [the lane docs](crate::lane#a-closure-must-not-wait-for-another-closure-of-its-lane).
     pub fn spawn_blocking<F, T>(&self, f: F) -> BlockingHandle<T>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -3697,6 +3701,11 @@ impl Handle {
 
     /// [`spawn_compute`](crate::spawn_compute) on this runtime's compute
     /// lane, from any thread, including threads outside the runtime.
+    ///
+    /// A closure of the compute lane that calls this must not block until
+    /// the new closure has run: once the lane has no thread left, which is
+    /// at once where [`compute_threads`](Builder::compute_threads) is 1,
+    /// both wait for ever. See [the lane docs](crate::lane#a-closure-must-not-wait-for-another-closure-of-its-lane).
     pub fn spawn_compute<F, T>(&self, f: F) -> BlockingHandle<T>
     where
         F: FnOnce() -> T + Send + 'static,
