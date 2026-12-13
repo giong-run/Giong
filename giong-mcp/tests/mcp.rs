@@ -467,9 +467,18 @@ fn hangs_the_guard_reported_are_in_the_overview() {
             std::thread::sleep(Duration::from_millis(400));
         });
         giong::block_on(async { blocker.await.unwrap() });
-        // The guard looks every 12.5 ms: it has seen worker 1 move again.
-        thread::sleep(Duration::from_millis(100));
-        let o = tool(addr, "overview", json!({}));
+        // The guard looks every 12.5 ms and has soon seen worker 1 move
+        // again. How soon is its thread's turn to run, which a loaded machine
+        // gives late (122 ms after the task ended, once, on a macOS runner):
+        // the overview is asked until it says so.
+        let start = std::time::Instant::now();
+        let o = loop {
+            let o = tool(addr, "overview", json!({}));
+            if o["hangs"][0]["ended"] == true || start.elapsed() > Duration::from_secs(10) {
+                break o;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         let hangs = o["hangs"].as_array().unwrap();
         assert_eq!(hangs.len(), 1, "{o}");
         let h = &hangs[0];
