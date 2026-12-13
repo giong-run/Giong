@@ -1511,11 +1511,30 @@ fn lifo_slot_a_task_woken_by_the_main_futures_last_poll_is_dropped_once() {
     assert_eq!(drops.get(), 1);
 }
 
-/// With `short_polls_first` the slot is ignored: the woken task waits for
-/// its turn, as without the slot.
+/// With `short_polls_first` the slot is ignored: the woken task does not
+/// run ahead of the tasks that were queued before it.
+///
+/// Not one order. `short_polls_first` ranks a task by how long its polls
+/// measured, and a filler whose poll the thread spent preempted is ranked
+/// long and left for the end of the turn: `["f", "f", "p", "f", "c", "p2"]`
+/// under ThreadSanitizer, where a quiet machine gives `["f", "f", "f", "p",
+/// "c", "p2"]`. With two or three fillers ranked long, `c` even runs before
+/// the last of them (a short task woken meanwhile goes before the next long
+/// one). What holds however the polls measure is that a filler runs before
+/// `c`: a pass polls no task woken during it, the fillers are ahead of `p`
+/// among the short tasks and among the long ones, and after `p` a long
+/// filler is polled before the tasks woken meanwhile. With the slot `c` runs
+/// right after `p`, ahead of every filler.
 #[cfg(target_os = "linux")]
 #[test]
 fn lifo_slot_is_ignored_with_short_polls_first() {
+    fn at(order: &[&str], name: &str) -> usize {
+        order.iter().position(|&task| task == name).unwrap()
+    }
+    // The property tells the two apart: it does not hold with the slot.
+    let slot = hand_over_order(giong::Builder::new().lifo_slot(true), Then::Answer, false);
+    assert!(at(&slot, "c") < at(&slot, "f"), "{slot:?}");
+
     let order = hand_over_order(
         giong::Builder::new()
             .lifo_slot(true)
@@ -1523,7 +1542,12 @@ fn lifo_slot_is_ignored_with_short_polls_first() {
         Then::Answer,
         false,
     );
-    assert_eq!(order, ["f", "f", "f", "p", "c", "p2"]);
+    let mut tasks = order.clone();
+    tasks.sort_unstable();
+    assert_eq!(tasks, ["c", "f", "f", "f", "p", "p2"], "{order:?}");
+    assert!(at(&order, "f") < at(&order, "c"), "{order:?}");
+    assert!(at(&order, "p") < at(&order, "c"), "{order:?}");
+    assert!(at(&order, "c") < at(&order, "p2"), "{order:?}");
 }
 
 /// With profiling on (the timed copy of the batch) the slot works as
