@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+A worker with nothing to do can now answer the requests that wait behind a worker held up in one
+handler: `Server::rescue_after` in giong-http, behind the new `rescue` feature (Linux, HTTP/1.1,
+off by default; without the feature none of it is compiled). With one request in 1,000 computing
+for 40 ms on three workers, the p99 of the short requests goes from 33.1 ms to 1.10 ms with a
+look every millisecond and 0.58 ms with one every 250 µs (axum on Tokio: 30.6 ms); on two
+workers from 31.0 ms to 15.2 ms. It costs something while it is on: a saturated server answers
+0.839 and 0.861 times the requests per second on io_uring with one and two workers (0.985 and
+0.965 on epoll), and a request takes 6 µs more CPU at 8,000 requests/s with a look every
+millisecond. Not set, a server measures level with one without it. Not for HTTPS, HTTP/2, HTTP/3
+or Unix sockets yet, and it stays off with the io_uring driver on Linux 6.0 and on 6.1 before
+6.1.7, whose io_uring can lose a wait on a socket that two threads read from (the epoll driver
+rescues there); method, raw data and limits are in `bench/results/rescue/`. The feature changes
+nothing for a server that does not call `rescue_after`. Also fixed: `cargo doc` no longer
+reports broken links on macOS and Windows.
+
 ## [1.6.21] - 2026-12-13
 
 `giong dev --warm` can no longer end the dev server on macOS, and a Redis command is one
