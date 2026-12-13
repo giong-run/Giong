@@ -63,10 +63,26 @@ fn a_blocking_call_is_reported_with_its_task_and_system_call() {
 #[test]
 fn a_loop_is_reported_as_computing() {
     let (hangs, line) = run_blocking(Duration::from_millis(50), || {
+        // Not for a fixed time by the wall clock: a crowded machine once
+        // gave this thread 68 ms of CPU time in 392 ms (#913). The loop
+        // goes on until the guard has recorded the CPU time the test asks
+        // for below, and more; a guard that never does fails the test
+        // there, after 30 seconds.
+        let handle = giong::handle();
         let start = Instant::now();
         let mut n = 0u64;
-        while start.elapsed() < Duration::from_millis(400) {
-            n = std::hint::black_box(n.wrapping_add(1));
+        loop {
+            for _ in 0..50_000 {
+                n = std::hint::black_box(n.wrapping_add(1));
+            }
+            let recorded = handle.hangs().iter().filter_map(|h| h.cpu).max();
+            // The guard reads a thread's CPU time on Linux only.
+            let enough = cfg!(any(not(target_os = "linux"), miri))
+                || recorded >= Some(Duration::from_millis(150));
+            let spun = start.elapsed();
+            if (enough && spun >= Duration::from_millis(400)) || spun >= Duration::from_secs(30) {
+                break;
+            }
         }
     });
     let hang = hangs
@@ -81,8 +97,8 @@ fn a_loop_is_reported_as_computing() {
     );
     #[cfg(target_os = "linux")]
     {
-        // A crowded machine may leave the thread off its CPU for part of
-        // the loop: some CPU time, not all of it.
+        // A crowded machine may leave the thread off its CPU for most of
+        // the loop: some CPU time, which the loop waited for, not all of it.
         let cpu = hang.cpu.expect("the worker's CPU time is read on Linux");
         assert!(cpu >= Duration::from_millis(100), "{hang:?}");
     }
