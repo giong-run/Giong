@@ -952,7 +952,7 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     let _stop = StopOnDrop(&dir);
     dir.write(
         "src/main.rs",
-        "fn main() {\n    let hook = std::panic::take_hook();\n    \
+        "fn main() {\n    eprintln!(\"DIAG main reached at {}\", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());\n    let hook = std::panic::take_hook();\n    \
          std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
          std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
          std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
@@ -968,16 +968,66 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     // stopped at once, it may never have reached main, and then the program
     // has not been through its first run. The start looked at runs the same
     // file.
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let exe = dir.join("target/debug/devctl");
+    let stat = |what: &str| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&exe) {
+                Ok(m) => println!(
+                    "DIAG {what}: exe ino {} size {} mtime {}.{:09} ctime {}.{:09} nlink {}",
+                    m.ino(),
+                    m.size(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    m.nlink()
+                ),
+                Err(e) => println!("DIAG {what}: exe {e}"),
+            }
+        }
+    };
+    let logs = |what: &str| {
+        for f in [".giong/runner.log", ".giong/dev.log"] {
+            println!(
+                "DIAG {what}: {f}:\n{}",
+                std::fs::read_to_string(dir.join(f)).unwrap_or_default()
+            );
+        }
+    };
+    stat("before the warm-up");
+    println!("DIAG warm-up start asked at {}", now());
     let first = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
+    println!("DIAG warm-up start returned {} at {}", first.code(), now());
+    stat("after the warm-up start");
     if first.code() == 0 {
         wait_failed(&dir, port, "exited");
+        println!("DIAG warm-up run exited by {}", now());
+        logs("warm-up");
         let _ = dev(&dir, &["stop"], port).run();
+    } else {
+        logs("warm-up");
     }
+    stat("before the start looked at");
+    println!("DIAG start looked at asked at {}", now());
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
+    println!("DIAG start looked at returned {} at {}", out.code(), now());
+    stat("after the start looked at");
+    if out.code() == 0 {
+        std::thread::sleep(Duration::from_millis(2600));
+    }
+    logs("start looked at");
     assert_eq!(out.code(), 1, "{}", out.dump());
     assert!(
         out.stdout.contains("E2E_NEEDED is not set"),
