@@ -1942,6 +1942,11 @@ impl AsRawFd for TcpListener {
     /// The descriptor. Once it has been taken, dropping the listener only
     /// closes it, so that copies made of it (with `dup`, or passed to another
     /// process with [`UnixStream::send_with_fds`]) keep listening.
+    ///
+    #[cfg_attr(
+        not(target_os = "linux"),
+        doc = "[`UnixStream::send_with_fds`]: https://docs.rs/giong/latest/giong/net/struct.UnixStream.html#method.send_with_fds"
+    )]
     fn as_raw_fd(&self) -> RawFd {
         self.lent.set(true);
         self.inner.socket().as_raw_fd()

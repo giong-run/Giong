@@ -47,6 +47,14 @@
 # docs/WORKFLOW.md), so the gate makes a green queue run likely; it does not replace it.
 # Exit status: 0 when every check it ran passed.
 set -uo pipefail
+# bash 4 or newer (mapfile, associative arrays). macOS ships 3.2 as /bin/bash and keeps
+# it; a newer one that comes first in PATH (Homebrew's, or one built into ~/.local/bin)
+# is the one the first line of this script finds.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+    echo "error: scripts/preflight.sh needs bash 4 or newer; this is bash $BASH_VERSION ($BASH)." >&2
+    echo "On macOS: install a newer bash (brew install bash) and put it before /bin in PATH." >&2
+    exit 2
+fi
 cd "$(dirname "$0")/.."
 
 BASE=origin/main
@@ -227,7 +235,7 @@ else
     echo "Tests: ${!CRATES[*]}, on io_uring and on epoll."
 fi
 GATE=()
-[ "$RUST" = 1 ] && GATE+=("MSRV checks (scripts/msrv.sh: $(scripts/msrv.sh versions | paste -sd ' '))")
+[ "$RUST" = 1 ] && GATE+=("MSRV checks (scripts/msrv.sh: $(scripts/msrv.sh versions | paste -sd ' ' -))")
 [ "$SEMVER" = 1 ] && GATE+=("semver (scripts/semver.sh)")
 [ "$TSAN" = 1 ] && GATE+=("ThreadSanitizer, one round (scripts/check.sh tsan)")
 [ "$LOOM" = 1 ] && GATE+=("loom (scripts/check.sh loom)")
@@ -320,7 +328,7 @@ fi
 
 if [ "$MODE" = gate ]; then
     if [ "$RUST" = 1 ] && need "scripts/msrv.sh versions | while read -r v; do cargo +\$v --version || exit 1; done" \
-        "Rust $(scripts/msrv.sh versions | paste -sd ' ')"; then
+        "Rust $(scripts/msrv.sh versions | paste -sd ' ' -)"; then
         step "MSRV (scripts/msrv.sh)" scripts/msrv.sh
     fi
     if [ "$DEPS" = 1 ] && need "cargo deny --version" "cargo-deny"; then
@@ -333,7 +341,7 @@ if [ "$MODE" = gate ]; then
     if [ "$CT" = 1 ] && need "valgrind --version && objdump --version" "valgrind and objdump"; then
         step "constant time (scripts/ct.sh)" scripts/ct.sh
         if need "scripts/ct.sh versions | while read -r v; do cargo +\$v --version || exit 1; done" \
-            "Rust $(scripts/ct.sh versions | paste -sd ' ')"; then
+            "Rust $(scripts/ct.sh versions | paste -sd ' ' -)"; then
             step "constant time, Rust $(scripts/ct.sh versions | head -n 1) (scripts/ct.sh old)" scripts/ct.sh old
             step "constant time, the libraries of the minimum compilers (scripts/ct.sh libs)" scripts/ct.sh libs
         fi
