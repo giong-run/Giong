@@ -258,7 +258,10 @@ completes and cannot be cancelled. Two fixes went into 6.1.7 and 6.2, "io_uring/
 hash if ready poll request can't complete inline" (CVE-2023-52914) and "io_uring/poll:
 attempt request issue after racy poll wakeup"; the stable releases read have neither
 from 6.0 to 6.0.19 (the last 6.0) and from 6.1 to 6.1.6, both from 6.1.7 on, and kernels
-before 6.0 arm a poll request without that race. It takes no `rescue_after` to see it: a task
+before 6.0 arm a poll request without that race. Red Hat Enterprise Linux 9, which
+carries a newer io_uring under the number 5.14.0, does not have the affected code in the kernels its
+minor releases shipped with: up to 9.2 they arm a poll request as 5.x does, and from 9.3
+on they have both fixes (`linux-6.0-lost-waits.txt` lists the kernels read). It takes no `rescue_after` to see it: a task
 that waits on an epoll set through io_uring while one thread writes to a socket in the
 set and another takes the events left 982 such waits behind in four seconds on 6.0.19
 (of 985 that timed out), and none on 6.18.44.
