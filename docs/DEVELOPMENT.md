@@ -102,6 +102,26 @@ that fails in the queue on code the pull request did not touch goes into that li
 within the hour, in a pull request of its own that only adds the line (it runs as docs:
 minutes to land), then gets its fix ([WORKFLOW.md](WORKFLOW.md#flaky-tests)).
 
+**A step that hangs ends itself and says what hung.** A job that GitHub cancels at
+`timeout-minutes` can lose its whole log: on 2026-12-13 two merge-queue jobs were
+cancelled at their limit, the runner could not end the running step, and five minutes
+later the job was given up with nothing uploaded (issue #911). The long steps therefore
+run under `scripts/ci-watch.py --job-minutes N -- command`, where N is the job's
+`timeout-minutes` and the job's first step records `GIONG_JOB_STARTED`. Three minutes
+before the limit the script prints every process started since the step began (a test
+binary that has run for 20 minutes is a hang, one that has run for 20 seconds is a slow
+runner), each thread's name, state, system call and kernel stack for the ones that are
+not plain tools (gdb's stacks too where it is installed), the kernel log since the step
+began, the containers and the memory left; then it kills the step, names whatever
+survived `SIGKILL`, and fails the step with exit status 124. The log is kept, and
+libtest's own "has been running for over 60 seconds" line in it names the test. The gate
+treats it like any failed test step: a hang is a bug. Nothing else changes: without a
+hang the command's output and exit status pass through, and on a developer's machine
+(no `GIONG_JOB_STARTED`) the script runs the command in its place. A new long step gets
+the same two lines; `scripts/test_ci_watch.py` (in `lint`) fails when a `--job-minutes`
+and its job's `timeout-minutes` differ. What it cannot report is a runner too stuck to
+run anything.
+
 **Naming a step `net: `** is a promise that it only fetches or installs: it goes through
 `scripts/ci-net.sh` (retries with a time limit on every try, `fetch` with a SHA-256) or
 `.github/actions/apt-install`. Never put a build or a test in such a step: the gate would

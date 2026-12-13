@@ -121,6 +121,9 @@ jobs:
       - run: python3 scripts/test_ci_scope.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
       - run: python3 scripts/test_advisory_floors.py
+      # scripts/ci-watch.py ends a step that hangs and reports it, passes
+      # everything else through, and every use names its job's time limit.
+      - run: python3 scripts/test_ci_watch.py
       # The Verus proofs still describe the code (docs/verus.md): each mirrored
       # source file is token for token what its proof verifies, and each
       # function a model describes is unchanged. Python only; the proofs run in
@@ -230,6 +233,9 @@ jobs:
       # without it.
       GIONG_PGBOUNCER_REQUIRED: 1
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -268,11 +274,12 @@ jobs:
       # Ubuntu's Redis 7.0 and PgBouncer 1.22, from the cache of .deb files
       # (.github/actions/apt-install). The tests start their own servers; the
       # services apt starts are stopped. The kernel's tls module, so the
-      # kernel TLS tests run.
+      # kernel TLS tests run. gdb is for scripts/ci-watch.py: the stacks of a
+      # test binary that hangs.
       - name: "net: install redis-server and pgbouncer, load tls"
         uses: ./.github/actions/apt-install
         with:
-          packages: redis-server pgbouncer
+          packages: redis-server pgbouncer gdb
           stop-services: redis-server pgbouncer
           modules: tls
       # Linux 6.14 to 7.2 count every io_uring ring against the
@@ -280,7 +287,7 @@ jobs:
       # tests run runtimes side by side: lift the limit, so that each of them
       # gets io_uring (docs/DEPLOYMENT.md, "Locked-memory limit"). tests/
       # blocked.rs checks what happens under a low one.
-      - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && scripts/check.sh test
+      - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && scripts/ci-watch.py --job-minutes 50 -- scripts/check.sh test
 
   # HTTP/2 conformance: h2spec against giong-http's h2 example, over TLS
   # (HTTP/2 chosen through ALPN) with the strict cases too, and over plain TCP
@@ -488,7 +495,10 @@ jobs:
     # Every tier in the merge queue; the epoll tier alone on a pull request.
     if: needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # Five rounds take 35 to 43 minutes on a usual runner, and the job reached
+    # 47 min 3 s of the 50 it had (the coop tier, queue run 49126092614, which
+    # passed): one slower runner from ejecting a pull request for nothing.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -498,6 +508,9 @@ jobs:
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -534,11 +547,11 @@ jobs:
       - name: "net: install redis-server, load tls"
         uses: ./.github/actions/apt-install
         with:
-          packages: redis-server
+          packages: redis-server gdb
           stop-services: redis-server
           modules: tls
       # The locked-memory limit is lifted as in the test job.
-      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && scripts/check.sh fallback ${{ matrix.tier }}
+      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh fallback ${{ matrix.tier }}
 
   # The required check: every tier above passed. It always runs, because a
   # skipped required check counts as passed.
@@ -563,6 +576,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -614,10 +630,11 @@ jobs:
         with:
           modules: tls
       - name: "net: pull ubuntu:24.04"
-        run: scripts/ci-net.sh retry -n 5 -t 300 -- docker pull -q ubuntu:24.04
+        run: scripts/ci-net.sh retry -n 3 -t 120 -- docker pull -q ubuntu:24.04
       - name: Run them in a container with the default seccomp profile
         run: |
           docker info --format '{{.SecurityOptions}}' | grep -q seccomp
+          scripts/ci-watch.py --job-minutes 20 -- \
           docker run --rm -v "$PWD:$PWD" -w "$PWD" -v /etc/ssl/certs:/etc/ssl/certs:ro \
             -e GIONG_TEST_EXPECT_DRIVER=epoll -e GIONG_KTLS_REQUIRED=1 ubuntu:24.04 sh -ec '
               for t in $(cat target/test-binaries.txt); do
@@ -635,6 +652,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -664,7 +684,7 @@ jobs:
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
         run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
-      - run: scripts/gvisor.sh
+      - run: scripts/ci-watch.py --job-minutes 20 -- scripts/gvisor.sh
 
   # giong-http with its defaults, in a container limited to 128 MiB, under
   # hundreds of uploads that stop one byte short: it must not be OOM-killed,
@@ -679,6 +699,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -711,8 +734,8 @@ jobs:
       # Built with the test binaries already (`cargo test` builds examples),
       # with the same features, so this finds it up to date.
       - run: cargo build --release --workspace --all-features --example defaults
-      - run: scripts/slow-uploads.sh target/release/examples/defaults
-      - run: scripts/idle-connections.sh target/release/examples/defaults
+      - run: scripts/ci-watch.py --job-minutes 20 -- scripts/slow-uploads.sh target/release/examples/defaults
+      - run: scripts/ci-watch.py --job-minutes 20 -- scripts/idle-connections.sh target/release/examples/defaults
 
   # ThreadSanitizer over every test: twice on io_uring and once on the epoll
   # driver, which hands file operations to threads of its own. Three jobs side
@@ -736,6 +759,9 @@ jobs:
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -748,7 +774,7 @@ jobs:
       - name: "net: install redis-server, load tls"
         uses: ./.github/actions/apt-install
         with:
-          packages: redis-server
+          packages: redis-server gdb
           stop-services: redis-server
           modules: tls
       # The locked-memory limit is lifted as in the test job.
@@ -756,7 +782,7 @@ jobs:
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           if [ "${{ matrix.driver }}" = epoll ]; then export GIONG_DRIVER=epoll; fi
-          ROUNDS=1 scripts/check.sh tsan
+          ROUNDS=1 scripts/ci-watch.py --job-minutes 75 -- scripts/check.sh tsan
 
   # The required check: every ThreadSanitizer job above passed.
   tsan:
@@ -896,6 +922,9 @@ jobs:
           - { kernel: "ubuntu-6.8.0-147", workarounds: "buffer-ring-reserved-check", features: "registered-ring,zero-copy-send,linked-deadlines", ktls: "1" }
           - { kernel: "6.18.63", workarounds: "", features: "packed-buffers,registered-ring,zero-copy-send,linked-deadlines", ktls: "1", soak: "60" }
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -942,7 +971,7 @@ jobs:
         with:
           path: target/kernels/linux-${{ matrix.kernel }}
           key: kernel-${{ matrix.kernel }}${{ matrix.ktls && '-ktls' || '' }}
-      - run: scripts/kernels.sh ${{ matrix.kernel }}
+      - run: scripts/ci-watch.py --job-minutes 30 -- scripts/kernels.sh ${{ matrix.kernel }}
         env:
           GIONG_TEST_EXPECT_KERNEL_WORKAROUNDS: ${{ matrix.workarounds }}
           GIONG_TEST_EXPECT_IO_URING_FEATURES: ${{ matrix.features }}
@@ -1164,6 +1193,9 @@ jobs:
       # ring's C code is built with musl's compiler wrapper.
       CC_x86_64_unknown_linux_musl: musl-gcc
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -1181,6 +1213,7 @@ jobs:
       - run: >
           sudo prlimit --pid $$ --memlock=unlimited:unlimited &&
           GIONG_TEST_EXPECT_DRIVER=io_uring
+          scripts/ci-watch.py --job-minutes 30 --
           cargo test --workspace --all-features --target x86_64-unknown-linux-musl
       - name: List the test binaries
         run: |
@@ -1195,9 +1228,10 @@ jobs:
           ' > target/musl-test-binaries.txt
           wc -l target/musl-test-binaries.txt
       - name: "net: pull alpine:3.22"
-        run: scripts/ci-net.sh retry -n 5 -t 300 -- docker pull -q alpine:3.22
+        run: scripts/ci-net.sh retry -n 3 -t 120 -- docker pull -q alpine:3.22
       - name: Run them in Alpine
         run: |
+          scripts/ci-watch.py --job-minutes 30 -- \
           docker run --rm -v "$PWD:$PWD" -w "$PWD" \
             -e GIONG_TEST_EXPECT_DRIVER=epoll alpine:3.22 sh -ec '
               for t in $(cat target/musl-test-binaries.txt); do
@@ -1230,6 +1264,9 @@ jobs:
       GIONG_KTLS_REQUIRED: 1
       GIONG_PGBOUNCER_REQUIRED: 1
     steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -1243,7 +1280,7 @@ jobs:
         if: matrix.check != 'constant-time'
         uses: ./.github/actions/apt-install
         with:
-          packages: redis-server pgbouncer
+          packages: redis-server pgbouncer gdb
           stop-services: redis-server pgbouncer
           modules: tls
       # scripts/ct.sh on arm64: NEON code and Arm's conditional instructions.
@@ -1262,12 +1299,13 @@ jobs:
           CHECK: ${{ matrix.check }}
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          watch="scripts/ci-watch.py --job-minutes 60 --"
           case "$CHECK" in
-              io_uring) scripts/check.sh test ;;
-              epoll) scripts/check.sh epoll ;;
-              "tsan io_uring") ROUNDS=1 scripts/check.sh tsan ;;
-              "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 scripts/check.sh tsan ;;
-              constant-time) scripts/ct.sh ;;
+              io_uring) $watch scripts/check.sh test ;;
+              epoll) $watch scripts/check.sh epoll ;;
+              "tsan io_uring") ROUNDS=1 $watch scripts/check.sh tsan ;;
+              "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 $watch scripts/check.sh tsan ;;
+              constant-time) $watch scripts/ct.sh ;;
           esac
 
   # The macOS and Windows workflows, run from here outside pull requests (the

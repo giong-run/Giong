@@ -26,9 +26,14 @@ cd "$(dirname "$0")/.."
 
 server="$(realpath "${1:-target/release/examples/defaults}")"
 image="${IMAGE:-ubuntu:24.04}"
+# One line per phase, with the time: a run that stops says where.
+phase() { echo "-- $(date -u +%H:%M:%S) UTC: $*"; }
 # Pulled first, with retries: `docker run` would pull it once, without any.
+# Three tries of two minutes: five of five took longer than the CI job has
+# (20 minutes), so a stalled pull looked like a hung server (issue #911).
+phase "image $image"
 docker image inspect "$image" > /dev/null 2>&1 ||
-    scripts/ci-net.sh retry -n 5 -t 300 -- docker pull -q "$image" > /dev/null
+    scripts/ci-net.sh retry -n 3 -t 120 -- docker pull -q "$image" > /dev/null
 memory="${MEMORY:-128m}"
 runs="${RUNS:-1:epoll 4:epoll 1:io_uring 4:io_uring}"
 h1="${H1:-300}"
@@ -46,6 +51,7 @@ for run in $runs; do
     if [ "$driver" = io_uring ]; then
         extra=(--security-opt seccomp=unconfined --ulimit memlock=-1)
     fi
+    phase "start the server: $workers worker(s), $driver"
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker run -d --name "$name" --network host \
         --memory "$memory" --memory-swap "$memory" "${extra[@]}" \
@@ -63,6 +69,7 @@ for run in $runs; do
     client=0
     python3 scripts/slow-uploads.py "$port" "$h1" "$h2" || client=$?
 
+    phase "inspect the container"
     state="$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$name")"
     # cgroup v2 (memory.peak), or v1 (max_usage_in_bytes).
     peak="$(docker exec "$name" sh -c 'cat /sys/fs/cgroup/memory.peak 2>/dev/null ||
@@ -79,6 +86,7 @@ for run in $runs; do
     else
         docker logs "$name" 2>&1 | grep -m1 GIONG-E1120 || true
     fi
+    phase "remove the container"
     docker rm -f "$name" >/dev/null
 done
 exit "$failed"
