@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.21] - 2026-12-13
+
 `giong dev --warm` can no longer end the dev server on macOS, and a Redis command is one
 future again. A warm build is now a process group of its own, killed with one signal and
 with no process stopped first: stopping its processes inside the runner's own group could
@@ -19,6 +21,26 @@ io_uring, 7,335 to 7,303 on epoll). The instruction baseline rows of the databas
 the channel and UDP echo are measurements again, each step named
 (`bench/results/instr/`), and a weekly CI run lists the rows `main` has drifted from. No
 API or default changes.
+
+### Changed
+
+- **giong-redis**: a command is one future again. Since the cluster client
+  (1.6.16) every command went through a second future that only awaited the
+  first; without it a `GET` takes 32 instructions fewer on both drivers
+  (6,893 to 6,861 on io_uring, 7,335 to 7,303 on epoll, `bench/instr`)
+  ([#891](https://github.com/giong-run/Giong/pull/891)).
+
+### Fixed
+
+- **giong-cli**: `giong dev --warm` stopped a warm build by stopping (`SIGSTOP`) and then
+  killing its processes inside the runner's own process group. A kernel that finds a
+  process group orphaned while it has a stopped member sends `SIGHUP` to every process of
+  the group, and on macOS that could happen during the kill, ending `giong dev` and the
+  service (seen as a unit test's process dying of `SIGHUP` on macOS 26). A warm build is
+  now a process group of its own, killed with one signal and with no process stopped
+  first. As Ctrl-C in the terminal no longer reaches that group, the build ends when its
+  runner does, however the runner ends (also when it is killed, which left the build
+  running before).
 
 ## [1.6.20] - 2026-12-12
 
@@ -6754,7 +6776,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.20...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.21...HEAD
+[1.6.21]: https://github.com/giong-run/Giong/compare/v1.6.20...v1.6.21
 [1.6.20]: https://github.com/giong-run/Giong/compare/v1.6.19...v1.6.20
 [1.6.19]: https://github.com/giong-run/Giong/compare/v1.6.18...v1.6.19
 [1.6.18]: https://github.com/giong-run/Giong/compare/v1.6.17...v1.6.18
