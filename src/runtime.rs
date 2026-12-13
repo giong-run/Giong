@@ -152,10 +152,13 @@ impl WorkerShared {
 
     /// Hands work to the worker and wakes it if it is asleep in the kernel.
     ///
-    /// Never inlined: the waker calls this only for a wake from another
-    /// thread, and with this body inside it the waker saved three more
-    /// registers on every wake, the same-thread ones too (55 instructions a
-    /// wake against 48: bench/results/instr/core-rows-drift.txt).
+    /// Never inlined, and the attribute has to stay: the waker calls this only
+    /// for a wake from another thread, and with this body inside it the waker
+    /// pushes five callee-saved registers on entry instead of two, on every
+    /// wake, the same-thread ones too. Without the attribute the compiler is
+    /// free to inline it again, as it once did, and every wake costs 7
+    /// instructions more (55 against 48:
+    /// bench/results/instr/core-rows-drift.txt).
     #[inline(never)]
     pub(crate) fn inject(&self, item: Inject) -> bool {
         {
