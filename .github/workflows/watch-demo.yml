@@ -1,0 +1,66 @@
+# Planted for the demonstration of scripts/ci-watch.py (issue #911). Not for
+# main: it lives on this branch only and runs when the branch is pushed.
+name: watch demo
+
+on:
+  push:
+    branches: [claude/project-thread-4lrhm9-cihang-demo]
+
+permissions:
+  contents: read
+
+jobs:
+  # A giong test that blocks for ever and a child that ignores SIGTERM, under
+  # the watch: the step must fail by itself, three minutes before the limit,
+  # with the report in its log.
+  watched-hang:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - name: "net: install gdb"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: gdb
+      - run: cargo test --test zz_planted_hang --no-run
+      - run: scripts/ci-watch.py --job-minutes 12 -- cargo test --test zz_planted_hang --quiet
+
+  # The same kind of hang without the watch, as the jobs were until now. A
+  # process the runner can kill: is the log kept when the limit cancels it?
+  plain-hang-at-the-limit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: |
+          echo "a line before the hang"
+          sh -c 'trap "" TERM; sleep 3000' &
+          wait
+
+  # A process the runner's user cannot kill (root's), which holds the step's
+  # output: does the job end at its limit, and is the log kept?
+  roots-child-at-the-limit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: |
+          echo "a line before the hang"
+          sudo sh -c 'trap "" TERM INT HUP; sleep 3000' &
+          wait
+
+  # The same under the watch: it must end the step by itself and name the
+  # process.
+  watched-roots-child:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          scripts/ci-watch.py --job-minutes 6 -- sh -c '
+            echo "a line before the hang"
+            sudo sh -c "trap \"\" TERM INT HUP; sleep 3000" &
+            wait'
