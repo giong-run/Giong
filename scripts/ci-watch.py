@@ -116,11 +116,17 @@ def started_since(table, session, elapsed):
     """The step's processes: its session, and whatever else began after it
     did (a container's processes belong to the Docker daemon, a server a test
     started may have left the session)."""
+    # Not this script, the shells above it, its helpers (`ps`) or the
+    # kernel's threads.
     me = os.getpid()
+    above = set()
+    pid = me
+    while pid in table and pid not in above:
+        above.add(pid)
+        pid = table[pid][0]
     mine = set()
     for pid, (ppid, sid, _, age, _) in table.items():
-        # Not this script, its helpers (`ps`) or the kernel's threads.
-        if pid == me or (ppid == me and pid != session) or 2 in (pid, ppid):
+        if pid in above or (ppid == me and pid != session) or 2 in (pid, ppid):
             continue
         if sid == session or age <= elapsed:
             mine.add(pid)
@@ -154,6 +160,21 @@ def program(pid):
     except OSError:
         pass
     return exe
+
+
+def thread_letters(pid):
+    """The state letter of each thread, from files anyone may read (asking
+    for another process's system call here would put a refused ptrace access
+    in the kernel log this script prints)."""
+    letters = []
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return letters
+    for tid in tids:
+        stat = read(f"/proc/{pid}/task/{tid}/stat") or ""
+        letters.extend(stat.rpartition(")")[2].split()[:1])
+    return letters
 
 
 def thread_states(pid):
@@ -239,9 +260,7 @@ def candidates(table, pids):
     found = []
     for pid in pids:
         _, _, state, age, _ = table[pid]
-        stuck = state.startswith("D")
-        if not stuck:
-            stuck = any(s == "D" for _, s, _, _ in thread_states(pid))
+        stuck = state.startswith("D") or "D" in thread_letters(pid)
         name = program(pid)
         if stuck or (name and name not in TOOLS):
             found.append((not stuck, -age, pid))
@@ -356,7 +375,9 @@ def watch(command, deadline):
 
     elapsed = int(time.monotonic() - began)
     left = int(deadline - time.time()) + MARGIN
-    name = " ".join(command)
+    name = " ".join(" ".join(command).split())
+    if len(name) > 200:
+        name = name[:197] + "..."
     report(session, elapsed, left, name)
     alive = end_session(session)
     if alive:
