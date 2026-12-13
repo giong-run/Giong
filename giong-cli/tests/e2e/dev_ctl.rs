@@ -963,12 +963,18 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     // that run's panic can come after the moment that counts, which nothing
     // tells apart from a program that runs: giong dev then says "serving"
     // first and "exited" a moment later (#908, a known limit of a service
-    // without an address). The build is started once, and stopped if that
-    // start counted; the start looked at runs the same file.
-    let _ = dev(&dir, &["--background"], port)
+    // without an address). So the build is started once, and where that
+    // start counted, the run is left to reach its end before it is stopped:
+    // stopped at once, it may never have reached main, and then the program
+    // has not been through its first run. The start looked at runs the same
+    // file.
+    let first = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
-    let _ = dev(&dir, &["stop"], port).run();
+    if first.code() == 0 {
+        wait_failed(&dir, port, "exited");
+        let _ = dev(&dir, &["stop"], port).run();
+    }
     let out = dev(&dir, &["--background"], port)
         .env_remove("E2E_NEEDED")
         .run();
