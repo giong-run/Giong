@@ -8,6 +8,18 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+`giong dev --warm` can no longer end the dev server on macOS, and a Redis command is one
+future again. A warm build is now a process group of its own, killed with one signal and
+with no process stopped first: stopping its processes inside the runner's own group could
+make the kernel send `SIGHUP` to the whole group on macOS, which ended `giong dev` and the
+service. The build now also ends when its runner does, even when the runner is killed. In
+giong-redis every command had gone through a second future since the cluster client
+(1.6.16); without it a `GET` takes 32 instructions fewer on both drivers (6,893 to 6,861 on
+io_uring, 7,335 to 7,303 on epoll). The instruction baseline rows of the database clients,
+the channel and UDP echo are measurements again, each step named
+(`bench/results/instr/`), and a weekly CI run lists the rows `main` has drifted from. No
+API or default changes.
+
 ## [1.6.20] - 2026-12-12
 
 One worker on io_uring keeps up with a busy core, and an idle one shows as idle. On Linux
