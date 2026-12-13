@@ -134,12 +134,17 @@ mod tests {
             })
             .expect("two free ports");
         let d = listen(None, base, Target::default()).unwrap();
-        assert!(
-            d.url()
-                .starts_with(&format!("http://127.0.0.1:{}/", base + 1)),
-            "{}",
-            d.url()
-        );
+        // One of the nine ports after the held one, and not the held one.
+        // Usually the very next; not always, as the port found free above
+        // is not this test's to keep until `listen` binds it (the fallback
+        // job of the merge queue once found it taken, #903).
+        let url = d.url();
+        let port: u16 = url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|port| port.parse().ok())
+            .unwrap_or_else(|| panic!("{url}"));
+        assert!((base + 1..base + TRIES).contains(&port), "{url}");
         drop(d);
         let e = listen(Some(base), base, Target::default()).err().unwrap();
         assert_eq!(e.code, Code::DASHBOARD_PORT_IN_USE);
