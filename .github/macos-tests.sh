@@ -14,6 +14,17 @@ bin_limit="${BIN_LIMIT:-300}"
 test_limit="${TEST_LIMIT:-60}"
 mkdir -p logs
 
+# SCRATCH (not for merge): how long a fresh binary takes to start here, and the
+# giong dev tests at the iMac's thread count.
+sw_vers; sysctl -n hw.ncpu machdep.cpu.brand_string
+python3 .github/firstexec.py 2>&1 | tee logs/firstexec.txt
+python3 .github/firstexec.py 2>&1 | tee -a logs/firstexec.txt
+for round in 1 2 3; do
+  echo "== e2e dev_ctl dev_warm, 8 threads, round $round"
+  cargo test -p giong-cli --all-features --test e2e -- dev_ctl dev_warm --test-threads=8 2>&1 | cut -c1-1500 | tail -60
+done
+exit 0
+
 # Runs "$@" in its own process group and kills the group after $1 seconds.
 # Exit code 124 means the limit was hit.
 limited() {
