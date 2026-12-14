@@ -8,7 +8,9 @@
 #   soak.sh <io_uring|epoll> <port> <minutes> <out.csv>
 #
 # Three workers, a look every millisecond (RESCUE_AFTER_US=<µs> for another, `off` for a
-# run without it to compare with). Needs bench/giong-http (`--features rescue`) and
+# run without it to compare with). PARK_AFTER_MS=<ms> parks idle connections after that
+# long instead of a second: at a few milliseconds, most requests of the load find their
+# connection parked. Needs bench/giong-http (`--features rescue`) and
 # bench/lab/loadgen built in release mode. Two runs can share a machine on two ports.
 driver=$1; port=$2; minutes=$3; out=$4
 B=$(cd "$(dirname "$0")/../.." && pwd); here=$(cd "$(dirname "$0")" && pwd)
@@ -16,6 +18,7 @@ LOADGEN=${LOADGEN:-$B/lab/loadgen/target/release/lab-loadgen}
 env=(GIONG_WORKERS=3 BENCH_PORTS=$port-$port)
 [ "${RESCUE_AFTER_US-1000}" = off ] || env+=(GIONG_RESCUE_AFTER_US=${RESCUE_AFTER_US-1000})
 [ "$driver" = epoll ] && env+=(GIONG_DRIVER=epoll)
+[ -n "${PARK_AFTER_MS-}" ] && env+=(GIONG_PARK_AFTER_MS=$PARK_AFTER_MS)
 err=$(mktemp); clients=$(mktemp)
 env "${env[@]}" "$B/giong-http/target/release/bench-giong-http" > /dev/null 2> "$err" & pid=$!
 for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && break; sleep 0.05; done

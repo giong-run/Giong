@@ -909,10 +909,13 @@ impl Server {
     /// It costs something while it is on. A connection's requests are
     /// received with a system call each instead of through io_uring's
     /// multishot receive (measured in `bench/results/rescue`), every
-    /// connection takes one more system call when it is accepted, the
-    /// connections are not parked ([`park_idle_after`](Self::park_idle_after)
-    /// has no effect) nor handed to a new process, and each worker wakes up
-    /// every `after` while requests arrive anywhere (never while none do).
+    /// connection takes one more system call when it is accepted, an idle
+    /// connection that has parked ([`park_idle_after`](Self::park_idle_after))
+    /// keeps more memory than one of a server without it (other workers
+    /// still answer on it, and it gets its task back after each such
+    /// answer), the connections are not handed to a new process, and each
+    /// worker wakes up every `after` while requests arrive anywhere (never
+    /// while none do).
     /// Not set, it costs nothing as the server runs; the feature alone adds
     /// the code of the mechanism to the program.
     ///
@@ -1465,7 +1468,8 @@ impl Server {
 
     /// [`serve`](Self::serve) with [`rescue_after`](Self::rescue_after): the
     /// connections are ones other workers can take waiting requests from
-    /// (`crate::rescue`), and are not parked.
+    /// (`crate::rescue`). They park as those of `serve` do, each as a
+    /// `crate::rescue::Parked` that other workers still take requests from.
     #[cfg(all(feature = "rescue", target_os = "linux"))]
     async fn serve_rescuable<H: Handler>(
         &self,
@@ -1473,8 +1477,34 @@ impl Server {
         handler: Rc<H>,
         joined: crate::rescue::Joined,
     ) {
-        let cfg = shared_config(&self.cfg);
+        use crate::rescue::Parked;
+        // As in `serve`.
+        let parks = cfg!(target_pointer_width = "64")
+            && !self.park_idle_after.is_zero()
+            && self.park_idle_after < self.cfg.idle_timeout
+            && self.cfg.idle_timeout < crate::park::LONGEST_IDLE;
+        // A connection that could not be shared is a plain one in an accept
+        // loop whose `Parking` is not for those: it does not park.
+        let plain = shared_config(&self.cfg);
+        let cfg = if parks {
+            shared_config(&Config {
+                park_after: self.park_idle_after,
+                ..self.cfg
+            })
+        } else {
+            plain.clone()
+        };
         let first = self.first_request_timeout;
+        let revive: Option<Revive<Parked>> = parks.then(|| {
+            let (cfg, handler) = (cfg.clone(), handler.clone());
+            Box::new(move |parked: Parked, slot: Slot, received: Vec<u8>| {
+                drop(giong::spawn(
+                    Conn::new(parked.revive(), cfg.clone(), Some(slot))
+                        .revived(received)
+                        .serve(handler.clone()),
+                ));
+            }) as Revive<Parked>
+        });
         self.accept_loop(
             || listener.accept(),
             fd_of,
@@ -1489,14 +1519,14 @@ impl Server {
                     )),
                     // Served as a connection like any other.
                     Err(stream) => drop(giong::spawn(
-                        Conn::new(stream, cfg.clone(), Some(slot))
+                        Conn::new(stream, plain.clone(), Some(slot))
                             .first_request_by(first_deadline(first))
                             .serve(handler.clone()),
                     )),
                 }
             },
             refuse,
-            None::<Revive<TcpStream>>,
+            revive,
         )
         .await;
     }
@@ -1810,11 +1840,17 @@ impl Server {
             }
         };
         let mut slots = Slots::new(self.cfg.max_connections, max_per_ip);
+        // Not with connections other workers answer on (`rescue_after`):
+        // one of those is not this worker's alone to give away.
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-        let handoff = self.handoff.clone().map(|path| crate::handoff::Config {
-            path,
-            allow_exe: self.handoff_exe.clone(),
-        });
+        let handoff =
+            self.handoff
+                .clone()
+                .filter(|_| !P::SHARED)
+                .map(|path| crate::handoff::Config {
+                    path,
+                    allow_exe: self.handoff_exe.clone(),
+                });
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
         let parking =
             revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive, handoff.clone()));
@@ -2712,6 +2748,21 @@ pub(crate) fn is_tls<T: 'static>() -> bool {
     false
 }
 
+/// Whether `T` is a connection of `serve` with `Server::rescue_after`, on
+/// the worker that accepted it (`crate::rescue::Shared`).
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+#[inline(always)]
+fn is_shared<T: 'static>() -> bool {
+    std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::rescue::Shared>()
+}
+
+#[cfg(not(all(feature = "rescue", target_os = "linux")))]
+#[inline(always)]
+#[allow(clippy::extra_unused_type_parameters)] // the same signature as with `rescue`
+fn is_shared<T: 'static>() -> bool {
+    false
+}
+
 /// The park time of `Conn::recv_until` has come (`mode` is `Idle::Rest` or
 /// `Idle::Park`): the stream is told it is idle, the wait goes on to the
 /// idle timeout, and a connection that may park polls its receive once more
@@ -2728,6 +2779,14 @@ fn went_idle<T: Transport, F: Future<Output = io::Result<T::Chunk>>>(
     slot: &Option<Slot>,
     recv: Pin<&mut F>,
 ) -> Option<Waited<T::Chunk>> {
+    // Not idle for that long if another worker answered on the connection
+    // meanwhile (`rescue_after`), or is answering: the park time counts
+    // from then, as it does from an answer of the connection's own worker.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    if let Some(answered) = stream.answered_elsewhere() {
+        *deadline = answered + cfg.park_after;
+        return None;
+    }
     let parks = *mode == Idle::Park;
     *mode = Idle::Wait;
     *deadline += cfg.idle_timeout - cfg.park_after;
@@ -3269,6 +3328,16 @@ impl<T: Transport> Conn<T> {
         ) {
             if let Some(tls) = tls.take() {
                 p.park(reserved, tls, slot);
+                return;
+            }
+        }
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if let (Some(p), Some(shared)) = (
+            any.downcast_ref::<Parking<crate::rescue::Parked>>(),
+            held.downcast_mut::<Option<crate::rescue::Shared>>(),
+        ) {
+            if let Some(shared) = shared.take() {
+                p.park(reserved, crate::rescue::Parked::new(shared), slot);
                 return;
             }
         }
@@ -4250,12 +4319,10 @@ impl<T: Transport> Conn<T> {
             // it is still idle after `cfg.park_after` (see `Parking`): the
             // wait then ends at the park time, and goes on parked until the
             // idle timeout.
-            // The deadline of a wait that started again: the idle timeout
-            // from the last request another worker answered.
+            // What a wait that started again counts from: the last request
+            // another worker answered.
             #[cfg(all(feature = "rescue", target_os = "linux"))]
             let mut since_elsewhere = None;
-            #[cfg(not(all(feature = "rescue", target_os = "linux")))]
-            let since_elsewhere = None;
             // Once: the wait starts again only for a connection that other
             // workers answered meanwhile (`rescue_after`).
             #[cfg_attr(
@@ -4263,7 +4330,7 @@ impl<T: Transport> Conn<T> {
                 allow(clippy::never_loop)
             )]
             let waited = loop {
-                let (deadline, mode) = match self.deadline.or(since_elsewhere) {
+                let (deadline, mode) = match self.deadline {
                     Some(deadline) => (deadline, Idle::Wait),
                     None => {
                         let mode = self.idle_mode();
@@ -4272,7 +4339,11 @@ impl<T: Transport> Conn<T> {
                         } else {
                             self.cfg.park_after
                         };
-                        (giong::time::turn_clock() + wait, mode)
+                        #[cfg(all(feature = "rescue", target_os = "linux"))]
+                        let since = since_elsewhere.unwrap_or_else(giong::time::turn_clock);
+                        #[cfg(not(all(feature = "rescue", target_os = "linux")))]
+                        let since = giong::time::turn_clock();
+                        (since + wait, mode)
                     }
                 };
                 // Shutting down: a request that was already on its way is
@@ -4339,10 +4410,10 @@ impl<T: Transport> Conn<T> {
     /// The wait for the next request reached its deadline. If other
     /// workers answered requests on the connection meanwhile
     /// (`Transport::answered_elsewhere`), it was idle only since the last
-    /// of them: the deadline its wait goes on to, the idle timeout from
-    /// then, as after a request its own worker answered. It has had its
-    /// first request then. `None` if nobody did, or once a shutdown has
-    /// begun, which idle connections do not outlast.
+    /// of them: when its wait goes on from, as after a request its own
+    /// worker answered. It has had its first request then. `None` if nobody
+    /// did, or once a shutdown has begun, which idle connections do not
+    /// outlast.
     #[cfg(all(feature = "rescue", target_os = "linux"))]
     #[cold]
     #[inline(never)]
@@ -4361,7 +4432,7 @@ impl<T: Transport> Conn<T> {
             slot.allow_idle();
             slot.set_idle(true);
         }
-        Some(answered + self.cfg.idle_timeout)
+        Some(answered)
     }
 
     /// [`read_more`](Self::read_more) for a connection taken over from
@@ -4393,7 +4464,9 @@ impl<T: Transport> Conn<T> {
     fn idle_mode(&self) -> Idle {
         if self.cfg.park_after.is_zero() {
             Idle::Wait
-        } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<TcpStream>() {
+        } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<TcpStream>()
+            || is_shared::<T>()
+        {
             if self.traces.0 == 0 {
                 Idle::Park
             } else {

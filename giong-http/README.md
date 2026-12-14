@@ -280,7 +280,9 @@ the limits: `bench/results/rescue/`); p99 of the short requests:
   connection. A request still arriving, a body read as a stream, `Expect: 100-continue`, an
   upgrade and HTTP/2 stay with the connection's own worker, as do the request that worker is in
   and those behind it on the same connection. HTTPS, HTTP/3 and Unix sockets are served as
-  before, and connections are not parked or handed over on deploy while it is on.
+  before, and connections are not handed over on deploy while it is on. Idle connections
+  park as they do without it, and keep more memory parked: 526 bytes each on io_uring and
+  662 on epoll, against 212 and 336.
 - With the io_uring driver on Linux 6.0, and on 6.1 before 6.1.7, it stays off: io_uring there
   can lose a wait on a socket that two threads read from (fixed in 6.1.7 and 6.2). The epoll
   driver rescues on those kernels too.

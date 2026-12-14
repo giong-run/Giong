@@ -55,6 +55,19 @@
 //! request. While another worker has the connection, it is not idle at
 //! all.
 //!
+//! # Parked connections
+//!
+//! A connection without a request for `Server::park_idle_after` gives its
+//! task up as any connection of `serve` does (`crate::park`), and stays
+//! `IDLE`: its next request is still for whoever claims it. Its entry in
+//! the accept loop's `Parking` is woken when the socket turns readable, by
+//! the owner's driver, and by every hand-back, from the thread of the
+//! worker that answered: the connection then gets a task again, which finds
+//! what was handed back and counts the idle time from that answer, and
+//! parks again when that is long enough ago. An entry whose deadline passes
+//! while another worker is answering on the connection gets a task too
+//! instead of being closed.
+//!
 //! # Finding connections
 //!
 //! Each worker's connections are in an epoll set of its own (its
@@ -89,12 +102,12 @@ use std::io;
 use std::net::{Shutdown, SocketAddr};
 use std::ops::Deref;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use giong::net::TcpStream;
@@ -142,6 +155,44 @@ fn stamp() -> u64 {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Links a worker makes at a time (see [`new_link`]).
+const LINKS_AT_ONCE: usize = 64;
+
+thread_local! {
+    /// The links this worker has made and not given to a connection yet.
+    static SPARE: RefCell<Vec<Arc<Link>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A link for a connection just accepted. Links are made
+/// [`LINKS_AT_ONCE`], so that they lie next to each other in memory and
+/// not one beside each connection's task: a link lives as long as its
+/// connection, a task only until the connection parks, and the memory of a
+/// burst of parked tasks goes back to the system only where nothing else
+/// lives in between (`crate::park`).
+fn new_link(fd: RawFd, peer: Option<SocketAddr>) -> Arc<Link> {
+    let mut link = SPARE.with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.is_empty() {
+            spare.extend((0..LINKS_AT_ONCE).map(|_| {
+                Arc::new(Link {
+                    fd: -1,
+                    state: AtomicU8::new(BUSY),
+                    handed: AtomicBool::new(false),
+                    waiting: AtomicBool::new(false),
+                    answered: AtomicU64::new(0),
+                    peer: None,
+                    back: Mutex::new(Back::default()),
+                })
+            }));
+        }
+        spare.pop().expect("just filled")
+    });
+    let new = Arc::get_mut(&mut link).expect("nobody else has had it");
+    new.fd = fd;
+    new.peer = peer;
+    link
 }
 
 /// What the threads share of one connection.
@@ -483,15 +534,7 @@ impl Joined {
     /// A connection just accepted, as one other workers can take requests
     /// from. `Err` hands the stream back where that cannot be arranged.
     pub(crate) fn share(&self, stream: TcpStream) -> Result<Shared, TcpStream> {
-        let link = Arc::new(Link {
-            fd: stream.as_raw_fd(),
-            state: AtomicU8::new(BUSY),
-            handed: AtomicBool::new(false),
-            waiting: AtomicBool::new(false),
-            answered: AtomicU64::new(0),
-            peer: stream.peer_addr().ok(),
-            back: Mutex::new(Back::default()),
-        });
+        let link = new_link(stream.as_raw_fd(), stream.peer_addr().ok());
         let member = self.mine.member.clone();
         match member.insert(&link) {
             Ok(token) => Ok(Shared {
@@ -613,6 +656,92 @@ impl Drop for Own {
     }
 }
 
+/// A [`Shared`] connection that has been idle for a while, out of its task
+/// (see `crate::park`). Its link stays as it was, `IDLE`: another worker
+/// can still take the next request. What is left of the owner is this, in
+/// its accept loop's `Parking`, woken by what would have woken its task:
+/// the socket turning readable, and a hand-back.
+pub(crate) struct Parked {
+    /// The owner's wait for the socket, which nothing reads from the
+    /// driver for (see the module's documentation), so nothing stays armed
+    /// there by itself as a plain stream's receive does: the entry keeps
+    /// the wait. Before `shared`: it ends before the stream is dropped.
+    wait: Option<giong::net::Readable>,
+    shared: Shared,
+}
+
+impl Parked {
+    pub(crate) fn new(shared: Shared) -> Self {
+        Self { wait: None, shared }
+    }
+
+    /// The connection, for the task that serves it again.
+    pub(crate) fn revive(self) -> Shared {
+        let Parked { wait, shared } = self;
+        drop(wait);
+        // Its task says so itself when it waits for a hand-back.
+        shared.own.link.waiting.store(false, SeqCst);
+        shared
+    }
+}
+
+impl crate::park::Parkable for Parked {
+    const SHARED: bool = true;
+
+    fn parked(&mut self, waker: &Waker) {
+        let own = &self.shared.own;
+        let link = &*own.link;
+        own.listen(waker);
+        // Every hand-back wakes the entry from here on: a connection that
+        // another worker answered on is served again in a task, which
+        // counts its idle time from that answer.
+        link.waiting.store(true, SeqCst);
+        // This wait replaces the task's, and is the only one on the socket
+        // while the connection is parked. A stream's readable waits keep
+        // the waker of their latest poll only (one reader at a time, see
+        // `TcpStream::readable`), so the owner's waits (`recv_idle`, `recv`,
+        // `recv_into`, here) must never run at once on one connection: a
+        // second one would take the first one's wake-up. They do not: the
+        // task's ended when it went idle, and its next starts on `revive`.
+        //
+        // SAFETY: the wait goes into `self.wait`, which is declared before
+        // `shared` and so dropped before the stream, and `revive`, the one
+        // place that takes the stream out, drops it first.
+        let mut wait = unsafe { self.shared.stream.readable_unbound() };
+        let ready = Pin::new(&mut wait)
+            .poll(&mut Context::from_waker(waker))
+            .is_ready();
+        // What a hand-back that did not see `waiting` left behind, and what
+        // arrived since the connection's task last asked.
+        if ready || link.handed.load(SeqCst) || link.answered.load(SeqCst) != own.answered.get() {
+            waker.wake_by_ref();
+        }
+        if !ready {
+            self.wait = Some(wait);
+        }
+    }
+
+    fn expires(&mut self) -> bool {
+        // Not while another worker answers on it, nor at a deadline counted
+        // from before an answer.
+        self.shared.answered_elsewhere().is_none()
+    }
+
+    #[cfg(feature = "unstable-handoff")]
+    const KIND: u8 = crate::handoff::KIND_TCP;
+
+    /// Never asked: an accept loop with `rescue_after` hands nothing over.
+    #[cfg(feature = "unstable-handoff")]
+    async fn detach(self) -> Result<crate::handoff::Outgoing, Self> {
+        Err(self)
+    }
+
+    #[cfg(feature = "unstable-handoff")]
+    fn attach(_: OwnedFd, _: crate::handoff::Secret) -> io::Result<(Self, Vec<u8>)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// `stream` as a plain stream if it is a [`Shared`] one, for a connection
 /// that stops being HTTP/1.1 (HTTP/2, a WebSocket): nothing of it waits for
 /// another worker from then on, and it is served by the code every other
@@ -641,7 +770,9 @@ impl Shared {
     }
 
     /// The next bytes of the connection between two requests: when it is
-    /// the owner that gets to read them.
+    /// the owner that gets to read them. Like `recv` and `recv_into`, never
+    /// at the same time as another wait of the owner's on this socket (see
+    /// `Parked::parked`).
     async fn recv_idle(&self) -> io::Result<Buf> {
         let link = &*self.own.link;
         loop {
