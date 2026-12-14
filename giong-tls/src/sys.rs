@@ -51,6 +51,13 @@ pub(crate) fn send_now(fd: RawFd, buf: &[u8], more: bool) -> io::Result<usize> {
             let _ = more;
             libc::MSG_DONTWAIT | NO_SIGNAL
         };
+        // macOS can queue the first 64 KiB chains of a longer send and still
+        // fail it with `ENOBUFS`, which the callers take for "nothing sent"
+        // (`no_buffers`): one chain at most, queued whole or not at all
+        // (#945, giong's `net::nobufs::ONE_CHAIN`). A short send is a partial
+        // write, which the callers go on from.
+        #[cfg(target_os = "macos")]
+        let buf = &buf[..buf.len().min(64 * 1024)];
         // SAFETY: `buf` is valid for reads of its length for the call.
         let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), flags) };
         if n < 0 {

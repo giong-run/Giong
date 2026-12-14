@@ -70,6 +70,28 @@ fn payload(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// `std`'s blocking `write_all`, for the test clients of streams whose
+/// readers stop and leave loopback short of network buffers. macOS fails a
+/// send with `ENOBUFS` there, where Linux makes it wait, and it may have
+/// queued the first 64 KiB chains of a longer send before it failed (#945):
+/// so one call sends 64 KiB at most, which macOS queues whole or not at all,
+/// and a refused one is sent again after a pause, as giong's own sends do.
+fn write_all_through_enobufs(s: &mut std::net::TcpStream, data: &[u8]) {
+    const ONE_CHAIN: usize = 64 * 1024;
+    let mut sent = 0;
+    while sent < data.len() {
+        let end = data.len().min(sent + ONE_CHAIN);
+        match s.write(&data[sent..end]) {
+            Ok(n) => sent += n,
+            Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("send after {sent} bytes: {e}"),
+        }
+    }
+}
+
 async fn recv_exact(stream: &TcpStream, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
@@ -360,22 +382,9 @@ fn readers_that_stop_reading_hold_a_bounded_amount_of_memory() {
             std::thread::spawn(move || {
                 let mut s = std::net::TcpStream::connect(addr).unwrap();
                 let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
-                let mut sent = 0;
-                while sent < LEN {
-                    match s.write(&data[sent..]) {
-                        Ok(n) => sent += n,
-                        // macOS refuses a send with ENOBUFS, where Linux
-                        // makes it wait, once loopback runs out of buffers
-                        // (128 peers with 1 MiB each in flight did, on a
-                        // macos-26 runner). It sends nothing then; Gióng's
-                        // own sends wait it out the same way.
-                        Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(e) => panic!("send after {sent} bytes: {e}"),
-                    }
-                }
+                // 128 peers with 1 MiB each in flight ran a macos-26 runner
+                // out of buffers.
+                write_all_through_enobufs(&mut s, &data);
                 s.shutdown(Shutdown::Write).unwrap();
             })
         })
@@ -449,7 +458,7 @@ fn stopped_readers_read_again(conns: usize, len: usize) {
         .map(|_| {
             std::thread::spawn(move || {
                 let mut s = std::net::TcpStream::connect(addr).unwrap();
-                s.write_all(&payload(len, 7)).unwrap();
+                write_all_through_enobufs(&mut s, &payload(len, 7));
                 s.shutdown(Shutdown::Write).unwrap();
             })
         })
@@ -534,7 +543,7 @@ fn a_new_reader_gets_its_data_while_stopped_readers_hold_the_heap() {
             sleep(Duration::from_millis(500)).await;
             let writer = std::thread::spawn(move || {
                 let mut s = std::net::TcpStream::connect(addr).unwrap();
-                s.write_all(&payload(LEN, 9)).unwrap();
+                write_all_through_enobufs(&mut s, &payload(LEN, 9));
             });
             let s = l.accept().await.unwrap();
             let read = async {

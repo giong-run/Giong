@@ -412,6 +412,8 @@ When macOS has no network buffer for a send or a connect, the call fails at once
 
 giong makes macOS behave like Linux for a while: a stream write or connect that gets `ENOBUFS` is tried again after 1 ms, then 2, 4, 8, 16 and every 32 ms (each step varied by up to a quarter), and fails with this code only when buffers have stayed short for 2 seconds. The worker runs its other tasks in the meantime. A `time::timeout` shorter than that ends the wait first, with its own error, and dropping the future cancels it with nothing sent. A connect whose socket could not be made for want of buffers (`socket(2)` fails with `ENOBUFS` too) makes it again, and one whose handshake the shortage broke is tried again on a new socket, within the same 2 seconds.
 
+A write hands macOS at most 64 KiB per call. macOS copies a longer send into 64 KiB chains of buffers and passes each on before it builds the next, so a send that runs out of buffers part-way fails with `ENOBUFS` although its first chains are queued; tried again from its start, those bytes went out twice ([#945](https://github.com/giong-run/Giong/issues/945)). A send of one chain is queued whole or not at all, so trying it again is safe. With `sysctl kern.ipc.sosendminchain` set to 0 (not the default) every buffer is a chain of its own, and a write that meets `ENOBUFS` fails with this code at once instead of waiting.
+
 Calls that wait, then raise this code: `TcpStream` and `UnixStream` connects (including making their socket), writes and `send_file`, and giong-tls sends.
 
 Calls that return the kernel's `ENOBUFS` as it is, with no code, as on Linux:

@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 static SENDS: AtomicU32 = AtomicU32::new(0);
+static SENDS_IN_PART: AtomicU32 = AtomicU32::new(0);
 static DATAGRAM_SENDS: AtomicU32 = AtomicU32::new(0);
 static CONNECTS: AtomicU32 = AtomicU32::new(0);
 static LATE_CONNECTS: AtomicU32 = AtomicU32::new(0);
@@ -16,6 +17,14 @@ static HANDED_OUT: AtomicU32 = AtomicU32::new(0);
 /// without reaching the kernel.
 pub fn fail_sends(n: u32) {
     SENDS.store(n, Relaxed);
+}
+
+/// The next `n` stream sends fail with `ENOBUFS` the way macOS fails a send
+/// when its network buffers run out part-way through it: a send of more than
+/// one 64 KiB chain hands the kernel its first chain for real, then fails; a
+/// send of one chain or less fails without reaching the kernel (#945).
+pub fn fail_sends_in_part(n: u32) {
+    SENDS_IN_PART.store(n, Relaxed);
 }
 
 /// The next `n` UDP sends fail with `EAGAIN` without reaching the kernel,
@@ -52,6 +61,7 @@ pub fn handed_out() -> u32 {
 /// No more failures, and the count back to zero.
 pub fn reset() {
     SENDS.store(0, Relaxed);
+    SENDS_IN_PART.store(0, Relaxed);
     DATAGRAM_SENDS.store(0, Relaxed);
     CONNECTS.store(0, Relaxed);
     LATE_CONNECTS.store(0, Relaxed);
@@ -71,6 +81,10 @@ fn take(counter: &AtomicU32) -> bool {
 
 pub(crate) fn send() -> bool {
     take(&SENDS)
+}
+
+pub(crate) fn send_in_part() -> bool {
+    take(&SENDS_IN_PART)
 }
 
 pub(crate) fn datagram_send() -> bool {

@@ -203,6 +203,80 @@ fn a_write_all_dropped_while_waiting_leaves_the_stream_usable() {
     });
 }
 
+/// `n` bytes that never repeat a stretch (xorshift), so that bytes sent
+/// twice or out of place show.
+fn unrepeated(n: usize) -> Vec<u8> {
+    let mut x: u32 = 0x9e37_79b9;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+/// Where `got` first differs from `want`, for the failure message.
+fn first_difference(got: &[u8], want: &[u8]) -> String {
+    match got.iter().zip(want).position(|(a, b)| a != b) {
+        Some(i) => format!(
+            "{} bytes of {}, first difference at byte {i}",
+            got.len(),
+            want.len()
+        ),
+        None => format!(
+            "{} bytes of {}, the same as far as both go",
+            got.len(),
+            want.len()
+        ),
+    }
+}
+
+/// macOS can queue the first 64 KiB of a send, then fail the call with
+/// `ENOBUFS` when the next chain of mbufs gets no buffer; a send tried again
+/// from its start then sent those bytes twice (#945). The hook fails sends
+/// that way, and the peer must get every byte once, in order.
+#[test]
+fn a_write_that_macos_queues_in_part_before_enobufs_is_not_sent_twice() {
+    let _h = hooked();
+    run(async {
+        let (client, server) = pair().await;
+        let data = unrepeated(4 << 20);
+        let reader = giong::spawn({
+            let n = data.len();
+            async move { read_n(&server, n).await }
+        });
+        hook::fail_sends_in_part(20);
+        let (res, _) = client.write_all(data.clone()).await;
+        res.unwrap();
+        assert_eq!(hook::handed_out(), 20, "the write met every failure");
+        let got = reader.await.unwrap();
+        assert!(got == data, "{}", first_difference(&got, &data));
+    });
+}
+
+/// The same for a vectored write, whose `sendmsg` covers several buffers.
+#[test]
+fn a_vectored_write_that_macos_queues_in_part_before_enobufs_is_not_sent_twice() {
+    let _h = hooked();
+    run(async {
+        let (client, server) = pair().await;
+        let data = unrepeated(4 << 20);
+        let bufs: Vec<Vec<u8>> = data.chunks(100_000).map(<[u8]>::to_vec).collect();
+        let reader = giong::spawn({
+            let n = data.len();
+            async move { read_n(&server, n).await }
+        });
+        hook::fail_sends_in_part(20);
+        let (res, _) = client.write_all_vectored(bufs).await;
+        res.unwrap();
+        assert_eq!(hook::handed_out(), 20, "the write met every failure");
+        let got = reader.await.unwrap();
+        assert!(got == data, "{}", first_difference(&got, &data));
+    });
+}
+
 #[test]
 fn other_tasks_run_while_a_write_waits() {
     let _h = hooked();

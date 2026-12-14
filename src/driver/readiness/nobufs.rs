@@ -12,8 +12,16 @@
 //! waiting tasks spread out, for at most [`GIVE_UP`]. The operation stays
 //! pending meanwhile, like one waiting for readiness, so the worker runs its
 //! other tasks (readers among them, whose reads free buffers), and dropping
-//! the future cancels it as usual. `ENOBUFS` is all or nothing on a call, so
-//! nothing was sent by the attempts that failed.
+//! the future cancels it as usual.
+//!
+//! Only a send that the kernel took whole or not at all is tried again. macOS
+//! hands a stream write to the protocol in chains of 64 KiB, and when a chain
+//! after the first gets no buffer, the call fails with `ENOBUFS` although the
+//! chains before it are queued (see `net::nobufs::ONE_CHAIN`): trying that
+//! send again from its start sent those bytes twice (#945). The stream sends
+//! of `net` take one chain at most, which macOS queues whole or not at all; a
+//! longer send that gets `ENOBUFS` fails at once, as do all sends while
+//! `kern.ipc.sosendminchain` is 0, which makes every mbuf a chain of its own.
 //!
 //! A UDP send that gets `EAGAIN` waits here too, on the same timer, and
 //! without a time limit. A UDP socket on macOS keeps nothing in its send
@@ -37,6 +45,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use crate::driver::Io;
+use crate::net::nobufs::ONE_CHAIN;
 
 /// How long an operation is tried again before its `ENOBUFS` is returned.
 pub(crate) const GIVE_UP: Duration = Duration::from_secs(2);
@@ -46,11 +55,12 @@ pub(crate) const FIRST: Duration = Duration::from_millis(1);
 pub(crate) const MOST: Duration = Duration::from_millis(32);
 
 /// `true` if `res`, the result of `io`, is to be waited out on the timer: an
-/// `ENOBUFS` of a send on a stream socket, or of a connect refused before it
-/// began (`connecting` false); or an `EAGAIN` of a send on a UDP socket (see
-/// the module docs). A connect that the shortage broke after it began has a
-/// dead socket, so the net layer starts over with a new one; a datagram may
-/// be dropped, so its `ENOBUFS` fails the send at once.
+/// `ENOBUFS` of a send of one chain or less on a stream socket, or of a
+/// connect refused before it began (`connecting` false); or an `EAGAIN` of a
+/// send on a UDP socket (see the module docs). A connect that the shortage
+/// broke after it began has a dead socket, so the net layer starts over with
+/// a new one; a datagram may be dropped, so its `ENOBUFS` fails the send at
+/// once; a longer stream send may have been queued in part, so it fails too.
 pub(super) fn retries(io: &Io, connecting: bool, res: i32) -> bool {
     if res == -libc::EAGAIN {
         return match *io {
@@ -62,10 +72,63 @@ pub(super) fn retries(io: &Io, connecting: bool, res: i32) -> bool {
         return false;
     }
     match *io {
-        Io::Send { fd, .. } | Io::SendMsg { fd, .. } => is_stream(fd),
+        Io::Send { fd, len, .. } => is_stream(fd) && whole_or_nothing(len as usize),
+        // SAFETY: the header of a live operation, as `io` is (see `Op`).
+        Io::SendMsg { fd, msg, .. } => is_stream(fd) && whole_or_nothing(unsafe { msg_len(msg) }),
         Io::Connect { .. } => !connecting,
         _ => false,
     }
+}
+
+/// `true` if a stream send of `len` bytes that failed with `ENOBUFS` queued
+/// nothing: one chain or less (see the module docs), with chains as long as
+/// macOS makes them by default.
+fn whole_or_nothing(len: usize) -> bool {
+    len <= ONE_CHAIN && chains_hold_many_buffers()
+}
+
+/// `false` when `kern.ipc.sosendminchain` is 0 (or cannot be read): `sosend`
+/// then passes every mbuf on as a chain of its own, so a send of more than one
+/// buffer can be queued in part. Read on each `ENOBUFS`, which is rare.
+#[cfg(target_os = "macos")]
+fn chains_hold_many_buffers() -> bool {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: a NUL-terminated name; `value` and `len` are valid for the call,
+    // which writes at most `len` bytes.
+    let res = unsafe {
+        libc::sysctlbyname(
+            c"kern.ipc.sosendminchain".as_ptr(),
+            (&mut value as *mut libc::c_int).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    res == 0 && value > 0
+}
+
+/// The test hook stands for macOS with its default chains.
+#[cfg(not(target_os = "macos"))]
+fn chains_hold_many_buffers() -> bool {
+    true
+}
+
+/// The bytes the iovecs of `msg` cover.
+///
+/// # Safety
+///
+/// `msg` points at a live `msghdr` whose iovecs are valid.
+#[allow(clippy::unnecessary_cast)] // `msg_iovlen` is a `size_t` on Linux, an `int` on macOS
+unsafe fn msg_len(msg: *const crate::sys::MsgHdr) -> usize {
+    // SAFETY: by the caller's promise.
+    let (iov, count) = unsafe { ((*msg).msg_iov, (*msg).msg_iovlen as usize) };
+    if iov.is_null() {
+        return 0;
+    }
+    // SAFETY: `count` iovecs start at `iov` (the caller's promise).
+    let iovs = unsafe { std::slice::from_raw_parts(iov, count) };
+    iovs.iter().map(|v| v.iov_len).sum()
 }
 
 /// `true` if an operation that came to `res` and waits on the timer (see
@@ -271,16 +334,21 @@ fn jitter(step: Duration, seed: &mut u32) -> Duration {
 /// Failures handed out by the tests' hook (`--cfg giong_inject_enobufs`).
 #[cfg(giong_inject_enobufs)]
 pub(super) mod inject {
-    use super::Io;
+    use super::{Io, ONE_CHAIN};
     use crate::inject_enobufs as hook;
 
     /// `-ENOBUFS` in place of a send or of a connect not begun yet, or
-    /// `-EAGAIN` in place of a UDP send.
+    /// `-EAGAIN` in place of a UDP send. A stream send the hook takes in part
+    /// gets `-ENOBUFS` after its first chain went to the kernel, or the
+    /// kernel's error for that chain.
     pub(in crate::driver) fn refused(io: &Io, connecting: bool) -> Option<i32> {
         if let Io::Send { fd, .. } | Io::SendMsg { fd, .. } | Io::SendTo { fd, .. } = *io {
             if super::is_udp(fd) && hook::datagram_send() {
                 return Some(-libc::EAGAIN);
             }
+        }
+        if let Some(res) = in_part(io) {
+            return Some(res);
         }
         let fail = match io {
             Io::Send { .. } | Io::SendMsg { .. } => hook::send(),
@@ -288,6 +356,65 @@ pub(super) mod inject {
             _ => false,
         };
         fail.then_some(-libc::ENOBUFS)
+    }
+
+    /// [`refused`]'s answer for a stream send that the hook takes in part
+    /// (`inject_enobufs::fail_sends_in_part`), as macOS takes one whose
+    /// second chain of mbufs gets no buffer: its first [`ONE_CHAIN`] bytes
+    /// are sent for real, and the call fails with `ENOBUFS` all the same. A
+    /// send of one chain or less fails whole.
+    #[allow(clippy::unnecessary_cast)] // `msg_iovlen` is a `size_t` on Linux, an `int` on macOS
+    fn in_part(io: &Io) -> Option<i32> {
+        let (fd, len) = match *io {
+            Io::Send { fd, len, .. } => (fd, len as usize),
+            // SAFETY: the header of a live operation, as `io` is.
+            Io::SendMsg { fd, msg, .. } => (fd, unsafe { super::msg_len(msg) }),
+            _ => return None,
+        };
+        if !super::is_stream(fd) || !hook::send_in_part() {
+            return None;
+        }
+        if len <= ONE_CHAIN {
+            return Some(-libc::ENOBUFS);
+        }
+        let flags = crate::sys::SEND_DONTWAIT;
+        // SAFETY: the buffers of a live operation, as `io` is; the first
+        // `ONE_CHAIN` of their bytes are within them.
+        let res = unsafe {
+            match *io {
+                Io::Send {
+                    fd, buf, flags: f, ..
+                } => libc::send(fd, buf.cast(), ONE_CHAIN, f | flags),
+                Io::SendMsg {
+                    fd, msg, flags: f, ..
+                } => {
+                    let mut hdr = *msg;
+                    let iovs = std::slice::from_raw_parts(hdr.msg_iov, hdr.msg_iovlen as usize);
+                    let mut room = ONE_CHAIN;
+                    let mut first: Vec<libc::iovec> = Vec::new();
+                    for v in iovs {
+                        if room == 0 {
+                            break;
+                        }
+                        let n = v.iov_len.min(room);
+                        first.push(libc::iovec {
+                            iov_base: v.iov_base,
+                            iov_len: n,
+                        });
+                        room -= n;
+                    }
+                    hdr.msg_iov = first.as_mut_ptr();
+                    hdr.msg_iovlen = first.len() as _;
+                    libc::sendmsg(fd, &hdr, f as i32 | flags)
+                }
+                _ => unreachable!(),
+            }
+        };
+        if res < 0 {
+            let err = std::io::Error::last_os_error();
+            return Some(-err.raw_os_error().unwrap_or(libc::EIO));
+        }
+        Some(-libc::ENOBUFS)
     }
 
     /// A connect that succeeded with `res == 0`, reported as broken by the
@@ -341,6 +468,46 @@ mod tests {
         r.ops.get_mut(&7).unwrap().since -= GIVE_UP;
         assert!(!r.schedule(7, waker, false));
         assert!(r.is_empty());
+    }
+
+    /// Only a stream send that macOS queues whole or not at all is tried
+    /// again after `ENOBUFS` (#945): one chain at most.
+    #[test]
+    fn only_a_send_of_one_chain_or_less_is_tried_again() {
+        use std::os::fd::AsRawFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = a.as_raw_fd();
+        let bytes = vec![0u8; ONE_CHAIN + 1];
+        let send = |len: usize| Io::Send {
+            fd,
+            buf: bytes.as_ptr(),
+            len: len as u32,
+            flags: 0,
+            zero_copy: false,
+        };
+        let enobufs = -libc::ENOBUFS;
+        assert!(retries(&send(1), false, enobufs));
+        assert!(retries(&send(ONE_CHAIN), false, enobufs));
+        assert!(!retries(&send(ONE_CHAIN + 1), false, enobufs));
+        // Several buffers count together.
+        let (head, tail) = bytes.split_at(ONE_CHAIN / 2);
+        for (cut, tried) in [(ONE_CHAIN / 2, true), (ONE_CHAIN / 2 + 1, false)] {
+            let mut iov = [
+                crate::sys::io_vec(head.as_ptr(), head.len()),
+                crate::sys::io_vec(tail.as_ptr(), cut),
+            ];
+            // SAFETY: all-zero is a valid `msghdr`.
+            let mut msg: crate::sys::MsgHdr = unsafe { std::mem::zeroed() };
+            // SAFETY: `msg` and `iov` are live, and outlive their use below.
+            unsafe { crate::sys::msg_set_iov(&mut msg, iov.as_mut_ptr(), iov.len()) };
+            let io = Io::SendMsg {
+                fd,
+                msg: &msg,
+                flags: 0,
+                zero_copy: false,
+            };
+            assert_eq!(retries(&io, false, enobufs), tried, "{cut}");
+        }
     }
 
     #[test]

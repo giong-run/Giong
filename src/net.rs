@@ -100,13 +100,17 @@ const SENDFILE_MAX: u64 = 0x7fff_f000;
 /// to a peer that reads nothing completed at once, and the kernel then held
 /// all of it, out of reach of a write timeout that counts from the last
 /// progress. A megabyte at a time keeps what a stalled peer pins near the
-/// socket's buffer, and costs one completion per megabyte. Elsewhere a send
-/// takes what the buffer holds, so only Windows' 32-bit counts limit it.
-const STREAM_SEND_MAX: usize = if cfg!(windows) {
-    1 << 20
-} else {
-    i32::MAX as usize
-};
+/// socket's buffer, and costs one completion per megabyte.
+#[cfg(windows)]
+const STREAM_SEND_MAX: usize = 1 << 20;
+/// macOS can queue part of a longer send and still fail it with `ENOBUFS`,
+/// so a send there takes one of its chains at most (`nobufs::ONE_CHAIN`).
+#[cfg(all(not(windows), any(target_os = "macos", giong_inject_enobufs)))]
+const STREAM_SEND_MAX: usize = nobufs::ONE_CHAIN;
+/// Elsewhere a send takes what the buffer holds, so only the 32-bit counts
+/// limit it.
+#[cfg(not(any(windows, target_os = "macos", giong_inject_enobufs)))]
+const STREAM_SEND_MAX: usize = i32::MAX as usize;
 /// Bytes `send_file` sends before it lets the worker's other tasks run.
 #[cfg(unix)]
 const SENDFILE_YIELD: u64 = 512 * 1024;
@@ -224,6 +228,19 @@ pub(crate) mod nobufs {
     const GIVE_UP: Duration = Duration::from_secs(2);
     const FIRST: Duration = Duration::from_millis(1);
     const MOST: Duration = Duration::from_millis(32);
+
+    /// What macOS hands a stream socket's protocol in one piece. `sosend`
+    /// copies a write into chains of mbufs that end once they hold 64 KiB
+    /// (`sosendmaxchain`), and passes each chain on before it builds the
+    /// next. When the next one gets no buffer, the call fails with
+    /// `ENOBUFS`, and the bytes of the chains passed on stay queued without
+    /// being counted (`sendit` turns a partial write into a count only for
+    /// `EINTR`, `ERESTART` and `EWOULDBLOCK`). A send of one chain or less
+    /// is queued whole or not at all, so only such a send can be tried
+    /// again after `ENOBUFS`: the stream sends of `net` take this much at
+    /// most (`STREAM_SEND_MAX`), and the driver tries a longer one only
+    /// once (`driver/readiness/nobufs.rs`). Seen as data sent twice (#945).
+    pub(crate) const ONE_CHAIN: usize = 64 * 1024;
 
     /// `ENOBUFS` with its code, after giong waited for buffers.
     #[cold]
@@ -1243,9 +1260,9 @@ impl StreamSocket {
                     crate::sys::io_vec(unsafe { buf.as_ptr().add(skip) }, buf.len() - skip)
                 })
                 .collect();
-            // A send on Windows takes at most `STREAM_SEND_MAX` bytes: a longer
-            // one is cut there, a short write.
-            #[cfg(windows)]
+            // A send on Windows or macOS takes at most `STREAM_SEND_MAX`
+            // bytes: a longer one is cut there, a short write.
+            #[cfg(any(windows, target_os = "macos", giong_inject_enobufs))]
             {
                 let mut room = STREAM_SEND_MAX;
                 let mut keep = 0;
@@ -1253,8 +1270,9 @@ impl StreamSocket {
                     if room == 0 {
                         break;
                     }
-                    let len = crate::sys::io_vec_parts(v).1.min(room);
-                    v.len = len as u32;
+                    let (base, len) = crate::sys::io_vec_parts(v);
+                    let len = len.min(room);
+                    *v = crate::sys::io_vec(base, len);
                     room -= len;
                     keep += 1;
                 }
@@ -1361,7 +1379,9 @@ impl StreamSocket {
         buf: B,
         control: C,
     ) -> (io::Result<usize>, B, C) {
-        let iov = KernelBox::new(crate::sys::io_vec(buf.as_ptr(), buf.len()));
+        // At most `STREAM_SEND_MAX` bytes, as every stream send: a short write.
+        let len = buf.len().min(STREAM_SEND_MAX);
+        let iov = KernelBox::new(crate::sys::io_vec(buf.as_ptr(), len));
         // SAFETY: all-zero is a valid `msghdr` (null pointers, zero lengths).
         let msg: KernelBox<crate::sys::MsgHdr> = KernelBox::new(unsafe { std::mem::zeroed() });
         // SAFETY: `msg` owns a live `msghdr` nothing else uses yet.
