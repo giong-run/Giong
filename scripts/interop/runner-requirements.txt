@@ -1,0 +1,11 @@
+# The Python side of the QUIC interop runner (scripts/interop/quic-interop-runner,
+# its requirements.txt unpinned): the versions the last runs before the copy
+# installed, pinned by hash for CPython 3.12 on x86-64 Linux (the CI runner).
+# pip install --require-hashes --only-binary=:all: -r scripts/interop/runner-requirements.txt
+prettytable==3.19.0 --hash=sha256:66d0eaf75f21198e92ce09e59a12c140be76c78b8a89252e7e87ac8994f96383
+pycryptodome==4.7.0 --hash=sha256:54148a0ff83d0996fcff857f7889c8b33f7d702d96eab10ec2bc503875297f4b
+random-slugs==1.0.4 --hash=sha256:0573169c01cd9e7dd5b024cb6c7d1c18b0ca13f4d0d48d977e02c8848febf7c8
+termcolor==3.3.0 --hash=sha256:cf642efadaf0a8ebbbf4bc7a31cec2f9b5f21a9f726f4ccbb08192c9c26f43a5
+wcwidth==0.9.6 \
+    --hash=sha256:d71521ccee1bf117a6cc7d1fed8c8d926e908e5b8cda9bc6f84fef386be7233b \
+    --hash=sha256:a1e564ff7fc57c735e8d798048c2be7ccad6f6e8caa5e2e44979ec56b98aa85c

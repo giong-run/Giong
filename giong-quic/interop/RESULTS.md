@@ -1,7 +1,8 @@
 # QUIC interop results
 
 The `QUIC interop` workflow on PR #756 (head 92500d7, run 47622458263), 2026-12-06: the
-interop runner at `RUNNER_COMMIT` with Docker Engine 28.5 and Wireshark 4.6, all of its
+interop runner at upstream commit 6eefc1c (now the copy in
+`scripts/interop/quic-interop-runner`) with Docker Engine 28.5 and Wireshark 4.6, all of its
 `onlyTests` cases, giong-quic's endpoint (`giong-http/examples/qns.rs`) on each QUIC engine
 against quinn, quiche, ngtcp2 and msquic, both ways. S succeeded, F failed, U unsupported (one
 side exits 127, or the peer does not run the case). Raw logs: the workflow run's job logs.
