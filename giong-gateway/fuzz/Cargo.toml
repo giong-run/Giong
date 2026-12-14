@@ -28,5 +28,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "translate_request"
+path = "fuzz_targets/translate_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "translate_stream"
+path = "fuzz_targets/translate_stream.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

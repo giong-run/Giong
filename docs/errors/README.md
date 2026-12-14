@@ -366,8 +366,8 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4404](E4404.md) | `ErrorKind::QueueTimeout` | the request waited too long for an engine |
 | [GIONG-E4407](E4407.md) | `ErrorKind::Unauthorized` | a public address needs API keys |
 | [GIONG-E4408](E4408.md) | `ErrorKind::BadRequest` | the request is not one the gateway can route |
-| [GIONG-E4409](E4409.md) | `ErrorKind::Untranslatable` | the engine does not speak the request's API |
-| [GIONG-E4410](E4410.md) | `ErrorKind::EngineFailed` | the engine could not be reached |
+| [GIONG-E4409](E4409.md) | `ErrorKind::Untranslatable` | the request has something the engine's API cannot express |
+| [GIONG-E4410](E4410.md) | `ErrorKind::EngineFailed` | the engine could not be reached or gave an unusable answer |
 | [GIONG-E4411](E4411.md) | `ErrorKind::EngineTimeout` | the engine did not answer in time |
 | [GIONG-E4415](E4415.md) | `ErrorKind::StreamBroken` | the engine's streamed answer broke off |
 

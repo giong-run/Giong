@@ -1,6 +1,7 @@
 //! The gateway against mock engines on loopback: passthrough of both APIs,
-//! streamed and whole, model rewriting, slots and the queue, cancellation,
-//! and errors in each API's own form.
+//! streamed and whole, translation for an engine that speaks only OpenAI's,
+//! model rewriting, slots and the queue, cancellation, and errors in each
+//! API's own form.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,6 +49,12 @@ async fn mock(req: Request, seen: Rc<RefCell<Seen>>) -> Response {
             .push((req.path().to_owned(), model.clone(), auth));
         s.now += 1;
         s.most = s.most.max(s.now);
+    }
+    if model == "fail" {
+        seen.borrow_mut().now -= 1;
+        return Response::new(400).header("content-type", "application/json").body(
+            r#"{"error":{"message":"the prompt is longer than the context","type":"invalid_request_error"}}"#,
+        );
     }
     let hold = v["hold_ms"].as_u64().unwrap_or(0);
     let pieces = v["pieces"].as_u64().unwrap_or(3);
@@ -258,7 +265,7 @@ fn errors_come_in_the_client_s_api() {
         }
 
         let r = post(
-            &format!("{url}/v1/messages"),
+            &format!("{url}/v1/messages/count_tokens"),
             r#"{"model":"mlx","messages":[]}"#,
         )
         .await;
@@ -502,4 +509,96 @@ fn reads_a_configuration_file() {
     let e = Gateway::from_config(dir.join("missing.json")).unwrap_err();
     assert!(e.detail().starts_with("cannot read"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn translates_anthropic_requests_for_an_engine_that_speaks_only_openai() {
+    run(async {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let e = engine(seen.clone());
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("claude-haiku").backend(
+                        Backend::url(&e)
+                            .engine(Engine::Mlx)
+                            .engine_model("mlx-community/qwen3"),
+                    ),
+                )
+                .model(
+                    Model::new("small")
+                        .backend(Backend::url(&e).engine(Engine::Mlx).engine_model("fail")),
+                )
+                .build()
+                .unwrap(),
+        );
+        let ask = r#"{"model":"claude-haiku","max_tokens":64,"system":[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Hi"}]}"#;
+
+        // Whole.
+        let r = post(&format!("{url}/v1/messages"), ask).await;
+        assert_eq!(r.status(), 200);
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert_eq!(v["type"], "message");
+        assert_eq!(v["model"], "claude-haiku");
+        assert_eq!(v["content"][0]["text"], "hello");
+        assert_eq!(v["stop_reason"], "end_turn");
+        let last = seen.borrow().requests.last().cloned().unwrap();
+        assert_eq!(last.0, "/v1/chat/completions");
+        assert_eq!(last.1, "mlx-community/qwen3");
+
+        // Streamed.
+        let streamed = ask.replacen('{', r#"{"stream":true,"#, 1);
+        let r = post(&format!("{url}/v1/messages"), &streamed).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.header("content-type"), Some("text/event-stream"));
+        let text = std::str::from_utf8(r.body()).unwrap();
+        let events: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("event: "))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ],
+            "{text}"
+        );
+        assert!(text.contains(r#""text_delta","text":"t2""#), "{text}");
+
+        // What has no form in OpenAI's API is refused, by name.
+        let r = post(
+            &format!("{url}/v1/messages"),
+            r#"{"model":"claude-haiku","max_tokens":9,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[]}"#,
+        )
+        .await;
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4409"));
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web_search_20250305"));
+
+        // The engine's own error keeps its status, in Anthropic's form.
+        let r = post(
+            &format!("{url}/v1/messages"),
+            r#"{"model":"small","max_tokens":9,"messages":[{"role":"user","content":"Hi"}]}"#,
+        )
+        .await;
+        assert_eq!(r.status(), 400);
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("longer than the context"));
+    });
 }

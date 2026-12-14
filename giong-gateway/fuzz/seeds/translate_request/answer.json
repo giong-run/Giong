@@ -1,0 +1,1 @@
+{"id":"c9","choices":[{"index":0,"message":{"role":"assistant","content":"Done.","reasoning_content":"Easy.","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"b\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":5}}

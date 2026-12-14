@@ -4323,28 +4323,29 @@ The gateway passes the body to the engine as it is, so it judges it as a strict 
 
 [All error codes](README.md)
 "#),
-    (4409, r#"# GIONG-E4409: the engine does not speak the request's API
+    (4409, r#"# GIONG-E4409: the request has something the engine's API cannot express
 
 Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::Untranslatable`.
 
 ## What happened
 
-The request is in the Anthropic Messages API (`/v1/messages`), and the engine that would serve it speaks only the OpenAI API (`Engine::Mlx`, `Engine::OpenAiCompatible`). The client gets `400`. llama.cpp, Ollama, vLLM and SGLang speak both, and get either as it is.
+The request is in the Anthropic Messages API (`/v1/messages`), and the engine that would serve it speaks only OpenAI's Chat Completions API (`Engine::Mlx`, `Engine::OpenAiCompatible`). The gateway translates such a request, and its answer, but this one has something Chat Completions has no form for. The message names it: a server tool (`web_search_…`, `code_execution_…`), a document or redacted-thinking block, citations, an image inside a tool result, a field it does not know, or a call to `/v1/messages/count_tokens`. The gateway refuses rather than drop it, since the answer would then differ from what was asked. The client gets `400`. llama.cpp, Ollama, vLLM and SGLang speak both APIs and get either request as it is.
 
 ## How to fix it
 
-- Send the request in the OpenAI API (`/v1/chat/completions`) for this model.
+- Leave out what the message names, if the agent can do without it.
+- Or send the request in the OpenAI API (`/v1/chat/completions`) for this model.
 - Or serve the model with an engine that speaks both APIs, or say which engine the backend is (`Backend::engine`) if it does.
 
 [All error codes](README.md)
 "#),
-    (4410, r#"# GIONG-E4410: the engine could not be reached
+    (4410, r#"# GIONG-E4410: the engine could not be reached or gave an unusable answer
 
 Raised by giong-gateway, while a request is sent to an engine. In code: `giong_gateway::ErrorKind::EngineFailed`.
 
 ## What happened
 
-The engine at the backend's URL refused the connection, closed it before its answer began, sent something that is not HTTP, or sent a whole answer larger than 64 MiB. The client gets `502` (Anthropic: `api_error`). An engine that answers with an error status of its own (a `400` for a bad parameter, say) is not this: its answer reaches the client as it is.
+The engine at the backend's URL refused the connection, closed it before its answer began, sent something that is not HTTP, or sent a whole answer larger than 64 MiB. For a translated request (an Anthropic client in front of an engine that speaks only OpenAI's API, see [E4409](E4409.md)), also when the engine's answer cannot be read: not JSON, no choices, or a tool call whose arguments are not a JSON object. The client gets `502` (Anthropic: `api_error`). An engine that answers with an error status of its own (a `400` for a bad parameter, say) is not this: its answer reaches the client as it is, or for a translated request in Anthropic's error form with the same status.
 
 ## How to fix it
 

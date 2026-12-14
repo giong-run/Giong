@@ -32,10 +32,11 @@ pub enum ErrorKind {
     /// model, or its `stream` is not `true` or `false`.
     BadRequest,
     /// `GIONG-E4409`: the request is in an API the engine does not speak,
-    /// and the gateway cannot translate it.
+    /// and has something the engine's API cannot express.
     Untranslatable,
-    /// `GIONG-E4410`: the engine could not be reached, or broke the
-    /// connection before its answer began.
+    /// `GIONG-E4410`: the engine could not be reached, broke the connection
+    /// before its answer began, or gave an answer the gateway cannot
+    /// translate.
     EngineFailed,
     /// `GIONG-E4411`: the engine sent no answer within the gateway's
     /// timeout.
@@ -84,8 +85,10 @@ impl ErrorKind {
             ErrorKind::QueueTimeout => "the request waited too long for an engine",
             ErrorKind::Unauthorized => "a public address needs API keys",
             ErrorKind::BadRequest => "the request is not one the gateway can route",
-            ErrorKind::Untranslatable => "the engine does not speak the request's API",
-            ErrorKind::EngineFailed => "the engine could not be reached",
+            ErrorKind::Untranslatable => {
+                "the request has something the engine's API cannot express"
+            }
+            ErrorKind::EngineFailed => "the engine could not be reached or gave an unusable answer",
             ErrorKind::EngineTimeout => "the engine did not answer in time",
             ErrorKind::StreamBroken => "the engine's streamed answer broke off",
         }
@@ -113,8 +116,9 @@ impl ErrorKind {
                 "send a JSON object with a \"model\" string, as the OpenAI and Anthropic APIs do"
             }
             ErrorKind::Untranslatable => {
-                "send the request in the API the engine speaks (OpenAI for MLX and plain \
-                 OpenAI-compatible servers), or route the model to an engine that speaks both"
+                "leave out what the message names, send the request in the API the engine \
+                 speaks (OpenAI for MLX and plain OpenAI-compatible servers), or serve the \
+                 model with an engine that speaks both"
             }
             ErrorKind::EngineFailed => {
                 "check that the engine runs and listens on the backend's URL (its log says why \

@@ -13,6 +13,7 @@ use giong_http::{Body, BodySender, Request, Response};
 use crate::error::{Error, ErrorKind};
 use crate::pool::Slot;
 use crate::scan;
+use crate::translate;
 use crate::{Gateway, Inner};
 
 /// How long an engine may take to begin its answer, and to send each later
@@ -172,22 +173,32 @@ async fn forward(
     })?;
     let slot = model.pool.take(inner.max_waiting, inner.max_wait).await?;
     let backend = &model.backends[slot.backend()];
-    if api == Api::Anthropic && !backend.engine.speaks_anthropic() {
-        return Err(Error::new(
-            ErrorKind::Untranslatable,
-            format!(
-                "model \"{}\" is served by {} at {}, which has no Anthropic Messages API",
-                model.name,
-                backend.engine.name(),
-                backend.url
-            ),
-        ));
-    }
-    let body = match (&backend.engine_model, scanned.model_span) {
-        (Some(engine_model), Some(span)) if engine_model != name => {
-            scan::replace_model(body, span, engine_model)
+    // An Anthropic request for an engine that speaks only OpenAI's API is
+    // translated, and so is its answer.
+    let translate = api == Api::Anthropic && !backend.engine.speaks_anthropic();
+    let (body, upstream) = if translate {
+        if upstream == "/v1/messages/count_tokens" {
+            return Err(Error::new(
+                ErrorKind::Untranslatable,
+                format!(
+                    "model \"{}\" is served by {} at {}, which cannot count tokens without \
+                     answering (OpenAI's API has no count_tokens)",
+                    model.name,
+                    backend.engine.name(),
+                    backend.url
+                ),
+            ));
         }
-        _ => body.to_vec(),
+        let body = translate::request(body, backend.engine_model.as_deref())?;
+        (body, "/v1/chat/completions")
+    } else {
+        let body = match (&backend.engine_model, scanned.model_span) {
+            (Some(engine_model), Some(span)) if engine_model != name => {
+                scan::replace_model(body, span, engine_model)
+            }
+            _ => body.to_vec(),
+        };
+        (body, upstream)
     };
     let mut url = String::with_capacity(backend.url.len() + upstream.len());
     url.push_str(&backend.url);
@@ -197,9 +208,13 @@ async fn forward(
         url.push_str(q);
     }
     let mut out = client().post(&url);
-    for &name in PASS_REQUEST {
-        if let Some(v) = req.header_str(name) {
-            out = out.header(name, v);
+    if translate {
+        out = out.header("content-type", "application/json");
+    } else {
+        for &name in PASS_REQUEST {
+            if let Some(v) = req.header_str(name) {
+                out = out.header(name, v);
+            }
         }
     }
     if let Some(key) = &backend.api_key {
@@ -212,6 +227,9 @@ async fn forward(
         .send_streaming()
         .await
         .map_err(|e| engine_error(&backend.url, &e))?;
+    if translate {
+        return translated(answer, backend.url.as_str(), name, scanned.stream, slot).await;
+    }
     let mut resp = Response::new(answer.status());
     for &name in PASS_RESPONSE {
         if let Some(v) = answer.header(name) {
@@ -223,12 +241,47 @@ async fn forward(
         .is_some_and(|t| t.starts_with("text/event-stream"));
     if scanned.stream || event_stream || answer.header("content-length").is_none() {
         let (tx, body) = Body::channel();
-        giong::spawn(pump(answer, tx, slot));
+        giong::spawn(pump(answer, tx, slot, None));
         return Ok(resp.body(body));
     }
     let whole = read_whole(answer, &backend.url).await?;
     drop(slot);
     Ok(resp.body(whole))
+}
+
+/// The answer to a translated request, in Anthropic's form: an engine's
+/// error with its status, a whole message, or a stream of events.
+async fn translated(
+    answer: StreamingResponse,
+    url: &str,
+    model: &str,
+    stream: bool,
+    slot: Slot,
+) -> Result<Response, Error> {
+    let status = answer.status();
+    if !(200..300).contains(&status) {
+        let whole = read_whole(answer, url).await?;
+        drop(slot);
+        return Ok(Response::new(status)
+            .header("content-type", "application/json")
+            .body(translate::error(status, &whole)));
+    }
+    let event_stream = answer
+        .header("content-type")
+        .is_some_and(|t| t.starts_with("text/event-stream"));
+    if stream || event_stream {
+        let (tx, body) = Body::channel();
+        giong::spawn(pump(answer, tx, slot, Some(translate::Stream::new(model))));
+        return Ok(Response::new(200)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .body(body));
+    }
+    let whole = read_whole(answer, url).await?;
+    drop(slot);
+    Ok(Response::new(200)
+        .header("content-type", "application/json")
+        .body(translate::response(&whole, model)?))
 }
 
 /// Reads an answer with a length, up to [`MAX_WHOLE_ANSWER`].
@@ -246,12 +299,18 @@ async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>,
     Ok(whole)
 }
 
-/// Copies a streamed answer to the client, piece by piece, holding the
-/// engine's slot until it ends. When the client goes away the answer is
-/// dropped, which closes the connection to the engine: the engine stops
-/// generating and its slot comes free.
-async fn pump(mut answer: StreamingResponse, tx: BodySender, slot: Slot) {
-    loop {
+/// Copies a streamed answer to the client, piece by piece, translated by
+/// `tr` if there is one, holding the engine's slot until it ends. When the
+/// client goes away the answer is dropped, which closes the connection to
+/// the engine: the engine stops generating and its slot comes free.
+async fn pump(
+    mut answer: StreamingResponse,
+    tx: BodySender,
+    slot: Slot,
+    mut tr: Option<translate::Stream>,
+) {
+    let mut out = Vec::new();
+    let broken = loop {
         // The next piece, or the client gone while waiting for it.
         let piece = {
             let mut next = pin!(answer.chunk());
@@ -267,26 +326,48 @@ async fn pump(mut answer: StreamingResponse, tx: BodySender, slot: Slot) {
             })
             .await
         };
-        match piece {
-            Some(Ok(Some(piece))) => {
-                if tx.send(piece).await.is_err() {
-                    break;
+        let piece = match piece {
+            Some(Ok(Some(piece))) => piece,
+            Some(Ok(None)) => {
+                // The engine's answer ended: a translated one must have ended
+                // properly too (GIONG-E4415 otherwise).
+                let Some(tr) = tr.as_mut() else {
+                    break false;
+                };
+                if tr.finish(&mut out).is_err() {
+                    break true;
+                }
+                if !out.is_empty() {
+                    let _ = tx.send(std::mem::take(&mut out)).await;
+                }
+                break false;
+            }
+            // The engine broke off mid-answer (GIONG-E4415).
+            Some(Err(_)) => break true,
+            None => break false,
+        };
+        let sent = match tr.as_mut() {
+            None => tx.send(piece).await,
+            Some(tr) => {
+                if tr.feed(&piece, &mut out).is_err() {
+                    break true;
+                }
+                if out.is_empty() {
+                    Ok(())
+                } else {
+                    tx.send(std::mem::take(&mut out)).await
                 }
             }
-            Some(Ok(None)) => break,
-            Some(Err(e)) => {
-                // Engine broke off mid-answer: the client sees an incomplete body.
-                // Counted in the status: the client cannot be told, since
-                // its answer has begun (GIONG-E4415).
-                let _ = e;
-                slot.note_broken();
-                tx.abort();
-                drop(answer);
-                drop(slot);
-                return;
-            }
-            None => break,
+        };
+        if sent.is_err() {
+            break false;
         }
+    };
+    if broken {
+        // The client cannot be told, since its answer has begun: its body
+        // ends incomplete, and the status counts it.
+        slot.note_broken();
+        tx.abort();
     }
     drop(answer);
     drop(slot);

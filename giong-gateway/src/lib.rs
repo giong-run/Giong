@@ -70,6 +70,7 @@ mod front;
 pub mod fuzzing;
 mod pool;
 mod scan;
+mod translate;
 
 use std::net::SocketAddr;
 use std::path::Path;

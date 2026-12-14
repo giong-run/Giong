@@ -64,6 +64,18 @@ refused, so a misspelt one is not silently ignored.
   slots (`Backend::slots`: llama.cpp's `--parallel`, `OLLAMA_NUM_PARALLEL`). The rest wait,
   in order, and each goes to the first engine that frees a slot, on any machine. A full
   queue (`GIONG-E4403`) or a long wait (`GIONG-E4404`) is refused with `Retry-After`.
+- **Translation for engines that speak only OpenAI's API.** MLX (`mlx_lm.server`) and
+  plain OpenAI-compatible servers (`Engine::Mlx`, `Engine::OpenAiCompatible`) have no
+  Messages API. An Anthropic request for them is translated to Chat Completions, and the
+  answer back, whole or streamed: the system prompt, text, images, tools and tool choice,
+  tool calls and their results, thinking (as `reasoning_content` and the chat template's
+  `enable_thinking`), stop sequences, the stop reason and the usage. What Chat Completions
+  has no form for is refused with `GIONG-E4409`, naming it (a server tool such as web
+  search, a document block, citations, an image in a tool result, `count_tokens`); only
+  `cache_control`, a hint that changes nothing in the answer, is left out. A tool result
+  marked `is_error` reaches the model as text starting `Error: `, and a thinking budget
+  has no form, so it is not passed. An engine's own error keeps its status, in
+  Anthropic's form. Engines that speak both APIs get the request as it is.
 - **Cancellation.** A client that goes away closes the connection to the engine, which
   stops generating and frees its slot.
 - **Errors in the client's API.** OpenAI's `error` object or Anthropic's, with the
@@ -94,17 +106,34 @@ keep up with 1,000 streams that all start in the same moment: the first token co
 9.4 ms later at the median and 54 ms later at p99 there, with that worker about 85%
 busy (about 17 µs of CPU per token forwarded). More workers share the load.
 
+Translation (an Anthropic request for an engine that speaks only OpenAI's API) costs
+more than passthrough, since the body is read whole and written again. Same setup,
+medians of 5 rounds ([`2026-12-14-translation`](../bench/results/gateway/2026-12-14-translation/)):
+
+| | passed through | translated |
+|---|---|---|
+| 1,000 req/s, small request: p50 / p99 | 264 / 604 µs | 264 / 739 µs |
+| as fast as it goes, 34 KB agent request (tools, tool calls and results) | 17.6k req/s (54 µs CPU each) | 6.0k req/s (166 µs CPU each) |
+| 100 streams of 50 tokens: first token p50 / p99 | 791 / 2,060 µs | 696 / 2,051 µs |
+| 100 streams: CPU per stream | 830 µs | 1,130 µs (about 6 µs more per token) |
+
+Translating the agent request alone takes about 100 µs, more than half of it giong-json
+reading the 34 KB body; the rest is writing the new one. Beside a model reading a 34 KB
+prompt (seconds on a local GPU), 0.1 ms does not show.
+
 ## Not yet
 
-Translation between the two APIs (an Anthropic request for an engine that only speaks
-OpenAI's is refused with `GIONG-E4409`), API keys, rate limits, health checks, routing that
-keeps a conversation on the engine holding its cache, metrics, starting engines, and the
-`giong gateway` and `giong serve` commands.
+API keys, rate limits, health checks, routing that keeps a conversation on the engine
+holding its cache, metrics, starting engines, and the `giong gateway` and `giong serve`
+commands. An OpenAI request is never translated: every engine the gateway knows speaks
+OpenAI's API.
 
 ## Fuzzing
 
-`fuzz/` holds two targets: `scan` (the request scanner, held against giong-json on every
-input) and `config` (the configuration file).
+`fuzz/` holds four targets: `scan` (the request scanner, held against giong-json on every
+input), `config` (the configuration file), `translate_request` (Messages requests and
+Chat Completions answers) and `translate_stream` (a Chat Completions stream, which must
+give the same events whole and cut into pieces).
 
 ```bash
 cd giong-gateway && cargo +nightly fuzz run scan fuzz/seeds/scan -- -max_total_time=60
