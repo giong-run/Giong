@@ -778,7 +778,10 @@ impl Server {
     /// or TLS 1.3, to the process that bound `path` since: the socket and,
     /// for TLS, the connection's record state (about 100 bytes). Requests
     /// being answered finish first, their connections left open, and
-    /// follow. The receiver must run as the same user, from the same
+    /// follow: the serving future ends once every connection that can move
+    /// has moved or closed, or [`write_timeout`](Self::write_timeout)
+    /// after the [`shutdown_linger`](Self::shutdown_linger), whichever
+    /// comes first. The receiver must run as the same user, from the same
     /// executable file or the one [`handoff_allow_exe`](Self::handoff_allow_exe)
     /// names (`GIONG-E0055` otherwise). With no newer process at `path`, the
     /// server shuts down as without it.
@@ -1860,6 +1863,9 @@ impl Server {
             .clone()
             .map(|parking| -> Rc<dyn AnyParking> { parking });
         let slots = Rc::new(slots);
+        // Where this accept loop's connections go at shutdown, if anywhere.
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        let handing_over = handoff.as_ref().and(parking.clone());
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
         if let (Some(cfg), Some(parking)) = (&handoff, parking) {
             take_over(&cfg.path, &slots, parking);
@@ -1918,6 +1924,25 @@ impl Server {
                 Ok(Ok((stream, slot, ip))) => spawn(stream, slot, ip),
                 _ => break,
             }
+        }
+        // Handing connections over: not before every connection has moved or
+        // closed, or the runtime drops the hand-over with its tasks (#933).
+        // The linger alone is no bound for that: the hand-over needs turns
+        // of the worker and of the new process, and the linger's timer none,
+        // so a pause of the machine longer than the linger let it end first.
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        if let Some(parking) = handing_over {
+            let wait = poll_fn(|cx| {
+                // Slots are given back as connections close or are sent.
+                slots.waiter.set(Some(cx.waker().clone()));
+                match parking.poll_handed_over(cx.waker()) {
+                    // Requests being answered: their connections follow.
+                    Poll::Ready(true) if slots.open.get() > slots.staying.get() => Poll::Pending,
+                    Poll::Ready(_) => Poll::Ready(()),
+                    Poll::Pending => Poll::Pending,
+                }
+            });
+            let _ = timeout(self.cfg.write_timeout, wait).await;
         }
     }
 
@@ -2025,6 +2050,10 @@ struct Slots {
     /// Where idle connections park (`Server::park_idle_after`), for an
     /// accept loop whose connections may.
     parking: Option<Rc<dyn AnyParking>>,
+    /// Open connections that never move to a new process (see
+    /// [`Slot::stays`]).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    staying: Cell<usize>,
 }
 
 /// The counts behind `Server::max_connections_per_ip`, in [`Slots`].
@@ -2082,6 +2111,8 @@ impl Slots {
             free_from: Cell::new(0),
             next_idle: Cell::new(0),
             evicting: Cell::new(0),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            staying: Cell::new(0),
             per_ip: (max_per_ip > 0).then(|| PerIp {
                 max: max_per_ip,
                 open: RefCell::new(HashMap::new()),
@@ -2118,6 +2149,8 @@ impl Slots {
                     slots: self.clone(),
                     place: NO_PLACE,
                     ready: Cell::new(false),
+                    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+                    stays: Cell::new(false),
                 })
             } else {
                 self.waiter.set(Some(cx.waker().clone()));
@@ -2196,6 +2229,9 @@ pub(crate) struct Slot {
     /// [`set_idle`](Self::set_idle)), or is HTTP/2. In the padding after
     /// `place`.
     ready: Cell<bool>,
+    /// See [`stays`](Self::stays). In the padding after `place`.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    stays: Cell<bool>,
 }
 
 impl Slot {
@@ -2302,6 +2338,21 @@ impl Drop for Slots {
 }
 
 impl Slot {
+    /// The connection never moves to a new process (HTTP/2, WebSocket):
+    /// at shutdown, an accept loop that hands its connections over
+    /// (`Server::handoff_path`) does not wait for it, and it ends as at any
+    /// shutdown.
+    pub(crate) fn stays(&self) {
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        if !self.stays.replace(true) {
+            let slots = &*self.slots;
+            slots.staying.set(slots.staying.get() + 1);
+            if let Some(waker) = slots.waiter.take() {
+                waker.wake();
+            }
+        }
+    }
+
     /// Where the connection parks when it has been idle for a while, if it
     /// may.
     pub(crate) fn parking(&self) -> Option<&Rc<dyn AnyParking>> {
@@ -2376,6 +2427,10 @@ impl Drop for Slot {
             }
         }
         slots.open.set(slots.open.get() - 1);
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        if self.stays.get() {
+            slots.staying.set(slots.staying.get() - 1);
+        }
         if let Some(waker) = slots.waiter.take() {
             waker.wake();
         }
@@ -2706,6 +2761,7 @@ fn serve_h2<T: Transport, H: Handler>(
     slot: Slot,
     input: impl FnOnce() -> Vec<u8>,
 ) -> impl Future<Output = ()> {
+    slot.stays();
     async move {
         crate::h2::serve(&stream, &cfg, &peer, &*handler, input(), Some(&slot)).await;
         // Closed before the slot gives the connection's place back.
@@ -3365,6 +3421,9 @@ impl<T: Transport> Conn<T> {
             ..
         } = self;
         let detached = slot.is_some();
+        if let Some(slot) = &slot {
+            slot.stays();
+        }
         // A connection other workers could take requests from goes on as
         // the TCP stream it is.
         #[cfg(all(feature = "rescue", target_os = "linux"))]

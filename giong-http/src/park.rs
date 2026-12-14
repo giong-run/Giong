@@ -258,6 +258,14 @@ pub(crate) struct Parking<S> {
     /// The sweeper is handing connections over: every park wakes it.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     handing: Cell<bool>,
+    /// The hand-over has sent every connection that parked, has none in
+    /// flight, and waits for more to park.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    handed_all: Cell<bool>,
+    /// The accept loop, which at shutdown waits for its hand-over (see
+    /// [`Parking::poll_handed_over`]).
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    shutdown_waiter: Cell<Option<Waker>>,
 }
 
 struct Inner<S> {
@@ -361,6 +369,10 @@ impl<S: Parkable> Parking<S> {
             handoff_failed: Cell::new(false),
             #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
             handing: Cell::new(false),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            handed_all: Cell::new(false),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            shutdown_waiter: Cell::new(None),
         });
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
@@ -624,6 +636,38 @@ impl<S: Parkable> Parking<S> {
         false
     }
 
+    /// For the accept loop at shutdown, which must not end before its
+    /// hand-over does: the runtime then drops every task, the sweeper's
+    /// included (with its default `shutdown_grace` of zero), and with them
+    /// the connections not sent yet. `Ready(true)` once the hand-over has
+    /// sent every connection that parked and has none in flight; it may
+    /// still send those that park later. `Ready(false)` once there is no
+    /// hand-over: none was asked for, it failed, or no newer process took
+    /// the connections. `Pending` meanwhile, with `waker` woken at each
+    /// change.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub(crate) fn poll_handed_over(&self, waker: &Waker) -> Poll<bool> {
+        if !AnyParking::hands_over(self) {
+            return Poll::Ready(false);
+        }
+        if self.handed_all.get() && self.inner.borrow().parked == 0 {
+            return Poll::Ready(true);
+        }
+        let replace = match self.shutdown_waiter.take() {
+            Some(w) if w.will_wake(waker) => w,
+            _ => waker.clone(),
+        };
+        self.shutdown_waiter.set(Some(replace));
+        Poll::Pending
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn wake_shutdown_waiter(&self) {
+        if let Some(waker) = self.shutdown_waiter.take() {
+            waker.wake();
+        }
+    }
+
     /// Takes every parked connection out, woken or not (the hand-over).
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     fn take_all(&self) -> Vec<(S, Slot)> {
@@ -884,7 +928,8 @@ async fn hand_over<S: Parkable>(rc: &Rc<Parking<S>>) -> Result<(), ()> {
     parking.handing.set(true);
     let res = hand_over_to(rc, &cfg).await;
     parking.handing.set(false);
-    match res {
+    parking.handed_all.set(false);
+    let res = match res {
         Ok(true) => Ok(()),
         // No newer process: a plain shutdown.
         Ok(false) => {
@@ -901,7 +946,10 @@ async fn hand_over<S: Parkable>(rc: &Rc<Parking<S>>) -> Result<(), ()> {
             );
             Err(())
         }
-    }
+    };
+    // The accept loop need not wait for it any longer.
+    parking.wake_shutdown_waiter();
+    res
 }
 
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -921,6 +969,8 @@ async fn hand_over_to<S: Parkable>(
             if Rc::strong_count(rc) == 1 {
                 return Ok(true);
             }
+            parking.handed_all.set(true);
+            parking.wake_shutdown_waiter();
             poll_fn(|cx| {
                 if parking.inner.borrow().parked > 0 || Rc::strong_count(rc) == 1 {
                     return Poll::Ready(());
@@ -933,6 +983,7 @@ async fn hand_over_to<S: Parkable>(
                 Poll::Pending
             })
             .await;
+            parking.handed_all.set(false);
             continue;
         }
         let start = Instant::now();

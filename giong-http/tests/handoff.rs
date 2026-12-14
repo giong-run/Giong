@@ -20,6 +20,8 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 const PARK: Duration = Duration::from_millis(50);
+/// How long `/slow` takes: longer than the default `shutdown_linger`.
+const SLOW: Duration = Duration::from_millis(300);
 
 fn server(path: &Path) -> Server {
     Server::new()
@@ -39,7 +41,9 @@ async fn answer(req: Request) -> Response {
             }
         });
     }
-    let _ = req;
+    if req.path() == "/slow" {
+        giong::time::sleep(SLOW).await;
+    }
     Response::new(200).body(format!("pid {}", std::process::id()))
 }
 
@@ -159,13 +163,29 @@ fn stop(mut child: Child) {
 
 /// The old generation: this process, until `handle.shutdown()`.
 fn start_old(s: &Setup, tls: bool) -> (giong::Handle, std::thread::JoinHandle<()>) {
-    start_old_allowing(s, tls, None)
+    start_old_with(s, tls, |server| server, None)
 }
 
 fn start_old_allowing(
     s: &Setup,
     tls: bool,
-    allow_exe: Option<PathBuf>,
+    allow_exe: PathBuf,
+) -> (giong::Handle, std::thread::JoinHandle<()>) {
+    start_old_with(
+        s,
+        tls,
+        move |server| server.handoff_allow_exe(allow_exe.clone()),
+        None,
+    )
+}
+
+/// With `pause`, the old generation's worker stops for that long as soon as
+/// the shutdown reaches it, as when the machine is too busy to run it.
+fn start_old_with(
+    s: &Setup,
+    tls: bool,
+    tweak: impl Fn(Server) -> Server + Send + Sync + Clone + 'static,
+    pause: Option<Duration>,
 ) -> (giong::Handle, std::thread::JoinHandle<()>) {
     let rt = giong::Builder::new().workers(1).build().unwrap();
     let handle = rt.handle();
@@ -174,12 +194,15 @@ fn start_old_allowing(
     let thread = std::thread::spawn(move || {
         let listener = Arc::new(listener);
         rt.run(move |_| {
-            let (listener, dir, allow_exe) = (listener.clone(), dir.clone(), allow_exe.clone());
+            let (listener, dir, tweak) = (listener.clone(), dir.clone(), tweak.clone());
             async move {
                 let listener = giong::net::TcpListener::from_std(listener.try_clone().unwrap());
-                let mut server = server(&dir.join("handoff.sock"));
-                if let Some(exe) = allow_exe {
-                    server = server.handoff_allow_exe(exe);
+                let server = tweak(server(&dir.join("handoff.sock")));
+                if let Some(pause) = pause {
+                    drop(giong::spawn(async move {
+                        giong::until_shutdown(std::future::pending::<()>()).await;
+                        std::thread::sleep(pause);
+                    }));
                 }
                 if tls {
                     server.serve_tls(listener, acceptor(&dir), answer).await;
@@ -297,6 +320,65 @@ fn a_request_that_arrives_during_the_hand_over_is_answered_by_one_process() {
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
+/// The old generation stops for longer than its `shutdown_linger` while it
+/// hands its connections over: none is lost. It used to end once the
+/// linger was over, whatever the hand-over had left to do, and with the
+/// runtime's default `shutdown_grace` of zero, its tasks, the hand-over's
+/// included, ended with it (#933).
+#[test]
+fn idle_connections_go_on_in_the_next_process_after_a_pause_at_shutdown() {
+    let s = setup("pause");
+    let addr = s.listener.local_addr().unwrap();
+    let (handle, old) = start_old_with(&s, false, |server| server, Some(PARK * 6));
+    let mut clients: Vec<_> = (0..20)
+        .map(|_| {
+            let c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            c
+        })
+        .collect();
+    for c in &mut clients {
+        c.write_all(GET).unwrap();
+        assert_eq!(pid_of(&read_response(c).unwrap()), std::process::id());
+    }
+    let child = start_child(&s, false);
+    std::thread::sleep(PARK * 4);
+    handle.shutdown();
+    old.join().unwrap();
+    for c in &mut clients {
+        c.write_all(GET).unwrap();
+        assert_eq!(pid_of(&read_response(c).unwrap()), child.id());
+    }
+    stop(child);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+/// A request being answered when the shutdown comes, for longer than the
+/// `shutdown_linger`, is answered by the old process, and its connection
+/// then goes on in the new one.
+#[test]
+fn a_request_answered_for_longer_than_the_linger_finishes_and_its_connection_moves() {
+    let s = setup("slow");
+    let addr = s.listener.local_addr().unwrap();
+    let (handle, old) = start_old(&s, false);
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.write_all(GET).unwrap();
+    assert_eq!(pid_of(&read_response(&mut c).unwrap()), std::process::id());
+    let child = start_child(&s, false);
+    c.write_all(b"GET /slow HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    // The request has reached its handler.
+    std::thread::sleep(PARK);
+    handle.shutdown();
+    assert_eq!(pid_of(&read_response(&mut c).unwrap()), std::process::id());
+    old.join().unwrap();
+    c.write_all(GET).unwrap();
+    assert_eq!(pid_of(&read_response(&mut c).unwrap()), child.id());
+    stop(child);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
 #[test]
 fn without_a_new_process_connections_close_as_at_any_shutdown() {
     let s = setup("alone");
@@ -321,7 +403,7 @@ fn a_new_process_of_another_executable_gets_nothing() {
     let addr = s.listener.local_addr().unwrap();
     // Only /bin/sh may take the connections over: the new process (this
     // test binary) is refused, and the old one shuts down as without it.
-    let (handle, old) = start_old_allowing(&s, false, Some(PathBuf::from("/bin/sh")));
+    let (handle, old) = start_old_allowing(&s, false, PathBuf::from("/bin/sh"));
     let mut c = TcpStream::connect(addr).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     c.write_all(GET).unwrap();
