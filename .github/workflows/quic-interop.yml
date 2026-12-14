@@ -83,11 +83,14 @@ jobs:
       # none of the 1-RTT packets of ngtcp2's server (which starts its
       # packet numbers at a random value), so every rebind and migration
       # check against it failed on the trace, whatever the client did.
+      # -n: add-apt-repository would refresh every repository of the image
+      # itself, and fail when one that tshark does not come from fails;
+      # scripts/ci-apt.sh refreshes Ubuntu's and the one added here (#916).
       - name: "net: install tshark"
         uses: ./.github/actions/apt-install
         with:
           packages: tshark
-          setup: sudo add-apt-repository -y ppa:wireshark-dev/stable
+          setup: sudo add-apt-repository -y -n ppa:wireshark-dev/stable
       - name: "net: install the runner's Python packages"
         run: |
           python3 -m venv "$RUNNER_TEMP/qir"
