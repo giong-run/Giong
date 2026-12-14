@@ -4,23 +4,30 @@
 # (giong-http/examples/qns.rs), an image per engine, then the runner on the
 # pairs that include giong.
 #
-#   giong-quic/interop/run.sh <runner checkout> <peers> <tests> <out dir>
+#   giong-quic/interop/run.sh <runner> <peers> <tests> <out dir>
 #
+#   <runner> the runner's files: scripts/interop/quic-interop-runner, the
+#            copy this repository keeps (scripts/interop/quic-interop-runner.md).
+#            They are copied to a scratch directory first, so the runner's
+#            certificates and the giong entries added below stay out of it.
 #   <peers>  the runner's names, comma-separated (quinn,quiche,ngtcp2,msquic)
 #   <tests>  the runner's test names, comma-separated, or "" for all
 #   ENGINES  the giong engines to test, space-separated (default: native quinn)
 #
-# Needs Docker with IPv6 networks, Python 3 and tshark (the runner's checks
+# Needs Docker with IPv6 networks, Python 3 with the runner's packages
+# (scripts/interop/runner-requirements.txt) and tshark (the runner's checks
 # read the packet traces). The cloud containers giong is developed in have
 # Docker but no IPv6, so this runs in the `QUIC interop` workflow.
 set -euo pipefail
 
-runner=$(realpath "$1")
 peers=$2
 tests=$3
 mkdir -p "$4"
 out=$(realpath "$4")
 engines=${ENGINES:-native quinn}
+runner=$(mktemp -d)
+trap 'rm -rf "$runner" 2>/dev/null || true' EXIT
+cp -R "$1/." "$runner"
 
 cd "$(dirname "$0")/../.."
 cargo build --release -p giong-http --example qns \

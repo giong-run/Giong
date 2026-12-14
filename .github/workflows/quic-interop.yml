@@ -2,16 +2,21 @@ name: QUIC interop
 
 # The QUIC interop runner (github.com/quic-interop/quic-interop-runner)
 # between giong (its own QUIC engine and the quinn-proto one) and other
-# implementations, both ways: giong-quic/interop/run.sh. Started by hand, or
-# by a pull request that changes the endpoint: it takes tens of minutes and
-# its peers' images change without us, so it is no required check. The
-# matrix and logs come back as an artifact.
+# implementations, both ways: giong-quic/interop/run.sh. The runner is the
+# copy this repository keeps in scripts/interop/quic-interop-runner, at the
+# upstream commit scripts/interop/quic-interop-runner.md names: its checks
+# decide what passes, and the upstream repository stopped answering (#931).
+# Started by hand, or by a pull request that changes the endpoint or the
+# runner: it takes tens of minutes and its peers' images change without us,
+# so it is no required check. The matrix and logs come back as an artifact.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "giong-quic/interop/**"
+      - "scripts/interop/quic-interop-runner/**"
+      - "scripts/interop/runner-requirements.txt"
       - "giong-http/examples/qns.rs"
       - ".github/workflows/quic-interop.yml"
   workflow_dispatch:
@@ -36,8 +41,6 @@ concurrency:
 env:
   RUST_STABLE: "1.100.0"
   CARGO_TERM_COLOR: always
-  # quic-interop-runner, pinned: its checks decide what passes.
-  RUNNER_COMMIT: 6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a
 
 jobs:
   interop:
@@ -50,11 +53,6 @@ jobs:
         engine: [native, quinn]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: quic-interop/quic-interop-runner
-          ref: ${{ env.RUNNER_COMMIT }}
-          path: quic-interop-runner
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_STABLE }}
@@ -94,13 +92,14 @@ jobs:
       - name: "net: install the runner's Python packages"
         run: |
           python3 -m venv "$RUNNER_TEMP/qir"
-          "$RUNNER_TEMP/qir/bin/pip" install -r quic-interop-runner/requirements.txt
+          scripts/ci-net.sh retry -n 4 -t 300 -- "$RUNNER_TEMP/qir/bin/pip" install -q \
+            --require-hashes --only-binary=:all: -r scripts/interop/runner-requirements.txt
       - name: Run
         env:
           ENGINES: ${{ matrix.engine }}
         run: |
           export PATH="$RUNNER_TEMP/qir/bin:$PATH"
-          giong-quic/interop/run.sh quic-interop-runner \
+          giong-quic/interop/run.sh scripts/interop/quic-interop-runner \
               "${{ inputs.peers || 'quinn,quiche,ngtcp2,msquic' }}" \
               "${{ inputs.tests || 'onlyTests' }}" "interop-${{ matrix.engine }}" || true
           test -f "interop-${{ matrix.engine }}/result.json"
