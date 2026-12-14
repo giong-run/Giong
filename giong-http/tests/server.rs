@@ -13,8 +13,11 @@ use giong::net::TcpListener;
 use giong::time::sleep;
 use giong_http::{Handler, Request, Response, Server};
 
+#[path = "support/pauses.rs"]
+mod pauses;
 #[path = "support/quiet_panics.rs"]
 mod quiet_panics;
+use pauses::Pauses;
 use quiet_panics::quiet_expected_panics;
 
 // ------------------------------------------------------------------ harness
@@ -1454,13 +1457,32 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
 }
 
 /// A worker that keeps up refuses nothing, bursts included.
+///
+/// Whether it keeps up is also the machine's doing: a runner that stops
+/// the process for longer than the 100 ms a wait must last before the
+/// server admits less (138 ms on a macOS runner, #926) makes ready work
+/// wait exactly as a worker that has fallen behind does, and the server is
+/// right to refuse then. So a witness thread measures how late the machine
+/// runs a thread that only sleeps, and a refusal counts against the server
+/// unless the machine kept that thread late for that long just before it.
 #[test]
 fn a_worker_that_keeps_up_refuses_nothing() {
-    let server = TestServer::start(
-        Server::new().max_queue_delay(Duration::from_millis(5)),
-        echo,
-    );
+    /// `max_queue_delay`, and what the witness counts as a late sleep.
+    const TARGET: Duration = Duration::from_millis(5);
+    /// For how long the witness must have been late, one sleep after the
+    /// other, to excuse a refusal: half of the 100 ms that a wait above the
+    /// target must last before the server admits less (`STANDING` in
+    /// src/overload.rs), since the witness and the worker are not kept
+    /// from running at exactly the same moments.
+    const LATE: Duration = Duration::from_millis(50);
+    /// How far back it may lie: the server admits everything again within
+    /// half a second after the wait is back below the target.
+    const BACK: Duration = Duration::from_secs(1);
+
+    let pauses = Pauses::watch(TARGET);
+    let server = TestServer::start(Server::new().max_queue_delay(TARGET), echo);
     let mut clients: Vec<Client> = (0..4).map(|_| server.client()).collect();
+    let mut excused = 0;
     for round in 0..300 {
         for c in &mut clients {
             // A pipelined burst of 8.
@@ -1469,9 +1491,31 @@ fn a_worker_that_keeps_up_refuses_nothing() {
             }
             for _ in 0..8 {
                 let r = c.reply();
+                if r.status == 503 {
+                    let refused = Instant::now();
+                    // The witness wakes from the same pause as the worker:
+                    // time for it to write that down.
+                    std::thread::sleep(Duration::from_millis(20));
+                    let late = pauses.longest_since(refused.checked_sub(BACK).unwrap_or(refused));
+                    assert!(
+                        late >= LATE,
+                        "refused although the machine kept up (in the second before, a thread \
+                         that only sleeps was late for {late:?} at most): {}",
+                        r.text()
+                    );
+                    assert!(r.text().starts_with("GIONG-E1135"), "{}", r.text());
+                    excused += 1;
+                    continue;
+                }
                 assert_eq!(r.status, 200, "{}", r.text());
             }
         }
+    }
+    if excused > 0 {
+        eprintln!(
+            "{excused} of {} requests were refused while the machine kept this process from running",
+            300 * 4 * 8
+        );
     }
 }
 
