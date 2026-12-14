@@ -79,7 +79,9 @@ ROUNDS="${ROUNDS:-5}"
 repeat_tests() {
     local label="$1"
     for round in $(seq 1 "$ROUNDS"); do
-        echo "== $label: round $round/$ROUNDS"
+        # With the time: in a log cut short, it tells a round that hangs from
+        # rounds that are slow.
+        echo "== $label: round $round/$ROUNDS ($(date -u +%H:%M:%S) UTC)"
         cargo test --release --quiet --workspace --all-features
     done
 }
