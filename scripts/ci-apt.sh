@@ -19,6 +19,18 @@
 # (to add a repository, for example). It is not run on a hit: the .deb files
 # carry everything.
 #
+# On a miss only the repositories the packages can come from are refreshed:
+# Ubuntu's own and what CI_APT_SETUP added or changed. A runner image has
+# others (packages.microsoft.com on GitHub's), `apt-get update` fails when
+# any one repository fails, and one of those answered 403 to one runner for
+# over a minute on 2026-12-13 (issue #916), which failed a job that wanted
+# nothing from it. The package lists of the other repositories stay as the
+# image has them. When the packages are not all found that way, every
+# repository is refreshed, as before.
+#
+# CI_APT_ETC is apt's configuration directory (default /etc/apt), for
+# scripts/test_ci_apt.py.
+#
 # The cache key (in the action) holds the runner image's name and version, so
 # the files always match the packages the image already has.
 set -euo pipefail
@@ -77,13 +89,73 @@ if [ -f "$dir/.packages" ] && [ "$(cat "$dir/.packages")" = "$want" ]; then
     note "the cached files did not install; downloading ${packages[*]} again"
 fi
 
+# Every file apt reads repositories from, with a hash of what it holds.
+sources() {
+    local f
+    shopt -s nullglob
+    for f in "$etc/sources.list" "$etc"/sources.list.d/*.list "$etc"/sources.list.d/*.sources; do
+        if [ -f "$f" ]; then sha256sum "$f"; fi
+    done
+    shopt -u nullglob
+}
+
+# `apt-get update` for Ubuntu's own repositories and those of the files that
+# are new or changed since BEFORE (the output of `sources`), leaving the
+# package lists of every other repository alone. Returns 1 without going to
+# a mirror when it cannot tell which files are Ubuntu's.
+update_own() {
+    local before="$1" parts list=/dev/null own=0 sum f
+    parts="$(mktemp -d)"
+    while read -r sum f; do
+        case "$f" in
+            "$etc/sources.list")
+                # Ubuntu's up to 22.04; on 24.04 it holds only comments.
+                if grep -q -E '^[[:space:]]*deb' "$f"; then
+                    list="$f"
+                    own=1
+                fi
+                ;;
+            "$etc/sources.list.d/ubuntu.sources")
+                cp "$f" "$parts/"
+                own=1
+                ;;
+            *)
+                if ! grep -q -x -F "$sum  $f" <<< "$before"; then
+                    echo "ci-apt: also refreshing $f, which the setup command wrote"
+                    cp "$f" "$parts/"
+                fi
+                ;;
+        esac
+    done < <(sources)
+    if [ "$own" -eq 0 ]; then
+        rm -rf "$parts"
+        return 1
+    fi
+    local status=0
+    "$here/ci-net.sh" retry -n 4 -t 300 -- sudo apt-get update -q \
+        -o Dir::Etc::SourceList="$list" -o Dir::Etc::SourceParts="$parts" \
+        -o APT::Get::List-Cleanup=0 || status=$?
+    rm -rf "$parts"
+    if [ "$status" -ne 0 ]; then exit "$status"; fi
+}
+
 # A miss: download, keep, install from what was kept.
 rm -rf "$dir"
 mkdir -p "$dir"
+etc="${CI_APT_ETC:-/etc/apt}"
+before="$(sources)"
 if [ -n "${CI_APT_SETUP:-}" ]; then
     "$here/ci-net.sh" retry -n 4 -t 600 -- bash -c "$CI_APT_SETUP"
 fi
-"$here/ci-net.sh" retry -n 4 -t 300 -- sudo apt-get update -q
+# A simulated install goes to no mirror: it says whether the lists just
+# refreshed name every package and everything the packages need.
+if ! update_own "$before"; then
+    note "cannot tell which repositories are Ubuntu's own; refreshing every repository"
+    "$here/ci-net.sh" retry -n 4 -t 300 -- sudo apt-get update -q
+elif ! apt-get install -q -s "${packages[@]}" > /dev/null 2>&1; then
+    note "Ubuntu's own repositories do not have all of ${packages[*]}; refreshing every repository"
+    "$here/ci-net.sh" retry -n 4 -t 300 -- sudo apt-get update -q
+fi
 sudo apt-get clean
 "$here/ci-net.sh" retry -n 4 -t 600 -- \
     sudo apt-get install -q --download-only "${packages[@]}"

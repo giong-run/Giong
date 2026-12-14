@@ -117,6 +117,8 @@ jobs:
       - run: python3 scripts/release.py check
       # The CI gate's decisions (scripts/ci-gate.py), on the kinds of failure it meets.
       - run: python3 scripts/test_ci_gate.py
+      # Which repositories scripts/ci-apt.sh refreshes when its cache misses.
+      - run: python3 scripts/test_ci_apt.py
       # What a pull request and a merge group run (scripts/ci-scope.py, Workflow v2).
       - run: python3 scripts/test_ci_scope.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
