@@ -3,6 +3,7 @@
 //! server on another.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,12 +72,15 @@ impl Handler for App {
                     .body(body)
             }
             "/hog" => {
-                // 64 tasks that each compute 1 ms per turn for 1.5 s: ready
-                // work waits about 64 ms for the worker.
-                let until = std::time::Instant::now() + Duration::from_millis(1500);
+                // 64 tasks that each compute 1 ms per turn until the test
+                // has seen a rejection (20 s at most): ready work waits
+                // about 64 ms for the worker.
+                let until = std::time::Instant::now() + Duration::from_secs(20);
                 for _ in 0..64 {
                     drop(giong::spawn(async move {
-                        while std::time::Instant::now() < until {
+                        while std::time::Instant::now() < until
+                            && !HOGGED_ENOUGH.load(Ordering::Relaxed)
+                        {
                             let turn = std::time::Instant::now();
                             while turn.elapsed() < Duration::from_millis(1) {
                                 std::hint::spin_loop();
@@ -290,6 +294,10 @@ fn a_client_without_credit_for_the_control_stream_is_closed() {
     });
 }
 
+/// Set by the one test that asks for `/hog`, once it has seen what it waits
+/// for: the tasks that keep the worker busy end.
+static HOGGED_ENOUGH: AtomicBool = AtomicBool::new(false);
+
 /// With `max_queue_delay`, a worker that ready work waits for longer than
 /// that rejects part of the new request streams with H3_REQUEST_REJECTED
 /// (which tells the client nothing was done), and the connection goes on.
@@ -333,9 +341,19 @@ fn an_overloaded_worker_rejects_part_of_the_new_requests() {
         let (status, _, body) = fetch(sender.clone(), "GET", "/hog", None).await;
         assert_eq!((status, &body[..]), (200, &b"hogging"[..]));
 
+        // The worker stays busy until a request has been rejected, not for
+        // a fixed time: how soon the server rejects goes by how many turns
+        // the worker has had, and on a crowded machine those come slowly
+        // (#929). After 20 seconds the check below fails the test.
         let (mut served, mut rejected) = (0, 0);
-        let until = std::time::Instant::now() + Duration::from_millis(1400);
-        while std::time::Instant::now() < until {
+        let start = std::time::Instant::now();
+        loop {
+            let busy = start.elapsed();
+            if (rejected > 0 && busy >= Duration::from_millis(1400))
+                || busy >= Duration::from_secs(20)
+            {
+                break;
+            }
             let mut sender = sender.clone();
             let request = http::Request::get("https://localhost/").body(()).unwrap();
             let mut stream = sender.send_request(request).await.unwrap();
@@ -353,6 +371,7 @@ fn an_overloaded_worker_rejects_part_of_the_new_requests() {
                 }
             }
         }
+        HOGGED_ENOUGH.store(true, Ordering::Relaxed);
         assert!(rejected > 0, "served {served}, rejected none");
 
         // Once the worker keeps up, requests are served again.

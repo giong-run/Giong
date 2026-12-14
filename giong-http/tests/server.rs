@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1395,6 +1396,10 @@ fn new_connections_are_refused_while_memory_is_low() {
     assert_eq!(c.reply().status, 200);
 }
 
+/// Set by the one test that uses [`hogging`], once it has seen what it
+/// waits for: the tasks that keep the worker busy end.
+static HOGGED_ENOUGH: AtomicBool = AtomicBool::new(false);
+
 /// Echoes, and on `/hog?ms=N` starts 64 tasks that each compute 1 ms per
 /// turn for N ms: ready work waits about 64 ms for the worker.
 async fn hogging(req: Request) -> Response {
@@ -1408,7 +1413,7 @@ async fn hogging(req: Request) -> Response {
         let until = Instant::now() + Duration::from_millis(ms);
         for _ in 0..64 {
             drop(giong::spawn(async move {
-                while std::time::Instant::now() < until {
+                while std::time::Instant::now() < until && !HOGGED_ENOUGH.load(Ordering::Relaxed) {
                     let turn = std::time::Instant::now();
                     while turn.elapsed() < Duration::from_millis(1) {
                         std::hint::spin_loop();
@@ -1458,11 +1463,21 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
         hogging,
     );
     let mut c = server.client();
-    c.send("GET /hog?ms=1500 HTTP/1.1\r\nHost: t\r\n\r\n");
+    // The worker stays busy until this test has seen a refusal, not for a
+    // fixed time: how soon the server refuses goes by how many turns the
+    // worker has had, and on a crowded machine those come slowly. With
+    // less than a seventh of a CPU, a fixed 1.4 s ended with two requests
+    // served and none refused (#929). After 20 seconds the checks below
+    // fail the test.
+    c.send("GET /hog?ms=20000 HTTP/1.1\r\nHost: t\r\n\r\n");
     assert_eq!(c.reply().text(), "hogging");
     let (mut served, mut refused, mut closed) = (0, 0, 0);
-    let until = Instant::now() + Duration::from_millis(1400);
-    while Instant::now() < until {
+    let start = Instant::now();
+    loop {
+        let busy = start.elapsed();
+        if (refused > 0 && busy >= Duration::from_millis(1400)) || busy >= Duration::from_secs(20) {
+            break;
+        }
         c.send("POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\r\nhi");
         let r = c.reply();
         match r.status {
@@ -1492,6 +1507,7 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
             }
         }
     }
+    HOGGED_ENOUGH.store(true, Ordering::Relaxed);
     assert!(refused > 0, "served {served}, refused none");
     assert!(served > 0, "refused all {refused}");
     eprintln!("served {served}, refused {refused}, connections refused {closed}");

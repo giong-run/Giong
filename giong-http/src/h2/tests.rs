@@ -168,7 +168,9 @@ impl App {
                     + Duration::from_millis(query_number(&req, "ms") as u64);
                 for _ in 0..64 {
                     drop(giong::spawn(async move {
-                        while std::time::Instant::now() < until {
+                        while std::time::Instant::now() < until
+                            && !HOGGED_ENOUGH.load(Ordering::Relaxed)
+                        {
                             let turn = std::time::Instant::now();
                             while turn.elapsed() < Duration::from_millis(1) {
                                 std::hint::spin_loop();
@@ -1198,15 +1200,27 @@ fn near_the_memory_limit_new_streams_are_refused() {
     }
 }
 
+/// Set by the one test that asks for `/hog`, once it has seen what it waits
+/// for: the tasks that keep the worker busy end.
+static HOGGED_ENOUGH: AtomicBool = AtomicBool::new(false);
+
 #[test]
 fn an_overloaded_worker_refuses_part_of_the_new_streams() {
     let server = TestServer::start(Server::new().max_queue_delay(Duration::from_millis(5)));
     let mut c = server.client();
-    let hog = c.get("/hog?ms=1500");
+    // The worker stays busy until this test has seen a refusal, not for a
+    // fixed time: how soon the server refuses goes by how many turns the
+    // worker has had, and on a crowded machine those come slowly (#929).
+    // After 20 seconds the check below fails the test.
+    let hog = c.get("/hog?ms=20000");
     assert_eq!(c.reply(hog).unwrap().text(), "hogging");
     let (mut served, mut refused) = (0, 0);
-    let until = std::time::Instant::now() + Duration::from_millis(1400);
-    while std::time::Instant::now() < until {
+    let start = Instant::now();
+    loop {
+        let busy = start.elapsed();
+        if (refused > 0 && busy >= Duration::from_millis(1400)) || busy >= Duration::from_secs(20) {
+            break;
+        }
         let id = c.get("/");
         match c.reply(id) {
             Ok(reply) => {
@@ -1219,6 +1233,7 @@ fn an_overloaded_worker_refuses_part_of_the_new_streams() {
             }
         }
     }
+    HOGGED_ENOUGH.store(true, Ordering::Relaxed);
     assert!(refused > 0, "served {served}, refused none");
     // Refusals are not resets the client caused: the connection goes on,
     // and once the worker keeps up again, every stream is served.
