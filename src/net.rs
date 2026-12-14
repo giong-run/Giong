@@ -238,8 +238,8 @@ pub(crate) mod nobufs {
     /// `EINTR`, `ERESTART` and `EWOULDBLOCK`). A send of one chain or less
     /// is queued whole or not at all, so only such a send can be tried
     /// again after `ENOBUFS`: the stream sends of `net` take this much at
-    /// most (`STREAM_SEND_MAX`), and the driver tries a longer one only
-    /// once (`driver/readiness/nobufs.rs`). Seen as data sent twice (#945).
+    /// most (`STREAM_SEND_MAX`), and the driver does not try a longer one
+    /// again (`driver/readiness/nobufs.rs`). Seen as data sent twice (#945).
     pub(crate) const ONE_CHAIN: usize = 64 * 1024;
 
     /// `ENOBUFS` with its code, after giong waited for buffers.
