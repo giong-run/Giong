@@ -8,7 +8,7 @@
 //! in for cargo.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -43,14 +43,6 @@ fn project(tag: &str) -> TempDir {
     dir.write("tests/greets.rs", TEST);
     std::fs::create_dir_all(dir.join("home")).unwrap();
     dir
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// `giong <command> <words>` in the project, isolated from this machine's

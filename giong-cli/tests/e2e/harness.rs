@@ -422,6 +422,50 @@ pub fn slow_enabled(test: &str) -> bool {
     on
 }
 
+/// A TCP port on 127.0.0.1 for a test to hand to something that binds it
+/// later (a service, a fake database, a dashboard). No other call in this
+/// test binary gets the same port, and it lies below the range the system
+/// picks from for port 0 and for the source port of outgoing connections
+/// (Linux's `ip_local_port_range`, 32768 and up by default; 49152 and up on
+/// macOS and Windows). A port that `bind("127.0.0.1:0")` returned and closed
+/// came from that range, so a parallel test's bind or connect could take it
+/// before its user bound it, and two such calls in a row could return the
+/// same number (issue #949). Each port here was free when checked; a port
+/// some other program holds is skipped.
+pub fn free_port() -> u16 {
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU32;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let (low, high) = fixed_ports();
+    assert!(
+        low < high,
+        "the system hands out ports from {high} up (ip_local_port_range), which \
+         leaves the e2e tests no ports of their own from {low}: raise its low \
+         end above {low}, or lower the start in fixed_ports()"
+    );
+    let span = u32::from(high - low);
+    // Test binaries running at the same time start at different places.
+    let start = std::process::id().wrapping_mul(7919) % span;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(n < span, "every port in {low}..{high} was tried");
+        let port = low + ((start + n) % span) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// The ports `free_port` hands out: 20000 up to the start of the system's
+/// own range, at most 32768.
+fn fixed_ports() -> (u16, u16) {
+    let ephemeral_low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32768);
+    (20000, ephemeral_low.min(32768))
+}
+
 /// Finds files under `dir` whose text contains `needle`.
 pub fn grep_files(dir: &Path, ext: &str, needle: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();

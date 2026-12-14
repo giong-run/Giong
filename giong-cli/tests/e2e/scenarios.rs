@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::harness::{giong, grep_files, has_command, slow_enabled, TempDir, GIONG};
+use crate::harness::{free_port, giong, grep_files, has_command, slow_enabled, TempDir, GIONG};
 
 /// The workspace crates a generated project may depend on.
 const CRATES: &[(&str, &str)] = &[
@@ -85,14 +85,6 @@ fn new_project(dir: &TempDir, name: &str, extra: &[&str]) -> (crate::harness::Ou
         patch_to_checkout(&project);
     }
     (out, project)
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// One `GET path`, with `Connection: close`. Gives (status, body) or the
