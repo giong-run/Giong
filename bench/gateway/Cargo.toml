@@ -1,0 +1,22 @@
+# giong-gateway's overhead: a mock engine, the gateway in front of it, and an
+# open-loop load generator (std threads, latency from when each request was
+# due), whole answers and SSE streams. Run with ../gateway.sh, which writes the
+# raw numbers to bench/results/gateway.
+[package]
+name = "gateway-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+giong = { path = "../.." }
+giong-http = { path = "../../giong-http", features = ["client"] }
+giong-gateway = { path = "../../giong-gateway" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1

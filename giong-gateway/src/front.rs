@@ -1,0 +1,420 @@
+//! The gateway's front: the routes clients call, the forwarding of a
+//! request to an engine, and errors written in the client's own API.
+
+use std::cell::RefCell;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
+use giong_http::client::{Client, ErrorKind as ClientErrorKind, StreamingResponse};
+use giong_http::{Body, BodySender, Request, Response};
+
+use crate::error::{Error, ErrorKind};
+use crate::pool::Slot;
+use crate::scan;
+use crate::{Gateway, Inner};
+
+/// How long an engine may take to begin its answer, and to send each later
+/// piece of a streamed one. A long answer without streaming begins only
+/// when it is complete, so this is generous: 10 minutes.
+pub(crate) const ENGINE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The most of a non-streamed answer the gateway holds: 64 MiB (an answer
+/// with embeddings of a long batch is the largest).
+const MAX_WHOLE_ANSWER: usize = 64 << 20;
+
+/// Which API a request is in, which decides how its errors are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Api {
+    OpenAi,
+    Anthropic,
+}
+
+/// Request headers passed on to the engine; any other is dropped
+/// (`Authorization` above all: the engine gets the backend's key).
+const PASS_REQUEST: &[&str] = &[
+    "content-type",
+    "accept",
+    "anthropic-version",
+    "anthropic-beta",
+    "x-request-id",
+];
+
+/// Response headers passed back to the client.
+const PASS_RESPONSE: &[&str] = &[
+    "content-type",
+    "cache-control",
+    "content-encoding",
+    "retry-after",
+    "x-request-id",
+    "request-id",
+];
+
+thread_local! {
+    /// The client of this worker: connections to engines are kept alive
+    /// per worker, as giong's tasks are.
+    static CLIENT: RefCell<Option<Client>> = const { RefCell::new(None) };
+}
+
+fn client() -> Client {
+    CLIENT.with(|c| {
+        c.borrow_mut()
+            .get_or_insert_with(|| {
+                Client::builder()
+                    .timeout(ENGINE_TIMEOUT)
+                    .max_connections_per_host(4096)
+                    .redirects(0)
+                    .decompress(false)
+                    .user_agent(concat!("giong-gateway/", env!("CARGO_PKG_VERSION")))
+                    .build()
+            })
+            .clone()
+    })
+}
+
+impl Gateway {
+    /// Answers one request: what [`serve`](Self::serve) does for each, for
+    /// a gateway mounted inside another giong-http or giong-web service.
+    ///
+    /// Routes: `POST /v1/chat/completions`, `/v1/completions` and
+    /// `/v1/embeddings` (OpenAI; also without `/v1`), `POST /v1/messages`
+    /// and `/v1/messages/count_tokens` (Anthropic), `GET /v1/models` and
+    /// `/v1/models/{name}` (in Anthropic's form when the request has an
+    /// `anthropic-version` header), `GET /v1/gateway/status` and
+    /// `GET /health`.
+    ///
+    /// Cancel safe: dropped while it waits for a slot, the request leaves
+    /// the queue; dropped while it waits for the engine, the connection to
+    /// the engine is closed, which stops the engine's work on it.
+    pub async fn handle(&self, req: Request) -> Response {
+        let inner = &*self.inner;
+        let path = req.path();
+        let anthropic_header = req.header("anthropic-version").is_some();
+        let (upstream, api) = match path {
+            "/v1/chat/completions" | "/chat/completions" => ("/v1/chat/completions", Api::OpenAi),
+            "/v1/completions" | "/completions" => ("/v1/completions", Api::OpenAi),
+            "/v1/embeddings" | "/embeddings" => ("/v1/embeddings", Api::OpenAi),
+            "/v1/messages" => ("/v1/messages", Api::Anthropic),
+            "/v1/messages/count_tokens" => ("/v1/messages/count_tokens", Api::Anthropic),
+            "/v1/models" | "/models" => {
+                return match req.method() {
+                    "GET" => models(inner, anthropic_header, None),
+                    _ => method_not_allowed("GET"),
+                };
+            }
+            "/health" => {
+                return match req.method() {
+                    "GET" | "HEAD" => Response::text("ok"),
+                    _ => method_not_allowed("GET"),
+                };
+            }
+            "/v1/gateway/status" => {
+                return match req.method() {
+                    "GET" => Response::json(self.status().to_json()),
+                    _ => method_not_allowed("GET"),
+                };
+            }
+            _ => {
+                if let Some(id) = path
+                    .strip_prefix("/v1/models/")
+                    .or_else(|| path.strip_prefix("/models/"))
+                {
+                    return match req.method() {
+                        "GET" => models(inner, anthropic_header, Some(id)),
+                        _ => method_not_allowed("GET"),
+                    };
+                }
+                let api = if anthropic_header {
+                    Api::Anthropic
+                } else {
+                    Api::OpenAi
+                };
+                return not_found(api, path);
+            }
+        };
+        if req.method() != "POST" {
+            return method_not_allowed("POST");
+        }
+        match forward(inner, api, upstream, &req).await {
+            Ok(resp) => resp,
+            Err(e) => error_response(api, &e),
+        }
+    }
+}
+
+/// Sends `req` to an engine of its model and answers with the engine's
+/// answer.
+async fn forward(
+    inner: &Inner,
+    api: Api,
+    upstream: &str,
+    req: &Request,
+) -> Result<Response, Error> {
+    let body = req.body();
+    let scanned = scan::scan(body).map_err(|e| {
+        Error::new(
+            ErrorKind::BadRequest,
+            format!("{} (at byte {})", e.detail, e.at),
+        )
+    })?;
+    let Some(name) = scanned.model.as_deref() else {
+        return Err(Error::new(
+            ErrorKind::BadRequest,
+            "the request has no \"model\"",
+        ));
+    };
+    let model = inner.model(name).ok_or_else(|| {
+        Error::new(
+            ErrorKind::UnknownModel,
+            format!("no model \"{name}\" (served: {})", inner.names().join(", ")),
+        )
+    })?;
+    let slot = model.pool.take(inner.max_waiting, inner.max_wait).await?;
+    let backend = &model.backends[slot.backend()];
+    if api == Api::Anthropic && !backend.engine.speaks_anthropic() {
+        return Err(Error::new(
+            ErrorKind::Untranslatable,
+            format!(
+                "model \"{}\" is served by {} at {}, which has no Anthropic Messages API",
+                model.name,
+                backend.engine.name(),
+                backend.url
+            ),
+        ));
+    }
+    let body = match (&backend.engine_model, scanned.model_span) {
+        (Some(engine_model), Some(span)) if engine_model != name => {
+            scan::replace_model(body, span, engine_model)
+        }
+        _ => body.to_vec(),
+    };
+    let mut url = String::with_capacity(backend.url.len() + upstream.len());
+    url.push_str(&backend.url);
+    url.push_str(upstream);
+    if let Some(q) = req.query() {
+        url.push('?');
+        url.push_str(q);
+    }
+    let mut out = client().post(&url);
+    for &name in PASS_REQUEST {
+        if let Some(v) = req.header_str(name) {
+            out = out.header(name, v);
+        }
+    }
+    if let Some(key) = &backend.api_key {
+        out = out
+            .header("authorization", format!("Bearer {key}"))
+            .header("x-api-key", key);
+    }
+    let answer = out
+        .body(body)
+        .send_streaming()
+        .await
+        .map_err(|e| engine_error(&backend.url, &e))?;
+    let mut resp = Response::new(answer.status());
+    for &name in PASS_RESPONSE {
+        if let Some(v) = answer.header(name) {
+            resp = resp.header(name, v);
+        }
+    }
+    let event_stream = answer
+        .header("content-type")
+        .is_some_and(|t| t.starts_with("text/event-stream"));
+    if scanned.stream || event_stream || answer.header("content-length").is_none() {
+        let (tx, body) = Body::channel();
+        giong::spawn(pump(answer, tx, slot));
+        return Ok(resp.body(body));
+    }
+    let whole = read_whole(answer, &backend.url).await?;
+    drop(slot);
+    Ok(resp.body(whole))
+}
+
+/// Reads an answer with a length, up to [`MAX_WHOLE_ANSWER`].
+async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>, Error> {
+    let mut whole = Vec::new();
+    while let Some(piece) = answer.chunk().await.map_err(|e| engine_error(url, &e))? {
+        if whole.len() + piece.len() > MAX_WHOLE_ANSWER {
+            return Err(Error::new(
+                ErrorKind::EngineFailed,
+                format!("{url} answered with more than {MAX_WHOLE_ANSWER} bytes"),
+            ));
+        }
+        whole.extend_from_slice(&piece);
+    }
+    Ok(whole)
+}
+
+/// Copies a streamed answer to the client, piece by piece, holding the
+/// engine's slot until it ends. When the client goes away the answer is
+/// dropped, which closes the connection to the engine: the engine stops
+/// generating and its slot comes free.
+async fn pump(mut answer: StreamingResponse, tx: BodySender, slot: Slot) {
+    loop {
+        // The next piece, or the client gone while waiting for it.
+        let piece = {
+            let mut next = pin!(answer.chunk());
+            let mut gone = pin!(tx.closed());
+            poll_fn(|cx| {
+                if let Poll::Ready(p) = next.as_mut().poll(cx) {
+                    return Poll::Ready(Some(p));
+                }
+                if gone.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match piece {
+            Some(Ok(Some(piece))) => {
+                if tx.send(piece).await.is_err() {
+                    break;
+                }
+            }
+            Some(Ok(None)) => break,
+            Some(Err(e)) => {
+                // Engine broke off mid-answer: the client sees an incomplete body.
+                // Counted in the status: the client cannot be told, since
+                // its answer has begun (GIONG-E4415).
+                let _ = e;
+                slot.note_broken();
+                tx.abort();
+                drop(answer);
+                drop(slot);
+                return;
+            }
+            None => break,
+        }
+    }
+    drop(answer);
+    drop(slot);
+}
+
+fn engine_error(url: &str, e: &giong_http::client::Error) -> Error {
+    match e.kind() {
+        ClientErrorKind::Timeout => Error::new(
+            ErrorKind::EngineTimeout,
+            format!("{url} sent nothing within {ENGINE_TIMEOUT:?}: {e}"),
+        ),
+        _ => Error::new(ErrorKind::EngineFailed, format!("{url}: {e}")),
+    }
+}
+
+/// An error written as the client's API writes its own.
+pub(crate) fn error_response(api: Api, e: &Error) -> Response {
+    let message = e.to_string();
+    let code = e.code();
+    let mut body = String::with_capacity(message.len() + 128);
+    let status = match api {
+        Api::OpenAi => {
+            body.push_str("{\"error\":{\"message\":");
+            giong_json::write_str(&mut body, &message);
+            body.push_str(",\"type\":\"");
+            body.push_str(e.kind().openai_type());
+            body.push_str("\",\"param\":null,\"code\":\"");
+            body.push_str(&code);
+            body.push_str("\"}}");
+            e.kind().status()
+        }
+        Api::Anthropic => {
+            let (kind, status) = e.kind().anthropic_type();
+            body.push_str("{\"type\":\"error\",\"error\":{\"type\":\"");
+            body.push_str(kind);
+            body.push_str("\",\"message\":");
+            giong_json::write_str(&mut body, &message);
+            body.push_str("}}");
+            status
+        }
+    };
+    let mut resp = Response::new(status)
+        .header("content-type", "application/json")
+        .header("giong-error", &code);
+    if matches!(e.kind(), ErrorKind::QueueFull | ErrorKind::QueueTimeout) {
+        resp = resp.header("retry-after", "1");
+    }
+    resp.body(body)
+}
+
+fn not_found(api: Api, path: &str) -> Response {
+    let message = format!("no route {path}");
+    let mut body = String::new();
+    match api {
+        Api::OpenAi => {
+            body.push_str("{\"error\":{\"message\":");
+            giong_json::write_str(&mut body, &message);
+            body.push_str(",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
+        }
+        Api::Anthropic => {
+            body.push_str(
+                "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":",
+            );
+            giong_json::write_str(&mut body, &message);
+            body.push_str("}}");
+        }
+    }
+    Response::new(404)
+        .header("content-type", "application/json")
+        .body(body)
+}
+
+fn method_not_allowed(allow: &str) -> Response {
+    Response::new(405).header("allow", allow)
+}
+
+/// `GET /v1/models` and `/v1/models/{id}`: every name and alias, in the
+/// OpenAI form, or in the Anthropic one.
+fn models(inner: &Inner, anthropic: bool, one: Option<&str>) -> Response {
+    let entry = |out: &mut String, id: &str| {
+        if anthropic {
+            out.push_str("{\"type\":\"model\",\"id\":");
+            giong_json::write_str(out, id);
+            out.push_str(",\"display_name\":");
+            giong_json::write_str(out, id);
+            out.push_str(",\"created_at\":\"1970-01-01T00:00:00Z\"}");
+        } else {
+            out.push_str("{\"id\":");
+            giong_json::write_str(out, id);
+            out.push_str(",\"object\":\"model\",\"created\":0,\"owned_by\":\"giong-gateway\"}");
+        }
+    };
+    let names = inner.names();
+    if let Some(id) = one {
+        if !names.contains(&id) {
+            let api = if anthropic {
+                Api::Anthropic
+            } else {
+                Api::OpenAi
+            };
+            let e = Error::new(
+                ErrorKind::UnknownModel,
+                format!("no model \"{id}\" (served: {})", names.join(", ")),
+            );
+            return error_response(api, &e);
+        }
+        let mut out = String::new();
+        entry(&mut out, id);
+        return Response::json(out);
+    }
+    let mut out = String::from(if anthropic {
+        "{\"data\":["
+    } else {
+        "{\"object\":\"list\",\"data\":["
+    });
+    for (i, id) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        entry(&mut out, id);
+    }
+    out.push(']');
+    if anthropic {
+        out.push_str(",\"has_more\":false,\"first_id\":");
+        giong_json::write_str(&mut out, names.first().copied().unwrap_or(""));
+        out.push_str(",\"last_id\":");
+        giong_json::write_str(&mut out, names.last().copied().unwrap_or(""));
+    }
+    out.push('}');
+    Response::json(out)
+}

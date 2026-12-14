@@ -16,7 +16,7 @@ crate from 1.5). Linux is the platform it is tuned and measured on. It aims to b
 async runtime on technical merit, replaces the Tokio ecosystem with crates of its own, and
 is built for code that agents write: strict types, coded errors with the cause and the
 fix, and an API that stays on major version 1 for many years. One Cargo
-workspace, seventeen crates (sixteen published, `giong-durable` not yet) and three examples:
+workspace, eighteen crates (sixteen published, `giong-durable` and `giong-gateway` not yet) and three examples:
 
 | Path | Crate | What it is |
 |---|---|---|
@@ -39,6 +39,7 @@ workspace, seventeen crates (sixteen published, `giong-durable` not yet) and thr
 | `giong-cli/` | `giong-cli` (new in 1.5) | the `giong` command (`new`, `dev`, `check`, `test`, `db`, `top`, `bench`, `mcp` and the rest in `src/cmd/`); project templates in `templates/` |
 | `giong-json/` | `giong-json` (new in 1.6.9) | strict JSON with limits and coded errors, insertion-ordered objects, exact numbers, safe Rust, no dependencies |
 | `giong-flate/` | `giong-flate` (new in 1.6.9) | deflate, zlib and gzip, compression and decompression in safe Rust (vector checksums and a BMI2 decode loop aside), limits against decompression bombs |
+| `giong-gateway/` | `giong-gateway` (not published yet) | an OpenAI- and Anthropic-compatible gateway in front of local model engines (llama.cpp, Ollama, MLX, vLLM, SGLang): passthrough of both APIs with SSE, slots and a late-binding queue per model, cancellation, errors in each API's form; codes `GIONG-E4400`-`E4449` (its own `ErrorKind`). It does not run models |
 | `giong-durable/` | `giong-durable` (not published) | durable workflows journaled in SQLite, in its own file journal or in the application's PostgreSQL transactions; codes `GIONG-E0700`-`E0719` |
 
 `bench/` holds separate workspaces (the servers giong is compared with). Do not build them

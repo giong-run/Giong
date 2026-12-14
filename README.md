@@ -1034,6 +1034,7 @@ giong-grpc/     gRPC servers and clients on giong-http's HTTP/2, health and refl
 giong-quic/     QUIC on giong's UDP sockets, under giong-http's HTTP/3 (new in 1.3)
 giong-json/     JSON values and serde in safe Rust, strict, with limits (new in 1.6.9)
 giong-flate/    deflate, zlib and gzip in safe Rust (new in 1.6.9)
+giong-gateway/  an OpenAI- and Anthropic-compatible gateway for local model engines (in the workspace, not published yet)
 giong-cli/      the `giong` command (new in 1.5)
 giong-durable/  durable workflows on a file journal (in the workspace, not published)
 examples/       echo.rs, http.rs, udp_echo.rs, cat.rs; rest-api/, a complete REST API (PostgreSQL, a Redis cache, HTTPS); proto-hello/, grpc-hello/
