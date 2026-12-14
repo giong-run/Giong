@@ -242,7 +242,8 @@ pub(crate) fn poll_accept_uring(
         }
         let mut readable = accepting.readable.borrow_mut();
         // SAFETY: the operation points at no memory.
-        let op = readable.get_or_insert_with(|| unsafe { Op::new(Io::Readable { fd }, ()) });
+        let op = readable
+            .get_or_insert_with(|| unsafe { Op::new(Io::Readable { fd, alone: false }, ()) });
         match Pin::new(op).poll(cx) {
             Poll::Ready((res, _, ())) => {
                 *readable = None;

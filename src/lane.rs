@@ -71,6 +71,56 @@
 //! short jobs wait behind them. Closures outside any budget share one queue,
 //! served the same way. See [`crate::budget`].
 //!
+//! ## A closure must not wait for another closure of its lane
+//!
+//! A closure keeps its thread until it returns, and a lane has only so many
+//! threads. A closure that queues a second closure on its own lane and then
+//! blocks until that one has run (on a channel, a lock, a condition
+//! variable) waits for a thread that only a returning closure can free. Once
+//! every thread of the lane is held by such a closure, none of them returns
+//! and the lane does no more work:
+//!
+//! ```no_run
+//! # fn part() -> u64 { 0 }
+//! # giong::block_on(async {
+//! let handle = giong::handle();
+//! let total = giong::spawn_compute(move || {
+//!     let (tx, rx) = std::sync::mpsc::channel();
+//!     drop(handle.spawn_compute(move || tx.send(part()).unwrap()));
+//!     // Waits for ever when this closure has the lane's last thread.
+//!     part() + rx.recv().unwrap()
+//! })
+//! .await;
+//! # let _ = total;
+//! # });
+//! ```
+//!
+//! On the compute lane that takes as many such closures at once as
+//! [`compute_threads`](crate::Builder::compute_threads): one, every time, in
+//! a container with one CPU, where that number defaults to 1. On the
+//! blocking lane it takes
+//! [`max_blocking_threads`](crate::Builder::max_blocking_threads) of them.
+//! Nothing ends the wait, since a closure that has started runs to its end,
+//! and the [hang guard](crate::Builder::hang_guard) does not report it: it
+//! watches the workers, which stay free. [`Handle::lane_stats`](crate::Handle::lane_stats)
+//! shows it: every thread of the lane busy, with closures queued and none
+//! completing.
+//!
+//! Start the second closure from the task instead and await both handles
+//! there, or do the second piece of work in the first closure:
+//!
+//! ```no_run
+//! # fn part() -> u64 { 0 }
+//! # giong::block_on(async {
+//! let (a, b) = (giong::spawn_compute(part), giong::spawn_compute(part));
+//! let total = a.await.unwrap() + b.await.unwrap();
+//! # let _ = total;
+//! # });
+//! ```
+//!
+//! Waiting for a closure of the other lane is safe as long as that closure
+//! does not wait back: a blocking closure may wait for a compute closure.
+//!
 //! ## What a lane does not do
 //!
 //! * A closure that has started runs to its end: [`BlockingHandle::abort`]

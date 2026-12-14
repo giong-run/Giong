@@ -930,7 +930,7 @@ fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
             addr_len,
         } => Sqe::send(fd, buf, len, libc::MSG_NOSIGNAL).dest(addr, addr_len),
         Io::RecvMsg { fd, msg, flags } => Sqe::recvmsg(fd, msg, flags as u32),
-        Io::Readable { fd } => Sqe::poll_add(fd, libc::POLLIN as u32),
+        Io::Readable { fd, .. } => Sqe::poll_add(fd, libc::POLLIN as u32),
         Io::ReadReady { fd, buf, len } => Sqe::read(fd, buf, len, 0),
         Io::Read {
             fd,
@@ -1295,6 +1295,13 @@ fn patch_of_6_1(text: &str) -> u32 {
 /// Only a descriptor that several threads read from gets there: nobody
 /// takes away what its only reader was woken for. Decided by version, like
 /// [`defer_keeps_link_order`]: a race cannot be probed.
+///
+/// The version is the upstream one, and a distribution can carry a newer
+/// io_uring under an older number. Red Hat Enterprise Linux 9 does, as
+/// 5.14.0: its kernels up to 9.2 arm a poll request the way 5.x does, and
+/// those from 9.3 on have the 6.x code with both fixes (read in CentOS
+/// Stream 9's sources at each minor release's kernel), so the answer for
+/// 5.14 is right for them.
 ///
 /// `release` and `build` are `uname`'s. Debian's release names an ABI
 /// (`6.1.0-18-amd64`) and its build string the version
@@ -3789,6 +3796,10 @@ mod tests {
             ("6.18.44-fc-v445", "#1 SMP"),
             ("6.1.21-v8+", "#1642 SMP PREEMPT"),
             ("7.0.0-1017-azure", "#17-Ubuntu SMP"),
+            // Red Hat Enterprise Linux 9.2 (io_uring of 5.x) and 9.6 (of
+            // 6.x, with the fixes).
+            ("5.14.0-284.11.1.el9_2.x86_64", "#1 SMP PREEMPT_DYNAMIC"),
+            ("5.14.0-570.12.1.el9_6.x86_64", "#1 SMP PREEMPT_DYNAMIC"),
         ] {
             assert!(tracks_polls(kept.0, kept.1), "{kept:?}");
         }
@@ -4017,7 +4028,10 @@ mod tests {
                 msg: p.cast(),
                 flags: 0,
             },
-            Io::Readable { fd: 3 },
+            Io::Readable {
+                fd: 3,
+                alone: false,
+            },
             Io::ReadReady {
                 fd: 3,
                 buf: p,

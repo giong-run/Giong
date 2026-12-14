@@ -76,13 +76,7 @@ impl Setup {
     /// which ask for `sentinel_password` when given one.
     async fn start(sentinel_password: Option<&str>) -> Setup {
         let bin = crate::server::find_bin().expect("redis-server");
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            % 1_000_000_000;
-        let dir = std::env::temp_dir().join(format!("giong-rs-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::server::new_dir("giong-rs");
         let mut ports = Vec::new();
         for _ in 0..5 {
             ports.push(free_port(&ports));

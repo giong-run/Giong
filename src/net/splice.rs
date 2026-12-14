@@ -158,7 +158,11 @@ impl StreamSocket {
                 Some(0) => break,
                 Some(n) => n,
                 None => {
-                    ready(Io::Readable { fd: from }).await?;
+                    ready(Io::Readable {
+                        fd: from,
+                        alone: false,
+                    })
+                    .await?;
                     continue;
                 }
             };

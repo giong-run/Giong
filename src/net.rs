@@ -111,16 +111,52 @@ const STREAM_SEND_MAX: usize = if cfg!(windows) {
 #[cfg(unix)]
 const SENDFILE_YIELD: u64 = 512 * 1024;
 
-/// Waits until `fd` has something to read (`POLLIN`, the end of a stream
-/// or an error), without reading it. A wake-up can be spurious.
+/// Waits until `fd`, a stream's, has something to read (`POLLIN`, the end
+/// of the stream or an error), without reading it. A wake-up can be
+/// spurious. One task at a time (`Io::Readable::alone`).
 #[cfg(target_os = "linux")]
 pub(crate) async fn fd_readable(fd: RawFd) -> io::Result<()> {
     // SAFETY: the operation points at no memory.
-    let (res, _, ()) = unsafe { Op::new(Io::Readable { fd }, ()) }.await;
+    let (res, _, ()) = unsafe { Op::new(Io::Readable { fd, alone: true }, ()) }.await;
     if res < 0 {
         Err(os_err(res))
     } else {
         Ok(())
+    }
+}
+
+/// The wait of [`TcpStream::readable_unbound`]: a future with a name, for
+/// a holder that keeps it in a field.
+///
+/// Hidden from the documentation and outside the semver promise: it
+/// exists for `giong-http`.
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub struct Readable(Op<()>);
+
+#[cfg(target_os = "linux")]
+impl Future for Readable {
+    type Output = io::Result<()>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0)
+            .poll(cx)
+            .map(
+                |(res, _, ())| {
+                    if res < 0 {
+                        Err(os_err(res))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for Readable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Readable").finish_non_exhaustive()
     }
 }
 
@@ -922,6 +958,19 @@ impl StreamSocket {
     #[cfg(target_os = "linux")]
     pub(crate) async fn readable(&self) -> io::Result<()> {
         fd_readable(self.sock.as_raw_fd()).await
+    }
+
+    /// See [`TcpStream::readable_unbound`].
+    ///
+    /// # Safety
+    ///
+    /// As there: the wait is dropped before the stream.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn readable_unbound(&self) -> Readable {
+        let fd = self.sock.as_raw_fd();
+        // SAFETY: the operation points at no memory, and the caller keeps
+        // the descriptor open for as long as the operation lives.
+        Readable(unsafe { Op::new(Io::Readable { fd, alone: true }, ()) })
     }
 
     /// See [`TcpStream::recv_now`].
@@ -2295,6 +2344,9 @@ impl TcpStream {
     /// The stream must not be received from through the driver as well
     /// ([`recv`](Self::recv), [`read`](Self::read),
     /// [`recv_into`](Self::recv_into)): those take the data as it arrives.
+    /// One task at a time waits on a stream this way, as one task at a
+    /// time receives from it: only the waker of the latest wait is sure to
+    /// be woken ([`poll_recv`](Self::poll_recv) has the same rule).
     ///
     /// Cancel safe: nothing is read, so nothing is lost.
     ///
@@ -2309,6 +2361,28 @@ impl TcpStream {
     #[cfg(target_os = "linux")]
     pub async fn readable(&self) -> io::Result<()> {
         self.inner.readable().await
+    }
+
+    /// [`readable`](Self::readable) as a future with a name that does not
+    /// borrow the stream, for a holder that keeps the wait beside the
+    /// stream it is for, in one place and without an allocation (giong-http
+    /// does, for an idle connection that has given its task up).
+    ///
+    /// Cancel safe, like `readable`: dropping the future ends the wait.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-http`.
+    ///
+    /// # Safety
+    ///
+    /// The future is dropped before the stream. The wait is on the stream's
+    /// descriptor, which nothing keeps open for it: kept past the stream,
+    /// it would wait on whatever gets the descriptor's number next.
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub unsafe fn readable_unbound(&self) -> Readable {
+        // SAFETY: the caller's promise is this function's.
+        unsafe { self.inner.readable_unbound() }
     }
 
     /// Receives what the socket holds right now into the free capacity at

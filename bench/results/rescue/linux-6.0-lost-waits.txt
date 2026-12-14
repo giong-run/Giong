@@ -62,3 +62,22 @@ every_response_answers_its_request_under_load in the merge queue of #900.
      v5.10.250, v5.15.86, v5.15.200, v5.18, v5.19
          the arming side always owns the request
          (atomic_set(&req->poll_refs, 1)): no such race
+
+   Red Hat Enterprise Linux 9 names every kernel 5.14.0 and carries a newer
+   io_uring, so the same two functions were read in CentOS Stream 9's sources
+   (gitlab.com/redhat/centos-stream/src/kernel/centos-stream-9) at the kernel
+   each minor release shipped with:
+
+     kernel-5.14.0-70.el9 (9.0), kernel-5.14.0-162.el9 (9.1)
+         fs/io_uring.c of 5.14: no poll_refs, the arming side owns the request
+     kernel-5.14.0-284.el9 (9.2)
+         fs/io_uring.c with atomic_set(&req->poll_refs, 1): no such race
+     kernel-5.14.0-362.el9 (9.3), -427 (9.4), -503 (9.5), -570 (9.6)
+         io_uring/poll.c of 6.x with both fixes (io_poll_add_hash after
+         io_poll_can_finish_inline, IOU_POLL_REISSUE)
+
+   So no release of it has the 6.0 code without the fixes, and the answer the
+   version 5.14 gets (not affected) holds there. From 9.3 on its io_uring is
+   off unless the administrator turns it on (kernel.io_uring_disabled is 2).
+   Other distribution kernels that carry a newer io_uring under an older
+   number were not read.
