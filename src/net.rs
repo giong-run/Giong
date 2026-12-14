@@ -1379,8 +1379,12 @@ impl StreamSocket {
         buf: B,
         control: C,
     ) -> (io::Result<usize>, B, C) {
-        // At most `STREAM_SEND_MAX` bytes, as every stream send: a short write.
+        // At most one chain on macOS, as every stream send there: a short
+        // write (see `STREAM_SEND_MAX`).
+        #[cfg(any(target_os = "macos", giong_inject_enobufs))]
         let len = buf.len().min(STREAM_SEND_MAX);
+        #[cfg(not(any(target_os = "macos", giong_inject_enobufs)))]
+        let len = buf.len();
         let iov = KernelBox::new(crate::sys::io_vec(buf.as_ptr(), len));
         // SAFETY: all-zero is a valid `msghdr` (null pointers, zero lengths).
         let msg: KernelBox<crate::sys::MsgHdr> = KernelBox::new(unsafe { std::mem::zeroed() });
