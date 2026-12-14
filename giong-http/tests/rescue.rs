@@ -45,6 +45,10 @@ fn drivers() -> Vec<DriverKind> {
 /// when it does (two looks of `rescuing`).
 const QUIET: Duration = Duration::from_millis(400);
 
+/// What a connection that has parked may close ahead of its idle timeout:
+/// its deadline is kept, and compared, in whole milliseconds (`Parking`).
+const PARKED_CLOCK: Duration = Duration::from_millis(2);
+
 /// `/who`: the worker that answers. `/block/<ms>`: the same, after blocking
 /// the worker's thread for that long. `/stream` reads its body as it
 /// arrives. Anything else with a body: the worker and
@@ -730,7 +734,10 @@ fn nothing_wakes_while_nothing_arrives() {
         for conn in &mut conns {
             conn.who();
         }
-        std::thread::sleep(Duration::from_millis(300));
+        // Long enough for the connections to give their tasks up
+        // (`park_idle_after`, a second) and for the memory of those to go
+        // back, a second later: each of that wakes a worker once.
+        std::thread::sleep(Duration::from_secs(3));
         let parks = |server: &TestServer| -> u64 {
             (0..3).map(|worker| server.handle.pulse(worker).parks).sum()
         };
@@ -852,7 +859,7 @@ fn the_idle_timeout_counts_from_an_answer_elsewhere() {
         other.expect_closed();
         let closed = Instant::now();
         assert!(
-            closed >= asked + idle,
+            closed + PARKED_CLOCK >= asked + idle,
             "{kind:?}: closed {:?} after a request, with an idle timeout of {idle:?}",
             closed - asked
         );
@@ -973,5 +980,217 @@ fn a_connection_only_answered_elsewhere_makes_room_at_the_limit() {
         // New clients, some of them this worker's, which is at its limit.
         let _new: Vec<Client> = (0..16).map(|_| server.client()).collect();
         only.expect_closed();
+    }
+}
+
+/// [`rescuing`], with connections that give their tasks up after a tenth
+/// of a second without a request (`park_idle_after`).
+fn parking() -> Server {
+    rescuing().park_idle_after(Duration::from_millis(100))
+}
+
+impl TestServer {
+    /// Waits until `worker` has `tasks` tasks.
+    fn has_tasks(&self, worker: usize, tasks: usize) {
+        let start = Instant::now();
+        loop {
+            let now = self.tasks()[worker];
+            if now == tasks {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "worker {worker} has {now} tasks, not {tasks}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Two connections of one worker that it answered once and then
+    /// parked, that worker, and the tasks it has with both parked: as many
+    /// as before they connected.
+    fn two_parked(&self) -> (Client, Client, usize, usize) {
+        let before = self.tasks();
+        let (spare, other, home) = self.two_of_one_worker();
+        self.has_tasks(home, before[home]);
+        (spare, other, home, before[home])
+    }
+}
+
+/// With `rescue_after` too, a connection without a request for a while
+/// gives its task up, and gets one when its next request comes: answered
+/// by its own worker, as often as it likes. Closed, it leaves nothing.
+#[test]
+fn an_idle_connection_gives_its_task_up_until_its_next_request() {
+    for kind in drivers() {
+        let server = TestServer::start(kind, 2, parking());
+        let load = server.load();
+        let (mut spare, mut other, home, parked) = server.two_parked();
+        for _ in 0..3 {
+            own_again(&mut other, home);
+            server.has_tasks(home, parked);
+        }
+        own_again(&mut spare, home);
+        drop((spare, other));
+        server.settles_at(load);
+    }
+}
+
+/// A parked connection is still one another worker answers on while its
+/// own is held up, and its own worker's again afterwards, where it parks
+/// again.
+#[test]
+fn a_parked_connection_is_answered_by_another_worker_while_its_own_is_held_up() {
+    for kind in drivers() {
+        let server = TestServer::start(kind, 2, parking());
+        let load = server.load();
+        let (mut spare, mut other, home, parked) = server.two_parked();
+        let hold = server.hold_up(home);
+        for _ in 0..3 {
+            assert_ne!(other.who(), home, "{kind:?}");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert_ne!(spare.who(), home, "{kind:?}");
+        hold.end();
+        own_again(&mut other, home);
+        own_again(&mut spare, home);
+        server.has_tasks(home, parked);
+        drop((spare, other));
+        server.settles_at(load);
+    }
+}
+
+/// The idle timeout of a parked connection counts from the last request
+/// answered on it, whichever worker answered it, as it does for one that
+/// has its task (`the_idle_timeout_counts_from_an_answer_elsewhere`).
+#[test]
+fn a_parked_connection_is_idle_from_an_answer_elsewhere() {
+    for kind in drivers() {
+        let idle = Duration::from_secs(3);
+        let server = TestServer::start(kind, 2, parking().idle_timeout(idle));
+        let (_spare, mut other, home, _) = server.two_parked();
+        let hold = server.hold_up(home);
+        std::thread::sleep(idle / 2);
+        let asked = Instant::now();
+        assert_ne!(other.who(), home, "{kind:?}");
+        let answered = Instant::now();
+        // Its own worker learns of the answer half an idle timeout later.
+        std::thread::sleep(idle / 2);
+        hold.end();
+        other.expect_closed();
+        let closed = Instant::now();
+        assert!(
+            closed + PARKED_CLOCK >= asked + idle,
+            "{kind:?}: closed {:?} after a request, with an idle timeout of {idle:?}",
+            closed - asked
+        );
+        // Counted from when its worker learnt of the answer, or from the
+        // deadline it parked with, it would be one and a half.
+        assert!(
+            closed <= answered + idle * 13 / 10,
+            "{kind:?}: closed {:?} after its last answer, with an idle timeout of {idle:?}",
+            closed - answered
+        );
+    }
+}
+
+/// A parked connection that nobody asks anything is closed at its idle
+/// timeout, counted from its last answer.
+#[test]
+fn a_parked_connection_is_closed_at_its_idle_timeout() {
+    for kind in drivers() {
+        let idle = Duration::from_millis(1500);
+        let server = TestServer::start(kind, 2, parking().idle_timeout(idle));
+        let load = server.load();
+        let (mut spare, mut other, _, _) = server.two_parked();
+        let parked = Instant::now();
+        other.expect_closed();
+        spare.expect_closed();
+        let open = parked.elapsed();
+        assert!(
+            open >= idle - Duration::from_millis(500) && open <= idle * 3,
+            "{kind:?}: closed {open:?} after it parked, with an idle timeout of {idle:?}"
+        );
+        server.settles_at(load);
+    }
+}
+
+/// A parked connection another worker is answering on when its idle
+/// deadline passes is not closed under that worker: the answer comes, and
+/// so does the one to the request behind it.
+#[test]
+fn a_parked_connection_being_answered_elsewhere_outlasts_its_idle_deadline() {
+    for kind in drivers() {
+        let idle = Duration::from_millis(1500);
+        let server = TestServer::start(kind, 2, parking().idle_timeout(idle));
+        let (_spare, mut other, home, _) = server.two_parked();
+        let hold = server.hold_up(home);
+        // Taken by the other worker, which is busy with it until long
+        // after the deadline the connection parked with.
+        let asked = Instant::now();
+        other.get("/block/3500");
+        // Its own worker is free again only after that deadline.
+        std::thread::sleep(idle * 3 / 2);
+        hold.end();
+        std::thread::sleep(Duration::from_millis(300));
+        other.get("/who");
+        let first = other.reply();
+        assert_ne!(first.worker(), home, "{kind:?}");
+        assert!(
+            asked.elapsed() >= Duration::from_millis(3500),
+            "{kind:?}: answered after {:?}",
+            asked.elapsed()
+        );
+        assert_eq!(other.reply().status, 200, "{kind:?}");
+        own_again(&mut other, home);
+    }
+}
+
+/// What another worker read on a parked connection and left to its own (a
+/// request that is not all there) is read first by that worker when it is
+/// free: the request is answered once, by it.
+#[test]
+fn a_request_in_pieces_on_a_parked_connection_waits_for_its_own_worker() {
+    for kind in drivers() {
+        let server = TestServer::start(kind, 2, parking());
+        let (mut spare, mut other, home, parked) = server.two_parked();
+        let hold = server.hold_up(home);
+        assert_ne!(spare.who(), home, "{kind:?}");
+        other.send("POST /echo HTTP/1.1\r\nHost: t\r\nConte");
+        std::thread::sleep(QUIET);
+        other.send("nt-Length: 10\r\n\r\n01234");
+        std::thread::sleep(QUIET);
+        other.send("56789");
+        assert!(other.waits(QUIET), "{kind:?}: answered meanwhile");
+        hold.end();
+        let reply = other.reply();
+        assert_eq!(
+            reply.body,
+            format!("{home} 0123456789").as_bytes(),
+            "{kind:?}"
+        );
+        own_again(&mut other, home);
+        own_again(&mut spare, home);
+        server.has_tasks(home, parked);
+    }
+}
+
+/// A client that leaves a parked connection while its worker is held up
+/// leaves nothing on any worker.
+#[test]
+fn a_client_that_leaves_a_parked_connection_meanwhile_is_let_go() {
+    for kind in drivers() {
+        let server = TestServer::start(kind, 2, parking());
+        let load = server.load();
+        let (mut spare, mut other, home, _) = server.two_parked();
+        let hold = server.hold_up(home);
+        assert_ne!(other.who(), home, "{kind:?}");
+        other.get("/who");
+        drop(other);
+        std::thread::sleep(QUIET);
+        hold.end();
+        own_again(&mut spare, home);
+        drop(spare);
+        server.settles_at(load);
     }
 }

@@ -23,7 +23,9 @@ inputs:
   setup:
     description: >
       A command run before `apt-get update` when the cache misses, to add a
-      repository; not run on a hit.
+      repository; not run on a hit. The repositories of the files it writes
+      under /etc/apt are refreshed with Ubuntu's own; it should not refresh
+      any itself (`add-apt-repository -n`).
     required: false
     default: ""
 runs:

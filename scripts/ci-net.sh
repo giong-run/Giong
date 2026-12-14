@@ -100,7 +100,7 @@ apt_conf() {
         'Acquire::ftp::Timeout "30";' \
         'APT::Get::Assume-Yes "true";' \
         'Dpkg::Use-Pty "0";' |
-        sudo tee /etc/apt/apt.conf.d/80-giong-ci > /dev/null
+        sudo tee "${CI_APT_ETC:-/etc/apt}/apt.conf.d/80-giong-ci" > /dev/null
 }
 
 cmd="${1:-}"

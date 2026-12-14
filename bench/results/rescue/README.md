@@ -173,8 +173,60 @@ Latencies are of the `/json` requests, in the form median (lowest–highest roun
 - **A request answered by another worker takes about 8 system calls on epoll and 4 plus
   the ring's send on io_uring** (`syscalls.txt`), against 2 for a request its own worker
   answers. It is paid by a worker that had nothing to do.
-- Connections of an accept loop with `rescue_after` are not parked when idle and not
-  handed to a new process on deploy.
+- An idle connection that has parked keeps 526 bytes on io_uring and 662 on epoll, against
+  212 and 336 without `rescue_after` (below).
+- Connections of an accept loop with `rescue_after` are not handed to a new process on
+  deploy.
+
+## Idle connections
+
+Until `changelog.d/http-rescue-parks.md`, a connection of an accept loop with
+`rescue_after` kept its task for as long as it lived, where every other connection of
+`serve` parks after a second without a request (`bench/results/idle-park`). Now it parks
+too, and stays one that another worker can answer on.
+
+`idle.sh` (raw rows: `idle.csv`): two workers on two processors, 64 connections opened
+and closed, then 1,000 or 10,000 opened with one `GET /json` each and held; resident
+memory 5 s later, less the memory before them, per connection. "before" is `main` at
+9fe11f7, "now" this change; median of 3 rounds with the range, in bytes. Same machine,
+glibc 2.39.
+
+| `rescue_after` | Driver | Connections | before | now |
+|---|---|---:|---:|---:|
+| 1 ms | io_uring | 10,000 | 1,506 (1,506 to 1,506) | 526 (524 to 527) |
+| 1 ms | io_uring | 1,000 | 1,421 (1,417 to 1,507) | 696 (679 to 696) |
+| 1 ms | epoll | 10,000 | 1,654 (1,641 to 1,654) | 662 (662 to 678) |
+| 1 ms | epoll | 1,000 | 1,576 (1,556 to 1,712) | 843 (831 to 843) |
+| not set | io_uring | 10,000 | 213 (212 to 215) | 212 (211 to 214) |
+| not set | io_uring | 1,000 | 446 (401 to 454) | 397 (385 to 499) |
+| not set | epoll | 10,000 | 337 (337 to 346) | 336 (334 to 336) |
+| not set | epoll | 1,000 | 516 (507 to 614) | 507 (503 to 638) |
+
+- With `rescue_after`, 10,000 idle connections take 5.0 MiB on io_uring instead of
+  14.4 MiB, and 6.3 MiB on epoll instead of 15.8 MiB. That is still two and a half times
+  and twice what they take without it: a connection other workers can answer on keeps
+  what they share of it (its link, 128 bytes of heap, and its place in its worker's set
+  of connections) and its own wait for the socket (64 bytes of its entry, which is 208),
+  where a plain connection leaves its receive armed in the driver.
+- Without `rescue_after` nothing changed, as the rows show. The rows of 1,000 connections
+  are noisy either way: a few hundred kilobytes of anything else that the server allocates
+  meanwhile weigh as much as the connections.
+- Parking the connection was not enough for its memory to go back. The first version
+  parked every connection and measured more than before (single readings, not in
+  `idle.csv`: 1,580 bytes on io_uring; 1,875 on epoll with the first two of the following
+  fixed). glibc gives back whole pages only, and three things each connection kept
+  lay among the freed tasks: its link, allocated beside its task when it was accepted (now
+  links are made 64 at a time, next to each other); a boxed wait for the socket, allocated
+  as it parked (now a named future kept in the entry, `TcpStream::readable_unbound`,
+  hidden); and on epoll the driver's list of the tasks waiting to read the socket, which
+  grew when the parked entry's waker joined the task's, and whose first waker kept the
+  task itself alive (a stream waited on this way now has one waiter at a time, the latest,
+  as a stream's receive has).
+- What a parked connection costs when it is used: another worker that answers on it
+  wakes its entry from its own thread, and the connection gets a task on its own worker
+  again, which counts the idle time from that answer and parks once more after
+  `park_idle_after`. That is one task spawned per answer by another worker on a connection
+  that had been idle for a second or more; a connection busier than that never parks.
 
 ## What it does not do
 
@@ -224,6 +276,29 @@ block lost and no error. The latencies are those of a machine with every process
 taken twice over and say only that requests were being answered by other workers the
 whole time. Data: `soak-io_uring.csv`, `soak-epoll.csv`, `soak-off.csv` (one row per
 load phase).
+
+## Two hours with parked connections
+
+The same run again once connections of `rescue_after` park (`changelog.d/http-rescue-parks.md`),
+with `PARK_AFTER_MS=5`: idle connections park after five milliseconds instead of a
+second, so that most requests of the load and of the clients find their connection
+parked, and are answered by its worker taken up again or by another worker while it is
+parked. Both drivers for 120 minutes at once, and a server without `rescue_after` (also
+parking after 5 ms) beside them for the first 60.
+
+| | io_uring | epoll | without, io_uring (60 minutes) |
+|---|---|---|---|
+| load phases, with errors | 1,420, 0 | 1,420, 0 | 712, 0 |
+| requests answered to the load generator | 75.9 million | 75.2 million | 34.8 million |
+| checked conversations, failed | 994,030, 0 | 993,383, 0 | 436,212, 0 |
+| descriptors, start and end | 34, 34 | 37, 37 | 22, 22 |
+| written to stderr; exit status | nothing; 0 | nothing; 0 | nothing; 0 |
+| resident memory after 10, 30, 60, 90, 119 minutes (MiB) | 24.4, 24.3, 24.4, 24.6, 25.1 | 23.0, 23.6, 23.7, 23.6, 23.7 | 23.9, 24.4, 24.9 |
+| p99 of `/json` in the rare phases, median | 13.9 ms | 12.6 ms | 98.8 ms |
+
+memcheck on the same server and clients (epoll, parking after 5 ms, 150 seconds) ends
+with no error and no block definitely or indirectly lost. Data: `soak-park-io_uring.csv`,
+`soak-park-epoll.csv`, `soak-park-off.csv`.
 
 ## A cost found here and removed
 

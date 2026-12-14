@@ -43,6 +43,8 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU16, Ordering};
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
@@ -62,9 +64,21 @@ pub(crate) type Revive<S> = Box<dyn Fn(S, Slot, Vec<u8>)>;
 /// A stream that can park: its receive is left armed in the driver with the
 /// parked entry's waker, and what it no longer needs while parked goes.
 pub(crate) trait Parkable: 'static {
+    /// Other threads wake the stream's entry too (a connection of
+    /// `Server::rescue_after`, which other workers answer requests on):
+    /// its waker then finds the `Parking` from any thread (see [`Remote`]).
+    const SHARED: bool = false;
+
     /// Called as the stream parks, after its receive was polled with the
-    /// entry's waker.
-    fn parked(&self);
+    /// entry's waker: `waker`, for what the stream still has to arm.
+    fn parked(&mut self, waker: &Waker);
+
+    /// Whether a parked stream that reaches its idle deadline is closed.
+    /// One that says no is served again in a task instead, which knows
+    /// what to do with it: it was not idle for all that time.
+    fn expires(&mut self) -> bool {
+        true
+    }
 
     /// What the stream is in a hand-over (`crate::handoff::KIND_TCP`, `_TLS`).
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -85,7 +99,7 @@ pub(crate) trait Parkable: 'static {
 }
 
 impl Parkable for giong::net::TcpStream {
-    fn parked(&self) {
+    fn parked(&mut self, _: &Waker) {
         self.recv_idle();
     }
 
@@ -116,7 +130,7 @@ impl Parkable for giong::net::TcpStream {
 
 #[cfg(feature = "tls")]
 impl Parkable for giong_tls::TlsStream {
-    fn parked(&self) {
+    fn parked(&mut self, _: &Waker) {
         self.tcp().recv_idle();
     }
 
@@ -166,6 +180,39 @@ trait WakeEntry {
     /// Entry `idx`'s full generation, if it can be read now.
     fn generation(&self, idx: u32) -> Option<Option<u32>>;
     fn woken(&self, idx: u32, generation: Option<u32>);
+    /// Its streams are [`Parkable::SHARED`].
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    fn shared(&self) -> bool;
+}
+
+/// What other threads reach of a `Parking` whose streams they wake
+/// ([`Parkable::SHARED`]): the entries they woke, which its sweeper takes
+/// from here, and the sweeper's task to wake for them.
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+#[derive(Default)]
+struct Remote {
+    inner: Mutex<RemoteInner>,
+}
+
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+#[derive(Default)]
+struct RemoteInner {
+    /// Entries woken from other threads, as `(index, generation)` with the
+    /// 16 bits of the generation that a waker carries.
+    woken: Vec<(u32, u32)>,
+    /// The sweeper's task, to wake for the next entry: taken by the thread
+    /// that wakes it, and put back by the sweeper when it next runs.
+    sweeper: Option<Waker>,
+}
+
+/// The `Remote`s of the process, by the id of their `Parking`: unlike the
+/// ids of the other `Parking`s, unique among all the threads.
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+static REMOTES: Mutex<Vec<(u16, std::sync::Weak<Remote>)>> = Mutex::new(Vec::new());
+
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The parked connections of one accept loop on one worker.
@@ -197,6 +244,9 @@ pub(crate) struct Parking<S> {
     last_park: Cell<Option<Instant>>,
     /// When the allocator was last asked.
     released: Cell<Option<Instant>>,
+    /// For the wake-ups of other threads, with [`Parkable::SHARED`] streams.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    remote: Option<Arc<Remote>>,
     /// `Server::handoff_path` and `handoff_allow_exe`: where connections
     /// go at shutdown.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -285,7 +335,12 @@ impl<S: Parkable> Parking<S> {
             handoff::Config,
         >,
     ) -> Rc<Self> {
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        let remote = S::SHARED.then(Arc::<Remote>::default);
         let parking = Rc::new(Self {
+            #[cfg(all(feature = "rescue", target_os = "linux"))]
+            id: unused_id(remote.as_ref()),
+            #[cfg(not(all(feature = "rescue", target_os = "linux")))]
             id: unused_id(),
             linger,
             epoch: giong::time::turn_clock(),
@@ -298,6 +353,8 @@ impl<S: Parkable> Parking<S> {
             first_unreleased: Cell::new(None),
             last_park: Cell::new(None),
             released: Cell::new(None),
+            #[cfg(all(feature = "rescue", target_os = "linux"))]
+            remote,
             #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
             handoff,
             #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -334,7 +391,7 @@ impl<S: Parkable> Parking<S> {
         };
         let entry = &mut inner.entries[idx as usize];
         entry.deadline = deadline;
-        let waker = entry_waker(self.id, idx, entry.generation);
+        let waker = entry_waker(self.id, idx, entry.generation, S::SHARED);
         (Reserved(idx), waker)
     }
 
@@ -347,9 +404,12 @@ impl<S: Parkable> Parking<S> {
 
     /// Parks a connection in the entry `reserved`, until its idle deadline
     /// at most.
-    pub(crate) fn park(&self, reserved: Reserved, stream: S, slot: Slot) {
-        stream.parked();
+    pub(crate) fn park(&self, reserved: Reserved, mut stream: S, slot: Slot) {
         let idx = reserved.0;
+        let generation = self.inner.borrow().entries[idx as usize].generation;
+        // Out of the borrow: a stream that finds it has something to read
+        // already wakes its entry here.
+        stream.parked(&entry_waker(self.id, idx, generation, S::SHARED));
         let deadline = {
             let mut inner = self.inner.borrow_mut();
             let entry = &mut inner.entries[idx as usize];
@@ -445,6 +505,15 @@ impl<S: Parkable> Parking<S> {
         self.wake_sweeper();
     }
 
+    /// The sweeper's task is over: no thread keeps its waker.
+    fn sweeper_gone(&self) {
+        self.sweeper.set(None);
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if let Some(remote) = &self.remote {
+            lock(&remote.inner).sweeper = None;
+        }
+    }
+
     /// Wakes the sweeper: a connection was woken or parked, or the accept
     /// loop's slots are gone (it then ends once nothing is parked).
     pub(crate) fn wake_sweeper(&self) {
@@ -469,11 +538,14 @@ impl<S: Parkable> Parking<S> {
 
     /// Closes the parked connections whose deadline (or `shut_at`, the
     /// end of the shutdown's linger) is not after `now`, and returns the
-    /// next deadline.
+    /// next deadline. Before a shutdown, a connection whose stream says it
+    /// was not idle until now ([`Parkable::expires`]) is served again
+    /// instead.
     fn expire(&self, now: Instant, shut_at: Option<Instant>) -> Option<Instant> {
         let now_ms = self.millis(now);
         let shut_ms = shut_at.map(|at| self.millis(at));
         let mut expired = Vec::new();
+        let mut revived = Vec::new();
         let next = {
             let mut inner = self.inner.borrow_mut();
             loop {
@@ -498,16 +570,50 @@ impl<S: Parkable> Parking<S> {
                     break Some(now + Duration::from_millis(u64::from(wait)));
                 }
                 inner.queue.pop_front();
-                if let Some(conn) = inner.entries[idx as usize].conn.take() {
+                if let Some(mut conn) = inner.entries[idx as usize].conn.take() {
                     free(&mut inner, idx);
                     inner.parked -= 1;
-                    expired.push(conn);
+                    if shut_ms.is_none() && !conn.0.expires() {
+                        revived.push(conn);
+                    } else {
+                        expired.push(conn);
+                    }
                 }
             }
         };
         // Closed out of the borrow: dropping a slot may wake the accept loop.
         drop(expired);
+        for (stream, slot) in revived {
+            (self.revive)(stream, slot, Vec::new());
+        }
         next
+    }
+
+    /// Moves the entries other threads woke to `ready`, and makes sure the
+    /// next of them wakes the sweeper, whose task `waker` is.
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    fn take_remote(&self, waker: &Waker) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let woken = {
+            let mut inner = lock(&remote.inner);
+            if !inner
+                .sweeper
+                .as_ref()
+                .is_some_and(|sweeper| sweeper.will_wake(waker))
+            {
+                inner.sweeper = Some(waker.clone());
+            }
+            std::mem::take(&mut inner.woken)
+        };
+        for (idx, generation) in woken {
+            if let Some(Some(full)) = WakeEntry::generation(self, idx) {
+                if full & 0xffff == generation {
+                    self.ready.borrow_mut().push((idx, Some(full)));
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -589,11 +695,22 @@ impl<S: Parkable> WakeEntry for Parking<S> {
     fn woken(&self, idx: u32, generation: Option<u32>) {
         Parking::woken(self, idx, generation);
     }
+
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    fn shared(&self) -> bool {
+        S::SHARED
+    }
 }
 
 impl<S> Drop for Parking<S> {
     fn drop(&mut self) {
         let id = self.id;
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if let Some(remote) = self.remote.take() {
+            lock(&REMOTES).retain(|(i, r)| *i != id && r.strong_count() > 0);
+            // The sweeper's task is gone, or going.
+            lock(&remote.inner).sweeper = None;
+        }
         let _ = REGISTRY.try_with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 r.retain(|(i, p)| *i != id && p.strong_count() > 0);
@@ -604,16 +721,34 @@ impl<S> Drop for Parking<S> {
 
 /// An id no live `Parking` of this thread has: ids wrap after 65,536, and
 /// a waker must not reach another `Parking` than its own. (One that was
-/// dropped left no waker behind: it closed its sockets.)
-fn unused_id() -> u16 {
+/// dropped left no waker behind: it closed its sockets.) With `remote`,
+/// for a `Parking` other threads wake entries of, an id no such `Parking`
+/// of any thread has, under which `remote` is registered.
+fn unused_id(
+    #[cfg(all(feature = "rescue", target_os = "linux"))] remote: Option<&Arc<Remote>>,
+) -> u16 {
     REGISTRY.with(|r| {
         let mut r = r.borrow_mut();
         r.retain(|(_, p)| p.strong_count() > 0);
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        let mut remotes = remote.map(|_| lock(&REMOTES));
+        #[cfg(all(feature = "rescue", target_os = "linux"))]
+        if let Some(remotes) = &mut remotes {
+            remotes.retain(|(_, r)| r.strong_count() > 0);
+        }
         loop {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            if r.iter().all(|(i, _)| *i != id) {
-                return id;
+            if r.iter().any(|(i, _)| *i == id) {
+                continue;
             }
+            #[cfg(all(feature = "rescue", target_os = "linux"))]
+            if let (Some(remotes), Some(remote)) = (&mut remotes, remote) {
+                if remotes.iter().any(|(i, _)| *i == id) {
+                    continue;
+                }
+                remotes.push((id, Arc::downgrade(remote)));
+            }
+            return id;
         }
     })
 }
@@ -634,7 +769,7 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
     struct Clear<S: Parkable>(Rc<Parking<S>>);
     impl<S: Parkable> Drop for Clear<S> {
         fn drop(&mut self) {
-            self.0.sweeper.set(None);
+            self.0.sweeper_gone();
             self.0.clear();
         }
     }
@@ -651,6 +786,8 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
         )]
         loop {
             let swept = poll_fn(|cx| loop {
+                #[cfg(all(feature = "rescue", target_os = "linux"))]
+                parking.take_remote(cx.waker());
                 std::mem::swap(&mut woken, &mut *parking.ready.borrow_mut());
                 for (idx, generation) in woken.drain(..) {
                     if let Some((stream, slot)) = parking.take(idx, generation) {
@@ -720,7 +857,7 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
             }
         }
         // Ended with nothing parked.
-        parking.sweeper.set(None);
+        parking.sweeper_gone();
     }
 }
 
@@ -849,30 +986,59 @@ fn far_future(now: Instant) -> Instant {
 // index), looked up in this thread's registry when woken. Woken only by the
 // driver of this worker; a wake-up on another thread finds nothing and is
 // ignored.
+//
+// The waker of an entry other threads wake too (`Parkable::SHARED`) has a
+// vtable of its own: woken on another thread than its `Parking`'s, it finds
+// the `Parking`'s `Remote` in the registry of the process, leaves the entry
+// there and wakes the sweeper's task, which is one any thread can wake.
 
 const VTABLE: RawWakerVTable = RawWakerVTable::new(clone_raw, wake_raw, wake_raw, drop_raw);
 
-fn entry_waker(id: u16, idx: u32, generation: u32) -> Waker {
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+const SHARED_VTABLE: RawWakerVTable =
+    RawWakerVTable::new(clone_shared, wake_shared, wake_shared, drop_raw);
+
+fn entry_waker(id: u16, idx: u32, generation: u32, shared: bool) -> Waker {
     // 64-bit targets only (`Server::serve` parks nothing elsewhere).
     let data =
         ((u64::from(id) << 48) | (u64::from(generation & 0xffff) << 32) | u64::from(idx)) as usize;
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    let vtable = if shared { &SHARED_VTABLE } else { &VTABLE };
+    #[cfg(not(all(feature = "rescue", target_os = "linux")))]
+    let vtable = {
+        debug_assert!(!shared);
+        &VTABLE
+    };
     // SAFETY: the data word is a plain number, never dereferenced, and the
-    // vtable's functions are sound for any data word.
-    unsafe { Waker::from_raw(RawWaker::new(data as *const (), &VTABLE)) }
+    // vtables' functions are sound for any data word, on any thread.
+    unsafe { Waker::from_raw(RawWaker::new(data as *const (), vtable)) }
 }
 
 fn clone_raw(data: *const ()) -> RawWaker {
     RawWaker::new(data, &VTABLE)
 }
 
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+fn clone_shared(data: *const ()) -> RawWaker {
+    RawWaker::new(data, &SHARED_VTABLE)
+}
+
 fn drop_raw(_: *const ()) {}
 
-fn wake_raw(data: *const ()) {
+/// The `Parking`, the 16 bits of the generation and the entry a waker's
+/// data word names.
+fn named(data: *const ()) -> (u16, u32, u32) {
     let data = data as usize as u64;
-    let id = (data >> 48) as u16;
-    let generation = ((data >> 32) & 0xffff) as u32;
-    let idx = data as u32;
-    let parking = REGISTRY
+    (
+        (data >> 48) as u16,
+        ((data >> 32) & 0xffff) as u32,
+        data as u32,
+    )
+}
+
+/// The `Parking` of this thread with the id `id`.
+fn local(id: u16) -> Option<Rc<dyn WakeEntry>> {
+    REGISTRY
         .try_with(|r| {
             r.try_borrow()
                 .ok()?
@@ -881,15 +1047,50 @@ fn wake_raw(data: *const ()) {
                 .and_then(|(_, p)| p.upgrade())
         })
         .ok()
-        .flatten();
-    if let Some(parking) = parking {
-        match parking.generation(idx) {
-            Some(Some(full)) if full & 0xffff == generation => parking.woken(idx, Some(full)),
-            Some(_) => {}
-            // Borrowed (never by the driver's wake-ups in practice): revive
-            // whatever is in the entry, a spurious revival only costs a task.
-            None => parking.woken(idx, None),
-        }
+        .flatten()
+}
+
+fn wake_local(parking: &dyn WakeEntry, idx: u32, generation: u32) {
+    match parking.generation(idx) {
+        Some(Some(full)) if full & 0xffff == generation => parking.woken(idx, Some(full)),
+        Some(_) => {}
+        // Borrowed (never by the driver's wake-ups in practice): revive
+        // whatever is in the entry, a spurious revival only costs a task.
+        None => parking.woken(idx, None),
+    }
+}
+
+fn wake_raw(data: *const ()) {
+    let (id, generation, idx) = named(data);
+    if let Some(parking) = local(id) {
+        wake_local(&*parking, idx, generation);
+    }
+}
+
+#[cfg(all(feature = "rescue", target_os = "linux"))]
+fn wake_shared(data: *const ()) {
+    let (id, generation, idx) = named(data);
+    // On the thread of its `Parking`: the driver's wake-up. A `Parking` of
+    // this thread that other threads do not wake may have the same id as
+    // one of another thread that they do.
+    if let Some(parking) = local(id).filter(|parking| parking.shared()) {
+        wake_local(&*parking, idx, generation);
+        return;
+    }
+    let remote = lock(&REMOTES)
+        .iter()
+        .find(|(i, _)| *i == id)
+        .and_then(|(_, r)| r.upgrade());
+    let Some(remote) = remote else {
+        return;
+    };
+    let sweeper = {
+        let mut inner = lock(&remote.inner);
+        inner.woken.push((idx, generation));
+        inner.sweeper.take()
+    };
+    if let Some(sweeper) = sweeper {
+        sweeper.wake();
     }
 }
 

@@ -252,6 +252,13 @@ fn main() -> std::io::Result<()> {
                 if let Some(n) = std::env::var("GIONG_IDLE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()) {
                     server = server.idle_timeout(std::time::Duration::from_secs(n));
                 }
+                // GIONG_PARK_AFTER_MS=N: `Server::park_idle_after` of N ms
+                // instead of the default second, for runs that want idle
+                // connections parked and taken up again all the time
+                // (bench/results/rescue/soak.sh).
+                if let Some(ms) = std::env::var("GIONG_PARK_AFTER_MS").ok().and_then(|v| v.parse().ok()) {
+                    server = server.park_idle_after(std::time::Duration::from_millis(ms));
+                }
                 // GIONG_RESCUE_AFTER_US=N, built with `--features rescue`:
                 // `Server::rescue_after` of N µs, off without it
                 // (bench/results/rescue).

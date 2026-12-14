@@ -90,7 +90,13 @@ mariadb() {
         echo "deb [signed-by=/etc/apt/keyrings/mariadb-keyring.pgp] https://deb.mariadb.org/$series/ubuntu $codename main" |
             sudo tee /etc/apt/sources.list.d/mariadb.list
         "$net" apt-conf
-        "$net" retry -n 4 -t 300 -- sudo apt-get update -q
+        # Only MariaDB's repository: the packages below come from nowhere
+        # else, and a repository of the runner image that fails would fail
+        # a refresh of them all (issue #916). The other package lists stay
+        # as the image has them.
+        "$net" retry -n 4 -t 300 -- sudo apt-get update -q \
+            -o Dir::Etc::SourceList=/etc/apt/sources.list.d/mariadb.list \
+            -o Dir::Etc::SourceParts=/dev/null -o APT::Get::List-Cleanup=0
         local pkgs=() base p v
         for base in mariadb-server-core mariadb-server mariadb-client-core mariadb-client \
             mariadb-common libmariadb3; do
