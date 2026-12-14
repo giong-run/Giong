@@ -1245,6 +1245,57 @@ fn at_the_connection_limit_a_new_connection_keeps_its_place_until_its_first_requ
     assert!(r.text().starts_with("GET /second "), "{}", r.text());
 }
 
+/// A new connection that has waited past `park_idle_after` without its
+/// first request parks, and still keeps its place at the limit (#936: it
+/// was marked idle as it parked and closed to make room, so a slow client
+/// lost its first request).
+#[cfg(unix)]
+#[test]
+fn at_the_connection_limit_a_parked_new_connection_keeps_its_place() {
+    let server = TestServer::start(
+        Server::new()
+            .max_connections(1)
+            .park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let mut first = server.client();
+    // Long past `park_idle_after`: the first connection has parked.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut second = server.client();
+    second.send("GET /second HTTP/1.1\r\nHost: t\r\n\r\n");
+    second
+        .stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut got = [0u8; 64];
+    match second.stream.read(&mut got) {
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "{e}"
+        ),
+        Ok(n) => panic!(
+            "the second connection got an answer while the first held the only place: {:?}",
+            String::from_utf8_lossy(&got[..n])
+        ),
+    }
+
+    // The first connection is still served, then gives its place once idle.
+    first.send("GET /first HTTP/1.1\r\nHost: t\r\n\r\n");
+    let r = first.reply();
+    assert!(r.text().starts_with("GET /first "), "{}", r.text());
+    first.expect_closed();
+    second
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let r = second.reply();
+    assert!(r.text().starts_with("GET /second "), "{}", r.text());
+}
+
 /// At the limit, idle keep-alive connections do not keep new clients out:
 /// the one idle longest is closed to make room, as nginx does.
 #[cfg(unix)]
