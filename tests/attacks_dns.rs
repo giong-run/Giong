@@ -207,6 +207,23 @@ fn cpu_bound(optimised: Duration) -> Duration {
     }
 }
 
+/// The least CPU time of a lookup: `cpu`, what it cost, or while that is
+/// over `bound`, the least of it and up to two more runs of the same lookup
+/// (`again`). On a virtual machine, time the host takes from the vCPU counts
+/// as the thread's: on the arm64 runner, two lookups that cost 0.5 to 2.7 ms
+/// took 20 and 22 ms in the same moment (#952). A cost of the resolver's
+/// own comes back on every run, so the least of three still shows it.
+fn least_cpu(cpu: Duration, bound: Duration, mut again: impl FnMut() -> Duration) -> Duration {
+    let mut least = cpu;
+    for _ in 0..2 {
+        if least <= bound {
+            break;
+        }
+        least = least.min(again());
+    }
+    least
+}
+
 /// RUSTSEC-2026-0517 (hickory-net, 2026): one malformed datagram from the
 /// server's address aborted the lookup. Here a thousand datagrams come
 /// before the real answer: garbage, short ones, wrong ids, other names,
@@ -256,7 +273,11 @@ fn forged_datagrams_before_the_answer() {
     // 4-6 ms in a release build on a quiet 4-vCPU VM, but 23.5 ms once in
     // the queue's fallback (sandbox) job (2026-12-10), where every datagram
     // goes through readiness and the seccomp filter on a busy runner.
-    assert!(cpu <= cpu_bound(Duration::from_millis(60)), "{cpu:?}");
+    let bound = cpu_bound(Duration::from_millis(60));
+    let cpu = least_cpu(cpu, bound, || {
+        lookup(addr, "forged.example", Duration::from_secs(5)).2
+    });
+    assert!(cpu <= bound, "{cpu:?}");
 }
 
 /// RUSTSEC-2026-0491 (hickory-proto, 2026): the counts in a DNS header
@@ -313,7 +334,11 @@ fn an_answer_of_thousands_of_records() {
     // test VMs, where time the host takes from the vCPU counts as the
     // thread's: 5 ms failed there once. Reading 4,000 records in time that
     // grows with their square would take seconds.
-    assert!(cpu <= cpu_bound(Duration::from_millis(15)), "{cpu:?}");
+    let bound = cpu_bound(Duration::from_millis(15));
+    let cpu = least_cpu(cpu, bound, || {
+        lookup(addr, "many.example", Duration::from_secs(5)).2
+    });
+    assert!(cpu <= bound, "{cpu:?}");
 }
 
 /// CNAME records that loop, and a chain longer than any resolver follows:
@@ -344,7 +369,11 @@ fn cname_loops_and_chains() {
     let addr = serve(Arc::new(chain), Arc::new(chain));
     let (result, _, cpu) = lookup(addr, "chain.example", Duration::from_secs(2));
     assert!(result.is_err(), "{result:?}");
-    assert!(cpu <= cpu_bound(Duration::from_millis(5)), "{cpu:?}");
+    let bound = cpu_bound(Duration::from_millis(5));
+    let cpu = least_cpu(cpu, bound, || {
+        lookup(addr, "chain.example", Duration::from_secs(2)).2
+    });
+    assert!(cpu <= bound, "{cpu:?}");
 }
 
 /// Names whose compression pointers loop: each such answer is ignored, and
@@ -367,7 +396,11 @@ fn compression_pointer_loops() {
     let addr = serve(loops.clone(), loops);
     let (result, _, cpu) = lookup(addr, "pointers.example", Duration::from_secs(5));
     assert_eq!(result.unwrap(), vec![IpAddr::from(REAL)]);
-    assert!(cpu <= cpu_bound(Duration::from_millis(20)), "{cpu:?}");
+    let bound = cpu_bound(Duration::from_millis(20));
+    let cpu = least_cpu(cpu, bound, || {
+        lookup(addr, "pointers.example", Duration::from_secs(5)).2
+    });
+    assert!(cpu <= bound, "{cpu:?}");
 }
 
 /// RUSTSEC-2026-0513 (hickory-resolver, 2026): an answer truncated over
