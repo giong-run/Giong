@@ -118,6 +118,58 @@ fn a_dropped_wait_loses_nothing_and_leaves_nothing_behind() {
     });
 }
 
+/// `readable_unbound`: the same wait as a future that does not borrow the
+/// stream, kept beside it by a holder that polls it by hand. It wakes the
+/// waker it was last polled with, and dropped before its event it leaves
+/// nothing with the driver (`on_each_driver` checks).
+#[test]
+fn an_unbound_wait_is_kept_beside_its_stream() {
+    use std::future::{poll_fn, Future};
+    use std::pin::Pin;
+
+    struct Kept {
+        // Before the stream: the wait ends before its descriptor closes.
+        wait: Option<giong::net::Readable>,
+        stream: TcpStream,
+    }
+    on_each_driver(|stream, mut peer| async move {
+        let mut kept = Kept { wait: None, stream };
+        for _ in 0..50 {
+            // SAFETY: `kept` drops its wait before its stream, here and
+            // below.
+            kept.wait = Some(unsafe { kept.stream.readable_unbound() });
+            let wait = kept.wait.as_mut().unwrap();
+            assert!(timeout(
+                Duration::from_micros(200),
+                poll_fn(|cx| Pin::new(&mut *wait).poll(cx))
+            )
+            .await
+            .is_err());
+        }
+        // The last of them is still armed when the data arrives.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            peer.write_all(b"hello").unwrap();
+            peer
+        });
+        let wait = kept.wait.as_mut().unwrap();
+        timeout(SOON, poll_fn(|cx| Pin::new(&mut *wait).poll(cx)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(take(&kept.stream, 5).await, b"hello");
+        // And one dropped with its stream, in that order.
+        // SAFETY: as above.
+        kept.wait = Some(unsafe { kept.stream.readable_unbound() });
+        let wait = kept.wait.as_mut().unwrap();
+        assert!(timeout(QUIET, poll_fn(|cx| Pin::new(&mut *wait).poll(cx)))
+            .await
+            .is_err());
+        drop(kept);
+        drop(writer.join().unwrap());
+    });
+}
+
 #[test]
 fn readable_ends_when_data_arrives_and_leaves_it_in_the_socket() {
     on_each_driver(|stream, mut peer| async move {

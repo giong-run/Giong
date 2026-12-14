@@ -407,7 +407,7 @@ pub(crate) fn io_kind(io: &Io) -> (u8, i64) {
         Io::SendTo { fd, .. } => (5, fd_num(fd)),
         Io::RecvMsg { fd, .. } => (6, fd_num(fd)),
         #[cfg(unix)]
-        Io::Readable { fd } => (7, fd_num(fd)),
+        Io::Readable { fd, .. } => (7, fd_num(fd)),
         Io::ReadReady { fd, .. } => (8, fd_num(fd)),
         Io::Read { fd, .. } => (9, fd_num(fd)),
         Io::Write { fd, .. } => (10, fd_num(fd)),

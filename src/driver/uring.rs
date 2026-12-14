@@ -930,7 +930,7 @@ fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
             addr_len,
         } => Sqe::send(fd, buf, len, libc::MSG_NOSIGNAL).dest(addr, addr_len),
         Io::RecvMsg { fd, msg, flags } => Sqe::recvmsg(fd, msg, flags as u32),
-        Io::Readable { fd } => Sqe::poll_add(fd, libc::POLLIN as u32),
+        Io::Readable { fd, .. } => Sqe::poll_add(fd, libc::POLLIN as u32),
         Io::ReadReady { fd, buf, len } => Sqe::read(fd, buf, len, 0),
         Io::Read {
             fd,
@@ -4017,7 +4017,10 @@ mod tests {
                 msg: p.cast(),
                 flags: 0,
             },
-            Io::Readable { fd: 3 },
+            Io::Readable {
+                fd: 3,
+                alone: false,
+            },
             Io::ReadReady {
                 fd: 3,
                 buf: p,

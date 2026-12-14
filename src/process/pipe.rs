@@ -46,7 +46,10 @@ impl End {
         let io = if write {
             Io::Writable { fd: self.fd }
         } else {
-            Io::Readable { fd: self.fd }
+            Io::Readable {
+                fd: self.fd,
+                alone: false,
+            }
         };
         // SAFETY: the operation points at no memory.
         let (res, _, ()) = unsafe { Op::new(io, ()) }.await;

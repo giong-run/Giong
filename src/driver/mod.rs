@@ -479,9 +479,18 @@ pub(crate) enum Io {
     /// pidfd whose process exited, or a non-blocking pipe that returned
     /// `EAGAIN`. Completes with a non-negative value when the caller should
     /// look again. Used by `giong::process`, Linux only for now.
+    ///
+    /// `alone`: the descriptor has one task waiting to read it at a time,
+    /// as a stream has for its receives. The readiness drivers then keep
+    /// only the waker of the latest poll, in the registration itself, where
+    /// they otherwise keep every waker they were given until the next
+    /// event: one that outlives its wait would keep its task's memory, and
+    /// a second one costs the list its allocation (`TcpStream::readable`,
+    /// which giong-http waits on with a task and then, parked, without).
+    /// io_uring has one request per wait either way.
     #[cfg(unix)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Readable { fd: RawFile },
+    Readable { fd: RawFile, alone: bool },
     /// A `read(2)` from a descriptor that has readiness, such as an eventfd
     /// or a pipe.
     ReadReady { fd: RawFile, buf: *mut u8, len: u32 },

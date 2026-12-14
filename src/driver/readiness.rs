@@ -249,6 +249,10 @@ pub(crate) const MAX_EVENTS: usize = 1024;
 enum Dir {
     Read,
     Write,
+    /// To read, as the descriptor's one reader at a time
+    /// (`Io::Readable::alone`): the latest poll's waker replaces the ones
+    /// before, as in [`wait_alone`](Readiness::wait_alone).
+    Alone,
 }
 
 /// What the driver knows about a descriptor number.
@@ -749,6 +753,7 @@ impl<P: Poller> Readiness<P> {
                     push_inline(&mut reg.writers, waker.clone());
                 }
             }
+            Dir::Alone => reg.readers.only(waker),
         }
     }
 
@@ -817,7 +822,7 @@ impl<P: Poller> Readiness<P> {
             | Io::SendMsg { fd, .. }
             | Io::SendTo { fd, .. }
             | Io::RecvMsg { fd, .. }
-            | Io::Readable { fd }
+            | Io::Readable { fd, .. }
             | Io::ReadReady { fd, .. }
             | Io::Read { fd, .. }
             | Io::Write { fd, .. } => fd,
@@ -917,7 +922,8 @@ impl<P: Poller> Readiness<P> {
                     retry(|| libc::recvmsg(fd, msg, flags | libc::MSG_DONTWAIT)),
                     Dir::Read,
                 ),
-                Io::Readable { fd } => {
+                Io::Readable { fd, alone } => {
+                    let dir = if alone { Dir::Alone } else { Dir::Read };
                     // Waits for the next "readable" edge (`connecting`
                     // marks a wait that has begun). A descriptor that is
                     // readable already reports it at once, since
@@ -936,7 +942,7 @@ impl<P: Poller> Readiness<P> {
                     let dry = reg.as_ref().is_some_and(|reg| reg.dry);
                     if *connecting {
                         if dry {
-                            return Attempt::Wait(fd, Dir::Read);
+                            return Attempt::Wait(fd, dir);
                         }
                         return Attempt::Done(0);
                     }
@@ -956,7 +962,7 @@ impl<P: Poller> Readiness<P> {
                         }
                     }
                     *connecting = true;
-                    return Attempt::Wait(fd, Dir::Read);
+                    return Attempt::Wait(fd, dir);
                 }
                 // A pipe or a socket: offsets do not apply.
                 Io::ReadReady { fd, buf, len } | Io::Read { fd, buf, len, .. } => (
@@ -2159,7 +2165,7 @@ mod tests {
         let fd = sock.as_raw_fd();
         let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
         driver.register(fd).unwrap();
-        let io = Io::Readable { fd };
+        let io = Io::Readable { fd, alone: false };
         let long = || Park::Wait(Some(Duration::from_secs(10)));
 
         // Nothing to read: the kernel says so, and the wait begins.
@@ -2207,5 +2213,65 @@ mod tests {
             driver.park(long());
         }
         driver.forget(fd);
+    }
+
+    /// A wait to read as a descriptor's one reader (`Io::Readable::alone`)
+    /// keeps the waker of its latest poll only: an earlier one would keep
+    /// its task alive for as long as the wait lasts. The other kind keeps
+    /// every waker it was polled with.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait")]
+    fn a_wait_as_the_one_reader_keeps_its_latest_waker_only() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let long = || Park::Wait(Some(Duration::from_secs(10)));
+
+        for alone in [true, false] {
+            let (sock, mut peer) = stream_pair();
+            let fd = sock.as_raw_fd();
+            let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+            driver.register(fd).unwrap();
+            let (task, entry) = (
+                Arc::new(Count(AtomicUsize::new(0))),
+                Arc::new(Count(AtomicUsize::new(0))),
+            );
+            let Start::Submitted(key) =
+                driver.start(&Io::Readable { fd, alone }, &Waker::from(task.clone()))
+            else {
+                panic!("readable with nothing sent");
+            };
+            assert_eq!(Arc::strong_count(&task), 2, "alone: {alone}");
+            assert!(driver
+                .poll_op(key, &Waker::from(entry.clone()))
+                .is_pending());
+            assert_eq!(
+                Arc::strong_count(&task),
+                if alone { 1 } else { 2 },
+                "alone: {alone}"
+            );
+            assert_eq!(Arc::strong_count(&entry), 2, "alone: {alone}");
+
+            peer.write_all(b"a").unwrap();
+            while entry.0.load(Ordering::SeqCst) == 0 {
+                driver.park(long());
+            }
+            assert_eq!(
+                task.0.load(Ordering::SeqCst),
+                if alone { 0 } else { 1 },
+                "alone: {alone}"
+            );
+            assert!(driver.poll_op(key, &Waker::from(entry.clone())).is_ready());
+            driver.forget(fd);
+        }
     }
 }

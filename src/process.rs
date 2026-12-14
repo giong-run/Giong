@@ -477,7 +477,7 @@ impl std::fmt::Debug for Child {
 /// Waits until `fd` is readable: for a pidfd, until the process exits.
 async fn readable(fd: RawFd) -> io::Result<()> {
     // SAFETY: the operation points at no memory.
-    let (res, _, ()) = unsafe { Op::new(Io::Readable { fd }, ()) }.await;
+    let (res, _, ()) = unsafe { Op::new(Io::Readable { fd, alone: false }, ()) }.await;
     if res < 0 && res != -libc::EINTR {
         return Err(os_err(res));
     }
