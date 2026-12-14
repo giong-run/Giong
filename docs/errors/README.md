@@ -354,6 +354,23 @@ New in giong 1.6: JSON parsing and writing. Its codes are `giong_json::ErrorKind
 | [GIONG-E4309](E4309.md) | `ErrorKind::Mismatch` | the JSON does not fit the Rust type |
 | [GIONG-E4310](E4310.md) | `ErrorKind::Unwritable` | the value cannot be written as JSON |
 
+## giong-gateway
+
+New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model engines. Its codes are `giong_gateway::ErrorKind`; a client of the gateway sees them in the error it gets and in the `giong-error` header.
+
+| Code | `ErrorKind::` | Meaning |
+|---|---|---|
+| [GIONG-E4400](E4400.md) | `ErrorKind::Config` | the gateway's configuration is not valid |
+| [GIONG-E4401](E4401.md) | `ErrorKind::UnknownModel` | the gateway serves no model by this name |
+| [GIONG-E4403](E4403.md) | `ErrorKind::QueueFull` | every engine is busy and the queue is full |
+| [GIONG-E4404](E4404.md) | `ErrorKind::QueueTimeout` | the request waited too long for an engine |
+| [GIONG-E4407](E4407.md) | `ErrorKind::Unauthorized` | a public address needs API keys |
+| [GIONG-E4408](E4408.md) | `ErrorKind::BadRequest` | the request is not one the gateway can route |
+| [GIONG-E4409](E4409.md) | `ErrorKind::Untranslatable` | the engine does not speak the request's API |
+| [GIONG-E4410](E4410.md) | `ErrorKind::EngineFailed` | the engine could not be reached |
+| [GIONG-E4411](E4411.md) | `ErrorKind::EngineTimeout` | the engine did not answer in time |
+| [GIONG-E4415](E4415.md) | `ErrorKind::StreamBroken` | the engine's streamed answer broke off |
+
 ## giong-grpc
 
 New in giong 1.1. A call that fails ends with a gRPC status; the statuses giong-grpc raises itself carry one of these codes at the start of their message and in `Status::error_code`.

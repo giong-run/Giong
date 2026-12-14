@@ -4225,6 +4225,164 @@ The error has no line, column or byte: it comes from a value, not from text.
 
 [All error codes](README.md)
 "#),
+    (4400, r#"# GIONG-E4400: the gateway's configuration is not valid
+
+Raised by giong-gateway, when the gateway is built (`Builder::build`, `Gateway::from_config`) or starts to serve (`Gateway::serve`). In code: `giong_gateway::ErrorKind::Config`.
+
+## What happened
+
+The configuration has something the gateway cannot serve. The detail names it: no model at all, a model without a backend, a name or alias used by two models, an empty name, a backend URL that is not `http://` or `https://` with a host (or that has a user name, a query or a fragment), a backend with 0 slots, or, in a configuration file, a field the gateway does not know or a value of the wrong type. A file that cannot be read or is not JSON, and an address `serve` cannot listen on, are reported with this code too.
+
+Unknown fields are refused on purpose: a misspelt `max_wait_ms` would otherwise be ignored, and the gateway would run with a default nobody chose.
+
+## How to fix it
+
+- Correct the field the detail names; the configuration file's fields are listed under `Gateway::from_config`.
+- For an address in use, stop the other process or pick another port.
+
+[All error codes](README.md)
+"#),
+    (4401, r#"# GIONG-E4401: the gateway serves no model by this name
+
+Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::UnknownModel`.
+
+## What happened
+
+The request's `model` is neither the name nor an alias of any model the gateway serves. The client gets `404` (OpenAI's `invalid_request_error`, Anthropic's `not_found_error`); the message lists the names the gateway does serve.
+
+Agents often send a cloud model's name by default (`claude-sonnet-4-5`, `gpt-4o-mini`).
+
+## How to fix it
+
+- Use a name from `GET /v1/models`.
+- Or give the model an alias for the name the agent sends: `Model::alias`, or `"aliases"` in the configuration file.
+
+[All error codes](README.md)
+"#),
+    (4403, r#"# GIONG-E4403: every engine is busy and the queue is full
+
+Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::QueueFull`.
+
+## What happened
+
+Every slot of the model's engines is taken, and `max_waiting` requests already wait for one, so the request is refused at once instead of waiting. The client gets `503` (Anthropic: `529 overloaded_error`) with `Retry-After: 1`; OpenAI and Anthropic SDKs retry such answers themselves.
+
+An engine works on as many requests at once as it has slots (`Backend::slots`: llama.cpp's `--parallel`, `OLLAMA_NUM_PARALLEL`); the gateway never sends it more, and holds the rest in one queue per model.
+
+## How to fix it
+
+- Retry after a short wait (the SDKs do).
+- For more room: more slots per engine (if its memory allows), more engines (`Model::backend`), or a longer queue (`Builder::queue`, `queue.max_waiting`).
+
+[All error codes](README.md)
+"#),
+    (4404, r#"# GIONG-E4404: the request waited too long for an engine
+
+Raised by giong-gateway, while a request waits for a slot. In code: `giong_gateway::ErrorKind::QueueTimeout`.
+
+## What happened
+
+The request waited in the model's queue for `max_wait` (30 seconds by default) and no slot came free. The client gets `503` (Anthropic: `529 overloaded_error`) with `Retry-After: 1`.
+
+## How to fix it
+
+- Retry later.
+- For shorter waits, add slots or engines; to wait longer, raise `max_wait` (`Builder::queue`, `queue.max_wait_ms`).
+
+[All error codes](README.md)
+"#),
+    (4407, r#"# GIONG-E4407: a public address needs API keys
+
+Raised by giong-gateway, when `Gateway::serve` starts. In code: `giong_gateway::ErrorKind::Unauthorized`.
+
+## What happened
+
+`serve` was asked to listen on an address that other machines can reach (anything but `127.0.0.1`, `::1` and the rest of loopback). This version of the gateway checks no API keys, so a public address would serve the models to anyone who finds the port.
+
+## How to fix it
+
+- Listen on `127.0.0.1:PORT` (or `[::1]:PORT`).
+- To serve other machines, put the gateway behind a proxy that checks who calls (TLS and a key), and keep the gateway itself on loopback.
+
+[All error codes](README.md)
+"#),
+    (4408, r#"# GIONG-E4408: the request is not one the gateway can route
+
+Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::BadRequest`.
+
+## What happened
+
+The body of a `POST` to an API route is not a request the gateway can route. The detail says which and at which byte: the body is not UTF-8, not one JSON object, not valid JSON (read as strictly as giong-json reads it), nests deeper than 128 levels, repeats a key at the top level, has no `model`, has a `model` that is not a string, or a `stream` that is not `true`, `false` or `null`. The client gets `400` (`invalid_request_error` in both APIs).
+
+The gateway passes the body to the engine as it is, so it judges it as a strict parser would: a body that the gateway and the engine could read differently (two `model` keys, say) is refused rather than routed by one reading and served by the other.
+
+## How to fix it
+
+- Send one JSON object with a `"model"` string, as the OpenAI and Anthropic APIs ask.
+- If an SDK sent it, check the SDK's version and the body it logs.
+
+[All error codes](README.md)
+"#),
+    (4409, r#"# GIONG-E4409: the engine does not speak the request's API
+
+Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::Untranslatable`.
+
+## What happened
+
+The request is in the Anthropic Messages API (`/v1/messages`), and the engine that would serve it speaks only the OpenAI API (`Engine::Mlx`, `Engine::OpenAiCompatible`). The client gets `400`. llama.cpp, Ollama, vLLM and SGLang speak both, and get either as it is.
+
+## How to fix it
+
+- Send the request in the OpenAI API (`/v1/chat/completions`) for this model.
+- Or serve the model with an engine that speaks both APIs, or say which engine the backend is (`Backend::engine`) if it does.
+
+[All error codes](README.md)
+"#),
+    (4410, r#"# GIONG-E4410: the engine could not be reached
+
+Raised by giong-gateway, while a request is sent to an engine. In code: `giong_gateway::ErrorKind::EngineFailed`.
+
+## What happened
+
+The engine at the backend's URL refused the connection, closed it before its answer began, sent something that is not HTTP, or sent a whole answer larger than 64 MiB. The client gets `502` (Anthropic: `api_error`). An engine that answers with an error status of its own (a `400` for a bad parameter, say) is not this: its answer reaches the client as it is.
+
+## How to fix it
+
+- Check that the engine runs and listens on the backend's URL: `curl URL/health` for llama.cpp, `URL/api/version` for Ollama.
+- Its log says why it stopped (running out of memory loading the model is common).
+
+[All error codes](README.md)
+"#),
+    (4411, r#"# GIONG-E4411: the engine did not answer in time
+
+Raised by giong-gateway, while a request is sent to an engine. In code: `giong_gateway::ErrorKind::EngineTimeout`.
+
+## What happened
+
+The engine began no answer within 10 minutes, or a streamed answer sent nothing for 10 minutes. The client gets `504`. Without `"stream": true`, an engine sends nothing until the whole answer is generated, so a long answer from a slow model can take that long.
+
+## How to fix it
+
+- Ask with `"stream": true`: the answer then begins with the first token.
+- Check the engine's log for a stuck request.
+
+[All error codes](README.md)
+"#),
+    (4415, r#"# GIONG-E4415: the engine's streamed answer broke off
+
+Raised by giong-gateway, while a streamed answer is copied to the client. In code: `giong_gateway::ErrorKind::StreamBroken`.
+
+## What happened
+
+The engine's streamed answer stopped in the middle: the connection closed or broke before the end of the stream. The client's answer has already begun, so it cannot get an error status: the gateway ends the client's body as broken (without the end of the chunked body), which SDKs report as an incomplete stream. `Gateway::status` counts these per model (`broken_streams`).
+
+## How to fix it
+
+- Check the engine's log: it may have run out of memory or crashed.
+- Retry the request.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.
