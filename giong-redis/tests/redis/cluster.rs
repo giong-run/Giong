@@ -120,13 +120,7 @@ async fn connect(port: u16) -> Client {
 impl TestCluster {
     async fn start(primaries: usize, replicas: usize) -> TestCluster {
         let bin = crate::server::find_bin().expect("redis-server");
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            % 1_000_000_000;
-        let dir = std::env::temp_dir().join(format!("giong-rc-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::server::new_dir("giong-rc");
         let total = primaries * (1 + replicas);
         let mut ports = Vec::new();
         for _ in 0..total {

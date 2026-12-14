@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -144,6 +144,47 @@ extern "C" fn stop_server() {
     }
 }
 
+/// A new, empty directory in the system's temporary directory for one
+/// test's servers, never shared with another test: named after the process
+/// and a counter, and made with `create_dir`, which fails when it exists.
+///
+/// The name used to come from the clock, which two tests starting at the
+/// same moment can read alike (#836): they then shared a directory, the first
+/// to end removed it with the other's files in it, and the other's cluster
+/// nodes exited at their next config save (Redis cannot write `nodes.conf`
+/// and stops), closing its connections, with their logs gone too.
+pub fn new_dir(prefix: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            // Left behind by an earlier process with the same id.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot create {}: {e}", dir.display()),
+        }
+    }
+}
+
+#[test]
+fn new_dirs_are_never_shared() {
+    let made: Vec<PathBuf> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| (0..32).map(|_| new_dir("giong-nd")).collect::<Vec<_>>()))
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    });
+    let distinct: std::collections::HashSet<&PathBuf> = made.iter().collect();
+    assert_eq!(distinct.len(), made.len());
+    for dir in &made {
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
 /// A port on 127.0.0.1 that refuses connections for as long as the
 /// returned socket lives: it is bound there and not listening, so nothing
 /// else can take the port and answer in the meantime.
@@ -220,14 +261,8 @@ fn server_port(taken: &[u16]) -> u16 {
 const START_ATTEMPTS: usize = 5;
 
 fn start(bin: PathBuf) -> Server {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-        % 1_000_000_000;
     // Short: the socket's path must fit in 107 bytes.
-    let dir = std::env::temp_dir().join(format!("giong-rd-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = new_dir("giong-rd");
     DIR.set(dir.clone())
         .expect("the test server is started once per binary");
     // SAFETY: registering a plain function to run at exit.
