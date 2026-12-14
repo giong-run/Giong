@@ -704,19 +704,23 @@ fn zero_initial_window_then_a_half_close_http2crash() {
             End::GoAway(0, _) => {}
             other => panic!("the server ended the connection with {other:?}"),
         }
-        // Then the resets of its streams, until the server closes.
-        while let Some(f) = c.read_frame() {
-            assert!(
-                !(f.kind == DATA && !f.payload.is_empty()),
-                "{} body bytes into a window of 0",
-                f.payload.len()
-            );
+        // Then the resets of its streams, until the server closes: within
+        // the 30 s read timeout `end` set, between two frames. Not a bound
+        // on the whole: under ThreadSanitizer, beside the other attacks of
+        // this suite, the four connections took 9 s on x86 and over 25 s on
+        // the arm64 runner (#940), where alone they take 1 s.
+        loop {
+            match c.try_read_frame() {
+                Ok(Some(f)) => assert!(
+                    !(f.kind == DATA && !f.payload.is_empty()),
+                    "{} body bytes into a window of 0",
+                    f.payload.len()
+                ),
+                Ok(None) => break,
+                Err(e) => panic!("the server kept a half-closed connection open: {e}"),
+            }
         }
     }
-    assert!(
-        asked.elapsed() < Duration::from_secs(25),
-        "the server kept the half-closed connections open"
-    );
     target.wait_idle();
     eprintln!(
         "attack cost: zero window, the half close: {} handlers ran in {:?}",
