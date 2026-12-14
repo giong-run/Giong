@@ -1,0 +1,85 @@
+# Planted for the check of scripts/ci-apt.sh on hosted runners (issue #916).
+# Not for main: it lives on this branch only and runs when the branch is
+# pushed.
+name: apt demo
+
+on:
+  push:
+    branches: [claude/project-thread-4lrhm9-aptmiss-demo]
+
+permissions:
+  contents: read
+
+jobs:
+  miss:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The image's repositories
+        run: |
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion $(uname -m)"
+          ls -la /etc/apt /etc/apt/sources.list.d
+          for f in /etc/apt/sources.list /etc/apt/sources.list.d/*; do
+            echo "== $f"; grep -v -E '^\s*(#|$)' "$f" | grep -v -E '^ ' | head -20 || true
+          done
+          ls /var/lib/apt/lists | sed 's/_dists_.*//' | sort | uniq -c
+      # A repository of the image that fails, as packages.microsoft.com did
+      # for one runner on 2026-12-13.
+      - name: Plant a repository that fails
+        run: |
+          echo 'deb https://packages.microsoft.com/ubuntu/24.04/no-such-repository noble main' |
+            sudo tee /etc/apt/sources.list.d/zz-planted.list
+      - name: "control: the script of main fails on it"
+        run: |
+          mkdir "$RUNNER_TEMP/main"
+          git fetch -q --depth 1 origin main
+          for f in ci-apt.sh ci-net.sh; do
+            git show "FETCH_HEAD:scripts/$f" > "$RUNNER_TEMP/main/$f"
+          done
+          if grep -q update_own "$RUNNER_TEMP/main/ci-apt.sh"; then
+            echo "::error::main already has the change"; exit 1
+          fi
+          chmod +x "$RUNNER_TEMP/main"/*.sh
+          start=$(date +%s)
+          if "$RUNNER_TEMP/main/ci-apt.sh" install "$RUNNER_TEMP/a" redis-server gdb; then
+            echo "::error::the control did not fail"; exit 1
+          else
+            echo "CONTROL: failed with exit $? after $(( $(date +%s) - start )) s"
+          fi
+      - name: "the changed script installs the same packages"
+        run: |
+          start=$(date +%s)
+          scripts/ci-apt.sh install "$RUNNER_TEMP/b" redis-server gdb
+          echo "CHANGED: installed after $(( $(date +%s) - start )) s, $(find "$RUNNER_TEMP/b" -name '*.deb' | wc -l) files"
+          dpkg-query -W redis-server gdb
+          ls /var/lib/apt/lists | sed 's/_dists_.*//' | sort | uniq -c
+      - name: "a hit goes to no mirror"
+        run: |
+          sudo apt-get remove -y -q gdb > /dev/null
+          scripts/ci-apt.sh install "$RUNNER_TEMP/b" redis-server gdb
+          dpkg-query -W gdb
+      - name: "a setup command's repository is refreshed too"
+        run: |
+          start=$(date +%s)
+          CI_APT_SETUP='sudo add-apt-repository -y -n ppa:wireshark-dev/stable' \
+            scripts/ci-apt.sh install "$RUNNER_TEMP/c" tshark
+          echo "SETUP: installed after $(( $(date +%s) - start )) s"
+          ls /etc/apt/sources.list.d
+          apt-cache policy tshark | head -8
+          tshark --version | head -1
+      - name: "a package of a repository the image set up itself"
+        run: |
+          # Without the planted repository: the refresh of every repository
+          # that this case falls back to must be able to pass.
+          sudo rm /etc/apt/sources.list.d/zz-planted.list
+          pkg="$(apt-cache policy powershell azure-cli dotnet-sdk-8.0 2> /dev/null | awk '/^[a-z]/{p=$1} /packages.microsoft.com/{sub(":","",p); print p; exit}')"
+          echo "a package of packages.microsoft.com in the lists of the image: ${pkg:-none}"
+          sudo rm -f /var/lib/apt/lists/packages.microsoft.com_*
+          sudo apt-get remove -y -q powershell > /dev/null 2>&1 || true
+          scripts/ci-apt.sh install "$RUNNER_TEMP/d" powershell || echo "FALLBACK: exit $? (see the notes above)"
+          dpkg-query -W powershell || true
