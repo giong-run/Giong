@@ -299,8 +299,18 @@ exec "$REAL_CARGO" "$@""#,
     });
     let (cargo, sleep) = first.unwrap();
     assert!(alive(cargo) && alive(sleep));
-    let v = status(&dir, port);
-    assert_eq!(v["data"]["warm"]["state"], "running", "{v:#}");
+    // The runner publishes a step once it has started it, so the stand-in's
+    // files can be there a moment before the status names the step (#922).
+    let mut v = status(&dir, port);
+    wait_for(
+        "the status to say the warm build runs",
+        &dir,
+        Duration::from_secs(30),
+        || {
+            v = status(&dir, port);
+            v["data"]["warm"]["state"] == "running"
+        },
+    );
     assert_eq!(v["data"]["warm"]["step"], "check", "{v:#}");
 
     let _ = std::fs::remove_file(w.join("warm.pid"));
