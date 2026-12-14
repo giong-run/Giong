@@ -7,6 +7,7 @@
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
 936 at_the_connection_limit_a_new_connection_keeps_its_place_until_its_first_request
+949 dev_ctl::the_next_start_starts_the_database_that_stop_stopped
 858 sentinel::every_connection_goes_to_the_primary_and_follows_a_failover
 940 h2::zero_initial_window_then_a_half_close_http2crash
 945 large_transfer_is_intact_in_both_directions
