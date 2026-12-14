@@ -107,7 +107,8 @@ against quinn, quiche, ngtcp2 and msquic. The endpoint is
 `giong-http/examples/qns.rs` (HTTP/0.9 as `hq-interop`, and HTTP/3 through
 giong-http), its image `giong-quic/interop/` (one per engine), and
 `giong-quic/interop/run.sh` runs the runner on every pair that includes
-giong. The cloud containers giong is developed in run Docker but have no
+giong. The runner itself is a copy kept in `scripts/interop/quic-interop-runner`
+at a pinned upstream commit (`scripts/interop/quic-interop-runner.md`). The cloud containers giong is developed in run Docker but have no
 IPv6, which the runner's network simulator needs (quinn's own image fails
 there too), so it runs in the `QUIC interop` workflow, by hand or on a pull
 request that changes the endpoint. Two settings only the runner needs come
