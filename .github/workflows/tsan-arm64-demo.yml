@@ -1,0 +1,37 @@
+name: tsan-arm64-demo
+on:
+  push:
+    branches: [claude/project-thread-4lrhm9-tsanarm-demo]
+permissions:
+  contents: read
+jobs:
+  echo:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+          components: rust-src
+      - run: uname -r; nproc; free -m; sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: build the echo tests under ThreadSanitizer
+        run: |
+          builtins='["-Cllvm-args=-tsan-instrument-func-entry-exit=false", "-Cllvm-args=-tsan-instrument-memory-accesses=false", "-Cllvm-args=-tsan-instrument-atomics=false"]'
+          RUSTFLAGS="-Zsanitizer=thread --cfg giong_tsan" CARGO_TARGET_DIR=target/tsan \
+            cargo +nightly test -Zbuild-std -Zprofile-rustflags \
+            --config "profile.dev.package.compiler_builtins.rustflags=$builtins" \
+            --config "profile.test.package.compiler_builtins.rustflags=$builtins" \
+            --target aarch64-unknown-linux-gnu -p giong-tls --all-features --test echo --no-run 2>&1 | tee build.log
+          bin=$(grep -o 'target/tsan/[^ )]*echo-[0-9a-f]*' build.log | tail -1)
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: the whole binary, 8 times with a buffer of 7s (main) and 8 times with zeros (the fix)
+        run: |
+          export TSAN_OPTIONS="halt_on_error=1 allocator_may_return_null=1 suppressions=$PWD/scripts/tsan.supp"
+          for i in 1 2 3 4 5 6 7 8; do
+            for fill in 7 0; do
+              echo "== run $i, DEMO_FILL=$fill"
+              DEMO_FILL=$fill "$BIN" --nocapture 2>&1 | grep -E 'PROBE|test result|FAILED|panicked' || true
+            done
+          done

@@ -577,7 +577,13 @@ fn one_task_may_receive_while_another_sends() {
 /// it took 0.3 to 0.9 s there on x86_64 and far longer on arm64, inside the
 /// 10 s the test waits for the server (#971).
 fn far_more_than_the_socket_buffers() -> Vec<u8> {
-    vec![0u8; 64 << 20]
+    let t = std::time::Instant::now();
+    let v = match std::env::var("DEMO_FILL").as_deref() {
+        Ok("7") => vec![7u8; 64 << 20],
+        _ => vec![0u8; 64 << 20],
+    };
+    eprintln!("PROBE fill={} made in {:?}", v[0], t.elapsed());
+    v
 }
 
 #[test]
@@ -591,10 +597,12 @@ fn a_cancelled_write_poisons_the_connection_instead_of_corrupting_it() {
             // Wait for the client's first byte, then write far more than the
             // socket buffers hold to a client that is not reading.
             let _ = tls.recv().await;
+            let t0 = std::time::Instant::now();
             let big = far_more_than_the_socket_buffers();
             let cancelled = timeout(Duration::from_millis(100), tls.write_all(big))
                 .await
                 .is_err();
+            eprintln!("PROBE made, written and cancelled in {:?}", t0.elapsed());
             let later = tls.write_all(b"more".to_vec()).await.0;
             let _ = tx.send((cancelled, later.is_err()));
             // What the client sent before can still be received.
@@ -621,7 +629,7 @@ fn a_cancelled_write_poisons_the_connection_instead_of_corrupting_it() {
         let err = loop {
             match client.read(&mut sink) {
                 Ok(0) => panic!("a cut-off stream looked like a clean close"),
-                Ok(n) => assert!(sink[..n].iter().all(|&b| b == 0)),
+                Ok(n) => assert!(sink[..n].iter().all(|&b| b == 0 || b == 7)),
                 Err(e) => break e,
             }
         };
@@ -644,10 +652,12 @@ fn shutdown_after_a_cancelled_write_still_closes_the_connection() {
         let tx = tx.clone();
         async move {
             let _ = tls.recv().await;
+            let t0 = std::time::Instant::now();
             let big = far_more_than_the_socket_buffers();
             let cancelled = timeout(Duration::from_millis(100), tls.write_all(big))
                 .await
                 .is_err();
+            eprintln!("PROBE made, written and cancelled in {:?}", t0.elapsed());
             // No close_notify can follow a cut record, but the TCP side
             // closes, while the stream itself stays open here.
             let shutdown = tls.shutdown().await;
