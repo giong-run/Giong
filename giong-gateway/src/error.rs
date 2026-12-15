@@ -52,6 +52,16 @@ pub enum ErrorKind {
     /// `GIONG-E4411`: the engine sent no answer within the gateway's
     /// timeout.
     EngineTimeout,
+    /// `GIONG-E4412`: an engine the gateway starts itself
+    /// ([`Launch`](crate::Launch)) could not be started, or exited while
+    /// starting or running.
+    EngineLaunchFailed,
+    /// `GIONG-E4413`: an engine the gateway started did not answer its
+    /// health URL within its start timeout, and was stopped.
+    EngineNotReady,
+    /// `GIONG-E4414`: the command of an engine the gateway starts was not
+    /// found.
+    EngineNotFound,
     /// `GIONG-E4415`: the engine's streamed answer broke off in the middle.
     StreamBroken,
 }
@@ -71,6 +81,9 @@ impl ErrorKind {
         ErrorKind::Untranslatable,
         ErrorKind::EngineFailed,
         ErrorKind::EngineTimeout,
+        ErrorKind::EngineLaunchFailed,
+        ErrorKind::EngineNotReady,
+        ErrorKind::EngineNotFound,
         ErrorKind::StreamBroken,
     ];
 
@@ -89,6 +102,9 @@ impl ErrorKind {
             ErrorKind::Untranslatable => 4409,
             ErrorKind::EngineFailed => 4410,
             ErrorKind::EngineTimeout => 4411,
+            ErrorKind::EngineLaunchFailed => 4412,
+            ErrorKind::EngineNotReady => 4413,
+            ErrorKind::EngineNotFound => 4414,
             ErrorKind::StreamBroken => 4415,
         }
     }
@@ -110,6 +126,9 @@ impl ErrorKind {
             }
             ErrorKind::EngineFailed => "the engine could not be reached or gave an unusable answer",
             ErrorKind::EngineTimeout => "the engine did not answer in time",
+            ErrorKind::EngineLaunchFailed => "the engine could not be started, or exited",
+            ErrorKind::EngineNotReady => "the engine started did not become ready in time",
+            ErrorKind::EngineNotFound => "the engine's command was not found",
             ErrorKind::StreamBroken => "the engine's streamed answer broke off",
         }
     }
@@ -160,6 +179,19 @@ impl ErrorKind {
                 "check the engine's log (it may have run out of memory or crashed); retry the \
                  request"
             }
+            ErrorKind::EngineLaunchFailed => {
+                "read the engine's output (the gateway's own stderr): a wrong argument, a model \
+                 file that is not there, a port in use or too little memory; the gateway starts \
+                 it again on the next request after a pause"
+            }
+            ErrorKind::EngineNotReady => {
+                "read the engine's output; a large model may need a longer start timeout \
+                 (Launch::start_timeout, launch.start_timeout_s), and the backend's engine must \
+                 be right for its health URL"
+            }
+            ErrorKind::EngineNotFound => {
+                "install the engine, or give the full path of its command (launch.command)"
+            }
         }
     }
 
@@ -174,6 +206,9 @@ impl ErrorKind {
             ErrorKind::BadRequest | ErrorKind::Untranslatable => 400,
             ErrorKind::EngineFailed | ErrorKind::StreamBroken => 502,
             ErrorKind::EngineTimeout => 504,
+            ErrorKind::EngineLaunchFailed
+            | ErrorKind::EngineNotReady
+            | ErrorKind::EngineNotFound => 503,
         }
     }
 

@@ -4436,6 +4436,54 @@ The engine began no answer within 10 minutes, or a streamed answer sent nothing 
 
 [All error codes](README.md)
 "#),
+    (4412, r#"# GIONG-E4412: the engine could not be started, or exited
+
+Raised by giong-gateway, when a request needs an engine the gateway starts itself (`Launch`). In code: `giong_gateway::ErrorKind::EngineLaunchFailed`.
+
+## What happened
+
+The gateway starts an engine with a `launch` when a request for its model comes and it is not running. Here the command could not be run (other than because it was not found, which is `GIONG-E4414`), or the engine exited while it started, or exited while it ran and is waiting out its pause before the next start. No other engine of the model could answer, so the client gets `503`. The engine's own output, which the gateway passes to its own stdout and stderr, says why it stopped: a wrong argument, a model file that is not there, a port in use, too little memory.
+
+After a failed start or an exit, the gateway starts the engine again on the next request after a pause of 1 second, doubling up to 30; until then requests for the model get this error at once.
+
+## How to fix it
+
+- Read the engine's output above the error and fix its arguments (`launch.args`) or environment (`launch.env`).
+- Run the command by hand, with the port the URL shows, to see it fail.
+
+[All error codes](README.md)
+"#),
+    (4413, r#"# GIONG-E4413: the engine started did not become ready in time
+
+Raised by giong-gateway, when a request waits for an engine the gateway started (`Launch`). In code: `giong_gateway::ErrorKind::EngineNotReady`.
+
+## What happened
+
+The gateway started the engine and asked its health URL (`/health` for llama.cpp, vLLM and SGLang, `/api/version` for Ollama, `/v1/models` for the others) until it answered, for at most its start timeout (5 minutes by default). It did not answer in that time, so the gateway stopped it (`SIGTERM`, then `SIGKILL` after 10 seconds; on macOS and Windows it is killed at once) and the requests waiting for it get `503`. It is started again by a request after a pause.
+
+## How to fix it
+
+- A large model can take longer to load: raise the start timeout (`Launch::start_timeout`, `launch.start_timeout_s`).
+- Check that the backend's `engine` is right, so that the gateway asks the URL the engine answers on, and that the engine listens on the port in the backend's URL (pass `{port}` in its arguments).
+- Read the engine's output for what it was doing.
+
+[All error codes](README.md)
+"#),
+    (4414, r#"# GIONG-E4414: the engine's command was not found
+
+Raised by giong-gateway, when a request needs an engine the gateway starts itself (`Launch`). In code: `giong_gateway::ErrorKind::EngineNotFound`.
+
+## What happened
+
+The command of the backend's `launch` is not a file the gateway can run: not in `PATH`, or the path given does not exist. The client gets `503`. The gateway tries again on a request after a pause of 1 second, doubling up to 30.
+
+## How to fix it
+
+- Install the engine (`llama-server` comes with llama.cpp, `ollama` with Ollama, `mlx_lm.server` with `pip install mlx-lm`).
+- Give the full path of the command (`Launch::command`, `launch.command`), since the gateway's `PATH` may not be your shell's.
+
+[All error codes](README.md)
+"#),
     (4415, r#"# GIONG-E4415: the engine's streamed answer broke off
 
 Raised by giong-gateway, while a streamed answer is copied to the client. In code: `giong_gateway::ErrorKind::StreamBroken`.

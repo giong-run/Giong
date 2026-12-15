@@ -77,6 +77,9 @@ struct Health {
     loading: bool,
     /// A task asks its health URL.
     watched: bool,
+    /// An engine the gateway starts itself that is not running: requests
+    /// wait for it (and start it).
+    held: bool,
 }
 
 /// What became of a request on an engine, when the gateway knows.
@@ -190,6 +193,9 @@ impl Pool {
             return false;
         }
         let h = st.health[b];
+        if h.held {
+            return false;
+        }
         if let Some(until) = h.out_until {
             if *now.get_or_insert_with(Instant::now) < until {
                 return false;
@@ -208,7 +214,7 @@ impl Pool {
         let now = Instant::now();
         st.health
             .iter()
-            .all(|h| !h.loading && h.out_until.is_some_and(|until| now < until))
+            .all(|h| !h.loading && !h.held && h.out_until.is_some_and(|until| now < until))
     }
 
     /// The least loaded open backend not in `tried`.
@@ -445,6 +451,7 @@ impl Pool {
                 // A watch still running ends at its next check.
                 *h = Health {
                     watched: h.watched,
+                    held: h.held,
                     ..Health::default()
                 }
             }
@@ -514,6 +521,28 @@ impl Pool {
         keep
     }
 
+    /// Keeps requests off `b`, an engine the gateway starts itself, while
+    /// it is not running; they wait in the queue for it.
+    pub(crate) fn hold(&self, b: usize) {
+        self.lock().health[b].held = true;
+    }
+
+    /// `b` runs: requests may go to it, the queue first.
+    pub(crate) fn release(&self, b: usize) {
+        let mut st = self.lock();
+        let h = &mut st.health[b];
+        *h = Health {
+            watched: h.watched,
+            ..Health::default()
+        };
+        self.serve_waiters(&mut st);
+    }
+
+    /// Requests in flight on `b`.
+    pub(crate) fn in_flight_of(&self, b: usize) -> u32 {
+        self.lock().in_flight[b]
+    }
+
     /// Whether `b` is loading its model, for its status.
     pub(crate) fn loading(&self, b: usize) -> bool {
         self.lock().health[b].loading
@@ -537,7 +566,13 @@ impl Pool {
         st.in_flight
             .iter()
             .zip(&st.health)
-            .map(|(&used, h)| (used, h.out_until.is_some_and(|t| now < t), h.fails))
+            .map(|(&used, h)| {
+                (
+                    used,
+                    h.held || h.out_until.is_some_and(|t| now < t),
+                    h.fails,
+                )
+            })
             .collect()
     }
 

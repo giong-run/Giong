@@ -13,6 +13,7 @@ use giong_http::{Body, BodySender, Request, Response};
 
 use crate::error::{Error, ErrorKind};
 use crate::health;
+use crate::launch::Phase;
 use crate::limit::{self, Charge, Usage, UsageScan};
 use crate::metrics::ModelMetrics;
 use crate::pool::Slot;
@@ -304,6 +305,9 @@ async fn answer(
 ) -> Result<Response, Error> {
     let body = req.body();
     let prompt = model.pool.prompt(body, &scanned.prompt);
+    if !model.launchers.is_empty() {
+        start_engines(model).await?;
+    }
     let waited = Instant::now();
     let mut slot = model
         .pool
@@ -426,6 +430,53 @@ async fn answer(
     drop(slot);
     watch.whole(&whole);
     Ok(resp.body(whole))
+}
+
+/// Starts the engines of `model` that the gateway launches and that are
+/// stopped, and, when none of the model's engines can answer yet, waits for
+/// the first start to end. Its error when every start failed, or every
+/// engine waits out its pause after failing (`GIONG-E4412` to `E4414`).
+async fn start_engines(model: &ModelState) -> Result<(), Error> {
+    // An engine the gateway does not start may answer meanwhile.
+    let mut usable = model.backends.len() > model.launchers.len();
+    let mut error = None;
+    let mut starting = Vec::new();
+    for l in &model.launchers {
+        l.touch();
+        if matches!(l.phase(), Phase::Stopping) {
+            // Stopping for being idle: start it again once it has stopped.
+            l.after_stop().await;
+        }
+        if l.ensure_started() {
+            if l.running() {
+                usable = true;
+            } else {
+                starting.push(l);
+            }
+        } else if let Phase::Stopped { error: Some(e), .. } = l.phase() {
+            error.get_or_insert(e);
+        }
+    }
+    if usable {
+        return Ok(());
+    }
+    for l in starting {
+        match l.started().await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    Err(error.unwrap_or_else(|| {
+        Error::new(
+            ErrorKind::EngineLaunchFailed,
+            format!(
+                "model \"{}\": no engine of it is running or starting",
+                model.name
+            ),
+        )
+    }))
 }
 
 /// How an engine failed a request that may go to another engine. One

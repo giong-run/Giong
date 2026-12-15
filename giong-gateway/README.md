@@ -43,6 +43,42 @@ the gateway serves (or an alias for the name the agent sends by default).
 `Gateway::from_config("gateway.json")` reads the same from a JSON file; unknown fields are
 refused, so a misspelt one is not silently ignored.
 
+## Engines the gateway starts
+
+A backend with a `launch` is started by the gateway itself when a request for its model
+comes and it is not running, and stopped again after `idle_ttl` without requests:
+
+```json
+{ "models": [ { "name": "qwen3-8b", "backends": [
+    { "url": "http://127.0.0.1:{port}", "engine": "llama_cpp", "slots": 4,
+      "launch": { "command": "llama-server",
+                  "args": ["-m", "/models/qwen3-8b.gguf", "--port", "{port}", "--parallel", "4"],
+                  "idle_ttl_s": 600, "start_timeout_s": 300, "exclusive_group": "gpu" } } ] } ] }
+```
+
+(`Backend::launch(Launch::command(..).args(..).idle_ttl(..))` in code.)
+
+- `{port}` in the URL is a free loopback port the gateway picks when it is built;
+  `{port}` and `{model}` (the backend's `engine_model`, else the model's name) are filled
+  in the arguments and the `env` values.
+- The requests that start it wait for its health URL to answer (asked every 50 ms), up to `start_timeout`
+  (5 minutes by default), instead of the queue's `max_wait`; then it gets them like any
+  engine. An engine that does not answer in time is stopped (`GIONG-E4413`).
+- Its output goes to the gateway's own stdout and stderr. A command that is not there is
+  `GIONG-E4414`; one that exits while starting or running is `GIONG-E4412`, and is started
+  again by a request after a pause of 1 second, doubling up to 30.
+- Stopping, for being idle or for its group: no new requests, those in flight have 10
+  seconds to end, then `SIGTERM`, and `SIGKILL` 10 seconds later. On macOS and Windows
+  the engine is killed at once instead (`giong::process` is Linux only, so the gateway
+  uses `std::process` there and looks for an exit every 100 ms). When the gateway's
+  runtime ends, its engines are killed. Only the engine's own process is signalled: an
+  engine that starts children of its own (Ollama's runners) must end them on `SIGTERM`,
+  as Ollama does.
+- Members of one `exclusive_group` (models that do not fit in memory together) never run
+  at once: a request for one stops the running member first, once its requests have ended
+  (at most 10 seconds), then starts its own. Requests for two members at once take turns.
+- giong-mcp's `sources` shows `running` for each engine the gateway starts.
+
 ## Routes
 
 | Route | API |
@@ -86,7 +122,10 @@ refused, so a misspelt one is not silently ignored.
   `Loading model`, or any `503` with `Retry-After`) does not count as a failure: the
   engine is passed over for its `Retry-After` (1 second without one, 10 at most) and the
   request waits in the queue, within its `max_wait`, for this engine or another, rather
-  than get `GIONG-E4402`.
+  than get `GIONG-E4402`. An engine that sheds load with `503` and `Retry-After` (an
+  overloaded server, not a loading one) is treated the same: its requests wait up to
+  `max_wait` instead of failing at once. Local engines send `Retry-After` only while
+  loading; behind such a server, keep `max_wait` short.
 - **Health checks.** While an engine is set aside or loading, the gateway asks its health
   URL once a second (`/health` for llama.cpp, vLLM and SGLang, `/api/version` for Ollama,
   `/v1/models` for the others, with the engine's key): an engine that answers comes back
@@ -254,7 +293,7 @@ engine, whose queue grows until the agents themselves slow down.
 ## Not yet
 
 Health checks of engines that are not set aside or loading, draining an engine by hand,
-starting engines, and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
+and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
 OpenAI's API.
 
 ## Fuzzing

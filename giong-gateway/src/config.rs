@@ -7,6 +7,7 @@ use std::time::Duration;
 use giong_json::Value;
 
 use crate::error::{Error, ErrorKind};
+use crate::launch::Launch;
 
 /// The model engine behind a backend: which APIs it speaks.
 ///
@@ -87,6 +88,7 @@ pub struct Backend {
     pub(crate) engine_model: Option<String>,
     pub(crate) slots: u32,
     pub(crate) api_key: Option<String>,
+    pub(crate) launch: Option<Launch>,
 }
 
 impl Backend {
@@ -100,6 +102,7 @@ impl Backend {
             engine_model: None,
             slots: 1,
             api_key: None,
+            launch: None,
         }
     }
 
@@ -130,6 +133,14 @@ impl Backend {
     /// `x-api-key`. The client's own `Authorization` is never passed on.
     pub fn api_key(mut self, key: &str) -> Backend {
         self.api_key = Some(key.to_owned());
+        self
+    }
+
+    /// Has the gateway start the engine itself, when a request for its
+    /// model comes, and stop it (see [`Launch`]). Its URL may then have
+    /// `{port}` for a port the gateway picks.
+    pub fn launch(mut self, launch: Launch) -> Backend {
+        self.launch = Some(launch);
         self
     }
 }
@@ -352,7 +363,7 @@ impl Builder {
     /// API key digest that is not 64 hex digits.
     pub fn build(self) -> Result<crate::Gateway, Error> {
         self.check()?;
-        Ok(crate::Gateway::from_builder(self))
+        crate::Gateway::from_builder(self)
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -394,6 +405,25 @@ impl Builder {
                         "model \"{}\": backend {} has 0 slots",
                         m.name, b.url
                     ));
+                }
+                match &b.launch {
+                    None if b.url.contains("{port}") => {
+                        return bad(format!(
+                            "model \"{}\": backend {} has {{port}} in its URL but no launch: \
+                             only an engine the gateway starts gets a port picked for it",
+                            m.name, b.url
+                        ));
+                    }
+                    None => {}
+                    Some(l) => l.check().map_err(|why| {
+                        Error::new(
+                            ErrorKind::Config,
+                            format!(
+                                "model \"{}\": the launch of backend {} {why}",
+                                m.name, b.url
+                            ),
+                        )
+                    })?,
                 }
             }
         }
@@ -552,10 +582,45 @@ fn backend(v: &Value, at: &str) -> Result<Backend, Error> {
                     .map_err(|_| wrong(&here, "a number of slots below 2^32"))?
             }
             "api_key" => b.api_key = Some(string(v, &here)?.to_owned()),
+            "launch" => b.launch = Some(launch(v, &here)?),
             other => return unknown(&format!("{at}.{other}")),
         }
     }
     Ok(b)
+}
+
+fn launch(v: &Value, at: &str) -> Result<Launch, Error> {
+    let fields = object(v, at)?;
+    let command = fields
+        .get("command")
+        .ok_or_else(|| Error::new(ErrorKind::Config, format!("{at} has no \"command\"")))?;
+    let mut l = Launch::command(string(command, &format!("{at}.command"))?);
+    for (k, v) in fields.iter() {
+        let here = format!("{at}.{k}");
+        match k.as_str() {
+            "command" => {}
+            "args" => {
+                let items = v
+                    .as_array()
+                    .ok_or_else(|| wrong(&here, "an array of strings"))?;
+                for (i, a) in items.iter().enumerate() {
+                    l.args.push(string(a, &format!("{here}[{i}]"))?.to_owned());
+                }
+            }
+            "env" => {
+                for (name, value) in object(v, &here)?.iter() {
+                    l = l.env(name, string(value, &format!("{here}.{name}"))?);
+                }
+            }
+            "start_timeout_s" => {
+                l.start_timeout = Duration::from_secs(number(v, &here)?);
+            }
+            "idle_ttl_s" => l.idle_ttl = Some(Duration::from_secs(number(v, &here)?)),
+            "exclusive_group" => l.group = Some(string(v, &here)?.to_owned()),
+            other => return unknown(&format!("{at}.{other}")),
+        }
+    }
+    Ok(l)
 }
 
 fn object<'a>(v: &'a Value, at: &str) -> Result<&'a giong_json::Map, Error> {
@@ -585,6 +650,54 @@ fn unknown<T>(at: &str) -> Result<T, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_launch() {
+        let b = from_json(
+            br#"{"models": [{ "name": "q", "backends": [
+              { "url": "http://127.0.0.1:{port}", "engine": "llama_cpp", "slots": 4,
+                "launch": { "command": "llama-server",
+                            "args": ["-m", "/m/q.gguf", "--port", "{port}"],
+                            "env": { "LLAMA_ARG_CTX_SIZE": "8192" },
+                            "start_timeout_s": 120, "idle_ttl_s": 600,
+                            "exclusive_group": "gpu" } } ] }]}"#,
+        )
+        .unwrap();
+        let l = b.models[0].backends[0].launch.as_ref().unwrap();
+        assert_eq!(l.program, "llama-server");
+        assert_eq!(l.args, ["-m", "/m/q.gguf", "--port", "{port}"]);
+        assert_eq!(
+            l.env,
+            [("LLAMA_ARG_CTX_SIZE".to_owned(), "8192".to_owned())]
+        );
+        assert_eq!(l.start_timeout, Duration::from_secs(120));
+        assert_eq!(l.idle_ttl, Some(Duration::from_secs(600)));
+        assert_eq!(l.group.as_deref(), Some("gpu"));
+        for (json, error) in [
+            (r#"{"launch": {}}"#, "has no \"command\""),
+            (
+                r#"{"launch": {"command": "x", "arg": []}}"#,
+                "unknown field",
+            ),
+            (
+                r#"{"launch": {"command": "x", "args": "-m"}}"#,
+                "an array of strings",
+            ),
+            (
+                r#"{"launch": {"command": "x", "idle_ttl_s": 0}}"#,
+                "idle time",
+            ),
+        ] {
+            let text = format!(
+                r#"{{"models": [{{"name": "q", "backends": [{{"url": "http://h:1", "launch": {}}}]}}]}}"#,
+                &json[11..json.len() - 1]
+            );
+            let e = from_json(text.as_bytes())
+                .and_then(|b| b.build().map(drop))
+                .unwrap_err();
+            assert!(e.to_string().contains(error), "{json}: {e}");
+        }
+    }
 
     #[test]
     fn reads_a_full_file() {

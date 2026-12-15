@@ -55,6 +55,9 @@
 //!   second, and lets it back as soon as it answers.
 //! * Waits for an engine that is loading its model (a `503` that says so)
 //!   instead of counting it as failing: requests wait in the queue for it.
+//! * Starts engines itself when a backend has a [`Launch`]: on the first
+//!   request for its model, stopped again when idle, one member of an
+//!   exclusive group at a time.
 //! * Stops the engine's work when the client goes away: the connection to
 //!   the engine is closed, and the engine frees its slot.
 //! * Checks API keys of its own when given their SHA-256
@@ -94,6 +97,7 @@ mod front;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
 mod health;
+mod launch;
 mod limit;
 mod metrics;
 mod pool;
@@ -114,6 +118,7 @@ pub use config::{
     DEFAULT_MAX_WAITING,
 };
 pub use error::{Error, ErrorKind};
+pub use launch::Launch;
 
 use pool::Pool;
 
@@ -141,6 +146,8 @@ pub(crate) struct ModelState {
     aliases: Vec<String>,
     backends: Vec<Backend>,
     pool: Arc<Pool>,
+    /// The engines of `backends` the gateway starts itself.
+    launchers: Vec<Arc<launch::Launcher>>,
     limiter: Option<Arc<limit::Limiter>>,
     metrics: Arc<metrics::ModelMetrics>,
 }
@@ -218,27 +225,64 @@ impl Gateway {
             .build()
     }
 
-    pub(crate) fn from_builder(b: Builder) -> Gateway {
+    pub(crate) fn from_builder(mut b: Builder) -> Result<Gateway, Error> {
         let keys = auth::Keys::new(&b.api_keys);
         let metrics = metrics::Metrics::new();
-        let models = b
-            .models
-            .into_iter()
-            .map(|m| ModelState {
-                pool: Arc::new(
-                    Pool::new(
-                        m.name.clone(),
-                        m.backends.iter().map(|b| b.url.clone()).collect(),
-                        m.backends.iter().map(|b| b.slots).collect(),
-                        m.policy,
-                    )
-                    .with_checks(
-                        m.backends
-                            .iter()
-                            .map(|b| health::Check::new(&b.url, b.engine, b.api_key.as_deref()))
-                            .collect(),
-                    ),
-                ),
+        // A port for each `{port}`, in the URL and the launch alike.
+        let mut ports = Vec::new();
+        for m in &mut b.models {
+            for back in &mut m.backends {
+                let port = if back.url.contains("{port}") {
+                    let p = launch::free_port()?.to_string();
+                    back.url = back.url.replace("{port}", &p);
+                    p
+                } else {
+                    // The port the URL names, for a launch's `{port}`.
+                    url_port(&back.url)
+                };
+                ports.push(port);
+            }
+        }
+        let mut ports = ports.into_iter();
+        let mut groups: Vec<Arc<launch::Launcher>> = Vec::new();
+        let mut models = Vec::with_capacity(b.models.len());
+        for m in b.models {
+            let checks: Vec<health::Check> = m
+                .backends
+                .iter()
+                .map(|b| health::Check::new(&b.url, b.engine, b.api_key.as_deref()))
+                .collect();
+            let pool = Arc::new(
+                Pool::new(
+                    m.name.clone(),
+                    m.backends.iter().map(|b| b.url.clone()).collect(),
+                    m.backends.iter().map(|b| b.slots).collect(),
+                    m.policy,
+                )
+                .with_checks(checks.clone()),
+            );
+            let mut launchers = Vec::new();
+            for (i, back) in m.backends.iter().enumerate() {
+                let port = ports.next().expect("one port per backend");
+                let Some(l) = &back.launch else { continue };
+                let name = back.engine_model.as_deref().unwrap_or(&m.name);
+                let launcher = Arc::new(launch::Launcher::new(
+                    l.clone(),
+                    back.url.clone(),
+                    &port,
+                    name,
+                    pool.clone(),
+                    i,
+                    checks[i].clone(),
+                ));
+                if launcher.group_name().is_some() {
+                    groups.push(launcher.clone());
+                }
+                launchers.push(launcher);
+            }
+            models.push(ModelState {
+                pool,
+                launchers,
                 limiter: limit::Limiter::new(m.requests_per_min, m.tokens_per_min, keys.len())
                     .map(Arc::new),
                 metrics: Arc::new(
@@ -253,9 +297,29 @@ impl Gateway {
                 name: m.name,
                 aliases: m.aliases,
                 backends: m.backends,
-            })
-            .collect();
-        Gateway {
+            });
+        }
+        // Each member of an exclusive group knows the others, and the
+        // group's turn.
+        let mut turns: Vec<(&str, Arc<giong::sync::Mutex<()>>)> = Vec::new();
+        for l in &groups {
+            let name = l.group_name().unwrap_or("");
+            let turn = match turns.iter().find(|(n, _)| *n == name) {
+                Some((_, t)) => t.clone(),
+                None => {
+                    let t = Arc::new(giong::sync::Mutex::new(()));
+                    turns.push((name, t.clone()));
+                    t
+                }
+            };
+            let others = groups
+                .iter()
+                .filter(|o| !Arc::ptr_eq(o, l) && o.group_name() == l.group_name())
+                .cloned()
+                .collect();
+            l.set_group(others, turn);
+        }
+        Ok(Gateway {
             inner: Arc::new(Inner {
                 models,
                 max_waiting: b.max_waiting,
@@ -265,7 +329,7 @@ impl Gateway {
                 metrics,
                 observed: AtomicBool::new(false),
             }),
-        }
+        })
     }
 
     /// Serves the gateway on `addr` from this worker, until the runtime
@@ -344,7 +408,8 @@ impl Gateway {
 
 /// The gateway's models and engines as giong-mcp sources: kind
 /// `"gateway model"` (`waiting`, `broken_streams`) and `"gateway engine"`,
-/// named `model url` (`in_flight`, `slots`, `healthy`, `failures`, `loading`).
+/// named `model url` (`in_flight`, `slots`, `healthy`, `failures`, `loading`,
+/// and `running` for an engine the gateway starts).
 enum Observed {
     Model(Arc<Inner>, usize),
     Engine(Arc<Inner>, usize, usize),
@@ -398,13 +463,18 @@ impl giong::observe::Source for Observed {
             Observed::Engine(inner, m, b) => {
                 let m = &inner.models[*m];
                 let (in_flight, out, failures) = m.pool.backends()[*b];
-                vec![
+                let mut stats = vec![
                     ("in_flight", u64::from(in_flight)),
                     ("slots", u64::from(m.backends[*b].slots)),
                     ("healthy", u64::from(!out)),
                     ("failures", u64::from(failures)),
                     ("loading", u64::from(m.pool.loading(*b))),
-                ]
+                ];
+                // An engine the gateway starts: whether it runs now.
+                if let Some(l) = m.launchers.iter().find(|l| l.backend() == *b) {
+                    stats.push(("running", u64::from(l.running())));
+                }
+                stats
             }
         }
     }
@@ -556,5 +626,17 @@ impl BackendStatus {
     /// The requests it failed since it last answered one.
     pub fn failures(&self) -> u32 {
         self.failures
+    }
+}
+
+/// The port of `http(s)://host[:port]/...`: the one given, else 80 or 443.
+fn url_port(url: &str) -> String {
+    let https = url.starts_with("https://");
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split('/').next().unwrap_or("");
+    match host.rsplit_once(':') {
+        Some((_, p)) if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) => p.to_owned(),
+        _ if https => "443".into(),
+        _ => "80".into(),
     }
 }
