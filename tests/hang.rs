@@ -91,8 +91,12 @@ fn a_loop_is_reported_as_computing() {
         .unwrap_or_else(|| panic!("no report: {hangs:#?}"));
     assert!(hang.ended);
     assert!(hang.blocked >= Duration::from_millis(200), "{hang:?}");
-    assert_eq!(
-        hang.syscall, None,
+    // The loop's own code makes no system call. Under ThreadSanitizer the
+    // sanitizer's does: it maps new parts of the thread's trace (256 KiB
+    // each), and the guard can read the thread in that mmap (#975).
+    let sanitizer_call = cfg!(giong_tsan) && hang.syscall.as_deref().is_some_and(maps_memory);
+    assert!(
+        hang.syscall.is_none() || sanitizer_call,
         "the loop makes no system call: {hang:?}"
     );
     #[cfg(target_os = "linux")]
@@ -101,6 +105,27 @@ fn a_loop_is_reported_as_computing() {
         // the loop: some CPU time, which the loop waited for, not all of it.
         let cpu = hang.cpu.expect("the worker's CPU time is read on Linux");
         assert!(cpu >= Duration::from_millis(100), "{hang:?}");
+    }
+}
+
+/// Whether `call`, as [`Hang::syscall`] names it, maps or unmaps memory.
+fn maps_memory(call: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        [
+            libc::SYS_mmap,
+            libc::SYS_munmap,
+            libc::SYS_madvise,
+            libc::SYS_mprotect,
+        ]
+        .iter()
+        .any(|n| call == format!("syscall {n}"))
+            || ["mmap", "munmap", "madvise", "mprotect"].contains(&call)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = call;
+        false
     }
 }
 
