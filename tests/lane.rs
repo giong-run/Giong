@@ -358,10 +358,36 @@ fn spawn_blocking_outside_a_runtime_panics_with_a_code() {
 /// A value whose destructor panics.
 struct PanicsWhenDropped;
 
+/// What [`PanicsWhenDropped`] panics with.
+const EXPECTED_PANIC: &str = "dropped (expected by the test)";
+
 impl Drop for PanicsWhenDropped {
     fn drop(&mut self) {
-        panic!("dropped (expected by the test)");
+        panic!("{EXPECTED_PANIC}");
     }
+}
+
+/// Leaves the panics of [`PanicsWhenDropped`] unprinted, and passes every
+/// other panic to the hook that was there before. Printed, each one wrote
+/// a symbolized backtrace (CI sets `RUST_BACKTRACE`), one thread at a time:
+/// about 0.6 s each under ThreadSanitizer on macOS, and the eight of
+/// `a_panic_after_the_closure_does_not_cost_the_lane_a_thread` kept the
+/// lane's threads unwinding past the test's 10 s wait (#979).
+fn quiet_expected_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied());
+            if message != Some(EXPECTED_PANIC) {
+                before(info);
+            }
+        }));
+    });
 }
 
 #[test]
@@ -370,6 +396,7 @@ fn a_panic_after_the_closure_does_not_cost_the_lane_a_thread() {
     // thread, outside the closure's own catch. A thread that unwound there
     // stayed counted as busy: with a limit of two threads, two such values
     // left a lane that never ran a closure again.
+    quiet_expected_panics();
     giong::Builder::new()
         .workers(1)
         .max_blocking_threads(2)
