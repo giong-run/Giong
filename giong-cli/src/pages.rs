@@ -4474,15 +4474,18 @@ The gateway started the engine and asked its health URL (`/health` for llama.cpp
 "#),
     (4414, r#"# GIONG-E4414: the engine's command was not found
 
-Raised by giong-gateway, when a request needs an engine the gateway starts itself (`Launch`). In code: `giong_gateway::ErrorKind::EngineNotFound`.
+Raised by giong-gateway, when a request needs an engine the gateway starts itself (`Launch`), and by `giong serve` (`giong-gateway serve`) before it starts, when no engine for the model is on `PATH`. In code: `giong_gateway::ErrorKind::EngineNotFound`.
 
 ## What happened
 
 The command of the backend's `launch` is not a file the gateway can run: not in `PATH`, or the path given does not exist. The client gets `503`. The gateway tries again on a request after a pause of 1 second, doubling up to 30.
 
+`giong serve` looks for the engine before it serves: `llama-server` for a `.gguf` file; for a Hugging Face id `mlx_lm.server` (macOS), then `llama-server`, then `vllm`; `ollama` for an Ollama name, unless an Ollama server already answers on 127.0.0.1:11434. It names the command it looked for and how to install it.
+
 ## How to fix it
 
-- Install the engine (`llama-server` comes with llama.cpp, `ollama` with Ollama, `mlx_lm.server` with `pip install mlx-lm`).
+- Install the engine (`llama-server` comes with llama.cpp, `brew install llama.cpp` on macOS; `ollama` with Ollama; `mlx_lm.server` with `pip install mlx-lm`; `vllm` with `pip install vllm`).
+- With `giong serve`, name an engine that is installed: `--engine ollama`, for example.
 - Give the full path of the command (`Launch::command`, `launch.command`), since the gateway's `PATH` may not be your shell's.
 
 [All error codes](README.md)
@@ -6023,6 +6026,24 @@ giong upgrade edits only the version of each giong dependency and leaves every o
 
 - Change the version of the dependency reported by hand, or write it in one of the forms above, then `giong upgrade` again.
 - `giong upgrade --dry-run` lists every edit it would make.
+
+[All error codes](README.md)
+"#),
+    (5099, r#"# GIONG-E5099: the giong-gateway command is not installed
+
+Raised by the `giong` command (giong-cli): `giong gateway` and `giong serve`. In JSON output: `"code": "GIONG-E5099"`.
+
+## What happened
+
+`giong gateway` and `giong serve` run the `giong-gateway` command with the same words. The gateway is a service on the giong runtime, and the `giong` command is built with the standard library alone, so the gateway comes as a command of its own. It was looked for next to `giong` (where `cargo install` puts both) and then on `PATH`, and was not found, or it was found and could not be started.
+
+## How to fix it
+
+- Install it: `cargo install giong-gateway`. It goes next to `giong`, in `~/.cargo/bin`.
+- From a checkout of the repository: `cargo install --path giong-gateway`.
+- When it is installed but cannot start, run `giong-gateway --version` to see why.
+
+The gateway's own errors (a configuration that is not valid, an engine that cannot be started) are `GIONG-E4400` to `GIONG-E4449`.
 
 [All error codes](README.md)
 "#),

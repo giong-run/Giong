@@ -10,6 +10,27 @@ built in steps, and its first release comes when it is complete.
 
 ## Use
 
+From the command line, one model, its engine started on the first request:
+
+```sh
+cargo install giong-gateway
+giong-gateway serve ~/models/qwen3-0.6b-q8_0.gguf        # llama-server -m ...
+giong-gateway serve Qwen/Qwen3-0.6B-GGUF                 # llama-server -hf ... (downloads it)
+giong-gateway serve mlx-community/Qwen3-0.6B-4bit        # mlx_lm.server on macOS
+giong-gateway serve qwen3:8b                             # the Ollama server
+giong-gateway --config gateway.json --listen 127.0.0.1:4000
+```
+
+`giong serve` and `giong gateway` (giong-cli) run the same command. `serve` listens on
+127.0.0.1:4000 (`--port`), picks the engine from what the model names and what is on `PATH`
+(`--engine llama.cpp|ollama|mlx|vllm|sglang` to choose), and names the model by the file's
+stem or the id it was given. A Hugging Face id goes to MLX on macOS, else llama.cpp, else
+vLLM, unless the id says GGUF (llama.cpp) or MLX; its first start may download it, so it
+is given an hour. An engine that is not installed is `GIONG-E4414`, with the command that
+installs it. Ctrl+C or SIGTERM stops the gateway and kills its engines.
+
+In a program:
+
 ```rust,no_run
 use giong_gateway::{Backend, Engine, Gateway, Model};
 
@@ -83,6 +104,28 @@ comes and it is not running, and stopped again after `idle_ttl` without requests
   at once: a request for one stops the running member first, once its requests have ended
   (at most 10 seconds), then starts its own. Requests for two members at once take turns.
 - giong-mcp's `sources` shows `running` for each engine the gateway starts.
+
+### Cold start (B9)
+
+The first request for a model whose engine is not running, against llama-swap (built from
+its main branch of 2026-12-15), both starting the same mock engine that answers `503
+Loading model` for a set time as llama.cpp's server does, then a request for a second model
+of the same group (the first stopped, the second started). Medians of 5 rounds, 4 vCPUs,
+`bench/gateway-cold-start.sh`, raw data in `bench/results/gateway/2026-12-15-cold-start`:
+
+| model loads in | engine alone | giong-gateway | llama-swap | swap: giong-gateway | swap: llama-swap |
+|---:|---:|---:|---:|---:|---:|
+| 0 ms | 10.3 ms | 58.6 ms | 267.3 ms | 153.0 ms | 355.9 ms |
+| 500 ms | 508.1 ms | 511.5 ms | 1,265.8 ms | 607.2 ms | 1,357.7 ms |
+| 2,000 ms | 2,007.5 ms | 2,020.6 ms | 2,268.2 ms | 2,118.6 ms | 2,357.8 ms |
+
+The gateway asks the engine's health URL every 50 ms from the moment it starts it, so it
+adds at most about 50 ms (+48 ms when the engine is ready at once, as its first answer comes
+just after the first ask); llama-swap waits 250 ms, then asks every second. A swap adds
+the mock's exit after `SIGTERM` (about 100 ms when measured alone) in both: 94-99 ms through
+the gateway, 88-92 ms through llama-swap. The gateway's memory: 5.0-5.3 MiB idle and
+5.3-5.5 MiB after the three requests, llama-swap's 32.8-33.5 MiB and 37.0-37.8 MiB. A
+real engine's load (seconds to minutes) dwarfs both; the numbers say what the front adds.
 
 ## Routes
 
@@ -297,8 +340,7 @@ engine, whose queue grows until the agents themselves slow down.
 
 ## Not yet
 
-Health checks of engines that are not set aside or loading, draining an engine by hand,
-and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
+Health checks of engines that are not set aside or loading, and draining an engine by hand. An OpenAI request is never translated: every engine the gateway knows speaks
 OpenAI's API.
 
 ## Fuzzing

@@ -22,6 +22,7 @@ pub mod doctor;
 pub mod env;
 pub mod explain;
 pub mod fix;
+pub mod gateway;
 pub mod help;
 pub mod image;
 pub mod mcp;
@@ -76,6 +77,8 @@ pub const COMMANDS: &[&Command] = &[
     &clean::COMMAND,
     &cache::COMMAND,
     &mcp::COMMAND,
+    &gateway::SERVE,
+    &gateway::GATEWAY,
     &upgrade::COMMAND,
     &version::COMMAND,
     &help::COMMAND,

@@ -13,7 +13,7 @@
 //! | E5065-E5069 | D | recording |
 //! | E5070-E5079 | C | `image` |
 //! | E5090-E5098 | | `upgrade`, the release checks of `doctor` |
-//! | E5099 | | free |
+//! | E5099 | gateway | `gateway`, `serve` (their own errors are giong-gateway's, E4400-E4449) |
 //!
 //! Findings may also carry the runtime's own codes (`GIONG-E0001` when io_uring
 //! is blocked, for example): [`Code::runtime`] makes one. Every code here has a
@@ -138,6 +138,7 @@ codes! {
     SELF_UPDATE = 5096, "SelfUpdateFailed", "giong upgrade --self could not replace this command";
     RELEASE_UNKNOWN = 5097, "ReleaseUnknown", "the newest giong release could not be looked up";
     MANIFEST_SHAPE = 5098, "ManifestShape", "a giong dependency is written in a form giong upgrade cannot edit";
+    GATEWAY_MISSING = 5099, "GatewayMissing", "the giong-gateway command is not installed";
 }
 
 impl Code {

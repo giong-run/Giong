@@ -1360,7 +1360,17 @@ mod tests {
             assert_eq!(access("bench", &[away], &[]), Access::Never, "{away}");
         }
         // Commands with no policy are not tools.
-        for name in ["new", "ai", "test", "dashboard", "help", "version", "mcp"] {
+        for name in [
+            "new",
+            "ai",
+            "test",
+            "dashboard",
+            "help",
+            "version",
+            "mcp",
+            "gateway",
+            "serve",
+        ] {
             assert!(policy(name).is_none(), "{name}");
         }
     }

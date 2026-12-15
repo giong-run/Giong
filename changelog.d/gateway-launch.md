@@ -12,4 +12,5 @@
   `Launch::exclusive_group` never run at once. New codes: `GIONG-E4412` (the engine could
   not be started, or exited), `GIONG-E4413` (not ready within its start timeout) and
   `GIONG-E4414` (its command was not found). giong-mcp's `sources` shows `running` for
-  each of them.
+  each of them. On Linux a stopped engine gets `SIGTERM`, then `SIGKILL` 10 seconds later;
+  on macOS and Windows, where `giong::process` is not offered, it is killed at once.

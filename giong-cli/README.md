@@ -282,6 +282,15 @@ giong image [--tag name:tag] [--add static,migrations] [--load] [--push ghcr.io/
 
 An OCI image of the service without Docker or a Dockerfile: one layer with the release binary at `/app`, CA certificates and a nonroot user, no shell, and `LISTEN=0.0.0.0:<port>` set as the Dockerfile from `giong new` sets it (for a SQLite project, the file in a `/data` volume, as there too); static with musl when that target is installed (`rustup target add x86_64-unknown-linux-musl`), else with this machine's glibc libraries. The same source gives the same digest. `--load` hands it to Docker or Podman, `--push` to skopeo, crane, Docker or Podman.
 
+## giong serve and giong gateway
+
+```sh
+giong serve <model> [--engine llama.cpp|ollama|mlx|vllm|sglang] [--port 4000]
+giong gateway [--config gateway.json] [--listen 127.0.0.1:4000]
+```
+
+OpenAI's API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and Anthropic's (`/v1/messages`) in front of local model engines, from [giong-gateway](../giong-gateway/README.md). `giong serve` runs one model on 127.0.0.1: a `.gguf` file (llama.cpp's `llama-server`), a Hugging Face id (MLX's `mlx_lm.server` on macOS, else `llama-server -hf`, else `vllm serve`; a GGUF repository or an MLX one goes to its engine) or an Ollama name such as `qwen3:8b` (the Ollama server already running, else `ollama serve`). The engine starts on the first request and stops with the gateway; an engine that is not installed is `GIONG-E4414`, with the command that installs it. `giong gateway` serves the models of a configuration file. Both run the `giong-gateway` command with the same words, so it needs `cargo install giong-gateway` (`GIONG-E5099` without it); neither is a `giong mcp` tool, as both serve until stopped.
+
 ## Error codes
 
 The command reports `GIONG-E5000` to `GIONG-E5099`; each has a page in [docs/errors](https://github.com/giong-run/Giong/blob/main/docs/errors/README.md) and in `giong explain`. Its findings can also carry the runtime's own codes, such as `GIONG-E0001` when io_uring is blocked.

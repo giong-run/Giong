@@ -494,3 +494,4 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5096](E5096.md) | `SelfUpdateFailed` | giong upgrade --self could not replace this command |
 | [GIONG-E5097](E5097.md) | `ReleaseUnknown` | the newest giong release could not be looked up |
 | [GIONG-E5098](E5098.md) | `ManifestShape` | a giong dependency is written in a form giong upgrade cannot edit |
+| [GIONG-E5099](E5099.md) | `GatewayMissing` | the giong-gateway command is not installed |

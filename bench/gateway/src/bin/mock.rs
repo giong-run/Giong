@@ -5,8 +5,12 @@
 //!
 //! A streamed answer is TOKENS events, GAP_US microseconds apart (0: all at
 //! once), then the end event.
+//!
+//! With `MOCK_LOAD_MS` set, it acts as llama.cpp's server loading a model:
+//! it listens at once, and for that many milliseconds answers every request
+//! (`GET /health` too) with `503` and `"Loading model"`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
 use giong_http::{Body, Request, Response, Server};
@@ -17,6 +21,8 @@ fn main() -> std::io::Result<()> {
     let workers: usize = a[2].parse().unwrap();
     let tokens: usize = a[3].parse().unwrap();
     let gap = Duration::from_micros(a[4].parse().unwrap());
+    let load = std::env::var("MOCK_LOAD_MS").map_or(0, |ms| ms.parse().unwrap());
+    let ready_at = Instant::now() + Duration::from_millis(load);
     giong::Builder::new()
         .workers(workers)
         .shutdown_on_signals(true)
@@ -26,6 +32,11 @@ fn main() -> std::io::Result<()> {
             Server::new()
                 .max_body_size(64 << 20)
                 .serve(listener, move |req: Request| async move {
+                    if Instant::now() < ready_at {
+                        return Response::new(503).header("content-type", "application/json").body(
+                            r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#,
+                        );
+                    }
                     answer(req, tokens, gap)
                 })
                 .await;

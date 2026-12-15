@@ -1,0 +1,45 @@
+round=1 target=giong load_ms=0 cold_ms=59.1 warm_ms=0.5 swap_ms=153.2 idle_rss_kb=5332 rss_kb=5576 exited=yes engines_left=0
+round=1 target=llama-swap load_ms=0 cold_ms=268.3 warm_ms=3.3 swap_ms=356.4 idle_rss_kb=33936 rss_kb=38248 exited=yes engines_left=0
+round=1 target=direct load_ms=0 cold_ms=11.9
+round=1 target=giong load_ms=500 cold_ms=511.5 warm_ms=0.6 swap_ms=606.2 idle_rss_kb=5336 rss_kb=5492 exited=yes engines_left=0
+round=1 target=llama-swap load_ms=500 cold_ms=1268.5 warm_ms=3.5 swap_ms=1361.9 idle_rss_kb=33864 rss_kb=38144 exited=yes engines_left=0
+round=1 target=direct load_ms=500 cold_ms=507.7
+round=1 target=giong load_ms=2000 cold_ms=2018.5 warm_ms=0.5 swap_ms=2117.2 idle_rss_kb=5184 rss_kb=5520 exited=yes engines_left=0
+round=1 target=llama-swap load_ms=2000 cold_ms=2272.5 warm_ms=3.8 swap_ms=2357.8 idle_rss_kb=34304 rss_kb=38704 exited=yes engines_left=0
+round=1 target=direct load_ms=2000 cold_ms=2007.5
+round=2 target=llama-swap load_ms=0 cold_ms=263.7 warm_ms=3.4 swap_ms=356.1 idle_rss_kb=33572 rss_kb=37932 exited=yes engines_left=0
+round=2 target=direct load_ms=0 cold_ms=10.3
+round=2 target=giong load_ms=0 cold_ms=58.6 warm_ms=1.3 swap_ms=153.0 idle_rss_kb=5196 rss_kb=5508 exited=yes engines_left=0
+round=2 target=llama-swap load_ms=500 cold_ms=1269.6 warm_ms=6.6 swap_ms=1357.7 idle_rss_kb=34268 rss_kb=38496 exited=yes engines_left=0
+round=2 target=direct load_ms=500 cold_ms=504.3
+round=2 target=giong load_ms=500 cold_ms=511.2 warm_ms=0.6 swap_ms=606.1 idle_rss_kb=5236 rss_kb=5488 exited=yes engines_left=0
+round=2 target=llama-swap load_ms=2000 cold_ms=2266.7 warm_ms=3.4 swap_ms=2357.9 idle_rss_kb=33796 rss_kb=38156 exited=yes engines_left=0
+round=2 target=direct load_ms=2000 cold_ms=2005.1
+round=2 target=giong load_ms=2000 cold_ms=2020.6 warm_ms=0.8 swap_ms=2121.8 idle_rss_kb=5344 rss_kb=5612 exited=yes engines_left=0
+round=3 target=direct load_ms=0 cold_ms=10.3
+round=3 target=giong load_ms=0 cold_ms=57.6 warm_ms=0.6 swap_ms=152.7 idle_rss_kb=5196 rss_kb=5500 exited=yes engines_left=0
+round=3 target=llama-swap load_ms=0 cold_ms=267.3 warm_ms=3.3 swap_ms=355.4 idle_rss_kb=34352 rss_kb=38544 exited=yes engines_left=0
+round=3 target=direct load_ms=500 cold_ms=512.0
+round=3 target=giong load_ms=500 cold_ms=513.9 warm_ms=0.9 swap_ms=607.5 idle_rss_kb=5180 rss_kb=5432 exited=yes engines_left=0
+round=3 target=llama-swap load_ms=500 cold_ms=1265.1 warm_ms=5.5 swap_ms=1357.4 idle_rss_kb=33868 rss_kb=38040 exited=yes engines_left=0
+round=3 target=direct load_ms=2000 cold_ms=2007.5
+round=3 target=giong load_ms=2000 cold_ms=2032.1 warm_ms=1.2 swap_ms=2115.1 idle_rss_kb=5224 rss_kb=5560 exited=yes engines_left=0
+round=3 target=llama-swap load_ms=2000 cold_ms=2266.3 warm_ms=3.8 swap_ms=2357.7 idle_rss_kb=34196 rss_kb=38480 exited=yes engines_left=0
+round=4 target=giong load_ms=0 cold_ms=58.6 warm_ms=0.7 swap_ms=153.1 idle_rss_kb=5424 rss_kb=5664 exited=yes engines_left=0
+round=4 target=llama-swap load_ms=0 cold_ms=261.9 warm_ms=5.2 swap_ms=354.6 idle_rss_kb=34020 rss_kb=38320 exited=yes engines_left=0
+round=4 target=direct load_ms=0 cold_ms=10.2
+round=4 target=giong load_ms=500 cold_ms=513.4 warm_ms=0.6 swap_ms=607.2 idle_rss_kb=5364 rss_kb=5600 exited=yes engines_left=0
+round=4 target=llama-swap load_ms=500 cold_ms=1265.8 warm_ms=2.9 swap_ms=1358.1 idle_rss_kb=34248 rss_kb=38708 exited=yes engines_left=0
+round=4 target=direct load_ms=500 cold_ms=508.1
+round=4 target=giong load_ms=2000 cold_ms=2019.6 warm_ms=0.9 swap_ms=2120.5 idle_rss_kb=5172 rss_kb=5524 exited=yes engines_left=0
+round=4 target=llama-swap load_ms=2000 cold_ms=2268.2 warm_ms=3.7 swap_ms=2358.5 idle_rss_kb=33944 rss_kb=38168 exited=yes engines_left=0
+round=4 target=direct load_ms=2000 cold_ms=2011.6
+round=5 target=llama-swap load_ms=0 cold_ms=267.7 warm_ms=3.1 swap_ms=355.9 idle_rss_kb=34268 rss_kb=38500 exited=yes engines_left=0
+round=5 target=direct load_ms=0 cold_ms=9.4
+round=5 target=giong load_ms=0 cold_ms=62.5 warm_ms=1.1 swap_ms=152.8 idle_rss_kb=5368 rss_kb=5576 exited=yes engines_left=0
+round=5 target=llama-swap load_ms=500 cold_ms=1264.3 warm_ms=8.8 swap_ms=1356.9 idle_rss_kb=33756 rss_kb=37960 exited=yes engines_left=0
+round=5 target=direct load_ms=500 cold_ms=509.7
+round=5 target=giong load_ms=500 cold_ms=511.1 warm_ms=1.2 swap_ms=607.3 idle_rss_kb=5236 rss_kb=5572 exited=yes engines_left=0
+round=5 target=llama-swap load_ms=2000 cold_ms=2268.6 warm_ms=2.7 swap_ms=2357.8 idle_rss_kb=33796 rss_kb=38228 exited=yes engines_left=0
+round=5 target=direct load_ms=2000 cold_ms=2009.4
+round=5 target=giong load_ms=2000 cold_ms=2031.8 warm_ms=0.6 swap_ms=2118.6 idle_rss_kb=5144 rss_kb=5396 exited=yes engines_left=0

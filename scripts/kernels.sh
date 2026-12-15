@@ -87,6 +87,10 @@ for line in sys.stdin:
         # which the guests have, and does not depend on the kernel.
         if msg["manifest_path"].endswith("/giong-cli/Cargo.toml"):
             continue
+        # giong-gateway/tests/command.rs runs the giong-gateway binary, which
+        # the guests do not have; tests/launch.rs covers its engine starts.
+        if msg["target"]["name"] == "command" and "giong-gateway" in msg["package_id"]:
+            continue
         print(msg["executable"])
 '
 )

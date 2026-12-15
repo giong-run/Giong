@@ -15,6 +15,13 @@ exclude = ["fuzz/"]
 # complete (see docs/RELEASING.md); until then release.py leaves it out.
 publish = false
 
+# `giong serve` and `giong gateway` (giong-cli) run it. Its documentation
+# would go to target/doc/giong_gateway/, where the library's goes.
+[[bin]]
+name = "giong-gateway"
+path = "src/bin/giong-gateway/main.rs"
+doc = false
+
 [dependencies]
 giong = { path = "..", version = "1.6.22" }
 giong-http = { path = "../giong-http", version = "1.6.22", features = ["client"] }

@@ -19,6 +19,9 @@ const NOT_TOOLS: &[&str] = &[
     "new",
     "ai",
     "test",
+    // They serve until stopped (giong-gateway's command).
+    "gateway",
+    "serve",
 ];
 
 /// Commands that only change files, containers or machines: tools only with
