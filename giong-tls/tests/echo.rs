@@ -61,7 +61,15 @@ where
     F: Fn(TlsStream) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
-    let rt = giong::Builder::new().workers(1).build().unwrap();
+    // Unpinned: each test has a runtime of its own, and pinned, the one
+    // worker of every runtime would go to the first CPU, so the servers of
+    // all the tests that run at once would share it while the other CPUs
+    // run only their clients (#971).
+    let rt = giong::Builder::new()
+        .workers(1)
+        .pin_cores(false)
+        .build()
+        .unwrap();
     let handle = rt.handle();
     let (tx, rx) = mpsc::channel();
     let serve = Arc::new(serve);
@@ -567,6 +575,19 @@ fn one_task_may_receive_while_another_sends() {
     });
 }
 
+/// 64 MiB of zeros: more than a loopback connection buffers (the receiver's
+/// window grows up to `tcp_rmem`'s 32 MiB on some kernels), for a write that
+/// cannot finish.
+///
+/// Zeros because they cost nothing to make: the allocation comes from the
+/// kernel already zeroed. Filled with another byte, the buffer is written
+/// once more, which ThreadSanitizer checks range by range: 0.2 to 0.9 s of
+/// the server's CPU time, inside the 10 s the test waits for the server
+/// (#971).
+fn far_more_than_the_socket_buffers() -> Vec<u8> {
+    vec![0u8; 64 << 20]
+}
+
 #[test]
 fn a_cancelled_write_poisons_the_connection_instead_of_corrupting_it() {
     let (tx, rx) = mpsc::channel();
@@ -578,7 +599,7 @@ fn a_cancelled_write_poisons_the_connection_instead_of_corrupting_it() {
             // Wait for the client's first byte, then write far more than the
             // socket buffers hold to a client that is not reading.
             let _ = tls.recv().await;
-            let big = vec![7u8; 64 << 20];
+            let big = far_more_than_the_socket_buffers();
             let cancelled = timeout(Duration::from_millis(100), tls.write_all(big))
                 .await
                 .is_err();
@@ -608,7 +629,7 @@ fn a_cancelled_write_poisons_the_connection_instead_of_corrupting_it() {
         let err = loop {
             match client.read(&mut sink) {
                 Ok(0) => panic!("a cut-off stream looked like a clean close"),
-                Ok(n) => assert!(sink[..n].iter().all(|&b| b == 7)),
+                Ok(n) => assert!(sink[..n].iter().all(|&b| b == 0)),
                 Err(e) => break e,
             }
         };
@@ -631,7 +652,7 @@ fn shutdown_after_a_cancelled_write_still_closes_the_connection() {
         let tx = tx.clone();
         async move {
             let _ = tls.recv().await;
-            let big = vec![7u8; 64 << 20];
+            let big = far_more_than_the_socket_buffers();
             let cancelled = timeout(Duration::from_millis(100), tls.write_all(big))
                 .await
                 .is_err();
