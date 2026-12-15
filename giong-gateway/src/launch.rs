@@ -176,7 +176,7 @@ pub(crate) fn free_port() -> Result<u16, Error> {
         seed ^= seed >> 17;
         seed ^= seed << 5;
         let port = 20_000 + (seed % u32::from(top - 20_000)) as u16;
-        if !given.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if !given.contains(&port) && bind_exactly("127.0.0.1", port).is_ok() {
             given.push(port);
             return Ok(port);
         }
@@ -209,9 +209,23 @@ fn port_taken(url: &str) -> Option<u16> {
         "[::1]" => "::1",
         _ => return None,
     };
-    match std::net::TcpListener::bind((host, port)) {
+    match bind_exactly(host, port) {
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some(port),
         _ => None,
+    }
+}
+
+/// Listens on `host:port` and lets it go, to learn whether the port is
+/// free. Linux 6.0.16 to 6.0.19 answer `bind` on a busy TCP address with
+/// success and leave the socket unbound, and `listen` then picks another
+/// port; so the port listened on is compared with the one asked for, and
+/// a different one counts as in use.
+fn bind_exactly(host: &str, port: u16) -> std::io::Result<()> {
+    let listener = std::net::TcpListener::bind((host, port))?;
+    if listener.local_addr()?.port() == port {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::AddrInUse.into())
     }
 }
 
