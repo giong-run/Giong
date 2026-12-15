@@ -99,6 +99,90 @@ fn launch(bin: &std::path::Path, dir: &std::path::Path, port: u16) -> i32 {
     spawn(bin, &dir.join(format!("{port}.log")), &args)
 }
 
+/// Waits until every node has finished its handshake with every other
+/// one (#969). The first node met the others; they learn of each other
+/// from its gossip, and a node learned that way is dropped again when its
+/// handshake does not end within the node timeout (2 s here), which a
+/// busy machine running several clusters can miss. As redis-cli does when
+/// it creates a cluster, a node that still lacks a peer after 2 s meets
+/// it itself. A timeout names what each node lacked and its view.
+async fn join(clients: &[Client], ports: &[u16]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut met = Instant::now();
+    loop {
+        let mut missing = Vec::new();
+        let mut views = String::new();
+        for (c, &port) in clients.iter().zip(ports) {
+            let nodes: String = c.query(&cmd("CLUSTER").arg("NODES")).await.unwrap();
+            let known = joined(&nodes);
+            missing.extend(
+                ports
+                    .iter()
+                    .filter(|p| !known.contains(p))
+                    .map(|&p| (port, p)),
+            );
+            views.push_str(&format!("--- CLUSTER NODES of {port}:\n{nodes}"));
+        }
+        if missing.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for every node to know the others; (node, peer it lacks): {missing:?}\n{views}"
+        );
+        if met.elapsed() >= Duration::from_secs(2) {
+            for &(node, peer) in &missing {
+                let c = &clients[ports.iter().position(|&p| p == node).unwrap()];
+                // A handshake already under way answers OK too.
+                if let Err(e) = c
+                    .query::<()>(&cmd("CLUSTER").arg("MEET").arg("127.0.0.1").arg(peer))
+                    .await
+                {
+                    eprintln!("node {node} could not meet {peer} again: {e}");
+                }
+            }
+            met = Instant::now();
+        }
+        giong::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The ports of the nodes a `CLUSTER NODES` answer has joined: itself, and
+/// the others with a connected link, out of their handshake.
+fn joined(nodes: &str) -> Vec<u16> {
+    nodes
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (addr, flags, link) = (f.get(1)?, f.get(2)?, f.get(7)?);
+            let flags: Vec<&str> = flags.split(',').collect();
+            let me = flags.contains(&"myself");
+            if flags
+                .iter()
+                .any(|f| matches!(*f, "handshake" | "noaddr" | "fail" | "fail?"))
+            {
+                return None;
+            }
+            if !me && *link != "connected" {
+                return None;
+            }
+            addr.split('@').next()?.rsplit(':').next()?.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn joined_skips_handshakes_and_links_down() {
+    let nodes = "\
+59cc634f98debe5d288c5c16930493519bfbde8f :21994@31994 myself,master - 0 0 1 connected 0-5460
+8978c6af4684282249285844e7a08c0c66141104 127.0.0.1:21128@31128 master - 0 1765804902948 2 connected 5461-10922
+f60f8f2c40841ed62134535953efb342692f60c9 127.0.0.1:15527@25527 handshake - 1765804902948 0 0 disconnected
+0a1b2c3d4e5f60718293a4b5c6d7e8f901234567 127.0.0.1:15600@25600 master - 1765804902948 0 0 disconnected
+1a1b2c3d4e5f60718293a4b5c6d7e8f901234567 127.0.0.1:15601@25601,host master,fail? - 0 0 0 connected
+";
+    assert_eq!(joined(nodes), [21994, 21128]);
+}
+
 fn config(port: u16) -> Config {
     Config::new().host("127.0.0.1").port(port)
 }
@@ -166,13 +250,7 @@ impl TestCluster {
                 .await
                 .unwrap();
         }
-        for c in &clients {
-            wait_until("every node to know the others", || async {
-                let nodes: String = c.query(&cmd("CLUSTER").arg("NODES")).await.unwrap();
-                nodes.lines().count() == total
-            })
-            .await;
-        }
+        join(&clients, &ports).await;
         for r in 0..primaries * replicas {
             let primary = &tc.nodes[r % primaries].id;
             clients[primaries + r]
