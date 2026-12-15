@@ -7,6 +7,8 @@
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
 858 sentinel::every_connection_goes_to_the_primary_and_follows_a_failover
+971 a_cancelled_write_poisons_the_connection_instead_of_corrupting_it
+971 shutdown_after_a_cancelled_write_still_closes_the_connection
 869 dev_ctl::a_start_after_a_failed_one_counts_as_a_restart
 969 cluster::cancelled_commands_leave_the_cluster_usable
 969 cluster::commands_find_their_keys
