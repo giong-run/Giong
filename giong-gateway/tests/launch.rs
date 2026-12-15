@@ -1,0 +1,244 @@
+//! Engines the gateway starts itself (`Launch`): started on the first
+//! request, stopped when idle, errors when they cannot start, and exclusive
+//! groups. The engine is this test binary run again as a mock engine (the
+//! `mock_engine_process` test, which does nothing in a normal run).
+
+use std::time::{Duration, Instant};
+
+use giong::net::TcpListener;
+use giong_gateway::{Backend, Engine, ErrorKind, Gateway, Launch, Model};
+use giong_http::client::Client;
+use giong_http::{Request, Response, Server};
+
+/// The port the mock engine listens on, when this binary runs as one.
+const PORT_VAR: &str = "GIONG_GATEWAY_TEST_ENGINE_PORT";
+/// Milliseconds the mock waits before it listens.
+const DELAY_VAR: &str = "GIONG_GATEWAY_TEST_ENGINE_DELAY_MS";
+/// An exit code the mock exits with at once.
+const EXIT_VAR: &str = "GIONG_GATEWAY_TEST_ENGINE_EXIT";
+
+/// Not a test of its own: the mock engine, when the gateway starts this
+/// binary with [`PORT_VAR`] set. It answers `GET` (the health check) with
+/// `200` and a chat with its own port, so a test can tell engines apart.
+#[test]
+fn mock_engine_process() {
+    let Ok(port) = std::env::var(PORT_VAR) else {
+        return;
+    };
+    if let Ok(code) = std::env::var(EXIT_VAR) {
+        std::process::exit(code.parse().unwrap());
+    }
+    let delay = std::env::var(DELAY_VAR).map_or(0, |d| d.parse().unwrap());
+    giong::block_on(async move {
+        giong::time::sleep(Duration::from_millis(delay)).await;
+        let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+        Server::new()
+            .serve(listener, move |req: Request| {
+                let port = port.clone();
+                async move {
+                    if req.method() == "GET" {
+                        return Response::new(200)
+                            .header("content-type", "application/json")
+                            .body(r#"{"status":"ok"}"#);
+                    }
+                    Response::new(200)
+                        .header("content-type", "application/json")
+                        .body(format!(
+                            r#"{{"id":"c","object":"chat.completion","choices":[{{"index":0,"message":{{"role":"assistant","content":"port {port}"}},"finish_reason":"stop"}}]}}"#
+                        ))
+                }
+            })
+            .await;
+    });
+}
+
+/// A launch of the mock engine on the backend's `{port}`.
+fn mock_launch() -> Launch {
+    Launch::command(std::env::current_exe().unwrap().to_str().unwrap())
+        .args([
+            "mock_engine_process",
+            "--exact",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(PORT_VAR, "{port}")
+}
+
+fn launched(launch: Launch) -> Backend {
+    Backend::url("http://127.0.0.1:{port}")
+        .engine(Engine::LlamaCpp)
+        .launch(launch)
+}
+
+/// Serves `gateway` on a free loopback port; its base URL.
+fn front(gateway: Gateway) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    giong::spawn(async move {
+        Server::new().serve(listener, gateway).await;
+    });
+    url
+}
+
+fn run<F: std::future::Future<Output = ()>>(f: F) {
+    giong::block_on(async {
+        giong::time::timeout(Duration::from_secs(60), f)
+            .await
+            .expect("the test took over 60 s");
+    });
+}
+
+async fn chat(url: &str, model: &str) -> giong_http::client::Response {
+    Client::new()
+        .post(&format!("{url}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(format!(r#"{{"model":"{model}"}}"#))
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Whether something answers `GET {engine}/health`.
+async fn up(engine: &str) -> bool {
+    Client::new()
+        .get(&format!("{engine}/health"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// The resolved URL of a model's first backend (its `{port}` filled in).
+fn engine_url(g: &Gateway, model: usize) -> String {
+    g.status().models()[model].backends()[0].url().to_owned()
+}
+
+#[test]
+fn starts_an_engine_on_the_first_request_and_stops_it_when_idle() {
+    run(async {
+        let g = Gateway::builder()
+            .model(
+                Model::new("m").backend(launched(mock_launch().idle_ttl(Duration::from_secs(1)))),
+            )
+            .build()
+            .unwrap();
+        let engine = engine_url(&g, 0);
+        assert!(!engine.contains("{port}"), "{engine}");
+        // Nothing runs before a request.
+        assert!(!up(&engine).await);
+        let url = front(g.clone());
+        let r = chat(&url, "m").await;
+        assert_eq!(r.status(), 200, "{:?}", std::str::from_utf8(r.body()));
+        let port = engine.rsplit(':').next().unwrap();
+        assert!(std::str::from_utf8(r.body())
+            .unwrap()
+            .contains(&format!("port {port}")));
+        assert!(up(&engine).await);
+        // A second without requests: stopped.
+        let idle = Instant::now();
+        while up(&engine).await {
+            assert!(idle.elapsed() < Duration::from_secs(15), "never stopped");
+            giong::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(idle.elapsed() >= Duration::from_millis(500));
+        // The next request starts it again.
+        let r = chat(&url, "m").await;
+        assert_eq!(r.status(), 200);
+        assert!(up(&engine).await);
+    });
+}
+
+#[test]
+fn a_command_that_is_not_there_is_e4414() {
+    run(async {
+        let g = Gateway::builder()
+            .model(
+                Model::new("m")
+                    .backend(launched(Launch::command("/nonexistent/giong-test-engine"))),
+            )
+            .build()
+            .unwrap();
+        let url = front(g);
+        let r = chat(&url, "m").await;
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4414"));
+        let text = std::str::from_utf8(r.body()).unwrap();
+        assert!(text.contains("/nonexistent/giong-test-engine"), "{text}");
+        // Not tried again at once: the same error, without a new start.
+        let r = chat(&url, "m").await;
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4414"));
+    });
+}
+
+#[test]
+fn an_engine_that_exits_while_starting_is_e4412() {
+    run(async {
+        let g = Gateway::builder()
+            .model(Model::new("m").backend(launched(mock_launch().env(EXIT_VAR, "3"))))
+            .build()
+            .unwrap();
+        let url = front(g);
+        let r = chat(&url, "m").await;
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4412"));
+        let text = std::str::from_utf8(r.body()).unwrap();
+        assert!(text.contains("exited while starting"), "{text}");
+    });
+}
+
+#[test]
+fn an_engine_that_is_not_ready_in_time_is_e4413_and_stopped() {
+    run(async {
+        let g = Gateway::builder()
+            .model(
+                Model::new("m").backend(launched(
+                    mock_launch()
+                        .env(DELAY_VAR, "4000")
+                        .start_timeout(Duration::from_secs(1)),
+                )),
+            )
+            .build()
+            .unwrap();
+        let engine = engine_url(&g, 0);
+        let url = front(g);
+        let began = Instant::now();
+        let r = chat(&url, "m").await;
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4413"));
+        assert!(began.elapsed() >= Duration::from_millis(900));
+        // It was stopped: it never gets to listen.
+        giong::time::sleep(Duration::from_millis(4500)).await;
+        assert!(!up(&engine).await);
+    });
+}
+
+#[test]
+fn an_exclusive_group_runs_one_engine_at_a_time() {
+    run(async {
+        let g = Gateway::builder()
+            .model(Model::new("a").backend(launched(mock_launch().exclusive_group("gpu"))))
+            .model(Model::new("b").backend(launched(mock_launch().exclusive_group("gpu"))))
+            .build()
+            .unwrap();
+        let (a, b) = (engine_url(&g, 0), engine_url(&g, 1));
+        assert_ne!(a, b);
+        let url = front(g);
+        assert_eq!(chat(&url, "a").await.status(), 200);
+        assert!(up(&a).await && !up(&b).await);
+        // b's request stops a first.
+        assert_eq!(chat(&url, "b").await.status(), 200);
+        assert!(!up(&a).await && up(&b).await);
+        assert_eq!(chat(&url, "a").await.status(), 200);
+        assert!(up(&a).await && !up(&b).await);
+    });
+}
+
+#[test]
+fn a_port_placeholder_needs_a_launch() {
+    let e = Gateway::builder()
+        .model(Model::new("m").backend(Backend::url("http://127.0.0.1:{port}")))
+        .build()
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config);
+    assert!(e.to_string().contains("{port}"), "{e}");
+}

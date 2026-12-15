@@ -372,6 +372,9 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4409](E4409.md) | `ErrorKind::Untranslatable` | the request has something the engine's API cannot express |
 | [GIONG-E4410](E4410.md) | `ErrorKind::EngineFailed` | the engine could not be reached or gave an unusable answer |
 | [GIONG-E4411](E4411.md) | `ErrorKind::EngineTimeout` | the engine did not answer in time |
+| [GIONG-E4412](E4412.md) | `ErrorKind::EngineLaunchFailed` | the engine could not be started, or exited |
+| [GIONG-E4413](E4413.md) | `ErrorKind::EngineNotReady` | the engine started did not become ready in time |
+| [GIONG-E4414](E4414.md) | `ErrorKind::EngineNotFound` | the engine's command was not found |
 | [GIONG-E4415](E4415.md) | `ErrorKind::StreamBroken` | the engine's streamed answer broke off |
 
 ## giong-grpc
