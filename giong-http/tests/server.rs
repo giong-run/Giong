@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,8 +14,11 @@ use giong::net::TcpListener;
 use giong::time::sleep;
 use giong_http::{Handler, Request, Response, Server};
 
+#[path = "support/pauses.rs"]
+mod pauses;
 #[path = "support/quiet_panics.rs"]
 mod quiet_panics;
+use pauses::Pauses;
 use quiet_panics::quiet_expected_panics;
 
 // ------------------------------------------------------------------ harness
@@ -1245,6 +1249,57 @@ fn at_the_connection_limit_a_new_connection_keeps_its_place_until_its_first_requ
     assert!(r.text().starts_with("GET /second "), "{}", r.text());
 }
 
+/// A new connection that has waited past `park_idle_after` without its
+/// first request parks, and still keeps its place at the limit (#936: it
+/// was marked idle as it parked and closed to make room, so a slow client
+/// lost its first request).
+#[cfg(unix)]
+#[test]
+fn at_the_connection_limit_a_parked_new_connection_keeps_its_place() {
+    let server = TestServer::start(
+        Server::new()
+            .max_connections(1)
+            .park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let mut first = server.client();
+    // Long past `park_idle_after`: the first connection has parked.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut second = server.client();
+    second.send("GET /second HTTP/1.1\r\nHost: t\r\n\r\n");
+    second
+        .stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut got = [0u8; 64];
+    match second.stream.read(&mut got) {
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "{e}"
+        ),
+        Ok(n) => panic!(
+            "the second connection got an answer while the first held the only place: {:?}",
+            String::from_utf8_lossy(&got[..n])
+        ),
+    }
+
+    // The first connection is still served, then gives its place once idle.
+    first.send("GET /first HTTP/1.1\r\nHost: t\r\n\r\n");
+    let r = first.reply();
+    assert!(r.text().starts_with("GET /first "), "{}", r.text());
+    first.expect_closed();
+    second
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let r = second.reply();
+    assert!(r.text().starts_with("GET /second "), "{}", r.text());
+}
+
 /// At the limit, idle keep-alive connections do not keep new clients out:
 /// the one idle longest is closed to make room, as nginx does.
 #[cfg(unix)]
@@ -1341,6 +1396,10 @@ fn new_connections_are_refused_while_memory_is_low() {
     assert_eq!(c.reply().status, 200);
 }
 
+/// Set by the one test that uses [`hogging`], once it has seen what it
+/// waits for: the tasks that keep the worker busy end.
+static HOGGED_ENOUGH: AtomicBool = AtomicBool::new(false);
+
 /// Echoes, and on `/hog?ms=N` starts 64 tasks that each compute 1 ms per
 /// turn for N ms: ready work waits about 64 ms for the worker.
 async fn hogging(req: Request) -> Response {
@@ -1354,7 +1413,7 @@ async fn hogging(req: Request) -> Response {
         let until = Instant::now() + Duration::from_millis(ms);
         for _ in 0..64 {
             drop(giong::spawn(async move {
-                while std::time::Instant::now() < until {
+                while std::time::Instant::now() < until && !HOGGED_ENOUGH.load(Ordering::Relaxed) {
                     let turn = std::time::Instant::now();
                     while turn.elapsed() < Duration::from_millis(1) {
                         std::hint::spin_loop();
@@ -1404,11 +1463,21 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
         hogging,
     );
     let mut c = server.client();
-    c.send("GET /hog?ms=1500 HTTP/1.1\r\nHost: t\r\n\r\n");
+    // The worker stays busy until this test has seen a refusal, not for a
+    // fixed time: how soon the server refuses goes by how many turns the
+    // worker has had, and on a crowded machine those come slowly. With
+    // less than a seventh of a CPU, a fixed 1.4 s ended with two requests
+    // served and none refused (#929). After 20 seconds the checks below
+    // fail the test.
+    c.send("GET /hog?ms=20000 HTTP/1.1\r\nHost: t\r\n\r\n");
     assert_eq!(c.reply().text(), "hogging");
     let (mut served, mut refused, mut closed) = (0, 0, 0);
-    let until = Instant::now() + Duration::from_millis(1400);
-    while Instant::now() < until {
+    let start = Instant::now();
+    loop {
+        let busy = start.elapsed();
+        if (refused > 0 && busy >= Duration::from_millis(1400)) || busy >= Duration::from_secs(20) {
+            break;
+        }
         c.send("POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\r\nhi");
         let r = c.reply();
         match r.status {
@@ -1438,6 +1507,7 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
             }
         }
     }
+    HOGGED_ENOUGH.store(true, Ordering::Relaxed);
     assert!(refused > 0, "served {served}, refused none");
     assert!(served > 0, "refused all {refused}");
     eprintln!("served {served}, refused {refused}, connections refused {closed}");
@@ -1454,13 +1524,32 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
 }
 
 /// A worker that keeps up refuses nothing, bursts included.
+///
+/// Whether it keeps up is also the machine's doing: a runner that stops
+/// the process for longer than the 100 ms a wait must last before the
+/// server admits less (138 ms on a macOS runner, #926) makes ready work
+/// wait exactly as a worker that has fallen behind does, and the server is
+/// right to refuse then. So a witness thread measures how late the machine
+/// runs a thread that only sleeps, and a refusal counts against the server
+/// unless the machine kept that thread late for that long just before it.
 #[test]
 fn a_worker_that_keeps_up_refuses_nothing() {
-    let server = TestServer::start(
-        Server::new().max_queue_delay(Duration::from_millis(5)),
-        echo,
-    );
+    /// `max_queue_delay`, and what the witness counts as a late sleep.
+    const TARGET: Duration = Duration::from_millis(5);
+    /// For how long the witness must have been late, one sleep after the
+    /// other, to excuse a refusal: half of the 100 ms that a wait above the
+    /// target must last before the server admits less (`STANDING` in
+    /// src/overload.rs), since the witness and the worker are not kept
+    /// from running at exactly the same moments.
+    const LATE: Duration = Duration::from_millis(50);
+    /// How far back it may lie: the server admits everything again within
+    /// half a second after the wait is back below the target.
+    const BACK: Duration = Duration::from_secs(1);
+
+    let pauses = Pauses::watch(TARGET);
+    let server = TestServer::start(Server::new().max_queue_delay(TARGET), echo);
     let mut clients: Vec<Client> = (0..4).map(|_| server.client()).collect();
+    let mut excused = 0;
     for round in 0..300 {
         for c in &mut clients {
             // A pipelined burst of 8.
@@ -1469,9 +1558,31 @@ fn a_worker_that_keeps_up_refuses_nothing() {
             }
             for _ in 0..8 {
                 let r = c.reply();
+                if r.status == 503 {
+                    let refused = Instant::now();
+                    // The witness wakes from the same pause as the worker:
+                    // time for it to write that down.
+                    std::thread::sleep(Duration::from_millis(20));
+                    let late = pauses.longest_since(refused.checked_sub(BACK).unwrap_or(refused));
+                    assert!(
+                        late >= LATE,
+                        "refused although the machine kept up (in the second before, a thread \
+                         that only sleeps was late for {late:?} at most): {}",
+                        r.text()
+                    );
+                    assert!(r.text().starts_with("GIONG-E1135"), "{}", r.text());
+                    excused += 1;
+                    continue;
+                }
                 assert_eq!(r.status, 200, "{}", r.text());
             }
         }
+    }
+    if excused > 0 {
+        eprintln!(
+            "{excused} of {} requests were refused while the machine kept this process from running",
+            300 * 4 * 8
+        );
     }
 }
 

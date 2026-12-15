@@ -1,0 +1,223 @@
+//! The errors this crate raises, each with a `GIONG-E44xx` code.
+
+use std::fmt;
+
+/// What went wrong, in the gateway's configuration or with a request.
+///
+/// Every kind has a code (`GIONG-E4400` and up) and a page under
+/// `docs/errors/` that says what causes it and how to fix it. Match on the
+/// kind, never on the message text. A client of the gateway sees the code in
+/// the `code` (OpenAI) or `message` (Anthropic) of the error it gets, and in
+/// the `giong-error` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// `GIONG-E4400`: the configuration is not valid: a model without a
+    /// backend, two models with one name, a URL that is not `http` or
+    /// `https`, an unknown field in the configuration file, or an address
+    /// the gateway cannot listen on.
+    Config,
+    /// `GIONG-E4401`: the request names a model the gateway does not serve.
+    UnknownModel,
+    /// `GIONG-E4403`: every slot of the model's engines is busy and its
+    /// queue is full.
+    QueueFull,
+    /// `GIONG-E4404`: the request waited in the queue for longer than the
+    /// gateway allows.
+    QueueTimeout,
+    /// `GIONG-E4407`: the gateway was asked to listen on an address other
+    /// machines can reach, without API keys.
+    Unauthorized,
+    /// `GIONG-E4408`: the request body is not a JSON object, or names no
+    /// model, or its `stream` is not `true` or `false`.
+    BadRequest,
+    /// `GIONG-E4409`: the request is in an API the engine does not speak,
+    /// and the gateway cannot translate it.
+    Untranslatable,
+    /// `GIONG-E4410`: the engine could not be reached, or broke the
+    /// connection before its answer began.
+    EngineFailed,
+    /// `GIONG-E4411`: the engine sent no answer within the gateway's
+    /// timeout.
+    EngineTimeout,
+    /// `GIONG-E4415`: the engine's streamed answer broke off in the middle.
+    StreamBroken,
+}
+
+impl ErrorKind {
+    /// Every kind, in the order of their codes.
+    pub const ALL: &'static [ErrorKind] = &[
+        ErrorKind::Config,
+        ErrorKind::UnknownModel,
+        ErrorKind::QueueFull,
+        ErrorKind::QueueTimeout,
+        ErrorKind::Unauthorized,
+        ErrorKind::BadRequest,
+        ErrorKind::Untranslatable,
+        ErrorKind::EngineFailed,
+        ErrorKind::EngineTimeout,
+        ErrorKind::StreamBroken,
+    ];
+
+    /// The number in the kind's code: 4401 for `GIONG-E4401`.
+    pub fn number(self) -> u16 {
+        match self {
+            ErrorKind::Config => 4400,
+            ErrorKind::UnknownModel => 4401,
+            ErrorKind::QueueFull => 4403,
+            ErrorKind::QueueTimeout => 4404,
+            ErrorKind::Unauthorized => 4407,
+            ErrorKind::BadRequest => 4408,
+            ErrorKind::Untranslatable => 4409,
+            ErrorKind::EngineFailed => 4410,
+            ErrorKind::EngineTimeout => 4411,
+            ErrorKind::StreamBroken => 4415,
+        }
+    }
+
+    /// What went wrong, in a few words: the title of the kind's page.
+    pub fn summary(self) -> &'static str {
+        match self {
+            ErrorKind::Config => "the gateway's configuration is not valid",
+            ErrorKind::UnknownModel => "the gateway serves no model by this name",
+            ErrorKind::QueueFull => "every engine is busy and the queue is full",
+            ErrorKind::QueueTimeout => "the request waited too long for an engine",
+            ErrorKind::Unauthorized => "a public address needs API keys",
+            ErrorKind::BadRequest => "the request is not one the gateway can route",
+            ErrorKind::Untranslatable => "the engine does not speak the request's API",
+            ErrorKind::EngineFailed => "the engine could not be reached",
+            ErrorKind::EngineTimeout => "the engine did not answer in time",
+            ErrorKind::StreamBroken => "the engine's streamed answer broke off",
+        }
+    }
+
+    fn fix(self) -> &'static str {
+        match self {
+            ErrorKind::Config => "correct the field the detail names",
+            ErrorKind::UnknownModel => {
+                "use a name from GET /v1/models, or add the model (or an alias) to the gateway"
+            }
+            ErrorKind::QueueFull => {
+                "retry after a short wait; for more room, add slots or engines, or raise the \
+                 queue's max_waiting"
+            }
+            ErrorKind::QueueTimeout => {
+                "retry later; for shorter waits, add slots or engines, or raise the queue's \
+                 max_wait"
+            }
+            ErrorKind::Unauthorized => {
+                "listen on 127.0.0.1 (or ::1), or put the gateway behind something that checks \
+                 who calls it"
+            }
+            ErrorKind::BadRequest => {
+                "send a JSON object with a \"model\" string, as the OpenAI and Anthropic APIs do"
+            }
+            ErrorKind::Untranslatable => {
+                "send the request in the API the engine speaks (OpenAI for MLX and plain \
+                 OpenAI-compatible servers), or route the model to an engine that speaks both"
+            }
+            ErrorKind::EngineFailed => {
+                "check that the engine runs and listens on the backend's URL (its log says why \
+                 it stopped)"
+            }
+            ErrorKind::EngineTimeout => {
+                "check the engine's log; a long answer without streaming may need \"stream\": true"
+            }
+            ErrorKind::StreamBroken => {
+                "check the engine's log (it may have run out of memory or crashed); retry the \
+                 request"
+            }
+        }
+    }
+
+    /// The HTTP status a client gets for this kind.
+    pub(crate) fn status(self) -> u16 {
+        match self {
+            ErrorKind::Config => 500,
+            ErrorKind::UnknownModel => 404,
+            ErrorKind::QueueFull | ErrorKind::QueueTimeout => 503,
+            ErrorKind::Unauthorized => 401,
+            ErrorKind::BadRequest | ErrorKind::Untranslatable => 400,
+            ErrorKind::EngineFailed | ErrorKind::StreamBroken => 502,
+            ErrorKind::EngineTimeout => 504,
+        }
+    }
+
+    /// The `error.type` of the OpenAI API for this kind.
+    pub(crate) fn openai_type(self) -> &'static str {
+        match self {
+            ErrorKind::UnknownModel | ErrorKind::BadRequest | ErrorKind::Untranslatable => {
+                "invalid_request_error"
+            }
+            ErrorKind::Unauthorized => "authentication_error",
+            ErrorKind::QueueFull | ErrorKind::QueueTimeout => "server_overloaded",
+            _ => "server_error",
+        }
+    }
+
+    /// The `error.type` of the Anthropic API for this kind, and the status
+    /// it comes with there (Anthropic answers overload with 529).
+    pub(crate) fn anthropic_type(self) -> (&'static str, u16) {
+        match self {
+            ErrorKind::UnknownModel => ("not_found_error", 404),
+            ErrorKind::BadRequest | ErrorKind::Untranslatable => ("invalid_request_error", 400),
+            ErrorKind::Unauthorized => ("authentication_error", 401),
+            ErrorKind::QueueFull | ErrorKind::QueueTimeout => ("overloaded_error", 529),
+            kind => ("api_error", kind.status()),
+        }
+    }
+}
+
+/// An error of the gateway: its kind and what exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    kind: ErrorKind,
+    detail: String,
+}
+
+impl Error {
+    #[cold]
+    pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Error {
+        Error {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// What went wrong.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The code, such as `"GIONG-E4401"`.
+    pub fn code(&self) -> String {
+        format!("GIONG-E{:04}", self.kind.number())
+    }
+
+    /// What exactly, such as `no model "gpt-5" (served: qwen3-8b)`.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = self.kind.number();
+        write!(
+            f,
+            "GIONG-E{n:04}: {}: {}. Fix: {}. See \
+             https://github.com/giong-run/Giong/blob/main/docs/errors/E{n:04}.md",
+            self.kind.summary(),
+            self.detail,
+            self.kind.fix()
+        )
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<Error> for std::io::Error {
+    fn from(err: Error) -> std::io::Error {
+        std::io::Error::other(err)
+    }
+}

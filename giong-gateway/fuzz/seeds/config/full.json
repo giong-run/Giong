@@ -1,0 +1,1 @@
+{"queue":{"max_waiting":4,"max_wait_ms":100},"models":[{"name":"m","aliases":["a"],"backends":[{"url":"http://127.0.0.1:8080","engine":"llama_cpp","slots":4,"engine_model":"x","api_key":"k"}]}]}

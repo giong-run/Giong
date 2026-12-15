@@ -26,14 +26,6 @@ impl Drop for Dashboard {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A dashboard on a port that was free a moment ago. Another test (or
 /// process) can take that port between `free_port` and the dashboard's bind;
 /// the dashboard then exits with its coded port-in-use failure

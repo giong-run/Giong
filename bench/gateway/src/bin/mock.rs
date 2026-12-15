@@ -1,0 +1,78 @@
+//! A mock engine: OpenAI and Anthropic, whole answers or SSE streams, with no
+//! model behind it, so what is measured is the gateway.
+//!
+//! mock PORT WORKERS TOKENS GAP_US
+//!
+//! A streamed answer is TOKENS events, GAP_US microseconds apart (0: all at
+//! once), then the end event.
+
+use std::time::Duration;
+
+use giong::net::TcpListener;
+use giong_http::{Body, Request, Response, Server};
+
+fn main() -> std::io::Result<()> {
+    let a: Vec<String> = std::env::args().collect();
+    let port: u16 = a[1].parse().unwrap();
+    let workers: usize = a[2].parse().unwrap();
+    let tokens: usize = a[3].parse().unwrap();
+    let gap = Duration::from_micros(a[4].parse().unwrap());
+    giong::Builder::new()
+        .workers(workers)
+        .shutdown_on_signals(true)
+        .build()?
+        .run(move |_| async move {
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            Server::new()
+                .max_body_size(64 << 20)
+                .serve(listener, move |req: Request| async move {
+                    answer(req, tokens, gap)
+                })
+                .await;
+        })
+}
+
+fn answer(req: Request, tokens: usize, gap: Duration) -> Response {
+    let body = req.body();
+    // The gateway passes the body as it is: a plain search is enough here.
+    let stream = find(body, b"\"stream\":true");
+    let anthropic = req.path() == "/v1/messages";
+    if !stream {
+        let text = if anthropic {
+            r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"Hello! How can I help you today?"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":12,"output_tokens":9}}"#
+        } else {
+            r#"{"id":"chatcmpl-1","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help you today?"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":9,"total_tokens":21}}"#
+        };
+        return Response::json(text);
+    }
+    let (tx, out) = Body::channel();
+    giong::spawn(async move {
+        for i in 0..tokens {
+            let event = if anthropic {
+                format!("event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"tok{i} \"}}}}\n\n")
+            } else {
+                format!("data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"tok{i} \"}},\"finish_reason\":null}}]}}\n\n")
+            };
+            if tx.send(event).await.is_err() {
+                return;
+            }
+            if !gap.is_zero() {
+                giong::time::sleep(gap).await;
+            }
+        }
+        let end = if anthropic {
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        } else {
+            "data: [DONE]\n\n"
+        };
+        let _ = tx.send(end).await;
+    });
+    Response::new(200)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .body(out)
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}

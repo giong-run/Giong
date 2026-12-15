@@ -2271,20 +2271,13 @@ impl Slot {
         self.place = place as u32;
     }
 
-    /// The connection waits for its next request (`true`) or is serving
-    /// one (`false`). Becoming idle while the accept loop waits at the limit
-    /// wakes it, to ask this connection or another idle one to close.
-    ///
-    /// A connection is marked idle only once it has been busy (it received
-    /// something), or after [`allow_idle`](Self::allow_idle): a new HTTP/1.1
-    /// connection waiting for its first request is not idle, as its client
-    /// would not retry a request lost on it (clients retry only on a
-    /// connection they have used before).
     /// Marks the connection idle again after `set_idle(false)`, keeping
-    /// its place in the order: it went on waiting (it parks).
+    /// its place in the order: it went on waiting (it parks). A connection
+    /// that has received nothing stays unmarked, as in
+    /// [`set_idle`](Self::set_idle): parking does not make it idle.
     #[cold]
     pub(crate) fn stay_idle(&self) {
-        if self.place == NO_PLACE {
+        if self.place == NO_PLACE || !self.ready.get() {
             return;
         }
         let place = self.place as usize;
@@ -2297,10 +2290,32 @@ impl Slot {
         }
     }
 
+    /// The connection waits for its next request (`true`) or is serving
+    /// one (`false`). Becoming idle while the accept loop waits at the limit
+    /// wakes it, to ask this connection or another idle one to close.
+    ///
+    /// A connection is marked idle only once it has been busy (it received
+    /// something), or after [`allow_idle`](Self::allow_idle): a new HTTP/1.1
+    /// connection waiting for its first request is not idle, as its client
+    /// would not retry a request lost on it (clients retry only on a
+    /// connection they have used before).
     pub(crate) fn set_idle(&self, idle: bool) {
         if !idle {
             self.ready.set(true);
         }
+        self.mark(idle);
+    }
+
+    /// The wait for the next request ended without anything received (the
+    /// connection parks, or its deadline passed): no longer idle, but
+    /// unlike `set_idle(false)` this does not count as having been busy.
+    /// A new connection whose first request has not arrived stays one that
+    /// is never marked idle, even once it has parked.
+    pub(crate) fn end_idle_wait(&self) {
+        self.mark(false);
+    }
+
+    fn mark(&self, idle: bool) {
         if self.place == NO_PLACE || (idle && !self.ready.get()) {
             return;
         }
@@ -4430,7 +4445,11 @@ impl<T: Transport> Conn<T> {
                 break waited;
             };
             if let Some(slot) = &self._slot {
-                slot.set_idle(false);
+                if matches!(waited, Waited::Received(_)) {
+                    slot.set_idle(false);
+                } else {
+                    slot.end_idle_wait();
+                }
             }
             match waited {
                 Waited::Received(received) => received,
@@ -4890,8 +4909,12 @@ mod tests {
             assert_eq!(slot.place, 130);
             held.push(slot);
             assert_eq!(slots.places.borrow().len(), 131);
-            // A connection that has received nothing is not marked idle.
+            // A connection that has received nothing is not marked idle,
+            // not even when its wait ends and it parks.
             held[0].set_idle(true);
+            assert_eq!(slots.idle.borrow()[0], 0);
+            held[0].end_idle_wait();
+            held[0].stay_idle();
             assert_eq!(slots.idle.borrow()[0], 0);
             // Idle marks and the age order travel with the place.
             held[0].set_idle(false);

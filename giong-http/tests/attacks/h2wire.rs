@@ -248,6 +248,13 @@ impl Conn {
 
     /// The next frame, or `None` once the connection is closed.
     pub fn read_frame(&mut self) -> Option<Frame> {
+        self.try_read_frame().ok().flatten()
+    }
+
+    /// [`read_frame`](Self::read_frame), telling a connection the server
+    /// closed (`Ok(None)`, or a reset) from one it kept open past the
+    /// stream's read timeout (`Err`, `WouldBlock` or `TimedOut`).
+    pub fn try_read_frame(&mut self) -> std::io::Result<Option<Frame>> {
         loop {
             if self.buf.len() >= 9 {
                 let len = u32::from_be_bytes([0, self.buf[0], self.buf[1], self.buf[2]]) as usize;
@@ -260,12 +267,16 @@ impl Conn {
                         payload: self.buf[9..9 + len].to_vec(),
                     };
                     self.buf.drain(..9 + len);
-                    return Some(frame);
+                    return Ok(Some(frame));
                 }
             }
             let mut chunk = [0; 16 * 1024];
             match self.stream.read(&mut chunk) {
-                Ok(0) | Err(_) => return None,
+                Ok(0) => return Ok(None),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Err(e)
+                }
+                Err(_) => return Ok(None),
                 Ok(n) => {
                     self.received += n;
                     self.buf.extend_from_slice(&chunk[..n]);

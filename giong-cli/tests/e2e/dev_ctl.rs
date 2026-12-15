@@ -42,14 +42,6 @@ fn project(tag: &str) -> TempDir {
     dir
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// Tells giong dev the address the service binds, in `.env.example` (which
 /// the service itself never reads). With it a start counts once the service
 /// accepts there. Without an address it counts once the program has been up

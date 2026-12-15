@@ -207,6 +207,7 @@ const TAKEN: &[&str] = &[
     "giong-quic",
     "giong-json",
     "giong-flate",
+    "giong-gateway",
     "giong-cli",
 ];
 

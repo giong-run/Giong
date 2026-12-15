@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verification beyond a plain `cargo test`.
 #
-#   scripts/check.sh test       release tests, repeated (default 5 rounds)
+#   scripts/check.sh test       release tests, repeated (default 5 rounds;
+#                               the doctests in the first round only)
 #   scripts/check.sh fallback   the same tests on the io_uring of older kernels:
 #                               without the optional io_uring features
 #                               (GIONG_IO_URING_OFF=all, as on 6.1 to 6.11), then
@@ -69,12 +70,25 @@
 #                               process per CPU; a failure prints its seed
 #   scripts/check.sh all        everything above except seccomp, asan, soak, miri, kani, verus, sim and sim-long
 #
-# ROUNDS=n changes how often each test binary is repeated.
+# ROUNDS=n changes how often each test binary is repeated (see round_targets).
 # GIONG_TEST_EXPECT_DRIVER=io_uring (as CI sets it) makes the tests fail where
 # giong would not choose io_uring by itself, instead of testing epoll only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROUNDS="${ROUNDS:-5}"
+
+# What round `$1` runs beside `cargo test`'s other arguments: every target in
+# the first round, the test targets only (`--tests`: the libraries' and
+# binaries' unit tests and the integration tests) in the rounds after it. The
+# doctests run once: rustdoc compiles each of them again on every run, which
+# took 4 of the 9 minutes of every round on a CI runner (merge queue run
+# 49327463459: 240 s of each round for the 276 doctests of 17 crates), and a
+# repeat of a documentation example finds nothing that its first run did not.
+round_targets() {
+    if [ "$1" -gt 1 ]; then
+        echo --tests
+    fi
+}
 
 repeat_tests() {
     local label="$1"
@@ -82,7 +96,8 @@ repeat_tests() {
         # With the time: in a log cut short, it tells a round that hangs from
         # rounds that are slow.
         echo "== $label: round $round/$ROUNDS ($(date -u +%H:%M:%S) UTC)"
-        cargo test --release --quiet --workspace --all-features
+        # shellcheck disable=SC2046 # an empty word list or one flag
+        cargo test --release --quiet --workspace --all-features $(round_targets "$round")
     done
 }
 
@@ -118,8 +133,9 @@ run_seccomp() {
     cargo test --release --quiet --workspace --all-features --no-run
     for round in $(seq 1 "$ROUNDS"); do
         echo "== io_uring blocked by seccomp: round $round/$ROUNDS"
+        # shellcheck disable=SC2046 # an empty word list or one flag
         env -u GIONG_DRIVER GIONG_TEST_EXPECT_DRIVER=epoll python3 scripts/no-io-uring.py \
-            cargo test --release --quiet --workspace --all-features
+            cargo test --release --quiet --workspace --all-features $(round_targets "$round")
     done
 }
 
