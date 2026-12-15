@@ -4261,6 +4261,24 @@ Agents often send a cloud model's name by default (`claude-sonnet-4-5`, `gpt-4o-
 
 [All error codes](README.md)
 "#),
+    (4402, r#"# GIONG-E4402: every engine of the model is failing
+
+Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::NoHealthyEngine`.
+
+## What happened
+
+Every engine of the model failed its last request and is set aside for now, so the request is refused at once instead of being sent to an engine that is likely to fail it too. The client gets `503` with `Retry-After: 1`. The message names each engine, its failures since it last answered, and when the gateway tries it again.
+
+An engine fails a request when the gateway cannot connect to it, when it answers `502`, `503` or `504` (llama.cpp answers `503` while it loads a model), or when it breaks a streamed answer off. A request it fails before any byte reached the client is sent to another engine of the model, if one has a slot free. A failing engine is set aside for 1 second, then 2, 4 and so on up to 30; after that time one request at a time tries it, and the first answer it gives brings it back.
+
+## How to fix it
+
+- Check that the engines run and listen on the URLs the message names; their logs say why they stopped.
+- An engine that is still loading its model comes back by itself once it answers.
+- Give the model another engine (`Model::backend`), so that one failing engine leaves the others to answer.
+
+[All error codes](README.md)
+"#),
     (4403, r#"# GIONG-E4403: every engine is busy and the queue is full
 
 Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::QueueFull`.

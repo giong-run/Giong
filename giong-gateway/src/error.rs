@@ -19,6 +19,10 @@ pub enum ErrorKind {
     Config,
     /// `GIONG-E4401`: the request names a model the gateway does not serve.
     UnknownModel,
+    /// `GIONG-E4402`: every engine of the model failed its last request
+    /// (could not be reached, answered `502`, `503` or `504`, or broke a
+    /// stream off) and is set aside for a while.
+    NoHealthyEngine,
     /// `GIONG-E4403`: every slot of the model's engines is busy and its
     /// queue is full.
     QueueFull,
@@ -50,6 +54,7 @@ impl ErrorKind {
     pub const ALL: &'static [ErrorKind] = &[
         ErrorKind::Config,
         ErrorKind::UnknownModel,
+        ErrorKind::NoHealthyEngine,
         ErrorKind::QueueFull,
         ErrorKind::QueueTimeout,
         ErrorKind::Unauthorized,
@@ -65,6 +70,7 @@ impl ErrorKind {
         match self {
             ErrorKind::Config => 4400,
             ErrorKind::UnknownModel => 4401,
+            ErrorKind::NoHealthyEngine => 4402,
             ErrorKind::QueueFull => 4403,
             ErrorKind::QueueTimeout => 4404,
             ErrorKind::Unauthorized => 4407,
@@ -81,6 +87,7 @@ impl ErrorKind {
         match self {
             ErrorKind::Config => "the gateway's configuration is not valid",
             ErrorKind::UnknownModel => "the gateway serves no model by this name",
+            ErrorKind::NoHealthyEngine => "every engine of the model is failing",
             ErrorKind::QueueFull => "every engine is busy and the queue is full",
             ErrorKind::QueueTimeout => "the request waited too long for an engine",
             ErrorKind::Unauthorized => "a public address needs API keys",
@@ -99,6 +106,10 @@ impl ErrorKind {
             ErrorKind::Config => "correct the field the detail names",
             ErrorKind::UnknownModel => {
                 "use a name from GET /v1/models, or add the model (or an alias) to the gateway"
+            }
+            ErrorKind::NoHealthyEngine => {
+                "check the engines' logs and that they listen on the URLs the message names; the \
+                 gateway tries each again by itself after the time it names"
             }
             ErrorKind::QueueFull => {
                 "retry after a short wait; for more room, add slots or engines, or raise the \
@@ -139,7 +150,7 @@ impl ErrorKind {
         match self {
             ErrorKind::Config => 500,
             ErrorKind::UnknownModel => 404,
-            ErrorKind::QueueFull | ErrorKind::QueueTimeout => 503,
+            ErrorKind::NoHealthyEngine | ErrorKind::QueueFull | ErrorKind::QueueTimeout => 503,
             ErrorKind::Unauthorized => 401,
             ErrorKind::BadRequest | ErrorKind::Untranslatable => 400,
             ErrorKind::EngineFailed | ErrorKind::StreamBroken => 502,

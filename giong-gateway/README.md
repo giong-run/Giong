@@ -50,7 +50,7 @@ refused, so a misspelt one is not silently ignored.
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings` (also without `/v1`) | OpenAI |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic |
 | `GET /v1/models`, `/v1/models/{name}` | both (Anthropic's form when the request has `anthropic-version`) |
-| `GET /v1/gateway/status` | the slots and queue of every model, as JSON |
+| `GET /v1/gateway/status` | the slots, queue and health of every model's engines, as JSON |
 | `GET /health` | `ok` |
 
 ## What it does
@@ -64,6 +64,24 @@ refused, so a misspelt one is not silently ignored.
   slots (`Backend::slots`: llama.cpp's `--parallel`, `OLLAMA_NUM_PARALLEL`). The rest wait,
   in order, and each goes to the first engine that frees a slot, on any machine. A full
   queue (`GIONG-E4403`) or a long wait (`GIONG-E4404`) is refused with `Retry-After`.
+- **Routing that keeps a conversation on its cache.** An agent sends its whole
+  conversation every turn, and an engine that read the turn before still holds most of it
+  (its KV cache) and starts answering sooner. With `Policy::PrefixAffinity`, the default,
+  the gateway cuts each prompt (`system`, `tools`, then `messages`) into 512-byte blocks,
+  hashes each block with all those before it, and sends a turn to the engine that read
+  the longest start of it; a new conversation goes by consistent hashing of its first
+  block, so conversations that share a system prompt meet on one engine. An engine that
+  would have more than 1.25 times its share of the requests in flight is passed over
+  (consistent hashing with bounded loads). `Policy::LeastLoaded` and
+  `Policy::RoundRobin` ignore the prompt (`Model::policy`, `"policy"` in the file).
+- **Engines that fail are set aside.** An engine that cannot be reached, answers `502`,
+  `503` or `504` (llama.cpp's `503` while it loads a model), or breaks a stream off is
+  passed over for 1 second, then 2, 4, up to 30; after that one request at a time tries
+  it, and the first answer brings it back. A request an engine failed before anything
+  reached the client is sent to another engine with a slot free. When every engine of a
+  model is set aside, requests are refused at once with `GIONG-E4402`, which names each
+  engine and when it is tried again. `GET /v1/gateway/status` shows each engine's
+  `healthy` and `failures`.
 - **Translation for engines that speak only OpenAI's API.** MLX (`mlx_lm.server`) and
   plain OpenAI-compatible servers (`Engine::Mlx`, `Engine::OpenAiCompatible`) have no
   Messages API. An Anthropic request for them is translated to Chat Completions, and the
@@ -121,11 +139,43 @@ Translating the agent request alone takes about 100 µs, more than half of it gi
 reading the 34 KB body; the rest is writing the new one. Beside a model reading a 34 KB
 prompt (seconds on a local GPU), 0.1 ms does not show.
 
+## Routing
+
+`bench/gateway-routing.sh` runs 24 agents on four engines of 4 slots each, through one
+gateway worker. Every agent shares a 24 KiB system prompt; each conversation has 8 turns of
+4 KiB of question and 4 KiB of answer, sent whole every turn, 0.1 to 0.3 s apart. The
+engines are mocks that "read" the part of a prompt they do not already hold (2.5 ms per
+KiB, one read at a time per engine, a local engine sped up about a hundred times so a run
+takes seconds) and then stream 20 tokens 5 ms apart. Medians of 3 rounds of 30 s, cold
+caches each run; raw data in [`bench/results/gateway/`](../bench/results/gateway/):
+
+| engine keeps 16 prompts (vLLM, SGLang, llama.cpp `--cache-ram`) | cache hit | first token p50 / p90 / p99 | answers |
+|---|---|---|---|
+| `PrefixAffinity` | 76.0% | 31.8 / 141.1 / 261.2 ms | 1,996 |
+| `LeastLoaded` | 62.7% | 77.1 / 198.4 / 305.8 ms | 1,810 |
+| `RoundRobin` | 63.2% | 77.6 / 185.8 / 303.4 ms | 1,823 |
+
+| engine keeps only what its 4 slots hold | cache hit | first token p50 / p90 / p99 | answers |
+|---|---|---|---|
+| `PrefixAffinity` | 53.3% | 137.5 / 293.6 / 418.2 ms | 1,582 |
+| `LeastLoaded` | 49.1% | 157.3 / 343.2 / 461.1 ms | 1,505 |
+| `RoundRobin` | 49.5% | 152.3 / 338.9 / 481.0 ms | 1,513 |
+
+With more conversations than slots, a slot that held a conversation is often taken by
+another before its next turn, so less is left to win.
+
+Routing by prompt has a cost of its own: the gateway hashes every prompt it routes.
+Against a gateway with `Policy::LeastLoaded` on the same CPU, in rotating order
+([`2026-12-15-prefix-cost`](../bench/results/gateway/2026-12-15-prefix-cost/), 4
+rounds), a 31-34 KB agent request costs 3.1-4.9 µs more CPU, and one worker answers
+0.92-0.94x as many of them at full speed (18.4k instead of 19.6k req/s); for an 84-byte
+request it measured 0.96x, within the 4% this VM moves between runs. Beside an engine reading the same prompt, this does not
+show; `Policy::LeastLoaded` does without it.
+
 ## Not yet
 
-API keys, rate limits, health checks, routing that keeps a conversation on the engine
-holding its cache, metrics, starting engines, and the `giong gateway` and `giong serve`
-commands. An OpenAI request is never translated: every engine the gateway knows speaks
+API keys, rate limits, metrics, health checks that ask an engine before a request does,
+starting engines, and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
 OpenAI's API.
 
 ## Fuzzing

@@ -1,0 +1,2 @@
+{"max_body_bytes": 67108864, "queue": {"max_waiting": 10000, "max_wait_ms": 60000},
+ "models": [{"name": "m", "policy": "round_robin", "backends": [{"url":"http://127.0.0.1:18121","engine":"llama_cpp","slots":4},{"url":"http://127.0.0.1:18122","engine":"llama_cpp","slots":4},{"url":"http://127.0.0.1:18123","engine":"llama_cpp","slots":4},{"url":"http://127.0.0.1:18124","engine":"llama_cpp","slots":4}]}]}

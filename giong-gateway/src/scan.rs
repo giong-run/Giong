@@ -1,6 +1,7 @@
 //! The request scanner: one pass over a request body that checks it is a
-//! JSON object, strictly, and finds the two top-level fields the gateway
-//! routes on (`model` and `stream`) without building a document.
+//! JSON object, strictly, and finds the top-level fields the gateway
+//! routes on (`model`, `stream`, and where the prompt is) without building
+//! a document.
 //!
 //! The engine gets the body's bytes as they are (only `model`'s value may
 //! be swapped, [`replace_model`]), so the scanner must judge a body as a
@@ -26,6 +27,12 @@ pub(crate) struct Scanned {
     /// The top-level `stream`: `true`, or `false` when it is `false`,
     /// `null` or absent.
     pub(crate) stream: bool,
+    /// Where the values of the top-level fields that make up the prompt
+    /// are in the body, in the order an engine puts them in its prompt:
+    /// `system`, `tools`, then `messages` (or `prompt` or `input`, for
+    /// completions and embeddings). Routing hashes these bytes to send a
+    /// conversation back to the engine that holds its cache.
+    pub(crate) prompt: [Option<Range<usize>>; 3],
 }
 
 /// Why a body was refused, and about where.
@@ -56,6 +63,7 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
         model: None,
         model_span: None,
         stream: false,
+        prompt: [None, None, None],
     };
     // The top-level keys so far, decoded, to refuse repeats.
     let mut keys: Vec<String> = Vec::new();
@@ -106,7 +114,23 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
                         _ => return fail("\"stream\" is not true or false", at),
                     };
                 }
-                _ => s.value(1)?,
+                _ => {
+                    let start = s.pos;
+                    s.value(1)?;
+                    let slot = match key.as_str() {
+                        "system" => Some(0),
+                        "tools" => Some(1),
+                        "messages" | "prompt" | "input" => Some(2),
+                        _ => None,
+                    };
+                    // A body with both `messages` and `prompt` is the
+                    // engine's to refuse; the first one routes.
+                    if let Some(i) = slot {
+                        if out.prompt[i].is_none() {
+                            out.prompt[i] = Some(start..s.pos);
+                        }
+                    }
+                }
             }
             keys.push(key);
             s.ws();
@@ -450,6 +474,19 @@ mod tests {
         assert!(!s.stream);
         assert!(!ok(r#"{"stream":null,"model":"m"}"#).stream);
         assert_eq!(ok("{}").model, None);
+    }
+
+    #[test]
+    fn finds_where_the_prompt_is() {
+        let body = r#"{"messages":[1], "model":"m","tools" :[2],"system":"s","x":{}}"#;
+        let s = ok(body);
+        let at = |r: &Option<Range<usize>>| r.clone().map(|r| &body[r]);
+        assert_eq!(at(&s.prompt[0]), Some(r#""s""#));
+        assert_eq!(at(&s.prompt[1]), Some("[2]"));
+        assert_eq!(at(&s.prompt[2]), Some("[1]"));
+        let s = ok(r#"{"prompt":"p","input":"i"}"#);
+        assert_eq!(s.prompt[2], Some(10..13));
+        assert_eq!(ok("{}").prompt, [None, None, None]);
     }
 
     #[test]

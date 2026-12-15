@@ -44,6 +44,14 @@
 //!   ([`Backend::slots`]). The rest wait in one queue per model and go to
 //!   the first engine that frees a slot, on any machine; a full queue or a
 //!   long wait is refused with a coded error ([`Builder::queue`]).
+//! * Keeps a conversation on the engine that holds its prompt in its cache
+//!   ([`Policy::PrefixAffinity`], the default), unless that engine is
+//!   busier than the others ([`Model::policy`]).
+//! * Sets aside an engine that fails (cannot be reached, answers `502`,
+//!   `503` or `504`, or breaks a stream off) for a while, and sends a
+//!   request it failed before anything reached the client to another
+//!   engine; when every engine is set aside, requests are refused at once
+//!   with `GIONG-E4402`.
 //! * Stops the engine's work when the client goes away: the connection to
 //!   the engine is closed, and the engine frees its slot.
 //! * Translates an Anthropic request for an engine that speaks only
@@ -62,9 +70,8 @@
 //!
 //! Translate OpenAI requests for an engine that speaks only Anthropic's API
 //! (no local engine does), API keys of its own (so it listens on loopback
-//! only), rate limits, health checks, routing
-//! that keeps a conversation on the engine that holds its cache, metrics,
-//! and starting engines itself.
+//! only), rate limits, health checks that ask an engine before a request
+//! does, metrics, and starting engines itself.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -75,6 +82,7 @@ mod front;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
 mod pool;
+mod route;
 mod scan;
 mod translate;
 
@@ -84,7 +92,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use config::{
-    Backend, Builder, Engine, Model, DEFAULT_MAX_BODY, DEFAULT_MAX_WAIT, DEFAULT_MAX_WAITING,
+    Backend, Builder, Engine, Model, Policy, DEFAULT_MAX_BODY, DEFAULT_MAX_WAIT,
+    DEFAULT_MAX_WAITING,
 };
 pub use error::{Error, ErrorKind};
 
@@ -143,7 +152,7 @@ impl Gateway {
     ///   "max_body_bytes": 16777216,
     ///   "queue": { "max_waiting": 256, "max_wait_ms": 30000 },
     ///   "models": [
-    ///     { "name": "qwen3-8b", "aliases": ["gpt-4o-mini"],
+    ///     { "name": "qwen3-8b", "aliases": ["gpt-4o-mini"], "policy": "prefix_affinity",
     ///       "backends": [
     ///         { "url": "http://127.0.0.1:8080", "engine": "llama_cpp", "slots": 4 },
     ///         { "url": "http://10.0.0.12:8080", "engine": "llama_cpp", "slots": 8,
@@ -152,9 +161,10 @@ impl Gateway {
     /// ```
     ///
     /// Every field but `models`, a model's `name` and `backends`, and a
-    /// backend's `url` may be left out. `engine` is one of `auto`,
-    /// `llama_cpp`, `ollama`, `mlx`, `vllm`, `sglang` and
-    /// `openai_compatible`.
+    /// backend's `url` may be left out. `policy` is one of
+    /// `prefix_affinity` (the default), `least_loaded` and `round_robin`
+    /// ([`Policy`]); `engine` is one of `auto`, `llama_cpp`, `ollama`,
+    /// `mlx`, `vllm`, `sglang` and `openai_compatible`.
     ///
     /// # Errors
     ///
@@ -187,7 +197,9 @@ impl Gateway {
             .map(|m| ModelState {
                 pool: Arc::new(Pool::new(
                     m.name.clone(),
+                    m.backends.iter().map(|b| b.url.clone()).collect(),
                     m.backends.iter().map(|b| b.slots).collect(),
+                    m.policy,
                 )),
                 name: m.name,
                 aliases: m.aliases,
@@ -242,7 +254,7 @@ impl Gateway {
                 .models
                 .iter()
                 .map(|m| {
-                    let in_flight = m.pool.in_flight();
+                    let state = m.pool.backends();
                     ModelStatus {
                         name: m.name.clone(),
                         waiting: m.pool.waiting(),
@@ -250,12 +262,14 @@ impl Gateway {
                         backends: m
                             .backends
                             .iter()
-                            .zip(in_flight)
-                            .map(|(b, used)| BackendStatus {
+                            .zip(state)
+                            .map(|(b, (used, out, failures))| BackendStatus {
                                 url: b.url.clone(),
                                 engine: b.engine,
                                 slots: b.slots,
                                 in_flight: used,
+                                healthy: !out,
+                                failures,
                             })
                             .collect(),
                     }
@@ -301,7 +315,7 @@ impl Status {
     }
 
     /// The status as JSON:
-    /// `{"models":[{"name":..,"waiting":..,"broken_streams":..,"backends":[{"url":..,"engine":..,"slots":..,"in_flight":..}]}]}`.
+    /// `{"models":[{"name":..,"waiting":..,"broken_streams":..,"backends":[{"url":..,"engine":..,"slots":..,"in_flight":..,"healthy":..,"failures":..}]}]}`.
     pub fn to_json(&self) -> String {
         let mut out = String::from("{\"models\":[");
         for (i, m) in self.models.iter().enumerate() {
@@ -321,10 +335,12 @@ impl Status {
                 out.push_str("{\"url\":");
                 giong_json::write_str(&mut out, &b.url);
                 out.push_str(&format!(
-                    ",\"engine\":\"{}\",\"slots\":{},\"in_flight\":{}}}",
+                    ",\"engine\":\"{}\",\"slots\":{},\"in_flight\":{},\"healthy\":{},\"failures\":{}}}",
                     b.engine.name(),
                     b.slots,
-                    b.in_flight
+                    b.in_flight,
+                    b.healthy,
+                    b.failures
                 ));
             }
             out.push_str("]}");
@@ -373,6 +389,8 @@ pub struct BackendStatus {
     engine: Engine,
     slots: u32,
     in_flight: u32,
+    healthy: bool,
+    failures: u32,
 }
 
 impl BackendStatus {
@@ -394,5 +412,17 @@ impl BackendStatus {
     /// Slots taken now: requests sent to it whose answer has not ended.
     pub fn in_flight(&self) -> u32 {
         self.in_flight
+    }
+
+    /// Whether it may be sent requests: `false` while it is set aside
+    /// after a failed request (it could not be reached, answered `502`,
+    /// `503` or `504`, or broke a stream off).
+    pub fn healthy(&self) -> bool {
+        self.healthy
+    }
+
+    /// The requests it failed since it last answered one.
+    pub fn failures(&self) -> u32 {
+        self.failures
     }
 }

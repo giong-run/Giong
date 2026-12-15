@@ -8,6 +8,8 @@
 /// reads (or refuses only for a key repeated below the top level, which the
 /// scanner leaves to the engine). A model rewritten into an accepted body
 /// leaves a body that scans to the new model and is otherwise unchanged.
+/// The prompt's spans are the values of their fields, and hashing them
+/// into blocks does not panic.
 pub fn scan(data: &[u8]) {
     let scanned = crate::scan::scan(data);
     let parsed = giong_json::parse_bytes(data);
@@ -20,6 +22,28 @@ pub fn scan(data: &[u8]) {
             );
             let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             assert_eq!(s.stream, stream);
+            let fields = [
+                &["system"][..],
+                &["tools"],
+                &["messages", "prompt", "input"],
+            ];
+            for (span, names) in s.prompt.iter().zip(fields) {
+                let field = names.iter().find_map(|n| obj.get(n));
+                match span {
+                    Some(r) => {
+                        let value = giong_json::parse_bytes(&data[r.clone()])
+                            .expect("a prompt span is a JSON value");
+                        assert!(names.iter().any(|n| obj.get(n) == Some(&value)));
+                    }
+                    None => assert!(field.is_none()),
+                }
+            }
+            let p = crate::route::Prompt::new(1, data, &s.prompt);
+            let len: usize = s.prompt.iter().flatten().map(|r| r.len()).sum();
+            assert_eq!(
+                p.blocks.len(),
+                (len / crate::route::BLOCK).min(crate::route::MAX_BLOCKS)
+            );
         }
         (Ok(_), Err(e)) => assert_eq!(
             e.kind(),

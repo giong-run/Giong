@@ -14,7 +14,7 @@ use crate::error::{Error, ErrorKind};
 use crate::pool::Slot;
 use crate::scan;
 use crate::translate;
-use crate::{Gateway, Inner};
+use crate::{Backend, Gateway, Inner, ModelState};
 
 /// How long an engine may take to begin its answer, and to send each later
 /// piece of a streamed one. A long answer without streaming begins only
@@ -171,11 +171,77 @@ async fn forward(
             format!("no model \"{name}\" (served: {})", inner.names().join(", ")),
         )
     })?;
-    let slot = model.pool.take(inner.max_waiting, inner.max_wait).await?;
-    let backend = &model.backends[slot.backend()];
+    let prompt = model.pool.prompt(body, &scanned.prompt);
+    let mut slot = model
+        .pool
+        .take(prompt.as_ref(), inner.max_waiting, inner.max_wait)
+        .await?;
+    // The engines tried and failed, when the request is sent again.
+    let mut tried = Vec::new();
+    let (answer, backend, translate) = loop {
+        let backend = &model.backends[slot.backend()];
+        let translate = api == Api::Anthropic && !backend.engine.speaks_anthropic();
+        let sent = send(
+            req, body, &scanned, name, model, backend, upstream, translate,
+        )
+        .await?;
+        let failed = match sent {
+            Ok(answer) if !matches!(answer.status(), 502..=504) => {
+                slot.succeeded();
+                break (answer, backend, translate);
+            }
+            Ok(answer) => Ok(answer),
+            Err(e) => Err(e),
+        };
+        // Nothing has reached the client yet: another engine may answer.
+        slot.failed();
+        tried.push(slot.backend());
+        let next = model.pool.try_take(prompt.as_ref(), &tried);
+        match (failed, next) {
+            (_, Some(next)) => slot = next,
+            // The last engine's answer is the client's.
+            (Ok(answer), None) => break (answer, backend, translate),
+            (Err(e), None) => return Err(e),
+        }
+    };
+    if translate {
+        return translated(answer, backend.url.as_str(), name, scanned.stream, slot).await;
+    }
+    let mut resp = Response::new(answer.status());
+    for &name in PASS_RESPONSE {
+        if let Some(v) = answer.header(name) {
+            resp = resp.header(name, v);
+        }
+    }
+    let event_stream = answer
+        .header("content-type")
+        .is_some_and(|t| t.starts_with("text/event-stream"));
+    if scanned.stream || event_stream || answer.header("content-length").is_none() {
+        let (tx, body) = Body::channel();
+        giong::spawn(pump(answer, tx, slot, None));
+        return Ok(resp.body(body));
+    }
+    let whole = read_whole(answer, &backend.url).await?;
+    drop(slot);
+    Ok(resp.body(whole))
+}
+
+/// Sends `req` to `backend`, translated when `translate`. The outer error
+/// is the request's own fault, the same on any engine; the inner one is
+/// the engine's, and another engine may do better.
+#[allow(clippy::too_many_arguments)]
+async fn send(
+    req: &Request,
+    body: &[u8],
+    scanned: &scan::Scanned,
+    name: &str,
+    model: &ModelState,
+    backend: &Backend,
+    upstream: &str,
+    translate: bool,
+) -> Result<Result<StreamingResponse, Error>, Error> {
     // An Anthropic request for an engine that speaks only OpenAI's API is
     // translated, and so is its answer.
-    let translate = api == Api::Anthropic && !backend.engine.speaks_anthropic();
     let (body, upstream) = if translate {
         if upstream == "/v1/messages/count_tokens" {
             return Err(Error::new(
@@ -192,9 +258,9 @@ async fn forward(
         let body = translate::request(body, backend.engine_model.as_deref())?;
         (body, "/v1/chat/completions")
     } else {
-        let body = match (&backend.engine_model, scanned.model_span) {
+        let body = match (&backend.engine_model, &scanned.model_span) {
             (Some(engine_model), Some(span)) if engine_model != name => {
-                scan::replace_model(body, span, engine_model)
+                scan::replace_model(body, span.clone(), engine_model)
             }
             _ => body.to_vec(),
         };
@@ -222,31 +288,11 @@ async fn forward(
             .header("authorization", format!("Bearer {key}"))
             .header("x-api-key", key);
     }
-    let answer = out
+    Ok(out
         .body(body)
         .send_streaming()
         .await
-        .map_err(|e| engine_error(&backend.url, &e))?;
-    if translate {
-        return translated(answer, backend.url.as_str(), name, scanned.stream, slot).await;
-    }
-    let mut resp = Response::new(answer.status());
-    for &name in PASS_RESPONSE {
-        if let Some(v) = answer.header(name) {
-            resp = resp.header(name, v);
-        }
-    }
-    let event_stream = answer
-        .header("content-type")
-        .is_some_and(|t| t.starts_with("text/event-stream"));
-    if scanned.stream || event_stream || answer.header("content-length").is_none() {
-        let (tx, body) = Body::channel();
-        giong::spawn(pump(answer, tx, slot, None));
-        return Ok(resp.body(body));
-    }
-    let whole = read_whole(answer, &backend.url).await?;
-    drop(slot);
-    Ok(resp.body(whole))
+        .map_err(|e| engine_error(&backend.url, &e)))
 }
 
 /// The answer to a translated request, in Anthropic's form: an engine's
@@ -306,7 +352,7 @@ async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>,
 async fn pump(
     mut answer: StreamingResponse,
     tx: BodySender,
-    slot: Slot,
+    mut slot: Slot,
     mut tr: Option<translate::Stream>,
 ) {
     let mut out = Vec::new();
@@ -412,7 +458,10 @@ pub(crate) fn error_response(api: Api, e: &Error) -> Response {
     let mut resp = Response::new(status)
         .header("content-type", "application/json")
         .header("giong-error", &code);
-    if matches!(e.kind(), ErrorKind::QueueFull | ErrorKind::QueueTimeout) {
+    if matches!(
+        e.kind(),
+        ErrorKind::NoHealthyEngine | ErrorKind::QueueFull | ErrorKind::QueueTimeout
+    ) {
         resp = resp.header("retry-after", "1");
     }
     resp.body(body)

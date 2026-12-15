@@ -1,14 +1,14 @@
 //! The gateway against mock engines on loopback: passthrough of both APIs,
 //! streamed and whole, translation for an engine that speaks only OpenAI's,
-//! model rewriting, slots and the queue, cancellation, and errors in each
-//! API's own form.
+//! model rewriting, slots and the queue, routing policies, engines that
+//! fail, cancellation, and errors in each API's own form.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
-use giong_gateway::{Backend, Engine, Gateway, Model};
+use giong_gateway::{Backend, Engine, Gateway, Model, Policy};
 use giong_http::client::Client;
 use giong_http::{Body, Request, Response, Server};
 
@@ -16,6 +16,8 @@ use giong_http::{Body, Request, Response, Server};
 #[derive(Default)]
 struct Seen {
     requests: Vec<(String, String, Option<String>)>, // path, model, authorization
+    /// The first words of each request's first message, if it has one.
+    firsts: Vec<String>,
     now: usize,
     most: usize,
     cancelled: usize,
@@ -47,6 +49,10 @@ async fn mock(req: Request, seen: Rc<RefCell<Seen>>) -> Response {
         let mut s = seen.borrow_mut();
         s.requests
             .push((req.path().to_owned(), model.clone(), auth));
+        if let Some(text) = v["messages"][0]["content"].as_str() {
+            s.firsts
+                .push(text.split(',').next().unwrap_or("").to_owned());
+        }
         s.now += 1;
         s.most = s.most.max(s.now);
     }
@@ -297,24 +303,195 @@ fn errors_come_in_the_client_s_api() {
 #[test]
 fn an_engine_that_is_down_is_a_coded_502() {
     run(async {
-        // A port nothing listens on: bind one, read its number, close it.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let url = front(
             Gateway::builder()
-                .model(Model::new("m").backend(Backend::url(&format!("http://127.0.0.1:{port}"))))
+                .model(Model::new("m").backend(Backend::url(&hang_up_engine())))
                 .build()
                 .unwrap(),
         );
         let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
         assert_eq!(r.status(), 502);
         assert_eq!(r.header("giong-error"), Some("GIONG-E4410"));
+        // Now set aside: the next request is refused at once, by name.
         let r = post(&format!("{url}/v1/messages"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4402"));
+        assert_eq!(r.header("retry-after"), Some("1"));
         let v = giong_json::parse_bytes(r.body()).unwrap();
         assert_eq!(v["error"]["type"], "api_error");
+        let text = v["error"]["message"].as_str().unwrap();
+        assert!(text.contains("1 failures, tried again in"), "{text}");
+    });
+}
+
+/// An engine that is down: it hangs up on every connection before
+/// reading a byte. It keeps its port, so no other server of the test run
+/// can take it: a port bound and closed to get one nothing listens on was
+/// taken by the test's own gateway once (Linux hands a freed port out
+/// again), which then sent requests to itself.
+fn hang_up_engine() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    giong::spawn(async move {
+        while let Ok(conn) = listener.accept().await {
+            drop(conn);
+        }
+    });
+    url
+}
+
+/// An engine that answers every request with `503`, as llama.cpp does
+/// while it loads a model; the number of requests it got.
+fn loading_engine() -> (String, Rc<RefCell<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let count = Rc::new(RefCell::new(0));
+    let c = count.clone();
+    giong::spawn(async move {
+        Server::new()
+            .serve(listener, move |_req: Request| {
+                *c.borrow_mut() += 1;
+                async {
+                    Response::new(503)
+                        .header("content-type", "application/json")
+                        .body(r#"{"error":{"code":503,"message":"Loading model"}}"#)
+                }
+            })
+            .await;
+    });
+    (url, count)
+}
+
+#[test]
+fn a_failing_engine_is_passed_over_and_the_request_sent_again() {
+    run(async {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let good = engine(seen.clone());
+        let (loading, loads) = loading_engine();
+        // Round robin starts with the first: the engine that hangs up, then
+        // the loading engine; the request ends on the good one, answered.
+        let gateway = Gateway::builder()
+            .model(
+                Model::new("m")
+                    .policy(Policy::RoundRobin)
+                    .backend(Backend::url(&hang_up_engine()))
+                    .backend(Backend::url(&loading))
+                    .backend(Backend::url(&good)),
+            )
+            .build()
+            .unwrap();
+        let url = front(gateway.clone());
+        let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(*loads.borrow(), 1);
+        let status = gateway.status();
+        let b = status.models()[0].backends();
+        assert_eq!(
+            b.iter()
+                .map(|b| (b.healthy(), b.failures()))
+                .collect::<Vec<_>>(),
+            [(false, 1), (false, 1), (true, 0)]
+        );
+        assert!(gateway
+            .status()
+            .to_json()
+            .contains("\"healthy\":false,\"failures\":1"));
+        // While the two are set aside, every request goes to the good one.
+        for _ in 0..3 {
+            let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+            assert_eq!(r.status(), 200);
+        }
+        assert_eq!(*loads.borrow(), 1);
+        assert_eq!(seen.borrow().requests.len(), 4);
+    });
+}
+
+#[test]
+fn the_last_engine_s_failure_is_the_client_s_answer() {
+    run(async {
+        let (loading, loads) = loading_engine();
+        let url = front(
+            Gateway::builder()
+                .model(Model::new("m").backend(Backend::url(&loading)))
+                .build()
+                .unwrap(),
+        );
+        // No other engine to try: the engine's own 503 is passed on.
+        let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.status(), 503);
+        assert!(std::str::from_utf8(r.body())
+            .unwrap()
+            .contains("Loading model"));
+        assert_eq!(*loads.borrow(), 1);
+    });
+}
+
+#[test]
+fn a_conversation_stays_on_the_engine_that_holds_its_cache() {
+    run(async {
+        let seen: Vec<_> = (0..3)
+            .map(|_| Rc::new(RefCell::new(Seen::default())))
+            .collect();
+        let mut model = Model::new("m");
+        for s in &seen {
+            model = model.backend(Backend::url(&engine(s.clone())).slots(4));
+        }
+        let url = front(Gateway::builder().model(model).build().unwrap());
+        let counts = |seen: &[Rc<RefCell<Seen>>]| -> Vec<usize> {
+            seen.iter().map(|s| s.borrow().requests.len()).collect()
+        };
+        // An agent's system prompt, shared by every conversation, and six
+        // conversations of four turns each. The six turns of a round are
+        // in flight together, sent 10 ms apart so they arrive in the same
+        // order every round.
+        let system = "You are a coding agent. ".repeat(100);
+        let mut convs: Vec<Vec<String>> = vec![Vec::new(); 6];
+        for turn in 0..4 {
+            let before = counts(&seen);
+            let mut tasks = Vec::new();
+            for (c, history) in convs.iter_mut().enumerate() {
+                history.push(format!(
+                    r#"{{"role":"user","content":"conversation {c}, turn {turn}: {}"}}"#,
+                    "words ".repeat(120)
+                ));
+                history.push(format!(
+                    r#"{{"role":"assistant","content":"answer {c}.{turn}: {}"}}"#,
+                    "text ".repeat(120)
+                ));
+                let messages = &history[..history.len() - 1];
+                let body = format!(
+                    r#"{{"model":"m","hold_ms":200,"system":{:?},"messages":[{}]}}"#,
+                    system,
+                    messages.join(",")
+                );
+                let url = url.clone();
+                tasks.push(giong::spawn(async move {
+                    post(&format!("{url}/v1/messages"), &body).await.status()
+                }));
+                giong::time::sleep(Duration::from_millis(10)).await;
+            }
+            for t in tasks {
+                assert_eq!(t.await.unwrap(), 200);
+            }
+            let after = counts(&seen);
+            let delta: Vec<usize> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+            // The six spread over the engines: none above 1.25 times its
+            // share, rounded up.
+            assert!(delta.iter().all(|&d| d <= 3), "turn {turn}: {delta:?}");
+            if turn == 0 {
+                assert!(delta.iter().filter(|&&d| d > 0).count() >= 2, "{delta:?}");
+            }
+        }
+        // Each engine got whole conversations: every turn of one went to
+        // the engine its first turn went to.
+        for c in 0..6 {
+            let name = format!("conversation {c}");
+            let per_engine: Vec<usize> = seen
+                .iter()
+                .map(|s| s.borrow().firsts.iter().filter(|f| **f == name).count())
+                .collect();
+            assert!(per_engine.contains(&4), "{name}: {per_engine:?}");
+        }
     });
 }
 

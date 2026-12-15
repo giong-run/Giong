@@ -362,6 +362,7 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 |---|---|---|
 | [GIONG-E4400](E4400.md) | `ErrorKind::Config` | the gateway's configuration is not valid |
 | [GIONG-E4401](E4401.md) | `ErrorKind::UnknownModel` | the gateway serves no model by this name |
+| [GIONG-E4402](E4402.md) | `ErrorKind::NoHealthyEngine` | every engine of the model is failing |
 | [GIONG-E4403](E4403.md) | `ErrorKind::QueueFull` | every engine is busy and the queue is full |
 | [GIONG-E4404](E4404.md) | `ErrorKind::QueueTimeout` | the request waited too long for an engine |
 | [GIONG-E4407](E4407.md) | `ErrorKind::Unauthorized` | a public address needs API keys |
