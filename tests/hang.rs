@@ -71,6 +71,7 @@ fn a_loop_is_reported_as_computing() {
         let handle = giong::handle();
         let start = Instant::now();
         let mut n = 0u64;
+        eprintln!("LOOP START");
         loop {
             for _ in 0..50_000 {
                 n = std::hint::black_box(n.wrapping_add(1));
@@ -84,6 +85,7 @@ fn a_loop_is_reported_as_computing() {
                 break;
             }
         }
+        eprintln!("LOOP END");
     });
     let hang = hangs
         .iter()

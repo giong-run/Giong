@@ -1,0 +1,43 @@
+name: hang-tsan-demo
+on:
+  push:
+    branches: [claude/project-thread-4lrhm9-hangtsan-demo]
+permissions:
+  contents: read
+jobs:
+  hang:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+          components: rust-src
+      - run: uname -r; nproc; which strace
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: build tests/hang.rs under ThreadSanitizer
+        run: |
+          builtins='["-Cllvm-args=-tsan-instrument-func-entry-exit=false", "-Cllvm-args=-tsan-instrument-memory-accesses=false", "-Cllvm-args=-tsan-instrument-atomics=false"]'
+          RUSTFLAGS="-Zsanitizer=thread --cfg giong_tsan" CARGO_TARGET_DIR=target/tsan \
+            cargo +nightly test -Zbuild-std -Zprofile-rustflags \
+            --config "profile.dev.package.compiler_builtins.rustflags=$builtins" \
+            --config "profile.test.package.compiler_builtins.rustflags=$builtins" \
+            --target aarch64-unknown-linux-gnu -p giong --all-features --test hang --no-run 2>&1 | tee build.log
+          bin=$(grep -o 'target/tsan/[^ )]*hang-[0-9a-f]*' build.log | tail -1)
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: the system calls of the looping thread, 10 runs alone and 5 runs of the whole binary
+        run: |
+          export TSAN_OPTIONS="halt_on_error=1 allocator_may_return_null=1 suppressions=$PWD/scripts/tsan.supp"
+          for i in $(seq 1 10); do
+            strace -f -tt -e signal=none -o st.txt "$BIN" --exact a_loop_is_reported_as_computing --nocapture > out.txt 2>&1 || true
+            echo "alone $i: $(python3 -I .github/loop_syscalls.py st.txt) | $(grep -o '"syscall":"[^"]*"' out.txt | head -1) $(grep -o 'test result: [a-zA-Z]*' out.txt)"
+          done
+          for i in $(seq 1 5); do
+            strace -f -tt -e signal=none -o st.txt "$BIN" --nocapture > out.txt 2>&1 || true
+            echo "whole $i: $(python3 -I .github/loop_syscalls.py st.txt) | $(grep -o 'test result: [a-zA-Z]*. [0-9]* passed; [0-9]* failed' out.txt)"
+          done
+          for i in $(seq 1 20); do
+            "$BIN" --nocapture > out.txt 2>&1 || true
+            echo "no strace $i: $(grep -o 'test result: [a-zA-Z]*. [0-9]* passed; [0-9]* failed' out.txt) $(grep -o 'syscall: Some([^)]*)' out.txt | head -1)"
+          done
