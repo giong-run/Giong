@@ -14,4 +14,3 @@
 969 cluster::cancelled_commands_leave_the_cluster_usable
 969 cluster::commands_find_their_keys
 969 cluster::follows_a_failover
-979 a_panic_after_the_closure_does_not_cost_the_lane_a_thread
