@@ -13,5 +13,5 @@
 - **giong-gateway**: `bench/gateway-late-binding.sh` measures the queue in the gateway
   against engines that queue for themselves, with one engine four times slower: first
   token p99 200.4 ms against 497.0 ms for a least-connections balancer and 2,053.7 ms
-  for round robin, at the same throughput; the median is higher, 138.0 ms against
-  101.4 ms.
+  for round robin (which also answered a third as many requests); the median is higher,
+  138.0 ms against 101.4 ms.
