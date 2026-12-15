@@ -53,6 +53,25 @@ fn create_tables(url: &str) {
     giong::block_on({{crate}}::migrations::apply(&config)).unwrap();
 }
 {{/if}}
+{{#if mysql}}
+
+/// A pool with the queue's settings, as each worker of the service has.
+fn pool(url: &str, size: usize) -> giong_mysql::Pool {
+    let config = giong_mysql::Config::from_url(url).unwrap();
+    giong_mysql::Pool::new({{crate}}::queue_config(config), size)
+}
+
+/// Deletes the jobs a test queued. By id, not by queue: a statement that
+/// reads a range of the `jobs_due` index also locks the row after it for a
+/// moment, which may be a job of the test running beside this one.
+async fn delete(db: &giong_mysql::Pool, ids: &[i64]) {
+    for id in ids {
+        db.execute("DELETE FROM jobs WHERE id = ?", &[id])
+            .await
+            .unwrap();
+    }
+}
+{{/if}}
 
 #[test]
 fn jobs_by_kind() {
@@ -246,7 +265,7 @@ fn jobs_from_the_table() {
     let queue = queue_name();
     create_tables(&url);
     giong::block_on(async {
-        let db = giong_mysql::Pool::new(giong_mysql::Config::from_url(&url).unwrap(), 2);
+        let db = pool(&url, 2);
         let ok = {{crate}}::enqueue(&db, &queue, r#"{"kind":"greet","name":"Ada"}"#)
             .await
             .unwrap();
@@ -303,10 +322,7 @@ fn jobs_from_the_table() {
             {{crate}}::run_next(&db, &queue).await.unwrap(),
             Outcome::Idle
         );
-
-        db.execute("DELETE FROM jobs WHERE queue = ?", &[&queue])
-            .await
-            .unwrap();
+        delete(&db, &[ok, bad]).await;
     });
 }
 
@@ -319,10 +335,11 @@ fn two_claimers_never_take_the_same_job() {
     let queue = queue_name();
     create_tables(&url);
     giong::block_on(async {
-        let db = giong_mysql::Pool::new(giong_mysql::Config::from_url(&url).unwrap(), 4);
+        let db = pool(&url, 4);
+        let mut ids = Vec::new();
         for n in 0..20 {
             let job = format!(r#"{{"kind":"greet","name":"n{n}"}}"#);
-            {{crate}}::enqueue(&db, &queue, &job).await.unwrap();
+            ids.push({{crate}}::enqueue(&db, &queue, &job).await.unwrap());
         }
         let mut claimers = Vec::new();
         for _ in 0..4 {
@@ -342,9 +359,133 @@ fn two_claimers_never_take_the_same_job() {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), 20, "every job ran exactly once");
-        db.execute("DELETE FROM jobs WHERE queue = ?", &[&queue])
-            .await
-            .unwrap();
+        delete(&db, &ids).await;
+    });
+}
+
+#[test]
+fn a_claim_holds_only_the_job_it_takes() {
+    let Some(url) = setting("DATABASE_URL") else {
+        eprintln!("SKIPPED: DATABASE_URL is not set (run giong db up, or set it)");
+        return;
+    };
+    let queue = queue_name();
+    // Right after `queue` in the `jobs_due` index.
+    let next = format!("{queue}+");
+    let empty = queue_name();
+    create_tables(&url);
+    giong::block_on(async {
+        let db = pool(&url, 4);
+        let mut ids = Vec::new();
+        for (q, name) in [(&queue, "one"), (&queue, "two"), (&next, "next")] {
+            let job = format!(r#"{{"kind":"greet","name":"{name}"}}"#);
+            ids.push({{crate}}::enqueue(&db, q, &job).await.unwrap());
+        }
+
+        // A worker that has claimed a job and not finished yet...
+        let mut first = db.get().await.unwrap();
+        let busy = first.transaction().await.unwrap();
+        let held = {{crate}}::claim(&busy, &queue).await.unwrap().unwrap();
+        assert_eq!(held.0, ids[0]);
+        // ...and one that found nothing in its queue.
+        let mut second = db.get().await.unwrap();
+        let idle = second.transaction().await.unwrap();
+        assert_eq!({{crate}}::claim(&idle, &empty).await.unwrap(), None);
+
+        // Neither holds back another worker: the next job of the same
+        // queue, the first job of the next queue, and a job queued now.
+        assert_eq!(
+            {{crate}}::run_next(&db, &queue).await.unwrap(),
+            Outcome::Done("Hello, two!".into())
+        );
+        assert_eq!(
+            {{crate}}::run_next(&db, &next).await.unwrap(),
+            Outcome::Done("Hello, next!".into())
+        );
+        ids.push(
+            {{crate}}::enqueue(&db, &next, r#"{"kind":"greet","name":"new"}"#)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            {{crate}}::run_next(&db, &next).await.unwrap(),
+            Outcome::Done("Hello, new!".into())
+        );
+        busy.rollback().await.unwrap();
+        idle.rollback().await.unwrap();
+        delete(&db, &ids).await;
+    });
+}
+
+#[test]
+fn a_deadlock_is_tried_again() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let Some(url) = setting("DATABASE_URL") else {
+        eprintln!("SKIPPED: DATABASE_URL is not set (run giong db up, or set it)");
+        return;
+    };
+    let queue = queue_name();
+    create_tables(&url);
+    giong::block_on(async {
+        let db = pool(&url, 4);
+        let mut ids = Vec::new();
+        for n in 0..10 {
+            let job = format!(r#"{{"kind":"greet","name":"n{n}"}}"#);
+            ids.push({{crate}}::enqueue(&db, &queue, &job).await.unwrap());
+        }
+        let (a, b) = (ids[0], ids[1]);
+        let mark = "UPDATE jobs SET last_error = ? WHERE id = ?";
+
+        // The other side changes b and eight more jobs, then wants a. It has
+        // done more work, so MySQL rolls back the step below, not it. By id
+        // only (see `delete`), so no job of another test takes part.
+        let other_has_b = Rc::new(giong::sync::Notify::new());
+        let step_has_a = Rc::new(giong::sync::Notify::new());
+        let other = {
+            let (db, rest) = (db.clone(), ids[1..].to_vec());
+            let (other_has_b, step_has_a) = (other_has_b.clone(), step_has_a.clone());
+            giong::spawn(async move {
+                let mut conn = db.get().await.unwrap();
+                let tx = conn.transaction().await.unwrap();
+                for id in &rest {
+                    tx.execute(mark, &[&"other", id]).await.unwrap();
+                }
+                other_has_b.notify_one();
+                step_has_a.notified().await;
+                tx.execute(mark, &[&"other", &a]).await.unwrap();
+                tx.commit().await.unwrap();
+            })
+        };
+        other_has_b.notified().await;
+
+        let tries = &Cell::new(0);
+        let (db, step_has_a) = (&db, &step_has_a);
+        {{crate}}::again_on_deadlock(|| async move {
+            tries.set(tries.get() + 1);
+            let mut conn = db.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(mark, &[&"step", &a]).await?;
+            if tries.get() == 1 {
+                // a, then b: the other side holds b and asks for a.
+                step_has_a.notify_one();
+            }
+            tx.execute(mark, &[&"step", &b]).await?;
+            tx.commit().await
+        })
+        .await
+        .unwrap();
+        other.await.unwrap();
+        assert_eq!(tries.get(), 2, "the first try ended in a deadlock");
+
+        for id in [a, b] {
+            let row = db
+                .query_one("SELECT last_error FROM jobs WHERE id = ?", &[&id])
+                .await
+                .unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "step");
+        }
+        delete(db, &ids).await;
     });
 }
 {{/if}}

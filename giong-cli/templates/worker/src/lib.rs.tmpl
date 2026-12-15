@@ -213,52 +213,115 @@ pub async fn enqueue(
     Ok(id as i64)
 }
 
-/// Claims the oldest job that is due, runs it, and records the outcome.
+/// The connection settings the queue needs: give the pool that
+/// [`run_next`] uses a `Config` made by this.
+///
+/// At MySQL's default isolation, REPEATABLE READ, a locking read also locks
+/// the gap before each row it reads, and the first row past the ones it
+/// wants. A claim then holds back jobs it does not take (an idle worker locks
+/// the next queue's first job, or the end of the table where new jobs go),
+/// and claims deadlock with each other and with writes. At READ COMMITTED a
+/// claim locks the one job it takes, and nothing when there is none.
+pub fn queue_config(db: giong_mysql::Config) -> giong_mysql::Config {
+    db.session_variable("transaction_isolation", "'READ-COMMITTED'")
+}
+
+/// Claims the job that has waited longest since it was due, runs it, and
+/// records the outcome.
 pub async fn run_next(db: &giong_mysql::Pool, queue: &str) -> Result<Outcome, giong_mysql::Error> {
-    // MySQL has no UPDATE ... RETURNING: the claim is a short transaction on
-    // a connection of this task's own.
-    let (id, payload, attempts) = {
+    let claimed = again_on_deadlock(|| async move {
+        // MySQL has no UPDATE ... RETURNING: the claim is a short
+        // transaction on a connection of this task's own.
         let mut conn = db.get().await?;
         let tx = conn.transaction().await?;
-        let row = tx
-            .query_opt(
-                "SELECT id, payload, attempts FROM jobs
-                 WHERE queue = ? AND state = 'queued' AND run_after <= UTC_TIMESTAMP(6)
-                 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
-                &[&queue],
-            )
-            .await?;
-        let Some(row) = row else {
-            tx.commit().await?;
-            return Ok(Outcome::Idle);
-        };
-        let (id, payload, attempts): (i64, String, i32) = (row.get(0)?, row.get(1)?, row.get(2)?);
-        tx.execute(
-            "UPDATE jobs SET state = 'running', attempts = attempts + 1 WHERE id = ?",
-            &[&id],
-        )
-        .await?;
+        let job = claim(&tx, queue).await?;
         tx.commit().await?;
-        (id, payload, attempts + 1)
+        Ok(job)
+    })
+    .await?;
+    let Some((id, payload, attempts)) = claimed else {
+        return Ok(Outcome::Idle);
     };
+    // The job has run: recording its outcome is retried too, or it would
+    // stay `running`.
     match run_job(&payload) {
         Ok(result) => {
-            db.execute("UPDATE jobs SET state = 'done' WHERE id = ?", &[&id])
-                .await?;
+            again_on_deadlock(|| async move {
+                db.execute("UPDATE jobs SET state = 'done' WHERE id = ?", &[&id])
+                    .await
+            })
+            .await?;
             Ok(Outcome::Done(result))
         }
         Err(error) => {
             // Retried after 2, 4, 8... seconds, then set aside.
             let backoff = 1i64 << attempts.clamp(1, 20);
-            db.execute(
-                "UPDATE jobs SET last_error = ?,
-                    state = IF(attempts >= ?, 'failed', 'queued'),
-                    run_after = UTC_TIMESTAMP(6) + INTERVAL ? SECOND
-                 WHERE id = ?",
-                &[&error, &MAX_ATTEMPTS, &backoff, &id],
-            )
+            let message = error.as_str();
+            again_on_deadlock(|| async move {
+                db.execute(
+                    "UPDATE jobs SET last_error = ?,
+                        state = IF(attempts >= ?, 'failed', 'queued'),
+                        run_after = UTC_TIMESTAMP(6) + INTERVAL ? SECOND
+                     WHERE id = ?",
+                    &[&message, &MAX_ATTEMPTS, &backoff, &id],
+                )
+                .await
+            })
             .await?;
             Ok(Outcome::Failed(error))
+        }
+    }
+}
+
+/// Takes the job of `queue` that has waited longest since it was due, and
+/// marks it running: its id, payload and attempts, counting this one. The
+/// job stays locked until `tx` ends; jobs other claimers hold are skipped.
+pub async fn claim(
+    tx: &giong_mysql::Transaction<'_>,
+    queue: &str,
+) -> Result<Option<(i64, String, i32)>, giong_mysql::Error> {
+    // In the order of the `jobs_due` index, so the read stops at the first
+    // job it can lock; `ORDER BY id` would sort, and lock every due job of
+    // the queue first.
+    let row = tx
+        .query_opt(
+            "SELECT id, payload, attempts FROM jobs
+             WHERE queue = ? AND state = 'queued' AND run_after <= UTC_TIMESTAMP(6)
+             ORDER BY run_after, id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            &[&queue],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let (id, payload, attempts): (i64, String, i32) = (row.get(0)?, row.get(1)?, row.get(2)?);
+    tx.execute(
+        "UPDATE jobs SET state = 'running', attempts = attempts + 1 WHERE id = ?",
+        &[&id],
+    )
+    .await?;
+    Ok(Some((id, payload, attempts + 1)))
+}
+
+/// Runs `step` again when MySQL ends it with a deadlock (1213) or a lock
+/// wait timeout (1205), up to 5 times in all. MySQL documents both as normal
+/// under concurrency ("try restarting transaction"), so the step starts over,
+/// transaction and all: a transaction dropped on the error is rolled back.
+pub async fn again_on_deadlock<T, F, Fut>(mut step: F) -> Result<T, giong_mysql::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, giong_mysql::Error>>,
+{
+    let mut tries = 1;
+    loop {
+        match step().await {
+            Err(e) if tries < 5 && matches!(e.server_code(), Some(1213 | 1205)) => {
+                // A little longer each time, so the two sides of a deadlock
+                // do not meet again at once.
+                giong::time::sleep(Duration::from_millis(5 * tries)).await;
+                tries += 1;
+            }
+            result => return result,
         }
     }
 }

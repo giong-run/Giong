@@ -125,8 +125,8 @@ fn run() -> Result<(), String> {
 {{/if}}
 {{#if mysql}}
             // One connection per worker is enough for a loop that runs one
-            // job at a time.
-            let pool = giong_mysql::Pool::new(db.clone(), 1);
+            // job at a time; its settings are the queue's (READ COMMITTED).
+            let pool = giong_mysql::Pool::new({{crate}}::queue_config(db.clone()), 1);
             let (queue, poll) = (queue.clone(), poll);
             {{crate}}::work(pool, queue, poll)
 {{/if}}
