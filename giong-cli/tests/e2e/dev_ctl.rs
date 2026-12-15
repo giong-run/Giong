@@ -485,16 +485,38 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
     );
     assert_eq!(v["findings"][0]["code"], "GIONG-E5017", "{v:#}");
 
-    // It starts, then stops by itself.
+    // It starts, then stops by itself. It stops when the test asks it to
+    // (a request for /crash), once giong dev has said it serves: a crash
+    // timed from the service's own start could come before giong dev counts
+    // the start on a slow machine, and be a failed start (#964). giong dev's
+    // own check that the service accepts sends no request, so it never
+    // asks for /crash.
     dir.write(
         "src/main.rs",
-        &SERVICE.replace(
-            "println!(\"dev-ctl service listening on {port}\");",
-            "println!(\"dev-ctl service listening on {port}\");\n    \
-             std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_millis(1500)); \
-             panic!(\"e2e late crash\"); });",
-        ).replace("fn main() {", "fn main() {\n    std::panic::set_hook(Box::new(|i| { eprintln!(\"{i}\"); std::process::exit(101); }));"),
+        &SERVICE
+            .replace(
+                "        println!(\"dev-ctl served a request\");",
+                "        println!(\"dev-ctl served a request\");\n        \
+                 if buf.starts_with(b\"GET /crash \") {\n            \
+                 std::thread::spawn(|| panic!(\"e2e late crash\"));\n        }",
+            )
+            .replace(
+                "fn main() {",
+                "fn main() {\n    std::panic::set_hook(Box::new(|i| { eprintln!(\"{i}\"); \
+                 std::process::exit(101); }));",
+            ),
     );
+    wait_for(
+        "the build that crashes later to serve",
+        Duration::from_secs(240),
+        || status(&dir, port)["data"]["state"] == "serving",
+    );
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5))
+        .expect("the serving build accepts");
+    s.write_all(b"GET /crash HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .expect("the request for /crash is sent");
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.read_to_end(&mut Vec::new());
     wait_failed(&dir, port, "exited");
     let v = status(&dir, port);
     assert!(
