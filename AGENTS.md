@@ -39,7 +39,7 @@ workspace, eighteen crates (sixteen published, `giong-durable` and `giong-gatewa
 | `giong-cli/` | `giong-cli` (new in 1.5) | the `giong` command (`new`, `dev`, `check`, `test`, `db`, `top`, `bench`, `mcp` and the rest in `src/cmd/`); project templates in `templates/` |
 | `giong-json/` | `giong-json` (new in 1.6.9) | strict JSON with limits and coded errors, insertion-ordered objects, exact numbers, safe Rust, no dependencies |
 | `giong-flate/` | `giong-flate` (new in 1.6.9) | deflate, zlib and gzip, compression and decompression in safe Rust (vector checksums and a BMI2 decode loop aside), limits against decompression bombs |
-| `giong-gateway/` | `giong-gateway` (not published yet) | an OpenAI- and Anthropic-compatible gateway in front of local model engines (llama.cpp, Ollama, MLX, vLLM, SGLang): passthrough of both APIs with SSE, Anthropic requests translated for engines that speak only OpenAI's API (`src/translate.rs`), slots and a late-binding queue per model, routing that keeps a conversation on the engine holding its prompt cache (`src/route.rs`, policies in `src/pool.rs`), failing engines set aside and requests sent again, cancellation, API keys checked by SHA-256 digest (`src/auth.rs`), rate limits per model and key set right from the engine's `usage` (`src/limit.rs`), errors in each API's form; codes `GIONG-E4400`-`E4449` (its own `ErrorKind`). It does not run models |
+| `giong-gateway/` | `giong-gateway` (not published yet) | an OpenAI- and Anthropic-compatible gateway in front of local model engines (llama.cpp, Ollama, MLX, vLLM, SGLang): passthrough of both APIs with SSE, Anthropic requests translated for engines that speak only OpenAI's API (`src/translate.rs`), slots and a late-binding queue per model, routing that keeps a conversation on the engine holding its prompt cache (`src/route.rs`, policies in `src/pool.rs`), failing engines set aside and requests sent again, cancellation, API keys checked by SHA-256 digest (`src/auth.rs`), rate limits per model and key set right from the engine's `usage` (`src/limit.rs`), `GET /metrics` (`src/metrics.rs`) and its models and engines in giong-mcp's `sources`, errors in each API's form; codes `GIONG-E4400`-`E4449` (its own `ErrorKind`). It does not run models |
 | `giong-durable/` | `giong-durable` (not published) | durable workflows journaled in SQLite, in its own file journal or in the application's PostgreSQL transactions; codes `GIONG-E0700`-`E0719` |
 
 `bench/` holds separate workspaces (the servers giong is compared with). Do not build them
@@ -102,7 +102,7 @@ To find out why a giong service is slow, stuck or leaking, ask it rather than gu
 Tools: `overview` (memory, threads, open descriptors, container limits and why this many
 workers, the hang guard's reports, the memory limit's stage, warnings such as a blocked
 worker), `workers`, `tasks` (live tasks by the line that
-spawned them), `sources` (database pools), `profile` (where the workers spent a time window)
+spawned them), `sources` (database pools, giong-gateway's models and engines), `profile` (where the workers spent a time window)
 and `slow_requests` (per route, where the time of the slowest requests went: pool waits,
 queries, other services, the handler's code, a worker blocked by another task, with a verdict
 and its confidence). It listens on loopback or a Unix socket only and only reads. Details: [giong-mcp/README.md](giong-mcp/README.md).

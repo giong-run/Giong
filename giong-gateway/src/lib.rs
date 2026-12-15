@@ -59,6 +59,10 @@
 //!   the engine never sees the client's key. Limits requests and tokens a
 //!   minute per model and key ([`Model::rate_limit`]), the tokens set right
 //!   from the `usage` the engine reports.
+//! * Serves its metrics at `GET /metrics` (requests, queue wait, time to
+//!   first byte, gaps in streams, tokens, errors by code, each engine's
+//!   slots and health), and shows its models and engines to giong-mcp's
+//!   `sources` tool from the first worker that [`serve`](Gateway::serve)s.
 //! * Translates an Anthropic request for an engine that speaks only
 //!   OpenAI's API ([`Engine::Mlx`], [`Engine::OpenAiCompatible`]) into a
 //!   Chat Completions request, and the answer, streamed or whole, back
@@ -75,7 +79,7 @@
 //!
 //! Translate OpenAI requests for an engine that speaks only Anthropic's API
 //! (no local engine does), health checks that ask an engine before a
-//! request does, metrics, and starting engines itself.
+//! request does, and starting engines itself.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -87,6 +91,7 @@ mod front;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
 mod limit;
+mod metrics;
 mod pool;
 mod route;
 mod scan;
@@ -95,6 +100,8 @@ mod translate;
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -119,6 +126,10 @@ pub(crate) struct Inner {
     max_wait: Duration,
     max_body: usize,
     keys: auth::Keys,
+    metrics: metrics::Metrics,
+    /// Whether a worker serving the gateway registered its sources for
+    /// giong-mcp (one worker does, so they are not counted once per worker).
+    observed: AtomicBool,
 }
 
 pub(crate) struct ModelState {
@@ -127,6 +138,7 @@ pub(crate) struct ModelState {
     backends: Vec<Backend>,
     pool: Arc<Pool>,
     limiter: Option<Arc<limit::Limiter>>,
+    metrics: Arc<metrics::ModelMetrics>,
 }
 
 impl Inner {
@@ -204,6 +216,7 @@ impl Gateway {
 
     pub(crate) fn from_builder(b: Builder) -> Gateway {
         let keys = auth::Keys::new(&b.api_keys);
+        let metrics = metrics::Metrics::new();
         let models = b
             .models
             .into_iter()
@@ -216,6 +229,15 @@ impl Gateway {
                 )),
                 limiter: limit::Limiter::new(m.requests_per_min, m.tokens_per_min, keys.len())
                     .map(Arc::new),
+                metrics: Arc::new(
+                    metrics.model(
+                        &m.name,
+                        &m.backends
+                            .iter()
+                            .map(|b| b.url.as_str())
+                            .collect::<Vec<_>>(),
+                    ),
+                ),
                 name: m.name,
                 aliases: m.aliases,
                 backends: m.backends,
@@ -228,6 +250,8 @@ impl Gateway {
                 max_wait: b.max_wait,
                 max_body: b.max_body,
                 keys,
+                metrics,
+                observed: AtomicBool::new(false),
             }),
         }
     }
@@ -253,8 +277,19 @@ impl Gateway {
                 ),
             ));
         }
+        // `GET /metrics` also gives the runtime's workers and the process.
+        let _ = self
+            .inner
+            .metrics
+            .registry
+            .clone()
+            .with_runtime(&giong::handle());
         let listener = giong::net::TcpListener::bind(addr)
             .map_err(|e| Error::new(ErrorKind::Config, format!("cannot listen on {addr}: {e}")))?;
+        // giong-mcp's `sources` shows each model and engine, from the first
+        // worker that serves: held while it serves.
+        let _sources = (!self.inner.observed.swap(true, Ordering::Relaxed))
+            .then(|| Observed::register(&self.inner));
         giong_http::Server::new()
             .max_body_size(self.inner.max_body)
             .serve(listener, self)
@@ -291,6 +326,73 @@ impl Gateway {
                     }
                 })
                 .collect(),
+        }
+    }
+}
+
+/// The gateway's models and engines as giong-mcp sources: kind
+/// `"gateway model"` (`waiting`, `broken_streams`) and `"gateway engine"`,
+/// named `model url` (`in_flight`, `slots`, `healthy`, `failures`).
+enum Observed {
+    Model(Arc<Inner>, usize),
+    Engine(Arc<Inner>, usize, usize),
+}
+
+impl Observed {
+    fn register(inner: &Arc<Inner>) -> Vec<Rc<Observed>> {
+        let mut all = Vec::new();
+        for (i, m) in inner.models.iter().enumerate() {
+            all.push(Rc::new(Observed::Model(inner.clone(), i)));
+            for b in 0..m.backends.len() {
+                all.push(Rc::new(Observed::Engine(inner.clone(), i, b)));
+            }
+        }
+        for source in &all {
+            let weak: std::rc::Weak<dyn giong::observe::Source> =
+                Rc::downgrade(source) as std::rc::Weak<Observed> as _;
+            giong::observe::register(weak);
+        }
+        all
+    }
+}
+
+impl giong::observe::Source for Observed {
+    fn kind(&self) -> &'static str {
+        match self {
+            Observed::Model(..) => "gateway model",
+            Observed::Engine(..) => "gateway engine",
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Observed::Model(inner, m) => inner.models[*m].name.clone(),
+            Observed::Engine(inner, m, b) => {
+                let m = &inner.models[*m];
+                format!("{} {}", m.name, m.backends[*b].url)
+            }
+        }
+    }
+
+    fn stats(&self) -> Vec<(&'static str, u64)> {
+        match self {
+            Observed::Model(inner, m) => {
+                let m = &inner.models[*m];
+                vec![
+                    ("waiting", m.pool.waiting() as u64),
+                    ("broken_streams", m.pool.broken()),
+                ]
+            }
+            Observed::Engine(inner, m, b) => {
+                let m = &inner.models[*m];
+                let (in_flight, out, failures) = m.pool.backends()[*b];
+                vec![
+                    ("in_flight", u64::from(in_flight)),
+                    ("slots", u64::from(m.backends[*b].slots)),
+                    ("healthy", u64::from(!out)),
+                    ("failures", u64::from(failures)),
+                ]
+            }
         }
     }
 }

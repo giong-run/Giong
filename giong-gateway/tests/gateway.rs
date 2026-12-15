@@ -765,7 +765,7 @@ fn api_keys_are_checked_and_never_passed_on() {
         );
         // Every route but the health check needs a key.
         let client = Client::new();
-        for path in ["/v1/models", "/v1/gateway/status", "/nowhere"] {
+        for path in ["/v1/models", "/v1/gateway/status", "/metrics", "/nowhere"] {
             let r = client.get(&format!("{url}{path}")).send().await.unwrap();
             assert_eq!(r.status(), 401, "{path}");
         }
@@ -1012,5 +1012,126 @@ fn translates_anthropic_requests_for_an_engine_that_speaks_only_openai() {
             .as_str()
             .unwrap()
             .contains("longer than the context"));
+    });
+}
+
+#[test]
+fn metrics_count_answers_tokens_errors_and_engines() {
+    run(async {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let engine_url = engine(seen);
+        let url = front(
+            Gateway::builder()
+                .model(Model::new("m").backend(Backend::url(&engine_url).slots(3)))
+                .build()
+                .unwrap(),
+        );
+        let chat = format!("{url}/v1/chat/completions");
+        let r = post(&chat, r#"{"model":"m","prompt_tokens":10}"#).await;
+        assert_eq!(r.status(), 200);
+        let r = post(
+            &chat,
+            r#"{"model":"m","stream":true,"pieces":4,"gap_ms":5,"prompt_tokens":7}"#,
+        )
+        .await;
+        assert_eq!(r.status(), 200);
+        let r = post(&chat, r#"{"model":"fail"}"#).await;
+        assert_eq!(r.status(), 404);
+        let r = post(&format!("{url}/v1/messages"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.status(), 200);
+        // The stream is counted when it ends, after the client has read it.
+        giong::time::sleep(Duration::from_millis(20)).await;
+        let r = Client::new()
+            .get(&format!("{url}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r
+            .header("content-type")
+            .unwrap()
+            .starts_with("text/plain; version=0.0.4"));
+        let text = std::str::from_utf8(r.body()).unwrap().to_owned();
+        let has = |line: &str| assert!(text.contains(line), "no {line} in:\n{text}");
+        has("giong_gateway_requests_total{model=\"m\",status=\"2xx\"} 3\n");
+        // From the usage of each: 10 + 7 + 3 in, 1 + 1 + 1 out.
+        has("giong_gateway_tokens_total{model=\"m\",kind=\"input\"} 20\n");
+        has("giong_gateway_tokens_total{model=\"m\",kind=\"output\"} 3\n");
+        has("giong_gateway_errors_total{code=\"GIONG-E4401\"} 1\n");
+        has(&format!(
+            "giong_gateway_time_to_first_byte_seconds_count{{model=\"m\",engine=\"{engine_url}\"}} 3\n"
+        ));
+        has("giong_gateway_request_duration_seconds_count{model=\"m\"} 3\n");
+        has("giong_gateway_queue_wait_seconds_count{model=\"m\"} 3\n");
+        // 4 pieces 5 ms apart, then the usage chunk and [DONE] (which may
+        // come as one): 4 or 5 gaps.
+        let gaps = text
+            .lines()
+            .find_map(|l| l.strip_prefix("giong_gateway_stream_gap_seconds_count{model=\"m\"} "))
+            .unwrap();
+        assert!(gaps == "4" || gaps == "5", "{gaps}");
+        has(&format!(
+            "giong_gateway_engine_slots{{model=\"m\",engine=\"{engine_url}\"}} 3\n"
+        ));
+        has(&format!(
+            "giong_gateway_engine_healthy{{model=\"m\",engine=\"{engine_url}\"}} 1\n"
+        ));
+        has(&format!(
+            "giong_gateway_engine_in_flight{{model=\"m\",engine=\"{engine_url}\"}} 0\n"
+        ));
+        has("giong_gateway_waiting{model=\"m\"} 0\n");
+        // OpenMetrics when the scraper asks for it.
+        let r = Client::new()
+            .get(&format!("{url}/metrics"))
+            .header("accept", "application/openmetrics-text; version=1.0.0")
+            .send()
+            .await
+            .unwrap();
+        assert!(r
+            .header("content-type")
+            .unwrap()
+            .starts_with("application/openmetrics-text"));
+        assert!(std::str::from_utf8(r.body()).unwrap().ends_with("# EOF\n"));
+    });
+}
+
+#[test]
+fn a_served_gateway_shows_its_engines_to_giong_mcp() {
+    run(async {
+        let g = Gateway::builder()
+            .model(Model::new("m").backend(Backend::url("http://127.0.0.1:1").slots(2)))
+            .build()
+            .unwrap();
+        // Two serves (as two workers would): the sources come once.
+        giong::spawn(g.clone().serve("127.0.0.1:0".parse().unwrap()));
+        giong::spawn(g.serve("127.0.0.1:0".parse().unwrap()));
+        giong::time::sleep(Duration::from_millis(20)).await;
+        let snap = giong::observe::snapshot();
+        let mut sources: Vec<_> = snap
+            .sources
+            .iter()
+            .map(|s| (s.kind, s.name.clone(), s.stats.clone()))
+            .collect();
+        sources.sort();
+        assert_eq!(
+            sources,
+            [
+                (
+                    "gateway engine",
+                    "m http://127.0.0.1:1".to_owned(),
+                    vec![
+                        ("in_flight", 0),
+                        ("slots", 2),
+                        ("healthy", 1),
+                        ("failures", 0)
+                    ]
+                ),
+                (
+                    "gateway model",
+                    "m".to_owned(),
+                    vec![("waiting", 0), ("broken_streams", 0)]
+                ),
+            ]
+        );
     });
 }

@@ -51,6 +51,7 @@ refused, so a misspelt one is not silently ignored.
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic |
 | `GET /v1/models`, `/v1/models/{name}` | both (Anthropic's form when the request has `anthropic-version`) |
 | `GET /v1/gateway/status` | the slots, queue and health of every model's engines, as JSON |
+| `GET /metrics` | the metrics below, in Prometheus' text format (OpenMetrics when the scraper asks for it) |
 | `GET /health` | `ok` |
 
 ## What it does
@@ -114,6 +115,28 @@ refused, so a misspelt one is not silently ignored.
   set right from the engine's `usage` when the answer ends. An OpenAI stream carries a
   usage only when the request asks with `"stream_options": {"include_usage": true}`;
   without one the estimate stands.
+- **Metrics** at `GET /metrics` (with the runtime's worker and process families once
+  `serve` runs), and the models and engines in giong-mcp's `sources` tool.
+
+## Metrics
+
+| Family | Labels | What |
+|---|---|---|
+| `giong_gateway_requests_total` | `model`, `status` (`2xx` to `5xx`) | answers, the gateway's own errors among them |
+| `giong_gateway_errors_total` | `code` | errors the gateway raised (`GIONG-E44xx`), unknown models and missing keys too |
+| `giong_gateway_queue_wait_seconds` | `model` | time waiting for a slot (histogram) |
+| `giong_gateway_time_to_first_byte_seconds` | `model`, `engine` | arrival to the first piece sent to the client: the first token of a stream (histogram) |
+| `giong_gateway_stream_gap_seconds` | `model` | time between pieces of a stream, about one token each (histogram) |
+| `giong_gateway_request_duration_seconds` | `model` | arrival to the end of the answer (histogram) |
+| `giong_gateway_tokens_total` | `model`, `kind` (`input`, `cached`, `output`) | from the engines' `usage`: prompt tokens computed, read from the prompt cache, written |
+| `giong_gateway_waiting` | `model` | requests in the queue now |
+| `giong_gateway_broken_streams_total` | `model` | streams an engine broke off (`GIONG-E4415`) |
+| `giong_gateway_engine_in_flight`, `_slots`, `_healthy`, `_failures` | `model`, `engine` | each engine now |
+
+Prompts and answers are never recorded. The metrics cost 166-182 ns of CPU per request
+and 125-137 ns per streamed piece (the gap and the look for `usage`), by `time_metrics`
+in `src/metrics.rs` (release build, the VM below, three runs), beside the 23 µs the
+gateway spends per small request and 17 µs per forwarded piece: under 1%.
 
 ## Cost
 
@@ -155,10 +178,9 @@ prompt (seconds on a local GPU), 0.1 ms does not show.
 
 API keys and rate limits cost nothing when they are off, the default. On, by
 `time_keys_and_limits` in `src/limit.rs` (release build, same VM, three runs): hashing a
-request's key takes 254-258 ns, letting it in and settling its charge 71-72 ns, and,
-with a token limit, looking for `usage` in each streamed event 134-138 ns (a 139-byte
-chunk; 633-665 ns for the one event that carries it), under 1% of the 17 µs the gateway
-spends forwarding a token.
+request's key takes 254-258 ns, letting it in and settling its charge 71-72 ns. Looking
+for `usage` in each streamed event (for the token limit and the metrics) takes 100-106 ns
+for a 139-byte chunk and 430-471 ns for the one event that carries it.
 
 ## Routing
 
@@ -193,9 +215,34 @@ rounds), a 31-34 KB agent request costs 3.1-4.9 µs more CPU, and one worker ans
 request it measured 0.96x, within the 4% this VM moves between runs. Beside an engine reading the same prompt, this does not
 show; `Policy::LeastLoaded` does without it.
 
+## Late binding
+
+A request waits in the gateway's queue and goes to the first engine that frees a slot,
+instead of being sent on at once to queue inside one engine. `bench/gateway-late-binding.sh`
+runs 24 agents on three engines of 4 slots, one of them four times slower than the
+others, with no prompt cache in play; the other two modes send at once and let the
+engines queue (as llama.cpp's server does), picking the engine with the fewest requests
+(a least-connections balancer) or each in turn. Same VM, one gateway worker, medians of 3
+rounds of 30 s (per-round spread within 1.5 ms at p50 and 2% at p99); raw data in
+[`2026-12-15-late-binding`](../bench/results/gateway/2026-12-15-late-binding/):
+
+| | answers | first token p50 | p90 | p99 | whole answer p99 |
+|---|---|---|---|---|---|
+| late binding (the gateway) | 2,433 | 138.0 ms | 167.7 ms | 200.4 ms | 601.5 ms |
+| engines queue, least connections | 2,438 | 101.4 ms | 417.2 ms | 497.0 ms | 899.7 ms |
+| engines queue, round robin | 824 | 14.7 ms | 1,959.8 ms | 2,053.7 ms | 2,454.4 ms |
+
+Late binding cuts the tail: p99 2.5 times lower than a least-connections balancer, with
+the same throughput. It costs at the median: 138.0 ms against 101.4 ms, since one queue
+serves requests in order, and a request that finds the queue long waits its turn, where a
+balancer lets most requests skip ahead on the fast engines and leaves the rest stuck
+behind the slow one. Round robin keeps sending a third of the requests to the slow
+engine, whose queue grows until the agents themselves slow down.
+
 ## Not yet
 
-Metrics, health checks that ask an engine before a request does, starting engines, and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
+Health checks that ask an engine before a request does, draining an engine by hand,
+starting engines, and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
 OpenAI's API.
 
 ## Fuzzing

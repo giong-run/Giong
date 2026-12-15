@@ -4,14 +4,16 @@
 use std::cell::RefCell;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong_http::client::{Client, ErrorKind as ClientErrorKind, StreamingResponse};
 use giong_http::{Body, BodySender, Request, Response};
 
 use crate::error::{Error, ErrorKind};
 use crate::limit::{self, Charge, Usage, UsageScan};
+use crate::metrics::ModelMetrics;
 use crate::pool::Slot;
 use crate::scan;
 use crate::translate;
@@ -83,13 +85,16 @@ impl Gateway {
     /// `/v1/embeddings` (OpenAI; also without `/v1`), `POST /v1/messages`
     /// and `/v1/messages/count_tokens` (Anthropic), `GET /v1/models` and
     /// `/v1/models/{name}` (in Anthropic's form when the request has an
-    /// `anthropic-version` header), `GET /v1/gateway/status` and
+    /// `anthropic-version` header), `GET /v1/gateway/status`, `GET /metrics`
+    /// (Prometheus' text format, or OpenMetrics when the scraper asks for
+    /// it; the families are listed in the crate's README) and
     /// `GET /health`.
     ///
     /// Cancel safe: dropped while it waits for a slot, the request leaves
     /// the queue; dropped while it waits for the engine, the connection to
     /// the engine is closed, which stops the engine's work on it.
     pub async fn handle(&self, req: Request) -> Response {
+        let started = Instant::now();
         let inner = &*self.inner;
         let path = req.path();
         let anthropic_header = req.header("anthropic-version").is_some();
@@ -100,6 +105,7 @@ impl Gateway {
             match inner.keys.check(&req) {
                 Ok(key) => key,
                 Err(e) => {
+                    inner.metrics.error(&e);
                     let api = if anthropic_header || path.starts_with("/v1/messages") {
                         Api::Anthropic
                     } else {
@@ -124,6 +130,18 @@ impl Gateway {
             "/health" => {
                 return match req.method() {
                     "GET" | "HEAD" => Response::text("ok"),
+                    _ => method_not_allowed("GET"),
+                };
+            }
+            "/metrics" => {
+                return match req.method() {
+                    "GET" => {
+                        let (text, content_type) =
+                            crate::metrics::encode(inner, req.header_str("accept"));
+                        Response::new(200)
+                            .header("content-type", content_type)
+                            .body(text)
+                    }
                     _ => method_not_allowed("GET"),
                 };
             }
@@ -154,9 +172,12 @@ impl Gateway {
         if req.method() != "POST" {
             return method_not_allowed("POST");
         }
-        match forward(inner, api, upstream, &req, key).await {
+        match forward(inner, api, upstream, &req, key, started).await {
             Ok(resp) => resp,
-            Err(e) => error_response(api, &e),
+            Err(e) => {
+                inner.metrics.error(&e);
+                error_response(api, &e)
+            }
         }
     }
 }
@@ -169,6 +190,7 @@ async fn forward(
     upstream: &str,
     req: &Request,
     key: usize,
+    started: Instant,
 ) -> Result<Response, Error> {
     let body = req.body();
     let scanned = scan::scan(body).map_err(|e| {
@@ -210,15 +232,58 @@ async fn forward(
         &scanned,
         name,
         &mut charge,
+        started,
     )
     .await;
-    if answered.is_err() {
-        // The engine worked on nothing the client got: its tokens are given back.
-        if let Some(charge) = charge.take() {
-            charge.settle(Some(0));
+    match &answered {
+        Ok(resp) => model.metrics.answered(resp.status()),
+        Err(e) => {
+            model.metrics.answered(match api {
+                Api::OpenAi => e.kind().status(),
+                Api::Anthropic => e.kind().anthropic_type().1,
+            });
+            // The engine worked on nothing the client got: its tokens are
+            // given back.
+            if let Some(charge) = charge.take() {
+                charge.settle(Some(0));
+            }
         }
     }
     answered
+}
+
+/// What the end of an answer settles: its rate limit charge, and its
+/// model's metrics (time to first byte, duration, tokens).
+pub(crate) struct Watch {
+    started: Instant,
+    metrics: Arc<ModelMetrics>,
+    engine: usize,
+    charge: Option<Charge>,
+}
+
+impl Watch {
+    /// The first byte of the answer is on its way to the client.
+    fn first_byte(&self) {
+        self.metrics.engines[self.engine]
+            .first_byte
+            .observe_duration(self.started.elapsed());
+    }
+
+    /// The answer ended, with this usage.
+    fn end(self, usage: &Usage) {
+        self.metrics.ended(self.started.elapsed(), usage);
+        if let Some(charge) = self.charge {
+            charge.settle(usage.worked());
+        }
+    }
+
+    /// A whole answer is ready: its first byte and its end at once.
+    fn whole(self, answer: &[u8]) {
+        self.first_byte();
+        let mut usage = Usage::default();
+        usage.note_in(answer);
+        self.end(&usage);
+    }
 }
 
 /// [`forward`] after the request was let in: waits for a slot, sends the
@@ -234,13 +299,16 @@ async fn answer(
     scanned: &scan::Scanned,
     name: &str,
     charge: &mut Option<Charge>,
+    started: Instant,
 ) -> Result<Response, Error> {
     let body = req.body();
     let prompt = model.pool.prompt(body, &scanned.prompt);
+    let waited = Instant::now();
     let mut slot = model
         .pool
         .take(prompt.as_ref(), inner.max_waiting, inner.max_wait)
         .await?;
+    model.metrics.queue_wait.observe_duration(waited.elapsed());
     // The engines tried and failed, when the request is sent again.
     let mut tried = Vec::new();
     let (answer, backend, translate) = loop {
@@ -275,6 +343,12 @@ async fn answer(
             charge.settle(Some(0));
         }
     }
+    let watch = Watch {
+        started,
+        metrics: model.metrics.clone(),
+        engine: slot.backend(),
+        charge: charge.take(),
+    };
     if translate {
         return translated(
             answer,
@@ -282,7 +356,7 @@ async fn answer(
             name,
             scanned.stream,
             slot,
-            charge.take(),
+            watch,
         )
         .await;
     }
@@ -297,23 +371,13 @@ async fn answer(
         .is_some_and(|t| t.starts_with("text/event-stream"));
     if scanned.stream || event_stream || answer.header("content-length").is_none() {
         let (tx, body) = Body::channel();
-        giong::spawn(pump(answer, tx, slot, None, charge.take()));
+        giong::spawn(pump(answer, tx, slot, None, watch));
         return Ok(resp.body(body));
     }
     let whole = read_whole(answer, &backend.url).await?;
     drop(slot);
-    settle_whole(charge.take(), &whole);
+    watch.whole(&whole);
     Ok(resp.body(whole))
-}
-
-/// Settles `charge` from the `usage` in a whole answer.
-fn settle_whole(charge: Option<Charge>, whole: &[u8]) {
-    let Some(charge) = charge else { return };
-    let mut usage = Usage::default();
-    if let Ok(v) = giong_json::parse_bytes(whole) {
-        usage.note_answer(&v);
-    }
-    charge.settle(usage.worked());
 }
 
 /// Sends `req` to `backend`, translated when `translate`. The outer error
@@ -393,12 +457,13 @@ async fn translated(
     model: &str,
     stream: bool,
     slot: Slot,
-    charge: Option<Charge>,
+    watch: Watch,
 ) -> Result<Response, Error> {
     let status = answer.status();
     if !(200..300).contains(&status) {
         let whole = read_whole(answer, url).await?;
         drop(slot);
+        watch.whole(b"");
         return Ok(Response::new(status)
             .header("content-type", "application/json")
             .body(translate::error(status, &whole)));
@@ -413,7 +478,7 @@ async fn translated(
             tx,
             slot,
             Some(translate::Stream::new(model)),
-            charge,
+            watch,
         ));
         return Ok(Response::new(200)
             .header("content-type", "text/event-stream")
@@ -422,7 +487,7 @@ async fn translated(
     }
     let whole = read_whole(answer, url).await?;
     drop(slot);
-    settle_whole(charge, &whole);
+    watch.whole(&whole);
     Ok(Response::new(200)
         .header("content-type", "application/json")
         .body(translate::response(&whole, model)?))
@@ -447,16 +512,20 @@ async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>,
 /// `tr` if there is one, holding the engine's slot until it ends. When the
 /// client goes away the answer is dropped, which closes the connection to
 /// the engine: the engine stops generating and its slot comes free. The
-/// `usage` in what the client gets settles `charge`.
+/// `usage` in what the client gets settles `watch`.
 async fn pump(
     mut answer: StreamingResponse,
     tx: BodySender,
     mut slot: Slot,
     mut tr: Option<translate::Stream>,
-    charge: Option<Charge>,
+    watch: Watch,
 ) {
     let mut out = Vec::new();
-    let mut usage = charge.as_ref().map(|_| UsageScan::default());
+    let mut sent = Sent {
+        usage: UsageScan::default(),
+        last: None,
+        watch: &watch,
+    };
     let broken = loop {
         // The next piece, or the client gone while waiting for it.
         let piece = {
@@ -485,9 +554,7 @@ async fn pump(
                     break true;
                 }
                 if !out.is_empty() {
-                    if let Some(u) = usage.as_mut() {
-                        u.feed(&out);
-                    }
+                    sent.note(&out);
                     let _ = tx.send(std::mem::take(&mut out)).await;
                 }
                 break false;
@@ -496,11 +563,9 @@ async fn pump(
             Some(Err(_)) => break true,
             None => break false,
         };
-        let sent = match tr.as_mut() {
+        let delivered = match tr.as_mut() {
             None => {
-                if let Some(u) = usage.as_mut() {
-                    u.feed(&piece);
-                }
+                sent.note(&piece);
                 tx.send(piece).await
             }
             Some(tr) => {
@@ -510,14 +575,12 @@ async fn pump(
                 if out.is_empty() {
                     Ok(())
                 } else {
-                    if let Some(u) = usage.as_mut() {
-                        u.feed(&out);
-                    }
+                    sent.note(&out);
                     tx.send(std::mem::take(&mut out)).await
                 }
             }
         };
-        if sent.is_err() {
+        if delivered.is_err() {
             break false;
         }
     };
@@ -529,8 +592,32 @@ async fn pump(
     }
     drop(answer);
     drop(slot);
-    if let (Some(charge), Some(usage)) = (charge, usage) {
-        charge.settle(usage.usage().worked());
+    let usage = sent.usage.usage();
+    watch.end(&usage);
+}
+
+/// What [`pump`] has sent so far: the usage in it, and when the last piece
+/// went (for the gaps between pieces).
+struct Sent<'a> {
+    usage: UsageScan,
+    last: Option<Instant>,
+    watch: &'a Watch,
+}
+
+impl Sent<'_> {
+    /// `piece` is about to go to the client.
+    fn note(&mut self, piece: &[u8]) {
+        self.usage.feed(piece);
+        let now = Instant::now();
+        match self.last {
+            None => self.watch.first_byte(),
+            Some(last) => self
+                .watch
+                .metrics
+                .gap
+                .observe_duration(now.saturating_duration_since(last)),
+        }
+        self.last = Some(now);
     }
 }
 

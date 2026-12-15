@@ -122,7 +122,8 @@ pub(crate) fn list() -> Value {
             "Sources",
             "What the service's registered sources report, such as giong-postgres, \
              giong-mysql and giong-redis connection pools: open, idle and busy connections, \
-             waiters. Summed over workers, and per worker.",
+             waiters; and giong-gateway's models and engines. Summed over workers, and per \
+             worker.",
             json!({}),
             schema::sources(),
             true,

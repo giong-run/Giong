@@ -35,7 +35,7 @@
 //! | `overview` | the process (memory, threads, descriptors, uptime), each worker's state, driver and load, and warnings such as a blocked worker |
 //! | `workers` | each worker in detail: rates over the last second, how busy it is, timers, I/O in flight, receive buffers, and the task it is blocked in |
 //! | `tasks` | live tasks grouped by the line that spawned them, per worker |
-//! | `sources` | what registered sources report: giong-postgres, giong-mysql and giong-redis pools |
+//! | `sources` | what registered sources report: giong-postgres, giong-mysql and giong-redis pools, giong-gateway's models and engines |
 //! | `profile` | times every task poll for a while and says which spawn sites the workers spent their time in |
 //! | `slow_requests` | traces requests for a while and says, per route, where the time of the slowest went and why, with evidence and a confidence |
 //!

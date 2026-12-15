@@ -172,37 +172,37 @@ pub(crate) fn estimate(body_len: usize) -> u64 {
     (body_len as u64).div_ceil(4)
 }
 
-/// The tokens an answer's `usage` says the engine worked on: the prompt's,
-/// less those read from its cache, and the answer's. Counts only grow
-/// along a stream, so the largest of each is kept.
+/// The tokens an answer's `usage` says the engine worked on: the prompt's
+/// it computed (less those read from its prompt cache), those it read from
+/// the cache, and the answer's. Counts only grow along a stream, so the
+/// largest of each is kept.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Usage {
-    /// OpenAI's `prompt_tokens` or Anthropic's `input_tokens` plus
-    /// `cache_creation_input_tokens`.
-    input: u64,
-    /// Read from the prompt cache, within OpenAI's `prompt_tokens` (its
-    /// `prompt_tokens_details.cached_tokens`); Anthropic counts these
-    /// apart, in `cache_read_input_tokens`.
-    cached_within_input: u64,
+    computed: u64,
+    cached: u64,
     output: u64,
     seen: bool,
 }
 
 impl Usage {
-    /// Takes in a `usage` object of either API.
+    /// Takes in a `usage` object of either API: OpenAI's `prompt_tokens`
+    /// counts cache reads (`prompt_tokens_details.cached_tokens`) too;
+    /// Anthropic's `input_tokens` does not (`cache_read_input_tokens`), and
+    /// `cache_creation_input_tokens` were computed.
     pub(crate) fn note(&mut self, u: &Value) {
         let n = |v: Option<&Value>| v.and_then(Value::as_u64);
         let mut any = false;
         if let Some(p) = n(u.get("prompt_tokens")) {
-            self.input = self.input.max(p);
+            let cached = n(u.pointer("/prompt_tokens_details/cached_tokens")).unwrap_or(0);
+            self.computed = self.computed.max(p.saturating_sub(cached));
+            self.cached = self.cached.max(cached);
             any = true;
-        }
-        if let Some(c) = n(u.pointer("/prompt_tokens_details/cached_tokens")) {
-            self.cached_within_input = self.cached_within_input.max(c);
         }
         if let Some(i) = n(u.get("input_tokens")) {
             let creation = n(u.get("cache_creation_input_tokens")).unwrap_or(0);
-            self.input = self.input.max(i.saturating_add(creation));
+            let read = n(u.get("cache_read_input_tokens")).unwrap_or(0);
+            self.computed = self.computed.max(i.saturating_add(creation));
+            self.cached = self.cached.max(read);
             any = true;
         }
         for k in ["completion_tokens", "output_tokens"] {
@@ -214,25 +214,69 @@ impl Usage {
         self.seen |= any;
     }
 
-    /// Takes in the `usage` of a whole answer (at its top level or, for
-    /// Anthropic's `message_start` event, in its `message`).
-    pub(crate) fn note_answer(&mut self, answer: &Value) {
-        if let Some(u) = answer.get("usage").filter(|u| u.is_object()) {
-            self.note(u);
-        }
-        if let Some(u) = answer.pointer("/message/usage").filter(|u| u.is_object()) {
-            self.note(u);
+    /// Takes in every `usage` object in `json` (a whole answer, or an
+    /// event's data), wherever it is: only those objects are parsed.
+    pub(crate) fn note_in(&mut self, json: &[u8]) {
+        let mut at = 0;
+        while let Some(i) = find_usage(&json[at..]) {
+            at += i + 7;
+            if let Some(object) = object_after_colon(&json[at..]) {
+                if let Ok(v) = giong_json::parse_bytes(object) {
+                    self.note(&v);
+                }
+                at += object.len();
+            }
         }
     }
 
-    /// The tokens the engine worked on, if any usage was seen.
+    /// The tokens the engine worked on (computed and answered), if any
+    /// usage was seen.
     pub(crate) fn worked(&self) -> Option<u64> {
-        self.seen.then(|| {
-            self.input
-                .saturating_sub(self.cached_within_input)
-                .saturating_add(self.output)
-        })
+        self.seen.then(|| self.computed.saturating_add(self.output))
     }
+
+    /// Computed, cached and output tokens; 0 each without a usage.
+    pub(crate) fn parts(&self) -> (u64, u64, u64) {
+        (self.computed, self.cached, self.output)
+    }
+}
+
+/// The JSON object that follows `: ` at the start of `s`, up to its
+/// closing brace (strings and their escapes skipped), if there is one.
+fn object_after_colon(s: &[u8]) -> Option<&[u8]> {
+    let ws = |c: &u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n');
+    let colon = s.iter().position(|c| !ws(c))?;
+    if s[colon] != b':' {
+        return None;
+    }
+    let open = colon + 1 + s[colon + 1..].iter().position(|c| !ws(c))?;
+    if s[open] != b'{' {
+        return None;
+    }
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for (i, &c) in s.iter().enumerate().skip(open) {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[open..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Finds `usage` in a streamed answer as it passes: only the events that
@@ -302,18 +346,7 @@ impl UsageScan {
     }
 
     fn event(&mut self, event: &[u8]) {
-        if find(event, b"\"usage\"").is_none() {
-            return;
-        }
-        for line in event.split(|&c| c == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let Some(data) = line.strip_prefix(b"data:") else {
-                continue;
-            };
-            if let Ok(v) = giong_json::parse_bytes(data.trim_ascii_start()) {
-                self.usage.note_answer(&v);
-            }
-        }
+        self.usage.note_in(event);
     }
 
     /// The bytes kept between pieces.
@@ -343,8 +376,19 @@ fn event_end(s: &[u8]) -> Option<usize> {
     None
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+/// Where `"usage"` starts in `hay`. It looks for the `g`, rarer in JSON
+/// than the quotes, then at the bytes around it.
+fn find_usage(hay: &[u8]) -> Option<usize> {
+    const NEEDLE: &[u8] = b"\"usage\"";
+    let mut from = 4;
+    while from < hay.len() {
+        let g = from + hay[from..].iter().position(|&c| c == b'g')?;
+        if hay.get(g - 4..g + 3) == Some(NEEDLE) {
+            return Some(g - 4);
+        }
+        from = g + 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -416,12 +460,20 @@ mod tests {
         u.note(&json!({ "prompt_tokens": 100, "completion_tokens": 20,
                         "prompt_tokens_details": { "cached_tokens": 60 } }));
         assert_eq!(u.worked(), Some(60));
+        assert_eq!(u.parts(), (40, 60, 20));
         let mut u = Usage::default();
-        u.note_answer(&json!({ "type": "message_start", "message": { "usage": {
-            "input_tokens": 30, "cache_read_input_tokens": 500,
-            "cache_creation_input_tokens": 10, "output_tokens": 1 } } }));
-        u.note_answer(&json!({ "type": "message_delta", "usage": { "output_tokens": 15 } }));
+        u.note_in(
+            br#"{"type":"message_start","message":{"usage":{
+            "input_tokens":30,"cache_read_input_tokens":500,
+            "cache_creation_input_tokens":10,"output_tokens":1}}}"#,
+        );
+        u.note_in(br#"{"type":"message_delta","usage" : {"output_tokens":15}}"#);
         assert_eq!(u.worked(), Some(55));
+        assert_eq!(u.parts(), (40, 500, 15));
+        // The word as a value, a usage in a string, an unclosed one: no usage.
+        let mut u = Usage::default();
+        u.note_in(br#"{"text":"usage","t2":"\"usage\": {\"output_tokens\": 9}","usage":{"output_tokens":"#);
+        assert_eq!(u.worked(), None);
     }
 
     #[test]
