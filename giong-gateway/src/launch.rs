@@ -154,18 +154,65 @@ pub(crate) fn fill(s: &str, port: &str, model: &str) -> String {
     s.replace("{port}", port).replace("{model}", model)
 }
 
-/// A free TCP port on loopback, for `{port}`: the kernel picks it, and the
-/// gateway lets it go at once for the engine to take when it starts.
+/// A free TCP port on loopback, for `{port}`, kept for the engine's
+/// every start. It is taken from below the ephemeral range (20000 up to
+/// 32767, or to the start of Linux's range when that is lower), which the
+/// kernel never hands out for `bind(0)` or for outgoing connections, so it
+/// stays free between starts unless a program asks for it by number; each
+/// start checks that ([`Launcher`]). A port given out before by this
+/// process is not given again.
 pub(crate) fn free_port() -> Result<u16, Error> {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .map_err(|e| {
-            Error::new(
-                ErrorKind::Config,
-                format!("no free port on 127.0.0.1 for an engine's {{port}}: {e}"),
-            )
-        })
+    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let top = ephemeral_start().clamp(20_001, 32_768);
+    let mut given = lock(&GIVEN);
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos())
+        ^ std::process::id().wrapping_mul(2_654_435_761)
+        | 1;
+    for _ in 0..1000 {
+        // xorshift: any spread will do.
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let port = 20_000 + (seed % u32::from(top - 20_000)) as u16;
+        if !given.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            given.push(port);
+            return Ok(port);
+        }
+    }
+    Err(Error::new(
+        ErrorKind::Config,
+        format!("no free port on 127.0.0.1 between 20000 and {top} for an engine's {{port}}"),
+    ))
+}
+
+/// The first port of the kernel's ephemeral range: Linux's own setting,
+/// else 49152 (macOS, Windows).
+fn ephemeral_start() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|r| r.split_whitespace().next()?.parse().ok())
+        .unwrap_or(49_152)
+}
+
+/// Whether something already listens on the loopback `host:port` of a
+/// launched engine's URL, before the engine is started: then the health
+/// URL would be answered, and prompts read, by that program.
+fn port_taken(url: &str) -> Option<u16> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = match host {
+        "127.0.0.1" | "localhost" => "127.0.0.1",
+        "[::1]" => "::1",
+        _ => return None,
+    };
+    match std::net::TcpListener::bind((host, port)) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some(port),
+        _ => None,
+    }
 }
 
 /// Where a launched engine is.
@@ -392,6 +439,15 @@ impl Launcher {
         for o in &others {
             o.stop_and_wait().await;
         }
+        if let Some(port) = port_taken(&self.url) {
+            return self.failed(self.error(
+                ErrorKind::EngineLaunchFailed,
+                format!(
+                    "could not be started: another program listens on its port {port}, \
+                     and would answer in its place"
+                ),
+            ));
+        }
         let mut child = match EngineChild::spawn(&self.launch.program, &self.args, &self.env) {
             Ok(c) => c,
             Err(e) => {
@@ -413,6 +469,17 @@ impl Launcher {
                 ));
             }
             if self.check.probe().await == Probe::Ready {
+                // The answer came from the engine only if it still runs:
+                // one that could not take its port exits.
+                if let Ok(Some(status)) = child.try_wait() {
+                    return self.failed(self.error(
+                        ErrorKind::EngineLaunchFailed,
+                        format!(
+                            "exited while starting ({status}), and something else answered \
+                             its health URL; its output above says why"
+                        ),
+                    ));
+                }
                 break;
             }
             if Instant::now() >= deadline {

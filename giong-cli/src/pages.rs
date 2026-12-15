@@ -4444,12 +4444,15 @@ Raised by giong-gateway, when a request needs an engine the gateway starts itsel
 
 The gateway starts an engine with a `launch` when a request for its model comes and it is not running. Here the command could not be run (other than because it was not found, which is `GIONG-E4414`), or the engine exited while it started, or exited while it ran and is waiting out its pause before the next start. No other engine of the model could answer, so the client gets `503`. The engine's own output, which the gateway passes to its own stdout and stderr, says why it stopped: a wrong argument, a model file that is not there, a port in use, too little memory.
 
+The gateway also refuses to start an engine when another program already listens on the engine's loopback port: that program would answer the health URL and receive the prompts. The detail then says "another program listens on its port".
+
 After a failed start or an exit, the gateway starts the engine again on the next request after a pause of 1 second, doubling up to 30; until then requests for the model get this error at once.
 
 ## How to fix it
 
 - Read the engine's output above the error and fix its arguments (`launch.args`) or environment (`launch.env`).
 - Run the command by hand, with the port the URL shows, to see it fail.
+- When another program holds the port, stop it, or give the backend another port (`{port}` lets the gateway pick one below the ephemeral range).
 
 [All error codes](README.md)
 "#),

@@ -58,9 +58,14 @@ comes and it is not running, and stopped again after `idle_ttl` without requests
 
 (`Backend::launch(Launch::command(..).args(..).idle_ttl(..))` in code.)
 
-- `{port}` in the URL is a free loopback port the gateway picks when it is built;
-  `{port}` and `{model}` (the backend's `engine_model`, else the model's name) are filled
-  in the arguments and the `env` values.
+- `{port}` in the URL is a free loopback port the gateway picks when it is built, below
+  the ephemeral range (20000 to 32767), which the kernel never hands out for outgoing
+  connections, so it stays free between starts; `{port}` and `{model}` (the backend's
+  `engine_model`, else the model's name) are filled in the arguments and the `env` values.
+- Before each start the gateway checks that nothing listens on the engine's loopback port:
+  another program there would answer the health URL and read the prompts, so the start
+  fails instead (`GIONG-E4412`). An engine that exits while its health URL answers fails
+  too.
 - The requests that start it wait for its health URL to answer (asked every 50 ms), up to `start_timeout`
   (5 minutes by default), instead of the queue's `max_wait`; then it gets them like any
   engine. An engine that does not answer in time is stopped (`GIONG-E4413`).

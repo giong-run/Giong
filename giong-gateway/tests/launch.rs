@@ -188,6 +188,64 @@ fn an_engine_that_exits_while_starting_is_e4412() {
 }
 
 #[test]
+fn an_engine_whose_port_another_program_holds_is_not_started() {
+    run(async {
+        // Another program on the port, answering every health check.
+        let stranger = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stranger.local_addr().unwrap().port();
+        giong::spawn(async move {
+            Server::new()
+                .serve(stranger, |_req: Request| async {
+                    Response::new(200).body("{}")
+                })
+                .await;
+        });
+        let g = Gateway::builder()
+            .model(
+                Model::new("m").backend(
+                    Backend::url(&format!("http://127.0.0.1:{port}"))
+                        .engine(Engine::LlamaCpp)
+                        .launch(mock_launch()),
+                ),
+            )
+            .build()
+            .unwrap();
+        let url = front(g);
+        let r = chat(&url, "m").await;
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4412"));
+        let text = std::str::from_utf8(r.body()).unwrap();
+        assert!(
+            text.contains(&format!("another program listens on its port {port}")),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn ports_for_engines_are_below_the_ephemeral_range_and_differ() {
+    let g = Gateway::builder()
+        .model(Model::new("a").backend(launched(mock_launch())))
+        .model(Model::new("b").backend(launched(mock_launch())))
+        .build()
+        .unwrap();
+    let port = |m: usize| -> u16 {
+        engine_url(&g, m)
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (a, b) = (port(0), port(1));
+    assert!(
+        (20_000..32_768).contains(&a) && (20_000..32_768).contains(&b),
+        "{a} {b}"
+    );
+    assert_ne!(a, b);
+}
+
+#[test]
 fn an_engine_that_is_not_ready_in_time_is_e4413_and_stopped() {
     run(async {
         let g = Gateway::builder()
