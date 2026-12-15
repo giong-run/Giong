@@ -498,20 +498,24 @@ fn message_id(id: Option<&str>) -> String {
     }
 }
 
+/// OpenAI's usage in Anthropic's form. OpenAI's `prompt_tokens` counts the
+/// tokens read from the prompt cache too; Anthropic's `input_tokens` does
+/// not (they are `cache_read_input_tokens`), so they are taken out of it.
 fn usage(u: &Value) -> Value {
     let mut m = Map::new();
+    let prompt = u["prompt_tokens"].as_u64().unwrap_or(0);
+    let cached = u
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64);
     m.insert(
         "input_tokens",
-        Value::from(u["prompt_tokens"].as_u64().unwrap_or(0)),
+        Value::from(prompt.saturating_sub(cached.unwrap_or(0))),
     );
     m.insert(
         "output_tokens",
         Value::from(u["completion_tokens"].as_u64().unwrap_or(0)),
     );
-    if let Some(cached) = u
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-    {
+    if let Some(cached) = cached {
         m.insert("cache_read_input_tokens", Value::from(cached));
     }
     Value::Object(m)
@@ -1038,7 +1042,7 @@ mod tests {
                 ],
                 "stop_reason": "tool_use",
                 "stop_sequence": null,
-                "usage": { "input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 8 },
+                "usage": { "input_tokens": 4, "output_tokens": 5, "cache_read_input_tokens": 8 },
             })
         );
         let bad_args = br#"{"choices":[{"message":{"tool_calls":[{"id":"c","function":{"name":"n","arguments":"{oops"}}]},"finish_reason":"tool_calls"}]}"#;

@@ -11,6 +11,7 @@ use giong_http::client::{Client, ErrorKind as ClientErrorKind, StreamingResponse
 use giong_http::{Body, BodySender, Request, Response};
 
 use crate::error::{Error, ErrorKind};
+use crate::limit::{self, Charge, Usage, UsageScan};
 use crate::pool::Slot;
 use crate::scan;
 use crate::translate;
@@ -92,6 +93,22 @@ impl Gateway {
         let inner = &*self.inner;
         let path = req.path();
         let anthropic_header = req.header("anthropic-version").is_some();
+        // With keys, every route but the health check needs one.
+        let key = if path == "/health" {
+            0
+        } else {
+            match inner.keys.check(&req) {
+                Ok(key) => key,
+                Err(e) => {
+                    let api = if anthropic_header || path.starts_with("/v1/messages") {
+                        Api::Anthropic
+                    } else {
+                        Api::OpenAi
+                    };
+                    return error_response(api, &e).header("www-authenticate", "Bearer");
+                }
+            }
+        };
         let (upstream, api) = match path {
             "/v1/chat/completions" | "/chat/completions" => ("/v1/chat/completions", Api::OpenAi),
             "/v1/completions" | "/completions" => ("/v1/completions", Api::OpenAi),
@@ -137,20 +154,21 @@ impl Gateway {
         if req.method() != "POST" {
             return method_not_allowed("POST");
         }
-        match forward(inner, api, upstream, &req).await {
+        match forward(inner, api, upstream, &req, key).await {
             Ok(resp) => resp,
             Err(e) => error_response(api, &e),
         }
     }
 }
 
-/// Sends `req` to an engine of its model and answers with the engine's
-/// answer.
+/// Sends `req`, from the caller with API key `key`, to an engine of its
+/// model and answers with the engine's answer.
 async fn forward(
     inner: &Inner,
     api: Api,
     upstream: &str,
     req: &Request,
+    key: usize,
 ) -> Result<Response, Error> {
     let body = req.body();
     let scanned = scan::scan(body).map_err(|e| {
@@ -171,6 +189,53 @@ async fn forward(
             format!("no model \"{name}\" (served: {})", inner.names().join(", ")),
         )
     })?;
+    let mut charge = match &model.limiter {
+        Some(limiter) => {
+            // Counting tokens is not answering: no tokens are charged.
+            let estimate = if upstream == "/v1/messages/count_tokens" {
+                0
+            } else {
+                limit::estimate(body.len())
+            };
+            Some(limiter.admit(key, estimate, &model.name)?)
+        }
+        None => None,
+    };
+    let answered = answer(
+        inner,
+        model,
+        api,
+        upstream,
+        req,
+        &scanned,
+        name,
+        &mut charge,
+    )
+    .await;
+    if answered.is_err() {
+        // The engine worked on nothing the client got: its tokens are given back.
+        if let Some(charge) = charge.take() {
+            charge.settle(Some(0));
+        }
+    }
+    answered
+}
+
+/// [`forward`] after the request was let in: waits for a slot, sends the
+/// request (again to another engine if the first fails before answering)
+/// and passes the answer on. `charge` is settled when the answer ends.
+#[allow(clippy::too_many_arguments)]
+async fn answer(
+    inner: &Inner,
+    model: &ModelState,
+    api: Api,
+    upstream: &str,
+    req: &Request,
+    scanned: &scan::Scanned,
+    name: &str,
+    charge: &mut Option<Charge>,
+) -> Result<Response, Error> {
+    let body = req.body();
     let prompt = model.pool.prompt(body, &scanned.prompt);
     let mut slot = model
         .pool
@@ -182,7 +247,7 @@ async fn forward(
         let backend = &model.backends[slot.backend()];
         let translate = api == Api::Anthropic && !backend.engine.speaks_anthropic();
         let sent = send(
-            req, body, &scanned, name, model, backend, upstream, translate,
+            req, body, scanned, name, model, backend, upstream, translate,
         )
         .await?;
         let failed = match sent {
@@ -204,8 +269,22 @@ async fn forward(
             (Err(e), None) => return Err(e),
         }
     };
+    if !(200..300).contains(&answer.status()) {
+        // An engine's error worked on nothing.
+        if let Some(charge) = charge.take() {
+            charge.settle(Some(0));
+        }
+    }
     if translate {
-        return translated(answer, backend.url.as_str(), name, scanned.stream, slot).await;
+        return translated(
+            answer,
+            backend.url.as_str(),
+            name,
+            scanned.stream,
+            slot,
+            charge.take(),
+        )
+        .await;
     }
     let mut resp = Response::new(answer.status());
     for &name in PASS_RESPONSE {
@@ -218,12 +297,23 @@ async fn forward(
         .is_some_and(|t| t.starts_with("text/event-stream"));
     if scanned.stream || event_stream || answer.header("content-length").is_none() {
         let (tx, body) = Body::channel();
-        giong::spawn(pump(answer, tx, slot, None));
+        giong::spawn(pump(answer, tx, slot, None, charge.take()));
         return Ok(resp.body(body));
     }
     let whole = read_whole(answer, &backend.url).await?;
     drop(slot);
+    settle_whole(charge.take(), &whole);
     Ok(resp.body(whole))
+}
+
+/// Settles `charge` from the `usage` in a whole answer.
+fn settle_whole(charge: Option<Charge>, whole: &[u8]) {
+    let Some(charge) = charge else { return };
+    let mut usage = Usage::default();
+    if let Ok(v) = giong_json::parse_bytes(whole) {
+        usage.note_answer(&v);
+    }
+    charge.settle(usage.worked());
 }
 
 /// Sends `req` to `backend`, translated when `translate`. The outer error
@@ -303,6 +393,7 @@ async fn translated(
     model: &str,
     stream: bool,
     slot: Slot,
+    charge: Option<Charge>,
 ) -> Result<Response, Error> {
     let status = answer.status();
     if !(200..300).contains(&status) {
@@ -317,7 +408,13 @@ async fn translated(
         .is_some_and(|t| t.starts_with("text/event-stream"));
     if stream || event_stream {
         let (tx, body) = Body::channel();
-        giong::spawn(pump(answer, tx, slot, Some(translate::Stream::new(model))));
+        giong::spawn(pump(
+            answer,
+            tx,
+            slot,
+            Some(translate::Stream::new(model)),
+            charge,
+        ));
         return Ok(Response::new(200)
             .header("content-type", "text/event-stream")
             .header("cache-control", "no-cache")
@@ -325,6 +422,7 @@ async fn translated(
     }
     let whole = read_whole(answer, url).await?;
     drop(slot);
+    settle_whole(charge, &whole);
     Ok(Response::new(200)
         .header("content-type", "application/json")
         .body(translate::response(&whole, model)?))
@@ -348,14 +446,17 @@ async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>,
 /// Copies a streamed answer to the client, piece by piece, translated by
 /// `tr` if there is one, holding the engine's slot until it ends. When the
 /// client goes away the answer is dropped, which closes the connection to
-/// the engine: the engine stops generating and its slot comes free.
+/// the engine: the engine stops generating and its slot comes free. The
+/// `usage` in what the client gets settles `charge`.
 async fn pump(
     mut answer: StreamingResponse,
     tx: BodySender,
     mut slot: Slot,
     mut tr: Option<translate::Stream>,
+    charge: Option<Charge>,
 ) {
     let mut out = Vec::new();
+    let mut usage = charge.as_ref().map(|_| UsageScan::default());
     let broken = loop {
         // The next piece, or the client gone while waiting for it.
         let piece = {
@@ -384,6 +485,9 @@ async fn pump(
                     break true;
                 }
                 if !out.is_empty() {
+                    if let Some(u) = usage.as_mut() {
+                        u.feed(&out);
+                    }
                     let _ = tx.send(std::mem::take(&mut out)).await;
                 }
                 break false;
@@ -393,7 +497,12 @@ async fn pump(
             None => break false,
         };
         let sent = match tr.as_mut() {
-            None => tx.send(piece).await,
+            None => {
+                if let Some(u) = usage.as_mut() {
+                    u.feed(&piece);
+                }
+                tx.send(piece).await
+            }
             Some(tr) => {
                 if tr.feed(&piece, &mut out).is_err() {
                     break true;
@@ -401,6 +510,9 @@ async fn pump(
                 if out.is_empty() {
                     Ok(())
                 } else {
+                    if let Some(u) = usage.as_mut() {
+                        u.feed(&out);
+                    }
                     tx.send(std::mem::take(&mut out)).await
                 }
             }
@@ -417,6 +529,9 @@ async fn pump(
     }
     drop(answer);
     drop(slot);
+    if let (Some(charge), Some(usage)) = (charge, usage) {
+        charge.settle(usage.usage().worked());
+    }
 }
 
 fn engine_error(url: &str, e: &giong_http::client::Error) -> Error {
@@ -458,7 +573,9 @@ pub(crate) fn error_response(api: Api, e: &Error) -> Response {
     let mut resp = Response::new(status)
         .header("content-type", "application/json")
         .header("giong-error", &code);
-    if matches!(
+    if let Some(secs) = e.retry_after_secs() {
+        resp = resp.header("retry-after", secs.to_string());
+    } else if matches!(
         e.kind(),
         ErrorKind::NoHealthyEngine | ErrorKind::QueueFull | ErrorKind::QueueTimeout
     ) {

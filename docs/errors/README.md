@@ -365,7 +365,9 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4402](E4402.md) | `ErrorKind::NoHealthyEngine` | every engine of the model is failing |
 | [GIONG-E4403](E4403.md) | `ErrorKind::QueueFull` | every engine is busy and the queue is full |
 | [GIONG-E4404](E4404.md) | `ErrorKind::QueueTimeout` | the request waited too long for an engine |
-| [GIONG-E4407](E4407.md) | `ErrorKind::Unauthorized` | a public address needs API keys |
+| [GIONG-E4405](E4405.md) | `ErrorKind::RateLimited` | too many requests this minute |
+| [GIONG-E4406](E4406.md) | `ErrorKind::TokenRateLimited` | too many tokens this minute |
+| [GIONG-E4407](E4407.md) | `ErrorKind::Unauthorized` | no valid API key |
 | [GIONG-E4408](E4408.md) | `ErrorKind::BadRequest` | the request is not one the gateway can route |
 | [GIONG-E4409](E4409.md) | `ErrorKind::Untranslatable` | the request has something the engine's API cannot express |
 | [GIONG-E4410](E4410.md) | `ErrorKind::EngineFailed` | the engine could not be reached or gave an unusable answer |

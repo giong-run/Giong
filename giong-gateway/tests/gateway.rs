@@ -1,7 +1,8 @@
 //! The gateway against mock engines on loopback: passthrough of both APIs,
 //! streamed and whole, translation for an engine that speaks only OpenAI's,
 //! model rewriting, slots and the queue, routing policies, engines that
-//! fail, cancellation, and errors in each API's own form.
+//! fail, cancellation, API keys, rate limits, and errors in each API's own
+//! form.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,7 +27,9 @@ struct Seen {
 /// A mock engine: answers OpenAI and Anthropic requests with fixed text,
 /// whole or as SSE. The request's own fields steer it: `hold_ms` (wait
 /// before answering), `pieces` (events in a stream), `gap_ms` (between
-/// events).
+/// events), `prompt_tokens` (an OpenAI answer then has a `usage` with
+/// these prompt tokens and 1 completion token; a stream, in a last
+/// chunk).
 fn engine(seen: Rc<RefCell<Seen>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -66,6 +69,10 @@ async fn mock(req: Request, seen: Rc<RefCell<Seen>>) -> Response {
     let pieces = v["pieces"].as_u64().unwrap_or(3);
     let gap = v["gap_ms"].as_u64().unwrap_or(0);
     let stream = v["stream"].as_bool().unwrap_or(false);
+    let usage = v["prompt_tokens"]
+        .as_u64()
+        .map(|p| format!(r#","usage":{{"prompt_tokens":{p},"completion_tokens":1}}"#))
+        .unwrap_or_default();
     giong::time::sleep(Duration::from_millis(hold)).await;
     let anthropic = req.path() == "/v1/messages";
     if !stream {
@@ -76,7 +83,7 @@ async fn mock(req: Request, seen: Rc<RefCell<Seen>>) -> Response {
             )
         } else {
             format!(
-                r#"{{"id":"c1","object":"chat.completion","model":"{model}","choices":[{{"index":0,"message":{{"role":"assistant","content":"hello"}},"finish_reason":"stop"}}]}}"#
+                r#"{{"id":"c1","object":"chat.completion","model":"{model}","choices":[{{"index":0,"message":{{"role":"assistant","content":"hello"}},"finish_reason":"stop"}}]{usage}}}"#
             )
         };
         return Response::json(body).header("x-request-id", "r1");
@@ -95,6 +102,10 @@ async fn mock(req: Request, seen: Rc<RefCell<Seen>>) -> Response {
                 break;
             }
             giong::time::sleep(Duration::from_millis(gap)).await;
+        }
+        if ok && !usage.is_empty() && !anthropic {
+            let last = format!("data: {{\"id\":\"c1\",\"choices\":[]{usage}}}\n\n");
+            ok = tx.send(last).await.is_ok();
         }
         if ok {
             let end = if anthropic {
@@ -135,13 +146,21 @@ fn run<F: std::future::Future<Output = ()>>(f: F) {
 }
 
 async fn post(url: &str, body: &str) -> giong_http::client::Response {
-    Client::new()
+    post_with(url, body, &[]).await
+}
+
+async fn post_with(
+    url: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> giong_http::client::Response {
+    let mut req = Client::new()
         .post(url)
-        .header("content-type", "application/json")
-        .body(body.as_bytes().to_vec())
-        .send()
-        .await
-        .unwrap()
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(k, *v);
+    }
+    req.body(body.as_bytes().to_vec()).send().await.unwrap()
 }
 
 #[test]
@@ -656,7 +675,7 @@ fn lists_models_in_both_forms_and_reports_status() {
 }
 
 #[test]
-fn serves_loopback_only() {
+fn serves_loopback_only_without_keys() {
     giong::block_on(async {
         let g = Gateway::builder()
             .model(Model::new("m").backend(Backend::url("http://127.0.0.1:1")))
@@ -664,7 +683,223 @@ fn serves_loopback_only() {
             .unwrap();
         let e = g.serve("0.0.0.0:0".parse().unwrap()).await.unwrap_err();
         assert_eq!(e.code(), "GIONG-E4407");
+        // With a key it serves any address: still serving after 200 ms.
+        let g = Gateway::builder()
+            .model(Model::new("m").backend(Backend::url("http://127.0.0.1:1")))
+            .api_key_sha256(KEY_SHA256)
+            .build()
+            .unwrap();
+        let served = giong::time::timeout(
+            Duration::from_millis(200),
+            g.serve("0.0.0.0:0".parse().unwrap()),
+        )
+        .await;
+        assert!(served.is_err(), "{served:?}");
     });
+}
+
+/// The SHA-256 of `"sk-local-1"`.
+const KEY_SHA256: &str = "04d211dcaabd51753e2c2b59c7840488cf93fa815217d2251b7ae4d8735fbb9a";
+
+#[test]
+fn api_keys_are_checked_and_never_passed_on() {
+    run(async {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("m")
+                        .backend(Backend::url(&engine(seen.clone())).api_key("engine-key")),
+                )
+                .api_key_sha256(&sha256_hex("sk-other"))
+                .api_key_sha256(&sha256_hex("sk-local-1").to_uppercase())
+                .build()
+                .unwrap(),
+        );
+        let chat = format!("{url}/v1/chat/completions");
+        let body = r#"{"model":"m"}"#;
+        // No key: OpenAI's form, 401, a challenge.
+        let r = post(&chat, body).await;
+        assert_eq!(r.status(), 401);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4407"));
+        assert_eq!(r.header("www-authenticate"), Some("Bearer"));
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert_eq!(v["error"]["type"], "authentication_error");
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("has no API key"));
+        // A wrong one, in Anthropic's header and form.
+        let r = post_with(
+            &format!("{url}/v1/messages"),
+            body,
+            &[("x-api-key", "sk-local-2")],
+        )
+        .await;
+        assert_eq!(r.status(), 401);
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "authentication_error");
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not one of the gateway's"));
+        // A bearer with any case and spaces, and x-api-key, both pass.
+        let r = post_with(&chat, body, &[("authorization", "bearer  sk-local-1 ")]).await;
+        assert_eq!(r.status(), 200);
+        let r = post_with(
+            &format!("{url}/v1/messages"),
+            body,
+            &[("x-api-key", "sk-other")],
+        )
+        .await;
+        assert_eq!(r.status(), 200);
+        // The engine got its own key, never the client's.
+        let auths: Vec<_> = seen.borrow().requests.iter().map(|r| r.2.clone()).collect();
+        assert_eq!(
+            auths,
+            [
+                Some("Bearer engine-key".to_owned()),
+                Some("Bearer engine-key".to_owned())
+            ]
+        );
+        // Every route but the health check needs a key.
+        let client = Client::new();
+        for path in ["/v1/models", "/v1/gateway/status", "/nowhere"] {
+            let r = client.get(&format!("{url}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), 401, "{path}");
+        }
+        let r = client.get(&format!("{url}/health")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    });
+}
+
+/// The SHA-256 in hex of a test key, as `printf %s KEY | sha256sum` gives
+/// it.
+fn sha256_hex(key: &str) -> String {
+    match key {
+        "sk-local-1" => KEY_SHA256,
+        "sk-other" => "3dcad332ca200026cb05197382714c13fbe0737dee3d327981a235067882d2d3",
+        "a" => "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        "b" => "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d",
+        _ => unreachable!("no digest for {key}"),
+    }
+    .to_owned()
+}
+
+#[test]
+fn requests_over_the_rate_limit_are_refused_per_key() {
+    run(async {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("m")
+                        .backend(Backend::url(&engine(seen)))
+                        .rate_limit(2, 0),
+                )
+                .api_key_sha256(&sha256_hex("a"))
+                .api_key_sha256(&sha256_hex("b"))
+                .build()
+                .unwrap(),
+        );
+        let chat = format!("{url}/v1/chat/completions");
+        let body = r#"{"model":"m"}"#;
+        for _ in 0..2 {
+            let r = post_with(&chat, body, &[("authorization", "Bearer a")]).await;
+            assert_eq!(r.status(), 200);
+        }
+        let r = post_with(&chat, body, &[("authorization", "Bearer a")]).await;
+        assert_eq!(r.status(), 429);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4405"));
+        assert_eq!(r.header("retry-after"), Some("30"));
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert_eq!(v["error"]["type"], "requests");
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2 requests a minute per API key"));
+        // In Anthropic's form.
+        let r = post_with(&format!("{url}/v1/messages"), body, &[("x-api-key", "a")]).await;
+        assert_eq!(r.status(), 429);
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert_eq!(v["error"]["type"], "rate_limit_error");
+        // The other key has its own.
+        let r = post_with(&chat, body, &[("authorization", "Bearer b")]).await;
+        assert_eq!(r.status(), 200);
+    });
+}
+
+#[test]
+fn tokens_are_limited_and_set_right_from_the_usage() {
+    run(async {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("m")
+                        .backend(Backend::url(&engine(seen)))
+                        .rate_limit(0, 1000),
+                )
+                .build()
+                .unwrap(),
+        );
+        let chat = format!("{url}/v1/chat/completions");
+        // About 770 tokens (3080 bytes) each, but the engine says 9.
+        let pad = "x".repeat(3000);
+        for stream in [false, true, false, true] {
+            let body =
+                format!(r#"{{"model":"m","stream":{stream},"prompt_tokens":8,"pad":"{pad}"}}"#);
+            let r = post(&chat, &body).await;
+            assert_eq!(r.status(), 200, "stream {stream}");
+            // The stream is settled when it ends, after the client read it.
+            giong::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Without usage the estimate stands: the bucket is empty now.
+        let body = format!(r#"{{"model":"m","pad":"{pad}"}}"#);
+        assert_eq!(post(&chat, &body).await.status(), 200);
+        let r = post(&chat, &body).await;
+        assert_eq!(r.status(), 429);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4406"));
+        let v = giong_json::parse_bytes(r.body()).unwrap();
+        assert_eq!(v["error"]["type"], "tokens");
+        // Counting tokens costs none.
+        let r = post(
+            &format!("{url}/v1/messages/count_tokens"),
+            r#"{"model":"m"}"#,
+        )
+        .await;
+        assert_ne!(r.status(), 429);
+    });
+}
+
+#[test]
+fn an_engine_that_refuses_connections_is_a_coded_502() {
+    run(async {
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("m")
+                        .backend(Backend::url(&format!("http://127.0.0.1:{}", closed_port()))),
+                )
+                .build()
+                .unwrap(),
+        );
+        let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4410"));
+        let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4402"));
+    });
+}
+
+/// A port nothing listens on, below Linux's ephemeral range (32768 and up)
+/// so that no `bind` to port 0 in the test run can be handed it.
+fn closed_port() -> u16 {
+    let start = 20000 + (std::process::id() % 5000) as u16;
+    (start..32000)
+        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .expect("a free port below 32000")
 }
 
 #[test]
