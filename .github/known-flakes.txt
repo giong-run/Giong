@@ -6,7 +6,6 @@
 #
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
-975 a_loop_is_reported_as_computing
 858 sentinel::every_connection_goes_to_the_primary_and_follows_a_failover
 971 a_cancelled_write_poisons_the_connection_instead_of_corrupting_it
 971 shutdown_after_a_cancelled_write_still_closes_the_connection
