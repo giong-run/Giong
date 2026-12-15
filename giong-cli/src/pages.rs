@@ -4311,18 +4311,60 @@ The request waited in the model's queue for `max_wait` (30 seconds by default) a
 
 [All error codes](README.md)
 "#),
-    (4407, r#"# GIONG-E4407: a public address needs API keys
+    (4405, r#"# GIONG-E4405: too many requests this minute
 
-Raised by giong-gateway, when `Gateway::serve` starts. In code: `giong_gateway::ErrorKind::Unauthorized`.
+Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::RateLimited`.
 
 ## What happened
 
-`serve` was asked to listen on an address that other machines can reach (anything but `127.0.0.1`, `::1` and the rest of loopback). This version of the gateway checks no API keys, so a public address would serve the models to anyone who finds the port.
+The model has a rate limit (`Model::rate_limit`, `rate_limit.requests_per_min` in the configuration file), and the caller has sent all the requests it allows for now. With API keys, each key has its own limit; without keys, every caller shares one. The limit is a bucket that holds a minute's worth of requests and fills evenly over the minute, so a burst of a minute's worth passes at once and the next request after that waits for the bucket to fill by one.
+
+The client gets `429`, in OpenAI's form (`error.type` `requests`) or Anthropic's (`rate_limit_error`), with a `Retry-After` header that says how many seconds until the next request is let in. OpenAI and Anthropic SDKs wait and retry such answers themselves.
 
 ## How to fix it
 
-- Listen on `127.0.0.1:PORT` (or `[::1]:PORT`).
-- To serve other machines, put the gateway behind a proxy that checks who calls (TLS and a key), and keep the gateway itself on loopback.
+- Retry after the seconds `Retry-After` gives (the SDKs do).
+- Raise the model's `requests_per_min`, or give each caller its own API key (`Builder::api_key_sha256`) so that they no longer share one limit.
+
+[All error codes](README.md)
+"#),
+    (4406, r#"# GIONG-E4406: too many tokens this minute
+
+Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorKind::TokenRateLimited`.
+
+## What happened
+
+The model has a token rate limit (`Model::rate_limit`, `rate_limit.tokens_per_min` in the configuration file), and the caller has used the tokens it allows for now. With API keys, each key has its own limit; without keys, every caller shares one.
+
+Tokens are the ones the engine works on: the prompt's, less those it read from its prompt cache, and the answer's. Before a request is let in, its prompt is taken to be a token per 4 bytes of body (at most a minute's worth), and the bucket must hold that many; the request is charged them, and when the answer ends the charge is set right from the `usage` the engine reported. A long answer can leave the bucket below zero, and the caller then waits for it to fill again. An answer without `usage` keeps the estimate: an OpenAI stream has a usage only when the request asks for it with `"stream_options": {"include_usage": true}`. Counting tokens (`/v1/messages/count_tokens`) charges none, and an answer the engine refused or never gave charges none.
+
+The client gets `429`, in OpenAI's form (`error.type` `tokens`) or Anthropic's (`rate_limit_error`), with a `Retry-After` header that says how many seconds until this request's estimate fits.
+
+## How to fix it
+
+- Retry after the seconds `Retry-After` gives (the SDKs do).
+- Raise the model's `tokens_per_min`, or give each caller its own API key (`Builder::api_key_sha256`).
+- For OpenAI streams, send `"stream_options": {"include_usage": true}` so the charge follows what the engine did.
+
+[All error codes](README.md)
+"#),
+    (4407, r#"# GIONG-E4407: no valid API key
+
+Raised by giong-gateway, when a request arrives, or when `Gateway::serve` starts. In code: `giong_gateway::ErrorKind::Unauthorized`.
+
+## What happened
+
+One of two things:
+
+- The gateway has API keys (`Builder::api_key_sha256`, `api_keys_sha256` in the configuration file), and the request carries none, or one that is not among them. Every route but `GET /health` needs a key, sent as `Authorization: Bearer KEY` (OpenAI's clients) or `x-api-key: KEY` (Anthropic's). The client gets `401` in its API's form (`authentication_error`) and a `WWW-Authenticate: Bearer` header.
+- `serve` was asked to listen on an address that other machines can reach (anything but `127.0.0.1`, `::1` and the rest of loopback), and the gateway has no API keys: it would serve the models to anyone who finds the port.
+
+The configuration holds the SHA-256 of each key, never the key: `printf %s "$KEY" | sha256sum` gives it. The gateway hashes the key a request carries and compares the digests in constant time. It never passes the client's key on to an engine; a backend's own key (`Backend::api_key`) goes to that engine instead.
+
+## How to fix it
+
+- Send one of the gateway's keys: `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the agent's environment.
+- To serve other machines, give the gateway keys, or listen on `127.0.0.1:PORT` (or `[::1]:PORT`) behind something that checks who calls.
 
 [All error codes](README.md)
 "#),

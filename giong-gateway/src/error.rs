@@ -29,7 +29,14 @@ pub enum ErrorKind {
     /// `GIONG-E4404`: the request waited in the queue for longer than the
     /// gateway allows.
     QueueTimeout,
-    /// `GIONG-E4407`: the gateway was asked to listen on an address other
+    /// `GIONG-E4405`: the API key (or, without keys, every caller) has
+    /// sent the model all the requests its rate limit allows this minute.
+    RateLimited,
+    /// `GIONG-E4406`: the API key (or, without keys, every caller) has
+    /// used the tokens the model's rate limit allows this minute.
+    TokenRateLimited,
+    /// `GIONG-E4407`: the request has no API key, or one that is not the
+    /// gateway's; or the gateway was asked to listen on an address other
     /// machines can reach, without API keys.
     Unauthorized,
     /// `GIONG-E4408`: the request body is not a JSON object, or names no
@@ -57,6 +64,8 @@ impl ErrorKind {
         ErrorKind::NoHealthyEngine,
         ErrorKind::QueueFull,
         ErrorKind::QueueTimeout,
+        ErrorKind::RateLimited,
+        ErrorKind::TokenRateLimited,
         ErrorKind::Unauthorized,
         ErrorKind::BadRequest,
         ErrorKind::Untranslatable,
@@ -73,6 +82,8 @@ impl ErrorKind {
             ErrorKind::NoHealthyEngine => 4402,
             ErrorKind::QueueFull => 4403,
             ErrorKind::QueueTimeout => 4404,
+            ErrorKind::RateLimited => 4405,
+            ErrorKind::TokenRateLimited => 4406,
             ErrorKind::Unauthorized => 4407,
             ErrorKind::BadRequest => 4408,
             ErrorKind::Untranslatable => 4409,
@@ -90,7 +101,9 @@ impl ErrorKind {
             ErrorKind::NoHealthyEngine => "every engine of the model is failing",
             ErrorKind::QueueFull => "every engine is busy and the queue is full",
             ErrorKind::QueueTimeout => "the request waited too long for an engine",
-            ErrorKind::Unauthorized => "a public address needs API keys",
+            ErrorKind::RateLimited => "too many requests this minute",
+            ErrorKind::TokenRateLimited => "too many tokens this minute",
+            ErrorKind::Unauthorized => "no valid API key",
             ErrorKind::BadRequest => "the request is not one the gateway can route",
             ErrorKind::Untranslatable => {
                 "the request has something the engine's API cannot express"
@@ -119,9 +132,14 @@ impl ErrorKind {
                 "retry later; for shorter waits, add slots or engines, or raise the queue's \
                  max_wait"
             }
+            ErrorKind::RateLimited | ErrorKind::TokenRateLimited => {
+                "retry after the time the retry-after header gives; for more, raise the model's \
+                 rate_limit or give the caller its own API key"
+            }
             ErrorKind::Unauthorized => {
-                "listen on 127.0.0.1 (or ::1), or put the gateway behind something that checks \
-                 who calls it"
+                "send one of the gateway's keys as `Authorization: Bearer KEY` or `x-api-key: \
+                 KEY`; to serve other machines, give the gateway keys (api_keys_sha256) or \
+                 listen on 127.0.0.1"
             }
             ErrorKind::BadRequest => {
                 "send a JSON object with a \"model\" string, as the OpenAI and Anthropic APIs do"
@@ -151,6 +169,7 @@ impl ErrorKind {
             ErrorKind::Config => 500,
             ErrorKind::UnknownModel => 404,
             ErrorKind::NoHealthyEngine | ErrorKind::QueueFull | ErrorKind::QueueTimeout => 503,
+            ErrorKind::RateLimited | ErrorKind::TokenRateLimited => 429,
             ErrorKind::Unauthorized => 401,
             ErrorKind::BadRequest | ErrorKind::Untranslatable => 400,
             ErrorKind::EngineFailed | ErrorKind::StreamBroken => 502,
@@ -165,6 +184,9 @@ impl ErrorKind {
                 "invalid_request_error"
             }
             ErrorKind::Unauthorized => "authentication_error",
+            // OpenAI's own: the limit that was hit.
+            ErrorKind::RateLimited => "requests",
+            ErrorKind::TokenRateLimited => "tokens",
             ErrorKind::QueueFull | ErrorKind::QueueTimeout => "server_overloaded",
             _ => "server_error",
         }
@@ -177,6 +199,7 @@ impl ErrorKind {
             ErrorKind::UnknownModel => ("not_found_error", 404),
             ErrorKind::BadRequest | ErrorKind::Untranslatable => ("invalid_request_error", 400),
             ErrorKind::Unauthorized => ("authentication_error", 401),
+            ErrorKind::RateLimited | ErrorKind::TokenRateLimited => ("rate_limit_error", 429),
             ErrorKind::QueueFull | ErrorKind::QueueTimeout => ("overloaded_error", 529),
             kind => ("api_error", kind.status()),
         }
@@ -188,6 +211,8 @@ impl ErrorKind {
 pub struct Error {
     kind: ErrorKind,
     detail: String,
+    /// Seconds a client should wait before it tries again.
+    retry_after: Option<u32>,
 }
 
 impl Error {
@@ -196,7 +221,21 @@ impl Error {
         Error {
             kind,
             detail: detail.into(),
+            retry_after: None,
         }
+    }
+
+    /// The same error, telling the client to wait `secs` (rounded up to a
+    /// whole second) before it tries again.
+    pub(crate) fn retry_after(mut self, secs: f64) -> Error {
+        self.retry_after = Some(secs.ceil().clamp(1.0, f64::from(u32::MAX)) as u32);
+        self
+    }
+
+    /// The seconds a client should wait before trying again, when the
+    /// error says (a rate limit's does).
+    pub(crate) fn retry_after_secs(&self) -> Option<u32> {
+        self.retry_after
     }
 
     /// What went wrong.

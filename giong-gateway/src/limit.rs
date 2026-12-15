@@ -1,0 +1,507 @@
+//! Rate limits per model and API key ([`Model::rate_limit`]), and the
+//! `usage` an engine reports, which sets a request's token charge right.
+//!
+//! [`Model::rate_limit`]: crate::Model::rate_limit
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use giong_json::Value;
+
+use crate::error::{Error, ErrorKind};
+
+/// The buckets of one model: one pair per API key (one in all without keys).
+#[derive(Debug)]
+pub(crate) struct Limiter {
+    requests_per_min: u32,
+    tokens_per_min: u32,
+    buckets: Vec<Mutex<Buckets>>,
+}
+
+#[derive(Debug)]
+struct Buckets {
+    /// What each holds, which may be below 0 for tokens (a debt, from
+    /// answers longer than their estimate).
+    requests: f64,
+    tokens: f64,
+    at: Instant,
+}
+
+/// What a request was charged, to be set right when its answer ends.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    limiter: Arc<Limiter>,
+    key: usize,
+    estimate: u64,
+}
+
+impl Limiter {
+    /// The limiter of a model with these limits, `None` when both are 0.
+    pub(crate) fn new(requests_per_min: u32, tokens_per_min: u32, keys: usize) -> Option<Limiter> {
+        if requests_per_min == 0 && tokens_per_min == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        Some(Limiter {
+            requests_per_min,
+            tokens_per_min,
+            buckets: (0..keys.max(1))
+                .map(|_| {
+                    Mutex::new(Buckets {
+                        requests: f64::from(requests_per_min),
+                        tokens: f64::from(tokens_per_min),
+                        at: now,
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    /// Lets in a request of key `key` whose prompt is about `estimate`
+    /// tokens, and charges it a request and those tokens.
+    ///
+    /// # Errors
+    ///
+    /// `GIONG-E4405` when the key has used its requests of the minute,
+    /// `GIONG-E4406` when its tokens; each says how long to wait.
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        key: usize,
+        estimate: u64,
+        model: &str,
+    ) -> Result<Charge, Error> {
+        self.admit_at(key, estimate, model, Instant::now())
+    }
+
+    fn admit_at(
+        self: &Arc<Self>,
+        key: usize,
+        estimate: u64,
+        model: &str,
+        now: Instant,
+    ) -> Result<Charge, Error> {
+        let mut b = self.buckets[key].lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed = now.saturating_duration_since(b.at).as_secs_f64();
+        b.at = now;
+        let rpm = f64::from(self.requests_per_min);
+        let tpm = f64::from(self.tokens_per_min);
+        b.requests = (b.requests + elapsed * rpm / 60.0).min(rpm);
+        b.tokens = (b.tokens + elapsed * tpm / 60.0).min(tpm);
+        if self.requests_per_min > 0 && b.requests < 1.0 {
+            let wait = (1.0 - b.requests) * 60.0 / rpm;
+            return Err(Error::new(
+                ErrorKind::RateLimited,
+                format!(
+                    "model \"{model}\" takes {} requests a minute{}; the next is let in {}",
+                    self.requests_per_min,
+                    per_key(self.buckets.len()),
+                    in_secs(wait)
+                ),
+            )
+            .retry_after(wait));
+        }
+        // A prompt over a minute's worth waits for a full bucket, not forever.
+        let need = (estimate as f64).min(tpm);
+        if self.tokens_per_min > 0 && b.tokens < need {
+            let wait = (need - b.tokens) * 60.0 / tpm;
+            return Err(Error::new(
+                ErrorKind::TokenRateLimited,
+                format!(
+                    "model \"{model}\" takes {} tokens a minute{}; this request's prompt is \
+                     about {estimate} tokens and is let in {}",
+                    self.tokens_per_min,
+                    per_key(self.buckets.len()),
+                    in_secs(wait)
+                ),
+            )
+            .retry_after(wait));
+        }
+        if self.requests_per_min > 0 {
+            b.requests -= 1.0;
+        }
+        if self.tokens_per_min > 0 {
+            b.tokens -= estimate as f64;
+        }
+        Ok(Charge {
+            limiter: self.clone(),
+            key,
+            estimate,
+        })
+    }
+
+    #[cfg(test)]
+    fn tokens(&self, key: usize) -> f64 {
+        self.buckets[key].lock().unwrap().tokens
+    }
+}
+
+fn per_key(keys: usize) -> &'static str {
+    if keys > 1 {
+        " per API key"
+    } else {
+        ""
+    }
+}
+
+fn in_secs(wait: f64) -> String {
+    format!("in {:.1} s", wait.max(0.1))
+}
+
+impl Charge {
+    /// Sets the token charge right from the answer's `usage`: the tokens
+    /// the engine worked on take the estimate's place. Without a usage,
+    /// the estimate stands.
+    pub(crate) fn settle(self, used: Option<u64>) {
+        let Some(used) = used else { return };
+        if self.limiter.tokens_per_min == 0 {
+            return;
+        }
+        let mut b = self.limiter.buckets[self.key]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tpm = f64::from(self.limiter.tokens_per_min);
+        // A debt is kept, up to a minute's worth.
+        b.tokens = (b.tokens + self.estimate as f64 - used as f64).clamp(-tpm, tpm);
+    }
+}
+
+/// The tokens a prompt of `body_len` bytes is taken to have before the
+/// engine says: a token per 4 bytes, about what tokenizers give for
+/// English and code in JSON.
+pub(crate) fn estimate(body_len: usize) -> u64 {
+    (body_len as u64).div_ceil(4)
+}
+
+/// The tokens an answer's `usage` says the engine worked on: the prompt's,
+/// less those read from its cache, and the answer's. Counts only grow
+/// along a stream, so the largest of each is kept.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Usage {
+    /// OpenAI's `prompt_tokens` or Anthropic's `input_tokens` plus
+    /// `cache_creation_input_tokens`.
+    input: u64,
+    /// Read from the prompt cache, within OpenAI's `prompt_tokens` (its
+    /// `prompt_tokens_details.cached_tokens`); Anthropic counts these
+    /// apart, in `cache_read_input_tokens`.
+    cached_within_input: u64,
+    output: u64,
+    seen: bool,
+}
+
+impl Usage {
+    /// Takes in a `usage` object of either API.
+    pub(crate) fn note(&mut self, u: &Value) {
+        let n = |v: Option<&Value>| v.and_then(Value::as_u64);
+        let mut any = false;
+        if let Some(p) = n(u.get("prompt_tokens")) {
+            self.input = self.input.max(p);
+            any = true;
+        }
+        if let Some(c) = n(u.pointer("/prompt_tokens_details/cached_tokens")) {
+            self.cached_within_input = self.cached_within_input.max(c);
+        }
+        if let Some(i) = n(u.get("input_tokens")) {
+            let creation = n(u.get("cache_creation_input_tokens")).unwrap_or(0);
+            self.input = self.input.max(i.saturating_add(creation));
+            any = true;
+        }
+        for k in ["completion_tokens", "output_tokens"] {
+            if let Some(o) = n(u.get(k)) {
+                self.output = self.output.max(o);
+                any = true;
+            }
+        }
+        self.seen |= any;
+    }
+
+    /// Takes in the `usage` of a whole answer (at its top level or, for
+    /// Anthropic's `message_start` event, in its `message`).
+    pub(crate) fn note_answer(&mut self, answer: &Value) {
+        if let Some(u) = answer.get("usage").filter(|u| u.is_object()) {
+            self.note(u);
+        }
+        if let Some(u) = answer.pointer("/message/usage").filter(|u| u.is_object()) {
+            self.note(u);
+        }
+    }
+
+    /// The tokens the engine worked on, if any usage was seen.
+    pub(crate) fn worked(&self) -> Option<u64> {
+        self.seen.then(|| {
+            self.input
+                .saturating_sub(self.cached_within_input)
+                .saturating_add(self.output)
+        })
+    }
+}
+
+/// Finds `usage` in a streamed answer as it passes: only the events that
+/// carry the word are parsed. An event cut between two pieces is put
+/// together first; an event longer than [`MAX_EVENT`] is skipped (no
+/// engine puts its usage in one).
+#[derive(Debug, Default)]
+pub(crate) struct UsageScan {
+    usage: Usage,
+    /// The start of an event the last piece ended inside.
+    carry: Vec<u8>,
+    /// Bytes of the current event skipped because it is too long.
+    skipping: bool,
+}
+
+/// The longest event looked into: 64 KiB.
+pub(crate) const MAX_EVENT: usize = 64 << 10;
+
+impl UsageScan {
+    /// Looks at the next piece of the stream.
+    pub(crate) fn feed(&mut self, piece: &[u8]) {
+        if self.carry.is_empty() {
+            let used = self.events(piece);
+            self.keep(&piece[used..]);
+        } else {
+            // An event (or the blank line that ends it) began in an
+            // earlier piece.
+            let mut buf = std::mem::take(&mut self.carry);
+            buf.extend_from_slice(piece);
+            let used = self.events(&buf);
+            buf.drain(..used);
+            self.carry = buf;
+            self.trim();
+        }
+    }
+
+    /// Looks into each whole event at the start of `s`; how many bytes
+    /// they take.
+    fn events(&mut self, s: &[u8]) -> usize {
+        let mut used = 0;
+        while let Some(end) = event_end(&s[used..]) {
+            if self.skipping {
+                self.skipping = false;
+            } else if end <= MAX_EVENT {
+                self.event(&s[used..used + end]);
+            }
+            used += end;
+        }
+        used
+    }
+
+    fn keep(&mut self, rest: &[u8]) {
+        self.carry.extend_from_slice(rest);
+        self.trim();
+    }
+
+    /// An event too long to look into is skipped: only its last 3 bytes
+    /// are kept, enough to see its blank line end.
+    fn trim(&mut self) {
+        if self.carry.len() > MAX_EVENT {
+            self.skipping = true;
+        }
+        if self.skipping && self.carry.len() > 3 {
+            let from = self.carry.len() - 3;
+            self.carry.drain(..from);
+        }
+    }
+
+    fn event(&mut self, event: &[u8]) {
+        if find(event, b"\"usage\"").is_none() {
+            return;
+        }
+        for line in event.split(|&c| c == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            if let Ok(v) = giong_json::parse_bytes(data.trim_ascii_start()) {
+                self.usage.note_answer(&v);
+            }
+        }
+    }
+
+    /// The bytes kept between pieces.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn kept(&self) -> usize {
+        self.carry.len()
+    }
+
+    /// What the stream's usage said, so far.
+    pub(crate) fn usage(&self) -> Usage {
+        self.usage
+    }
+}
+
+/// Where the first event in `s` ends, after its blank line (`\n\n` or
+/// `\r\n\r\n`).
+fn event_end(s: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(at) = s[i..].iter().position(|&c| c == b'\n') {
+        let nl = i + at;
+        match s.get(nl + 1) {
+            Some(b'\n') => return Some(nl + 2),
+            Some(b'\r') if s.get(nl + 2) == Some(&b'\n') => return Some(nl + 3),
+            _ => i = nl + 1,
+        }
+    }
+    None
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use giong_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn requests_refill_over_the_minute() {
+        let l = Arc::new(Limiter::new(2, 0, 1).unwrap());
+        let t = Instant::now();
+        let a = l.admit_at(0, 10, "m", t).unwrap();
+        let _b = l.admit_at(0, 10, "m", t).unwrap();
+        let e = l.admit_at(0, 10, "m", t).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::RateLimited);
+        assert_eq!(e.retry_after_secs(), Some(30));
+        assert!(e.detail().contains("2 requests a minute"), "{}", e.detail());
+        // Half a minute fills one request back.
+        l.admit_at(0, 10, "m", t + Duration::from_secs(30)).unwrap();
+        l.admit_at(0, 10, "m", t + Duration::from_secs(30))
+            .unwrap_err();
+        // Settling changes nothing without a token limit.
+        a.settle(Some(1_000_000));
+    }
+
+    #[test]
+    fn tokens_are_charged_then_set_right() {
+        let l = Arc::new(Limiter::new(0, 1000, 1).unwrap());
+        let t = Instant::now();
+        let c = l.admit_at(0, 600, "m", t).unwrap();
+        assert_eq!(l.tokens(0), 400.0);
+        let e = l.admit_at(0, 600, "m", t).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TokenRateLimited);
+        assert_eq!(e.retry_after_secs(), Some(12));
+        // The engine worked on 100 tokens, not 600.
+        c.settle(Some(100));
+        assert_eq!(l.tokens(0), 900.0);
+        // A longer answer leaves a debt.
+        let c = l.admit_at(0, 100, "m", t).unwrap();
+        c.settle(Some(1500));
+        assert_eq!(l.tokens(0), -600.0);
+        // A prompt larger than a minute's worth waits for a full bucket.
+        let e = l.admit_at(0, 5000, "m", t).unwrap_err();
+        assert_eq!(e.retry_after_secs(), Some(96));
+        l.admit_at(0, 5000, "m", t + Duration::from_secs(96))
+            .unwrap();
+        // No usage keeps the estimate.
+        let l = Arc::new(Limiter::new(0, 1000, 1).unwrap());
+        l.admit_at(0, 300, "m", t).unwrap().settle(None);
+        assert_eq!(l.tokens(0), 700.0);
+    }
+
+    #[test]
+    fn each_key_has_its_own_buckets() {
+        let l = Arc::new(Limiter::new(1, 0, 2).unwrap());
+        let t = Instant::now();
+        l.admit_at(0, 1, "m", t).unwrap();
+        l.admit_at(1, 1, "m", t).unwrap();
+        let e = l.admit_at(0, 1, "m", t).unwrap_err();
+        assert!(e.detail().contains("per API key"), "{}", e.detail());
+        assert!(Limiter::new(0, 0, 3).is_none());
+    }
+
+    #[test]
+    fn reads_usage_of_both_apis() {
+        let mut u = Usage::default();
+        assert_eq!(u.worked(), None);
+        u.note(&json!({ "prompt_tokens": 100, "completion_tokens": 20,
+                        "prompt_tokens_details": { "cached_tokens": 60 } }));
+        assert_eq!(u.worked(), Some(60));
+        let mut u = Usage::default();
+        u.note_answer(&json!({ "type": "message_start", "message": { "usage": {
+            "input_tokens": 30, "cache_read_input_tokens": 500,
+            "cache_creation_input_tokens": 10, "output_tokens": 1 } } }));
+        u.note_answer(&json!({ "type": "message_delta", "usage": { "output_tokens": 15 } }));
+        assert_eq!(u.worked(), Some(55));
+    }
+
+    #[test]
+    fn finds_usage_in_a_stream_cut_anywhere() {
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"usage\"}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\r\n\r\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+        )
+        .as_bytes();
+        for cut in 1..stream.len() {
+            let mut s = UsageScan::default();
+            for piece in stream.chunks(cut) {
+                s.feed(piece);
+            }
+            // input max(7, 9), output max(1, 4, 5).
+            assert_eq!(s.usage().worked(), Some(14), "pieces of {cut}");
+        }
+    }
+
+    #[test]
+    fn skips_an_event_too_long_to_look_into() {
+        let mut s = UsageScan::default();
+        s.feed(b"data: {\"x\":\"");
+        s.feed(&vec![b'a'; MAX_EVENT]);
+        s.feed(
+            b"\",\"usage\":{\"output_tokens\":3}}\n\ndata: {\"usage\":{\"output_tokens\":2}}\n\n",
+        );
+        assert_eq!(s.usage().worked(), Some(2));
+        assert!(s.carry.is_empty() && !s.skipping);
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use std::hint::black_box;
+
+    /// What a request costs with keys and limits on: hashing its key,
+    /// letting it in and settling, and looking for `usage` in each streamed
+    /// event. `cargo test --release -p giong-gateway --lib time_ -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn time_keys_and_limits() {
+        let n = 1_000_000u32;
+        let key = b"sk-local-0123456789abcdef0123456789abcdef";
+        let t = Instant::now();
+        for _ in 0..n {
+            black_box(crate::sha256::digest(black_box(key)));
+        }
+        println!("sha256 of a 41-byte key: {:?}", t.elapsed() / n);
+        let l = Arc::new(Limiter::new(u32::MAX, u32::MAX, 1).unwrap());
+        let t = Instant::now();
+        for _ in 0..n {
+            l.admit(0, 8000, "m").unwrap().settle(Some(100));
+        }
+        println!("admit + settle: {:?}", t.elapsed() / n);
+        let event = b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qwen3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the\"}}]}\n\n";
+        let mut s = UsageScan::default();
+        let t = Instant::now();
+        for _ in 0..n {
+            s.feed(black_box(event));
+        }
+        println!(
+            "usage scan, {}-byte event without usage: {:?}",
+            event.len(),
+            t.elapsed() / n
+        );
+        let last = b"data: {\"id\":\"chatcmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9000,\"completion_tokens\":400,\"prompt_tokens_details\":{\"cached_tokens\":8800}}}\n\n";
+        let t = Instant::now();
+        for _ in 0..n / 10 {
+            s.feed(black_box(last));
+        }
+        println!(
+            "usage scan, the event with usage: {:?}",
+            t.elapsed() / (n / 10)
+        );
+    }
+}

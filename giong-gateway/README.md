@@ -99,7 +99,21 @@ refused, so a misspelt one is not silently ignored.
 - **Errors in the client's API.** OpenAI's `error` object or Anthropic's, with the
   `GIONG-E44xx` code in them and in a `giong-error` header. Each code has a page under
   [`docs/errors/`](../docs/errors/README.md#giong-gateway) with the cause and the fix.
-- **Loopback only** until the gateway has API keys of its own (`GIONG-E4407`).
+- **API keys of its own.** `Builder::api_key_sha256` (`"api_keys_sha256"` in the file)
+  takes the SHA-256 of each key (`printf %s "$KEY" | sha256sum`), so the configuration
+  holds no key. With keys, every route but `GET /health` needs one, as
+  `Authorization: Bearer KEY` or `x-api-key: KEY`, compared by digest in constant time
+  (`GIONG-E4407`, `401`); the client's key never reaches an engine, which gets its own
+  (`Backend::api_key`). Without keys, `serve` listens on loopback only.
+- **Rate limits per model and key.** `Model::rate_limit(requests_per_min, tokens_per_min)`
+  (`"rate_limit": {"requests_per_min": .., "tokens_per_min": ..}`), each a bucket that
+  holds a minute's worth and fills evenly; over it, `429` with `Retry-After`
+  (`GIONG-E4405`, `GIONG-E4406`). Each key has its own buckets; without keys, all callers
+  share one. Tokens are those the engine works on (the prompt's, less cache reads, and
+  the answer's): a request is charged its prompt's estimate, a token per 4 bytes, and
+  set right from the engine's `usage` when the answer ends. An OpenAI stream carries a
+  usage only when the request asks with `"stream_options": {"include_usage": true}`;
+  without one the estimate stands.
 
 ## Cost
 
@@ -139,6 +153,13 @@ Translating the agent request alone takes about 100 µs, more than half of it gi
 reading the 34 KB body; the rest is writing the new one. Beside a model reading a 34 KB
 prompt (seconds on a local GPU), 0.1 ms does not show.
 
+API keys and rate limits cost nothing when they are off, the default. On, by
+`time_keys_and_limits` in `src/limit.rs` (release build, same VM, three runs): hashing a
+request's key takes 254-258 ns, letting it in and settling its charge 71-72 ns, and,
+with a token limit, looking for `usage` in each streamed event 134-138 ns (a 139-byte
+chunk; 633-665 ns for the one event that carries it), under 1% of the 17 µs the gateway
+spends forwarding a token.
+
 ## Routing
 
 `bench/gateway-routing.sh` runs 24 agents on four engines of 4 slots each, through one
@@ -174,16 +195,16 @@ show; `Policy::LeastLoaded` does without it.
 
 ## Not yet
 
-API keys, rate limits, metrics, health checks that ask an engine before a request does,
-starting engines, and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
+Metrics, health checks that ask an engine before a request does, starting engines, and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
 OpenAI's API.
 
 ## Fuzzing
 
-`fuzz/` holds four targets: `scan` (the request scanner, held against giong-json on every
+`fuzz/` holds five targets: `scan` (the request scanner, held against giong-json on every
 input), `config` (the configuration file), `translate_request` (Messages requests and
-Chat Completions answers) and `translate_stream` (a Chat Completions stream, which must
-give the same events whole and cut into pieces).
+Chat Completions answers), `translate_stream` (a Chat Completions stream, which must
+give the same events whole and cut into pieces) and `usage` (the scanner that finds
+`usage` in a streamed answer, the same whole and in pieces, with bounded memory).
 
 ```bash
 cd giong-gateway && cargo +nightly fuzz run scan fuzz/seeds/scan -- -max_total_time=60

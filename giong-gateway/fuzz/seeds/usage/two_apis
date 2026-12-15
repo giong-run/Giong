@@ -1,0 +1,5 @@
+event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}
+
+data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}
+

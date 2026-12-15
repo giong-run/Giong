@@ -154,6 +154,24 @@ pub fn translate_stream(data: &[u8]) {
     }
 }
 
+/// Feeds `data[1..]` to the usage scanner of streamed answers whole and
+/// in pieces of `data[0]` bytes: the same usage comes out either way, and
+/// what it keeps between pieces stays bounded.
+pub fn usage(data: &[u8]) {
+    let Some((&size, data)) = data.split_first() else {
+        return;
+    };
+    let size = usize::from(size).max(1);
+    let mut whole = crate::limit::UsageScan::default();
+    whole.feed(data);
+    let mut split = crate::limit::UsageScan::default();
+    for piece in data.chunks(size) {
+        split.feed(piece);
+        assert!(split.kept() <= crate::limit::MAX_EVENT + size);
+    }
+    assert_eq!(whole.usage(), split.usage(), "pieces of {size}");
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -164,6 +182,7 @@ mod tests {
             ("config", super::config),
             ("translate_request", super::translate_request),
             ("translate_stream", super::translate_stream),
+            ("usage", super::usage),
         ] {
             let Ok(entries) = std::fs::read_dir(root.join(target)) else {
                 continue; // run without the source tree

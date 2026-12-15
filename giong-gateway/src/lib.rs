@@ -54,6 +54,11 @@
 //!   with `GIONG-E4402`.
 //! * Stops the engine's work when the client goes away: the connection to
 //!   the engine is closed, and the engine frees its slot.
+//! * Checks API keys of its own when given their SHA-256
+//!   ([`Builder::api_key_sha256`]), and serves other machines only then;
+//!   the engine never sees the client's key. Limits requests and tokens a
+//!   minute per model and key ([`Model::rate_limit`]), the tokens set right
+//!   from the `usage` the engine reports.
 //! * Translates an Anthropic request for an engine that speaks only
 //!   OpenAI's API ([`Engine::Mlx`], [`Engine::OpenAiCompatible`]) into a
 //!   Chat Completions request, and the answer, streamed or whole, back
@@ -69,21 +74,23 @@
 //! ## What it does not do (yet)
 //!
 //! Translate OpenAI requests for an engine that speaks only Anthropic's API
-//! (no local engine does), API keys of its own (so it listens on loopback
-//! only), rate limits, health checks that ask an engine before a request
-//! does, metrics, and starting engines itself.
+//! (no local engine does), health checks that ask an engine before a
+//! request does, metrics, and starting engines itself.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod auth;
 mod config;
 mod error;
 mod front;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
+mod limit;
 mod pool;
 mod route;
 mod scan;
+mod sha256;
 mod translate;
 
 use std::net::SocketAddr;
@@ -111,6 +118,7 @@ pub(crate) struct Inner {
     max_waiting: usize,
     max_wait: Duration,
     max_body: usize,
+    keys: auth::Keys,
 }
 
 pub(crate) struct ModelState {
@@ -118,6 +126,7 @@ pub(crate) struct ModelState {
     aliases: Vec<String>,
     backends: Vec<Backend>,
     pool: Arc<Pool>,
+    limiter: Option<Arc<limit::Limiter>>,
 }
 
 impl Inner {
@@ -151,8 +160,10 @@ impl Gateway {
     /// {
     ///   "max_body_bytes": 16777216,
     ///   "queue": { "max_waiting": 256, "max_wait_ms": 30000 },
+    ///   "api_keys_sha256": ["04d211dcaabd51753e2c2b59c7840488cf93fa815217d2251b7ae4d8735fbb9a"],
     ///   "models": [
     ///     { "name": "qwen3-8b", "aliases": ["gpt-4o-mini"], "policy": "prefix_affinity",
+    ///       "rate_limit": { "requests_per_min": 600, "tokens_per_min": 2000000 },
     ///       "backends": [
     ///         { "url": "http://127.0.0.1:8080", "engine": "llama_cpp", "slots": 4 },
     ///         { "url": "http://10.0.0.12:8080", "engine": "llama_cpp", "slots": 8,
@@ -163,7 +174,8 @@ impl Gateway {
     /// Every field but `models`, a model's `name` and `backends`, and a
     /// backend's `url` may be left out. `policy` is one of
     /// `prefix_affinity` (the default), `least_loaded` and `round_robin`
-    /// ([`Policy`]); `engine` is one of `auto`, `llama_cpp`, `ollama`,
+    /// ([`Policy`]); `api_keys_sha256` lists [`Builder::api_key_sha256`]'s
+    /// digests; `rate_limit` is [`Model::rate_limit`]; `engine` is one of `auto`, `llama_cpp`, `ollama`,
     /// `mlx`, `vllm`, `sglang` and `openai_compatible`.
     ///
     /// # Errors
@@ -191,6 +203,7 @@ impl Gateway {
     }
 
     pub(crate) fn from_builder(b: Builder) -> Gateway {
+        let keys = auth::Keys::new(&b.api_keys);
         let models = b
             .models
             .into_iter()
@@ -201,6 +214,8 @@ impl Gateway {
                     m.backends.iter().map(|b| b.slots).collect(),
                     m.policy,
                 )),
+                limiter: limit::Limiter::new(m.requests_per_min, m.tokens_per_min, keys.len())
+                    .map(Arc::new),
                 name: m.name,
                 aliases: m.aliases,
                 backends: m.backends,
@@ -212,6 +227,7 @@ impl Gateway {
                 max_waiting: b.max_waiting,
                 max_wait: b.max_wait,
                 max_body: b.max_body,
+                keys,
             }),
         }
     }
@@ -224,12 +240,12 @@ impl Gateway {
     ///
     /// # Errors
     ///
-    /// `GIONG-E4407` when `addr` is not a loopback address: the gateway
-    /// has no API keys of its own yet, and a model on a public address
-    /// serves anyone who finds it. `GIONG-E4400` when the address cannot be
-    /// bound.
+    /// `GIONG-E4407` when `addr` is not a loopback address and the gateway
+    /// has no API keys ([`Builder::api_key_sha256`]): a model on a public
+    /// address would serve anyone who finds it. `GIONG-E4400` when the
+    /// address cannot be bound.
     pub async fn serve(self, addr: SocketAddr) -> Result<(), Error> {
-        if !addr.ip().is_loopback() {
+        if !addr.ip().is_loopback() && !self.inner.keys.any() {
             return Err(Error::new(
                 ErrorKind::Unauthorized,
                 format!(

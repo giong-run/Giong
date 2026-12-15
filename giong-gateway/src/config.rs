@@ -152,6 +152,8 @@ pub struct Model {
     pub(crate) aliases: Vec<String>,
     pub(crate) backends: Vec<Backend>,
     pub(crate) policy: Policy,
+    pub(crate) requests_per_min: u32,
+    pub(crate) tokens_per_min: u32,
 }
 
 /// How a model's requests are spread over its engines
@@ -210,6 +212,8 @@ impl Model {
             aliases: Vec::new(),
             backends: Vec::new(),
             policy: Policy::default(),
+            requests_per_min: 0,
+            tokens_per_min: 0,
         }
     }
 
@@ -230,6 +234,31 @@ impl Model {
     /// [`Policy::PrefixAffinity`].
     pub fn policy(mut self, policy: Policy) -> Model {
         self.policy = policy;
+        self
+    }
+
+    /// At most `requests_per_min` requests and `tokens_per_min` tokens a
+    /// minute for each API key ([`Builder::api_key_sha256`]), or for all
+    /// callers together when the gateway has no keys; 0 leaves that one
+    /// unlimited, and so does the default.
+    ///
+    /// A request over the request limit is refused with `GIONG-E4405`, one
+    /// over the token limit with `GIONG-E4406`, both with status `429` and
+    /// a `retry-after` header. Each limit is a bucket that fills evenly
+    /// over the minute and holds at most a minute's worth, so a burst of a
+    /// minute's worth passes at once.
+    ///
+    /// Tokens are those the engine works on: the prompt's, less those it
+    /// read from its prompt cache, and the answer's. A request is let in
+    /// when the bucket holds its prompt's estimate (a token per 4 bytes of
+    /// body, at most a minute's worth) and is charged it; when the answer
+    /// ends, the charge is set right from the `usage` the engine reported.
+    /// An answer with no `usage` keeps the estimate (an OpenAI stream has
+    /// one only when the request asks for it with
+    /// `"stream_options": {"include_usage": true}`).
+    pub fn rate_limit(mut self, requests_per_min: u32, tokens_per_min: u32) -> Model {
+        self.requests_per_min = requests_per_min;
+        self.tokens_per_min = tokens_per_min;
         self
     }
 }
@@ -260,12 +289,14 @@ pub struct Builder {
     pub(crate) max_waiting: usize,
     pub(crate) max_wait: Duration,
     pub(crate) max_body: usize,
+    pub(crate) api_keys: Vec<String>,
 }
 
 impl Default for Builder {
     fn default() -> Builder {
         Builder {
             models: Vec::new(),
+            api_keys: Vec::new(),
             max_waiting: DEFAULT_MAX_WAITING,
             max_wait: DEFAULT_MAX_WAIT,
             max_body: DEFAULT_MAX_BODY,
@@ -296,13 +327,29 @@ impl Builder {
         self
     }
 
+    /// An API key clients may call with, given as the SHA-256 of the key in
+    /// 64 hex digits (`printf %s "$KEY" | sha256sum`), so the
+    /// configuration holds no key itself. Call it once for each key.
+    ///
+    /// With keys, every route but `GET /health` needs one, sent as
+    /// `Authorization: Bearer KEY` (OpenAI's clients) or `x-api-key: KEY`
+    /// (Anthropic's); a request without one, or with another, is refused
+    /// with `GIONG-E4407` and status `401`. Keys are compared by their
+    /// digests, in constant time. Without keys, the gateway serves only on
+    /// loopback addresses ([`Gateway::serve`](crate::Gateway::serve)).
+    pub fn api_key_sha256(mut self, hex: &str) -> Builder {
+        self.api_keys.push(hex.to_owned());
+        self
+    }
+
     /// Checks the configuration and builds the gateway.
     ///
     /// # Errors
     ///
     /// `GIONG-E4400` naming what is wrong: no model, a model without a
     /// backend, a name or alias used twice, an empty name, a URL that is
-    /// not `http://` or `https://` with a host, a backend with 0 slots.
+    /// not `http://` or `https://` with a host, a backend with 0 slots, an
+    /// API key digest that is not 64 hex digits.
     pub fn build(self) -> Result<crate::Gateway, Error> {
         self.check()?;
         Ok(crate::Gateway::from_builder(self))
@@ -312,6 +359,14 @@ impl Builder {
         let bad = |detail: String| Err(Error::new(ErrorKind::Config, detail));
         if self.models.is_empty() {
             return bad("the gateway has no model".into());
+        }
+        for (i, hex) in self.api_keys.iter().enumerate() {
+            if crate::auth::digest_from_hex(hex).is_none() {
+                return bad(format!(
+                    "API key digest {i} is not a SHA-256 in 64 hex digits (it has {} characters)",
+                    hex.len()
+                ));
+            }
         }
         let mut names: Vec<&str> = Vec::new();
         for m in &self.models {
@@ -394,6 +449,15 @@ pub(crate) fn from_json(text: &[u8]) -> Result<Builder, Error> {
                     }
                 }
             }
+            "api_keys_sha256" => {
+                let list = v
+                    .as_array()
+                    .ok_or_else(|| wrong("api_keys_sha256", "an array of strings"))?;
+                for (j, k) in list.iter().enumerate() {
+                    b.api_keys
+                        .push(string(k, &format!("api_keys_sha256[{j}]"))?.to_owned());
+                }
+            }
             "models" => {
                 let list = v.as_array().ok_or_else(|| wrong("models", "an array"))?;
                 for (i, m) in list.iter().enumerate() {
@@ -430,6 +494,18 @@ fn model(v: &Value, i: usize) -> Result<Model, Error> {
                 m.policy = Policy::from_name(string(v, &here)?).ok_or_else(|| {
                     wrong(&here, "one of prefix_affinity, least_loaded, round_robin")
                 })?;
+            }
+            "rate_limit" => {
+                for (k, v) in object(v, &format!("{at}.rate_limit"))?.iter() {
+                    let here = format!("{at}.rate_limit.{k}");
+                    let n = u32::try_from(number(v, &here)?)
+                        .map_err(|_| wrong(&here, "a number below 2^32"))?;
+                    match k.as_str() {
+                        "requests_per_min" => m.requests_per_min = n,
+                        "tokens_per_min" => m.tokens_per_min = n,
+                        _ => return unknown(&here),
+                    }
+                }
             }
             "backends" => {
                 let list = v
@@ -516,8 +592,10 @@ mod tests {
             br#"{
               "max_body_bytes": 1000,
               "queue": { "max_waiting": 3, "max_wait_ms": 1500 },
+              "api_keys_sha256": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
               "models": [
                 { "name": "qwen3-8b", "aliases": ["gpt-4o-mini"], "policy": "round_robin",
+                  "rate_limit": { "requests_per_min": 60, "tokens_per_min": 100000 },
                   "backends": [
                     { "url": "http://127.0.0.1:8080/", "engine": "llama_cpp", "slots": 4 },
                     { "url": "https://gpu.lan", "engine": "vllm", "engine_model": "Qwen/Qwen3-8B",
@@ -530,6 +608,8 @@ mod tests {
         let m = &b.models[0];
         assert_eq!(m.aliases, ["gpt-4o-mini"]);
         assert_eq!(m.policy, Policy::RoundRobin);
+        assert_eq!((m.requests_per_min, m.tokens_per_min), (60, 100_000));
+        assert_eq!(b.api_keys.len(), 1);
         assert_eq!(Model::new("m").policy, Policy::PrefixAffinity);
         assert_eq!(m.backends[0].url, "http://127.0.0.1:8080");
         assert_eq!(m.backends[0].slots, 4);
@@ -559,6 +639,18 @@ mod tests {
             (
                 r#"{"models": [{"name": "m", "backends": [{}]}]}"#,
                 "has no \"url\"",
+            ),
+            (
+                r#"{"models": [{"name": "m", "rate_limit": {"requests": 1}}]}"#,
+                "unknown field \"models[0].rate_limit.requests\"",
+            ),
+            (
+                r#"{"models": [{"name": "m", "rate_limit": {"tokens_per_min": 4294967296}}]}"#,
+                "tokens_per_min must be a number below 2^32",
+            ),
+            (
+                r#"{"api_keys_sha256": "abc"}"#,
+                "api_keys_sha256 must be an array",
             ),
         ] {
             let e = from_json(text.as_bytes()).unwrap_err();
@@ -590,6 +682,18 @@ mod tests {
             (
                 Builder::default().model(Model::new("m").backend(ok().slots(0))),
                 "0 slots",
+            ),
+            (
+                Builder::default()
+                    .model(Model::new("m").backend(ok()))
+                    .api_key_sha256("secret"),
+                "API key digest 0 is not a SHA-256",
+            ),
+            (
+                Builder::default()
+                    .model(Model::new("m").backend(ok()))
+                    .api_key_sha256(&"g".repeat(64)),
+                "API key digest 0 is not a SHA-256",
             ),
         ] {
             let e = b.build().unwrap_err();
