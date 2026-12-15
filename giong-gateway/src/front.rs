@@ -12,6 +12,7 @@ use giong_http::client::{Client, ErrorKind as ClientErrorKind, StreamingResponse
 use giong_http::{Body, BodySender, Request, Response};
 
 use crate::error::{Error, ErrorKind};
+use crate::health;
 use crate::limit::{self, Charge, Usage, UsageScan};
 use crate::metrics::ModelMetrics;
 use crate::pool::Slot;
@@ -61,7 +62,7 @@ thread_local! {
     static CLIENT: RefCell<Option<Client>> = const { RefCell::new(None) };
 }
 
-fn client() -> Client {
+pub(crate) fn client() -> Client {
     CLIENT.with(|c| {
         c.borrow_mut()
             .get_or_insert_with(|| {
@@ -323,8 +324,29 @@ async fn answer(
                 slot.succeeded();
                 break (answer, backend, translate);
             }
-            Ok(answer) => Ok(answer),
-            Err(e) => Err(e),
+            Ok(answer) if answer.status() == 503 => {
+                // Loading its model, or failing? The answer is short: read it.
+                let retry_after = answer.header("retry-after").map(str::to_owned);
+                let content_type = answer.header("content-type").map(str::to_owned);
+                match read_whole(answer, &backend.url).await {
+                    Ok(whole) if health::is_loading(503, retry_after.as_deref(), &whole) => {
+                        // Not a failure: the request waits for an engine
+                        // again, within what is left of its queue time.
+                        slot.loading(health::loading_wait(retry_after.as_deref()));
+                        drop(slot);
+                        let left = inner.max_wait.saturating_sub(waited.elapsed());
+                        slot = model
+                            .pool
+                            .take(prompt.as_ref(), inner.max_waiting, left)
+                            .await?;
+                        continue;
+                    }
+                    Ok(whole) => Failed::Read(content_type, whole),
+                    Err(e) => Failed::Error(e),
+                }
+            }
+            Ok(answer) => Failed::Answer(answer),
+            Err(e) => Failed::Error(e),
         };
         // Nothing has reached the client yet: another engine may answer.
         slot.failed();
@@ -333,8 +355,34 @@ async fn answer(
         match (failed, next) {
             (_, Some(next)) => slot = next,
             // The last engine's answer is the client's.
-            (Ok(answer), None) => break (answer, backend, translate),
-            (Err(e), None) => return Err(e),
+            (Failed::Answer(answer), None) => break (answer, backend, translate),
+            (Failed::Read(content_type, whole), None) => {
+                // A 503 that was read whole to see whether it said loading.
+                if let Some(charge) = charge.take() {
+                    charge.settle(Some(0));
+                }
+                Watch {
+                    started,
+                    metrics: model.metrics.clone(),
+                    engine: slot.backend(),
+                    charge: None,
+                }
+                .whole(b"");
+                drop(slot);
+                return Ok(if translate {
+                    Response::new(503)
+                        .header("content-type", "application/json")
+                        .body(translate::error(503, &whole))
+                } else {
+                    let resp = Response::new(503);
+                    match content_type {
+                        Some(t) => resp.header("content-type", t),
+                        None => resp,
+                    }
+                    .body(whole)
+                });
+            }
+            (Failed::Error(e), None) => return Err(e),
         }
     };
     if !(200..300).contains(&answer.status()) {
@@ -378,6 +426,18 @@ async fn answer(
     drop(slot);
     watch.whole(&whole);
     Ok(resp.body(whole))
+}
+
+/// How an engine failed a request that may go to another engine. One
+/// lives for a moment on the stack of a failed attempt: not worth a box.
+#[allow(clippy::large_enum_variant)]
+enum Failed {
+    /// Its answer, `502` or `504`, not read yet.
+    Answer(StreamingResponse),
+    /// A `503` that did not say it was loading: its content type and body.
+    Read(Option<String>, Vec<u8>),
+    /// It could not be reached, or its answer could not be read.
+    Error(Error),
 }
 
 /// Sends `req` to `backend`, translated when `translate`. The outer error

@@ -359,21 +359,64 @@ fn hang_up_engine() -> String {
     url
 }
 
-/// An engine that answers every request with `503`, as llama.cpp does
-/// while it loads a model; the number of requests it got.
-fn loading_engine() -> (String, Rc<RefCell<usize>>) {
+/// What llama.cpp answers, from its API and `/health` alike, while it
+/// loads a model.
+const LOADING: &str =
+    r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#;
+
+/// An engine that answers `503` with `LOADING` until `ready` has passed,
+/// then answers chats and its health check with `200`; the number of
+/// requests (not health checks) it got. `ready` of `None`: never ready.
+fn warming_engine(ready: Option<Instant>) -> (String, Rc<RefCell<usize>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let count = Rc::new(RefCell::new(0));
     let c = count.clone();
     giong::spawn(async move {
         Server::new()
-            .serve(listener, move |_req: Request| {
-                *c.borrow_mut() += 1;
-                async {
-                    Response::new(503)
+            .serve(listener, move |req: Request| {
+                if req.method() == "POST" {
+                    *c.borrow_mut() += 1;
+                }
+                let warm = ready.is_some_and(|t| Instant::now() >= t);
+                async move {
+                    if !warm {
+                        return Response::new(503)
+                            .header("content-type", "application/json")
+                            .body(LOADING);
+                    }
+                    Response::new(200).header("content-type", "application/json").body(
+                        r#"{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"warm"},"finish_reason":"stop"}]}"#,
+                    )
+                }
+            })
+            .await;
+    });
+    (url, count)
+}
+
+/// An engine that loads its model for good.
+fn loading_engine() -> (String, Rc<RefCell<usize>>) {
+    warming_engine(None)
+}
+
+/// An engine that answers every request with `status` and `body`; the
+/// number of requests it got.
+fn failing_engine(status: u16, body: &'static str) -> (String, Rc<RefCell<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let count = Rc::new(RefCell::new(0));
+    let c = count.clone();
+    giong::spawn(async move {
+        Server::new()
+            .serve(listener, move |req: Request| {
+                if req.method() == "POST" {
+                    *c.borrow_mut() += 1;
+                }
+                async move {
+                    Response::new(status)
                         .header("content-type", "application/json")
-                        .body(r#"{"error":{"code":503,"message":"Loading model"}}"#)
+                        .body(body)
                 }
             })
             .await;
@@ -389,6 +432,7 @@ fn a_failing_engine_is_passed_over_and_the_request_sent_again() {
         let (loading, loads) = loading_engine();
         // Round robin starts with the first: the engine that hangs up, then
         // the loading engine; the request ends on the good one, answered.
+        // The loading engine is waited for, not counted as failing.
         let gateway = Gateway::builder()
             .model(
                 Model::new("m")
@@ -409,7 +453,7 @@ fn a_failing_engine_is_passed_over_and_the_request_sent_again() {
             b.iter()
                 .map(|b| (b.healthy(), b.failures()))
                 .collect::<Vec<_>>(),
-            [(false, 1), (false, 1), (true, 0)]
+            [(false, 1), (false, 0), (true, 0)]
         );
         assert!(gateway
             .status()
@@ -428,20 +472,78 @@ fn a_failing_engine_is_passed_over_and_the_request_sent_again() {
 #[test]
 fn the_last_engine_s_failure_is_the_client_s_answer() {
     run(async {
-        let (loading, loads) = loading_engine();
+        let (busy, tries) = failing_engine(503, r#"{"error":"overloaded"}"#);
+        let (broken, _) = failing_engine(502, r#"{"error":"bad gateway"}"#);
+        let gateway = Gateway::builder()
+            .model(Model::new("busy").backend(Backend::url(&busy)))
+            .model(Model::new("broken").backend(Backend::url(&broken)))
+            .build()
+            .unwrap();
+        let url = front(gateway.clone());
+        // No other engine to try: the engine's own answer is passed on, a
+        // 503 that does not say it is loading too.
+        for (model, status, text) in [("busy", 503, "overloaded"), ("broken", 502, "bad gateway")] {
+            let r = post(
+                &format!("{url}/v1/chat/completions"),
+                &format!(r#"{{"model":"{model}"}}"#),
+            )
+            .await;
+            assert_eq!(r.status(), status);
+            assert!(std::str::from_utf8(r.body()).unwrap().contains(text));
+        }
+        assert_eq!(*tries.borrow(), 1);
+        let status = gateway.status();
+        assert_eq!(status.models()[0].backends()[0].failures(), 1);
+    });
+}
+
+#[test]
+fn requests_wait_for_an_engine_that_loads_its_model() {
+    run(async {
+        let began = Instant::now();
+        let (warming, tries) = warming_engine(Some(began + Duration::from_millis(1500)));
+        let gateway = Gateway::builder()
+            .model(Model::new("m").backend(Backend::url(&warming).engine(Engine::LlamaCpp)))
+            .build()
+            .unwrap();
+        let url = front(gateway.clone());
+        // The engine says it is loading: the request waits in the queue
+        // rather than failing, and the health check brings the engine back
+        // once it is ready.
+        let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.status(), 200, "{:?}", std::str::from_utf8(r.body()));
+        assert!(std::str::from_utf8(r.body()).unwrap().contains("warm"));
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(1400), "{took:?}");
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        assert!(*tries.borrow() >= 2);
+        let status = gateway.status();
+        let b = &status.models()[0].backends()[0];
+        assert_eq!((b.healthy(), b.failures()), (true, 0));
+    });
+}
+
+#[test]
+fn an_engine_that_never_finishes_loading_times_the_request_out() {
+    run(async {
+        let (loading, _) = loading_engine();
         let url = front(
             Gateway::builder()
                 .model(Model::new("m").backend(Backend::url(&loading)))
+                .queue(8, Duration::from_millis(500))
                 .build()
                 .unwrap(),
         );
-        // No other engine to try: the engine's own 503 is passed on.
+        let began = Instant::now();
         let r = post(&format!("{url}/v1/chat/completions"), r#"{"model":"m"}"#).await;
+        // Not E4402 (no healthy engine): the engine is coming, the request
+        // waited for it as long as the queue allows.
         assert_eq!(r.status(), 503);
-        assert!(std::str::from_utf8(r.body())
-            .unwrap()
-            .contains("Loading model"));
-        assert_eq!(*loads.borrow(), 1);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4404"));
+        assert!(began.elapsed() >= Duration::from_millis(450));
+        // A second request waits too, rather than be refused at once.
+        let r = post(&format!("{url}/v1/messages"), r#"{"model":"m"}"#).await;
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4404"));
     });
 }
 
@@ -1123,7 +1225,8 @@ fn a_served_gateway_shows_its_engines_to_giong_mcp() {
                         ("in_flight", 0),
                         ("slots", 2),
                         ("healthy", 1),
-                        ("failures", 0)
+                        ("failures", 0),
+                        ("loading", 0)
                     ]
                 ),
                 (

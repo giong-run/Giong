@@ -9,6 +9,12 @@
 //! breaks a stream off is set aside for a second, then two, four, up to
 //! thirty, and its requests go to the others; after that time one request
 //! at a time tries it again, and the first that succeeds brings it back.
+//! An engine that says it is loading its model (a `503` that says so) is
+//! not counted as failing: it is left alone for a second, or its
+//! `Retry-After`, and requests wait in the queue for it rather than fail
+//! when no other engine is open. Meanwhile its health URL is asked once a
+//! second ([`crate::health`]), which brings it back, and wakes the queue,
+//! as soon as it answers.
 //!
 //! The state is behind one `std::sync::Mutex`, held for a few instructions
 //! by each take and give-back; a waiting request is woken through a
@@ -23,6 +29,7 @@ use giong::sync::oneshot;
 
 use crate::config::Policy;
 use crate::error::{Error, ErrorKind};
+use crate::health::{self, Check, Probe};
 use crate::route::{self, Affinity, Prompt};
 
 /// The first time an engine is set aside after a failure.
@@ -44,6 +51,9 @@ pub(crate) struct Pool {
     state: Mutex<State>,
     /// Streamed answers the engine broke off (`GIONG-E4415`).
     broken: AtomicU64,
+    /// How to ask each backend whether it is ready, when it is set aside or
+    /// loading; empty: never asked (the tests of this module).
+    checks: Vec<Check>,
 }
 
 struct State {
@@ -63,6 +73,19 @@ struct Health {
     fails: u32,
     /// Set aside until then.
     out_until: Option<Instant>,
+    /// It said it is loading its model: requests wait for it.
+    loading: bool,
+    /// A task asks its health URL.
+    watched: bool,
+}
+
+/// What became of a request on an engine, when the gateway knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Succeeded,
+    Failed,
+    /// It is loading its model: not to be asked again for this long.
+    Loading(Duration),
 }
 
 struct Waiter {
@@ -75,7 +98,7 @@ pub(crate) struct Slot {
     pool: Arc<Pool>,
     backend: usize,
     /// What the engine did with the request, when the gateway knows.
-    outcome: Option<bool>,
+    outcome: Option<Outcome>,
 }
 
 impl Slot {
@@ -85,20 +108,26 @@ impl Slot {
 
     /// The engine answered: if it had failed before, it is back.
     pub(crate) fn succeeded(&mut self) {
-        self.outcome = Some(true);
+        self.outcome = Some(Outcome::Succeeded);
     }
 
     /// The engine could not be reached or answered `502`, `503` or `504`:
     /// it is set aside when the slot is given back.
     pub(crate) fn failed(&mut self) {
-        self.outcome = Some(false);
+        self.outcome = Some(Outcome::Failed);
+    }
+
+    /// The engine is loading its model: requests are kept off it for
+    /// `wait`, and wait for it in the queue; it is not counted as failing.
+    pub(crate) fn loading(&mut self, wait: Duration) {
+        self.outcome = Some(Outcome::Loading(wait));
     }
 
     /// Counts an answer the engine broke off in the middle, and sets the
     /// engine aside.
     pub(crate) fn note_broken(&mut self) {
         self.pool.broken.fetch_add(1, Ordering::Relaxed);
-        self.outcome = Some(false);
+        self.outcome = Some(Outcome::Failed);
     }
 }
 
@@ -127,7 +156,15 @@ impl Pool {
                 affinity: Affinity::default(),
             }),
             broken: AtomicU64::new(0),
+            checks: Vec::new(),
         }
+    }
+
+    /// Asks each backend's health URL while it is set aside or loading.
+    pub(crate) fn with_checks(mut self, checks: Vec<Check>) -> Pool {
+        debug_assert_eq!(checks.len(), self.slots.len());
+        self.checks = checks;
+        self
     }
 
     /// The prompt of `body` as this pool routes on it, or `None` when its
@@ -153,23 +190,25 @@ impl Pool {
             return false;
         }
         let h = st.health[b];
-        if h.fails == 0 {
-            return true;
-        }
         if let Some(until) = h.out_until {
             if *now.get_or_insert_with(Instant::now) < until {
                 return false;
             }
         }
+        if h.fails == 0 && !h.loading {
+            return true;
+        }
         st.in_flight[b] == 0
     }
 
-    /// Whether every backend is set aside now.
+    /// Whether every backend is set aside now, for failing: then a request
+    /// gets `GIONG-E4402` at once. One that is loading its model is coming,
+    /// and requests wait for it.
     fn all_out(&self, st: &State) -> bool {
         let now = Instant::now();
         st.health
             .iter()
-            .all(|h| h.out_until.is_some_and(|until| now < until))
+            .all(|h| !h.loading && h.out_until.is_some_and(|until| now < until))
     }
 
     /// The least loaded open backend not in `tried`.
@@ -397,22 +436,87 @@ impl Pool {
         )
     }
 
-    fn give_back(&self, backend: usize, outcome: Option<bool>) {
+    fn give_back(self: &Arc<Self>, backend: usize, outcome: Option<Outcome>) {
         let mut st = self.lock();
         st.in_flight[backend] -= 1;
         let h = &mut st.health[backend];
         match outcome {
-            Some(true) => *h = Health::default(),
-            Some(false) => {
+            Some(Outcome::Succeeded) => {
+                // A watch still running ends at its next check.
+                *h = Health {
+                    watched: h.watched,
+                    ..Health::default()
+                }
+            }
+            Some(Outcome::Failed) => {
+                h.loading = false;
                 h.fails = h.fails.saturating_add(1);
                 let backoff = FIRST_BACKOFF
                     .saturating_mul(1 << (h.fails - 1).min(5))
                     .min(MAX_BACKOFF);
                 h.out_until = Some(Instant::now() + backoff);
             }
+            Some(Outcome::Loading(wait)) => {
+                h.loading = true;
+                h.out_until = Some(Instant::now() + wait);
+            }
             None => {}
         }
+        let watch = matches!(outcome, Some(Outcome::Failed | Outcome::Loading(_)))
+            && !h.watched
+            && !self.checks.is_empty();
+        if watch {
+            h.watched = true;
+        }
         self.serve_waiters(&mut st);
+        drop(st);
+        if watch {
+            giong::spawn(watch_engine(Arc::downgrade(self), backend));
+        }
+    }
+
+    /// What the health check of `b` found: a ready engine comes back (one
+    /// that had failed is tried by one request at a time first, as when its
+    /// time is out), and the queue goes to it; a loading one stays out a
+    /// second more; a down one counts as a failure only if it was loading.
+    /// Whether to keep watching it.
+    fn checked(&self, b: usize, probe: Probe) -> bool {
+        let mut st = self.lock();
+        let now = Instant::now();
+        let h = &mut st.health[b];
+        let keep = match probe {
+            Probe::Ready => {
+                h.loading = false;
+                h.out_until = None;
+                false
+            }
+            Probe::Loading => {
+                h.loading = true;
+                h.out_until = Some(h.out_until.map_or(now, |u| u.max(now)) + health::EVERY);
+                true
+            }
+            Probe::Down => {
+                if h.loading {
+                    h.loading = false;
+                    h.fails = h.fails.saturating_add(1);
+                    h.out_until = Some(now + FIRST_BACKOFF);
+                }
+                // Back to the passive rule: when its time is out, one
+                // request tries it; the watch ends once it has no failure.
+                h.fails > 0
+            }
+        };
+        if !keep {
+            h.watched = false;
+        }
+        // Its time may be out, or it is back: the queue may have it.
+        self.serve_waiters(&mut st);
+        keep
+    }
+
+    /// Whether `b` is loading its model, for its status.
+    pub(crate) fn loading(&self, b: usize) -> bool {
+        self.lock().health[b].loading
     }
 
     /// Requests waiting for a slot.
@@ -467,6 +571,24 @@ impl Drop for Waiting<'_> {
         // Not in the queue: a slot was sent (or is being sent) to it.
         if let Ok(backend) = rx.try_recv() {
             self.pool.give_back(backend, None);
+        }
+    }
+}
+
+/// Asks the health URL of backend `b` once a second, while it is set aside
+/// or loading, until it is ready or the pool is gone.
+async fn watch_engine(pool: std::sync::Weak<Pool>, b: usize) {
+    loop {
+        giong::time::sleep(health::EVERY).await;
+        let Some(check) = pool.upgrade().map(|p| p.checks[b].clone()) else {
+            return;
+        };
+        let probe = check.probe().await;
+        let Some(pool) = pool.upgrade() else {
+            return;
+        };
+        if !pool.checked(b, probe) {
+            return;
         }
     }
 }
@@ -711,6 +833,88 @@ mod tests {
             drop((b, w));
             drop(late.await.unwrap().unwrap());
             assert_eq!(p.in_flight(), vec![0, 0]);
+        });
+    }
+
+    #[test]
+    fn a_loading_engine_is_waited_for_not_failed() {
+        giong::block_on(async {
+            let p = pool(&[1]);
+            let mut a = p.take(None, 4, LONG).await.unwrap();
+            a.loading(Duration::from_secs(5));
+            drop(a);
+            // Set aside, but not failing: a request waits for it rather
+            // than get E4402.
+            assert_eq!(p.backends()[0], (0, true, 0));
+            assert!(p.loading(0));
+            let p2 = p.clone();
+            let waiter = giong::spawn(async move { p2.take(None, 4, LONG).await });
+            giong::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(p.waiting(), 1);
+            // Still loading: it stays out, and the request waits on.
+            assert!(p.checked(0, Probe::Loading));
+            assert_eq!(p.waiting(), 1);
+            // Ready: back at once, and the waiting request gets it, long
+            // before the five seconds.
+            assert!(!p.checked(0, Probe::Ready));
+            let s = waiter.await.unwrap().unwrap();
+            assert_eq!(s.backend(), 0);
+            assert!(!p.loading(0));
+            drop(s);
+            assert_eq!(p.backends()[0], (0, false, 0));
+        });
+    }
+
+    #[test]
+    fn a_check_brings_a_failed_engine_back_early_one_request_first() {
+        giong::block_on(async {
+            let p = pool(&[2]);
+            for _ in 0..4 {
+                let mut a = p.take(None, 4, LONG).await.unwrap();
+                a.failed();
+                drop(a);
+                giong::time::sleep(Duration::ZERO).await;
+                // Out for 1, 2, 4, 8 s: bring it back by hand each time
+                // but the last, as a check that found it ready would.
+                if p.backends()[0].2 < 4 {
+                    assert!(!p.checked(0, Probe::Ready));
+                }
+            }
+            assert_eq!(p.backends()[0], (0, true, 4));
+            assert_eq!(
+                p.take(None, 4, LONG).await.err().unwrap().kind(),
+                ErrorKind::NoHealthyEngine
+            );
+            // Down: no change, keep watching.
+            assert!(p.checked(0, Probe::Down));
+            assert_eq!(p.backends()[0], (0, true, 4));
+            // Ready: in again at once, for one request at a time until one
+            // succeeds.
+            assert!(!p.checked(0, Probe::Ready));
+            let mut s = p.take(None, 4, LONG).await.unwrap();
+            assert!(p.try_take(None, &[]).is_none());
+            s.succeeded();
+            drop(s);
+            assert_eq!(p.backends()[0], (0, false, 0));
+            let two: Vec<_> = (0..2).map(|_| p.try_take(None, &[]).unwrap()).collect();
+            drop(two);
+        });
+    }
+
+    #[test]
+    fn an_engine_that_goes_down_while_loading_counts_as_failing() {
+        giong::block_on(async {
+            let p = pool(&[1]);
+            let mut a = p.take(None, 4, LONG).await.unwrap();
+            a.loading(Duration::from_secs(5));
+            drop(a);
+            assert!(p.checked(0, Probe::Down));
+            assert!(!p.loading(0));
+            assert_eq!(p.backends()[0], (0, true, 1));
+            assert_eq!(
+                p.take(None, 4, LONG).await.err().unwrap().kind(),
+                ErrorKind::NoHealthyEngine
+            );
         });
     }
 }
