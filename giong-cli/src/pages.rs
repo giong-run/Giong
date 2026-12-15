@@ -4269,12 +4269,14 @@ Raised by giong-gateway, when a request arrives. In code: `giong_gateway::ErrorK
 
 Every engine of the model failed its last request and is set aside for now, so the request is refused at once instead of being sent to an engine that is likely to fail it too. The client gets `503` with `Retry-After: 1`. The message names each engine, its failures since it last answered, and when the gateway tries it again.
 
-An engine fails a request when the gateway cannot connect to it, when it answers `502`, `503` or `504` (llama.cpp answers `503` while it loads a model), or when it breaks a streamed answer off. A request it fails before any byte reached the client is sent to another engine of the model, if one has a slot free. A failing engine is set aside for 1 second, then 2, 4 and so on up to 30; after that time one request at a time tries it, and the first answer it gives brings it back.
+An engine fails a request when the gateway cannot connect to it, when it answers `502`, `503` or `504`, or when it breaks a streamed answer off. A request it fails before any byte reached the client is sent to another engine of the model, if one has a slot free. A failing engine is set aside for 1 second, then 2, 4 and so on up to 30; after that time one request at a time tries it, and the first answer it gives brings it back. Meanwhile the gateway asks the engine's health URL once a second, and lets it back sooner when it answers.
+
+An engine that is loading its model (a `503` that says "loading", as llama.cpp's `Loading model` does, or one with `Retry-After`) is not failing: requests wait in the queue for it, and end with `GIONG-E4404` if it is not ready within `max_wait`, not with this error.
 
 ## How to fix it
 
 - Check that the engines run and listen on the URLs the message names; their logs say why they stopped.
-- An engine that is still loading its model comes back by itself once it answers.
+- An engine that crashed while loading its model counts as failing from then on: its log says why.
 - Give the model another engine (`Model::backend`), so that one failing engine leaves the others to answer.
 
 [All error codes](README.md)
@@ -4304,9 +4306,12 @@ Raised by giong-gateway, while a request waits for a slot. In code: `giong_gatew
 
 The request waited in the model's queue for `max_wait` (30 seconds by default) and no slot came free. The client gets `503` (Anthropic: `529 overloaded_error`) with `Retry-After: 1`.
 
+The engines may all be busy, or still loading their model: a request that an engine answered with a `503` that says it is loading waits in the queue again, within the same `max_wait`, for that engine or another.
+
 ## How to fix it
 
 - Retry later.
+- An engine loading a large model can take longer than `max_wait`: raise `max_wait`, or wait for the engine (its health URL, or `loading` in giong-mcp's `sources`) before sending requests.
 - For shorter waits, add slots or engines; to wait longer, raise `max_wait` (`Builder::queue`, `queue.max_wait_ms`).
 
 [All error codes](README.md)

@@ -51,7 +51,10 @@
 //!   `503` or `504`, or breaks a stream off) for a while, and sends a
 //!   request it failed before anything reached the client to another
 //!   engine; when every engine is set aside, requests are refused at once
-//!   with `GIONG-E4402`.
+//!   with `GIONG-E4402`. Asks the health URL of an engine set aside once a
+//!   second, and lets it back as soon as it answers.
+//! * Waits for an engine that is loading its model (a `503` that says so)
+//!   instead of counting it as failing: requests wait in the queue for it.
 //! * Stops the engine's work when the client goes away: the connection to
 //!   the engine is closed, and the engine frees its slot.
 //! * Checks API keys of its own when given their SHA-256
@@ -90,6 +93,7 @@ mod error;
 mod front;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
+mod health;
 mod limit;
 mod metrics;
 mod pool;
@@ -221,12 +225,20 @@ impl Gateway {
             .models
             .into_iter()
             .map(|m| ModelState {
-                pool: Arc::new(Pool::new(
-                    m.name.clone(),
-                    m.backends.iter().map(|b| b.url.clone()).collect(),
-                    m.backends.iter().map(|b| b.slots).collect(),
-                    m.policy,
-                )),
+                pool: Arc::new(
+                    Pool::new(
+                        m.name.clone(),
+                        m.backends.iter().map(|b| b.url.clone()).collect(),
+                        m.backends.iter().map(|b| b.slots).collect(),
+                        m.policy,
+                    )
+                    .with_checks(
+                        m.backends
+                            .iter()
+                            .map(|b| health::Check::new(&b.url, b.engine, b.api_key.as_deref()))
+                            .collect(),
+                    ),
+                ),
                 limiter: limit::Limiter::new(m.requests_per_min, m.tokens_per_min, keys.len())
                     .map(Arc::new),
                 metrics: Arc::new(
@@ -332,7 +344,7 @@ impl Gateway {
 
 /// The gateway's models and engines as giong-mcp sources: kind
 /// `"gateway model"` (`waiting`, `broken_streams`) and `"gateway engine"`,
-/// named `model url` (`in_flight`, `slots`, `healthy`, `failures`).
+/// named `model url` (`in_flight`, `slots`, `healthy`, `failures`, `loading`).
 enum Observed {
     Model(Arc<Inner>, usize),
     Engine(Arc<Inner>, usize, usize),
@@ -391,6 +403,7 @@ impl giong::observe::Source for Observed {
                     ("slots", u64::from(m.backends[*b].slots)),
                     ("healthy", u64::from(!out)),
                     ("failures", u64::from(failures)),
+                    ("loading", u64::from(m.pool.loading(*b))),
                 ]
             }
         }
@@ -534,7 +547,8 @@ impl BackendStatus {
 
     /// Whether it may be sent requests: `false` while it is set aside
     /// after a failed request (it could not be reached, answered `502`,
-    /// `503` or `504`, or broke a stream off).
+    /// `503` or `504`, or broke a stream off), and while it is loading its
+    /// model.
     pub fn healthy(&self) -> bool {
         self.healthy
     }

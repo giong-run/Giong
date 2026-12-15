@@ -76,13 +76,23 @@ refused, so a misspelt one is not silently ignored.
   (consistent hashing with bounded loads). `Policy::LeastLoaded` and
   `Policy::RoundRobin` ignore the prompt (`Model::policy`, `"policy"` in the file).
 - **Engines that fail are set aside.** An engine that cannot be reached, answers `502`,
-  `503` or `504` (llama.cpp's `503` while it loads a model), or breaks a stream off is
-  passed over for 1 second, then 2, 4, up to 30; after that one request at a time tries
-  it, and the first answer brings it back. A request an engine failed before anything
-  reached the client is sent to another engine with a slot free. When every engine of a
-  model is set aside, requests are refused at once with `GIONG-E4402`, which names each
-  engine and when it is tried again. `GET /v1/gateway/status` shows each engine's
-  `healthy` and `failures`.
+  `503` or `504`, or breaks a stream off is passed over for 1 second, then 2, 4, up to
+  30; after that one request at a time tries it, and the first answer brings it back. A
+  request an engine failed before anything reached the client is sent to another engine
+  with a slot free. When every engine of a model is set aside, requests are refused at
+  once with `GIONG-E4402`, which names each engine and when it is tried again.
+  `GET /v1/gateway/status` shows each engine's `healthy` and `failures`.
+- **Engines that load a model are waited for.** A `503` that says so (llama.cpp's
+  `Loading model`, or any `503` with `Retry-After`) does not count as a failure: the
+  engine is passed over for its `Retry-After` (1 second without one, 10 at most) and the
+  request waits in the queue, within its `max_wait`, for this engine or another, rather
+  than get `GIONG-E4402`.
+- **Health checks.** While an engine is set aside or loading, the gateway asks its health
+  URL once a second (`/health` for llama.cpp, vLLM and SGLang, `/api/version` for Ollama,
+  `/v1/models` for the others, with the engine's key): an engine that answers comes back
+  at once, and the requests waiting in the queue go to it, instead of after its time is
+  out. One that had failed is still tried by one request at a time first. giong-mcp's
+  `sources` shows each engine's `loading`.
 - **Translation for engines that speak only OpenAI's API.** MLX (`mlx_lm.server`) and
   plain OpenAI-compatible servers (`Engine::Mlx`, `Engine::OpenAiCompatible`) have no
   Messages API. An Anthropic request for them is translated to Chat Completions, and the
@@ -116,7 +126,9 @@ refused, so a misspelt one is not silently ignored.
   usage only when the request asks with `"stream_options": {"include_usage": true}`;
   without one the estimate stands.
 - **Metrics** at `GET /metrics` (with the runtime's worker and process families once
-  `serve` runs), and the models and engines in giong-mcp's `sources` tool.
+  `serve` runs), and the models and engines in giong-mcp's `sources` tool. When API keys
+  are set, `/metrics` needs one like every route but `/health`: give the scraper a key
+  (Prometheus' `authorization` with `credentials`).
 
 ## Metrics
 
@@ -241,7 +253,7 @@ engine, whose queue grows until the agents themselves slow down.
 
 ## Not yet
 
-Health checks that ask an engine before a request does, draining an engine by hand,
+Health checks of engines that are not set aside or loading, draining an engine by hand,
 starting engines, and the `giong gateway` and `giong serve` commands. An OpenAI request is never translated: every engine the gateway knows speaks
 OpenAI's API.
 
