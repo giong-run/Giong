@@ -13,8 +13,9 @@ use crate::error::{Error, ErrorKind};
 /// llama.cpp's `llama-server`, Ollama, vLLM and SGLang speak both the
 /// OpenAI API and the Anthropic Messages API, so the gateway passes either
 /// through. MLX (`mlx_lm.server`) and other OpenAI-compatible servers speak
-/// only the OpenAI API: an Anthropic request for them is refused with
-/// `GIONG-E4409` until the gateway translates between the two.
+/// only the OpenAI API: the gateway translates an Anthropic request for
+/// them into a Chat Completions request, and the answer back, refusing
+/// with `GIONG-E4409` what the OpenAI API has no form for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Engine {

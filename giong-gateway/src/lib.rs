@@ -46,6 +46,12 @@
 //!   long wait is refused with a coded error ([`Builder::queue`]).
 //! * Stops the engine's work when the client goes away: the connection to
 //!   the engine is closed, and the engine frees its slot.
+//! * Translates an Anthropic request for an engine that speaks only
+//!   OpenAI's API ([`Engine::Mlx`], [`Engine::OpenAiCompatible`]) into a
+//!   Chat Completions request, and the answer, streamed or whole, back
+//!   into Anthropic's form. What OpenAI's API has no form for (server
+//!   tools, citations) is refused by name with `GIONG-E4409`, never
+//!   dropped. OpenAI requests are never translated.
 //! * Writes its errors as the client's API writes its own (OpenAI's
 //!   `error` object or Anthropic's), with the `GIONG-E44xx` code in them
 //!   and in a `giong-error` header ([`ErrorKind`]).
@@ -54,9 +60,9 @@
 //!
 //! ## What it does not do (yet)
 //!
-//! Translate between the two APIs (an Anthropic request for an engine that
-//! only speaks OpenAI's is refused with `GIONG-E4409`), API keys of its own
-//! (so it listens on loopback only), rate limits, health checks, routing
+//! Translate OpenAI requests for an engine that speaks only Anthropic's API
+//! (no local engine does), API keys of its own (so it listens on loopback
+//! only), rate limits, health checks, routing
 //! that keeps a conversation on the engine that holds its cache, metrics,
 //! and starting engines itself.
 
