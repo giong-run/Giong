@@ -11,11 +11,21 @@
 #   scripts/ci-net.sh apt-conf
 #       make every apt-get of this machine retry and give up on a stalled
 #       mirror after 30 seconds instead of waiting for ever
+#   scripts/ci-net.sh docker-mirror [IMAGE...]
+#       have this machine's Docker pull Docker Hub images through Google's
+#       mirror (mirror.gcr.io), Docker Hub itself when the mirror lacks one,
+#       then pull each IMAGE with retries
 #
 # Tonight's failures this answers (release 1.4.1, 2026-11-23): `curl --retry 3`
 # does not retry "Connection reset by peer" (exit 56), which needs
 # --retry-all-errors, and `apt-get update` hung for 30 minutes on
 # archive.ubuntu.com, which a retry without a time limit never ends.
+#
+# 2026-12-16 the hosted runners' pulls from Docker Hub were refused for an
+# hour ("unauthorized: incorrect username or password", then "toomanyrequests:
+# too many failed login attempts"): every `giong db` test and every job that
+# runs a container failed in the merge queue (#995). Docker tries a registry
+# mirror first and Docker Hub after it, so the mirror only adds a way in.
 #
 # Only steps that fetch something go through here. A test is never retried:
 # a test that fails once is a bug (CONTRIBUTING.md), and the CI gate
@@ -103,14 +113,42 @@ apt_conf() {
         sudo tee "${CI_APT_ETC:-/etc/apt}/apt.conf.d/80-giong-ci" > /dev/null
 }
 
+docker_mirror() {
+    local conf="${CI_DOCKER_ETC:-/etc/docker}/daemon.json"
+    # Keep what the runner image put there (its cgroup settings, runtimes).
+    sudo python3 -I -c '
+import json, os, sys
+path, mirror = sys.argv[1], sys.argv[2]
+conf = {}
+if os.path.exists(path):
+    with open(path) as f:
+        text = f.read().strip()
+    conf = json.loads(text) if text else {}
+mirrors = conf.setdefault("registry-mirrors", [])
+if mirror not in mirrors:
+    mirrors.insert(0, mirror)
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "w") as f:
+    json.dump(conf, f, indent=2)
+' "$conf" https://mirror.gcr.io
+    sudo systemctl restart docker
+    retry -n 6 -t 30 -- docker info --format '{{json .RegistryConfig.Mirrors}}'
+    local image
+    for image in "$@"; do
+        docker image inspect "$image" > /dev/null 2>&1 ||
+            retry -n 4 -t 300 -- docker pull -q "$image"
+    done
+}
+
 cmd="${1:-}"
 shift || true
 case "$cmd" in
     retry) retry "$@" ;;
     fetch) fetch "$@" ;;
     apt-conf) apt_conf ;;
+    docker-mirror) docker_mirror "$@" ;;
     *)
-        echo "usage: $0 retry|fetch|apt-conf ..." >&2
+        echo "usage: $0 retry|fetch|apt-conf|docker-mirror ..." >&2
         exit 2
         ;;
 esac

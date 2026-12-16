@@ -119,6 +119,8 @@ jobs:
       - run: python3 scripts/test_ci_gate.py
       # Which repositories scripts/ci-apt.sh refreshes when its cache misses.
       - run: python3 scripts/test_ci_apt.py
+      # How `scripts/ci-net.sh docker-mirror` sets Docker's mirror and pulls.
+      - run: python3 scripts/test_ci_docker.py
       # What a pull request and a merge group run (scripts/ci-scope.py, Workflow v2).
       - run: python3 scripts/test_ci_scope.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
@@ -289,6 +291,11 @@ jobs:
       # tests run runtimes side by side: lift the limit, so that each of them
       # gets io_uring (docs/DEPLOYMENT.md, "Locked-memory limit"). tests/
       # blocked.rs checks what happens under a low one.
+      # The images the `giong db` tests start (giong-cli/src/cmd/db.rs),
+      # pulled with retries through Docker Hub's mirror at mirror.gcr.io,
+      # Docker Hub itself after it (scripts/ci-net.sh docker-mirror).
+      - name: "net: pull the giong db images"
+        run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
       - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && scripts/ci-watch.py --job-minutes 50 -- scripts/check.sh test
 
   # HTTP/2 conformance: h2spec against giong-http's h2 example, over TLS
@@ -552,6 +559,11 @@ jobs:
           packages: redis-server gdb
           stop-services: redis-server
           modules: tls
+      # The images the `giong db` tests start (giong-cli/src/cmd/db.rs),
+      # pulled with retries through Docker Hub's mirror at mirror.gcr.io,
+      # Docker Hub itself after it (scripts/ci-net.sh docker-mirror).
+      - name: "net: pull the giong db images"
+        run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
       # The locked-memory limit is lifted as in the test job.
       - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh fallback ${{ matrix.tier }}
 
@@ -632,7 +644,7 @@ jobs:
         with:
           modules: tls
       - name: "net: pull ubuntu:24.04"
-        run: scripts/ci-net.sh retry -n 3 -t 120 -- docker pull -q ubuntu:24.04
+        run: scripts/ci-net.sh docker-mirror ubuntu:24.04
       - name: Run them in a container with the default seccomp profile
         run: |
           docker info --format '{{.SecurityOptions}}' | grep -q seccomp
@@ -686,6 +698,8 @@ jobs:
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
         run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
+      - name: "net: pull ubuntu:24.04"
+        run: scripts/ci-net.sh docker-mirror ubuntu:24.04
       - run: scripts/ci-watch.py --job-minutes 20 -- scripts/gvisor.sh
 
   # giong-http with its defaults, in a container limited to 128 MiB, under
@@ -736,6 +750,8 @@ jobs:
       # Built with the test binaries already (`cargo test` builds examples),
       # with the same features, so this finds it up to date.
       - run: cargo build --release --workspace --all-features --example defaults
+      - name: "net: pull ubuntu:24.04"
+        run: scripts/ci-net.sh docker-mirror ubuntu:24.04
       - run: scripts/ci-watch.py --job-minutes 20 -- scripts/slow-uploads.sh target/release/examples/defaults
       - run: scripts/ci-watch.py --job-minutes 20 -- scripts/idle-connections.sh target/release/examples/defaults
 
@@ -779,6 +795,11 @@ jobs:
           packages: redis-server gdb
           stop-services: redis-server
           modules: tls
+      # The images the `giong db` tests start (giong-cli/src/cmd/db.rs),
+      # pulled with retries through Docker Hub's mirror at mirror.gcr.io,
+      # Docker Hub itself after it (scripts/ci-net.sh docker-mirror).
+      - name: "net: pull the giong db images"
+        run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
       # The locked-memory limit is lifted as in the test job.
       - name: ThreadSanitizer on ${{ matrix.driver }}
         run: |
@@ -1230,7 +1251,7 @@ jobs:
           ' > target/musl-test-binaries.txt
           wc -l target/musl-test-binaries.txt
       - name: "net: pull alpine:3.22"
-        run: scripts/ci-net.sh retry -n 3 -t 120 -- docker pull -q alpine:3.22
+        run: scripts/ci-net.sh docker-mirror alpine:3.22
       - name: Run them in Alpine
         run: |
           scripts/ci-watch.py --job-minutes 30 -- \
@@ -1295,6 +1316,12 @@ jobs:
       # randomisation (28 bits is this image's default; set it in case that changes).
       - if: startsWith(matrix.check, 'tsan')
         run: sudo sysctl vm.mmap_rnd_bits=28
+      # The images the `giong db` tests start (giong-cli/src/cmd/db.rs),
+      # pulled with retries through Docker Hub's mirror at mirror.gcr.io,
+      # Docker Hub itself after it (scripts/ci-net.sh docker-mirror).
+      - name: "net: pull the giong db images"
+        if: matrix.check != 'constant-time'
+        run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
       # The locked-memory limit is lifted as in the test job.
       - name: Tests (${{ matrix.check }})
         env:
