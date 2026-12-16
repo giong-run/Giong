@@ -28,6 +28,7 @@ pub const CRATES: &[&str] = &[
     "giong-cli",
     "giong-compat",
     "giong-flate",
+    "giong-gateway",
     "giong-grpc",
     "giong-grpc-build",
     "giong-http",
