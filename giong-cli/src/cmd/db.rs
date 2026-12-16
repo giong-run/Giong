@@ -1356,6 +1356,114 @@ pub fn apply_script(engine: Engine, m: &Migration) -> String {
     }
 }
 
+/// How long `giong db migrate` waits for the migration lock, as long as a
+/// service from `giong new` waits for it (`LOCK_WAIT` in its
+/// `src/migrations.rs`).
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// The PostgreSQL advisory lock the services from `giong new` hold while
+/// they migrate: the first 8 bytes of the SHA-256 of the table's name
+/// (`lock_key` in the template's `src/migrations.rs`).
+pub fn lock_key() -> i64 {
+    let digest = sha256::hex(b"giong_migrations");
+    u64::from_str_radix(&digest[..16], 16).unwrap_or(0) as i64
+}
+
+/// MySQL's name of the same lock, `<table>.<database>` (`LOCK_NAME` in the
+/// template).
+const MYSQL_LOCK_NAME: &str = "LEFT(CONCAT('giong_migrations', '.', IFNULL(DATABASE(), '')), 64)";
+
+/// The lines [`locked_apply_script`] puts before [`apply_script`]'s: taking
+/// the lock, then checking that no one recorded the file meanwhile.
+pub fn lock_lines(engine: Engine) -> u32 {
+    match engine {
+        Engine::Postgres => 4,
+        Engine::Mysql => 3,
+        Engine::Redis | Engine::Sqlite => 0,
+    }
+}
+
+/// [`apply_script`] run under the lock the services from `giong new` take
+/// when they start, so a file is never applied by both: the lock is
+/// waited for at most [`LOCK_WAIT`], then the script stops if the file
+/// was recorded while it waited. The lock is the session's, so it goes
+/// when the client exits, whatever happened. SQLite has none to take: its
+/// files run in transactions that take the database's write lock.
+pub fn locked_apply_script(engine: Engine, m: &Migration) -> String {
+    let apply = apply_script(engine, m);
+    let v = m.version;
+    match engine {
+        // One statement per line: an error's line says which step failed
+        // (locked_failure).
+        Engine::Postgres => format!(
+            "SET lock_timeout = '{}s';\n\
+             SELECT pg_advisory_lock({});\n\
+             RESET lock_timeout;\n\
+             DO $giong$ BEGIN IF EXISTS (SELECT 1 FROM giong_migrations WHERE version = {v}) \
+             THEN RAISE EXCEPTION 'giong: migration {v} is recorded already'; END IF; END \
+             $giong$;\n{apply}",
+            LOCK_WAIT.as_secs(),
+            lock_key(),
+        ),
+        // GET_LOCK answers 1 once it holds the lock, 0 after the wait and
+        // NULL on an error. MySQL has no conditional error outside stored
+        // programs, so a check that fails selects two rows INTO a
+        // variable, which is an error (1172); none is only a warning.
+        Engine::Mysql => format!(
+            "SET @giong_lock = GET_LOCK({MYSQL_LOCK_NAME}, {});\n\
+             SELECT 1 FROM (SELECT 1 UNION ALL SELECT 2) giong_two WHERE NOT (@giong_lock <=> 1) \
+             INTO @giong_stop;\n\
+             SELECT 1 FROM (SELECT 1 UNION ALL SELECT 2) giong_two WHERE EXISTS (SELECT 1 FROM \
+             giong_migrations WHERE version = {v}) INTO @giong_stop;\n{apply}",
+            LOCK_WAIT.as_secs(),
+        ),
+        Engine::Redis | Engine::Sqlite => apply,
+    }
+}
+
+/// Where a [`locked_apply_script`] that failed stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Locked {
+    /// The lock was not taken in time, or taking it failed.
+    NotTaken,
+    /// Someone recorded the file while the script waited for the lock.
+    Recorded,
+    /// The lock was taken and the file itself failed.
+    Taken,
+}
+
+/// Reads which step of a [`locked_apply_script`] failed from the line its
+/// error names.
+pub fn locked_failure(engine: Engine, stderr: &str) -> Locked {
+    let lines = lock_lines(engine);
+    // The check's own error: the exception it raises, or 1172.
+    let recorded = match engine {
+        Engine::Postgres => stderr.contains("is recorded already"),
+        _ => stderr.contains("ERROR 1172 "),
+    };
+    match error_line(stderr) {
+        Some(l) if lines > 0 && l < lines => Locked::NotTaken,
+        Some(l) if lines > 0 && l == lines && recorded => Locked::Recorded,
+        _ => Locked::Taken,
+    }
+}
+
+/// How to find the session that holds the migration lock.
+fn lock_holder_hint(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Mysql => {
+            "a starting copy of the service is still applying migrations/, or a session holds \
+             the lock (SELECT IS_USED_LOCK('giong_migrations.<database>') names it): wait for \
+             it, or end that session, and run giong db migrate again"
+        }
+        _ => {
+            "a starting copy of the service is still applying migrations/, or a session holds \
+             the lock (SELECT pid FROM pg_locks WHERE locktype = 'advisory'): wait for it, or \
+             end that session, and run giong db migrate again"
+        }
+    }
+}
+
 fn migrate(r: &Runner, root: &Path, rep: &mut Report) -> Result<(), Failure> {
     let files = read_migrations(&root.join("migrations"))?;
     let done = applied(r)?;
@@ -1392,12 +1500,46 @@ fn migrate(r: &Runner, root: &Path, rep: &mut Report) -> Result<(), Failure> {
         return Ok(());
     }
     let mut applied_now = Vec::new();
+    let mut applied_meanwhile = 0;
     for m in &p.pending {
         let started = Instant::now();
-        let out = r.run(&apply_script(r.engine(), m), None, false)?;
+        let out = r.run(&locked_apply_script(r.engine(), m), None, false)?;
         if !out.ok {
+            match locked_failure(r.engine(), &out.stderr) {
+                Locked::Recorded => {
+                    // A service that started meanwhile applied it, under
+                    // the lock: it is not run twice.
+                    rep.line(format!(
+                        "migrations/{} was applied meanwhile by another copy (a service that started)",
+                        m.file
+                    ));
+                    applied_meanwhile += 1;
+                    continue;
+                }
+                Locked::NotTaken => {
+                    rep.push(
+                        Finding::new(
+                            Code::DB_NOT_READY,
+                            Severity::Error,
+                            format!(
+                                "migrations/{} was not applied: another session held the migration lock for {}s",
+                                m.file,
+                                LOCK_WAIT.as_secs()
+                            ),
+                        )
+                        .detail(first_lines(&out.stderr, 3))
+                        .fix(lock_holder_hint(r.engine())),
+                    );
+                    break;
+                }
+                Locked::Taken => {}
+            }
             let wrapped = matches!(r.engine(), Engine::Postgres | Engine::Sqlite) && m.transaction;
-            let line = migration_error_line(&out.stderr, &m.sql, wrapped);
+            let line = migration_error_line(
+                &out.stderr,
+                &m.sql,
+                lock_lines(r.engine()) + u32::from(wrapped),
+            );
             rep.push(
                 Finding::new(
                     Code::MIGRATION_FAILED,
@@ -1431,22 +1573,22 @@ fn migrate(r: &Runner, root: &Path, rep: &mut Report) -> Result<(), Failure> {
         rep.line(format!("Up to date: {} migrations applied.", p.applied));
     }
     rep.data("applied", json!(applied_now));
-    rep.data("already_applied", json!(p.applied));
+    rep.data("already_applied", json!(p.applied + applied_meanwhile));
     Ok(())
 }
 
 /// The line of the migration file an error is reported at. The script that
-/// applies it has a `BEGIN;` line before the file when it is `wrapped` in a
-/// transaction, and a `;` line after it. psql names the line where the
+/// applies it has `before` lines before the file (the lock's, and `BEGIN;`
+/// when the file runs in a transaction), and a `;` line after it. psql names the line where the
 /// failing statement ends: for a last statement without its `;` that is the
 /// added line, and for one with an unclosed parenthesis (psql reads on to the
 /// end of the script) a line past the file. Either is kept inside the file.
-pub fn migration_error_line(stderr: &str, sql: &str, wrapped: bool) -> u32 {
+pub fn migration_error_line(stderr: &str, sql: &str, before: u32) -> u32 {
     let last = u32::try_from(sql.trim_end().lines().count())
         .unwrap_or(u32::MAX)
         .max(1);
     error_line(stderr)
-        .map(|l| l.saturating_sub(u32::from(wrapped)).clamp(1, last))
+        .map(|l| l.saturating_sub(before).clamp(1, last))
         .unwrap_or(1)
 }
 
@@ -3011,25 +3153,71 @@ mod tests {
         // + INSERT + COMMIT;) for a file of 7 lines.
         let sql = "-- bad\n-- notes\n-- notes\n-- notes\n\nCREATE TABLE t1 (id int);\nCREATE TABLE oops (;\n";
         let unclosed = "psql:<stdin>:11: ERROR:  syntax error at or near \";\"";
-        assert_eq!(migration_error_line(unclosed, sql, true), 7);
+        assert_eq!(migration_error_line(unclosed, sql, 1), 7);
         let sql = "CREATE TABLE t1 (id int);\nSELECT\n  1\nFROM nope\n";
         let no_semicolon = "psql:<stdin>:6: ERROR:  relation \"nope\" does not exist";
-        assert_eq!(migration_error_line(no_semicolon, sql, true), 4);
+        assert_eq!(migration_error_line(no_semicolon, sql, 1), 4);
         let sql = "SELECT 1;\nSELEC 2;\nSELECT 3;\n";
         assert_eq!(
-            migration_error_line("psql:<stdin>:3: ERROR:  syntax error", sql, true),
+            migration_error_line("psql:<stdin>:3: ERROR:  syntax error", sql, 1),
             2
         );
         // mysql names the line the statement starts at; nothing is wrapped.
         assert_eq!(
-            migration_error_line("ERROR 1146 (42S02) at line 2: Table", sql, false),
+            migration_error_line("ERROR 1146 (42S02) at line 2: Table", sql, 0),
             2
         );
-        assert_eq!(migration_error_line("FATAL: no", sql, true), 1);
+        assert_eq!(migration_error_line("FATAL: no", sql, 1), 1);
+        assert_eq!(migration_error_line("psql:<stdin>:1: ERROR: x", "", 1), 1);
+    }
+
+    #[test]
+    fn the_migration_lock_is_the_services_lock() {
+        // The template's lock_key("giong_migrations"), computed apart.
+        assert_eq!(lock_key(), -6318223761231263941);
+        let m = Migration {
+            version: 7,
+            name: "add_users".into(),
+            file: "0007_add_users.sql".into(),
+            sql: "CREATE TABLE users (id int);\n".into(),
+            checksum: "0".repeat(64),
+            transaction: true,
+        };
+        for engine in [Engine::Postgres, Engine::Mysql] {
+            let script = locked_apply_script(engine, &m);
+            let lines: Vec<&str> = script.lines().collect();
+            let before = lock_lines(engine) as usize;
+            // The file starts right after the lock's lines (and BEGIN).
+            let first = before + usize::from(engine == Engine::Postgres);
+            assert_eq!(lines[first], "CREATE TABLE users (id int);", "{engine:?}");
+            assert!(lines[before - 1].contains("version = 7"), "{engine:?}");
+        }
         assert_eq!(
-            migration_error_line("psql:<stdin>:1: ERROR: x", "", true),
-            1
+            locked_apply_script(Engine::Sqlite, &m),
+            apply_script(Engine::Sqlite, &m)
         );
+    }
+
+    #[test]
+    fn a_locked_script_says_which_step_failed() {
+        let pg = Engine::Postgres;
+        let timeout = "psql:<stdin>:2: ERROR:  canceling statement due to lock timeout";
+        assert_eq!(locked_failure(pg, timeout), Locked::NotTaken);
+        let recorded = "psql:<stdin>:4: ERROR:  giong: migration 7 is recorded already\n\
+                        CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE";
+        assert_eq!(locked_failure(pg, recorded), Locked::Recorded);
+        let file = "psql:<stdin>:6: ERROR:  relation \"nope\" does not exist";
+        assert_eq!(locked_failure(pg, file), Locked::Taken);
+        assert_eq!(locked_failure(pg, "FATAL: no"), Locked::Taken);
+        let my = Engine::Mysql;
+        let busy = "ERROR 1172 (42000) at line 2: Result consisted of more than one row";
+        assert_eq!(locked_failure(my, busy), Locked::NotTaken);
+        let recorded = "ERROR 1172 (42000) at line 3: Result consisted of more than one row";
+        assert_eq!(locked_failure(my, recorded), Locked::Recorded);
+        let file = "ERROR 1146 (42S02) at line 4: Table 'app.nope' doesn't exist";
+        assert_eq!(locked_failure(my, file), Locked::Taken);
+        let sqlite = "Parse error near line 1: no such table";
+        assert_eq!(locked_failure(Engine::Sqlite, sqlite), Locked::Taken);
     }
 
     #[test]

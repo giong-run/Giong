@@ -1,10 +1,12 @@
 //! `giong db` against real databases in Docker or Podman: up, new, migrate,
-//! the refusals (a changed file, a failing file rolled back), reset, down.
+//! the refusals (a changed file, a failing file rolled back), the lock
+//! migrate shares with the services, reset, down.
 //! Skipped, with a message, where no container runtime answers;
 //! `GIONG_DB_REQUIRED=1` turns the skip into a failure.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use giong_json::Value;
 
@@ -135,6 +137,162 @@ fn psql_in(p: &Project, sql: &str) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Starts a client session in the database container of `engine`
+/// ("postgres" or "mysql") that runs `sql` from its standard input.
+fn session_in(p: &Project, engine: &str, sql: &str) -> Child {
+    let state: Value =
+        giong_json::parse(&std::fs::read_to_string(p.dir.join(".giong/db.json")).unwrap()).unwrap();
+    let s = &state[engine];
+    let password = s["password"].as_str().unwrap();
+    let mut cmd = Command::new(s["runtime"].as_str().unwrap());
+    cmd.args(["exec", "-i"]);
+    if engine == "postgres" {
+        cmd.arg("-e").arg(format!("PGPASSWORD={password}"));
+        cmd.arg(s["container"].as_str().unwrap());
+        cmd.args([
+            "psql",
+            "-X",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-At",
+            "-h",
+            "127.0.0.1",
+        ]);
+        cmd.args(["-U", s["user"].as_str().unwrap(), "-d"]);
+    } else {
+        cmd.arg("-e").arg(format!("MYSQL_PWD={password}"));
+        cmd.arg(s["container"].as_str().unwrap());
+        cmd.args(["mysql", "-h127.0.0.1", "-N", "-B"]);
+        cmd.arg(format!("-u{}", s["user"].as_str().unwrap()));
+    }
+    cmd.arg(s["database"].as_str().unwrap());
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(sql.as_bytes())
+        .unwrap();
+    child
+}
+
+/// Runs `sql` in a session of its own and gives its rows.
+fn query_in(p: &Project, engine: &str, sql: &str) -> String {
+    let out = session_in(p, engine, sql).wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{sql}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `giong db migrate` waits for the lock a starting service holds, and
+/// does not apply again a file that service applied meanwhile: a session
+/// stands in for the service, holding the lock while it records
+/// 0002_second.sql in a transaction it commits after migrate read the
+/// records, then letting the lock go when it ends.
+fn migrate_waits_for_the_services_lock(engine: &str, deps: &str) {
+    let p = Project::new(&format!("lock{}", &engine[..2]), deps);
+    let (s, r) = p.giong(&["db", "up"]);
+    assert_eq!(s, 0, "{r}");
+    let (s, r) = p.giong(&["db", "migrate"]);
+    assert_eq!(s, 0, "{r}");
+    p.write(
+        "migrations/0001_first.sql",
+        "CREATE TABLE first (id int);\n",
+    );
+    p.write(
+        "migrations/0002_second.sql",
+        "CREATE TABLE second (id int);\n",
+    );
+    const HELD: Duration = Duration::from_secs(4);
+    let (take, held, sleep) = if engine == "postgres" {
+        (
+            // giong db migrate and the services' lock_key("giong_migrations").
+            "SELECT pg_advisory_lock(-6318223761231263941);",
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted;",
+            format!("SELECT pg_sleep({});", HELD.as_secs()),
+        )
+    } else {
+        (
+            "DO GET_LOCK(LEFT(CONCAT('giong_migrations', '.', DATABASE()), 64), 10);",
+            "SELECT IS_USED_LOCK(LEFT(CONCAT('giong_migrations', '.', DATABASE()), 64)) IS NOT NULL;",
+            format!("DO SLEEP({});", HELD.as_secs()),
+        )
+    };
+    // MySQL commits the CREATE TABLE at once; the record waits in the
+    // transaction, unseen by migrate's first read, until the sleep ends.
+    let service = session_in(
+        &p,
+        engine,
+        &format!(
+            "{take}\nCREATE TABLE second (id int);\nBEGIN;\nINSERT INTO giong_migrations \
+             (version, name, checksum) VALUES (2, 'second', '{}');\n{sleep}\nCOMMIT;\n",
+            "0".repeat(64)
+        ),
+    );
+    let waited = Instant::now();
+    while query_in(&p, engine, held) != "1" {
+        assert!(
+            waited.elapsed() < Duration::from_secs(30),
+            "the stand-in never took the lock"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let started = Instant::now();
+    let (s, r) = p.giong(&["db", "migrate"]);
+    let took = started.elapsed();
+    let out = service.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(s, 0, "{r}");
+    assert_eq!(
+        r["data"]["applied"],
+        giong_json::json!(["0001_first.sql"]),
+        "{r}"
+    );
+    assert_eq!(r["data"]["already_applied"], 1, "{r}");
+    // It waited for the lock: the stand-in held it for HELD after
+    // migrate started, less the time its own query took to be seen.
+    assert!(
+        took >= HELD / 2,
+        "migrate did not wait for the lock: {took:?} {r}"
+    );
+    let rows = query_in(
+        &p,
+        engine,
+        "SELECT version FROM giong_migrations ORDER BY version;",
+    );
+    assert_eq!(rows.split_whitespace().collect::<Vec<_>>(), ["1", "2"]);
+}
+
+#[test]
+fn postgres_migrate_waits_for_the_services_lock() {
+    if skip() {
+        return;
+    }
+    migrate_waits_for_the_services_lock("postgres", "giong-postgres = \"1.5\"\n");
+}
+
+#[test]
+fn mysql_migrate_waits_for_the_services_lock() {
+    if skip() {
+        return;
+    }
+    migrate_waits_for_the_services_lock("mysql", "giong-mysql = \"1.5\"\n");
 }
 
 fn exists(p: &Path) -> bool {
