@@ -8,6 +8,28 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+giong-gateway is new, and published from this release: an OpenAI- and Anthropic-compatible
+gateway in front of local model engines (llama.cpp, Ollama, MLX, vLLM, SGLang), as a library
+and as the `giong-gateway` command that `giong serve <model>` and `giong gateway` run. It passes
+both APIs through, streamed or whole, translates Anthropic requests for engines that speak only
+OpenAI's API, queues requests per model, keeps a conversation on the engine that holds its prompt
+cache, waits for engines that are loading a model, starts and stops engines itself, and has API
+keys, rate limits per model and key, and `GET /metrics`. In front of llama.cpp it changed neither
+the first token nor tokens/s beyond the noise between rounds; with two llama.cpp engines, routing
+by prompt read 14-18% fewer prompt tokens per answer and cut the first token's p99 by a third; on
+one CPU against a mock engine it answered 46.3k requests/s with 4.7 MiB idle (Bifrost 3.0k and
+115.5 MiB, LiteLLM's proxy 61 and 478.7 MiB). Loss: a client that goes away frees the engine's
+slot about one token later than it would direct (93-96 ms against 65 ms at the median). Guide:
+[Serve local models to agents](docs/guides/gateway.md); method and raw data in
+`bench/results/gateway/`. Also fixed: on macOS a stream write cut short by `ENOBUFS` no longer
+sends part of its data twice; `giong db migrate` takes the migration lock the services from
+`giong new` hold, so a file is never applied twice; `giong dev` on macOS no longer reports a
+service without an address as started before its `main` ran; the MySQL `worker` template no
+longer locks other jobs or deadlocks when it claims one; at `max_connections` a slow new
+connection keeps its place; and a hand-over (`unstable-handoff`) paused at shutdown still moves
+every connection. With `rescue_after`, an idle connection now takes 526 bytes instead of 1,506
+on io_uring.
+
 ## [1.6.22] - 2026-12-13
 
 A worker with nothing to do can now answer the requests that wait behind a worker held up in one
