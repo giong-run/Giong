@@ -256,6 +256,22 @@ const CACHED_KEYS: usize = 8;
 #[derive(Default)]
 pub(crate) struct KeyCache {
     entries: Mutex<Vec<(KeyId, KeyState)>>,
+    /// The threads each derivation ran on, for the tests: how many times a
+    /// key was derived, and that none of it ran on a worker.
+    #[cfg(test)]
+    derived_on: Mutex<Vec<std::thread::ThreadId>>,
+}
+
+impl KeyCache {
+    /// Derives the key on this thread (counted for the tests).
+    fn derive(&self, password: &[u8], salt: &[u8], iterations: NonZeroU32) -> [u8; 32] {
+        #[cfg(test)]
+        self.derived_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::thread::current().id());
+        salted_password(password, salt, iterations)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -331,12 +347,12 @@ impl KeyCache {
             if spawned.is_err() {
                 // No thread to be had: derive here (the job was dropped,
                 // which took its entry out).
-                return salted_password(password, salt, iterations);
+                return self.derive(password, salt, iterations);
             }
         }
         match rx.await {
             Ok(key) => key,
-            Err(_) => salted_password(password, salt, iterations),
+            Err(_) => self.derive(password, salt, iterations),
         }
     }
 }
@@ -353,7 +369,10 @@ struct Derive {
 
 impl Derive {
     fn run(self) {
-        let key = Wiped::new(salted_password(&self.password, &self.salt, self.iterations));
+        let key = Wiped::new(
+            self.cache
+                .derive(&self.password, &self.salt, self.iterations),
+        );
         let waiting = {
             let mut entries = self
                 .cache
@@ -540,6 +559,47 @@ mod tests {
         scram
             .finish(b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
             .unwrap();
+    }
+
+    #[test]
+    fn a_scram_key_is_derived_once_and_off_the_worker() {
+        giong::block_on(async {
+            let worker = std::thread::current().id();
+            let cache = Arc::new(KeyCache::default());
+            let count = NonZeroU32::new(4096).unwrap();
+            let derive = |password: &'static [u8], salt: &'static [u8], count| {
+                let cache = Arc::clone(&cache);
+                giong::spawn(async move { cache.salted_password(password, salt, count).await })
+            };
+            // Connections at the same moment wait for one derivation, and
+            // the ones after it are served from the cache.
+            let at_once = [
+                derive(b"pencil", b"salt", count),
+                derive(b"pencil", b"salt", count),
+                derive(b"pencil", b"salt", count),
+            ];
+            let mut keys = Vec::new();
+            for task in at_once {
+                keys.push(task.await.unwrap());
+            }
+            keys.push(derive(b"pencil", b"salt", count).await.unwrap());
+            let expected = salted_password(b"pencil", b"salt", count);
+            assert!(keys.iter().all(|k| *k == expected));
+            let derived_on = || cache.derived_on.lock().unwrap().clone();
+            assert_eq!(derived_on().len(), 1, "{:?}", derived_on());
+            assert_ne!(derived_on()[0], worker, "derived on the worker");
+            // Another password, salt or iteration count is another key.
+            for (password, salt, count) in [
+                (&b"pen"[..], &b"salt"[..], count),
+                (b"pencil", b"pepper", count),
+                (b"pencil", b"salt", NonZeroU32::new(4097).unwrap()),
+            ] {
+                let key = derive(password, salt, count).await.unwrap();
+                assert_eq!(key, salted_password(password, salt, count));
+            }
+            assert_eq!(derived_on().len(), 4, "{:?}", derived_on());
+            assert!(derived_on().iter().all(|t| *t != worker));
+        });
     }
 
     #[test]

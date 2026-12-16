@@ -1139,6 +1139,14 @@ mod tests {
     }
 
     #[test]
+    fn clones_of_a_config_share_its_scram_keys_until_the_password_changes() {
+        let c = Config::from_url("postgres://app:secret@db.internal/shop").unwrap();
+        assert!(Arc::ptr_eq(&c.clone().scram_keys, &c.scram_keys));
+        let other = c.clone().password("other");
+        assert!(!Arc::ptr_eq(&other.scram_keys, &c.scram_keys));
+    }
+
+    #[test]
     fn a_config_without_its_password_keeps_everything_else() {
         let c = Config::from_url("postgres://app:secret@db.internal:6543/shop?sslmode=disable")
             .unwrap();

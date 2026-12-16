@@ -456,34 +456,17 @@ fn scram_keys_are_derived_once_and_off_the_worker() {
             "the worker stalled for {:?} of a {first:?} connect",
             longest.get()
         );
-        // The key is kept: the next connections skip the derivation, also
-        // through a clone of the config. The fastest of three counts: on
-        // Windows a connect that skips the derivation once took 962 ms
-        // after a 996 ms first one (the server, not the cache: the key is
-        // in the cache before the first connect gets it), so one slow
-        // connect says nothing, while without the cache all three would
-        // derive the key again.
-        let mut seconds = Vec::new();
+        // Connections through clones of the config use the key it keeps.
+        // That the key is derived once, by connections at the same moment
+        // too, and never on a worker, is counted in the unit tests
+        // (`auth::tests`, `config::tests`): timing the connections here
+        // cannot show it, since the server's own cost per connection moves
+        // more than the derivation takes (#530 on Windows, #992 on arm64,
+        // where a connection without SCRAM took longer than every one with).
         for _ in 0..3 {
-            let started = Instant::now();
-            Client::connect(&config.clone()).await.unwrap();
-            seconds.push(started.elapsed());
+            let client = Client::connect(&config.clone()).await.unwrap();
+            assert_eq!(one(&client).await, 1);
         }
-        let second = seconds.iter().copied().min().unwrap();
-        // Compared without what any connection costs, measured with a
-        // password sent in clear (no derivation): on Windows the server
-        // starts a process for each connection, and a CI runner took 721 ms
-        // for a connect that skipped the derivation (#530).
-        let mut base = Duration::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            Client::connect(&s.tcp(CLEAR_USER)).await.unwrap();
-            base = base.min(started.elapsed());
-        }
-        assert!(
-            second.saturating_sub(base) < first.saturating_sub(base) / 3,
-            "{first:?}, then {seconds:?}, with {base:?} for a connection without SCRAM"
-        );
         // A different password is not served from the cache.
         let e = Client::connect(&config.clone().password("wrong"))
             .await
