@@ -44,11 +44,10 @@ fn project(tag: &str) -> TempDir {
 
 /// Tells giong dev the address the service binds, in `.env.example` (which
 /// the service itself never reads). With it a start counts once the service
-/// accepts there. Without an address it counts once the program has been up
-/// for a moment, listening or not: where the system checks every new program
-/// before its first run (macOS, about 0.3 s on some machines), it is not yet.
-/// A test that sends a request the moment giong dev says "serving" names the
-/// address. Call it before the runner starts, which reads the file once.
+/// accepts there. Without an address it counts once the program has run for
+/// a moment after its first line of output, listening or not. A test that
+/// sends a request the moment giong dev says "serving" names the address.
+/// Call it before the runner starts, which reads the file once.
 fn known_address(dir: &TempDir, port: u16) {
     dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
 }
@@ -1032,6 +1031,70 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     assert!(
         out.stdout.contains("E2E_NEEDED is not set"),
         "{}",
+        out.dump()
+    );
+}
+
+/// A program without an address counts as started a moment after its own
+/// code began, not a moment after the spawn: a system that checks a new
+/// program before its first run (macOS, #908) holds it back before `main`,
+/// so a moment after the spawn may find it not started at all. The program
+/// here begins `main` 150 ms late, as such a system would make it, and says
+/// so; the runner's `ready` event must come 300 ms after that line, unless
+/// the line came only after the runner stopped waiting for one.
+#[test]
+fn a_start_without_an_address_counts_from_when_main_began() {
+    if !has_command("dev") || !toolchain("a_start_without_an_address_counts_from_when_main_began") {
+        return;
+    }
+    let dir = project("devctl-main-sign");
+    let _stop = StopOnDrop(&dir);
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    std::thread::sleep(std::time::Duration::from_millis(150));\n    \
+         let now = std::time::SystemTime::now();\n    \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
+         eprintln!(\"main began at {}\", at.as_millis());\n    \
+         loop {\n        std::thread::sleep(std::time::Duration::from_secs(1));\n    }\n}\n",
+    );
+    let port = free_port();
+    let out = dev(&dir, &["--background"], port).run();
+    assert_eq!(out.code(), 0, "{}", out.dump());
+    let runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    let service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
+    let ready = runner
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == "ready")
+        .filter_map(|v| v["time"].as_u64())
+        .next_back();
+    let began = service
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("main began at "))
+        .filter_map(|ms| ms.parse::<u64>().ok())
+        .next_back();
+    let (Some(ready), Some(began)) = (ready, began) else {
+        panic!(
+            "the logs do not say when the start counted and when main began:\n{}\nthe \
+             runner's log:\n{runner}\nthe service's output:\n{service}",
+            out.dump()
+        );
+    };
+    if began > ready {
+        // A machine so busy that the program's first line came after the
+        // runner stopped waiting for one: alive counted, as it must.
+        eprintln!(
+            "main began {} ms after the start counted; nothing to check",
+            began - ready
+        );
+        return;
+    }
+    // Milliseconds of two clocks read apart: 10 ms of slack.
+    assert!(
+        ready + 10 >= began + 300,
+        "giong dev counted the start {} ms after the program's main began, not 300:\n{}\nthe \
+         runner's log:\n{runner}\nthe service's output:\n{service}",
+        ready - began,
         out.dump()
     );
 }

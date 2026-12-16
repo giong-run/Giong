@@ -197,6 +197,24 @@ pub const COMMAND: Command = Command {
 /// taking new connections at the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
+/// How long a program without an address must run before it counts as
+/// started: a program that fails in its start-up is a failed start. The
+/// time counts from the first sign that its own code runs (a line of
+/// output, or its MCP socket), not from the spawn: a system that checks a
+/// new program before its first run holds it back before `main` (#908).
+const ALIVE_AFTER_MAIN: Duration = Duration::from_millis(300);
+/// How long after the spawn a program without an address is waited for to
+/// show that its code runs, before it counts as started for being alive.
+/// macOS checks a new program before it runs (each build is one, since
+/// cargo writes it as a new file there): its `main` began 282 to 298 ms
+/// after the spawn on an iMac, and up to 700 ms with a test suite running
+/// (#908). Elsewhere a program that says nothing counts as before, alive
+/// [`ALIVE_AFTER_MAIN`] after its spawn.
+const MAIN_WAIT: Duration = if cfg!(target_os = "macos") {
+    Duration::from_secs(2)
+} else {
+    ALIVE_AFTER_MAIN
+};
 /// The file in `.giong/` by which `giong dev wait` asks the runner to look
 /// at the files now ([`Dev::wait_asked`]).
 pub(crate) const WAIT_FILE: &str = "wait";
@@ -285,6 +303,9 @@ struct Service {
     /// a panic it caught before that did not end it. A process still up at
     /// --ready-timeout after one caught it too.
     main_panicked: Arc<AtomicBool>,
+    /// It wrote a line of output: its own code runs, so it is past the
+    /// check a system makes of a new program before its first run.
+    spoke: Arc<AtomicBool>,
     /// The file it was started from (on Windows a copy of cargo's).
     #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux reads /proc/<pid>/exe
     program: PathBuf,
@@ -1471,6 +1492,7 @@ impl Dev {
             program: program.clone(),
             fingerprint: None,
             main_panicked: Arc::new(AtomicBool::new(false)),
+            spoke: Arc::new(AtomicBool::new(false)),
         };
         service.started = started(u64::from(service.pid));
         self.tee(&mut service);
@@ -1484,18 +1506,16 @@ impl Dev {
         // build was stopped first, so the port is free until the new one
         // binds it. With an address, the build has started when it accepts
         // a connection there; without one, or with --once (a program that
-        // may never listen), alive after a moment counts. With a port that
-        // something else held before the build started, the build cannot
-        // bind it (it fails with the port in use, which names the holder)
-        // unless it shares the port: alive at --ready-timeout counts.
+        // may never listen), alive a moment after its code began counts
+        // ([`counts_from`]). With a port that something else held before
+        // the build started, the build cannot bind it (it fails with the
+        // port in use, which names the holder) unless it shares the port:
+        // alive at --ready-timeout counts.
         let spawned = Instant::now();
-        let floor = spawned + Duration::from_millis(300);
+        let floor = spawned + ALIVE_AFTER_MAIN;
         let deadline = spawned + self.ready_timeout;
-        let mut settle_until = if held {
-            Some(deadline)
-        } else {
-            probes.is_empty().then_some(floor)
-        };
+        let by_sign = !held && probes.is_empty();
+        let mut settle_until = held.then_some(deadline);
         loop {
             if let Ok(Some(status)) = service.child.try_wait() {
                 // With --once, a program that finishes its work at once and
@@ -1525,7 +1545,11 @@ impl Dev {
                 let status = service.child.wait().ok();
                 return Err(self.exited_finding(&service, status));
             }
-            if settle_until.is_none() {
+            if settle_until.is_none() && by_sign {
+                let sign = service.spoke.load(Ordering::Relaxed)
+                    || (!service.mcp.as_os_str().is_empty() && service.mcp.exists());
+                settle_until = counts_from(spawned, now, sign, MAIN_WAIT.min(self.ready_timeout));
+            } else if settle_until.is_none() {
                 if accepts(&probes) {
                     // A main-thread panic it printed before this was caught
                     // (it would have ended the process, not let it accept);
@@ -1730,6 +1754,7 @@ impl Dev {
             let pid = service.pid;
             let echo = !self.json;
             let main_panicked = Arc::clone(&service.main_panicked);
+            let spoke = Arc::clone(&service.spoke);
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
@@ -1743,6 +1768,7 @@ impl Dev {
                     if !line.ends_with(b"\n") {
                         line.push(b'\n');
                     }
+                    spoke.store(true, Ordering::Relaxed);
                     if let Ok(mut f) = log.lock() {
                         f.write_line(&line);
                     }
@@ -3249,6 +3275,21 @@ fn dev_features(metadata: &Value, package: &str) -> Vec<(&'static str, String)> 
         .collect()
 }
 
+/// When a program without an address, spawned at `spawned`, counts as
+/// started, as seen at `now`: [`ALIVE_AFTER_MAIN`] after the first `sign`
+/// that its own code runs, and never before that long after the spawn;
+/// without a sign by `wait` after the spawn, at once (alive counts). `None`
+/// while it is still waited for.
+fn counts_from(spawned: Instant, now: Instant, sign: bool, wait: Duration) -> Option<Instant> {
+    if sign {
+        Some((spawned + ALIVE_AFTER_MAIN).max(now + ALIVE_AFTER_MAIN))
+    } else if now >= spawned + wait {
+        Some((spawned + ALIVE_AFTER_MAIN).max(now))
+    } else {
+        None
+    }
+}
+
 /// Whether the project's `crate_name` has the `dev` feature: 1.5 and newer,
 /// or from a path (a checkout of the repository). No lock file yet: assume
 /// a current one.
@@ -3317,6 +3358,44 @@ fn lock_version(lock: &str, crate_name: &str) -> Option<(crate::host::Version, b
 mod tests {
     use super::*;
     use crate::host::Version;
+
+    #[test]
+    fn a_program_without_an_address_counts_from_when_its_code_runs() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let wait = ms(2000);
+        // Its first line came 290 ms after the spawn (macOS checked the new
+        // program first): 300 ms more.
+        assert_eq!(
+            counts_from(t0, t0 + ms(290), true, wait),
+            Some(t0 + ms(590))
+        );
+        // A sign right away: never before 300 ms after the spawn.
+        assert_eq!(counts_from(t0, t0 + ms(10), true, wait), Some(t0 + ms(310)));
+        // No sign yet: waited for, until `wait`; then alive counts.
+        assert_eq!(counts_from(t0, t0 + ms(500), false, wait), None);
+        assert_eq!(
+            counts_from(t0, t0 + ms(2000), false, wait),
+            Some(t0 + ms(2000))
+        );
+        // Where nothing holds a new program back, a program that says
+        // nothing counts 300 ms after its spawn, as before.
+        let wait = ALIVE_AFTER_MAIN;
+        assert_eq!(counts_from(t0, t0 + ms(100), false, wait), None);
+        assert_eq!(
+            counts_from(t0, t0 + ms(300), false, wait),
+            Some(t0 + ms(300))
+        );
+        assert_eq!(
+            counts_from(t0, t0 + ms(320), false, wait),
+            Some(t0 + ms(320))
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(MAIN_WAIT, Duration::from_secs(2));
+        } else {
+            assert_eq!(MAIN_WAIT, ALIVE_AFTER_MAIN);
+        }
+    }
 
     #[test]
     fn a_build_without_a_ready_signal_is_probed_on_loopback() {
