@@ -49,7 +49,9 @@ The pages are generated when the site deploys, from the commit being deployed, s
 changes to the project reach the site without anyone touching `site/`:
 
 - **The version** and **the list of crates** come from the workspace's `Cargo.toml`
-  files (through `scripts/release.py`). A new crate appears on the home page, the crates
+  files (through `scripts/release.py`). The list holds the crates the release tag
+  publishes: a crate whose `publish = false` goes on main appears with the release that
+  first publishes it, not on the next deploy. It appears on the home page, the crates
   page and the docs with its `Cargo.toml` description; give it an entry in
   `content.py` `CRATES` for its layer in the stack, bullets and a headline fact.
 - **Lines of code** are counted from each crate's `src/`. The **test counts** are in

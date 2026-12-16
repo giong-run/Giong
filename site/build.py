@@ -85,7 +85,22 @@ def released(path):
         return None if out is None else out.decode("utf-8")
     f = ROOT / path
     return f.read_text(encoding="utf-8") if f.is_file() else None
-CRATE_DIRS = release.workspace_crates()          # {name: dir}, in dependency order
+
+
+def published_at_tag(d):
+    """Whether the release tag has the crate in directory `d`, published (its
+    manifest there, without `publish = false`)."""
+    manifest = released(release.manifest(d))
+    if manifest is None:
+        return False
+    return not re.search(r"^publish\s*=\s*false", release.section(manifest, "package") or "", re.M)
+
+
+# The crates the release has, in dependency order: {name: dir}. A crate main has
+# made publishable joins the site with the release that first publishes it, not
+# with the next push to main (giong.run deploys on every push while the version
+# has a Release).
+CRATE_DIRS = {name: d for name, d in release.workspace_crates().items() if published_at_tag(d)}
 
 
 def cargo_field(d, field):
