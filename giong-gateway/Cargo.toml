@@ -11,9 +11,6 @@ documentation = "https://docs.rs/giong-gateway"
 keywords = ["llm", "gateway", "openai", "anthropic", "llama-cpp"]
 categories = ["web-programming::http-server", "network-programming"]
 exclude = ["fuzz/"]
-# Not released yet: the first version is published by hand once the crate is
-# complete (see docs/RELEASING.md); until then release.py leaves it out.
-publish = false
 
 # `giong serve` and `giong gateway` (giong-cli) run it. Its documentation
 # would go to target/doc/giong_gateway/, where the library's goes.

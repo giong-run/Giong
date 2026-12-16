@@ -184,6 +184,17 @@ CRATES = {
                "Every error coded `GIONG-E42xx`, with the place and the fix",
                "Smaller and faster than miniz_oxide on the Silesia corpus at levels 1, 6 and 9"],
         fact="decompresses 1.19 times as fast as miniz_oxide"),
+    "giong-gateway": dict(
+        layer="tooling", tests=98, binary=True,
+        short="An OpenAI- and Anthropic-compatible gateway for local model engines: llama.cpp, Ollama, MLX, vLLM, SGLang.",
+        lede="One address for agents in front of local model engines: OpenAI's and Anthropic's APIs "
+             "passed through or translated, a queue and slots per model, routing that keeps a "
+             "conversation on the engine holding its prompt cache, and engines started on demand.",
+        items=["`giong serve model.gguf` or `giong-gateway --config gateway.json`; agents change only their base URL",
+               "Routing by prompt read 14-18% fewer prompt tokens per answer on two llama.cpp engines",
+               "Failing engines set aside, loading engines waited for, requests sent again before the first byte",
+               "API keys by SHA-256 digest, rate limits per model and key, `GET /metrics`, giong-mcp `sources`"],
+        fact="4.7 MiB idle; 46k req/s on one CPU"),
     "giong-compat": dict(
         layer="protocols", tests=42,
         short="Tokio's and futures-io's I/O traits for giong's streams, for h2, tokio-rustls and the like.",
@@ -845,6 +856,9 @@ DOC_PAGES = [
      "on both drivers."),
     ("guides/ship", "Ship a service", "docs/guides/ship.md", "Guides",
      "Measure the change, build an image without Docker, and the few settings production needs."),
+    ("guides/gateway", "Serve local models to agents", "docs/guides/gateway.md", "Guides",
+     "giong-gateway in front of llama.cpp, Ollama, MLX, vLLM and SGLang: one model in one command, "
+     "several engines under one name, engines started on demand, keys, limits and metrics."),
     ("guides/from-tokio", "Coming from Tokio", "docs/guides/from-tokio.md", "Guides",
      "The runtime model, Tokio's names in giong, and the giong crate for each job."),
     ("deployment", "Deployment", "docs/DEPLOYMENT.md", "Operate",

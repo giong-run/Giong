@@ -5,8 +5,7 @@ An OpenAI- and Anthropic-compatible gateway for local model engines, on the
 `llama-server`, Ollama, MLX (`mlx_lm.server`), vLLM, SGLang or any OpenAI-compatible
 server, on this machine or on others; agents and SDKs change only their base URL.
 
-The gateway does not run models: an engine does. Not published yet: the crate is being
-built in steps, and its first release comes when it is complete.
+The gateway does not run models: an engine does.
 
 ## Use
 

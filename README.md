@@ -246,7 +246,7 @@ Against the Tokio crate each giong crate replaces, one core each (details and lo
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Driver | io_uring on 6.0 or newer (6.1+ recommended); epoll elsewhere, tested down to 5.15 | kqueue | I/O completion ports (IOCP) |
-| Crates | all sixteen | all sixteen | all sixteen (the runtime from 1.4, the others from 1.5 or their first release) |
+| Crates | all seventeen | all seventeen | all seventeen (the runtime from 1.4, the others from 1.5 or their first release) |
 | Tested in CI on | 6.18, real 5.15, 6.0, 6.1, 6.12 and Ubuntu 24.04 kernels, Docker's default seccomp profile | macOS 15 and 26, Apple Silicon | Windows Server 2022 and 2025 |
 | Tuned and measured | yes: every published number | correct, not tuned, no speed claim | correct, not tuned, no speed claim yet |
 | Not there | | kernel TLS; CPU pinning; GSO/GRO | kernel TLS; processor groups beyond 64 CPUs; Unix sockets before Windows 10 1803 |
@@ -1034,7 +1034,7 @@ giong-grpc/     gRPC servers and clients on giong-http's HTTP/2, health and refl
 giong-quic/     QUIC on giong's UDP sockets, under giong-http's HTTP/3 (new in 1.3)
 giong-json/     JSON values and serde in safe Rust, strict, with limits (new in 1.6.9)
 giong-flate/    deflate, zlib and gzip in safe Rust (new in 1.6.9)
-giong-gateway/  an OpenAI- and Anthropic-compatible gateway for local model engines (in the workspace, not published yet)
+giong-gateway/  an OpenAI- and Anthropic-compatible gateway for local model engines (new in 1.6.23)
 giong-cli/      the `giong` command (new in 1.5)
 giong-durable/  durable workflows on a file journal (in the workspace, not published)
 examples/       echo.rs, http.rs, udp_echo.rs, cat.rs; rest-api/, a complete REST API (PostgreSQL, a Redis cache, HTTPS); proto-hello/, grpc-hello/
