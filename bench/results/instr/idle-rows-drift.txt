@@ -1,0 +1,82 @@
+Where eight rows of bench/instr/baseline.csv had drifted (2026-12-16, #893).
+
+The weekly instr-drift run (.github/workflows/instr-drift.yml) found these
+rows past half their limit on main, every one of them below its row (main is
+cheaper than the rows say). Measured on main 5c9926b6 (scripts/instr.py
+measure, 5 rounds; the CI run in #893, 49354777826 on 5f32fca5, gave the
+resident-set rows to the decimal, the allocation rows 0.1 lower and epoll h2
+0.1% lower):
+
+  io_uring idle-http1  rss_bytes     1185.8 -> 1122.3  (-5.36%, limit 10%)
+  epoll    idle-http1  rss_bytes     1232.9 -> 1177.6  (-4.49%, limit 10%)
+  io_uring idle-h2     rss_bytes     2662.4 -> 2506.8  (-5.84%, limit 10%)
+  epoll    idle-h2     rss_bytes     2605.1 -> 2418.7  (-7.16%, limit 10%)
+  io_uring idle-h2-tls allocations    142.5 ->  141.5  (-0.72%, limit 1%)
+  epoll    idle-h2-tls allocations    141.6 ->  140.4  (-0.83%, limit 1%)
+  epoll    h2          instructions 25120.1 -> 25011.6 (-0.43%, limit 1%)
+  io_uring h2-streams  instructions 198450.4 -> 198008.2 (-0.22%, limit 0.5%)
+
+epoll idle-http1 is under half its limit but moved for the same reason as
+the other three resident-set rows, so it is re-measured with them.
+
+idle-rows-drift.csv: scripts/instr.py measure --cases
+idle-http1,idle-h2,idle-h2-tls,h2,h2-streams at 44 commits of main, in the
+order of main, from #641 (a2717840, the last commit that set the idle
+resident-set rows) to 5c9926b6: every 12th commit of main and the commits on
+both sides of each step. One round each (rss_bytes reads the same in every
+round; the instruction cases move by up to 0.1% a round); h2-streams has its
+own 3-round run at 12 of them (rounds_h2-streams); 1208a511 3 rounds and
+5c9926b6 5 rounds of everything. One 4-vCPU cloud VM (Intel Xeon 2.30 GHz,
+Linux 6.18.44, rustc 1.97.0, valgrind 3.22.0). Each line is the median of
+its rounds; a row_ column is the baseline row as it stood at that commit.
+Lines are not all neighbours on main: a step between two of them can belong
+to a commit in between, and the steps named below say which commits were
+measured.
+
+What it shows:
+
+- Resident set of an idle connection. Three changes each made every idle
+  connection 16 bytes smaller, a task's block that got smaller: #796 (spawn
+  and chains of tasks), #848 (a task's waker state in its block) and #853 (a
+  task's result for its handle in two words and a waker). Each moved every
+  idle heap_bytes row by -16 and left the rss_bytes rows, which were inside
+  their 10%. io_uring idle-http1: 1177.6 at #641, 1163.3 at #796 (its parent
+  d452b951: 1177.6), 1138.7 at #849 (the commits between #854 and #849
+  include #848), 1122.3 at 1.6.18 (between #849 and #876: #853), and 1122.3
+  at every commit measured since. epoll idle-http1 the same: 1232.9, 1216.5,
+  1191.9, 1177.6. The row of io_uring idle-http1 was also 8.2 over the
+  measurement at #641 already.
+- The idle-h2 resident-set rows move in steps of 32.8 bytes per connection
+  (64 KiB over the 2,000 connections: how far the allocator's heap reaches)
+  from one commit to the next, with no change of heap_bytes: epoll idle-h2
+  read 2418.7 to 2525.2 at the 7 commits measured since 1.6.18, io_uring
+  2506.8 to 2549.8. Under that, the same 48 bytes as idle-http1. The rows are
+  main's reading, which CI's run of #893 gave too; the spread is 4.4% of a
+  10% limit.
+- idle-h2-tls allocations, both drivers: #764 (giong-tls' own X25519 in place
+  of ring's) takes one allocation off each connection: 143.6 -> 142.5
+  (io_uring) and 142.4 -> 141.4 (epoll), from its parent cbe4bfa5 to it, and
+  no row moved. #848 then took one more off and moved the rows by its own
+  -1.0 (143.5 -> 142.5, 142.6 -> 141.6), which carried #764's step forward
+  as an offset. Nothing has moved them since (141.4 to 141.6 and 140.4 to
+  140.5 at every commit after #849).
+- epoll h2 instructions: #645 (skip the receive that would find a TCP stream
+  empty) is -115.4 (25722.9 at its parent 730e9d46, 25607.5 at it), and the
+  row stayed at 25722.4. #846 is -590.4 from its parent 3c1f5e47 and moved
+  the row by the -602.3 it measured, so the offset went through it
+  unchanged. Every commit after reads 25004.8 to 25031.1.
+- io_uring h2-streams instructions: #796 set the row to 198450.4 while its
+  own tree reads 198225.0 (3 rounds here; 0.11% under the row from the
+  start). Since, in 3-round medians: #846 -204.6, #842 +159.1, #847 -276.9
+  (io_uring completions handled in place), -155.6 from #849 to #867 (four
+  commits that change only the CLI and CI files, nothing under the case),
+  and readings of 197863.1 to 198084.4 on later commits. No step is over
+  0.14%, and steps of 0.08% go both ways at commits that change no code, so
+  beyond #847 nothing here has an owner.
+
+No step is waste to take back: each is a change that made a connection,
+a request or a handshake cheaper. The rows are re-measured on main.
+
+Left as they are, still inside half their limit: the idle-https rss_bytes
+rows (io_uring -2.69%, epoll +2.49%) and idle-h2-tls rss_bytes (io_uring
++0.24%, epoll +4.69%; set by #707 and moving in the same 64 KiB steps).
