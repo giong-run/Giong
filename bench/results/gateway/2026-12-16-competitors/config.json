@@ -1,0 +1,7 @@
+{"providers": {"openai": {"keys": [{"name": "mock", "value": "none", "models": ["m"], "weight": 1.0}],
+  "network_config": {"base_url": "http://127.0.0.1:18161", "default_request_timeout_in_seconds": 60},
+  "concurrency_and_buffer_size": {"concurrency": 1000, "buffer_size": 5000}}},
+ "client": {"drop_excess_requests": false, "enable_logging": false, "disable_content_logging": true},
+ "framework": {"pricing": {"pricing_url": "file:///tmp/tmp.SzKhgmDqcc/bifrost/empty.json",
+   "model_parameters_url": "file:///tmp/tmp.SzKhgmDqcc/bifrost/empty.json",
+   "mcp_library_url": "file:///tmp/tmp.SzKhgmDqcc/bifrost/library.json"}}}

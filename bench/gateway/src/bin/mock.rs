@@ -45,8 +45,9 @@ fn main() -> std::io::Result<()> {
 
 fn answer(req: Request, tokens: usize, gap: Duration) -> Response {
     let body = req.body();
-    // The gateway passes the body as it is: a plain search is enough here.
-    let stream = find(body, b"\"stream\":true");
+    // giong-gateway and LiteLLM pass the body compactly; Bifrost re-encodes it
+    // indented, with a space after each colon. A plain search for both is enough.
+    let stream = find(body, b"\"stream\":true") || find(body, b"\"stream\": true");
     let anthropic = req.path() == "/v1/messages";
     if !stream {
         let text = if anthropic {
@@ -71,10 +72,13 @@ fn answer(req: Request, tokens: usize, gap: Duration) -> Response {
                 giong::time::sleep(gap).await;
             }
         }
+        // The last event says why the answer ended and what it used, as
+        // engines send it (llama.cpp puts `usage` in its last chunk); LiteLLM
+        // reports a stream without a finish reason as an error.
         let end = if anthropic {
-            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            format!("event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{tokens}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n")
         } else {
-            "data: [DONE]\n\n"
+            format!("data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":{tokens},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n", tokens + 12)
         };
         let _ = tx.send(end).await;
     });

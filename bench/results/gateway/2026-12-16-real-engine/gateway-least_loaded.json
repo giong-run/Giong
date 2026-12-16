@@ -1,0 +1,4 @@
+{"max_body_bytes": 67108864, "queue": {"max_waiting": 10000, "max_wait_ms": 600000},
+ "models": [{"name": "m", "policy": "least_loaded", "backends": [
+   {"url": "http://127.0.0.1:18141", "engine": "llama_cpp", "slots": 2},
+   {"url": "http://127.0.0.1:18142", "engine": "llama_cpp", "slots": 2}]}]}

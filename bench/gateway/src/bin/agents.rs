@@ -3,13 +3,14 @@
 //! conversation every turn as agents do, and times each answer's first
 //! piece.
 //!
-//! agents ADDR AGENTS TURNS SYSTEM_KB TURN_KB THINK_MS SECONDS WARMUP_SECONDS
+//! agents ADDR AGENTS TURNS SYSTEM_KB TURN_KB THINK_MS SECONDS WARMUP_SECONDS [MAX_TOKENS]
 //!
 //! Every agent shares one system prompt of SYSTEM_KB KiB. A conversation
 //! has TURNS turns; each turn adds a user message and an answer of TURN_KB
 //! KiB each, then the agent thinks THINK_MS (spread from half to one and a
 //! half times that, so agents drift apart) and sends the next. After the
-//! last turn it starts a new conversation. Streams on `/v1/messages`.
+//! last turn it starts a new conversation. Streams on `/v1/messages`,
+//! asking for MAX_TOKENS tokens (256 by default).
 //! Prints `key=value`: answers, errors, first-piece latency (`ttft_*`) and
 //! whole-answer latency (`lat_*`) in microseconds.
 
@@ -27,6 +28,7 @@ fn main() {
     let think_ms: u64 = a[6].parse().unwrap();
     let secs: f64 = a[7].parse().unwrap();
     let warmup: f64 = a[8].parse().unwrap();
+    let max_tokens: u32 = a.get(9).map_or(256, |m| m.parse().unwrap());
     let system = words(0x5157, system_kb * 1024);
     let start = Instant::now();
     let measure_from = start + Duration::from_secs_f64(warmup);
@@ -54,7 +56,7 @@ fn main() {
                             words(seed, turn_kb * 1024)
                         ));
                         let body = format!(
-                            r#"{{"model":"m","max_tokens":256,"stream":true,"system":"{system}","messages":[{}]}}"#,
+                            r#"{{"model":"m","max_tokens":{max_tokens},"stream":true,"system":"{system}","messages":[{}]}}"#,
                             messages.join(",")
                         );
                         let req = format!(
@@ -186,8 +188,7 @@ fn read_answer(c: &mut TcpStream, buf: &mut [u8], first: &mut Option<Instant>) -
     loop {
         if let Some(nl) = rest[pos..].windows(2).position(|w| w == b"\r\n") {
             let line = std::str::from_utf8(&rest[pos..pos + nl]).unwrap_or("x");
-            let Ok(size) = usize::from_str_radix(line.split(';').next().unwrap().trim(), 16)
-            else {
+            let Ok(size) = usize::from_str_radix(line.split(';').next().unwrap().trim(), 16) else {
                 return false;
             };
             let need = pos + nl + 2 + size + 2;

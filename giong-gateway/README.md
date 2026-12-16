@@ -281,6 +281,30 @@ request's key takes 254-258 ns, letting it in and settling its charge 71-72 ns. 
 for `usage` in each streamed event (for the token limit and the metrics) takes 100-106 ns
 for a 139-byte chunk and 430-471 ns for the one event that carries it.
 
+### Against other gateways
+
+`bench/gateway-competitors.sh` puts LiteLLM's proxy (1.113.5, Python) and Bifrost (Go,
+built from its transports v1.6.11 source) in front of the same mock engine, one gateway at
+a time, each given one CPU: one giong worker, `--num_workers 1` for LiteLLM,
+`GOMAXPROCS=1` for Bifrost. All three scale out with more workers or cores; this compares
+what each does with one. Medians of 3 rounds in rotating order, same VM; raw data in
+[`2026-12-16-competitors`](../bench/results/gateway/2026-12-16-competitors/):
+
+| | direct | giong-gateway | LiteLLM | Bifrost |
+|---|---|---|---|---|
+| 50 req/s: p50 / p99 | 0.33 / 1.29 ms | 0.54 / 2.06 ms | 15.61 / 179.83 ms | 0.97 / 3.12 ms |
+| 500 req/s: p50 / p99 | 0.22 / 0.89 ms | 0.33 / 1.28 ms | falls behind | 0.98 / 2.96 ms |
+| as fast as it goes | 85,801 req/s | 46,266 req/s | 61 req/s | 2,969 req/s |
+| 100 streams: first token p50 / p99 | 0.23 / 1.05 ms | 1.15 / 3.46 ms | 928 / 2,372 ms | 2.60 / 64.25 ms |
+| 100 streams: gap between tokens p99 | 20.92 ms | 21.17 ms | 1,021.90 ms | 30.03 ms |
+| memory idle / after 100 streams | | 4.7 / 6.3 MiB | 478.7 / 570.0 MiB | 115.5 / 139.1 MiB |
+
+The load is open loop: at 500 req/s LiteLLM's one process answers 50 to 80 a second, so
+every request is late and none is counted. With 100 streams of 50 tokens it finished 16
+to 23 streams a second against the 100 the others kept up. Bifrost re-encodes every
+request it passes on (indented, which is why the mock looks for `"stream": true` with a
+space too).
+
 ## Routing
 
 `bench/gateway-routing.sh` runs 24 agents on four engines of 4 slots each, through one
@@ -338,9 +362,95 @@ balancer lets most requests skip ahead on the fast engines and leaves the rest s
 behind the slow one. Round robin keeps sending a third of the requests to the slow
 engine, whose queue grows until the agents themselves slow down.
 
+## With a real engine
+
+`bench/gateway-real.sh` puts the gateway in front of llama.cpp's `llama-server` (commit
+96ffc68, CPU build) on the same 4-vCPU VM. The VM cannot reach Hugging Face, so the
+model is one `bench/gateway/make_model.py` writes: Qwen3 0.6B's shape (28 layers, 1,024
+wide) with random Q8_0 weights and Qwen2's vocabulary. Each token costs what it costs on
+the real model; the words are noise, and `ignore_eos` keeps every answer at its full
+length. Raw data in [`2026-12-16-real-engine`](../bench/results/gateway/2026-12-16-real-engine/).
+
+One engine (3 threads, 1 slot), one gateway worker on the fourth vCPU, 50 answers per
+API and path (5 rounds of 10 in rotating order), each a fresh 200-word prompt and 64
+tokens, medians:
+
+| API | first token, direct | through the gateway | tokens/s, direct | through the gateway |
+|---|---|---|---|---|
+| OpenAI | 584.2 ms | 577.4 ms | 34.20 | 34.17 |
+| Anthropic | 576.9 ms | 579.7 ms | 34.33 | 35.00 |
+
+The differences (-6.8 and +2.8 ms, -0.1% and +1.9%) are smaller than the spread between
+rounds (about ±50 ms and up to 10% in tokens/s): beside a model, the gateway does not
+show.
+
+Two engines (one thread each, 2 slots, 16,384 tokens of context per slot) with a model
+of the same family made smaller (8 layers, 512 wide) so that a run of 150 s holds many
+turns. Four agents share a 2 KiB system prompt; each conversation has 4 turns of 1 KiB,
+sent whole every turn, 8 tokens per answer, 0.25 to 0.75 s apart. llama.cpp keeps the
+prompt each slot last read, so a turn sent to the engine that answered the last one reads
+only what is new. Medians of 3 rounds, policies in rotating order, engines restarted for
+every run; prompt tokens are what the engines report reading (`llamacpp:prompt_tokens_total`):
+
+| policy | answers | prompt tokens read per answer | first token p50 / p90 / p99 |
+|---|---|---|---|
+| `PrefixAffinity` | 156 | 902 | 2,292 / 4,645 / 5,331 ms |
+| `LeastLoaded` | 134 | 1,103 | 2,437 / 5,816 / 8,480 ms |
+| `RoundRobin` | 139 | 1,047 | 2,380 / 4,930 / 8,008 ms |
+
+Keeping a conversation on its engine reads 14-18% fewer prompt tokens per answer and
+cuts the first token's p99 by a third, so the same engines give 12-16% more answers. The
+rounds vary: in one, `LeastLoaded` gave 155 answers and a p99 of 5,256 ms.
+
+## An agent's session
+
+`bench/gateway-agent-loop.sh` plays a coding agent: 30 turns, one after another, each
+sending a 12 KiB system prompt, four tool definitions and the whole conversation so far
+(a tool call and a 2 KiB result per turn, so the last request is about 75 KB), and
+waiting for a streamed answer of 20 events before the next. The engine is the mock,
+answering at once, so the difference is the gateway's. 20 sessions per run, 9 rounds in
+rotating order, same VM; raw data in
+[`2026-12-16-agent-loop`](../bench/results/gateway/2026-12-16-agent-loop/):
+
+| | session, direct | through the gateway | added per turn | gateway CPU per turn |
+|---|---|---|---|---|
+| OpenAI, passed through | 8.90 ms | 10.10 ms | +40 µs | 232 µs |
+| Anthropic, passed through | 6.12 ms | 10.57 ms | +149 µs | 249 µs |
+| Anthropic, translated for an OpenAI-only engine | 6.12 ms | 17.86 ms | +392 µs | 439 µs |
+
+With one request at a time, every hop waits for a CPU to wake, and on this VM that moves
+a session's time by up to 2.5 times between rounds, direct included (5.2 to 15.5 ms): read
+the added time as up to 0.2 ms a turn passed through and 0.2 to 0.4 ms translated (three
+earlier runs of the same sessions gave +15 to +218 µs and +186 to +412 µs). The gateway's
+CPU per turn is about what the mock engine's own HTTP side spends on the same turn
+(169-247 µs direct): on loopback, the kernel's work for what a process sends is counted
+to it. Beside an engine that takes half a second to start each answer (above), a 30-turn
+session through the gateway is longer by a few milliseconds in 15 s or more.
+
+## Cancellation
+
+When a client goes away mid-answer, the gateway drops its request to the engine, and the
+engine frees the slot. `bench/gateway-cancel.sh` asks llama.cpp (the 0.6B-shaped model,
+one slot) for 4,000 tokens, resets the connection after the first text, and polls the
+engine's `/slots` every millisecond until no slot is busy. 30 requests per API and path,
+raw data in [`2026-12-16-cancel`](../bench/results/gateway/2026-12-16-cancel/):
+
+| API | slot free after, direct: p50 / p90 / max | through the gateway |
+|---|---|---|
+| OpenAI | 64.8 / 75.4 / 80.0 ms | 95.9 / 108.3 / 141.9 ms |
+| Anthropic | 64.9 / 73.8 / 76.5 ms | 93.1 / 116.6 / 117.9 ms |
+
+Every slot was freed, but about 30 ms later through the gateway: one token. Over HTTP/1.1,
+giong-http learns that a client left only when it next writes to it (see
+`BodySender::closed`), so the gateway drops the engine's request when the next token
+arrives, and the engine notices when it writes the one after. A read kept waiting on the
+client's connection while an answer streams would remove that token; it is not built yet.
+
 ## Not yet
 
-Health checks of engines that are not set aside or loading, and draining an engine by hand. An OpenAI request is never translated: every engine the gateway knows speaks
+Health checks of engines that are not set aside or loading, and draining an engine by hand.
+Noticing at once that an HTTP/1.1 client went away mid-answer (see
+[Cancellation](#cancellation)). An OpenAI request is never translated: every engine the gateway knows speaks
 OpenAI's API.
 
 ## Fuzzing

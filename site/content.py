@@ -845,6 +845,9 @@ DOC_PAGES = [
      "on both drivers."),
     ("guides/ship", "Ship a service", "docs/guides/ship.md", "Guides",
      "Measure the change, build an image without Docker, and the few settings production needs."),
+    ("guides/gateway", "Serve local models to agents", "docs/guides/gateway.md", "Guides",
+     "giong-gateway in front of llama.cpp, Ollama, MLX, vLLM and SGLang: one model in one command, "
+     "several engines under one name, engines started on demand, keys, limits and metrics."),
     ("guides/from-tokio", "Coming from Tokio", "docs/guides/from-tokio.md", "Guides",
      "The runtime model, Tokio's names in giong, and the giong crate for each job."),
     ("deployment", "Deployment", "docs/DEPLOYMENT.md", "Operate",

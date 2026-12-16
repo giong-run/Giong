@@ -1,0 +1,710 @@
+0.00.001.750 I srv  llama_server: initializing ...
+0.00.003.744 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.004.100 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.006.361 I srv    load_model: loading model '/home/user/pe/model/qwen3-0.6b-shape-q8_0.gguf'
+0.00.469.553 W load: control-looking token: 128247 '</s>' was not control-type; this is probably a bug in the model. its type will be overridden
+0.01.100.083 I cmn          init: llama threadpool init, n_threads = 3
+0.01.537.119 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 8192, kv_unified = 'false'
+0.01.539.943 I srv  server_run_i: model loaded
+0.01.540.200 I srv  server_on_li: listening on http://127.0.0.1:18151
+0.01.614.778 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.01.615.152 I slot launch_slot_: id  0 | task 1 | processing task, is_child = 0
+0.02.154.846 W srv          stop: cancel task, id_task = 1
+0.02.154.930 I slot      release: id  0 | task 1 | stop processing: n_tokens = 124, truncated = 0
+0.02.159.263 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.02.167.203 I slot launch_slot_: id  0 | task 41 | processing task, is_child = 0
+0.02.597.070 W srv          stop: cancel task, id_task = 41
+0.02.629.830 I slot      release: id  0 | task 41 | stop processing: n_tokens = 125, truncated = 0
+0.02.635.207 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.02.643.365 I slot launch_slot_: id  0 | task 93 | processing task, is_child = 0
+0.03.036.075 W srv          stop: cancel task, id_task = 93
+0.03.073.477 I slot      release: id  0 | task 93 | stop processing: n_tokens = 125, truncated = 0
+0.03.077.298 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.03.085.705 I slot launch_slot_: id  0 | task 143 | processing task, is_child = 0
+0.03.506.918 W srv          stop: cancel task, id_task = 143
+0.03.507.035 I slot      release: id  0 | task 143 | stop processing: n_tokens = 124, truncated = 0
+0.03.511.135 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.03.519.617 I slot launch_slot_: id  0 | task 181 | processing task, is_child = 0
+0.03.879.463 W srv          stop: cancel task, id_task = 181
+0.03.879.562 I slot      release: id  0 | task 181 | stop processing: n_tokens = 124, truncated = 0
+0.03.883.011 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.03.890.693 I slot launch_slot_: id  0 | task 212 | processing task, is_child = 0
+0.04.244.863 W srv          stop: cancel task, id_task = 212
+0.04.278.750 I slot      release: id  0 | task 212 | stop processing: n_tokens = 125, truncated = 0
+0.04.282.920 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.04.290.964 I slot launch_slot_: id  0 | task 263 | processing task, is_child = 0
+0.04.659.910 W srv          stop: cancel task, id_task = 263
+0.04.659.963 I slot      release: id  0 | task 263 | stop processing: n_tokens = 124, truncated = 0
+0.04.663.509 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.04.671.059 I slot launch_slot_: id  0 | task 297 | processing task, is_child = 0
+0.05.031.339 W srv          stop: cancel task, id_task = 297
+0.05.031.403 I slot      release: id  0 | task 297 | stop processing: n_tokens = 124, truncated = 0
+0.05.034.652 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.05.044.093 I slot launch_slot_: id  0 | task 328 | processing task, is_child = 0
+0.05.447.841 W srv          stop: cancel task, id_task = 328
+0.05.483.598 I slot      release: id  0 | task 328 | stop processing: n_tokens = 126, truncated = 0
+0.05.490.423 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.119
+0.05.498.369 I slot launch_slot_: id  0 | task 383 | processing task, is_child = 0
+0.05.861.090 W srv          stop: cancel task, id_task = 383
+0.05.861.185 I slot      release: id  0 | task 383 | stop processing: n_tokens = 124, truncated = 0
+0.05.956.790 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.05.968.779 I slot launch_slot_: id  0 | task 409 | processing task, is_child = 0
+0.05.968.830 W slot   operator(): id  0 | task 409 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.05.968.831 W slot   operator(): id  0 | task 409 | n_past was set to 121
+0.06.067.096 W srv          stop: cancel task, id_task = 409
+0.06.067.169 I slot      release: id  0 | task 409 | stop processing: n_tokens = 124, truncated = 0
+0.06.072.620 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.06.083.616 I slot launch_slot_: id  0 | task 437 | processing task, is_child = 0
+0.06.083.661 W slot   operator(): id  0 | task 437 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.06.083.662 W slot   operator(): id  0 | task 437 | n_past was set to 121
+0.06.188.600 W srv          stop: cancel task, id_task = 437
+0.06.221.531 I slot      release: id  0 | task 437 | stop processing: n_tokens = 125, truncated = 0
+0.06.226.183 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.06.239.251 I slot launch_slot_: id  0 | task 492 | processing task, is_child = 0
+0.06.239.288 W slot   operator(): id  0 | task 492 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.06.239.289 W slot   operator(): id  0 | task 492 | n_past was set to 121
+0.06.341.736 W srv          stop: cancel task, id_task = 492
+0.06.341.785 I slot      release: id  0 | task 492 | stop processing: n_tokens = 124, truncated = 0
+0.06.345.514 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.06.357.687 I slot launch_slot_: id  0 | task 525 | processing task, is_child = 0
+0.06.357.777 W slot   operator(): id  0 | task 525 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.06.357.779 W slot   operator(): id  0 | task 525 | n_past was set to 121
+0.06.464.617 W srv          stop: cancel task, id_task = 525
+0.06.464.731 I slot      release: id  0 | task 525 | stop processing: n_tokens = 124, truncated = 0
+0.06.468.608 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.06.481.278 I slot launch_slot_: id  0 | task 563 | processing task, is_child = 0
+0.06.481.326 W slot   operator(): id  0 | task 563 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.06.481.327 W slot   operator(): id  0 | task 563 | n_past was set to 121
+0.06.585.280 W srv          stop: cancel task, id_task = 563
+0.06.585.340 I slot      release: id  0 | task 563 | stop processing: n_tokens = 124, truncated = 0
+0.06.588.779 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.06.601.838 I slot launch_slot_: id  0 | task 595 | processing task, is_child = 0
+0.06.601.883 W slot   operator(): id  0 | task 595 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.06.601.884 W slot   operator(): id  0 | task 595 | n_past was set to 121
+0.06.714.425 W srv          stop: cancel task, id_task = 595
+0.06.753.443 I slot      release: id  0 | task 595 | stop processing: n_tokens = 125, truncated = 0
+0.06.756.478 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.06.769.838 I slot launch_slot_: id  0 | task 647 | processing task, is_child = 0
+0.06.769.878 W slot   operator(): id  0 | task 647 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.06.769.878 W slot   operator(): id  0 | task 647 | n_past was set to 121
+0.06.879.895 W srv          stop: cancel task, id_task = 647
+0.06.915.990 I slot      release: id  0 | task 647 | stop processing: n_tokens = 125, truncated = 0
+0.06.919.933 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.06.932.541 I slot launch_slot_: id  0 | task 693 | processing task, is_child = 0
+0.06.932.580 W slot   operator(): id  0 | task 693 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.06.932.581 W slot   operator(): id  0 | task 693 | n_past was set to 121
+0.07.037.179 W srv          stop: cancel task, id_task = 693
+0.07.072.783 I slot      release: id  0 | task 693 | stop processing: n_tokens = 125, truncated = 0
+0.07.077.264 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.07.088.958 I slot launch_slot_: id  0 | task 743 | processing task, is_child = 0
+0.07.088.996 W slot   operator(): id  0 | task 743 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.088.996 W slot   operator(): id  0 | task 743 | n_past was set to 121
+0.07.190.688 W srv          stop: cancel task, id_task = 743
+0.07.190.835 I slot      release: id  0 | task 743 | stop processing: n_tokens = 124, truncated = 0
+0.07.195.057 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.07.207.080 I slot launch_slot_: id  0 | task 776 | processing task, is_child = 0
+0.07.207.121 W slot   operator(): id  0 | task 776 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.207.135 W slot   operator(): id  0 | task 776 | n_past was set to 121
+0.07.313.528 W srv          stop: cancel task, id_task = 776
+0.07.347.120 I slot      release: id  0 | task 776 | stop processing: n_tokens = 125, truncated = 0
+0.07.391.146 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.07.401.759 I slot launch_slot_: id  0 | task 823 | processing task, is_child = 0
+0.07.401.794 W slot   operator(): id  0 | task 823 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.401.794 W slot   operator(): id  0 | task 823 | n_past was set to 121
+0.07.465.131 W srv          stop: cancel task, id_task = 823
+0.07.499.632 I slot      release: id  0 | task 823 | stop processing: n_tokens = 124, truncated = 0
+0.07.502.361 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.07.507.556 I slot launch_slot_: id  0 | task 851 | processing task, is_child = 0
+0.07.507.619 W slot   operator(): id  0 | task 851 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.507.636 W slot   operator(): id  0 | task 851 | n_past was set to 121
+0.07.573.112 W srv          stop: cancel task, id_task = 851
+0.07.609.691 I slot      release: id  0 | task 851 | stop processing: n_tokens = 124, truncated = 0
+0.07.614.002 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.07.619.920 I slot launch_slot_: id  0 | task 886 | processing task, is_child = 0
+0.07.619.982 W slot   operator(): id  0 | task 886 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.619.999 W slot   operator(): id  0 | task 886 | n_past was set to 121
+0.07.682.136 W srv          stop: cancel task, id_task = 886
+0.07.712.185 I slot      release: id  0 | task 886 | stop processing: n_tokens = 124, truncated = 0
+0.07.715.792 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.07.721.272 I slot launch_slot_: id  0 | task 918 | processing task, is_child = 0
+0.07.721.307 W slot   operator(): id  0 | task 918 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.721.308 W slot   operator(): id  0 | task 918 | n_past was set to 121
+0.07.785.311 W srv          stop: cancel task, id_task = 918
+0.07.821.731 I slot      release: id  0 | task 918 | stop processing: n_tokens = 124, truncated = 0
+0.07.827.717 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.07.834.313 I slot launch_slot_: id  0 | task 956 | processing task, is_child = 0
+0.07.834.346 W slot   operator(): id  0 | task 956 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.834.356 W slot   operator(): id  0 | task 956 | n_past was set to 121
+0.07.900.396 W srv          stop: cancel task, id_task = 956
+0.07.939.813 I slot      release: id  0 | task 956 | stop processing: n_tokens = 124, truncated = 0
+0.07.944.846 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.07.951.066 I slot launch_slot_: id  0 | task 996 | processing task, is_child = 0
+0.07.951.101 W slot   operator(): id  0 | task 996 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.07.951.102 W slot   operator(): id  0 | task 996 | n_past was set to 121
+0.08.023.422 W srv          stop: cancel task, id_task = 996
+0.08.061.216 I slot      release: id  0 | task 996 | stop processing: n_tokens = 124, truncated = 0
+0.08.063.907 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.08.069.964 I slot launch_slot_: id  0 | task 1034 | processing task, is_child = 0
+0.08.070.006 W slot   operator(): id  0 | task 1034 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.070.019 W slot   operator(): id  0 | task 1034 | n_past was set to 121
+0.08.141.200 W srv          stop: cancel task, id_task = 1034
+0.08.141.353 I slot      release: id  0 | task 1034 | stop processing: n_tokens = 123, truncated = 0
+0.08.144.908 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.08.151.180 I slot launch_slot_: id  0 | task 1059 | processing task, is_child = 0
+0.08.151.223 W slot   operator(): id  0 | task 1059 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.151.264 W slot   operator(): id  0 | task 1059 | n_past was set to 121
+0.08.225.275 W srv          stop: cancel task, id_task = 1059
+0.08.260.852 I slot      release: id  0 | task 1059 | stop processing: n_tokens = 124, truncated = 0
+0.08.263.207 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.08.269.354 I slot launch_slot_: id  0 | task 1097 | processing task, is_child = 0
+0.08.269.400 W slot   operator(): id  0 | task 1097 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.269.401 W slot   operator(): id  0 | task 1097 | n_past was set to 121
+0.08.304.347 W srv          stop: cancel task, id_task = 1097
+0.08.337.987 I slot      release: id  0 | task 1097 | stop processing: n_tokens = 123, truncated = 0
+0.08.342.116 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.08.347.928 I slot launch_slot_: id  0 | task 1120 | processing task, is_child = 0
+0.08.347.969 W slot   operator(): id  0 | task 1120 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.347.981 W slot   operator(): id  0 | task 1120 | n_past was set to 121
+0.08.418.627 W srv          stop: cancel task, id_task = 1120
+0.08.454.996 I slot      release: id  0 | task 1120 | stop processing: n_tokens = 124, truncated = 0
+0.08.502.881 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.08.509.384 I slot launch_slot_: id  0 | task 1158 | processing task, is_child = 0
+0.08.509.431 W slot   operator(): id  0 | task 1158 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.509.432 W slot   operator(): id  0 | task 1158 | n_past was set to 121
+0.08.579.642 W srv          stop: cancel task, id_task = 1158
+0.08.618.733 I slot      release: id  0 | task 1158 | stop processing: n_tokens = 124, truncated = 0
+0.08.621.001 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.08.626.638 I slot launch_slot_: id  0 | task 1200 | processing task, is_child = 0
+0.08.626.675 W slot   operator(): id  0 | task 1200 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.626.685 W slot   operator(): id  0 | task 1200 | n_past was set to 121
+0.08.687.598 W srv          stop: cancel task, id_task = 1200
+0.08.720.071 I slot      release: id  0 | task 1200 | stop processing: n_tokens = 124, truncated = 0
+0.08.722.976 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.08.728.533 I slot launch_slot_: id  0 | task 1231 | processing task, is_child = 0
+0.08.728.593 W slot   operator(): id  0 | task 1231 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.728.610 W slot   operator(): id  0 | task 1231 | n_past was set to 121
+0.08.785.422 W srv          stop: cancel task, id_task = 1231
+0.08.817.213 I slot      release: id  0 | task 1231 | stop processing: n_tokens = 124, truncated = 0
+0.08.824.573 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.08.830.152 I slot launch_slot_: id  0 | task 1267 | processing task, is_child = 0
+0.08.830.192 W slot   operator(): id  0 | task 1267 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.830.193 W slot   operator(): id  0 | task 1267 | n_past was set to 121
+0.08.892.608 W srv          stop: cancel task, id_task = 1267
+0.08.927.306 I slot      release: id  0 | task 1267 | stop processing: n_tokens = 124, truncated = 0
+0.08.929.969 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.08.935.324 I slot launch_slot_: id  0 | task 1298 | processing task, is_child = 0
+0.08.935.388 W slot   operator(): id  0 | task 1298 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.08.935.405 W slot   operator(): id  0 | task 1298 | n_past was set to 121
+0.08.994.210 W srv          stop: cancel task, id_task = 1298
+0.09.026.871 I slot      release: id  0 | task 1298 | stop processing: n_tokens = 124, truncated = 0
+0.09.030.921 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.09.036.203 I slot launch_slot_: id  0 | task 1329 | processing task, is_child = 0
+0.09.036.325 W slot   operator(): id  0 | task 1329 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.036.343 W slot   operator(): id  0 | task 1329 | n_past was set to 121
+0.09.095.567 W srv          stop: cancel task, id_task = 1329
+0.09.127.356 I slot      release: id  0 | task 1329 | stop processing: n_tokens = 124, truncated = 0
+0.09.130.606 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.09.136.161 I slot launch_slot_: id  0 | task 1361 | processing task, is_child = 0
+0.09.136.322 W slot   operator(): id  0 | task 1361 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.136.342 W slot   operator(): id  0 | task 1361 | n_past was set to 121
+0.09.203.408 W srv          stop: cancel task, id_task = 1361
+0.09.240.477 I slot      release: id  0 | task 1361 | stop processing: n_tokens = 124, truncated = 0
+0.09.245.865 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.09.255.832 I slot launch_slot_: id  0 | task 1402 | processing task, is_child = 0
+0.09.255.868 W slot   operator(): id  0 | task 1402 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.255.868 W slot   operator(): id  0 | task 1402 | n_past was set to 121
+0.09.323.923 W srv          stop: cancel task, id_task = 1402
+0.09.323.978 I slot      release: id  0 | task 1402 | stop processing: n_tokens = 123, truncated = 0
+0.09.327.294 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.09.332.966 I slot launch_slot_: id  0 | task 1418 | processing task, is_child = 0
+0.09.333.006 W slot   operator(): id  0 | task 1418 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.333.007 W slot   operator(): id  0 | task 1418 | n_past was set to 121
+0.09.405.981 W srv          stop: cancel task, id_task = 1418
+0.09.441.352 I slot      release: id  0 | task 1418 | stop processing: n_tokens = 124, truncated = 0
+0.09.443.949 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.09.450.197 I slot launch_slot_: id  0 | task 1459 | processing task, is_child = 0
+0.09.450.255 W slot   operator(): id  0 | task 1459 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.450.256 W slot   operator(): id  0 | task 1459 | n_past was set to 121
+0.09.516.822 W srv          stop: cancel task, id_task = 1459
+0.09.516.871 I slot      release: id  0 | task 1459 | stop processing: n_tokens = 123, truncated = 0
+0.09.563.703 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.09.570.790 I slot launch_slot_: id  0 | task 1480 | processing task, is_child = 0
+0.09.570.829 W slot   operator(): id  0 | task 1480 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.570.830 W slot   operator(): id  0 | task 1480 | n_past was set to 121
+0.09.651.533 W srv          stop: cancel task, id_task = 1480
+0.09.692.199 I slot      release: id  0 | task 1480 | stop processing: n_tokens = 124, truncated = 0
+0.09.694.768 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.09.706.787 I slot launch_slot_: id  0 | task 1518 | processing task, is_child = 0
+0.09.706.821 W slot   operator(): id  0 | task 1518 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.706.821 W slot   operator(): id  0 | task 1518 | n_past was set to 121
+0.09.777.980 W srv          stop: cancel task, id_task = 1518
+0.09.813.578 I slot      release: id  0 | task 1518 | stop processing: n_tokens = 124, truncated = 0
+0.09.815.796 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.09.821.354 I slot launch_slot_: id  0 | task 1555 | processing task, is_child = 0
+0.09.821.387 W slot   operator(): id  0 | task 1555 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.821.388 W slot   operator(): id  0 | task 1555 | n_past was set to 121
+0.09.890.982 W srv          stop: cancel task, id_task = 1555
+0.09.928.009 I slot      release: id  0 | task 1555 | stop processing: n_tokens = 124, truncated = 0
+0.09.933.959 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.09.939.918 I slot launch_slot_: id  0 | task 1593 | processing task, is_child = 0
+0.09.939.954 W slot   operator(): id  0 | task 1593 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.09.939.955 W slot   operator(): id  0 | task 1593 | n_past was set to 121
+0.10.004.822 W srv          stop: cancel task, id_task = 1593
+0.10.004.907 I slot      release: id  0 | task 1593 | stop processing: n_tokens = 123, truncated = 0
+0.10.009.017 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.10.015.446 I slot launch_slot_: id  0 | task 1611 | processing task, is_child = 0
+0.10.015.482 W slot   operator(): id  0 | task 1611 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.015.483 W slot   operator(): id  0 | task 1611 | n_past was set to 121
+0.10.076.362 W srv          stop: cancel task, id_task = 1611
+0.10.109.510 I slot      release: id  0 | task 1611 | stop processing: n_tokens = 124, truncated = 0
+0.10.111.486 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.10.117.538 I slot launch_slot_: id  0 | task 1647 | processing task, is_child = 0
+0.10.117.578 W slot   operator(): id  0 | task 1647 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.117.579 W slot   operator(): id  0 | task 1647 | n_past was set to 121
+0.10.179.885 W srv          stop: cancel task, id_task = 1647
+0.10.179.972 I slot      release: id  0 | task 1647 | stop processing: n_tokens = 123, truncated = 0
+0.10.183.426 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.10.189.013 I slot launch_slot_: id  0 | task 1665 | processing task, is_child = 0
+0.10.189.047 W slot   operator(): id  0 | task 1665 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.189.048 W slot   operator(): id  0 | task 1665 | n_past was set to 121
+0.10.254.104 W srv          stop: cancel task, id_task = 1665
+0.10.254.166 I slot      release: id  0 | task 1665 | stop processing: n_tokens = 123, truncated = 0
+0.10.256.521 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.10.264.990 I slot launch_slot_: id  0 | task 1686 | processing task, is_child = 0
+0.10.265.032 W slot   operator(): id  0 | task 1686 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.265.033 W slot   operator(): id  0 | task 1686 | n_past was set to 121
+0.10.332.173 W srv          stop: cancel task, id_task = 1686
+0.10.370.065 I slot      release: id  0 | task 1686 | stop processing: n_tokens = 124, truncated = 0
+0.10.372.314 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.10.378.017 I slot launch_slot_: id  0 | task 1720 | processing task, is_child = 0
+0.10.378.052 W slot   operator(): id  0 | task 1720 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.378.052 W slot   operator(): id  0 | task 1720 | n_past was set to 121
+0.10.446.513 W srv          stop: cancel task, id_task = 1720
+0.10.446.565 I slot      release: id  0 | task 1720 | stop processing: n_tokens = 123, truncated = 0
+0.10.449.042 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.10.454.684 I slot launch_slot_: id  0 | task 1739 | processing task, is_child = 0
+0.10.454.718 W slot   operator(): id  0 | task 1739 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.454.719 W slot   operator(): id  0 | task 1739 | n_past was set to 121
+0.10.515.322 W srv          stop: cancel task, id_task = 1739
+0.10.548.153 I slot      release: id  0 | task 1739 | stop processing: n_tokens = 124, truncated = 0
+0.10.624.740 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.10.631.171 I slot launch_slot_: id  0 | task 1773 | processing task, is_child = 0
+0.10.631.251 W slot   operator(): id  0 | task 1773 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.631.253 W slot   operator(): id  0 | task 1773 | n_past was set to 121
+0.10.699.621 W srv          stop: cancel task, id_task = 1773
+0.10.737.035 I slot      release: id  0 | task 1773 | stop processing: n_tokens = 124, truncated = 0
+0.10.741.209 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.10.748.845 I slot launch_slot_: id  0 | task 1810 | processing task, is_child = 0
+0.10.748.889 W slot   operator(): id  0 | task 1810 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.748.890 W slot   operator(): id  0 | task 1810 | n_past was set to 121
+0.10.813.502 W srv          stop: cancel task, id_task = 1810
+0.10.848.522 I slot      release: id  0 | task 1810 | stop processing: n_tokens = 124, truncated = 0
+0.10.852.683 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.10.858.442 I slot launch_slot_: id  0 | task 1843 | processing task, is_child = 0
+0.10.858.521 W slot   operator(): id  0 | task 1843 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.858.541 W slot   operator(): id  0 | task 1843 | n_past was set to 121
+0.10.925.492 W srv          stop: cancel task, id_task = 1843
+0.10.962.162 I slot      release: id  0 | task 1843 | stop processing: n_tokens = 124, truncated = 0
+0.10.964.972 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.10.970.787 I slot launch_slot_: id  0 | task 1878 | processing task, is_child = 0
+0.10.970.868 W slot   operator(): id  0 | task 1878 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.10.970.901 W slot   operator(): id  0 | task 1878 | n_past was set to 121
+0.11.039.242 W srv          stop: cancel task, id_task = 1878
+0.11.080.404 I slot      release: id  0 | task 1878 | stop processing: n_tokens = 124, truncated = 0
+0.11.082.791 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.11.088.700 I slot launch_slot_: id  0 | task 1914 | processing task, is_child = 0
+0.11.088.742 W slot   operator(): id  0 | task 1914 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.088.743 W slot   operator(): id  0 | task 1914 | n_past was set to 121
+0.11.153.368 W srv          stop: cancel task, id_task = 1914
+0.11.189.146 I slot      release: id  0 | task 1914 | stop processing: n_tokens = 124, truncated = 0
+0.11.193.520 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.11.199.576 I slot launch_slot_: id  0 | task 1947 | processing task, is_child = 0
+0.11.199.618 W slot   operator(): id  0 | task 1947 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.199.619 W slot   operator(): id  0 | task 1947 | n_past was set to 121
+0.11.270.043 W srv          stop: cancel task, id_task = 1947
+0.11.307.314 I slot      release: id  0 | task 1947 | stop processing: n_tokens = 124, truncated = 0
+0.11.311.346 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.11.317.531 I slot launch_slot_: id  0 | task 1982 | processing task, is_child = 0
+0.11.317.571 W slot   operator(): id  0 | task 1982 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.317.572 W slot   operator(): id  0 | task 1982 | n_past was set to 121
+0.11.388.719 W srv          stop: cancel task, id_task = 1982
+0.11.388.805 I slot      release: id  0 | task 1982 | stop processing: n_tokens = 123, truncated = 0
+0.11.392.585 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.11.399.406 I slot launch_slot_: id  0 | task 2004 | processing task, is_child = 0
+0.11.399.440 W slot   operator(): id  0 | task 2004 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.399.441 W slot   operator(): id  0 | task 2004 | n_past was set to 121
+0.11.464.110 W srv          stop: cancel task, id_task = 2004
+0.11.501.514 I slot      release: id  0 | task 2004 | stop processing: n_tokens = 124, truncated = 0
+0.11.506.114 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.11.511.739 I slot launch_slot_: id  0 | task 2037 | processing task, is_child = 0
+0.11.511.773 W slot   operator(): id  0 | task 2037 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.511.774 W slot   operator(): id  0 | task 2037 | n_past was set to 121
+0.11.583.047 W srv          stop: cancel task, id_task = 2037
+0.11.622.310 I slot      release: id  0 | task 2037 | stop processing: n_tokens = 124, truncated = 0
+0.11.625.614 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.11.631.095 I slot launch_slot_: id  0 | task 2075 | processing task, is_child = 0
+0.11.631.152 W slot   operator(): id  0 | task 2075 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.631.169 W slot   operator(): id  0 | task 2075 | n_past was set to 121
+0.11.693.777 W srv          stop: cancel task, id_task = 2075
+0.11.726.476 I slot      release: id  0 | task 2075 | stop processing: n_tokens = 124, truncated = 0
+0.11.796.540 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.11.803.105 I slot launch_slot_: id  0 | task 2113 | processing task, is_child = 0
+0.11.803.145 W slot   operator(): id  0 | task 2113 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.803.146 W slot   operator(): id  0 | task 2113 | n_past was set to 121
+0.11.910.839 W srv          stop: cancel task, id_task = 2113
+0.11.940.701 I slot      release: id  0 | task 2113 | stop processing: n_tokens = 125, truncated = 0
+0.11.944.541 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.11.952.791 I slot launch_slot_: id  0 | task 2157 | processing task, is_child = 0
+0.11.952.816 W slot   operator(): id  0 | task 2157 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.11.952.816 W slot   operator(): id  0 | task 2157 | n_past was set to 121
+0.12.044.368 W srv          stop: cancel task, id_task = 2157
+0.12.076.124 I slot      release: id  0 | task 2157 | stop processing: n_tokens = 125, truncated = 0
+0.12.079.907 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.12.083.952 I slot launch_slot_: id  0 | task 2208 | processing task, is_child = 0
+0.12.083.983 W slot   operator(): id  0 | task 2208 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.12.083.984 W slot   operator(): id  0 | task 2208 | n_past was set to 121
+0.12.193.576 W srv          stop: cancel task, id_task = 2208
+0.12.232.742 I slot      release: id  0 | task 2208 | stop processing: n_tokens = 125, truncated = 0
+0.12.237.813 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.12.242.291 I slot launch_slot_: id  0 | task 2261 | processing task, is_child = 0
+0.12.242.319 W slot   operator(): id  0 | task 2261 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.12.242.320 W slot   operator(): id  0 | task 2261 | n_past was set to 121
+0.12.334.062 W srv          stop: cancel task, id_task = 2261
+0.12.366.896 I slot      release: id  0 | task 2261 | stop processing: n_tokens = 125, truncated = 0
+0.12.370.637 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.12.377.122 I slot launch_slot_: id  0 | task 2307 | processing task, is_child = 0
+0.12.377.176 W slot   operator(): id  0 | task 2307 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.12.377.177 W slot   operator(): id  0 | task 2307 | n_past was set to 121
+0.12.476.514 W srv          stop: cancel task, id_task = 2307
+0.12.511.071 I slot      release: id  0 | task 2307 | stop processing: n_tokens = 125, truncated = 0
+0.12.515.299 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.12.522.078 I slot launch_slot_: id  0 | task 2362 | processing task, is_child = 0
+0.12.522.164 W slot   operator(): id  0 | task 2362 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.12.522.185 W slot   operator(): id  0 | task 2362 | n_past was set to 121
+0.12.626.844 W srv          stop: cancel task, id_task = 2362
+0.12.659.877 I slot      release: id  0 | task 2362 | stop processing: n_tokens = 125, truncated = 0
+0.12.662.927 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.12.669.278 I slot launch_slot_: id  0 | task 2412 | processing task, is_child = 0
+0.12.669.352 W slot   operator(): id  0 | task 2412 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.12.669.371 W slot   operator(): id  0 | task 2412 | n_past was set to 121
+0.12.773.080 W srv          stop: cancel task, id_task = 2412
+0.12.808.500 I slot      release: id  0 | task 2412 | stop processing: n_tokens = 125, truncated = 0
+0.12.814.301 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.12.819.912 I slot launch_slot_: id  0 | task 2462 | processing task, is_child = 0
+0.12.819.955 W slot   operator(): id  0 | task 2462 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.12.819.956 W slot   operator(): id  0 | task 2462 | n_past was set to 121
+0.12.924.659 W srv          stop: cancel task, id_task = 2462
+0.12.959.304 I slot      release: id  0 | task 2462 | stop processing: n_tokens = 125, truncated = 0
+0.12.963.467 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.12.968.963 I slot launch_slot_: id  0 | task 2512 | processing task, is_child = 0
+0.12.968.999 W slot   operator(): id  0 | task 2512 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.12.969.000 W slot   operator(): id  0 | task 2512 | n_past was set to 121
+0.13.065.409 W srv          stop: cancel task, id_task = 2512
+0.13.095.066 I slot      release: id  0 | task 2512 | stop processing: n_tokens = 125, truncated = 0
+0.13.098.525 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.13.104.177 I slot launch_slot_: id  0 | task 2563 | processing task, is_child = 0
+0.13.104.213 W slot   operator(): id  0 | task 2563 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.13.104.214 W slot   operator(): id  0 | task 2563 | n_past was set to 121
+0.13.196.965 W srv          stop: cancel task, id_task = 2563
+0.13.230.167 I slot      release: id  0 | task 2563 | stop processing: n_tokens = 125, truncated = 0
+0.13.277.746 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.13.284.118 I slot launch_slot_: id  0 | task 2615 | processing task, is_child = 0
+0.13.284.173 W slot   operator(): id  0 | task 2615 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.13.284.173 W slot   operator(): id  0 | task 2615 | n_past was set to 121
+0.13.393.590 W srv          stop: cancel task, id_task = 2615
+0.13.424.923 I slot      release: id  0 | task 2615 | stop processing: n_tokens = 125, truncated = 0
+0.13.429.154 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.13.434.620 I slot launch_slot_: id  0 | task 2665 | processing task, is_child = 0
+0.13.434.661 W slot   operator(): id  0 | task 2665 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.13.434.662 W slot   operator(): id  0 | task 2665 | n_past was set to 121
+0.13.528.107 W srv          stop: cancel task, id_task = 2665
+0.13.557.649 I slot      release: id  0 | task 2665 | stop processing: n_tokens = 125, truncated = 0
+0.13.560.196 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.13.566.476 I slot launch_slot_: id  0 | task 2715 | processing task, is_child = 0
+0.13.566.550 W slot   operator(): id  0 | task 2715 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.13.566.567 W slot   operator(): id  0 | task 2715 | n_past was set to 121
+0.13.677.479 W srv          stop: cancel task, id_task = 2715
+0.13.711.926 I slot      release: id  0 | task 2715 | stop processing: n_tokens = 125, truncated = 0
+0.13.714.794 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.13.721.662 I slot launch_slot_: id  0 | task 2772 | processing task, is_child = 0
+0.13.721.730 W slot   operator(): id  0 | task 2772 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.13.721.748 W slot   operator(): id  0 | task 2772 | n_past was set to 121
+0.13.814.813 W srv          stop: cancel task, id_task = 2772
+0.13.814.884 I slot      release: id  0 | task 2772 | stop processing: n_tokens = 124, truncated = 0
+0.13.818.180 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.13.823.685 I slot launch_slot_: id  0 | task 2802 | processing task, is_child = 0
+0.13.823.722 W slot   operator(): id  0 | task 2802 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.13.823.722 W slot   operator(): id  0 | task 2802 | n_past was set to 121
+0.13.926.751 W srv          stop: cancel task, id_task = 2802
+0.13.963.142 I slot      release: id  0 | task 2802 | stop processing: n_tokens = 125, truncated = 0
+0.13.968.645 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.13.974.372 I slot launch_slot_: id  0 | task 2855 | processing task, is_child = 0
+0.13.974.407 W slot   operator(): id  0 | task 2855 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.13.974.408 W slot   operator(): id  0 | task 2855 | n_past was set to 121
+0.14.082.488 W srv          stop: cancel task, id_task = 2855
+0.14.125.150 I slot      release: id  0 | task 2855 | stop processing: n_tokens = 125, truncated = 0
+0.14.129.119 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.14.133.678 I slot launch_slot_: id  0 | task 2903 | processing task, is_child = 0
+0.14.133.707 W slot   operator(): id  0 | task 2903 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.14.133.708 W slot   operator(): id  0 | task 2903 | n_past was set to 121
+0.14.220.555 W srv          stop: cancel task, id_task = 2903
+0.14.220.590 I slot      release: id  0 | task 2903 | stop processing: n_tokens = 124, truncated = 0
+0.14.224.046 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.14.229.249 I slot launch_slot_: id  0 | task 2934 | processing task, is_child = 0
+0.14.229.275 W slot   operator(): id  0 | task 2934 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.14.229.276 W slot   operator(): id  0 | task 2934 | n_past was set to 121
+0.14.316.773 W srv          stop: cancel task, id_task = 2934
+0.14.316.820 I slot      release: id  0 | task 2934 | stop processing: n_tokens = 124, truncated = 0
+0.14.321.377 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.14.326.329 I slot launch_slot_: id  0 | task 2962 | processing task, is_child = 0
+0.14.326.361 W slot   operator(): id  0 | task 2962 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.14.326.362 W slot   operator(): id  0 | task 2962 | n_past was set to 121
+0.14.419.356 W srv          stop: cancel task, id_task = 2962
+0.14.452.100 I slot      release: id  0 | task 2962 | stop processing: n_tokens = 125, truncated = 0
+0.14.455.809 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.14.460.354 I slot launch_slot_: id  0 | task 3015 | processing task, is_child = 0
+0.14.460.376 W slot   operator(): id  0 | task 3015 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.14.460.376 W slot   operator(): id  0 | task 3015 | n_past was set to 121
+0.14.553.692 W srv          stop: cancel task, id_task = 3015
+0.14.589.588 I slot      release: id  0 | task 3015 | stop processing: n_tokens = 125, truncated = 0
+0.14.638.490 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.14.643.725 I slot launch_slot_: id  0 | task 3071 | processing task, is_child = 0
+0.14.643.757 W slot   operator(): id  0 | task 3071 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.14.643.758 W slot   operator(): id  0 | task 3071 | n_past was set to 121
+0.14.745.595 W srv          stop: cancel task, id_task = 3071
+0.14.745.649 I slot      release: id  0 | task 3071 | stop processing: n_tokens = 124, truncated = 0
+0.14.749.708 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.14.754.600 I slot launch_slot_: id  0 | task 3105 | processing task, is_child = 0
+0.14.754.628 W slot   operator(): id  0 | task 3105 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.14.754.629 W slot   operator(): id  0 | task 3105 | n_past was set to 121
+0.14.853.001 W srv          stop: cancel task, id_task = 3105
+0.14.887.593 I slot      release: id  0 | task 3105 | stop processing: n_tokens = 125, truncated = 0
+0.14.890.505 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.14.895.425 I slot launch_slot_: id  0 | task 3162 | processing task, is_child = 0
+0.14.895.478 W slot   operator(): id  0 | task 3162 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.14.895.495 W slot   operator(): id  0 | task 3162 | n_past was set to 121
+0.14.994.003 W srv          stop: cancel task, id_task = 3162
+0.15.028.057 I slot      release: id  0 | task 3162 | stop processing: n_tokens = 125, truncated = 0
+0.15.030.930 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.15.035.420 I slot launch_slot_: id  0 | task 3215 | processing task, is_child = 0
+0.15.035.433 W slot   operator(): id  0 | task 3215 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.035.434 W slot   operator(): id  0 | task 3215 | n_past was set to 121
+0.15.129.482 W srv          stop: cancel task, id_task = 3215
+0.15.129.535 I slot      release: id  0 | task 3215 | stop processing: n_tokens = 124, truncated = 0
+0.15.131.386 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.15.136.990 I slot launch_slot_: id  0 | task 3251 | processing task, is_child = 0
+0.15.137.022 W slot   operator(): id  0 | task 3251 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.137.023 W slot   operator(): id  0 | task 3251 | n_past was set to 121
+0.15.228.403 W srv          stop: cancel task, id_task = 3251
+0.15.228.474 I slot      release: id  0 | task 3251 | stop processing: n_tokens = 124, truncated = 0
+0.15.231.761 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.15.236.953 I slot launch_slot_: id  0 | task 3283 | processing task, is_child = 0
+0.15.236.988 W slot   operator(): id  0 | task 3283 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.236.989 W slot   operator(): id  0 | task 3283 | n_past was set to 121
+0.15.332.494 W srv          stop: cancel task, id_task = 3283
+0.15.332.512 I slot      release: id  0 | task 3283 | stop processing: n_tokens = 124, truncated = 0
+0.15.335.516 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.15.340.375 I slot launch_slot_: id  0 | task 3317 | processing task, is_child = 0
+0.15.340.400 W slot   operator(): id  0 | task 3317 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.340.401 W slot   operator(): id  0 | task 3317 | n_past was set to 121
+0.15.422.850 W srv          stop: cancel task, id_task = 3317
+0.15.453.321 I slot      release: id  0 | task 3317 | stop processing: n_tokens = 125, truncated = 0
+0.15.458.376 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.15.464.005 I slot launch_slot_: id  0 | task 3368 | processing task, is_child = 0
+0.15.464.061 W slot   operator(): id  0 | task 3368 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.464.062 W slot   operator(): id  0 | task 3368 | n_past was set to 121
+0.15.556.115 W srv          stop: cancel task, id_task = 3368
+0.15.584.018 I slot      release: id  0 | task 3368 | stop processing: n_tokens = 125, truncated = 0
+0.15.586.429 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.15.590.700 I slot launch_slot_: id  0 | task 3418 | processing task, is_child = 0
+0.15.590.724 W slot   operator(): id  0 | task 3418 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.590.725 W slot   operator(): id  0 | task 3418 | n_past was set to 121
+0.15.677.629 W srv          stop: cancel task, id_task = 3418
+0.15.677.665 I slot      release: id  0 | task 3418 | stop processing: n_tokens = 124, truncated = 0
+0.15.680.164 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.15.685.257 I slot launch_slot_: id  0 | task 3447 | processing task, is_child = 0
+0.15.685.283 W slot   operator(): id  0 | task 3447 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.685.284 W slot   operator(): id  0 | task 3447 | n_past was set to 121
+0.15.771.578 W srv          stop: cancel task, id_task = 3447
+0.15.801.742 I slot      release: id  0 | task 3447 | stop processing: n_tokens = 125, truncated = 0
+0.15.863.790 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.15.868.442 I slot launch_slot_: id  0 | task 3498 | processing task, is_child = 0
+0.15.868.470 W slot   operator(): id  0 | task 3498 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.868.471 W slot   operator(): id  0 | task 3498 | n_past was set to 121
+0.15.959.052 W srv          stop: cancel task, id_task = 3498
+0.15.992.570 I slot      release: id  0 | task 3498 | stop processing: n_tokens = 125, truncated = 0
+0.15.995.522 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.15.999.532 I slot launch_slot_: id  0 | task 3545 | processing task, is_child = 0
+0.15.999.579 W slot   operator(): id  0 | task 3545 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.15.999.595 W slot   operator(): id  0 | task 3545 | n_past was set to 121
+0.16.078.169 W srv          stop: cancel task, id_task = 3545
+0.16.104.908 I slot      release: id  0 | task 3545 | stop processing: n_tokens = 125, truncated = 0
+0.16.108.092 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.112.113 I slot launch_slot_: id  0 | task 3593 | processing task, is_child = 0
+0.16.112.157 W slot   operator(): id  0 | task 3593 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.112.172 W slot   operator(): id  0 | task 3593 | n_past was set to 121
+0.16.191.106 W srv          stop: cancel task, id_task = 3593
+0.16.218.419 I slot      release: id  0 | task 3593 | stop processing: n_tokens = 125, truncated = 0
+0.16.222.117 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.226.274 I slot launch_slot_: id  0 | task 3643 | processing task, is_child = 0
+0.16.226.301 W slot   operator(): id  0 | task 3643 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.226.302 W slot   operator(): id  0 | task 3643 | n_past was set to 121
+0.16.310.160 W srv          stop: cancel task, id_task = 3643
+0.16.337.180 I slot      release: id  0 | task 3643 | stop processing: n_tokens = 125, truncated = 0
+0.16.339.378 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.343.899 I slot launch_slot_: id  0 | task 3690 | processing task, is_child = 0
+0.16.343.926 W slot   operator(): id  0 | task 3690 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.343.927 W slot   operator(): id  0 | task 3690 | n_past was set to 121
+0.16.432.519 W srv          stop: cancel task, id_task = 3690
+0.16.462.877 I slot      release: id  0 | task 3690 | stop processing: n_tokens = 125, truncated = 0
+0.16.467.750 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.473.248 I slot launch_slot_: id  0 | task 3742 | processing task, is_child = 0
+0.16.473.280 W slot   operator(): id  0 | task 3742 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.473.280 W slot   operator(): id  0 | task 3742 | n_past was set to 121
+0.16.568.728 W srv          stop: cancel task, id_task = 3742
+0.16.598.209 I slot      release: id  0 | task 3742 | stop processing: n_tokens = 125, truncated = 0
+0.16.601.383 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.611.012 I slot launch_slot_: id  0 | task 3800 | processing task, is_child = 0
+0.16.611.071 W slot   operator(): id  0 | task 3800 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.611.086 W slot   operator(): id  0 | task 3800 | n_past was set to 121
+0.16.688.440 W srv          stop: cancel task, id_task = 3800
+0.16.719.265 I slot      release: id  0 | task 3800 | stop processing: n_tokens = 125, truncated = 0
+0.16.722.342 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.728.146 I slot launch_slot_: id  0 | task 3841 | processing task, is_child = 0
+0.16.728.214 W slot   operator(): id  0 | task 3841 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.728.258 W slot   operator(): id  0 | task 3841 | n_past was set to 121
+0.16.818.793 W srv          stop: cancel task, id_task = 3841
+0.16.848.408 I slot      release: id  0 | task 3841 | stop processing: n_tokens = 125, truncated = 0
+0.16.851.982 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.857.106 I slot launch_slot_: id  0 | task 3894 | processing task, is_child = 0
+0.16.857.161 W slot   operator(): id  0 | task 3894 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.857.176 W slot   operator(): id  0 | task 3894 | n_past was set to 121
+0.16.940.858 W srv          stop: cancel task, id_task = 3894
+0.16.969.747 I slot      release: id  0 | task 3894 | stop processing: n_tokens = 125, truncated = 0
+0.16.972.190 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.120
+0.16.977.874 I slot launch_slot_: id  0 | task 3938 | processing task, is_child = 0
+0.16.977.909 W slot   operator(): id  0 | task 3938 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.16.977.910 W slot   operator(): id  0 | task 3938 | n_past was set to 121
+0.17.092.367 W srv          stop: cancel task, id_task = 3938
+0.17.119.000 I slot      release: id  0 | task 3938 | stop processing: n_tokens = 126, truncated = 0
+0.17.175.491 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.119
+0.17.180.330 I slot launch_slot_: id  0 | task 4003 | processing task, is_child = 0
+0.17.180.362 W slot   operator(): id  0 | task 4003 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.180.363 W slot   operator(): id  0 | task 4003 | n_past was set to 121
+0.17.237.392 W srv          stop: cancel task, id_task = 4003
+0.17.271.818 I slot      release: id  0 | task 4003 | stop processing: n_tokens = 124, truncated = 0
+0.17.277.699 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.17.282.915 I slot launch_slot_: id  0 | task 4041 | processing task, is_child = 0
+0.17.282.949 W slot   operator(): id  0 | task 4041 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.282.960 W slot   operator(): id  0 | task 4041 | n_past was set to 121
+0.17.345.083 W srv          stop: cancel task, id_task = 4041
+0.17.376.304 I slot      release: id  0 | task 4041 | stop processing: n_tokens = 124, truncated = 0
+0.17.379.774 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.17.384.789 I slot launch_slot_: id  0 | task 4072 | processing task, is_child = 0
+0.17.384.816 W slot   operator(): id  0 | task 4072 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.384.817 W slot   operator(): id  0 | task 4072 | n_past was set to 121
+0.17.438.479 W srv          stop: cancel task, id_task = 4072
+0.17.438.536 I slot      release: id  0 | task 4072 | stop processing: n_tokens = 123, truncated = 0
+0.17.443.815 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.17.448.657 I slot launch_slot_: id  0 | task 4086 | processing task, is_child = 0
+0.17.448.687 W slot   operator(): id  0 | task 4086 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.448.687 W slot   operator(): id  0 | task 4086 | n_past was set to 121
+0.17.504.768 W srv          stop: cancel task, id_task = 4086
+0.17.534.068 I slot      release: id  0 | task 4086 | stop processing: n_tokens = 124, truncated = 0
+0.17.536.132 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.17.541.576 I slot launch_slot_: id  0 | task 4119 | processing task, is_child = 0
+0.17.541.608 W slot   operator(): id  0 | task 4119 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.541.609 W slot   operator(): id  0 | task 4119 | n_past was set to 121
+0.17.612.614 W srv          stop: cancel task, id_task = 4119
+0.17.645.198 I slot      release: id  0 | task 4119 | stop processing: n_tokens = 124, truncated = 0
+0.17.649.659 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.17.656.387 I slot launch_slot_: id  0 | task 4158 | processing task, is_child = 0
+0.17.656.418 W slot   operator(): id  0 | task 4158 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.656.419 W slot   operator(): id  0 | task 4158 | n_past was set to 121
+0.17.715.199 W srv          stop: cancel task, id_task = 4158
+0.17.747.599 I slot      release: id  0 | task 4158 | stop processing: n_tokens = 124, truncated = 0
+0.17.749.811 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.17.756.070 I slot launch_slot_: id  0 | task 4193 | processing task, is_child = 0
+0.17.756.107 W slot   operator(): id  0 | task 4193 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.756.116 W slot   operator(): id  0 | task 4193 | n_past was set to 121
+0.17.819.768 W srv          stop: cancel task, id_task = 4193
+0.17.858.525 I slot      release: id  0 | task 4193 | stop processing: n_tokens = 124, truncated = 0
+0.17.861.833 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.17.867.295 I slot launch_slot_: id  0 | task 4228 | processing task, is_child = 0
+0.17.867.317 W slot   operator(): id  0 | task 4228 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.867.318 W slot   operator(): id  0 | task 4228 | n_past was set to 121
+0.17.924.660 W srv          stop: cancel task, id_task = 4228
+0.17.950.439 I slot      release: id  0 | task 4228 | stop processing: n_tokens = 124, truncated = 0
+0.17.952.799 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.17.957.271 I slot launch_slot_: id  0 | task 4261 | processing task, is_child = 0
+0.17.957.297 W slot   operator(): id  0 | task 4261 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.17.957.297 W slot   operator(): id  0 | task 4261 | n_past was set to 121
+0.18.011.559 W srv          stop: cancel task, id_task = 4261
+0.18.043.795 I slot      release: id  0 | task 4261 | stop processing: n_tokens = 124, truncated = 0
+0.18.049.406 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.053.374 I slot launch_slot_: id  0 | task 4297 | processing task, is_child = 0
+0.18.053.398 W slot   operator(): id  0 | task 4297 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.053.398 W slot   operator(): id  0 | task 4297 | n_past was set to 121
+0.18.116.310 W srv          stop: cancel task, id_task = 4297
+0.18.146.810 I slot      release: id  0 | task 4297 | stop processing: n_tokens = 124, truncated = 0
+0.18.189.001 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.193.680 I slot launch_slot_: id  0 | task 4330 | processing task, is_child = 0
+0.18.193.709 W slot   operator(): id  0 | task 4330 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.193.710 W slot   operator(): id  0 | task 4330 | n_past was set to 121
+0.18.249.295 W srv          stop: cancel task, id_task = 4330
+0.18.276.141 I slot      release: id  0 | task 4330 | stop processing: n_tokens = 124, truncated = 0
+0.18.278.445 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.283.382 I slot launch_slot_: id  0 | task 4365 | processing task, is_child = 0
+0.18.283.440 W slot   operator(): id  0 | task 4365 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.283.457 W slot   operator(): id  0 | task 4365 | n_past was set to 121
+0.18.336.785 W srv          stop: cancel task, id_task = 4365
+0.18.368.606 I slot      release: id  0 | task 4365 | stop processing: n_tokens = 124, truncated = 0
+0.18.372.163 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.377.466 I slot launch_slot_: id  0 | task 4400 | processing task, is_child = 0
+0.18.377.525 W slot   operator(): id  0 | task 4400 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.377.543 W slot   operator(): id  0 | task 4400 | n_past was set to 121
+0.18.431.694 W srv          stop: cancel task, id_task = 4400
+0.18.457.856 I slot      release: id  0 | task 4400 | stop processing: n_tokens = 124, truncated = 0
+0.18.460.135 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.469.842 I slot launch_slot_: id  0 | task 4428 | processing task, is_child = 0
+0.18.469.880 W slot   operator(): id  0 | task 4428 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.469.881 W slot   operator(): id  0 | task 4428 | n_past was set to 121
+0.18.532.448 W srv          stop: cancel task, id_task = 4428
+0.18.532.490 I slot      release: id  0 | task 4428 | stop processing: n_tokens = 123, truncated = 0
+0.18.535.945 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.18.541.295 I slot launch_slot_: id  0 | task 4452 | processing task, is_child = 0
+0.18.541.326 W slot   operator(): id  0 | task 4452 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.541.327 W slot   operator(): id  0 | task 4452 | n_past was set to 121
+0.18.595.370 W srv          stop: cancel task, id_task = 4452
+0.18.636.494 I slot      release: id  0 | task 4452 | stop processing: n_tokens = 124, truncated = 0
+0.18.641.985 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.648.354 I slot launch_slot_: id  0 | task 4477 | processing task, is_child = 0
+0.18.648.389 W slot   operator(): id  0 | task 4477 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.648.389 W slot   operator(): id  0 | task 4477 | n_past was set to 121
+0.18.703.868 W srv          stop: cancel task, id_task = 4477
+0.18.703.943 I slot      release: id  0 | task 4477 | stop processing: n_tokens = 123, truncated = 0
+0.18.707.256 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.18.712.460 I slot launch_slot_: id  0 | task 4490 | processing task, is_child = 0
+0.18.712.486 W slot   operator(): id  0 | task 4490 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.712.486 W slot   operator(): id  0 | task 4490 | n_past was set to 121
+0.18.769.434 W srv          stop: cancel task, id_task = 4490
+0.18.798.182 I slot      release: id  0 | task 4490 | stop processing: n_tokens = 124, truncated = 0
+0.18.802.546 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.807.448 I slot launch_slot_: id  0 | task 4518 | processing task, is_child = 0
+0.18.807.478 W slot   operator(): id  0 | task 4518 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.807.479 W slot   operator(): id  0 | task 4518 | n_past was set to 121
+0.18.860.643 W srv          stop: cancel task, id_task = 4518
+0.18.860.688 I slot      release: id  0 | task 4518 | stop processing: n_tokens = 123, truncated = 0
+0.18.863.573 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.122
+0.18.868.723 I slot launch_slot_: id  0 | task 4534 | processing task, is_child = 0
+0.18.868.753 W slot   operator(): id  0 | task 4534 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.868.753 W slot   operator(): id  0 | task 4534 | n_past was set to 121
+0.18.924.553 W srv          stop: cancel task, id_task = 4534
+0.18.952.171 I slot      release: id  0 | task 4534 | stop processing: n_tokens = 124, truncated = 0
+0.18.954.956 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.123 (> 0.100 thold), f_keep = 0.121
+0.18.960.063 I slot launch_slot_: id  0 | task 4557 | processing task, is_child = 0
+0.18.960.095 W slot   operator(): id  0 | task 4557 | need to evaluate at least 1 token for each active slot (n_past = 122, task.n_tokens() = 122)
+0.18.960.096 W slot   operator(): id  0 | task 4557 | n_past was set to 121
+0.19.011.120 W srv          stop: cancel task, id_task = 4557
+0.19.040.214 I slot      release: id  0 | task 4557 | stop processing: n_tokens = 124, truncated = 0
+0.19.070.110 I srv    operator(): operator(): cleaning up before exit...
