@@ -301,13 +301,14 @@ fn a_send_to_a_peer_that_has_gone_does_not_fail_later_receives() {
     giong::block_on(async {
         let (server, server_addr) = socket();
         let (client, client_addr) = socket();
-        // Bound before the gone port is free, so it cannot take that port
-        // and receive its own late replies (seen once: 10 bytes from the
-        // gone address instead of the client's 5).
         let (second, second_addr) = socket();
-        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let gone_addr = gone.local_addr().unwrap();
-        drop(gone);
+        // A port the kernel never hands out for port 0: a closed port-0
+        // port would be given to the next socket bound to port 0, in this
+        // test or in one running alongside, and the late replies would
+        // arrive there (seen here: 10 bytes from the gone address instead of
+        // the client's 5; in #997, `an_unread_socket_does_not_pin_the_buffer_pool`
+        // got "late reply" instead of its own datagram).
+        let gone_addr = port_outside_ephemeral_range([127, 0, 0, 1]);
         for _ in 0..3 {
             server
                 .send_to(b"late reply".to_vec(), gone_addr)
@@ -883,11 +884,17 @@ fn an_unread_socket_does_not_pin_the_buffer_pool() {
 
             for round in 0..50u8 {
                 sender.send_to(vec![round; 100], busy_addr).await.0.unwrap();
-                let got = timeout(Duration::from_secs(5), busy.recv())
+                let (got, from) = timeout(Duration::from_secs(5), busy.recv_from())
                     .await
                     .expect("starved by a socket that is not being read")
                     .unwrap();
-                assert!(got.len() == 100 && got.iter().all(|&b| b == round));
+                assert!(
+                    from == sender_addr && got.len() == 100 && got.iter().all(|&b| b == round),
+                    "round {round}: {} bytes from {from} (the sender is {sender_addr}), \
+                     starting {:?}",
+                    got.len(),
+                    String::from_utf8_lossy(&got[..got.len().min(32)]),
+                );
             }
 
             for i in 0..COUNT {
