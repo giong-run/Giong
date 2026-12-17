@@ -4,6 +4,7 @@
 # issue closes, the entry no longer counts, and the line goes in the pull request that
 # fixes it.
 #
+1011 a_client_that_leaves_a_parked_connection_meanwhile_is_let_go
 # ISSUE  TEST NAME (a Python regular expression, matched against the whole name libtest
 #        prints under "failures:")
 1008 http2_stays_with_the_connections_own_worker
