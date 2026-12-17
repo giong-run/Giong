@@ -10,6 +10,14 @@
 //! with how long it had then been late without one sleep on time in
 //! between. That thread does nothing else, so its sleeps are late when the
 //! machine is, and not when the code under test is slow.
+//!
+//! A thread that sleeps is not kept waiting when the code under test has to
+//! share a CPU with other busy threads, though: the scheduler runs a thread
+//! that wakes from a sleep at once, ahead of those that keep a CPU busy.
+//! So on Linux the witness also reads how long the threads given to
+//! [`Pauses::include`] waited for a CPU (the kernel's `run_delay`, in
+//! `/proc/self/task/<tid>/schedstat`) during each of its sleeps, and
+//! [`Pauses::longest_since`] counts what one of them waited in all.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,12 +34,23 @@ const TICK: Duration = Duration::from_millis(20);
 /// How long a late sleep is kept.
 const KEEP: Duration = Duration::from_secs(60);
 
+/// Threads whose waits for a CPU count: the kernel's number for each, and
+/// what it had waited in all at the last look, in nanoseconds.
+type Watched = Mutex<Vec<(i32, Option<u64>)>>;
+
 /// The witness thread and what it saw. Dropping it ends the thread.
 pub struct Pauses {
     stop: Arc<AtomicBool>,
+    /// The threads whose waits for a CPU count, with what they had waited
+    /// in all at the last look (Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    threads: Arc<Watched>,
     /// When each late sleep ended, and for how long sleeps had then been
     /// late one after the other.
     late: Arc<Mutex<VecDeque<(Instant, Duration)>>>,
+    /// When each sleep in which an included thread waited for a CPU ended,
+    /// and the longest such wait of one thread during it.
+    waits: Arc<Mutex<VecDeque<(Instant, Duration)>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -41,7 +60,10 @@ impl Pauses {
     pub fn watch(over: Duration) -> Pauses {
         let stop = Arc::new(AtomicBool::new(false));
         let late = Arc::new(Mutex::new(VecDeque::new()));
-        let (stopped, seen) = (stop.clone(), late.clone());
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let waits = Arc::new(Mutex::new(VecDeque::new()));
+        let (stopped, seen, watched, waited) =
+            (stop.clone(), late.clone(), threads.clone(), waits.clone());
         let thread = std::thread::Builder::new()
             .name("pause-witness".into())
             .spawn(move || {
@@ -52,36 +74,94 @@ impl Pauses {
                     let due = Instant::now() + TICK;
                     std::thread::sleep(TICK);
                     let end = Instant::now();
+                    let wait = cpu_waits(&watched);
+                    if !wait.is_zero() {
+                        keep(&mut waited.lock().unwrap(), end, wait);
+                    }
                     if end.saturating_duration_since(due) <= over {
                         late_since = None;
                         continue;
                     }
                     let since = *late_since.get_or_insert(due);
-                    let mut seen = seen.lock().unwrap();
-                    while seen.front().is_some_and(|&(at, _)| at + KEEP < end) {
-                        seen.pop_front();
-                    }
-                    seen.push_back((end, end.duration_since(since)));
+                    keep(&mut seen.lock().unwrap(), end, end.duration_since(since));
                 }
             })
             .unwrap();
         Pauses {
             stop,
+            threads,
             late,
+            waits,
             thread: Some(thread),
         }
     }
 
+    /// Counts the waits for a CPU of thread `tid` (the kernel's number for
+    /// it, from `gettid`) from now on. Linux only.
+    #[cfg(target_os = "linux")]
+    pub fn include(&self, tid: i32) {
+        let now = run_delay(tid);
+        self.threads.lock().unwrap().push((tid, now));
+    }
+
     /// The longest time for which every sleep was late, among those that
-    /// ended at or after `since`: zero when none was.
+    /// ended at or after `since`, or, if longer, what an included thread
+    /// waited for a CPU in all during the sleeps that ended then: zero when
+    /// neither happened.
     pub fn longest_since(&self, since: Instant) -> Duration {
-        let seen = self.late.lock().unwrap();
-        seen.iter()
+        let late = self.late.lock().unwrap();
+        let slept = late
+            .iter()
             .filter(|&&(at, _)| at >= since)
             .map(|&(_, span)| span)
             .max()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let waits = self.waits.lock().unwrap();
+        let waited = waits
+            .iter()
+            .filter(|&&(at, _)| at >= since)
+            .map(|&(_, wait)| wait)
+            .sum();
+        slept.max(waited)
     }
+}
+
+/// Adds `(at, span)` to `list` and drops what is older than [`KEEP`].
+fn keep(list: &mut VecDeque<(Instant, Duration)>, at: Instant, span: Duration) {
+    while list.front().is_some_and(|&(t, _)| t + KEEP < at) {
+        list.pop_front();
+    }
+    list.push_back((at, span));
+}
+
+/// The longest of the waits for a CPU that each included thread has had
+/// since the last call (zero outside Linux).
+fn cpu_waits(threads: &Watched) -> Duration {
+    let mut longest = Duration::ZERO;
+    #[cfg(target_os = "linux")]
+    for (tid, last) in threads.lock().unwrap().iter_mut() {
+        let now = run_delay(*tid);
+        if let (Some(now), Some(before)) = (now, *last) {
+            longest = longest.max(Duration::from_nanos(now.saturating_sub(before)));
+        }
+        *last = now;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = threads;
+    longest
+}
+
+/// How long thread `tid` of this process has waited for a CPU in all, in
+/// nanoseconds: the second field of its `schedstat`. `None` once the
+/// thread has ended, or where the kernel keeps no such count.
+#[cfg(target_os = "linux")]
+fn run_delay(tid: i32) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat"))
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 impl Drop for Pauses {

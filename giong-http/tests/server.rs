@@ -89,6 +89,18 @@ impl TestServer {
         rx.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
+    /// The kernel's number for the server's worker thread, for
+    /// [`Pauses::include`]. Linux only.
+    #[cfg(target_os = "linux")]
+    fn worker_thread(&self) -> i32 {
+        let (tx, rx) = mpsc::channel();
+        drop(self.handle.spawn_on(0, move || async move {
+            // SAFETY: `gettid` takes no arguments and cannot fail.
+            let _ = tx.send(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+        }));
+        rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
     /// Waits until the worker runs `tasks` tasks (counting the one that
     /// counts them), as when every idle connection has parked.
     fn wait_for_tasks(&self, tasks: usize) {
@@ -1530,24 +1542,39 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
 /// server admits less (138 ms on a macOS runner, #926) makes ready work
 /// wait exactly as a worker that has fallen behind does, and the server is
 /// right to refuse then. So a witness thread measures how late the machine
-/// runs a thread that only sleeps, and a refusal counts against the server
-/// unless the machine kept that thread late for that long just before it.
+/// runs a thread that only sleeps, and, on Linux, how long the worker
+/// itself waited for a CPU; a refusal counts against the server unless the
+/// sleeps were late for that long one after the other, or the worker waited
+/// that long in all, just before it. The sleeper alone misses a worker that
+/// has to share its CPU: the scheduler runs a thread that wakes from a
+/// sleep at once, ahead of the threads that keep a CPU busy, so it stays on
+/// time while the worker waits (#1000: 110 ms under ThreadSanitizer, with
+/// the other tests of this file on the same CPUs).
 #[test]
 fn a_worker_that_keeps_up_refuses_nothing() {
-    /// `max_queue_delay`, and what the witness counts as a late sleep.
-    const TARGET: Duration = Duration::from_millis(5);
+    /// `max_queue_delay`. Under ThreadSanitizer every request costs the
+    /// worker about ten times as long (this test alone, on one CPU: 1.6 s
+    /// against 0.16 s of a release build), and so does the wait of what is
+    /// queued behind it: the target grows with it, so that the same load
+    /// is the same share of what the worker can do (#1000).
+    const TARGET: Duration = Duration::from_millis(if cfg!(giong_tsan) { 50 } else { 5 });
+    /// What the witness counts as a late sleep: the shortest target.
+    const OVER: Duration = Duration::from_millis(5);
     /// For how long the witness must have been late, one sleep after the
-    /// other, to excuse a refusal: half of the 100 ms that a wait above the
-    /// target must last before the server admits less (`STANDING` in
-    /// src/overload.rs), since the witness and the worker are not kept
-    /// from running at exactly the same moments.
+    /// other, or the worker must have waited for a CPU in all, to excuse a
+    /// refusal: half of the 100 ms that a wait above the target must last
+    /// before the server admits less (`STANDING` in src/overload.rs), since
+    /// the witness and the worker are not kept from running at exactly the
+    /// same moments.
     const LATE: Duration = Duration::from_millis(50);
     /// How far back it may lie: the server admits everything again within
     /// half a second after the wait is back below the target.
     const BACK: Duration = Duration::from_secs(1);
 
-    let pauses = Pauses::watch(TARGET);
+    let pauses = Pauses::watch(OVER);
     let server = TestServer::start(Server::new().max_queue_delay(TARGET), echo);
+    #[cfg(target_os = "linux")]
+    pauses.include(server.worker_thread());
     let mut clients: Vec<Client> = (0..4).map(|_| server.client()).collect();
     let mut excused = 0;
     for round in 0..300 {
@@ -1567,7 +1594,8 @@ fn a_worker_that_keeps_up_refuses_nothing() {
                     assert!(
                         late >= LATE,
                         "refused although the machine kept up (in the second before, a thread \
-                         that only sleeps was late for {late:?} at most): {}",
+                         that only sleeps, and the worker waiting for a CPU, were late for \
+                         {late:?} at most): {}",
                         r.text()
                     );
                     assert!(r.text().starts_with("GIONG-E1135"), "{}", r.text());
