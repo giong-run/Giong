@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.23] - 2026-12-17
+
 giong-gateway is new, and published from this release: an OpenAI- and Anthropic-compatible
 gateway in front of local model engines (llama.cpp, Ollama, MLX, vLLM, SGLang), as a library
 and as the `giong-gateway` command that `giong serve <model>` and `giong gateway` run. It passes
@@ -29,6 +31,201 @@ longer locks other jobs or deadlocks when it claims one; at `max_connections` a 
 connection keeps its place; and a hand-over (`unstable-handoff`) paused at shutdown still moves
 every connection. With `rescue_after`, an idle connection now takes 526 bytes instead of 1,506
 on io_uring.
+
+### Added
+
+- **giong-gateway** (in the workspace, not published yet) and **giong-cli**: the
+  `giong-gateway` command, run by `giong serve <model> [--engine ...] [--port N]` and
+  `giong gateway [--config FILE] [--listen ADDR]`. `serve` runs one model on
+  127.0.0.1:4000 behind OpenAI's and Anthropic's APIs, starting its engine on the first
+  request: a `.gguf` file with llama.cpp's `llama-server`, a Hugging Face id with MLX on
+  macOS, else llama.cpp (`-hf`), else vLLM, and an Ollama name with the Ollama server
+  already running or `ollama serve`. An engine that is not installed is `GIONG-E4414`,
+  with the command that installs it. `gateway` serves a configuration file. giong-cli
+  stays free of the runtime: it runs `giong-gateway` from next to itself or `PATH`, and
+  says how to install it when it is missing (new code `GIONG-E5099`). Neither command is
+  a `giong mcp` tool.
+  B9 (`bench/gateway-cold-start.sh`, a mock engine loading for 0, 500 and 2,000 ms):
+  the first request waits 58.6, 511.5 and 2,020.6 ms through the gateway against 10.3,
+  508.1 and 2,007.5 ms for the engine alone, and 267.3, 1,265.8 and 2,268.2 ms through
+  llama-swap; the gateway uses 5.1 MiB idle against llama-swap's 33.1 MiB (medians).
+  With an engine ready at once the gateway still adds 48 ms: it asks every 50 ms and the
+  first ask comes too early.
+- **giong-gateway** is published on crates.io from this release: an OpenAI- and
+  Anthropic-compatible gateway in front of local model engines (llama.cpp, Ollama, MLX,
+  vLLM, SGLang), as a library and as the `giong-gateway` command (`cargo install
+  giong-gateway`) that `giong serve` and `giong gateway` run. The guide
+  [Serve local models to agents](docs/guides/gateway.md) is on the site from this release.
+- **giong-gateway**: a guide, [Serve local models to agents](docs/guides/gateway.md):
+  one model in one command, several engines under one name, engines the gateway starts,
+  keys and limits, watching it, and its error codes. The README now has measurements
+  with a real engine and against other gateways. In front of llama.cpp (a
+  Qwen3-0.6B-shaped model on 3 CPU threads) the gateway changed neither the first token
+  (584 vs 577 ms) nor tokens/s (34.2 both) beyond the noise between rounds; with two
+  llama.cpp engines, routing by prompt read 14-18% fewer prompt tokens per answer than
+  the other policies and cut the first token's p99 by a third. On one CPU against a mock
+  engine it answered 46.3k req/s, against 3.0k for Bifrost and 61 for LiteLLM's proxy,
+  using 4.7 MiB idle against 115.5 and 478.7 MiB. A 30-turn agent session through it
+  takes up to 0.2 ms more a turn passed through, 0.2 to 0.4 ms translated. Loss: a
+  client that goes away frees the engine's slot about one token later than it would
+  direct (93-96 ms against 65 ms at the median), since over HTTP/1.1 the gateway notices
+  only when it next writes to the client.
+- **giong-gateway** (in the workspace, not published yet): API keys of its own
+  (`Builder::api_key_sha256`, `"api_keys_sha256"` in the configuration file), given as
+  the SHA-256 of each key and compared in constant time. With keys, every route but
+  `GET /health` needs `Authorization: Bearer KEY` or `x-api-key: KEY` (`GIONG-E4407`,
+  `401`), and `Gateway::serve` listens on addresses other machines can reach; without
+  keys it still serves loopback only. The client's key never reaches an engine.
+- **giong-gateway**: rate limits per model and API key (`Model::rate_limit`,
+  `"rate_limit"` in the configuration file): requests a minute (`GIONG-E4405`) and tokens
+  a minute (`GIONG-E4406`), both `429` with `Retry-After`. A request is charged its
+  prompt's estimate (a token per 4 bytes) and set right from the engine's `usage` when
+  the answer ends, streamed or whole.
+- **giong-gateway** (in the workspace, not published yet): engines the gateway starts
+  itself. A backend with `Backend::launch(Launch::command(..))` (`"launch"` in the
+  configuration file) is started when a request for its model comes and it is not
+  running, waited for until its health URL answers (`Launch::start_timeout`, 5 minutes by
+  default), stopped after `Launch::idle_ttl` without requests, and started again after a
+  pause of 1 to 30 seconds when it exits. `{port}` in its URL gets a free loopback port
+  below the ephemeral range, and a start is refused (`GIONG-E4412`) when another program
+  already listens there;
+  `{port}` and `{model}` are filled in its arguments and environment. Members of one
+  `Launch::exclusive_group` never run at once. New codes: `GIONG-E4412` (the engine could
+  not be started, or exited), `GIONG-E4413` (not ready within its start timeout) and
+  `GIONG-E4414` (its command was not found). giong-mcp's `sources` shows `running` for
+  each of them. On Linux a stopped engine gets `SIGTERM`, then `SIGKILL` 10 seconds later;
+  on macOS and Windows, where `giong::process` is not offered, it is killed at once.
+- **giong-gateway**: health checks. While an engine is set aside or loading, the gateway
+  asks its health URL once a second (`/health` for llama.cpp, vLLM and SGLang,
+  `/api/version` for Ollama, `/v1/models` for the others), and an engine that answers
+  comes back at once, with the requests waiting in the queue, instead of after its 1 to
+  30 seconds; one that had failed is still tried by one request at a time first.
+- **giong-gateway** (in the workspace, not published yet): `GET /metrics`, in Prometheus'
+  text format or OpenMetrics: requests by model and status class, errors by code, queue
+  wait, time to first byte per engine, gaps between streamed pieces, request duration,
+  tokens (input, cached, output) from the engines' `usage`, the queue, broken streams,
+  and each engine's in-flight requests, slots, health and failures; with the runtime's
+  worker and process families once `Gateway::serve` runs. About 170 ns of CPU per request
+  and 130 ns per streamed piece.
+- **giong-gateway**, **giong-mcp**: a served gateway shows its models (`waiting`,
+  `broken_streams`) and engines (`in_flight`, `slots`, `healthy`, `failures`) in
+  giong-mcp's `sources` tool.
+- **giong-gateway**: `bench/gateway-late-binding.sh` measures the queue in the gateway
+  against engines that queue for themselves, with one engine four times slower: first
+  token p99 200.4 ms against 497.0 ms for a least-connections balancer and 2,053.7 ms
+  for round robin (which also answered a third as many requests); the median is higher,
+  138.0 ms against 101.4 ms.
+- **giong-gateway** (new crate, in the workspace, not published yet): an OpenAI- and
+  Anthropic-compatible gateway in front of local model engines (llama.cpp, Ollama, MLX,
+  vLLM, SGLang). This first part passes both APIs through as bytes, streamed answers (SSE)
+  piece by piece, checks each body strictly in one pass without building a document, gives
+  each engine at most its slots and queues the rest per model (a waiting request goes to
+  the first engine that frees a slot), stops the engine's work when the client goes away,
+  and writes its errors in the client's API with codes `GIONG-E4400`-`E4415`. Translation
+  between the APIs, API keys, rate limits, cache-aware routing, metrics and starting
+  engines come next.
+- **giong-gateway** (in the workspace, not published yet): routing policies
+  (`Model::policy`, `"policy"` in the configuration file). `Policy::PrefixAffinity`, the
+  default, sends each turn of a conversation to the engine that read the longest start of
+  its prompt, which still holds it in its cache, and places a new conversation by
+  consistent hashing of its first 512 bytes with bounded loads (no engine above 1.25
+  times its share). Agents on four engines with a prompt cache
+  (`bench/gateway-routing.sh`) got their first token after 31.8 ms at the median instead
+  of 77.1 ms with `Policy::LeastLoaded`, for 3-5 µs more gateway CPU per 34 KB request; `Policy::LeastLoaded` and `Policy::RoundRobin`
+  are there too.
+- **giong-gateway**: an engine that cannot be reached, answers `502`, `503` or `504`, or
+  breaks a stream off is set aside for 1 to 30 seconds and tried again one request at a
+  time; a request it failed before anything reached the client is sent to another
+  engine. With every engine of a model set aside, requests are refused at once with
+  `GIONG-E4402` (`ErrorKind::NoHealthyEngine`). `Status` and `GET /v1/gateway/status`
+  show each engine's `healthy` and `failures`.
+- **giong-gateway** (in the workspace, not published yet): an Anthropic Messages request
+  for an engine that speaks only OpenAI's Chat Completions API (MLX, plain
+  OpenAI-compatible servers) is translated, and so is its answer, whole or streamed:
+  system prompt, text, images, tools, tool calls and results, thinking, stop reasons and
+  usage. What Chat Completions has no form for is refused with `GIONG-E4409`, naming it.
+  An engine's error keeps its status, in Anthropic's form.
+
+### Changed
+
+- **giong-gateway** (in the workspace, not published yet): an engine that is loading its
+  model is waited for instead of being set aside as failing. A `503` that says "loading"
+  (llama.cpp's `Loading model`) or carries `Retry-After` keeps requests off that engine for
+  its `Retry-After` (1 second without one, 10 at most), and the request waits in the
+  queue, within its `max_wait`, for that engine or another: a model whose only engine is
+  still loading gives `GIONG-E4404` after `max_wait`, no longer `GIONG-E4402` or the
+  engine's `503` at once. giong-mcp's `sources` shows each engine's `loading`.
+- **giong-http**: with `Server::rescue_after` (the `rescue` feature), idle connections now
+  park as those of any `serve` do (`park_idle_after`), instead of keeping their tasks: an
+  idle connection takes 526 bytes of resident memory on io_uring and 662 on epoll instead
+  of 1,506 and 1,654 (10,000 idle connections, two workers; 212 and 336 without
+  `rescue_after`, unchanged). A parked connection is still one another worker answers on
+  while its own is held up; it then gets its task back, and its idle timeout counts from
+  that answer. Method and raw data: `bench/results/rescue/` ("Idle connections").
+
+### Fixed
+
+- **giong-cli**: `giong db migrate` on PostgreSQL and MySQL takes the migration lock the
+  services from `giong new` hold while they apply `migrations/` at start (the advisory lock
+  `lock_key("giong_migrations")`, or `GET_LOCK` on `giong_migrations.<database>`), waits
+  for it at most 60 seconds as they do, and skips a file a service recorded while it
+  waited. Before, a `giong db migrate` that ran while a service started could apply a file
+  a second time: on MySQL, or for a `-- giong:no-transaction` file, its statements ran
+  twice; in a PostgreSQL transaction it failed with the file's own error
+  ([#868](https://github.com/giong-run/Giong/issues/868)).
+- **giong-cli**: `giong dev` counts the start of a service without an address (no `LISTEN`,
+  or `--once`) from the first sign that the program's own code runs, its first line of
+  output or its giong-mcp socket, and no longer from the spawn alone: it is started once it
+  has run 300 ms after that. macOS checks every new program before its first run, and each
+  build is a new file there, so `main` began 282 to 298 ms after the spawn on an iMac (up to
+  700 ms with a test suite running): a build that failed in its start-up was reported
+  `serving`, and `giong dev wait` returned before the program had begun. On macOS a program
+  that prints nothing and starts no giong-mcp is waited for up to 2 s, then counts for being
+  alive; elsewhere it counts 300 ms after its spawn, as before
+  ([#908](https://github.com/giong-run/Giong/issues/908)).
+- **giong-http**: with `Server::handoff_path` (the `unstable-handoff` feature), an old
+  process no longer closes connections it was handing over when it is paused at shutdown
+  for longer than `shutdown_linger` (a busy machine), nor a connection whose request takes
+  longer than that to answer. The serving future ended once the linger was over, and with
+  the runtime's default `shutdown_grace` of zero the hand-over ended with it. It now ends
+  once every connection that can move has moved or closed (HTTP/2 and WebSocket
+  connections close as before, without being waited for), or `write_timeout` after the
+  linger ([#933](https://github.com/giong-run/Giong/issues/933)).
+- **giong**: on macOS, a stream write that ran out of network buffers part-way no longer
+  sends part of its data twice. macOS copies a send into 64 KiB chains of buffers and can
+  fail the call with `ENOBUFS` after queuing the first chains; giong took `ENOBUFS` for
+  "nothing sent" and tried the whole send again, so a peer got the first chains twice
+  (seen as 335,404 bytes repeated in an 8 MiB transfer on a CI runner). `TcpStream` and
+  `UnixStream` writes now hand macOS 64 KiB per call, which it queues whole or not at all,
+  and only such a send is tried again after `ENOBUFS`
+  ([#945](https://github.com/giong-run/Giong/issues/945)).
+- **giong-tls**: the records it sends without waiting (key updates, session tickets,
+  `close_notify`) go to macOS 64 KiB at a time too, for the same reason
+  ([#945](https://github.com/giong-run/Giong/issues/945)).
+- **giong-cli**: the MySQL `worker` project that `giong new --template worker --db mysql`
+  writes claims a job without holding back other jobs. The claim sorted the queue's due
+  jobs (`ORDER BY id`, not the order of the `jobs_due` index), so it locked every one of
+  them, and at MySQL's default REPEATABLE READ it also locked the gap next to them: the
+  first job of the next queue, or the end of the table where new jobs go. Other workers then
+  found nothing to do while jobs were due, and claims ended in deadlocks (`ERROR 1213`). The
+  claim now reads in index order (the job due longest first) on connections set to READ
+  COMMITTED (`queue_config`), and locks only the job it takes; `run_next` runs a claim or
+  an outcome update again when MySQL still reports a deadlock or a lock wait timeout. With
+  four copies of the project's tests running at once against one server, 0 of 600 runs
+  failed, against about 45% before. A project written before this keeps the old claim: to
+  fix it, change `ORDER BY id` to `ORDER BY run_after, id` in `run_next`'s `SELECT` in
+  `src/lib.rs`, and give its pool READ COMMITTED with
+  `.session_variable("transaction_isolation", "'READ-COMMITTED'")` on the `Config` in
+  `src/main.rs` ([#963](https://github.com/giong-run/Giong/issues/963)).
+- **giong-gateway**: an OpenAI answer translated for an Anthropic client now gives
+  `input_tokens` without the tokens read from the prompt cache, which it gives apart in
+  `cache_read_input_tokens`, as Anthropic's API does; it counted them twice before.
+- **giong-http**: at `max_connections`, a new connection whose first request had not
+  arrived after `park_idle_after` (1 second by default) parked and was then counted as idle,
+  so the next client to arrive had it closed to make room, and a slow client lost its first
+  request. A connection that has received nothing is no longer marked idle when it parks,
+  as `Server::max_connections` documents
+  ([#936](https://github.com/giong-run/Giong/issues/936)).
 
 ## [1.6.22] - 2026-12-13
 
@@ -6849,7 +7046,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.22...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.23...HEAD
+[1.6.23]: https://github.com/giong-run/Giong/compare/v1.6.22...v1.6.23
 [1.6.22]: https://github.com/giong-run/Giong/compare/v1.6.21...v1.6.22
 [1.6.21]: https://github.com/giong-run/Giong/compare/v1.6.20...v1.6.21
 [1.6.20]: https://github.com/giong-run/Giong/compare/v1.6.19...v1.6.20
