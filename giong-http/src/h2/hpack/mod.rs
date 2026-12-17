@@ -274,6 +274,13 @@ fn lookup(table: &Table, index: usize) -> Result<(&[u8], &[u8]), Error> {
     }
 }
 
+/// Continuation octets an integer may have after its prefix. Four carry 28
+/// bits, more than any index, string length or table size a header block
+/// can hold; section 5.1 has a decoder refuse integers past its limits.
+/// The h2 crate and loona-hpack stop at four too, so an integer padded with
+/// more (`0x1f 0x82 0x80 0x80 0x80 0x00` is 17) is refused here as there.
+const INT_OCTETS: u32 = 4;
+
 /// Reads an integer with an `n`-bit prefix (section 5.1) at `*pos`.
 fn read_int(block: &[u8], pos: &mut usize, n: u8) -> Result<usize, Error> {
     let mask = ((1u16 << n) - 1) as u8;
@@ -285,26 +292,18 @@ fn read_int(block: &[u8], pos: &mut usize, n: u8) -> Result<usize, Error> {
     if first < mask {
         return Ok(first as usize);
     }
-    let mut value = u64::from(mask);
-    let mut shift = 0;
-    loop {
+    let mut value = usize::from(mask);
+    for octet in 0..INT_OCTETS {
         let b = *block
             .get(*pos)
             .ok_or(Error("header block ends in an integer"))?;
         *pos += 1;
-        value += u64::from(b & 0x7f) << shift;
+        value += usize::from(b & 0x7f) << (7 * octet);
         if b & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 28 {
-            return Err(Error("integer too large in a header block"));
+            return Ok(value);
         }
     }
-    usize::try_from(value)
-        .ok()
-        .filter(|&v| v <= u32::MAX as usize)
-        .ok_or(Error("integer too large in a header block"))
+    Err(Error("integer too large in a header block"))
 }
 
 /// Writes `value` with an `n`-bit prefix; `first` holds the bits above it.

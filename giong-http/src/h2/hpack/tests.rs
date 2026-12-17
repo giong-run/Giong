@@ -271,7 +271,8 @@ fn integers_round_trip_and_match_rfc_7541_c1() {
             1337,
             65_535,
             1 << 24,
-            u32::MAX as usize,
+            // The largest integer four continuation octets carry.
+            (1 << n) - 1 + (1 << 28) - 1,
         ] {
             let mut out = Vec::new();
             write_int(&mut out, 0, n, value);
@@ -288,8 +289,15 @@ fn integers_round_trip_and_match_rfc_7541_c1() {
 
 #[test]
 fn refuses_what_rfc_7541_forbids() {
-    let bad: [(&str, &[u8]); 9] = [
+    let bad: [(&str, &[u8]); 11] = [
         ("index 0", &[0x80]),
+        // As the h2 crate and loona-hpack: four continuation octets at most,
+        // even when the rest are zeros (found by the hpack_loona target).
+        (
+            "integer padded to five continuation octets",
+            &[0x1f, 0x82, 0x80, 0x80, 0x80, 0x00, 0x00],
+        ),
+        ("integer past 2^28", &[0x3f, 0xe1, 0xff, 0xff, 0xff, 0x0f]),
         ("index past the tables", &[0xbf]),
         ("dynamic index into an empty table", &[0xbe]),
         (
