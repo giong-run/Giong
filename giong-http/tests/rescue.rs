@@ -420,17 +420,41 @@ impl TestServer {
     }
 }
 
-/// Waits until `conn`, a connection of `home`, is answered by it again:
-/// once a worker is free, another one that was answering for it stops at
-/// its next look.
-fn own_again(conn: &mut Client, home: usize) {
-    let start = Instant::now();
-    while conn.who() != home {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "still answered by another worker"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+impl TestServer {
+    /// Waits until `conn`, a connection of `home`, is answered by it again:
+    /// once a worker is free, another one that was answering for it stops
+    /// at its next look.
+    fn own_again(&self, conn: &mut Client, home: usize) {
+        let start = Instant::now();
+        loop {
+            let worker = conn.who();
+            if worker == home {
+                return;
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                // Another worker answers only while `home` stays in one task
+                // poll for a whole look (`crate::rescue`'s watcher): say
+                // which, in a line the kernels runner keeps (#1011).
+                let pulses = |at: &str| {
+                    (0..self.handle.workers())
+                        .map(|w| format!("{at} {:?}", self.handle.pulse(w)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                let first = pulses("now");
+                std::thread::sleep(Duration::from_millis(100));
+                let line = format!(
+                    "GIONG-DIAG own_again: worker {worker} answered for worker {home} for {:?}; {first}; {}",
+                    start.elapsed(),
+                    pulses("100 ms later"),
+                );
+                // Past the test harness's capture, straight to the console,
+                // on a line of its own.
+                let _ = std::io::stderr().write_all(format!("\n{line}\n").as_bytes());
+                panic!("still answered by another worker: {line}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -457,7 +481,7 @@ fn a_request_behind_a_held_up_worker_is_answered_by_another_worker() {
         }
         // The connection is its own worker's again once that is free.
         hold.end();
-        own_again(&mut other, home);
+        server.own_again(&mut other, home);
     }
 }
 
@@ -572,7 +596,7 @@ fn a_request_in_pieces_waits_for_its_own_worker() {
             format!("{home} 0123456789").as_bytes(),
             "{kind:?}"
         );
-        own_again(&mut other, home);
+        server.own_again(&mut other, home);
     }
 }
 
@@ -608,7 +632,7 @@ fn a_client_that_leaves_meanwhile_is_let_go() {
         other.get("/who");
         drop(other);
         hold.end();
-        own_again(&mut spare, home);
+        server.own_again(&mut spare, home);
     }
 }
 
@@ -658,7 +682,7 @@ fn what_another_worker_leaves_alone_is_answered_by_its_own_worker() {
         bad.expect_closed();
         // The connections go on as before.
         for conn in [streamed, expects, upgrade] {
-            own_again(conn, home);
+            server.own_again(conn, home);
         }
         drop(conns);
         server.settles_at(before);
@@ -844,7 +868,7 @@ fn a_connection_answered_elsewhere_is_not_idle() {
         }
         hold.end();
         std::thread::sleep(idle / 5);
-        own_again(&mut other, home);
+        server.own_again(&mut other, home);
     }
 }
 
@@ -926,7 +950,7 @@ fn a_first_request_answered_elsewhere_is_a_first_request() {
         hold.end();
         let past = connected + first + Duration::from_millis(300);
         std::thread::sleep(past.saturating_duration_since(Instant::now()));
-        own_again(&mut fresh, home);
+        server.own_again(&mut fresh, home);
     }
 }
 
@@ -1035,10 +1059,10 @@ fn an_idle_connection_gives_its_task_up_until_its_next_request() {
         let load = server.load();
         let (mut spare, mut other, home, parked) = server.two_parked();
         for _ in 0..3 {
-            own_again(&mut other, home);
+            server.own_again(&mut other, home);
             server.has_tasks(home, parked);
         }
-        own_again(&mut spare, home);
+        server.own_again(&mut spare, home);
         drop((spare, other));
         server.settles_at(load);
     }
@@ -1060,8 +1084,8 @@ fn a_parked_connection_is_answered_by_another_worker_while_its_own_is_held_up() 
         }
         assert_ne!(spare.who(), home, "{kind:?}");
         hold.end();
-        own_again(&mut other, home);
-        own_again(&mut spare, home);
+        server.own_again(&mut other, home);
+        server.own_again(&mut spare, home);
         server.has_tasks(home, parked);
         drop((spare, other));
         server.settles_at(load);
@@ -1150,7 +1174,7 @@ fn a_parked_connection_being_answered_elsewhere_outlasts_its_idle_deadline() {
             asked.elapsed()
         );
         assert_eq!(other.reply().status, 200, "{kind:?}");
-        own_again(&mut other, home);
+        server.own_again(&mut other, home);
     }
 }
 
@@ -1177,8 +1201,8 @@ fn a_request_in_pieces_on_a_parked_connection_waits_for_its_own_worker() {
             format!("{home} 0123456789").as_bytes(),
             "{kind:?}"
         );
-        own_again(&mut other, home);
-        own_again(&mut spare, home);
+        server.own_again(&mut other, home);
+        server.own_again(&mut spare, home);
         server.has_tasks(home, parked);
     }
 }
@@ -1197,7 +1221,7 @@ fn a_client_that_leaves_a_parked_connection_meanwhile_is_let_go() {
         drop(other);
         std::thread::sleep(QUIET);
         hold.end();
-        own_again(&mut spare, home);
+        server.own_again(&mut spare, home);
         drop(spare);
         server.settles_at(load);
     }
