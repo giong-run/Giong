@@ -667,37 +667,66 @@ fn what_another_worker_leaves_alone_is_answered_by_its_own_worker() {
 
 /// HTTP/2 with prior knowledge on a connection of the worker held up: the
 /// preface goes back to that worker, which serves HTTP/2 on the connection
-/// as on any other.
+/// as on any other. The other worker serves HTTP/2 on its own connections
+/// meanwhile.
 #[test]
 fn http2_stays_with_the_connections_own_worker() {
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    // The server's own SETTINGS frame: nine bytes of frame header, of type
+    // 4 on stream 0.
+    fn settings(conn: &mut Client, kind: DriverKind, home: usize) {
+        let header = conn.take(9);
+        assert_eq!(
+            (header[3], &header[5..9]),
+            (4, &[0u8; 4][..]),
+            "{kind:?}: worker {home}'s connection"
+        );
+    }
     for kind in drivers() {
-        let server = TestServer::start(kind, 2, rescuing());
+        // `fresh` tells a connection's worker by its count of tasks, which
+        // a connection that parks would lower: none parks here.
+        let server = TestServer::start(kind, 2, rescuing().park_idle_after(Duration::ZERO));
         let before = server.load();
-        // Connections that have sent nothing yet: about half are the
-        // worker's that is then held up.
-        let mut fresh: Vec<Client> = (0..16).map(|_| server.client()).collect();
+        // Connections that have sent nothing yet, each with the worker that
+        // accepted it, until both workers have some. The kernel picks the
+        // worker's socket by a hash of the client's address and port, so 16
+        // connections can all be one worker's: 1 time in 32,768, as in the
+        // run that failed (#1008).
+        let mut fresh: Vec<(Client, usize)> = Vec::new();
+        while fresh.len() < 16 || !(0..2).all(|w| fresh.iter().any(|&(_, home)| home == w)) {
+            assert!(
+                fresh.len() < 64,
+                "{kind:?}: one worker accepted 64 connections"
+            );
+            fresh.push(server.fresh());
+        }
         let hold = server.hold_up(0);
-        for conn in &mut fresh {
+        let start = Instant::now();
+        for (conn, _) in &mut fresh {
             conn.send_bytes(PREFACE);
         }
-        // The held-up worker's connections wait for it.
-        std::thread::sleep(QUIET);
-        let mut waited = 0;
-        for conn in &mut fresh {
-            waited += usize::from(conn.waits(Duration::from_millis(10)));
+        // The other worker answers its own while worker 0 is held up: read
+        // with the client's 20 s timeout, not a window of our own.
+        for (conn, home) in &mut fresh {
+            if *home != 0 {
+                settings(conn, kind, *home);
+            }
         }
-        assert_ne!(
-            waited, 0,
-            "{kind:?}: no connection was the held-up worker's"
-        );
-        assert_ne!(waited, 16, "{kind:?}: no connection was the other worker's");
+        // The held-up worker's connections wait for it.
+        std::thread::sleep(QUIET.saturating_sub(start.elapsed()));
+        for (conn, home) in &mut fresh {
+            if *home == 0 {
+                assert!(
+                    conn.waits(Duration::from_millis(10)),
+                    "{kind:?}: the held-up worker's connection was answered"
+                );
+            }
+        }
         hold.end();
-        for conn in &mut fresh {
-            // The server's own SETTINGS frame: nine bytes of frame header,
-            // of type 4 on stream 0.
-            let header = conn.take(9);
-            assert_eq!((header[3], &header[5..9]), (4, &[0u8; 4][..]), "{kind:?}");
+        for (conn, home) in &mut fresh {
+            if *home == 0 {
+                settings(conn, kind, 0);
+            }
         }
         drop(fresh);
         server.settles_at(before);
