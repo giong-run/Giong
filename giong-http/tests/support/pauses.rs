@@ -136,9 +136,9 @@ fn keep(list: &mut VecDeque<(Instant, Duration)>, at: Instant, span: Duration) {
 
 /// The longest of the waits for a CPU that each included thread has had
 /// since the last call (zero outside Linux).
+#[cfg(target_os = "linux")]
 fn cpu_waits(threads: &Watched) -> Duration {
     let mut longest = Duration::ZERO;
-    #[cfg(target_os = "linux")]
     for (tid, last) in threads.lock().unwrap().iter_mut() {
         let now = run_delay(*tid);
         if let (Some(now), Some(before)) = (now, *last) {
@@ -146,9 +146,12 @@ fn cpu_waits(threads: &Watched) -> Duration {
         }
         *last = now;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = threads;
     longest
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_waits(_: &Watched) -> Duration {
+    Duration::ZERO
 }
 
 /// How long thread `tid` of this process has waited for a CPU in all, in
