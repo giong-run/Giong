@@ -1,0 +1,42 @@
+DEBUG: Main function started
+DEBUG: Parsing prefill arguments
+DEBUG: Prefill URLs parsed: []
+DEBUG: Parsing CLI arguments with clap
+DEBUG: Filtered args: ["/home/user/pe/comp/vr-target/release/vllm-router", "--worker-urls", "http://127.0.0.1:18201", "--host", "127.0.0.1", "--port", "18300", "--policy", "round_robin"]
+DEBUG: CLI args parsed successfully
+DEBUG: vllm_pd_disaggregation: false
+VLLM Router starting...
+Host: 127.0.0.1:18300
+Mode: Regular (vllm)
+Policy: round_robin
+DEBUG: Converting to RouterConfig
+DEBUG: RouterConfig created successfully
+DEBUG: Validating configuration
+DEBUG: Configuration validated successfully
+DEBUG: Creating ServerConfig
+DEBUG: CLI host: 127.0.0.1, port: 18300
+DEBUG: ServerConfig created successfully - host: 127.0.0.1, port: 18300
+DEBUG: Creating Tokio runtime
+DEBUG: Tokio runtime created successfully
+DEBUG: Starting server startup function
+DEBUG: Server startup function called
+DEBUG: Initializing logging
+DEBUG: Logging initialized
+DEBUG: Initializing Prometheus metrics
+DEBUG: Prometheus metrics initialized
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1048:[0m Starting router on 127.0.0.1:18300 | mode: Regular { worker_urls: ["http://127.0.0.1:18201"] } | policy: RoundRobin | kv_connector: Nixl | max_payload: 512MB
+DEBUG: Creating HTTP client
+DEBUG: HTTP client created
+DEBUG: Creating AppContext
+DEBUG: AppContext created
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1152:[0m Single router mode (enable_igw=false)
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::routers::http::router[0m[2m:[0m [2msrc/routers/http/router.rs[0m[2m:[0m[2m1584:[0m Waiting for 1 unique hosts (representing 1 workers) to become healthy (timeout: 600s)
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::routers::http::router[0m[2m:[0m [2msrc/routers/http/router.rs[0m[2m:[0m[2m1673:[0m 1 out of 1 unique hosts are healthy (representing 1 workers)
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::policies::registry[0m[2m:[0m [2msrc/policies/registry.rs[0m[2m:[0m[2m127:[0m Assigning policy round_robin to new model unknown
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1164:[0m Started health checker for workers with 60s interval
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::middleware[0m[2m:[0m [2msrc/middleware.rs[0m[2m:[0m[2m419:[0m Starting concurrency queue processor
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1179:[0m Started request queue with size: 100, timeout: 60s
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1215:[0m Router ready | workers: ["http://127.0.0.1:18201"]
+[2m2026-12-18 10:06:03[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1293:[0m Starting server on 127.0.0.1:18300
+[2m2026-12-18 10:06:04[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1380:[0m Received terminate signal, starting graceful shutdown
+[2m2026-12-18 10:06:04[0m [33m WARN[0m [2mvllm_router_rs::middleware[0m[2m:[0m [2msrc/middleware.rs[0m[2m:[0m[2m459:[0m Concurrency queue processor shutting down

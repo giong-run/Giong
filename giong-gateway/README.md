@@ -304,6 +304,56 @@ to 23 streams a second against the 100 the others kept up. Bifrost re-encodes ev
 request it passes on (indented, which is why the mock looks for `"stream": true` with a
 space too).
 
+### Against other gateways, in front of a real engine
+
+Most published gateway numbers come from a mock engine, answers that are not streamed,
+and medians alone. `bench/gateway-public.sh` puts each gateway in front of llama.cpp's
+`llama-server` (commit 96ffc68, CPU build, 8 slots on two vCPUs), with every answer
+streamed and every gap between tokens measured: open-loop Poisson arrivals, a fresh
+200-word prompt per request (no prompt cache helps), 128 tokens per answer, times from
+when each request was due. The gateways: giong-gateway 1.6.23, LiteLLM 1.113.5, Bifrost
+(core v1.7.10), Envoy AI Gateway (`aigw run`, Envoy 1.40.2) and vLLM's Rust router
+0.1.18, each alone on one vCPU with one worker or process. The model is Qwen3 0.6B's
+shape made smaller with random weights (`bench/gateway/make_model.py`; the VM cannot
+reach Hugging Face). Medians of 3 rounds of 90 s in rotating order, 4-vCPU VM, Linux
+6.18; raw data in
+[`2026-12-18-public`](../bench/results/gateway/2026-12-18-public/) (the engine's own
+15 MB log is left out).
+
+OpenAI's API, 1 request/s:
+
+| | first token p50 / p99 | gap between tokens p99 | whole answer p99 | memory | CPU per 1,000 tokens |
+|---|---|---|---|---|---|
+| engine alone | 59.9 / 100.2 ms | 19.7 ms | 2,104.9 ms | | |
+| giong-gateway | 59.9 / 109.4 ms | 16.3 ms | 1,810.5 ms | 4.9 MiB | 46 ms |
+| vLLM Router | 60.0 / 105.6 ms | 21.1 ms | 2,100.0 ms | 28.0 MiB | 71 ms |
+| Bifrost | 60.0 / 110.8 ms | 19.8 ms | 2,089.4 ms | 137.2 MiB | 145 ms |
+| Envoy AI Gateway | 62.0 / 106.5 ms | 19.1 ms | 1,884.0 ms | 289.1 MiB | 274 ms |
+| LiteLLM | 72.9 / 116.4 ms | 20.2 ms | 1,982.4 ms | 520.0 MiB | 710 ms |
+
+In front of a real engine the gateways' latencies come close: the engine's own time
+(about 60 ms to the first token, 5-20 ms between tokens) is what a client sees, and only
+LiteLLM adds a visible 13 ms to the first token. What sets them apart is what they hold
+and burn: giong-gateway kept 4.9 MiB and used 46 ms of CPU per thousand streamed
+tokens, 6 to 106 times less memory and 1.5 to 15 times less CPU than the others. At 2
+requests/s, close to what the engine can serve, the engine's queue decides the tail:
+the first token's p99 went from about 130 ms to over 1,000 ms between rounds for every
+target, the engine alone included, so no gateway's p99 can be told from the noise there
+(giong-gateway's on Anthropic's API was above the engine alone's in all three rounds,
+314-1,535 against 137-1,004 ms, with about 160 answers each, so a p99 is the second
+slowest; the medians are level, 72.0 against 71.4 ms). Every target answered every
+request, without an error.
+
+From starting the command to the first answer: giong-gateway 26 ms, vLLM Router 133 ms,
+Bifrost 260 ms, Envoy AI Gateway 2.2 s, LiteLLM 6.5 s (medians of 5).
+
+One hour at 2 requests/s (7,088 streamed answers): no error; the first token's p99 855
+ms in the first ten minutes and 732 ms in the last (the engine's queue), the gap
+between tokens' p99 70.9 and 67.5 ms; memory 5.1 MiB after the first minute and 5.8 MiB
+at the end, growing in steps (5.1-5.2, 5.4, 5.5-5.6, 5.8 MiB) and flat for the last 20 minutes.
+That growth is not explained yet: a three-hour run is the next step, before calling
+memory flat over time.
+
 ## Routing
 
 `bench/gateway-routing.sh` runs 24 agents on four engines of 4 slots each, through one

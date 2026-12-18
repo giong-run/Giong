@@ -1,0 +1,3 @@
+time=2026-12-18T10:06:00.898Z level=WARN msg="Files/Batch API id encryption seed is set to the well-known default value; this allows anyone who knows this public default to decrypt and forge file and batch ids. Set the Helm value controller.fileIDEncryption.seed (or --fileIDEncryptionSeed when running without the controller) to a secret, randomly-generated value before exposing this gateway to untrusted or multi-tenant clients."
+AI Gateway External Processor is ready
+Envoy AI Gateway listening on http://localhost:18300 (admin http://localhost:42451) after 1.9s

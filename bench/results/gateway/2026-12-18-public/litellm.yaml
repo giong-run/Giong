@@ -1,0 +1,14 @@
+model_list:
+  - model_name: m
+    litellm_params:
+      model: openai/m
+      api_base: http://127.0.0.1:18201/v1
+      api_key: none
+litellm_settings:
+  telemetry: false
+  set_verbose: false
+  json_logs: false
+general_settings:
+  disable_spend_logs: true
+  # No gateway in this run checks keys.
+  dangerously_permit_weak_or_unset_master_key: true
