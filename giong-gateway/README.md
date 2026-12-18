@@ -230,6 +230,13 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   one that cannot be read is `GIONG-E4416` at build. A receipt proves what this gateway
   sent and received, signed by its key; it does not prove which weights the engine ran.
   The answers of the last second before the gateway stops are not signed.
+  A number names one answer for good: receipt and batch numbers go on after a restart,
+  from `numbers.json` in the log folder (65,536 receipt numbers are set aside there at a
+  time, so a restart skips up to that many), and an earlier run's receipts are in the
+  log only. **Who can read them:** any caller the gateway lets in (any API key; without
+  keys, anyone on the loopback address) can read any receipt by its number, and numbers
+  go up one by one. A receipt holds the model, the engine's URL, the status, the tokens,
+  the time and the SHA-256 of another caller's request and answer, never their text.
 - **Metrics** at `GET /metrics` (with the runtime's worker and process families once
   `serve` runs), and the models and engines in giong-mcp's `sources` tool. When API keys
   are set, `/metrics` needs one like every route but `/health`: give the scraper a key

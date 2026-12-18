@@ -4511,12 +4511,13 @@ Raised by giong-gateway, when the gateway is built with receipts (`Builder::rece
 
 ## What happened
 
-The gateway signs a receipt for every answer with an ML-DSA-65 private key, and appends every signed batch to `receipts.jsonl` in a log folder, where it also writes its public key (`public-key.pem`). It could not start them: the key file could not be read, held no PKCS#8 private key in PEM form, or held a key of another algorithm or another ML-DSA parameter set (ML-DSA-44 or ML-DSA-87); or the log folder could not be made or written to. The message names which.
+The gateway signs a receipt for every answer with an ML-DSA-65 private key, and appends every signed batch to `receipts.jsonl` in a log folder, where it also writes its public key (`public-key.pem`). It could not start them: the key file could not be read, held no PKCS#8 private key in PEM form, or held a key of another algorithm or another ML-DSA parameter set (ML-DSA-44 or ML-DSA-87); or the log folder could not be made or written to; or the folder's `numbers.json`, where the gateway keeps the next receipt and batch numbers so that none is given twice, could not be read or does not hold them. The message names which.
 
 ## How to fix it
 
 - Make an ML-DSA-65 key with OpenSSL 3.5 or newer: `openssl genpkey -algorithm ML-DSA-65 -out receipt-key.pem`, and give its path as the key.
 - Give a log folder the gateway's user can write to; the gateway makes it when it is not there.
+- Keep `numbers.json` with `receipts.jsonl`. If it is lost, start with an empty log folder (move the old log away): numbers then begin at 1 again.
 
 [All error codes](README.md)
 "#),
@@ -4530,7 +4531,7 @@ The gateway gives every answer a receipt number in its `giong-receipt` header, a
 
 - its answer ended less than a second ago, so its batch is not signed yet: the answer carries `retry-after: 1`;
 - its answer has not ended (its last bytes may still be on their way), or broke off before the gateway saw its end: also with `retry-after: 1`, though an answer that broke off never gets a receipt;
-- it is older than the 100,000 receipts the gateway keeps in memory: its signed batch, with every leaf, root and signature, is a line of `receipts.jsonl` in the log folder;
+- it is older than the 100,000 receipts the gateway keeps in memory, or its answer was given before the gateway last started (numbers go on after a restart, receipts in memory do not): its signed batch, with every leaf, root and signature, is a line of `receipts.jsonl` in the log folder;
 - no answer was given that number, or `n` is not a number.
 
 ## How to fix it

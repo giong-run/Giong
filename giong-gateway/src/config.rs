@@ -375,6 +375,17 @@ impl Builder {
     /// signature of one batch a second, on a blocking thread. Leaves of the
     /// last second before the gateway stops are not signed.
     ///
+    /// A number names one answer for good: the log folder's `numbers.json`
+    /// holds the next receipt and batch numbers, and a gateway started
+    /// again on the folder goes on from there (it sets 65,536 receipt
+    /// numbers aside at a time, so a restart skips up to that many). The
+    /// receipts of an earlier run are in the log only.
+    ///
+    /// Any caller the gateway lets in can read any receipt by its number:
+    /// the model, the engine's URL, the status, the tokens, the time and
+    /// the hashes of another caller's request and answer (never their
+    /// text). Numbers go up one by one.
+    ///
     /// [`build`](Builder::build) reads the key and makes the folder:
     /// `GIONG-E4416` when it cannot.
     pub fn receipts(mut self, receipts: crate::Receipts) -> Builder {

@@ -67,7 +67,7 @@ pub enum ErrorKind {
     /// `GIONG-E4416`: signed receipts
     /// ([`Builder::receipts`](crate::Builder::receipts)) cannot start: the
     /// signing key cannot be read or is not an ML-DSA-65 key, or the log
-    /// folder cannot be written.
+    /// folder cannot be written, or its `numbers.json` cannot be read.
     ReceiptsUnavailable,
     /// `GIONG-E4417`: `GET /v1/receipts/{n}` asked for a receipt the
     /// gateway does not have: not signed yet, older than those it keeps in

@@ -9,7 +9,13 @@
 //!
 //! The cost on the path of a request is two SHA-256 runs (request and
 //! answer) and a short lock; the tree and the signature are made once a
-//! second on a blocking thread.
+//! second on a blocking thread. The tree is kept whole with its batch, so
+//! a receipt's path is read from it, off the lock.
+//!
+//! A number names one answer for good: the next receipt and batch numbers
+//! are kept in `numbers.json` in the log folder, written before a number
+//! is given (once for 65,536 receipt numbers), and a gateway started again
+//! goes on from there.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -39,6 +45,14 @@ const ROOT_TAG: &[u8] = b"giong-receipts/v1 root\0";
 const LOG_FILE: &str = "receipts.jsonl";
 /// The public key's file in the log folder, a PEM SubjectPublicKeyInfo.
 const PUBLIC_KEY_FILE: &str = "public-key.pem";
+/// The file in the log folder that holds the next receipt and batch
+/// numbers, so that a gateway started again goes on where the last one
+/// stopped.
+const NUMBERS_FILE: &str = "numbers.json";
+/// How many receipt numbers are set aside in [`NUMBERS_FILE`] at a time:
+/// the file is written once for this many answers, before the first of
+/// them gets its number.
+const RESERVE: u64 = 65_536;
 
 /// Where the gateway's signed receipts come from and go: the ML-DSA-65
 /// private key that signs them and the folder of their log. See
@@ -68,7 +82,17 @@ pub(crate) struct Book {
     key: MlDsa65Key,
     key_sha256: [u8; 32],
     log: PathBuf,
+    /// [`NUMBERS_FILE`], and the lock of who writes it.
+    numbers: PathBuf,
+    saving: Mutex<()>,
+    /// The first number this run of the gateway gave: lower ones are an
+    /// earlier run's, in the log only.
+    first_id: u64,
     next_id: AtomicU64,
+    /// Numbers below this are set aside in [`NUMBERS_FILE`]: a gateway
+    /// started again begins here, so no number is ever given twice.
+    reserved: AtomicU64,
+    next_batch: AtomicU64,
     sealing: AtomicBool,
     state: Mutex<State>,
 }
@@ -77,9 +101,10 @@ pub(crate) struct Book {
 struct State {
     /// Leaves not yet in a batch.
     open: Vec<Leaf>,
-    next_batch: u64,
     batches: VecDeque<Arc<Batch>>,
     kept: usize,
+    /// The largest number in a batch no longer kept in memory.
+    let_go: u64,
 }
 
 /// What one receipt says.
@@ -148,7 +173,9 @@ struct Batch {
     /// The smallest and the largest number of its leaves.
     ids: (u64, u64),
     leaves: Vec<Leaf>,
-    hashes: Vec<[u8; 32]>,
+    /// The tree over the leaves' hashes ([`levels`]), kept whole: a
+    /// receipt's path is read from it, not hashed again.
+    levels: Vec<Vec<[u8; 32]>>,
     root: [u8; 32],
     signature: Vec<u8>,
 }
@@ -159,15 +186,15 @@ impl Batch {
         // Sorted, a receipt is found by its number with a binary search.
         leaves.sort_unstable_by_key(|l| l.id);
         let ids = (leaves.first()?.id, leaves.last()?.id);
-        let hashes: Vec<[u8; 32]> = leaves.iter().map(Leaf::hash).collect();
-        let root = tree_hash(&hashes);
-        let signature = key.sign(&root_message(number, time_ms, hashes.len(), &root), CONTEXT)?;
+        let levels = levels(leaves.iter().map(Leaf::hash).collect());
+        let root = *levels.last()?.first()?;
+        let signature = key.sign(&root_message(number, time_ms, leaves.len(), &root), CONTEXT)?;
         Some(Batch {
             number,
             time_ms,
             ids,
             leaves,
-            hashes,
+            levels,
             root,
             signature,
         })
@@ -206,9 +233,9 @@ impl Batch {
             ",\"batch\":{},\"batch_time_ms\":{},\"index\":{index},\"count\":{},\"path\":[",
             self.number,
             self.time_ms,
-            self.hashes.len()
+            self.leaves.len()
         ));
-        for (i, h) in path(index, &self.hashes).iter().enumerate() {
+        for (i, h) in path(index, &self.levels).iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -248,17 +275,77 @@ impl Book {
             .append(true)
             .open(&log)
             .map_err(|e| fail(format!("cannot write to {}: {e}", log.display())))?;
-        Ok(Book {
+        // Numbers go on where the gateway that wrote the folder last
+        // stopped: past every number it may have given.
+        let numbers = r.log.join(NUMBERS_FILE);
+        let (next_id, next_batch) = match std::fs::read(&numbers) {
+            Ok(text) => read_numbers(&text).ok_or_else(|| {
+                fail(format!(
+                    "{} does not hold the next receipt numbers: put back the file the gateway \
+                     wrote, or start with an empty log folder",
+                    numbers.display()
+                ))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (1, 1),
+            Err(e) => return Err(fail(format!("cannot read {}: {e}", numbers.display()))),
+        };
+        let book = Book {
             key_sha256: Sha256::digest(key.public_key()),
             key,
             log,
-            next_id: AtomicU64::new(1),
+            numbers,
+            saving: Mutex::new(()),
+            first_id: next_id,
+            next_id: AtomicU64::new(next_id),
+            reserved: AtomicU64::new(next_id.saturating_add(RESERVE)),
+            next_batch: AtomicU64::new(next_batch),
             sealing: AtomicBool::new(false),
-            state: Mutex::new(State {
-                next_batch: 1,
-                ..State::default()
-            }),
-        })
+            state: Mutex::new(State::default()),
+        };
+        book.save()
+            .map_err(|e| fail(format!("cannot write {}: {e}", book.numbers.display())))?;
+        Ok(book)
+    }
+
+    /// Writes the next numbers to [`NUMBERS_FILE`], whole or not at all.
+    /// Called with `saving` held, or before the book is shared.
+    fn save(&self) -> std::io::Result<()> {
+        let text = format!(
+            "{{\"receipts\":\"giong-receipts/v1\",\"next_id\":{},\"next_batch\":{}}}\n",
+            self.reserved.load(Ordering::Relaxed),
+            self.next_batch.load(Ordering::Relaxed)
+        );
+        let new = self.numbers.with_extension("json.new");
+        std::fs::write(&new, text)?;
+        std::fs::rename(&new, &self.numbers)
+    }
+
+    /// [`Book::save`], a failure told on standard error: receipts go on,
+    /// and numbers may repeat after the next start.
+    fn save_or_say(&self) {
+        if let Err(e) = self.save() {
+            eprintln!(
+                "{{\"giong_gateway\":\"receipts\",\"error\":\"cannot write {}: {}\"}}",
+                self.numbers.display(),
+                e.to_string().replace('"', "'")
+            );
+        }
+    }
+
+    /// The next receipt number. Once in [`RESERVE`] numbers it first sets
+    /// the next ones aside in [`NUMBERS_FILE`] (a short file write, on
+    /// this thread: the number is not given before it is set aside).
+    fn next_id(&self) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if id >= self.reserved.load(Ordering::Relaxed) {
+            let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+            if id >= self.reserved.load(Ordering::Relaxed) {
+                self.reserved
+                    .store(id.saturating_add(1 + RESERVE), Ordering::Relaxed);
+                self.save_or_say();
+            }
+        }
+        id
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -275,7 +362,7 @@ impl Book {
     ) -> Pending {
         Pending {
             book: self.clone(),
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            id: self.next_id(),
             request: Sha256::digest(request),
             model,
             engine,
@@ -286,48 +373,92 @@ impl Book {
     fn add(self: &Arc<Book>, leaf: Leaf) {
         self.lock().open.push(leaf);
         if !self.sealing.swap(true, Ordering::Relaxed) {
-            giong::spawn(seal_every_second(Arc::downgrade(self)));
+            giong::spawn(seal_every_second(Sealer(Arc::downgrade(self))));
         }
     }
 
     /// Receipt `id` as JSON: `GIONG-E4417` when it is not signed yet or no
     /// longer kept.
     pub(crate) fn receipt(&self, id: u64) -> Result<String, Error> {
-        let st = self.lock();
-        // Batches hold numbers in rising ranges that overlap a little (an
-        // answer that took long ends in a later batch): newest first.
-        for batch in st.batches.iter().rev() {
-            if (batch.ids.0..=batch.ids.1).contains(&id) {
-                if let Ok(i) = batch.leaves.binary_search_by_key(&id, |l| l.id) {
-                    return Ok(batch.receipt(i, &self.key_sha256));
-                }
+        // The lock every answer's end takes is held to find the batch
+        // only: the receipt is put together after it is let go.
+        let (batch, index) = {
+            let st = self.lock();
+            match st.find(id) {
+                Some(found) => found,
+                None => return Err(self.missing(&st, id)),
             }
-        }
+        };
+        Ok(batch.receipt(index, &self.key_sha256))
+    }
+
+    /// Why there is no receipt `id`.
+    fn missing(&self, st: &State, id: u64) -> Error {
         let detail = if st.open.iter().any(|l| l.id == id) {
-            return Err(Error::new(
+            return Error::new(
                 ErrorKind::NoReceipt,
                 format!("receipt {id} is not signed yet: the gateway signs once a second"),
             )
-            .retry_after(1.0));
+            .retry_after(1.0);
         } else if id == 0 || id >= self.next_id.load(Ordering::Relaxed) {
             format!("no answer has receipt {id} yet")
-        } else if st.batches.front().is_some_and(|oldest| id < oldest.ids.0) {
+        } else if id < self.first_id || id <= st.let_go {
             format!(
-                "receipt {id} is older than the {KEPT} kept in memory: its batch is in {}",
+                "receipt {id} is older than the {KEPT} kept in memory since the gateway \
+                 started: if its answer ended, its batch is in {}",
                 self.log.display()
             )
         } else {
             // A number given to an answer that has not ended yet (its last
             // bytes may be on their way to the client), or that broke
             // before it ended.
-            return Err(Error::new(
+            return Error::new(
                 ErrorKind::NoReceipt,
                 format!("receipt {id} has no signed answer (yet)"),
             )
-            .retry_after(1.0));
+            .retry_after(1.0);
         };
-        Err(Error::new(ErrorKind::NoReceipt, detail))
+        Error::new(ErrorKind::NoReceipt, detail)
     }
+}
+
+impl State {
+    /// Keeps a signed batch, and gives back the oldest ones that no longer
+    /// fit in [`KEPT`] receipts.
+    fn keep(&mut self, batch: Batch) -> Vec<Arc<Batch>> {
+        let mut old = Vec::new();
+        self.kept += batch.leaves.len();
+        self.batches.push_back(Arc::new(batch));
+        while self.kept > KEPT && self.batches.len() > 1 {
+            let gone = self.batches.pop_front().expect("more than one batch");
+            self.kept -= gone.leaves.len();
+            self.let_go = self.let_go.max(gone.ids.1);
+            old.push(gone);
+        }
+        old
+    }
+
+    /// The batch that holds receipt `id`, and its place there.
+    fn find(&self, id: u64) -> Option<(Arc<Batch>, usize)> {
+        // Batches hold numbers in rising ranges that overlap a little (an
+        // answer that took long ends in a later batch): newest first.
+        self.batches
+            .iter()
+            .rev()
+            .filter(|batch| (batch.ids.0..=batch.ids.1).contains(&id))
+            .find_map(|batch| {
+                let i = batch.leaves.binary_search_by_key(&id, |l| l.id).ok()?;
+                Some((batch.clone(), i))
+            })
+    }
+}
+
+/// The numbers [`NUMBERS_FILE`] holds: the next receipt and the next batch.
+fn read_numbers(text: &[u8]) -> Option<(u64, u64)> {
+    let doc = giong_json::parse_bytes(text).ok()?;
+    let o = doc.as_object()?;
+    let n = |k: &str| o.get(k)?.as_u64().filter(|&n| n > 0);
+    Some((n("next_id")?, n("next_batch")?))
 }
 
 /// A receipt whose answer is on its way: the hash of what the client gets
@@ -364,22 +495,40 @@ impl Pending {
     }
 }
 
+/// The task that signs a book's batches. When it ends, with its runtime or
+/// with the gateway, the book is free to start another: a gateway served
+/// again in another runtime goes on signing there.
+struct Sealer(std::sync::Weak<Book>);
+
+impl Drop for Sealer {
+    fn drop(&mut self) {
+        if let Some(book) = self.0.upgrade() {
+            book.sealing.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Once a second, signs the leaves that came in, until the gateway is gone.
-async fn seal_every_second(book: std::sync::Weak<Book>) {
+async fn seal_every_second(sealer: Sealer) {
     loop {
         giong::time::sleep(BATCH_EVERY).await;
-        let Some(b) = book.upgrade() else { return };
+        let Some(b) = sealer.0.upgrade() else { return };
         let (leaves, number) = {
             let mut st = b.lock();
             if st.open.is_empty() {
                 continue;
             }
-            let number = st.next_batch;
-            st.next_batch += 1;
+            let number = b.next_batch.fetch_add(1, Ordering::Relaxed);
             (std::mem::take(&mut st.open), number)
         };
         let worker = b.clone();
         let sealed = giong::spawn_blocking(move || {
+            // The next batch's number is on disk before this batch is in
+            // the log: a gateway started again never repeats one.
+            {
+                let _saving = worker.saving.lock().unwrap_or_else(|e| e.into_inner());
+                worker.save_or_say();
+            }
             let batch = Batch::seal(&worker.key, number, unix_ms(), leaves)?;
             let line = batch.log_line(&worker.key_sha256);
             let written = std::fs::OpenOptions::new()
@@ -403,17 +552,7 @@ async fn seal_every_second(book: std::sync::Weak<Book>) {
             );
             continue;
         };
-        let mut old = Vec::new();
-        {
-            let mut st = b.lock();
-            st.kept += batch.leaves.len();
-            st.batches.push_back(Arc::new(batch));
-            while st.kept > KEPT && st.batches.len() > 1 {
-                let gone = st.batches.pop_front().expect("more than one batch");
-                st.kept -= gone.leaves.len();
-                old.push(gone);
-            }
-        }
+        let old = b.lock().keep(batch);
         // Freed off the lock, on a blocking thread: a batch can hold many
         // thousand leaves.
         if !old.is_empty() {
@@ -442,6 +581,7 @@ fn node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// The largest power of two below `n` (n > 1).
+#[cfg(test)]
 fn split(n: usize) -> usize {
     let mut k = 1;
     while k << 1 < n {
@@ -450,7 +590,46 @@ fn split(n: usize) -> usize {
     k
 }
 
-/// RFC 6962's Merkle tree hash of leaf hashes (2.1).
+/// RFC 6962's tree over leaf hashes, level by level: the leaf hashes, then
+/// the nodes over each pair of the level below, up to the root alone. A
+/// last node without a pair goes up as it is, which gives the same nodes
+/// as the RFC's split at the largest power of two below the count (the
+/// tests hold the two side by side).
+fn levels(leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
+    let mut levels = vec![leaves];
+    loop {
+        let below = levels.last().expect("never empty");
+        if below.len() <= 1 {
+            return levels;
+        }
+        let above = below
+            .chunks(2)
+            .map(|pair| match pair {
+                [left, right] => node(left, right),
+                lone => lone[0],
+            })
+            .collect();
+        levels.push(above);
+    }
+}
+
+/// RFC 6962's audit path of leaf `m` (2.1.1), leaf side first, read from
+/// the tree's [`levels`].
+fn path(m: usize, levels: &[Vec<[u8; 32]>]) -> Vec<[u8; 32]> {
+    let mut path = Vec::with_capacity(levels.len());
+    let mut at = m;
+    for level in &levels[..levels.len().saturating_sub(1)] {
+        // A last node without a pair has nothing beside it on this level.
+        if let Some(beside) = level.get(at ^ 1) {
+            path.push(*beside);
+        }
+        at >>= 1;
+    }
+    path
+}
+
+/// RFC 6962's Merkle tree hash of leaf hashes (2.1), as the RFC writes it.
+#[cfg(test)]
 fn tree_hash(leaves: &[[u8; 32]]) -> [u8; 32] {
     match leaves.len() {
         0 => Sha256::digest(&[]),
@@ -462,17 +641,19 @@ fn tree_hash(leaves: &[[u8; 32]]) -> [u8; 32] {
     }
 }
 
-/// RFC 6962's audit path of leaf `m` (2.1.1), leaf side first.
-fn path(m: usize, leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
+/// RFC 6962's audit path of leaf `m` (2.1.1), leaf side first, as the RFC
+/// writes it.
+#[cfg(test)]
+fn rfc_path(m: usize, leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
     let n = leaves.len();
     if n <= 1 {
         return Vec::new();
     }
     let k = split(n);
     let mut p = if m < k {
-        path(m, &leaves[..k])
+        rfc_path(m, &leaves[..k])
     } else {
-        path(m - k, &leaves[k..])
+        rfc_path(m - k, &leaves[k..])
     };
     p.push(if m < k {
         tree_hash(&leaves[k..])
@@ -647,8 +828,12 @@ mod tests {
         for n in 1..=33u64 {
             let hashes: Vec<[u8; 32]> = (0..n).map(|i| leaf(i).hash()).collect();
             let root = tree_hash(&hashes);
+            // The tree kept level by level is the RFC's.
+            let levels = levels(hashes.clone());
+            assert_eq!(levels.last().unwrap(), &[root], "{n} leaves");
             for m in 0..n {
-                let p = path(m as usize, &hashes);
+                let p = path(m as usize, &levels);
+                assert_eq!(p, rfc_path(m as usize, &hashes), "leaf {m} of {n}");
                 assert_eq!(root_from_path(m, n, hashes[m as usize], &p), Some(root));
                 // The path of another leaf, or another place, does not fit.
                 if n > 1 {
@@ -721,7 +906,12 @@ mod tests {
             key_sha256: Sha256::digest(key.public_key()),
             key,
             log: PathBuf::from("/nonexistent/receipts.jsonl"),
+            numbers: PathBuf::from("/nonexistent/numbers.json"),
+            saving: Mutex::new(()),
+            first_id: 1,
             next_id: AtomicU64::new(10),
+            reserved: AtomicU64::new(u64::MAX),
+            next_batch: AtomicU64::new(3),
             sealing: AtomicBool::new(true),
             state: Mutex::new(State::default()),
         };
@@ -731,8 +921,8 @@ mod tests {
         assert_eq!((first.ids, second.ids), ((1, 5), (3, 7)));
         {
             let mut st = book.lock();
-            st.batches.push_back(Arc::new(first));
-            st.batches.push_back(Arc::new(second));
+            assert!(st.keep(first).is_empty());
+            assert!(st.keep(second).is_empty());
             st.open.push(leaf(8));
         }
         let public = mldsa65_spki_pem(book.key.public_key());
@@ -748,8 +938,54 @@ mod tests {
         assert!(not_ended.detail().contains("no signed answer"));
         assert_eq!(not_ended.retry_after_secs(), Some(1));
         assert!(book.receipt(10).unwrap_err().detail().contains("yet"));
-        book.lock().batches.pop_front();
-        assert!(book.receipt(2).unwrap_err().detail().contains("older than"));
+        // The oldest batch is let go when more than `KEPT` are held.
+        {
+            let mut st = book.lock();
+            st.kept = KEPT;
+            let third = Batch::seal(&book.key, 3, 3, vec![leaf(8)]).unwrap();
+            let gone = st.keep(third);
+            assert_eq!(gone.len(), 1);
+            assert_eq!((gone[0].ids, st.let_go), ((1, 5), 5));
+        }
+        let old = book.receipt(2).unwrap_err();
+        assert!(old.detail().contains("older than"), "{old}");
+        assert_eq!(old.retry_after_secs(), None);
+        assert!(book.receipt(6).is_ok());
+    }
+
+    #[test]
+    fn a_gateway_started_again_goes_on_after_every_number_it_gave() {
+        let dir = std::env::temp_dir().join(format!(
+            "giong-gateway-receipt-numbers-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key.pem");
+        std::fs::write(&key, KEY).unwrap();
+        let receipts = Receipts::new(&key, dir.join("log"));
+        let first = Book::open(&receipts).unwrap();
+        assert_eq!((first.next_id(), first.next_id()), (1, 2));
+        // Two batches signed, as the task that signs does it.
+        first.next_batch.fetch_add(2, Ordering::Relaxed);
+        first.save().unwrap();
+        // Numbers past those set aside set the next ones aside first.
+        first.next_id.store(RESERVE + 1, Ordering::Relaxed);
+        assert_eq!(first.next_id(), RESERVE + 1);
+        assert_eq!(first.reserved.load(Ordering::Relaxed), 2 * RESERVE + 2);
+        drop(first);
+        // Started again: past every number that may have been given.
+        let again = Book::open(&receipts).unwrap();
+        assert_eq!(again.next_id(), 2 * RESERVE + 2);
+        assert_eq!(again.next_batch.load(Ordering::Relaxed), 3);
+        let old = again.receipt(2).unwrap_err();
+        assert!(old.detail().contains("older than"), "{old}");
+        // A file that is not the gateway's is refused, not started over.
+        std::fs::write(dir.join("log").join(NUMBERS_FILE), b"{}").unwrap();
+        let e = Book::open(&receipts).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::ReceiptsUnavailable);
+        assert!(e.detail().contains("numbers.json"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

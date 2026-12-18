@@ -1336,6 +1336,89 @@ fn every_answer_gets_a_signed_receipt_that_verifies_offline() {
             assert_eq!(r.status(), 404);
             assert_eq!(r.header("giong-error"), Some("GIONG-E4417"));
         }
+        // A gateway started again on the same folder goes on after every
+        // number the first one gave: a number names one answer for good.
+        let batch_of = |receipt: &[u8]| giong_json::parse_bytes(receipt).unwrap()["batch"].as_u64();
+        let first_batch = batch_of(get(ib.to_string()).await.body()).unwrap();
+        let again = front(
+            Gateway::builder()
+                .model(Model::new("m").backend(Backend::url(&engine(seen.clone()))))
+                .receipts(Receipts::new(&key, &log))
+                .build()
+                .unwrap(),
+        );
+        let c = post(&format!("{again}/v1/chat/completions"), whole).await;
+        let ic = id(&c);
+        assert!(ic > ia.max(ib), "{ic} after {ia} and {ib}");
+        let r = loop {
+            let r = Client::new()
+                .get(&format!("{again}/v1/receipts/{ic}"))
+                .send()
+                .await
+                .unwrap();
+            if r.status() == 200 {
+                break r;
+            }
+            assert_eq!(r.header("retry-after"), Some("1"));
+            giong::time::sleep(Duration::from_millis(100)).await;
+        };
+        giong_gateway::verify_receipt(r.body(), &public).unwrap();
+        assert!(batch_of(r.body()).unwrap() > first_batch);
+        // The first gateway's receipts are in the log, not in its memory.
+        let r = Client::new()
+            .get(&format!("{again}/v1/receipts/{ia}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!((r.status(), r.header("retry-after")), (404, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn an_answer_that_cannot_be_translated_still_counts_and_gets_no_receipt() {
+    run(async {
+        let dir =
+            std::env::temp_dir().join(format!("giong-gw-untranslated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("receipt-key.pem");
+        std::fs::write(
+            &key,
+            include_bytes!("../../giong-tls/tests/data/mldsa/client.key"),
+        )
+        .unwrap();
+        // An OpenAI-only engine whose answer has tokens and no choices.
+        let (e, _) = failing_engine(
+            200,
+            r#"{"id":"c1","usage":{"prompt_tokens":9,"completion_tokens":2}}"#,
+        );
+        let url = front(
+            Gateway::builder()
+                .model(Model::new("t").backend(Backend::url(&e).engine(Engine::Mlx)))
+                .receipts(Receipts::new(&key, dir.join("log")))
+                .build()
+                .unwrap(),
+        );
+        let r = post(
+            &format!("{url}/v1/messages"),
+            r#"{"model":"t","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}"#,
+        )
+        .await;
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4410"));
+        assert_eq!(r.header("giong-receipt"), None);
+        let metrics = Client::new()
+            .get(&format!("{url}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(metrics.body()).unwrap().to_owned();
+        let has = |line: &str| assert!(text.contains(line), "no {line} in:\n{text}");
+        // The engine worked on it: its tokens and its time are counted.
+        has("giong_gateway_tokens_total{model=\"t\",kind=\"input\"} 9\n");
+        has("giong_gateway_tokens_total{model=\"t\",kind=\"output\"} 2\n");
+        has("giong_gateway_request_duration_seconds_count{model=\"t\"} 1\n");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

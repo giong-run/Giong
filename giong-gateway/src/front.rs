@@ -306,6 +306,13 @@ impl Watch {
         }
     }
 
+    /// The same, for an answer that ends in an error of the gateway:
+    /// no receipt is made of it.
+    fn without_receipt(mut self) -> Watch {
+        self.receipt = None;
+        self
+    }
+
     /// The number of the answer's receipt, for its `giong-receipt` header.
     fn receipt_id(&self) -> Option<u64> {
         self.receipt.as_ref().map(|(r, _)| r.id)
@@ -685,7 +692,15 @@ async fn translated(
     }
     let whole = read_whole(answer, url).await?;
     drop(slot);
-    let sent = translate::response(&whole, model)?;
+    let sent = match translate::response(&whole, model) {
+        Ok(sent) => sent,
+        Err(e) => {
+            // The engine worked on the answer: its tokens and its time
+            // count. The client gets an error, which has no receipt.
+            watch.without_receipt().whole(&whole);
+            return Err(e);
+        }
+    };
     let resp = with_receipt(Response::new(200), &watch);
     watch.sent(&sent);
     watch.whole(&whole);
