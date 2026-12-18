@@ -28,7 +28,19 @@ w.add_key_length(HD); w.add_value_length(HD)
 w.add_rope_freq_base(1000000.0); w.add_layer_norm_rms_eps(1e-6)
 w.add_file_type(gguf.LlamaFileType.MOSTLY_Q8_0)
 w.add_tokenizer_model('gpt2'); w.add_tokenizer_pre('qwen2')
-w.add_token_list(strs('tokenizer.ggml.tokens'))
+# Qwen2's vocabulary leaves 151646 on as padding; Qwen2.5 and Qwen3 put
+# their added tokens there, among them <tool_call> (151657), which
+# llama.cpp's tool-call grammar for the Qwen template begins with.
+ADDED = ['<|object_ref_start|>', '<|object_ref_end|>', '<|box_start|>', '<|box_end|>',
+         '<|quad_start|>', '<|quad_end|>', '<|vision_start|>', '<|vision_end|>',
+         '<|vision_pad|>', '<|image_pad|>', '<|video_pad|>', '<tool_call>', '</tool_call>',
+         '<|fim_prefix|>', '<|fim_middle|>', '<|fim_suffix|>', '<|fim_pad|>',
+         '<|repo_name|>', '<|file_sep|>', '<tool_response>', '</tool_response>',
+         '<think>', '</think>']
+tokens = strs('tokenizer.ggml.tokens')
+assert all(t.startswith('[PAD') for t in tokens[151646:151646 + len(ADDED)])
+tokens[151646:151646 + len(ADDED)] = ADDED
+w.add_token_list(tokens)
 f = field('tokenizer.ggml.token_type'); w.add_token_types([int(f.parts[i][0]) for i in f.data])
 w.add_token_merges(strs('tokenizer.ggml.merges'))
 w.add_eos_token_id(scalar('tokenizer.ggml.eos_token_id'))

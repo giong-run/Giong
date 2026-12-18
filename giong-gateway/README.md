@@ -452,6 +452,27 @@ Keeping a conversation on its engine reads 14-18% fewer prompt tokens per answer
 cuts the first token's p99 by a third, so the same engines give 12-16% more answers. The
 rounds vary: in one, `LeastLoaded` gave 155 answers and a p99 of 5,256 ms.
 
+Longer sessions (`bench/gateway-long-sessions.sh`): the same two engines with 24,576 tokens
+of context per slot, agents of 30 turns, each turn a tool call (the model of random
+weights is steered to one: a chat template and a logit bias, see the script) and a 1 KiB
+result 0.5 to 5 s later, so a conversation reaches about 17,000 tokens. With as many
+agents as slots, 4, medians of 3 rounds
+([`2026-12-18-long-sessions-4agents`](../bench/results/gateway/2026-12-18-long-sessions-4agents/)):
+
+| policy | prompt tokens read per answer | first token p50 / p90 / p99 | agent's session p50 |
+|---|---|---|---|
+| `PrefixAffinity` | 562 | 5.5 / 10.2 / 12.2 s | 390 s |
+| `LeastLoaded` | 1,031 | 6.6 / 16.8 / 29.0 s | 456 s |
+| `RoundRobin` | 1,125 | 5.9 / 21.6 / 48.6 s | 512 s |
+
+The gap grows with the session: each turn adds about 550 tokens, close to what
+`PrefixAffinity` reads per answer, while the others read about twice that. With twice as many
+agents as slots (8, one round,
+[`2026-12-18-long-sessions-8agents`](../bench/results/gateway/2026-12-18-long-sessions-8agents/))
+routing stops helping: 1,069 tokens per answer for `PrefixAffinity` and `LeastLoaded`,
+1,078 for `RoundRobin`, because the engine gives an agent's slot to another one while the
+first runs its tool, and its prompt is read again whichever engine gets the next turn.
+
 ## An agent's session
 
 `bench/gateway-agent-loop.sh` plays a coding agent: 30 turns, one after another, each
