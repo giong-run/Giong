@@ -165,6 +165,44 @@ pub struct Model {
     pub(crate) policy: Policy,
     pub(crate) requests_per_min: u32,
     pub(crate) tokens_per_min: u32,
+    pub(crate) queue_order: QueueOrder,
+}
+
+/// In what order a model's waiting requests get the slots that come free
+/// ([`Model::queue_order`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum QueueOrder {
+    /// The default: first come, first served.
+    #[default]
+    Fifo,
+    /// Fair between API keys, by tokens: the next slot goes to the waiting
+    /// request of the key that has had the fewest tokens served so far,
+    /// prompt tokens counting 1 and answer tokens 2 (the Virtual Token
+    /// Counter of Sheng et al., "Fairness in Serving Large Language
+    /// Models", OSDI 2024). A key that comes back after a quiet spell
+    /// starts level with the keys waiting then, not with the credit of
+    /// its quiet time. Within a key, first come, first served. Needs API
+    /// keys ([`Builder::api_key_sha256`]).
+    FairByKey,
+}
+
+impl QueueOrder {
+    /// The order's name in a configuration file: `fifo` or `fair_by_key`.
+    pub fn name(self) -> &'static str {
+        match self {
+            QueueOrder::Fifo => "fifo",
+            QueueOrder::FairByKey => "fair_by_key",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<QueueOrder> {
+        Some(match name {
+            "fifo" => QueueOrder::Fifo,
+            "fair_by_key" => QueueOrder::FairByKey,
+            _ => return None,
+        })
+    }
 }
 
 /// How a model's requests are spread over its engines
@@ -225,6 +263,7 @@ impl Model {
             policy: Policy::default(),
             requests_per_min: 0,
             tokens_per_min: 0,
+            queue_order: QueueOrder::Fifo,
         }
     }
 
@@ -270,6 +309,20 @@ impl Model {
     pub fn rate_limit(mut self, requests_per_min: u32, tokens_per_min: u32) -> Model {
         self.requests_per_min = requests_per_min;
         self.tokens_per_min = tokens_per_min;
+        self
+    }
+
+    /// In what order its waiting requests get slots; default
+    /// [`QueueOrder::Fifo`]. With [`QueueOrder::FairByKey`], a key that
+    /// sends many long requests no longer makes the others wait behind
+    /// them: each key gets its share of the engines' tokens while it has
+    /// requests waiting. It changes only which waiting request goes next,
+    /// never how many requests an engine gets.
+    ///
+    /// [`Builder::build`] refuses [`QueueOrder::FairByKey`] on a gateway
+    /// without API keys with `GIONG-E4400`: every caller would be one key.
+    pub fn queue_order(mut self, order: QueueOrder) -> Model {
+        self.queue_order = order;
         self
     }
 }
@@ -377,9 +430,11 @@ impl Builder {
     ///
     /// A number names one answer for good: the log folder's `numbers.json`
     /// holds the next receipt and batch numbers, and a gateway started
-    /// again on the folder goes on from there (it sets 65,536 receipt
-    /// numbers aside at a time, so a restart skips up to that many). The
-    /// receipts of an earlier run are in the log only.
+    /// again on the folder goes on from there (it sets a million
+    /// or two receipt numbers aside, so a restart skips up to that many). The
+    /// receipts of an earlier run are in the log only. One gateway writes
+    /// a log folder at a time: two running on the same folder would give
+    /// the same numbers.
     ///
     /// Any caller the gateway lets in can read any receipt by its number:
     /// the model, the engine's URL, the status, the tokens, the time and
@@ -400,7 +455,8 @@ impl Builder {
     /// `GIONG-E4400` naming what is wrong: no model, a model without a
     /// backend, a name or alias used twice, an empty name, a URL that is
     /// not `http://` or `https://` with a host, a backend with 0 slots, an
-    /// API key digest that is not 64 hex digits. `GIONG-E4416` when
+    /// API key digest that is not 64 hex digits, [`QueueOrder::FairByKey`]
+    /// without API keys. `GIONG-E4416` when
     /// [`receipts`](Builder::receipts) cannot start.
     pub fn build(self) -> Result<crate::Gateway, Error> {
         self.check()?;
@@ -433,6 +489,13 @@ impl Builder {
             }
             if m.backends.is_empty() {
                 return bad(format!("model \"{}\" has no backend", m.name));
+            }
+            if m.queue_order == QueueOrder::FairByKey && self.api_keys.is_empty() {
+                return bad(format!(
+                    "model \"{}\": queue_order fair_by_key needs API keys (api_keys_sha256): \
+                     without them every caller is one key",
+                    m.name
+                ));
             }
             for b in &m.backends {
                 check_url(&b.url).map_err(|why| {
@@ -580,6 +643,11 @@ fn model(v: &Value, i: usize) -> Result<Model, Error> {
                     wrong(&here, "one of prefix_affinity, least_loaded, round_robin")
                 })?;
             }
+            "queue_order" => {
+                let here = format!("{at}.queue_order");
+                m.queue_order = QueueOrder::from_name(string(v, &here)?)
+                    .ok_or_else(|| wrong(&here, "one of fifo, fair_by_key"))?;
+            }
             "rate_limit" => {
                 for (k, v) in object(v, &format!("{at}.rate_limit"))?.iter() {
                     let here = format!("{at}.rate_limit.{k}");
@@ -705,6 +773,26 @@ fn unknown<T>(at: &str) -> Result<T, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fair_queue_is_read_and_needs_api_keys() {
+        let model = r#"{"name": "q", "queue_order": "fair_by_key",
+                         "backends": [{"url": "http://127.0.0.1:8080"}]}"#;
+        let b = from_json(format!(r#"{{"models": [{model}]}}"#).as_bytes()).unwrap();
+        assert_eq!(b.models[0].queue_order, QueueOrder::FairByKey);
+        let e = b.build().err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.detail().contains("needs API keys"), "{e}");
+        let keyed = format!(
+            r#"{{"api_keys_sha256": ["{}"], "models": [{model}]}}"#,
+            "ab".repeat(32)
+        );
+        assert!(from_json(keyed.as_bytes()).unwrap().build().is_ok());
+        let bad = r#"{"models": [{"name": "q", "queue_order": "lifo", "backends": []}]}"#;
+        let e = from_json(bad.as_bytes()).err().unwrap();
+        assert!(e.detail().contains("fifo, fair_by_key"), "{e}");
+        assert_eq!(QueueOrder::default().name(), "fifo");
+    }
 
     #[test]
     fn reads_a_launch() {

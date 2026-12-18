@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
-use giong_gateway::{Backend, Engine, Gateway, Model, Policy, Receipts};
+use giong_gateway::{Backend, Engine, Gateway, Model, Policy, QueueOrder, Receipts};
 use giong_http::client::Client;
 use giong_http::{Body, Request, Response, Server};
 
@@ -929,6 +929,70 @@ fn requests_over_the_rate_limit_are_refused_per_key() {
         // The other key has its own.
         let r = post_with(&chat, body, &[("authorization", "Bearer b")]).await;
         assert_eq!(r.status(), 200);
+    });
+}
+
+#[test]
+fn a_fair_queue_serves_a_quiet_key_between_a_busy_key_s_requests() {
+    run(async {
+        // One slot. Key a's first request holds it while four more of a's
+        // and then two of b's queue up, in that order.
+        let sent = [
+            ("a", 0),
+            ("a", 1),
+            ("a", 2),
+            ("a", 3),
+            ("a", 4),
+            ("b", 1),
+            ("b", 2),
+        ];
+        for (order, served) in [
+            (QueueOrder::Fifo, "a0 a1 a2 a3 a4 b1 b2"),
+            // b starts level with a, then each goes in turn while both wait.
+            (QueueOrder::FairByKey, "a0 a1 b1 a2 b2 a3 a4"),
+        ] {
+            let seen = Rc::new(RefCell::new(Seen::default()));
+            let gateway = Gateway::builder()
+                .model(
+                    Model::new("m")
+                        .backend(Backend::url(&engine(seen.clone())).slots(1))
+                        .queue_order(order),
+                )
+                .api_key_sha256(&sha256_hex("a"))
+                .api_key_sha256(&sha256_hex("b"))
+                .build()
+                .unwrap();
+            let url = front(gateway.clone());
+            let chat = format!("{url}/v1/chat/completions");
+            let mut answers = Vec::new();
+            for (i, (key, n)) in sent.into_iter().enumerate() {
+                let chat = chat.clone();
+                answers.push(giong::spawn(async move {
+                    // The first holds the slot until the others have queued.
+                    let hold = if i == 0 { 400 } else { 1 };
+                    let body = format!(
+                        r#"{{"model":"m","hold_ms":{hold},"messages":[{{"role":"user","content":"{key}{n},"}}]}}"#
+                    );
+                    let auth = format!("Bearer {key}");
+                    post_with(&chat, &body, &[("authorization", &auth)])
+                        .await
+                        .status()
+                }));
+                // The next is sent once this one waits (the first: is at
+                // the engine), so the queue's order is the order sent.
+                loop {
+                    let waiting = gateway.status().models()[0].waiting();
+                    if waiting == i && seen.borrow().requests.len() == 1 {
+                        break;
+                    }
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            for a in answers {
+                assert_eq!(a.await.unwrap(), 200);
+            }
+            assert_eq!(seen.borrow().firsts.join(" "), served, "{order:?}");
+        }
     });
 }
 

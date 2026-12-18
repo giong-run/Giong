@@ -43,7 +43,11 @@
 //! * Sends an engine at most as many requests as it has slots
 //!   ([`Backend::slots`]). The rest wait in one queue per model and go to
 //!   the first engine that frees a slot, on any machine; a full queue or a
-//!   long wait is refused with a coded error ([`Builder::queue`]).
+//!   long wait is refused with a coded error ([`Builder::queue`]). The
+//!   queue is first come, first served, or fair between API keys by the
+//!   tokens each has been served ([`Model::queue_order`],
+//!   [`QueueOrder::FairByKey`]), so one key's backlog does not hold the
+//!   others up.
 //! * Keeps a conversation on the engine that holds its prompt in its cache
 //!   ([`Policy::PrefixAffinity`], the default), unless that engine is
 //!   busier than the others ([`Model::policy`]).
@@ -65,6 +69,11 @@
 //!   the engine never sees the client's key. Limits requests and tokens a
 //!   minute per model and key ([`Model::rate_limit`]), the tokens set right
 //!   from the `usage` the engine reports.
+//! * Signs a receipt for every answer when asked to
+//!   ([`Builder::receipts`]): the hashes of the request and the answer,
+//!   the model, the engine and the tokens, in a Merkle tree signed once a
+//!   second with ML-DSA-65, checked offline with `giong-gateway
+//!   verify-receipt`.
 //! * Serves its metrics at `GET /metrics` (requests, queue wait, time to
 //!   first byte, gaps in streams, tokens, errors by code, each engine's
 //!   slots and health), and shows its models and engines to giong-mcp's
@@ -84,8 +93,8 @@
 //! ## What it does not do (yet)
 //!
 //! Translate OpenAI requests for an engine that speaks only Anthropic's API
-//! (no local engine does), health checks that ask an engine before a
-//! request does, and starting engines itself.
+//! (no local engine does), and ask the health URL of an engine that has
+//! not failed: a request finds out first.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -115,7 +124,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use config::{
-    Backend, Builder, Engine, Model, Policy, DEFAULT_MAX_BODY, DEFAULT_MAX_WAIT,
+    Backend, Builder, Engine, Model, Policy, QueueOrder, DEFAULT_MAX_BODY, DEFAULT_MAX_WAIT,
     DEFAULT_MAX_WAITING,
 };
 pub use error::{Error, ErrorKind};
@@ -215,9 +224,11 @@ impl Gateway {
     /// backend's `url` may be left out. `policy` is one of
     /// `prefix_affinity` (the default), `least_loaded` and `round_robin`
     /// ([`Policy`]); `api_keys_sha256` lists [`Builder::api_key_sha256`]'s
-    /// digests; `rate_limit` is [`Model::rate_limit`]; `receipts` is
-    /// [`Builder::receipts`]; `engine` is one of `auto`, `llama_cpp`,
-    /// `ollama`, `mlx`, `vllm`, `sglang` and `openai_compatible`.
+    /// digests; `rate_limit` is [`Model::rate_limit`]; a model's
+    /// `queue_order` (`fifo` or `fair_by_key`) is [`Model::queue_order`];
+    /// `receipts` is [`Builder::receipts`]; `engine` is one of `auto`,
+    /// `llama_cpp`, `ollama`, `mlx`, `vllm`, `sglang` and
+    /// `openai_compatible`.
     ///
     /// # Errors
     ///
@@ -270,20 +281,23 @@ impl Gateway {
         let mut groups: Vec<Arc<launch::Launcher>> = Vec::new();
         let mut models = Vec::with_capacity(b.models.len());
         for m in b.models {
+            let fair = m.queue_order == QueueOrder::FairByKey;
             let checks: Vec<health::Check> = m
                 .backends
                 .iter()
                 .map(|b| health::Check::new(&b.url, b.engine, b.api_key.as_deref()))
                 .collect();
-            let pool = Arc::new(
-                Pool::new(
-                    m.name.clone(),
-                    m.backends.iter().map(|b| b.url.clone()).collect(),
-                    m.backends.iter().map(|b| b.slots).collect(),
-                    m.policy,
-                )
-                .with_checks(checks.clone()),
-            );
+            let mut pool = Pool::new(
+                m.name.clone(),
+                m.backends.iter().map(|b| b.url.clone()).collect(),
+                m.backends.iter().map(|b| b.slots).collect(),
+                m.policy,
+            )
+            .with_checks(checks.clone());
+            if fair {
+                pool = pool.with_fair_queue(keys.len());
+            }
+            let pool = Arc::new(pool);
             let mut launchers = Vec::new();
             for (i, back) in m.backends.iter().enumerate() {
                 let port = ports.next().expect("one port per backend");

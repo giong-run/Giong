@@ -159,6 +159,15 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   would have more than 1.25 times its share of the requests in flight is passed over
   (consistent hashing with bounded loads). `Policy::LeastLoaded` and
   `Policy::RoundRobin` ignore the prompt (`Model::policy`, `"policy"` in the file).
+- **A queue fair between API keys** (off by default). With
+  `Model::queue_order(QueueOrder::FairByKey)` (`"queue_order": "fair_by_key"` in the
+  file), a free slot goes to the waiting request whose API key has been served the
+  fewest tokens so far, prompt tokens counting once and answer tokens twice (the
+  virtual token counter of Sheng et al., OSDI 2024). A key that starts waiting starts
+  level with the least served key still waiting, so a quiet key gets in between the
+  requests of a busy one instead of behind all of them, and a key that was away does not
+  bank credit. Requests of one key keep their order. It needs `api_key_sha256`
+  (`GIONG-E4400` otherwise); `QueueOrder::Fifo`, first come first served, is the default.
 - **Engines that fail are set aside.** An engine that cannot be reached, answers `502`,
   `503` or `504`, or breaks a stream off is passed over for 1 second, then 2, 4, up to
   30; after that one request at a time tries it, and the first answer brings it back. A
@@ -231,9 +240,10 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   sent and received, signed by its key; it does not prove which weights the engine ran.
   The answers of the last second before the gateway stops are not signed.
   A number names one answer for good: receipt and batch numbers go on after a restart,
-  from `numbers.json` in the log folder (65,536 receipt numbers are set aside there at a
-  time, so a restart skips up to that many), and an earlier run's receipts are in the
-  log only. **Who can read them:** any caller the gateway lets in (any API key; without
+  from `numbers.json` in the log folder (a million or two receipt numbers are always set
+  aside there, so a restart skips up to that many), and an earlier run's receipts are in the
+  log only. Give each running gateway a log folder of its own: two that write one folder
+  at once give the same numbers. **Who can read them:** any caller the gateway lets in (any API key; without
   keys, anyone on the loopback address) can read any receipt by its number, and numbers
   go up one by one. A receipt holds the model, the engine's URL, the status, the tokens,
   the time and the SHA-256 of another caller's request and answer, never their text.
@@ -456,6 +466,40 @@ serves requests in order, and a request that finds the queue long waits its turn
 balancer lets most requests skip ahead on the fast engines and leaves the rest stuck
 behind the slow one. Round robin keeps sending a third of the requests to the slow
 engine, whose queue grows until the agents themselves slow down.
+
+## A fair queue
+
+One API key that sends more than the engines can serve fills the queue, and with a queue
+first come, first served every other key waits behind its backlog. With
+`QueueOrder::FairByKey` the next free slot goes to the waiting key served the fewest
+tokens. `bench/gateway-fairness.sh` puts two keys on one llama.cpp server of 4 slots (the
+Qwen3-shaped model of random weights of the other benchmarks, 2 threads): a heavy key
+sending 4 requests a second of 600 words for 128 tokens, more than the engine serves, and
+a light key sending one request every 2 seconds of 50 words for 32 tokens. Runs of 90 s
+after 15 s of warm-up, each run ending when its last request is answered; medians of 3
+rounds, times from when a request was due
+([`2026-12-18-fairness`](../bench/results/gateway/2026-12-18-fairness/)):
+
+| queue order | key | first token p50 | p90 | p99 | whole answer p50 |
+|---|---|---|---|---|---|
+| `Fifo` | light | 75.6 s | 105.3 s | 107.2 s | 76.2 s |
+| `Fifo` | heavy | 66.0 s | 101.2 s | 107.9 s | 67.8 s |
+| `FairByKey` | light | 0.7 s | 1.3 s | 1.6 s | 1.2 s |
+| `FairByKey` | heavy | 64.4 s | 97.2 s | 102.3 s | 66.3 s |
+
+The light key's first token comes in 0.7 s instead of 75.6 s: what is left is the wait
+for one of the 4 slots to finish the heavy request it is on. The heavy key waits as long
+as before (64.4 s against 66.0 s; between rounds its median moves from 58 to 75 s): the
+light key asks for under 2% of the tokens. A fair queue does not make the engine faster,
+and a key that sends more than its share still waits for all it sent; rate limits
+(`Model::rate_limit`) are what refuses it. Without API keys there is one caller, and the
+order cannot be asked for (`GIONG-E4400`).
+
+What it costs when it is on: a pass over the waiting requests (one comparison each) when
+a request starts to wait and when a slot comes free; off, the default, the queue is the
+same `VecDeque` as before. Tokens are those of the engine's `usage`; an
+answer without one (an OpenAI stream not asked for `include_usage`) is charged its
+prompt's estimate, a token per 4 bytes, and nothing for its answer.
 
 ## With a real engine
 

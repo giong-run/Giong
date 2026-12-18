@@ -16,7 +16,7 @@ use crate::health;
 use crate::launch::Phase;
 use crate::limit::{self, Charge, Usage, UsageScan};
 use crate::metrics::ModelMetrics;
-use crate::pool::Slot;
+use crate::pool::{Ask, Pool, Slot};
 use crate::receipts;
 use crate::scan;
 use crate::translate;
@@ -237,6 +237,11 @@ async fn forward(
         }
         None => None,
     };
+    // A fair queue orders by key, charging each its prompt's estimate.
+    let ask = Ask {
+        key,
+        tokens: limit::estimate(body.len()),
+    };
     let answered = answer(
         inner,
         model,
@@ -246,6 +251,7 @@ async fn forward(
         &scanned,
         name,
         &mut charge,
+        ask,
         started,
     )
     .await;
@@ -276,6 +282,8 @@ pub(crate) struct Watch {
     /// The answer's signed receipt, when the gateway gives them, and the
     /// status it records.
     receipt: Option<(receipts::Pending, u16)>,
+    /// A fair queue's pool, charged the answer's tokens for `ask`'s key.
+    fair: Option<(Arc<Pool>, Ask)>,
 }
 
 impl Watch {
@@ -292,8 +300,11 @@ impl Watch {
         if let Some(charge) = self.charge {
             charge.settle(usage.worked());
         }
+        let (computed, cached, output) = usage.parts();
+        if let Some((pool, ask)) = self.fair {
+            pool.charge(ask, computed + cached, output);
+        }
         if let Some((receipt, status)) = self.receipt {
-            let (computed, cached, output) = usage.parts();
             receipt.finish(status, computed + cached, output);
         }
     }
@@ -341,6 +352,7 @@ async fn answer(
     scanned: &scan::Scanned,
     name: &str,
     charge: &mut Option<Charge>,
+    ask: Ask,
     started: Instant,
 ) -> Result<Response, Error> {
     let body = req.body();
@@ -351,7 +363,7 @@ async fn answer(
     let waited = Instant::now();
     let mut slot = model
         .pool
-        .take(prompt.as_ref(), inner.max_waiting, inner.max_wait)
+        .take_as(ask, prompt.as_ref(), inner.max_waiting, inner.max_wait)
         .await?;
     model.metrics.queue_wait.observe_duration(waited.elapsed());
     // The engines tried and failed, when the request is sent again.
@@ -381,7 +393,7 @@ async fn answer(
                         let left = inner.max_wait.saturating_sub(waited.elapsed());
                         slot = model
                             .pool
-                            .take(prompt.as_ref(), inner.max_waiting, left)
+                            .take_as(ask, prompt.as_ref(), inner.max_waiting, left)
                             .await?;
                         continue;
                     }
@@ -411,6 +423,7 @@ async fn answer(
                     engine: slot.backend(),
                     charge: None,
                     receipt: begin_receipt(inner, model, slot.backend(), body, 503),
+                    fair: None,
                 };
                 drop(slot);
                 let (resp, sent) = if translate {
@@ -447,6 +460,7 @@ async fn answer(
         engine: slot.backend(),
         charge: charge.take(),
         receipt: begin_receipt(inner, model, slot.backend(), body, answer.status()),
+        fair: model.pool.is_fair().then(|| (model.pool.clone(), ask)),
     };
     if translate {
         return translated(

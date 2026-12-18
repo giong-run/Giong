@@ -13,13 +13,15 @@
 //! a receipt's path is read from it, off the lock.
 //!
 //! A number names one answer for good: the next receipt and batch numbers
-//! are kept in `numbers.json` in the log folder, written before a number
-//! is given (once for 65,536 receipt numbers), and a gateway started again
-//! goes on from there.
+//! are kept in `numbers.json` in the log folder, written (in place, in
+//! one write) and synced before a number is given (some two million receipt numbers ahead, by the task
+//! that signs), and a gateway started again goes on from there. One gateway
+//! writes a log folder at a time.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -49,10 +51,14 @@ const PUBLIC_KEY_FILE: &str = "public-key.pem";
 /// numbers, so that a gateway started again goes on where the last one
 /// stopped.
 const NUMBERS_FILE: &str = "numbers.json";
-/// How many receipt numbers are set aside in [`NUMBERS_FILE`] at a time:
-/// the file is written once for this many answers, before the first of
-/// them gets its number.
-const RESERVE: u64 = 65_536;
+/// How many receipt numbers are always set aside in [`NUMBERS_FILE`]
+/// ahead of the next one, at least, as long as the task that signs keeps
+/// up: it sets twice as many aside whenever fewer are left, once a second,
+/// so no worker writes the file while fewer than this many answers begin
+/// in a second. A gateway started again skips at most twice as many.
+const RESERVE: u64 = 1 << 20;
+/// The length of [`NUMBERS_FILE`]: its JSON, then spaces and a newline.
+const NUMBERS_LEN: usize = 128;
 
 /// Where the gateway's signed receipts come from and go: the ML-DSA-65
 /// private key that signs them and the folder of their log. See
@@ -81,9 +87,15 @@ impl Receipts {
 pub(crate) struct Book {
     key: MlDsa65Key,
     key_sha256: [u8; 32],
+    /// The log, open to append, and its path for messages. Both files are
+    /// opened once, when the gateway is built, and written through what is
+    /// open: a process that may open no more files by their paths (a
+    /// sandbox) keeps its receipts.
     log: PathBuf,
+    log_file: File,
     /// [`NUMBERS_FILE`], and the lock of who writes it.
     numbers: PathBuf,
+    numbers_file: File,
     saving: Mutex<()>,
     /// The first number this run of the gateway gave: lower ones are an
     /// earlier run's, in the log only.
@@ -270,7 +282,7 @@ impl Book {
             .map_err(|e| fail(format!("cannot write {}: {e}", public.display())))?;
         // The log must take lines before the first answer needs it.
         let log = r.log.join(LOG_FILE);
-        std::fs::OpenOptions::new()
+        let log_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
@@ -278,52 +290,75 @@ impl Book {
         // Numbers go on where the gateway that wrote the folder last
         // stopped: past every number it may have given.
         let numbers = r.log.join(NUMBERS_FILE);
-        let (next_id, next_batch) = match std::fs::read(&numbers) {
-            Ok(text) => read_numbers(&text).ok_or_else(|| {
+        let numbers_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&numbers)
+            .map_err(|e| fail(format!("cannot write to {}: {e}", numbers.display())))?;
+        let mut text = Vec::new();
+        (&numbers_file)
+            .read_to_end(&mut text)
+            .map_err(|e| fail(format!("cannot read {}: {e}", numbers.display())))?;
+        let logged = log_file.metadata().map_or(0, |m| m.len());
+        let (next_id, next_batch) = if text.is_empty() && logged == 0 {
+            (1, 1)
+        } else {
+            read_numbers(&text).ok_or_else(|| {
                 fail(format!(
                     "{} does not hold the next receipt numbers: put back the file the gateway \
                      wrote, or start with an empty log folder",
                     numbers.display()
                 ))
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (1, 1),
-            Err(e) => return Err(fail(format!("cannot read {}: {e}", numbers.display()))),
+            })?
         };
         let book = Book {
             key_sha256: Sha256::digest(key.public_key()),
             key,
             log,
+            log_file,
             numbers,
+            numbers_file,
             saving: Mutex::new(()),
             first_id: next_id,
             next_id: AtomicU64::new(next_id),
-            reserved: AtomicU64::new(next_id.saturating_add(RESERVE)),
+            reserved: AtomicU64::new(next_id.saturating_add(2 * RESERVE)),
             next_batch: AtomicU64::new(next_batch),
             sealing: AtomicBool::new(false),
             state: Mutex::new(State::default()),
         };
-        book.save()
+        book.save(book.reserved.load(Ordering::Relaxed))
             .map_err(|e| fail(format!("cannot write {}: {e}", book.numbers.display())))?;
         Ok(book)
     }
 
-    /// Writes the next numbers to [`NUMBERS_FILE`], whole or not at all.
-    /// Called with `saving` held, or before the book is shared.
-    fn save(&self) -> std::io::Result<()> {
-        let text = format!(
-            "{{\"receipts\":\"giong-receipts/v1\",\"next_id\":{},\"next_batch\":{}}}\n",
-            self.reserved.load(Ordering::Relaxed),
+    /// Writes the next numbers to [`NUMBERS_FILE`], `next_id` the first
+    /// receipt number not set aside, and has them on the disk when it
+    /// returns. The file is written in place, through the descriptor opened
+    /// when the gateway was built, in one write of [`NUMBERS_LEN`] bytes at
+    /// its start: within one block of the disk, so the file holds the old
+    /// numbers or the new ones, never a mix. (No new file is renamed over
+    /// it: a sealed process makes and renames none.) Called with `saving`
+    /// held, or before the book is shared.
+    fn save(&self, next_id: u64) -> std::io::Result<()> {
+        let mut text = format!(
+            "{{\"receipts\":\"giong-receipts/v1\",\"next_id\":{next_id},\"next_batch\":{}}}",
             self.next_batch.load(Ordering::Relaxed)
         );
-        let new = self.numbers.with_extension("json.new");
-        std::fs::write(&new, text)?;
-        std::fs::rename(&new, &self.numbers)
+        debug_assert!(text.len() < NUMBERS_LEN);
+        while text.len() < NUMBERS_LEN - 1 {
+            text.push(' ');
+        }
+        text.push('\n');
+        write_at_start(&self.numbers_file, text.as_bytes())?;
+        self.numbers_file.sync_data()
     }
 
     /// [`Book::save`], a failure told on standard error: receipts go on,
     /// and numbers may repeat after the next start.
-    fn save_or_say(&self) {
-        if let Err(e) = self.save() {
+    fn save_or_say(&self, next_id: u64) {
+        if let Err(e) = self.save(next_id) {
             eprintln!(
                 "{{\"giong_gateway\":\"receipts\",\"error\":\"cannot write {}: {}\"}}",
                 self.numbers.display(),
@@ -332,20 +367,40 @@ impl Book {
         }
     }
 
-    /// The next receipt number. Once in [`RESERVE`] numbers it first sets
-    /// the next ones aside in [`NUMBERS_FILE`] (a short file write, on
-    /// this thread: the number is not given before it is set aside).
+    /// The next receipt number. A number is given only once the file says
+    /// it is set aside. The task that signs keeps at least [`RESERVE`]
+    /// numbers set aside, off the workers ([`Book::save_numbers`]); only
+    /// when more than that many answers begin within a second does a
+    /// worker write the file itself, here.
     fn next_id(&self) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if id >= self.reserved.load(Ordering::Relaxed) {
             let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
             if id >= self.reserved.load(Ordering::Relaxed) {
-                self.reserved
-                    .store(id.saturating_add(1 + RESERVE), Ordering::Relaxed);
-                self.save_or_say();
+                // The file first: no worker sees the new block before it
+                // is on the disk.
+                let upto = id.saturating_add(1 + RESERVE);
+                self.save_or_say(upto);
+                self.reserved.store(upto, Ordering::Relaxed);
             }
         }
         id
+    }
+
+    /// Writes the next batch number, and sets more receipt numbers aside
+    /// when fewer than [`RESERVE`] are left: the work of a blocking
+    /// thread, once a second.
+    fn save_numbers(&self) {
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        let next = self.next_id.load(Ordering::Relaxed);
+        let upto = if reserved.saturating_sub(next) < RESERVE {
+            next.saturating_add(2 * RESERVE)
+        } else {
+            reserved
+        };
+        self.save_or_say(upto);
+        self.reserved.store(upto, Ordering::Relaxed);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -453,6 +508,24 @@ impl State {
     }
 }
 
+#[cfg(unix)]
+fn write_at_start(file: &File, bytes: &[u8]) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, 0)
+}
+
+#[cfg(windows)]
+fn write_at_start(file: &File, bytes: &[u8]) -> std::io::Result<()> {
+    let mut at = 0;
+    while at < bytes.len() {
+        let n = std::os::windows::fs::FileExt::seek_write(file, &bytes[at..], at as u64)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        at += n;
+    }
+    Ok(())
+}
+
 /// The numbers [`NUMBERS_FILE`] holds: the next receipt and the next batch.
 fn read_numbers(text: &[u8]) -> Option<(u64, u64)> {
     let doc = giong_json::parse_bytes(text).ok()?;
@@ -525,16 +598,10 @@ async fn seal_every_second(sealer: Sealer) {
         let sealed = giong::spawn_blocking(move || {
             // The next batch's number is on disk before this batch is in
             // the log: a gateway started again never repeats one.
-            {
-                let _saving = worker.saving.lock().unwrap_or_else(|e| e.into_inner());
-                worker.save_or_say();
-            }
+            worker.save_numbers();
             let batch = Batch::seal(&worker.key, number, unix_ms(), leaves)?;
             let line = batch.log_line(&worker.key_sha256);
-            let written = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&worker.log)
-                .and_then(|mut f| f.write_all(line.as_bytes()));
+            let written = (&worker.log_file).write_all(line.as_bytes());
             if let Err(e) = written {
                 // Served from memory still; the log misses this batch.
                 eprintln!(
@@ -901,20 +968,8 @@ mod tests {
 
     #[test]
     fn a_receipt_is_found_in_overlapping_batches_and_the_oldest_are_let_go() {
-        let key = MlDsa65Key::from_pem(KEY).unwrap();
-        let book = Book {
-            key_sha256: Sha256::digest(key.public_key()),
-            key,
-            log: PathBuf::from("/nonexistent/receipts.jsonl"),
-            numbers: PathBuf::from("/nonexistent/numbers.json"),
-            saving: Mutex::new(()),
-            first_id: 1,
-            next_id: AtomicU64::new(10),
-            reserved: AtomicU64::new(u64::MAX),
-            next_batch: AtomicU64::new(3),
-            sealing: AtomicBool::new(true),
-            state: Mutex::new(State::default()),
-        };
+        let (book, dir) = book_in("overlapping");
+        book.next_id.store(10, Ordering::Relaxed);
         // Answer 3 took long: it ended in the batch after 4 and 5.
         let first = Batch::seal(&book.key, 1, 1, [5, 1, 4, 2].map(leaf).to_vec()).unwrap();
         let second = Batch::seal(&book.key, 2, 2, [6, 3, 7].map(leaf).to_vec()).unwrap();
@@ -951,6 +1006,22 @@ mod tests {
         assert!(old.detail().contains("older than"), "{old}");
         assert_eq!(old.retry_after_secs(), None);
         assert!(book.receipt(6).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A book on a folder of its own in the temporary directory, with the
+    /// tests' key; the folder, to remove.
+    fn book_in(name: &str) -> (Book, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "giong-gateway-receipts-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key.pem");
+        std::fs::write(&key, KEY).unwrap();
+        let book = Book::open(&Receipts::new(&key, dir.join("log"))).unwrap();
+        (book, dir)
     }
 
     #[test]
@@ -968,23 +1039,47 @@ mod tests {
         assert_eq!((first.next_id(), first.next_id()), (1, 2));
         // Two batches signed, as the task that signs does it.
         first.next_batch.fetch_add(2, Ordering::Relaxed);
-        first.save().unwrap();
-        // Numbers past those set aside set the next ones aside first.
-        first.next_id.store(RESERVE + 1, Ordering::Relaxed);
-        assert_eq!(first.next_id(), RESERVE + 1);
-        assert_eq!(first.reserved.load(Ordering::Relaxed), 2 * RESERVE + 2);
+        first.save_numbers();
+        // Plenty of numbers were left: none more are set aside.
+        assert_eq!(first.reserved.load(Ordering::Relaxed), 2 * RESERVE + 1);
+        let file = || read_numbers(&std::fs::read(dir.join("log").join(NUMBERS_FILE)).unwrap());
+        assert_eq!(file(), Some((2 * RESERVE + 1, 3)));
+        // With fewer than `RESERVE` left, the task that signs sets more
+        // aside.
+        first.next_id.store(RESERVE + 2, Ordering::Relaxed);
+        first.save_numbers();
+        assert_eq!(file(), Some((3 * RESERVE + 2, 3)));
+        // A worker that runs past them sets the next ones aside itself,
+        // before it gives the number.
+        let past = first.reserved.load(Ordering::Relaxed);
+        first.next_id.store(past, Ordering::Relaxed);
+        assert_eq!(first.next_id(), past);
+        assert_eq!(first.reserved.load(Ordering::Relaxed), past + 1 + RESERVE);
+        assert_eq!(file(), Some((past + 1 + RESERVE, 3)));
         drop(first);
         // Started again: past every number that may have been given.
         let again = Book::open(&receipts).unwrap();
-        assert_eq!(again.next_id(), 2 * RESERVE + 2);
+        assert_eq!(again.next_id(), past + 1 + RESERVE);
         assert_eq!(again.next_batch.load(Ordering::Relaxed), 3);
         let old = again.receipt(2).unwrap_err();
         assert!(old.detail().contains("older than"), "{old}");
-        // A file that is not the gateway's is refused, not started over.
+        // The file is one block, the numbers then spaces.
+        let text = std::fs::read(dir.join("log").join(NUMBERS_FILE)).unwrap();
+        assert_eq!(text.len(), NUMBERS_LEN);
+        assert!(text.ends_with(b" \n"));
+        drop(again);
+        // A file that is not the gateway's is refused, not started over;
+        // so is an empty one beside a log that holds batches.
         std::fs::write(dir.join("log").join(NUMBERS_FILE), b"{}").unwrap();
         let e = Book::open(&receipts).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::ReceiptsUnavailable);
         assert!(e.detail().contains("numbers.json"), "{e}");
+        std::fs::write(dir.join("log").join(NUMBERS_FILE), b"").unwrap();
+        std::fs::write(dir.join("log").join(LOG_FILE), b"{}\n").unwrap();
+        assert!(Book::open(&receipts).is_err());
+        // Both empty: a folder not used yet.
+        std::fs::write(dir.join("log").join(LOG_FILE), b"").unwrap();
+        assert_eq!(Book::open(&receipts).unwrap().next_id(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
