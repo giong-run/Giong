@@ -88,8 +88,21 @@ fn sends_that_find_room_in_a_loop_let_other_tasks_run() {
             "only {} ticks during 2,000 sends",
             ticks.get()
         );
+        // Sends dropped at their first poll, some of them while the budget
+        // is spent and they have not started: none is left behind.
+        for _ in 0..300 {
+            drop(timeout(Duration::ZERO, c.write_all(vec![7u8; 64])).await);
+        }
+        timeout(Duration::from_secs(5), async {
+            while giong::observe::worker_stats().tracked_ops > 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("dropped sends should be forgotten");
     });
-    assert_eq!(reader.join().unwrap(), 2_000 * 64);
+    // Whatever of the dropped sends went out arrives after the 2,000.
+    assert!(reader.join().unwrap() >= 2_000 * 64);
 }
 
 fn listener() -> (TcpListener, SocketAddr) {
