@@ -313,15 +313,17 @@ signature a second whatever the load. Same setup, one worker, medians of 5 round
 
 | | no receipts | receipts |
 |---|---|---|
-| 1,000 req/s, 84-byte request: p50 / p99, CPU each | 139 / 350 µs, 50.7 µs | 135 / 362 µs, 54.7 µs |
-| 1,000 req/s, 31 KB agent request: p50 / p99, CPU each | 198 / 499 µs, 81.6 µs | 221 / 468 µs, 99.5 µs |
-| as fast as it goes, 84-byte request | 46.7k req/s (21.2 µs CPU each) | 44.9k req/s (22.1 µs) |
-| as fast as it goes, 31 KB agent request | 18.9k req/s (52.5 µs CPU each) | 13.9k req/s (71.7 µs) |
-| 100 streams of 50 tokens: CPU per stream | 780 µs | 800 µs |
+| 1,000 req/s, 84-byte request: p50 / p99, CPU each | 126 / 316 µs, 52.7 µs | 127 / 355 µs, 53.7 µs |
+| 1,000 req/s, 31 KB agent request: p50 / p99, CPU each | 179 / 482 µs, 77.6 µs | 205 / 456 µs, 102.5 µs |
+| as fast as it goes, 84-byte request | 47.5k req/s (20.9 µs CPU each) | 44.1k req/s (22.5 µs) |
+| as fast as it goes, 31 KB agent request | 22.1k req/s (44.7 µs CPU each) | 14.1k req/s (70.6 µs) |
+| 100 streams of 50 tokens: CPU per stream | 730 µs | 770 µs |
 
 A worker that does nothing but pass 31 KB requests to an engine that answers at once
-gives 0.73x the requests with receipts on; with small requests, 0.96x (and a p99 of
-1.1 ms against 0.8 ms). Beside a model reading a 31 KB prompt, 19 µs does not show.
+gives 0.64x the requests with receipts on; with small requests, 0.93x. There the batch
+of a second is some 44,000 leaves, hashed, signed and written to the log on a blocking
+thread that shares the worker's one CPU: p99 goes from 0.8 to 1.0 ms and p99.9 from 1.5
+to 5.0 ms. Beside a model reading a 31 KB prompt, 25 µs does not show.
 
 ### Against other gateways
 
