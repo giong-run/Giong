@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.23"
+version = "1.6.24"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.23"
+version = "1.6.24"
 dependencies = [
  "giong",
  "libc",

@@ -1,6 +1,6 @@
 [package]
 name = "giong-gateway"
-version = "1.6.23"
+version = "1.6.24"
 edition = "2021"
 rust-version = "1.80"
 description = "An OpenAI- and Anthropic-compatible gateway for local model engines (llama.cpp, Ollama, MLX, vLLM, SGLang) on the giong runtime"
@@ -20,12 +20,12 @@ path = "src/bin/giong-gateway/main.rs"
 doc = false
 
 [dependencies]
-giong = { path = "..", version = "1.6.23" }
-giong-http = { path = "../giong-http", version = "1.6.23", features = ["client"] }
-giong-json = { path = "../giong-json", version = "1.6.23" }
+giong = { path = "..", version = "1.6.24" }
+giong-http = { path = "../giong-http", version = "1.6.24", features = ["client"] }
+giong-json = { path = "../giong-json", version = "1.6.24" }
 # ML-DSA-65 and SHA-256 for signed receipts (already in the tree through
 # giong-http's client).
-giong-tls = { path = "../giong-tls", version = "1.6.23" }
+giong-tls = { path = "../giong-tls", version = "1.6.24" }
 
 [lints.rust]
 # Set by `cargo fuzz` (see fuzz/).

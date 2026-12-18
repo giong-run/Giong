@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.23"
+version = "1.6.24"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -54,11 +54,11 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.23"
+version = "1.6.24"
 
 [[package]]
 name = "giong-gateway"
-version = "1.6.23"
+version = "1.6.24"
 dependencies = [
  "giong",
  "giong-http",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "giong-http"
-version = "1.6.23"
+version = "1.6.24"
 dependencies = [
  "giong",
  "giong-flate",
@@ -79,11 +79,11 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
-version = "1.6.23"
+version = "1.6.24"
 
 [[package]]
 name = "giong-tls"
-version = "1.6.23"
+version = "1.6.24"
 dependencies = [
  "giong",
  "libc",

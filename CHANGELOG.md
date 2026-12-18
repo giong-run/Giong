@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.24] - 2026-12-18
+
 giong-gateway can sign a receipt for every answer, off by default (`Builder::receipts`,
 `"receipts"` in the configuration file): each answer carries a `giong-receipt` number, once a
 second the gateway signs the Merkle root of that second's answers with ML-DSA-65, Gióng's own
@@ -28,6 +30,33 @@ since the engine's own time is what a client sees. In agent sessions of 30 tool-
 two engines, routing by prompt prefix read 562 prompt tokens per answer against 1,031 (least
 loaded) and 1,125 (round robin) and cut the first token's p99 from 29.0 s to 12.2 s. With twice
 as many agents as engine slots, routing no longer helps (1,069 tokens per answer either way).
+
+### Added
+
+- **giong-gateway**: signed receipts, off by default: `Builder::receipts(Receipts::new(key,
+  log_dir))` (`"receipts"` in the configuration file). Every answer an engine gives
+  carries a `giong-receipt` number; once a second the gateway signs the Merkle root
+  (RFC 6962 hashing) of that second's answers with ML-DSA-65, Gióng's own post-quantum
+  signature. `GET /v1/receipts/{n}` gives a receipt (the SHA-256 of the request and of
+  the answer, model, engine, status, tokens, time, its path to the root and the
+  signature), `giong-gateway verify-receipt` checks one offline, and every signed batch
+  goes to `receipts.jsonl` in the log folder. Receipt and batch numbers go on after a
+  restart (`numbers.json` in the log folder). Any caller the gateway lets in can read any
+  receipt by its number. New codes `GIONG-E4416` (receipts cannot
+  start) and `GIONG-E4417` (no such receipt).
+
+### Fixed
+
+- **giong-http**: the HTTP/2 HPACK decoder refuses an integer with more than four
+  continuation octets, as the h2 crate and loona-hpack do, with `COMPRESSION_ERROR` on the
+  connection. It took five before, so an integer padded with zero octets read as a header
+  that other decoders refuse (found by the `hpack_loona` differential fuzz target;
+  [#1007](https://github.com/giong-run/Giong/pull/1007)).
+- **giong** (Windows): an operation whose call ends at once on the I/O completion port
+  driver (a file read the cache holds, a send into a socket with room) now takes a unit of
+  the task's budget, as on the readiness drivers. A task reading a cached file in a loop
+  kept its worker to itself before, and the worker's other tasks did not run until the
+  loop ended ([#1016](https://github.com/giong-run/Giong/issues/1016)).
 
 ## [1.6.23] - 2026-12-17
 
@@ -7067,7 +7096,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.23...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.24...HEAD
+[1.6.24]: https://github.com/giong-run/Giong/compare/v1.6.23...v1.6.24
 [1.6.23]: https://github.com/giong-run/Giong/compare/v1.6.22...v1.6.23
 [1.6.22]: https://github.com/giong-run/Giong/compare/v1.6.21...v1.6.22
 [1.6.21]: https://github.com/giong-run/Giong/compare/v1.6.20...v1.6.21
