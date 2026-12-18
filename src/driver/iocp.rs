@@ -21,7 +21,10 @@
 //!
 //! Handles are set to skip the port when a call succeeds at once
 //! (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`): a send into a socket with
-//! room costs one system call and no turn of the event loop.
+//! room costs one system call and no turn of the event loop. Each such call
+//! takes a unit of the task's budget, as on the readiness drivers, so a task
+//! whose calls all end at once (reads the cache holds, in a loop) still
+//! lets the others run.
 //!
 //! # Multishot operations
 //!
@@ -366,6 +369,9 @@ impl Multi {
 enum Slot {
     Single(*mut Record),
     Multi(Multi),
+    /// Not started: its task had spent its budget (see `start`). The next
+    /// poll starts it.
+    Later(Io),
 }
 
 pub(crate) struct Iocp {
@@ -732,6 +738,15 @@ impl Iocp {
             | Io::MkDirAt { .. }
             | Io::RenameAt { .. } => return Start::Done(-(ERROR_NOT_SUPPORTED as i32), 0),
         };
+        // A call may end inside itself (a read the cache holds, a send into
+        // a socket with room) and report nothing to the port, so a task
+        // whose every call does would never yield: as on the readiness
+        // drivers, a task that has spent its budget starts its operation at
+        // its next poll, behind the others.
+        if !spend_budget() {
+            waker.wake_by_ref();
+            return Start::Submitted(self.ops.insert(Slot::Later(*io)));
+        }
         if let Err(e) = self.register(handle, socket) {
             return Start::Done(e, 0);
         }
@@ -1057,8 +1072,10 @@ impl Iocp {
     /// The result of a single-shot operation, once the port has reported
     /// it.
     pub(crate) fn poll_op(&mut self, key: usize, waker: &Waker) -> Poll<(i32, u32)> {
-        let Some(&Slot::Single(record)) = self.ops.get(key) else {
-            panic!("giong: polling an invalid operation");
+        let record = match self.ops.get(key) {
+            Some(&Slot::Single(record)) => record,
+            Some(&Slot::Later(io)) => return self.start_later(key, &io, waker),
+            _ => panic!("giong: polling an invalid operation"),
         };
         // SAFETY: a key names a live record until `poll_op` returns Ready
         // or `cancel_op` is called for it.
@@ -1082,6 +1099,25 @@ impl Iocp {
         }
     }
 
+    /// Starts operation `key`, which waited for its task's next poll: what
+    /// `start` makes of it goes on under the same key.
+    fn start_later(&mut self, key: usize, io: &Io, waker: &Waker) -> Poll<(i32, u32)> {
+        match self.start(io, waker) {
+            Start::Done(res, flags) => {
+                self.ops.remove(key);
+                Poll::Ready((res, flags))
+            }
+            Start::Submitted(started) => {
+                let slot = self.ops.remove(started).expect("giong: a slot just made");
+                *self
+                    .ops
+                    .get_mut(key)
+                    .expect("giong: polling an invalid operation") = slot;
+                Poll::Pending
+            }
+        }
+    }
+
     /// The future of an operation was dropped before it collected the
     /// result. The driver keeps `data` until the kernel has reported the
     /// operation. With `finish` the operation is left to run to its end.
@@ -1092,8 +1128,14 @@ impl Iocp {
         _result_is_fd: bool,
         finish: bool,
     ) {
-        let Some(Slot::Single(record)) = self.ops.remove(key) else {
-            panic!("giong: cancelling an invalid operation");
+        let record = match self.ops.remove(key) {
+            Some(Slot::Single(record)) => record,
+            Some(Slot::Later(_)) => {
+                // Never started: nothing is in flight.
+                self.graveyard.extend(data);
+                return;
+            }
+            _ => panic!("giong: cancelling an invalid operation"),
         };
         // SAFETY: as in `poll_op`.
         let rec = unsafe { &mut *record };
@@ -1186,7 +1228,7 @@ impl Iocp {
                 Slot::Multi(multi) if matches!(multi.io, Some(MultiIo::Recv { .. })) => {
                     multi.pending
                 }
-                Slot::Multi(_) => continue,
+                Slot::Multi(_) | Slot::Later(_) => continue,
             };
             if record.is_null() {
                 continue;
@@ -1836,6 +1878,7 @@ impl Iocp {
             let record = match slot {
                 Slot::Single(record) => *record,
                 Slot::Multi(multi) => multi.pending,
+                Slot::Later(_) => continue,
             };
             if record.is_null() {
                 continue;
