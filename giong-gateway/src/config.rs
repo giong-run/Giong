@@ -184,6 +184,20 @@ pub enum QueueOrder {
     /// starts level with the keys waiting then, not with the credit of
     /// its quiet time. Within a key, first come, first served. Needs API
     /// keys ([`Builder::api_key_sha256`]).
+    ///
+    /// A request is charged its prompt once, by an estimate (a token per 4
+    /// bytes of its body), when it gets its slot; when its answer ends,
+    /// the engine's `usage` takes the estimate's place, whichever is
+    /// larger, and adds the answer's tokens. A request that comes to no
+    /// answer (an engine's error) is charged nothing, and an answer with no
+    /// `usage` keeps the estimate.
+    ///
+    /// The queue's room ([`Builder::queue`]'s `max_waiting`) is shared
+    /// too: when it is full and the key that arrives would still have
+    /// fewer requests waiting than the key with the most, the newest
+    /// waiting request of that key is refused in its place
+    /// (`GIONG-E4403`). One key's backlog can fill the queue, but not keep
+    /// the other keys out of it.
     FairByKey,
 }
 

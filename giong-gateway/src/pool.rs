@@ -74,6 +74,9 @@ struct State {
     /// With a fair queue: each API key's tokens served so far, prompt
     /// tokens counting 1 and answer tokens 2 (its virtual token counter).
     served: Vec<u64>,
+    /// With a fair queue: room to count each key's waiting requests in,
+    /// when the queue is full.
+    counts: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -100,9 +103,18 @@ enum Outcome {
     Loading(Duration),
 }
 
+/// What a waiting request is sent.
+enum Handed {
+    /// A slot of this backend.
+    Slot(usize),
+    /// Nothing: the queue was full, and its place went to a key with fewer
+    /// requests waiting ([`Pool::make_room`]).
+    GaveWay,
+}
+
 struct Waiter {
     id: u64,
-    tx: oneshot::Sender<usize>,
+    tx: oneshot::Sender<Handed>,
     /// The request's API key, and its prompt's tokens (estimated).
     ask: Ask,
 }
@@ -114,6 +126,17 @@ struct Waiter {
 pub(crate) struct Ask {
     pub(crate) key: usize,
     pub(crate) tokens: u64,
+}
+
+impl Ask {
+    /// The same request asking for a slot again (its engine was loading):
+    /// its prompt is charged once, when it got its first slot.
+    pub(crate) fn again(self) -> Ask {
+        Ask {
+            key: self.key,
+            tokens: 0,
+        }
+    }
 }
 
 /// A slot of one backend, given back when dropped.
@@ -178,6 +201,7 @@ impl Pool {
                 turn: 0,
                 affinity: Affinity::default(),
                 served: Vec::new(),
+                counts: Vec::new(),
             }),
             broken: AtomicU64::new(0),
             checks: Vec::new(),
@@ -201,19 +225,34 @@ impl Pool {
         self.fair
     }
 
-    /// A fair queue's charge for the tokens of an answer that ended: its
-    /// answer's tokens count twice, and prompt tokens over the estimate
-    /// charged when it got its slot count once.
-    pub(crate) fn charge(&self, ask: Ask, input: u64, output: u64) {
+    /// A fair queue's charge for an answer that ended with the engine's
+    /// own count of its tokens: the answer's count twice, and the prompt's
+    /// take the place of the estimate charged when the request got its
+    /// slot, whichever of the two is larger.
+    pub(crate) fn settle(&self, ask: Ask, input: u64, output: u64) {
         if !self.fair {
             return;
         }
-        let more = output
-            .saturating_mul(2)
-            .saturating_add(input.saturating_sub(ask.tokens));
         let mut st = self.lock();
         if let Some(c) = st.served.get_mut(ask.key) {
-            *c = c.saturating_add(more);
+            *c = c
+                .saturating_add(output.saturating_mul(2))
+                .saturating_add(input)
+                .saturating_sub(ask.tokens);
+        }
+    }
+
+    /// Gives a key back the estimate charged when its request got a slot:
+    /// the request came to no answer (an engine's error, a slot never used).
+    pub(crate) fn refund(&self, ask: Ask) {
+        if self.fair {
+            Self::uncharge(&mut self.lock(), ask);
+        }
+    }
+
+    fn uncharge(st: &mut State, ask: Ask) {
+        if let Some(c) = st.served.get_mut(ask.key) {
+            *c = c.saturating_sub(ask.tokens);
         }
     }
 
@@ -238,6 +277,45 @@ impl Pool {
             .min_by_key(|(_, w)| served.get(w.ask.key).copied().unwrap_or(0))
             .map(|(i, _)| i)?;
         st.waiters.remove(i)
+    }
+
+    /// A full fair queue is shared between the keys that wait in it: when
+    /// the key that arrives would still have fewer requests waiting than
+    /// the key with the most, the newest waiting request of that key gives
+    /// way to it (`GIONG-E4403`, as if it had arrived to the full queue
+    /// itself). Otherwise one key's backlog would fill the queue, and
+    /// every other key would be refused rather than wait its short turn.
+    /// Whether room was made.
+    fn make_room(&self, st: &mut State, key: usize) -> bool {
+        if !self.fair {
+            return false;
+        }
+        let mut counts = std::mem::take(&mut st.counts);
+        counts.clear();
+        counts.resize(st.served.len(), 0);
+        for w in &st.waiters {
+            if let Some(c) = counts.get_mut(w.ask.key) {
+                *c += 1;
+            }
+        }
+        let mine = counts.get(key).copied().unwrap_or(0);
+        let most = counts
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| **c)
+            .map(|(k, c)| (k, *c));
+        st.counts = counts;
+        let Some((most, _)) = most.filter(|(_, c)| *c > mine + 1) else {
+            return false;
+        };
+        let Some(i) = st.waiters.iter().rposition(|w| w.ask.key == most) else {
+            return false;
+        };
+        if let Some(w) = st.waiters.remove(i) {
+            // Gone already: its place is free all the same.
+            let _ = w.tx.send(Handed::GaveWay);
+        }
+        true
     }
 
     /// A key that starts waiting while it has nothing waiting starts level
@@ -407,7 +485,7 @@ impl Pool {
             loop {
                 match self.next_waiter(st) {
                     Some(w) => {
-                        if w.tx.send(b).is_ok() {
+                        if w.tx.send(Handed::Slot(b)).is_ok() {
                             self.charge_start(st, w.ask);
                             break;
                         }
@@ -463,7 +541,7 @@ impl Pool {
             if self.all_out(&st) {
                 return Err(self.no_engine(&st));
             }
-            if st.waiters.len() >= max_waiting {
+            if st.waiters.len() >= max_waiting && !self.make_room(&mut st, ask.key) {
                 return Err(Error::new(
                     ErrorKind::QueueFull,
                     format!(
@@ -484,16 +562,29 @@ impl Pool {
         let mut wait = Waiting {
             pool: self,
             id,
+            ask,
             rx: Some(rx),
         };
         let rx = wait.rx.as_mut().expect("set above");
         match giong::time::timeout(max_wait, rx).await {
-            Ok(Ok(backend)) => {
+            Ok(Ok(Handed::Slot(backend))) => {
                 wait.rx = None;
                 if let Some(p) = prompt {
                     self.lock().affinity.note(p, backend);
                 }
                 Ok(self.slot(backend))
+            }
+            Ok(Ok(Handed::GaveWay)) => {
+                wait.rx = None;
+                Err(Error::new(
+                    ErrorKind::QueueFull,
+                    format!(
+                        "model \"{}\": {max_waiting} requests waiting (max_waiting), and this API key \
+                         has more of them than any other: its newest gave way to a key with fewer \
+                         (queue_order fair_by_key)",
+                        self.name
+                    ),
+                ))
             }
             // The sender is only dropped by `serve_waiters` after a send,
             // or with the pool: neither leaves the receiver without a value.
@@ -703,7 +794,8 @@ impl Pool {
 struct Waiting<'a> {
     pool: &'a Arc<Pool>,
     id: u64,
-    rx: Option<oneshot::Receiver<usize>>,
+    ask: Ask,
+    rx: Option<oneshot::Receiver<Handed>>,
 }
 
 impl Drop for Waiting<'_> {
@@ -718,8 +810,10 @@ impl Drop for Waiting<'_> {
                 return;
             }
         }
-        // Not in the queue: a slot was sent (or is being sent) to it.
-        if let Ok(backend) = rx.try_recv() {
+        // Not in the queue: a slot was sent (or is being sent) to it, and
+        // a fair queue charged its key for it.
+        if let Ok(Handed::Slot(backend)) = rx.try_recv() {
+            self.pool.refund(self.ask);
             self.pool.give_back(backend, None);
         }
     }
@@ -810,31 +904,156 @@ mod tests {
         assert_eq!(served_order(true), [0, 1, 0, 1, 0, 0, 0]);
     }
 
-    #[test]
-    fn a_fair_queue_charges_answers_twice_their_tokens() {
-        let p = Pool::new(
-            "m".into(),
-            vec!["http://e0".into()],
-            vec![1],
-            Policy::LeastLoaded,
+    fn fair_pool(keys: usize) -> Arc<Pool> {
+        Arc::new(
+            Pool::new(
+                "m".into(),
+                vec!["http://e0".into()],
+                vec![1],
+                Policy::LeastLoaded,
+            )
+            .with_fair_queue(keys),
         )
-        .with_fair_queue(2);
+    }
+
+    #[test]
+    fn a_fair_queue_sets_a_key_s_charge_right_from_the_usage() {
+        let p = fair_pool(2);
         let ask = Ask {
             key: 1,
             tokens: 100,
         };
-        // 120 prompt tokens where 100 were charged, 10 answer tokens.
-        p.charge(ask, 120, 10);
-        assert_eq!(p.lock().served, vec![0, 40]);
+        giong::block_on(async {
+            // The estimate, when the request gets its slot.
+            let slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            assert_eq!(p.lock().served, vec![0, 100]);
+            // 120 prompt tokens where 100 were charged, 10 answer tokens
+            // counting twice.
+            p.settle(ask, 120, 10);
+            assert_eq!(p.lock().served, vec![0, 140]);
+            drop(slot);
+            // An estimate that was too high is given back: 30 prompt
+            // tokens where 100 were charged.
+            let slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            p.settle(ask, 30, 10);
+            assert_eq!(p.lock().served, vec![0, 190]);
+            drop(slot);
+            // A request that came to no answer is charged nothing.
+            let slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            p.refund(ask);
+            assert_eq!(p.lock().served, vec![0, 190]);
+            drop(slot);
+        });
         // A pool that is not fair keeps no count.
-        let q = Pool::new(
-            "m".into(),
-            vec!["http://e0".into()],
-            vec![1],
-            Policy::LeastLoaded,
-        );
-        q.charge(ask, 120, 10);
+        let q = pool(&[1]);
+        q.settle(ask, 120, 10);
+        q.refund(ask);
         assert!(q.lock().served.is_empty());
+    }
+
+    #[test]
+    fn a_request_is_charged_its_prompt_once_however_often_it_takes_a_slot() {
+        giong::block_on(async {
+            let p = fair_pool(2);
+            let ask = Ask {
+                key: 0,
+                tokens: 100,
+            };
+            // Its engine was loading: the slot goes back, and the request
+            // asks again.
+            let mut slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            slot.loading(Duration::from_millis(1));
+            drop(slot);
+            giong::time::sleep(Duration::from_millis(5)).await;
+            let slot = p.take_as(ask.again(), None, 4, LONG).await.unwrap();
+            assert_eq!(p.lock().served, vec![100, 0]);
+
+            // A waiter handed a slot it never takes (its request was
+            // dropped) is not charged for it.
+            let other = Ask {
+                key: 1,
+                tokens: 100,
+            };
+            let mut waiting = Box::pin(p.take_as(other, None, 4, LONG));
+            assert!(giong::time::timeout(Duration::from_millis(5), &mut waiting)
+                .await
+                .is_err());
+            assert_eq!(p.waiting(), 1);
+            // The slot is sent to the waiter, which is dropped unpolled.
+            drop(slot);
+            assert_eq!(p.lock().served[1], 200, "charged when the slot is sent");
+            drop(waiting);
+            // Level with key 0 when it began to wait (100), and no more.
+            assert_eq!(p.lock().served, vec![100, 100]);
+            assert_eq!(p.in_flight(), vec![0]);
+        });
+    }
+
+    #[test]
+    fn a_full_fair_queue_is_shared_between_the_keys_that_wait() {
+        giong::block_on(async {
+            let p = fair_pool(2);
+            let ask = |key| Ask { key, tokens: 100 };
+            let holds = p.take_as(ask(0), None, 2, LONG).await.unwrap();
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let mut busy = Vec::new();
+            for n in 0..2 {
+                let (p, order) = (p.clone(), order.clone());
+                busy.push(giong::spawn(async move {
+                    let got = p.take_as(ask(0), None, 2, LONG).await;
+                    if got.is_ok() {
+                        order.borrow_mut().push((0, n));
+                    }
+                    got.map(drop).map_err(|e| e.kind())
+                }));
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(p.waiting(), 2);
+            // The queue is full of key 0's requests. Another of key 0 is
+            // refused; key 1's first takes the place of key 0's newest.
+            let full = p.take_as(ask(0), None, 2, LONG).await.err().unwrap();
+            assert_eq!(full.kind(), ErrorKind::QueueFull);
+            let quiet = {
+                let (p, order) = (p.clone(), order.clone());
+                giong::spawn(async move {
+                    let got = p.take_as(ask(1), None, 2, LONG).await;
+                    order.borrow_mut().push((1, 0));
+                    got.map(drop).map_err(|e| e.kind())
+                })
+            };
+            giong::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!(p.waiting(), 2);
+            // Each key has one waiting now: a second of key 1 would not
+            // leave it with fewer than key 0, so it is the one refused.
+            let full = p.take_as(ask(1), None, 2, LONG).await.err().unwrap();
+            assert_eq!(full.kind(), ErrorKind::QueueFull);
+            assert_eq!(p.waiting(), 2);
+            drop(holds);
+            assert_eq!(busy.remove(0).await.unwrap(), Ok(()));
+            assert_eq!(busy.remove(0).await.unwrap(), Err(ErrorKind::QueueFull));
+            assert_eq!(quiet.await.unwrap(), Ok(()));
+            assert_eq!(*order.borrow(), [(0, 0), (1, 0)]);
+            // The request that gave way was charged nothing.
+            assert_eq!(p.lock().served, vec![200, 200]);
+
+            // First come, first served, a full queue refuses whoever
+            // arrives.
+            let p = pool(&[1]);
+            let _holds = p.take_as(ask(0), None, 1, LONG).await.unwrap();
+            let p2 = p.clone();
+            let waits = giong::spawn(async move {
+                p2.take_as(ask(0), None, 1, Duration::from_millis(50))
+                    .await
+                    .err()
+            });
+            giong::time::sleep(Duration::from_millis(5)).await;
+            let full = p.take_as(ask(1), None, 1, LONG).await.err().unwrap();
+            assert_eq!(full.kind(), ErrorKind::QueueFull);
+            assert_eq!(
+                waits.await.unwrap().unwrap().kind(),
+                ErrorKind::QueueTimeout
+            );
+        });
     }
 
     #[test]
@@ -1188,7 +1407,7 @@ mod timing {
                         .take_as(ask, prompt.as_ref(), 1, Duration::from_secs(1))
                         .await
                         .unwrap();
-                    p.charge(ask, 8_600, 40);
+                    p.settle(ask, 8_600, 40);
                     drop(s);
                 }
                 let order = if fair { ", fair by key" } else { "" };

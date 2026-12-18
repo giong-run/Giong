@@ -237,7 +237,8 @@ async fn forward(
         }
         None => None,
     };
-    // A fair queue orders by key, charging each its prompt's estimate.
+    // A fair queue orders by key, charging each its prompt's estimate when
+    // the request gets its slot.
     let ask = Ask {
         key,
         tokens: limit::estimate(body.len()),
@@ -272,6 +273,32 @@ async fn forward(
     answered
 }
 
+/// A fair queue's charge for a request's prompt, made when the request got
+/// its slot: given back when dropped, unless the request came to an answer
+/// ([`Fare::keep`]).
+struct Fare<'a> {
+    pool: &'a Arc<Pool>,
+    ask: Ask,
+    kept: bool,
+}
+
+impl Fare<'_> {
+    /// The request has an answer: the charge stays, for the answer's end
+    /// to set right from the engine's usage.
+    fn keep(mut self) -> (Arc<Pool>, Ask) {
+        self.kept = true;
+        (self.pool.clone(), self.ask)
+    }
+}
+
+impl Drop for Fare<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.pool.refund(self.ask);
+        }
+    }
+}
+
 /// What the end of an answer settles: its rate limit charge, and its
 /// model's metrics (time to first byte, duration, tokens).
 pub(crate) struct Watch {
@@ -302,7 +329,11 @@ impl Watch {
         }
         let (computed, cached, output) = usage.parts();
         if let Some((pool, ask)) = self.fair {
-            pool.charge(ask, computed + cached, output);
+            // Without a usage the estimate stands, and the answer counts
+            // nothing.
+            if usage.worked().is_some() {
+                pool.settle(ask, computed + cached, output);
+            }
         }
         if let Some((receipt, status)) = self.receipt {
             receipt.finish(status, computed + cached, output);
@@ -366,6 +397,13 @@ async fn answer(
         .take_as(ask, prompt.as_ref(), inner.max_waiting, inner.max_wait)
         .await?;
     model.metrics.queue_wait.observe_duration(waited.elapsed());
+    // What a fair queue charged the key for that slot, given back unless
+    // the request comes to an answer.
+    let mut fare = model.pool.is_fair().then(|| Fare {
+        pool: &model.pool,
+        ask,
+        kept: false,
+    });
     // The engines tried and failed, when the request is sent again.
     let mut tried = Vec::new();
     let (answer, backend, translate) = loop {
@@ -393,7 +431,7 @@ async fn answer(
                         let left = inner.max_wait.saturating_sub(waited.elapsed());
                         slot = model
                             .pool
-                            .take_as(ask, prompt.as_ref(), inner.max_waiting, left)
+                            .take_as(ask.again(), prompt.as_ref(), inner.max_waiting, left)
                             .await?;
                         continue;
                     }
@@ -453,6 +491,7 @@ async fn answer(
         if let Some(charge) = charge.take() {
             charge.settle(Some(0));
         }
+        fare = None;
     }
     let watch = Watch {
         started,
@@ -460,7 +499,7 @@ async fn answer(
         engine: slot.backend(),
         charge: charge.take(),
         receipt: begin_receipt(inner, model, slot.backend(), body, answer.status()),
-        fair: model.pool.is_fair().then(|| (model.pool.clone(), ask)),
+        fair: fare.take().map(Fare::keep),
     };
     if translate {
         return translated(

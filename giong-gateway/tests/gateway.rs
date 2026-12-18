@@ -4,7 +4,7 @@
 //! fail, cancellation, API keys, rate limits, signed receipts, and errors
 //! in each API's own form.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -992,6 +992,83 @@ fn a_fair_queue_serves_a_quiet_key_between_a_busy_key_s_requests() {
                 assert_eq!(a.await.unwrap(), 200);
             }
             assert_eq!(seen.borrow().firsts.join(" "), served, "{order:?}");
+        }
+    });
+}
+
+#[test]
+fn a_full_fair_queue_makes_room_for_a_key_with_fewer_requests_waiting() {
+    run(async {
+        // One slot and a queue of two. Key a's first request holds the
+        // slot while two more of a's fill the queue; then b's arrives.
+        let sent = [("a", 0), ("a", 1), ("a", 2), ("b", 1)];
+        for (order, statuses, served) in [
+            // First come, first served: the queue is full, b is refused.
+            (QueueOrder::Fifo, [200, 200, 200, 503], "a0 a1 a2"),
+            // Fair: a's newest waiting request gives way to b's.
+            (QueueOrder::FairByKey, [200, 200, 503, 200], "a0 a1 b1"),
+        ] {
+            let seen = Rc::new(RefCell::new(Seen::default()));
+            let gateway = Gateway::builder()
+                .model(
+                    Model::new("m")
+                        .backend(Backend::url(&engine(seen.clone())).slots(1))
+                        .queue_order(order),
+                )
+                .queue(2, Duration::from_secs(5))
+                .api_key_sha256(&sha256_hex("a"))
+                .api_key_sha256(&sha256_hex("b"))
+                .build()
+                .unwrap();
+            let url = front(gateway.clone());
+            let chat = format!("{url}/v1/chat/completions");
+            let mut answers = Vec::new();
+            let refused = Rc::new(Cell::new(0));
+            for (i, (key, n)) in sent.into_iter().enumerate() {
+                let (chat, count) = (chat.clone(), refused.clone());
+                answers.push(giong::spawn(async move {
+                    let hold = if i == 0 { 1000 } else { 1 };
+                    let body = format!(
+                        r#"{{"model":"m","hold_ms":{hold},"messages":[{{"role":"user","content":"{key}{n},"}}]}}"#
+                    );
+                    let auth = format!("Bearer {key}");
+                    let r = post_with(&chat, &body, &[("authorization", &auth)]).await;
+                    if r.status() != 200 {
+                        count.set(count.get() + 1);
+                    }
+                    (r.status(), r.header("giong-error").map(str::to_owned))
+                }));
+                // The next is sent once this one waits (the first: is at
+                // the engine). The last arrives to a full queue: one
+                // request is refused, while the first still holds the slot.
+                loop {
+                    let waiting = gateway.status().models()[0].waiting();
+                    let there = if i < 3 {
+                        waiting == i
+                    } else {
+                        refused.get() == 1
+                    };
+                    let at_engine = seen.borrow().requests.len();
+                    if there && at_engine == 1 {
+                        break;
+                    }
+                    assert!(
+                        at_engine <= 1,
+                        "{order:?}: the slot came free before {key}{n} was sent"
+                    );
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            for (a, want) in answers.into_iter().zip(statuses) {
+                let (status, code) = a.await.unwrap();
+                assert_eq!(status, want, "{order:?}");
+                if want != 200 {
+                    assert_eq!(code.as_deref(), Some("GIONG-E4403"), "{order:?}");
+                }
+            }
+            let mut firsts = seen.borrow().firsts.clone();
+            firsts.sort();
+            assert_eq!(firsts.join(" "), served, "{order:?}");
         }
     });
 }

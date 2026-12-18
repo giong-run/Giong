@@ -14,9 +14,9 @@
 //!
 //! A number names one answer for good: the next receipt and batch numbers
 //! are kept in `numbers.json` in the log folder, written (in place, in
-//! one write) and synced before a number is given (some two million receipt numbers ahead, by the task
-//! that signs), and a gateway started again goes on from there. One gateway
-//! writes a log folder at a time.
+//! one write) and synced before a number is given (some two million
+//! receipt numbers ahead, by the task that signs), and a gateway started
+//! again goes on from there. One gateway writes a log folder at a time.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;

@@ -495,11 +495,38 @@ and a key that sends more than its share still waits for all it sent; rate limit
 (`Model::rate_limit`) are what refuses it. Without API keys there is one caller, and the
 order cannot be asked for (`GIONG-E4400`).
 
+The queue above was made deep enough to hold everything (`max_waiting` 100,000), to show
+the waiting. With the default queue (256 requests wait, at most 30 s) one key's backlog
+fills it, and first come, first served then refuses whoever arrives. A fair queue shares
+the room as well: when it is full, and the key that arrives would still have fewer
+requests waiting than the key with the most, the newest waiting request of that key is
+refused in its place (`GIONG-E4403`). `bench/gateway-burst.sh`: five keys each send a
+request every 2 seconds (50 words, 32 tokens) to the same engine, and a sixth key sends
+10,000 requests at once (600 words, 128 tokens each). The five keys over the 60 s from
+the burst, medians of 3 rounds, each time the median of the five keys and (the worst of
+them) ([`2026-12-18-burst`](../bench/results/gateway/2026-12-18-burst/)):
+
+| | answered | refused or timed out | first token p50 | p99 |
+|---|---|---|---|---|
+| the five alone, no burst | 145 | 0 | 22 ms (24) | 42 ms (57) |
+| `Fifo`, with the burst | 133 | 14 | 4.3 s (7.3) | 27.2 s (27.4) |
+| `FairByKey`, with the burst | 145 | 0 | 0.26 s (0.38) | 1.5 s (2.6) |
+
+Fair, none of the five keys' requests is refused, and the slowest first token comes in
+2.6 s where it took 27 s. They are still slower than alone (0.26 s against 22 ms at the
+median): the four slots are busy with the burst's requests, and a request waits for one
+to end. The burst key had 48 of its 10,000 requests answered within the 30 s (63 first
+come, first served); the others were refused or timed out, either way.
+
 What it costs when it is on: a pass over the waiting requests (one comparison each) when
 a request starts to wait and when a slot comes free; off, the default, the queue is the
-same `VecDeque` as before. Tokens are those of the engine's `usage`; an
-answer without one (an OpenAI stream not asked for `include_usage`) is charged its
-prompt's estimate, a token per 4 bytes, and nothing for its answer.
+same `VecDeque` as before; a request that arrives to a full queue costs one more pass. A
+request is charged its prompt once, by an estimate (a token per 4 bytes), when it gets
+its slot, however often it has to ask (an engine that was loading); when the answer
+ends, the engine's `usage` takes the estimate's place, larger or smaller, and adds the
+answer's tokens. A request that comes to no answer is charged nothing; an answer without
+a `usage` (an OpenAI stream not asked for `include_usage`) keeps the estimate, and
+nothing for its answer.
 
 ## With a real engine
 
