@@ -320,22 +320,23 @@ reach Hugging Face). Medians of 3 rounds of 90 s in rotating order, 4-vCPU VM, L
 [`2026-12-18-public`](../bench/results/gateway/2026-12-18-public/) (the engine's own
 15 MB log is left out).
 
-OpenAI's API, 1 request/s:
+OpenAI's API, 1 request/s (CPU: the gateway's processes' CPU time over a run divided by
+the thousands of tokens it streamed, median of the rounds, as `summary.md` gives it):
 
 | | first token p50 / p99 | gap between tokens p99 | whole answer p99 | memory | CPU per 1,000 tokens |
 |---|---|---|---|---|---|
 | engine alone | 59.9 / 100.2 ms | 19.7 ms | 2,104.9 ms | | |
-| giong-gateway | 59.9 / 109.4 ms | 16.3 ms | 1,810.5 ms | 4.9 MiB | 46 ms |
-| vLLM Router | 60.0 / 105.6 ms | 21.1 ms | 2,100.0 ms | 28.0 MiB | 71 ms |
-| Bifrost | 60.0 / 110.8 ms | 19.8 ms | 2,089.4 ms | 137.2 MiB | 145 ms |
-| Envoy AI Gateway | 62.0 / 106.5 ms | 19.1 ms | 1,884.0 ms | 289.1 MiB | 274 ms |
-| LiteLLM | 72.9 / 116.4 ms | 20.2 ms | 1,982.4 ms | 520.0 MiB | 710 ms |
+| giong-gateway | 59.9 / 109.4 ms | 16.3 ms | 1,810.5 ms | 4.9 MiB | 48.3 ms |
+| vLLM Router | 60.0 / 105.6 ms | 21.1 ms | 2,100.0 ms | 28.0 MiB | 71.6 ms |
+| Bifrost | 60.0 / 110.8 ms | 19.8 ms | 2,089.4 ms | 137.2 MiB | 146.3 ms |
+| Envoy AI Gateway | 62.0 / 106.5 ms | 19.1 ms | 1,884.0 ms | 289.1 MiB | 292.9 ms |
+| LiteLLM | 72.9 / 116.4 ms | 20.2 ms | 1,982.4 ms | 520.0 MiB | 758.7 ms |
 
 In front of a real engine the gateways' latencies come close: the engine's own time
 (about 60 ms to the first token, 5-20 ms between tokens) is what a client sees, and only
 LiteLLM adds a visible 13 ms to the first token. What sets them apart is what they hold
-and burn: giong-gateway kept 4.9 MiB and used 46 ms of CPU per thousand streamed
-tokens, 6 to 106 times less memory and 1.5 to 15 times less CPU than the others. At 2
+and burn: giong-gateway kept 4.9 MiB and used 48.3 ms of CPU per thousand streamed
+tokens, 6 to 106 times less memory and 1.5 to 16 times less CPU than the others. At 2
 requests/s, close to what the engine can serve, the engine's queue decides the tail:
 the first token's p99 went from about 130 ms to over 1,000 ms between rounds for every
 target, the engine alone included, so no gateway's p99 can be told from the noise there
