@@ -73,6 +73,7 @@ dependencies = [
  "giong",
  "giong-http",
  "giong-json",
+ "giong-tls",
 ]
 
 [[package]]

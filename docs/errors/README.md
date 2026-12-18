@@ -376,6 +376,8 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4413](E4413.md) | `ErrorKind::EngineNotReady` | the engine started did not become ready in time |
 | [GIONG-E4414](E4414.md) | `ErrorKind::EngineNotFound` | the engine's command was not found |
 | [GIONG-E4415](E4415.md) | `ErrorKind::StreamBroken` | the engine's streamed answer broke off |
+| [GIONG-E4416](E4416.md) | `ErrorKind::ReceiptsUnavailable` | signed receipts cannot start |
+| [GIONG-E4417](E4417.md) | `ErrorKind::NoReceipt` | the gateway has no such receipt |
 
 ## giong-grpc
 

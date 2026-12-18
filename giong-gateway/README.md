@@ -136,6 +136,7 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
 | `GET /v1/gateway/status` | the slots, queue and health of every model's engines, as JSON |
 | `GET /metrics` | the metrics below, in Prometheus' text format (OpenMetrics when the scraper asks for it) |
 | `GET /health` | `ok` |
+| `GET /v1/receipts/{n}` | signed receipt `n`, as JSON (with `Builder::receipts`) |
 
 ## What it does
 
@@ -211,6 +212,24 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   set right from the engine's `usage` when the answer ends. An OpenAI stream carries a
   usage only when the request asks with `"stream_options": {"include_usage": true}`;
   without one the estimate stands.
+- **Signed receipts** (off by default). With `Builder::receipts(Receipts::new(key,
+  log_dir))` (`"receipts": {"key": "receipt-key.pem", "log": "receipts/"}` in the file),
+  every answer an engine gives carries a `giong-receipt: <n>` header. When it ends, its
+  leaf (the SHA-256 of the request and of exactly the bytes the client got, the model, the
+  engine's URL, the status, the tokens in and out, the time) waits for the next batch:
+  once a second the gateway builds a Merkle tree of that second's leaves (RFC 6962's
+  hashing) and signs its root once with ML-DSA-65, Gióng's own post-quantum signature in
+  giong-tls. `GET /v1/receipts/<n>` gives receipt `n` with its path to the root and the
+  signature (the last 100,000 are kept in memory; `GIONG-E4417` otherwise, with
+  `retry-after: 1` while its answer has not ended or its batch is not signed yet); every batch, all its leaves
+  included, is appended to `receipts.jsonl` in the log folder, next to `public-key.pem`.
+  Anyone with the public key checks a receipt offline:
+  `giong-gateway verify-receipt --public-key public-key.pem receipt.json` (exit 0 when it
+  holds, 1 when it does not). The key is an ML-DSA-65 PKCS#8 PEM file
+  (`openssl genpkey -algorithm ML-DSA-65 -out receipt-key.pem`, OpenSSL 3.5 or newer);
+  one that cannot be read is `GIONG-E4416` at build. A receipt proves what this gateway
+  sent and received, signed by its key; it does not prove which weights the engine ran.
+  The answers of the last second before the gateway stops are not signed.
 - **Metrics** at `GET /metrics` (with the runtime's worker and process families once
   `serve` runs), and the models and engines in giong-mcp's `sources` tool. When API keys
   are set, `/metrics` needs one like every route but `/health`: give the scraper a key
@@ -279,6 +298,23 @@ API keys and rate limits cost nothing when they are off, the default. On, by
 request's key takes 254-258 ns, letting it in and settling its charge 71-72 ns. Looking
 for `usage` in each streamed event (for the token limit and the metrics) takes 100-106 ns
 for a 139-byte chunk and 430-471 ns for the one event that carries it.
+
+Signed receipts cost nothing when they are off, the default. On, the cost is one SHA-256
+pass over the request and over the answer (about 0.6 µs per KB), plus one ML-DSA-65
+signature a second whatever the load. Same setup, one worker, medians of 5 rounds
+([`2026-12-18-receipts`](../bench/results/gateway/2026-12-18-receipts/)):
+
+| | no receipts | receipts |
+|---|---|---|
+| 1,000 req/s, 84-byte request: p50 / p99, CPU each | 139 / 350 µs, 50.7 µs | 135 / 362 µs, 54.7 µs |
+| 1,000 req/s, 31 KB agent request: p50 / p99, CPU each | 198 / 499 µs, 81.6 µs | 221 / 468 µs, 99.5 µs |
+| as fast as it goes, 84-byte request | 46.7k req/s (21.2 µs CPU each) | 44.9k req/s (22.1 µs) |
+| as fast as it goes, 31 KB agent request | 18.9k req/s (52.5 µs CPU each) | 13.9k req/s (71.7 µs) |
+| 100 streams of 50 tokens: CPU per stream | 780 µs | 800 µs |
+
+A worker that does nothing but pass 31 KB requests to an engine that answers at once
+gives 0.73x the requests with receipts on; with small requests, 0.96x (and a p99 of
+1.1 ms against 0.8 ms). Beside a model reading a 31 KB prompt, 19 µs does not show.
 
 ### Against other gateways
 

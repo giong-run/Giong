@@ -64,6 +64,15 @@ pub enum ErrorKind {
     EngineNotFound,
     /// `GIONG-E4415`: the engine's streamed answer broke off in the middle.
     StreamBroken,
+    /// `GIONG-E4416`: signed receipts
+    /// ([`Builder::receipts`](crate::Builder::receipts)) cannot start: the
+    /// signing key cannot be read or is not an ML-DSA-65 key, or the log
+    /// folder cannot be written.
+    ReceiptsUnavailable,
+    /// `GIONG-E4417`: `GET /v1/receipts/{n}` asked for a receipt the
+    /// gateway does not have: not signed yet, older than those it keeps in
+    /// memory, or never given out.
+    NoReceipt,
 }
 
 impl ErrorKind {
@@ -85,6 +94,8 @@ impl ErrorKind {
         ErrorKind::EngineNotReady,
         ErrorKind::EngineNotFound,
         ErrorKind::StreamBroken,
+        ErrorKind::ReceiptsUnavailable,
+        ErrorKind::NoReceipt,
     ];
 
     /// The number in the kind's code: 4401 for `GIONG-E4401`.
@@ -106,6 +117,8 @@ impl ErrorKind {
             ErrorKind::EngineNotReady => 4413,
             ErrorKind::EngineNotFound => 4414,
             ErrorKind::StreamBroken => 4415,
+            ErrorKind::ReceiptsUnavailable => 4416,
+            ErrorKind::NoReceipt => 4417,
         }
     }
 
@@ -130,6 +143,8 @@ impl ErrorKind {
             ErrorKind::EngineNotReady => "the engine started did not become ready in time",
             ErrorKind::EngineNotFound => "the engine's command was not found",
             ErrorKind::StreamBroken => "the engine's streamed answer broke off",
+            ErrorKind::ReceiptsUnavailable => "signed receipts cannot start",
+            ErrorKind::NoReceipt => "the gateway has no such receipt",
         }
     }
 
@@ -192,14 +207,23 @@ impl ErrorKind {
             ErrorKind::EngineNotFound => {
                 "install the engine, or give the full path of its command (launch.command)"
             }
+            ErrorKind::ReceiptsUnavailable => {
+                "make an ML-DSA-65 key with `openssl genpkey -algorithm ML-DSA-65 -out \
+                 receipt-key.pem` (OpenSSL 3.5 or newer), and give the gateway a log folder it \
+                 can write to"
+            }
+            ErrorKind::NoReceipt => {
+                "ask again after the retry-after header's second when it is not signed yet; \
+                 an older receipt is in the batch lines of the log folder's receipts.jsonl"
+            }
         }
     }
 
     /// The HTTP status a client gets for this kind.
     pub(crate) fn status(self) -> u16 {
         match self {
-            ErrorKind::Config => 500,
-            ErrorKind::UnknownModel => 404,
+            ErrorKind::Config | ErrorKind::ReceiptsUnavailable => 500,
+            ErrorKind::UnknownModel | ErrorKind::NoReceipt => 404,
             ErrorKind::NoHealthyEngine | ErrorKind::QueueFull | ErrorKind::QueueTimeout => 503,
             ErrorKind::RateLimited | ErrorKind::TokenRateLimited => 429,
             ErrorKind::Unauthorized => 401,
@@ -215,9 +239,10 @@ impl ErrorKind {
     /// The `error.type` of the OpenAI API for this kind.
     pub(crate) fn openai_type(self) -> &'static str {
         match self {
-            ErrorKind::UnknownModel | ErrorKind::BadRequest | ErrorKind::Untranslatable => {
-                "invalid_request_error"
-            }
+            ErrorKind::UnknownModel
+            | ErrorKind::BadRequest
+            | ErrorKind::Untranslatable
+            | ErrorKind::NoReceipt => "invalid_request_error",
             ErrorKind::Unauthorized => "authentication_error",
             // OpenAI's own: the limit that was hit.
             ErrorKind::RateLimited => "requests",
@@ -231,7 +256,7 @@ impl ErrorKind {
     /// it comes with there (Anthropic answers overload with 529).
     pub(crate) fn anthropic_type(self) -> (&'static str, u16) {
         match self {
-            ErrorKind::UnknownModel => ("not_found_error", 404),
+            ErrorKind::UnknownModel | ErrorKind::NoReceipt => ("not_found_error", 404),
             ErrorKind::BadRequest | ErrorKind::Untranslatable => ("invalid_request_error", 400),
             ErrorKind::Unauthorized => ("authentication_error", 401),
             ErrorKind::RateLimited | ErrorKind::TokenRateLimited => ("rate_limit_error", 429),

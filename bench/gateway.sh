@@ -19,7 +19,10 @@
 #     Completions and the answer back). `gateway` routes by prompt prefix (the
 #     default policy, which hashes every prompt); `least_loaded`, a third
 #     gateway on the same CPU with Policy::LeastLoaded, which does not, shows
-#     what that hashing costs. Only one target has load at a time.
+#     what that hashing costs; `receipts`, a fourth with signed receipts on
+#     (Builder::receipts, giong-tls's test ML-DSA-65 key, a log folder in a
+#     temporary directory), what they cost. Only one target has load at a
+#     time. ONLY (a regular expression) runs only the scenarios it matches.
 #   * Every scenario runs against its targets in an order that rotates each
 #     round, for ROUNDS rounds (default 5). Mock and gateways are started
 #     fresh each round.
@@ -60,6 +63,8 @@ MOCK_PORT=${MOCK_PORT:-18101}
 GW_PORT=${GW_PORT:-18102}
 TR_PORT=${TR_PORT:-18103}
 LL_PORT=${LL_PORT:-18104}
+RC_PORT=${RC_PORT:-18105}
+ONLY=${ONLY:-.}
 mkdir -p "$OUT"
 RAW="$OUT/raw.txt"
 : >"$RAW"
@@ -124,13 +129,17 @@ start_servers() {
   TR_PID=$!
   GW_POLICY=least_loaded taskset -c "$GW_CPU" "$BIN/gw" "$LL_PORT" 1 "http://127.0.0.1:$MOCK_PORT" 4096 >/dev/null 2>&1 &
   LL_PID=$!
+  rm -rf "$WORK/receipts"
+  GW_RECEIPTS="$PWD/../giong-tls/tests/data/mldsa/client.key,$WORK/receipts" taskset -c "$GW_CPU" \
+    "$BIN/gw" "$RC_PORT" 1 "http://127.0.0.1:$MOCK_PORT" 4096 >/dev/null 2>&1 &
+  RC_PID=$!
   sleep 1
   GW_IDLE=$(status_kb "$GW_PID" VmRSS)
 }
 
 stop_servers() {
-  kill "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" 2>/dev/null || true
-  wait "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" 2>/dev/null || true
+  kill "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" "$RC_PID" 2>/dev/null || true
+  wait "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" "$RC_PID" 2>/dev/null || true
 }
 
 # run ROUND SCENARIO TARGET PATH BODY RATE CONNS
@@ -140,6 +149,7 @@ run() {
     gateway) port=$GW_PORT pid=$GW_PID ;;
     translated) port=$TR_PORT pid=$TR_PID ;;
     least_loaded) port=$LL_PORT pid=$LL_PID ;;
+    receipts) port=$RC_PORT pid=$RC_PID ;;
     *) port=$MOCK_PORT pid=$GW_PID ;;
   esac
   local log="$WORK/load.out"
@@ -168,11 +178,11 @@ run() {
 }
 
 SCENARIOS=(
-  "small_fixed /v1/chat/completions small 1000 50 direct,gateway"
-  "agent_fixed /v1/chat/completions agent 1000 50 direct,gateway"
-  "small_max /v1/chat/completions small 0 32 direct,gateway,least_loaded"
-  "agent_max /v1/chat/completions agent 0 32 direct,gateway,least_loaded"
-  "openai_stream /v1/chat/completions small_stream 0 100 direct,gateway"
+  "small_fixed /v1/chat/completions small 1000 50 direct,gateway,receipts"
+  "agent_fixed /v1/chat/completions agent 1000 50 direct,gateway,receipts"
+  "small_max /v1/chat/completions small 0 32 direct,gateway,least_loaded,receipts"
+  "agent_max /v1/chat/completions agent 0 32 direct,gateway,least_loaded,receipts"
+  "openai_stream /v1/chat/completions small_stream 0 100 direct,gateway,receipts"
   "anthropic_stream /v1/messages anthropic_stream 0 100 direct,gateway,translated"
   "streams_1000 /v1/chat/completions small_stream 0 1000 direct,gateway"
   "msg_fixed /v1/messages msg_small 1000 50 direct,gateway,translated"
@@ -183,6 +193,7 @@ for round in $(seq 1 "$ROUNDS"); do
   start_servers
   for s in "${SCENARIOS[@]}"; do
     read -r name path body rate conns targets <<<"$s"
+    [[ $name =~ $ONLY ]] || continue
     IFS=, read -r -a order <<<"$targets"
     # Rotate the order by the round.
     shift_by=$(((round - 1) % ${#order[@]}))
@@ -220,7 +231,7 @@ for r in rows:
     if r["scenario"] != "memory" and r["scenario"] not in scenarios:
         scenarios.append(r["scenario"])
 for s in scenarios:
-    for t in ("direct", "gateway", "translated", "least_loaded"):
+    for t in ("direct", "gateway", "translated", "least_loaded", "receipts"):
         if not any(r["scenario"] == s and r["target"] == t for r in rows):
             continue
         cells = []
@@ -255,6 +266,13 @@ for s in scenarios:
                  f"CPU {t('gw_cpu_us'):+.1f} µs/request",
                  f"throughput {get(s, 'gateway', 'rate') / get(s, 'least_loaded', 'rate'):.2f}x of least_loaded"]
         print(f"- {s}, routed by prompt prefix rather than least loaded: " + ", ".join(parts))
+    if any(r["scenario"] == s and r["target"] == "receipts" for r in rows):
+        t = lambda k: get(s, "receipts", k) - get(s, "gateway", k)
+        parts = [f"p50 {t('svc_p50'):+.0f} µs", f"p99 {t('svc_p99'):+.0f} µs",
+                 f"CPU {t('gw_cpu_us'):+.1f} µs/request"]
+        if s.endswith("_max"):
+            parts.append(f"throughput {get(s, 'receipts', 'rate') / get(s, 'gateway', 'rate'):.2f}x of no receipts")
+        print(f"- {s}, with signed receipts: " + ", ".join(parts))
 print()
 idle = med([float(r["gw_rss_idle_kb"]) for r in rows if r["scenario"] == "memory"])
 hwm = med([float(r["gw_hwm_kb"]) for r in rows if r["scenario"] == "memory"])

@@ -4505,6 +4505,41 @@ The engine's streamed answer stopped in the middle: the connection closed or bro
 
 [All error codes](README.md)
 "#),
+    (4416, r#"# GIONG-E4416: signed receipts cannot start
+
+Raised by giong-gateway, when the gateway is built with receipts (`Builder::receipts`, or `"receipts"` in the configuration file). In code: `giong_gateway::ErrorKind::ReceiptsUnavailable`.
+
+## What happened
+
+The gateway signs a receipt for every answer with an ML-DSA-65 private key, and appends every signed batch to `receipts.jsonl` in a log folder, where it also writes its public key (`public-key.pem`). It could not start them: the key file could not be read, held no PKCS#8 private key in PEM form, or held a key of another algorithm or another ML-DSA parameter set (ML-DSA-44 or ML-DSA-87); or the log folder could not be made or written to. The message names which.
+
+## How to fix it
+
+- Make an ML-DSA-65 key with OpenSSL 3.5 or newer: `openssl genpkey -algorithm ML-DSA-65 -out receipt-key.pem`, and give its path as the key.
+- Give a log folder the gateway's user can write to; the gateway makes it when it is not there.
+
+[All error codes](README.md)
+"#),
+    (4417, r#"# GIONG-E4417: the gateway has no such receipt
+
+Raised by giong-gateway, on `GET /v1/receipts/{n}`. In code: `giong_gateway::ErrorKind::NoReceipt`. Status `404`.
+
+## What happened
+
+The gateway gives every answer a receipt number in its `giong-receipt` header, and signs the receipts of answers that ended once a second. Receipt `n` is not one it can give:
+
+- its answer ended less than a second ago, so its batch is not signed yet: the answer carries `retry-after: 1`;
+- its answer has not ended (its last bytes may still be on their way), or broke off before the gateway saw its end: also with `retry-after: 1`, though an answer that broke off never gets a receipt;
+- it is older than the 100,000 receipts the gateway keeps in memory: its signed batch, with every leaf, root and signature, is a line of `receipts.jsonl` in the log folder;
+- no answer was given that number, or `n` is not a number.
+
+## How to fix it
+
+- Ask again after the second `retry-after` gives.
+- Find an older receipt in `receipts.jsonl` by its `id`.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.

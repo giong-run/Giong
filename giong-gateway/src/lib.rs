@@ -101,6 +101,7 @@ mod launch;
 mod limit;
 mod metrics;
 mod pool;
+mod receipts;
 mod route;
 mod scan;
 mod sha256;
@@ -119,6 +120,7 @@ pub use config::{
 };
 pub use error::{Error, ErrorKind};
 pub use launch::Launch;
+pub use receipts::Receipts;
 
 use pool::Pool;
 
@@ -139,10 +141,14 @@ pub(crate) struct Inner {
     /// Whether a worker serving the gateway registered its sources for
     /// giong-mcp (one worker does, so they are not counted once per worker).
     observed: AtomicBool,
+    /// Signed receipts, when [`Builder::receipts`] turned them on.
+    receipts: Option<Arc<receipts::Book>>,
 }
 
 pub(crate) struct ModelState {
     name: String,
+    /// `name` and the backends' URLs, shared by the receipts of answers.
+    receipt_names: (Arc<str>, Vec<Arc<str>>),
     aliases: Vec<String>,
     backends: Vec<Backend>,
     pool: Arc<Pool>,
@@ -171,6 +177,16 @@ impl Inner {
     }
 }
 
+/// Checks a signed receipt (`GET /v1/receipts/{n}`'s JSON) against the
+/// gateway's public key (the `public-key.pem` of its log folder): what the
+/// receipt says when it holds, else why not. For the `giong-gateway
+/// verify-receipt` command; not part of the API, outside the semver
+/// promise.
+#[doc(hidden)]
+pub fn verify_receipt(receipt: &[u8], public_key_pem: &[u8]) -> Result<String, String> {
+    receipts::verify(receipt, public_key_pem)
+}
+
 impl Gateway {
     /// A [`Builder`] with the defaults.
     pub fn builder() -> Builder {
@@ -184,6 +200,7 @@ impl Gateway {
     ///   "max_body_bytes": 16777216,
     ///   "queue": { "max_waiting": 256, "max_wait_ms": 30000 },
     ///   "api_keys_sha256": ["04d211dcaabd51753e2c2b59c7840488cf93fa815217d2251b7ae4d8735fbb9a"],
+    ///   "receipts": { "key": "receipt-key.pem", "log": "receipts/" },
     ///   "models": [
     ///     { "name": "qwen3-8b", "aliases": ["gpt-4o-mini"], "policy": "prefix_affinity",
     ///       "rate_limit": { "requests_per_min": 600, "tokens_per_min": 2000000 },
@@ -198,15 +215,17 @@ impl Gateway {
     /// backend's `url` may be left out. `policy` is one of
     /// `prefix_affinity` (the default), `least_loaded` and `round_robin`
     /// ([`Policy`]); `api_keys_sha256` lists [`Builder::api_key_sha256`]'s
-    /// digests; `rate_limit` is [`Model::rate_limit`]; `engine` is one of `auto`, `llama_cpp`, `ollama`,
-    /// `mlx`, `vllm`, `sglang` and `openai_compatible`.
+    /// digests; `rate_limit` is [`Model::rate_limit`]; `receipts` is
+    /// [`Builder::receipts`]; `engine` is one of `auto`, `llama_cpp`,
+    /// `ollama`, `mlx`, `vllm`, `sglang` and `openai_compatible`.
     ///
     /// # Errors
     ///
     /// `GIONG-E4400` when the file cannot be read, is not JSON, has a field
     /// the gateway does not know (a misspelt one would otherwise be
     /// ignored) or a value of the wrong type, or fails
-    /// [`Builder::build`]'s checks.
+    /// [`Builder::build`]'s checks; `GIONG-E4416` when receipts cannot
+    /// start.
     pub fn from_config(path: impl AsRef<Path>) -> Result<Gateway, Error> {
         let path = path.as_ref();
         let text = std::fs::read(path).map_err(|e| {
@@ -226,6 +245,10 @@ impl Gateway {
     }
 
     pub(crate) fn from_builder(mut b: Builder) -> Result<Gateway, Error> {
+        let receipts = match &b.receipts {
+            Some(r) => Some(Arc::new(receipts::Book::open(r)?)),
+            None => None,
+        };
         let keys = auth::Keys::new(&b.api_keys);
         let metrics = metrics::Metrics::new();
         // A port for each `{port}`, in the URL and the launch alike.
@@ -294,6 +317,10 @@ impl Gateway {
                             .collect::<Vec<_>>(),
                     ),
                 ),
+                receipt_names: (
+                    m.name.as_str().into(),
+                    m.backends.iter().map(|b| b.url.as_str().into()).collect(),
+                ),
                 name: m.name,
                 aliases: m.aliases,
                 backends: m.backends,
@@ -328,6 +355,7 @@ impl Gateway {
                 keys,
                 metrics,
                 observed: AtomicBool::new(false),
+                receipts,
             }),
         })
     }

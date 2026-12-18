@@ -17,6 +17,7 @@ use crate::launch::Phase;
 use crate::limit::{self, Charge, Usage, UsageScan};
 use crate::metrics::ModelMetrics;
 use crate::pool::Slot;
+use crate::receipts;
 use crate::scan;
 use crate::translate;
 use crate::{Backend, Gateway, Inner, ModelState};
@@ -154,6 +155,17 @@ impl Gateway {
                 };
             }
             _ => {
+                if let Some(n) = path.strip_prefix("/v1/receipts/") {
+                    let api = if anthropic_header {
+                        Api::Anthropic
+                    } else {
+                        Api::OpenAi
+                    };
+                    return match req.method() {
+                        "GET" => receipt(inner, api, n),
+                        _ => method_not_allowed("GET"),
+                    };
+                }
                 if let Some(id) = path
                     .strip_prefix("/v1/models/")
                     .or_else(|| path.strip_prefix("/models/"))
@@ -261,6 +273,9 @@ pub(crate) struct Watch {
     metrics: Arc<ModelMetrics>,
     engine: usize,
     charge: Option<Charge>,
+    /// The answer's signed receipt, when the gateway gives them, and the
+    /// status it records.
+    receipt: Option<(receipts::Pending, u16)>,
 }
 
 impl Watch {
@@ -277,9 +292,27 @@ impl Watch {
         if let Some(charge) = self.charge {
             charge.settle(usage.worked());
         }
+        if let Some((receipt, status)) = self.receipt {
+            let (computed, cached, output) = usage.parts();
+            receipt.finish(status, computed + cached, output);
+        }
     }
 
-    /// A whole answer is ready: its first byte and its end at once.
+    /// `piece` of the answer is on its way to the client: the receipt's
+    /// hash of the answer takes it in.
+    fn sent(&self, piece: &[u8]) {
+        if let Some((receipt, _)) = &self.receipt {
+            receipt.sent(piece);
+        }
+    }
+
+    /// The number of the answer's receipt, for its `giong-receipt` header.
+    fn receipt_id(&self) -> Option<u64> {
+        self.receipt.as_ref().map(|(r, _)| r.id)
+    }
+
+    /// A whole answer is ready: its first byte and its end at once. The
+    /// receipt's hash has had what the client gets ([`Watch::sent`]).
     fn whole(self, answer: &[u8]) {
         self.first_byte();
         let mut usage = Usage::default();
@@ -365,26 +398,32 @@ async fn answer(
                 if let Some(charge) = charge.take() {
                     charge.settle(Some(0));
                 }
-                Watch {
+                let watch = Watch {
                     started,
                     metrics: model.metrics.clone(),
                     engine: slot.backend(),
                     charge: None,
-                }
-                .whole(b"");
+                    receipt: begin_receipt(inner, model, slot.backend(), body, 503),
+                };
                 drop(slot);
-                return Ok(if translate {
-                    Response::new(503)
-                        .header("content-type", "application/json")
-                        .body(translate::error(503, &whole))
+                let (resp, sent) = if translate {
+                    let sent = translate::error(503, &whole);
+                    (
+                        Response::new(503).header("content-type", "application/json"),
+                        sent,
+                    )
                 } else {
                     let resp = Response::new(503);
-                    match content_type {
+                    let resp = match content_type {
                         Some(t) => resp.header("content-type", t),
                         None => resp,
-                    }
-                    .body(whole)
-                });
+                    };
+                    (resp, whole)
+                };
+                let resp = with_receipt(resp, &watch);
+                watch.sent(&sent);
+                watch.whole(b"");
+                return Ok(resp.body(sent));
             }
             (Failed::Error(e), None) => return Err(e),
         }
@@ -400,6 +439,7 @@ async fn answer(
         metrics: model.metrics.clone(),
         engine: slot.backend(),
         charge: charge.take(),
+        receipt: begin_receipt(inner, model, slot.backend(), body, answer.status()),
     };
     if translate {
         return translated(
@@ -412,7 +452,7 @@ async fn answer(
         )
         .await;
     }
-    let mut resp = Response::new(answer.status());
+    let mut resp = with_receipt(Response::new(answer.status()), &watch);
     for &name in PASS_RESPONSE {
         if let Some(v) = answer.header(name) {
             resp = resp.header(name, v);
@@ -428,8 +468,53 @@ async fn answer(
     }
     let whole = read_whole(answer, &backend.url).await?;
     drop(slot);
+    watch.sent(&whole);
     watch.whole(&whole);
     Ok(resp.body(whole))
+}
+
+/// A receipt for the answer of `model`'s engine `engine` to the request
+/// `body`, when the gateway gives receipts.
+fn begin_receipt(
+    inner: &Inner,
+    model: &ModelState,
+    engine: usize,
+    body: &[u8],
+    status: u16,
+) -> Option<(receipts::Pending, u16)> {
+    let book = inner.receipts.as_ref()?;
+    let (name, urls) = &model.receipt_names;
+    Some((book.begin(body, name.clone(), urls[engine].clone()), status))
+}
+
+/// `resp` with the `giong-receipt` header of `watch`'s receipt, if any.
+fn with_receipt(resp: Response, watch: &Watch) -> Response {
+    match watch.receipt_id() {
+        Some(id) => resp.header("giong-receipt", id.to_string()),
+        None => resp,
+    }
+}
+
+/// `GET /v1/receipts/{n}`: receipt `n` as JSON (`GIONG-E4417` when the
+/// gateway does not have it, `404` when it gives no receipts).
+fn receipt(inner: &Inner, api: Api, n: &str) -> Response {
+    let Some(book) = &inner.receipts else {
+        return not_found(api, &format!("/v1/receipts/{n}"));
+    };
+    let found = match n.parse::<u64>() {
+        Ok(id) => book.receipt(id),
+        Err(_) => Err(Error::new(
+            ErrorKind::NoReceipt,
+            format!("\"{n}\" is not a receipt number"),
+        )),
+    };
+    match found {
+        Ok(json) => Response::json(json),
+        Err(e) => {
+            inner.metrics.error(&e);
+            error_response(api, &e)
+        }
+    }
 }
 
 /// Starts the engines of `model` that the gateway launches and that are
@@ -574,15 +659,17 @@ async fn translated(
     if !(200..300).contains(&status) {
         let whole = read_whole(answer, url).await?;
         drop(slot);
+        let sent = translate::error(status, &whole);
+        let resp = with_receipt(Response::new(status), &watch);
+        watch.sent(&sent);
         watch.whole(b"");
-        return Ok(Response::new(status)
-            .header("content-type", "application/json")
-            .body(translate::error(status, &whole)));
+        return Ok(resp.header("content-type", "application/json").body(sent));
     }
     let event_stream = answer
         .header("content-type")
         .is_some_and(|t| t.starts_with("text/event-stream"));
     if stream || event_stream {
+        let resp = with_receipt(Response::new(200), &watch);
         let (tx, body) = Body::channel();
         giong::spawn(pump(
             answer,
@@ -591,17 +678,18 @@ async fn translated(
             Some(translate::Stream::new(model)),
             watch,
         ));
-        return Ok(Response::new(200)
+        return Ok(resp
             .header("content-type", "text/event-stream")
             .header("cache-control", "no-cache")
             .body(body));
     }
     let whole = read_whole(answer, url).await?;
     drop(slot);
+    let sent = translate::response(&whole, model)?;
+    let resp = with_receipt(Response::new(200), &watch);
+    watch.sent(&sent);
     watch.whole(&whole);
-    Ok(Response::new(200)
-        .header("content-type", "application/json")
-        .body(translate::response(&whole, model)?))
+    Ok(resp.header("content-type", "application/json").body(sent))
 }
 
 /// Reads an answer with a length, up to [`MAX_WHOLE_ANSWER`].
@@ -719,6 +807,7 @@ impl Sent<'_> {
     /// `piece` is about to go to the client.
     fn note(&mut self, piece: &[u8]) {
         self.usage.feed(piece);
+        self.watch.sent(piece);
         let now = Instant::now();
         match self.last {
             None => self.watch.first_byte(),

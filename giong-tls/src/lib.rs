@@ -104,6 +104,7 @@ mod p384_referee;
 mod pq;
 #[cfg(test)]
 mod pq_referee;
+mod receipts;
 mod received;
 mod records;
 mod sys;
@@ -138,7 +139,9 @@ pub mod fuzzing {
 }
 
 /// What giong's other crates use of giong-tls's own cryptography: ECDSA
-/// P-384 verification for giong-web's `jwt` feature (`ES384` tokens). Not
+/// P-384 verification for giong-web's `jwt` feature (`ES384` tokens);
+/// ML-DSA-65 signing and verification and SHA-256 for giong-gateway's
+/// signed receipts. Not
 /// part of the API: hidden from the documentation, outside the semver
 /// promise, and it may change in any release.
 #[doc(hidden)]
@@ -148,6 +151,10 @@ pub mod sibling {
     pub fn p384_verify(public_key: &[u8], digest: &[u8], signature: &[u8]) -> bool {
         crate::pq::p384::verify(public_key, digest, signature)
     }
+
+    pub use crate::receipts::{
+        mldsa65_public_key_from_pem, mldsa65_spki_pem, mldsa65_verify, MlDsa65Key, Sha256,
+    };
 }
 
 use std::cell::{Cell, RefCell, RefMut};

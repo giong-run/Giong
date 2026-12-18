@@ -301,6 +301,7 @@ pub struct Builder {
     pub(crate) max_wait: Duration,
     pub(crate) max_body: usize,
     pub(crate) api_keys: Vec<String>,
+    pub(crate) receipts: Option<crate::Receipts>,
 }
 
 impl Default for Builder {
@@ -308,6 +309,7 @@ impl Default for Builder {
         Builder {
             models: Vec::new(),
             api_keys: Vec::new(),
+            receipts: None,
             max_waiting: DEFAULT_MAX_WAITING,
             max_wait: DEFAULT_MAX_WAIT,
             max_body: DEFAULT_MAX_BODY,
@@ -353,6 +355,33 @@ impl Builder {
         self
     }
 
+    /// Signs a receipt for every answer an engine gives, off by default.
+    ///
+    /// Each answer gets a number in its `giong-receipt` header. When it
+    /// ends, its leaf (the SHA-256 of the request and of the answer the
+    /// client got, the model, the engine's URL, the status, the tokens in
+    /// and out from the answer's `usage`, the time) waits for the next
+    /// batch: once a second the gateway puts the leaves of that second in a
+    /// Merkle tree (RFC 6962) and signs the root once with ML-DSA-65
+    /// (post-quantum, Gióng's own implementation in giong-tls). `GET
+    /// /v1/receipts/{n}` answers receipt `n` as JSON, with its path to the
+    /// root and the signature, for the last 100,000 receipts;
+    /// `giong-gateway verify-receipt --public-key public-key.pem
+    /// receipt.json` checks one offline. Every signed batch, with all its
+    /// leaves, is appended as a JSON line to `receipts.jsonl` in the log
+    /// folder, and the public key is written there as `public-key.pem`.
+    ///
+    /// Costs: two SHA-256 runs per answer (request and answer) and the
+    /// signature of one batch a second, on a blocking thread. Leaves of the
+    /// last second before the gateway stops are not signed.
+    ///
+    /// [`build`](Builder::build) reads the key and makes the folder:
+    /// `GIONG-E4416` when it cannot.
+    pub fn receipts(mut self, receipts: crate::Receipts) -> Builder {
+        self.receipts = Some(receipts);
+        self
+    }
+
     /// Checks the configuration and builds the gateway.
     ///
     /// # Errors
@@ -360,7 +389,8 @@ impl Builder {
     /// `GIONG-E4400` naming what is wrong: no model, a model without a
     /// backend, a name or alias used twice, an empty name, a URL that is
     /// not `http://` or `https://` with a host, a backend with 0 slots, an
-    /// API key digest that is not 64 hex digits.
+    /// API key digest that is not 64 hex digits. `GIONG-E4416` when
+    /// [`receipts`](Builder::receipts) cannot start.
     pub fn build(self) -> Result<crate::Gateway, Error> {
         self.check()?;
         crate::Gateway::from_builder(self)
@@ -487,6 +517,20 @@ pub(crate) fn from_json(text: &[u8]) -> Result<Builder, Error> {
                     b.api_keys
                         .push(string(k, &format!("api_keys_sha256[{j}]"))?.to_owned());
                 }
+            }
+            "receipts" => {
+                let (mut key, mut log) = (None, None);
+                for (k, v) in object(v, "receipts")?.iter() {
+                    match k.as_str() {
+                        "key" => key = Some(string(v, "receipts.key")?),
+                        "log" => log = Some(string(v, "receipts.log")?),
+                        other => return unknown(&format!("receipts.{other}")),
+                    }
+                }
+                let (Some(key), Some(log)) = (key, log) else {
+                    return Err(wrong("receipts", "an object with \"key\" and \"log\""));
+                };
+                b.receipts = Some(crate::Receipts::new(key, log));
             }
             "models" => {
                 let list = v.as_array().ok_or_else(|| wrong("models", "an array"))?;

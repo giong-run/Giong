@@ -3,14 +3,16 @@
 //! ```text
 //! giong-gateway [--config gateway.json] [--listen 127.0.0.1:4000]
 //! giong-gateway serve <model> [--engine llama.cpp|ollama|mlx|vllm|sglang] [--port 4000]
+//! giong-gateway verify-receipt --public-key public-key.pem receipt.json
 //! ```
 //!
 //! The first serves the models of a configuration file
 //! (`Gateway::from_config`); the second finds an engine for one model,
 //! has the gateway start it on the first request, and serves it on
-//! loopback. Errors are printed as their `GIONG-E44xx` code, with the
-//! fix, and the exit status is 2 whenever it could not serve, as for the
-//! `giong` command's failures.
+//! loopback. The third checks a signed receipt offline (exit status 0
+//! when it holds, 1 when it does not). Errors are printed as their
+//! `GIONG-E44xx` code, with the fix, and the exit status is 2 whenever it
+//! could not serve, as for the `giong` command's failures.
 
 mod serve;
 
@@ -22,6 +24,7 @@ use giong_gateway::Gateway;
 const USAGE: &str = "\
 giong-gateway [--config <file>] [--listen <addr>]
 giong-gateway serve <model> [--engine <engine>] [--port <port>]
+giong-gateway verify-receipt --public-key <file> <receipt.json>
 
 Serves OpenAI's API (/v1/chat/completions, /v1/completions, /v1/models)
 and Anthropic's (/v1/messages) in front of local model engines.
@@ -36,6 +39,10 @@ The engine is started on the first request and stopped with the gateway.
 
   --engine <engine>  llama.cpp, ollama, mlx, vllm or sglang (default: picked)
   --port <port>      the gateway's port on 127.0.0.1 (default: 4000)
+
+verify-receipt checks a receipt (the JSON of GET /v1/receipts/<n>, or -
+for stdin) against the public key the gateway wrote to its receipts log
+folder (public-key.pem): exit 0 when it holds, 1 when it does not.
 ";
 
 /// A command line that is not valid: printed with the usage, exit 2.
@@ -53,6 +60,19 @@ fn main() -> ExitCode {
     }
     let run = if args.first().map(String::as_str) == Some("serve") {
         serve_command(&args[1..])
+    } else if args.first().map(String::as_str) == Some("verify-receipt") {
+        match verify_command(&args[1..]) {
+            Ok(Ok(Ok(said))) => {
+                println!("{said}");
+                return ExitCode::SUCCESS;
+            }
+            Ok(Ok(Err(why))) => {
+                eprintln!("receipt does not verify: {why}");
+                return ExitCode::from(1);
+            }
+            Ok(Err(message)) => Ok(Err(message)),
+            Err(usage) => Err(usage),
+        }
     } else {
         gateway_command(&args)
     };
@@ -176,6 +196,46 @@ fn serve_command(args: &[String]) -> Result<Result<(), String>, Usage> {
         plan.name, plan.engine_label, plan.name, plan.program
     );
     Ok(run(gateway, addr))
+}
+
+/// `giong-gateway verify-receipt --public-key <file> <receipt.json>`: what
+/// the receipt says, or why it does not hold.
+#[allow(clippy::type_complexity)]
+fn verify_command(args: &[String]) -> Result<Result<Result<String, String>, String>, Usage> {
+    let (words, values) = flags(args, &["public-key"])?;
+    let Some(key) = value(&values, "public-key") else {
+        return Err(Usage(
+            "verify-receipt needs --public-key (public-key.pem in the receipts log folder)".into(),
+        ));
+    };
+    let [receipt] = words.as_slice() else {
+        return Err(Usage(
+            "verify-receipt takes one receipt file (- for stdin)".into(),
+        ));
+    };
+    let read = |path: &str| -> Result<Vec<u8>, String> {
+        let got = if path == "-" {
+            let mut b = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut b).map(|_| b)
+        } else {
+            std::fs::read(path)
+        };
+        got.map_err(|e| {
+            format!(
+                "GIONG-E4400: the gateway's configuration is not valid: cannot read {path}: {e}. \
+                 Fix: give the path of an existing file."
+            )
+        })
+    };
+    let key = match read(key) {
+        Ok(k) => k,
+        Err(m) => return Ok(Err(m)),
+    };
+    let receipt = match read(receipt) {
+        Ok(r) => r,
+        Err(m) => return Ok(Err(m)),
+    };
+    Ok(Ok(giong_gateway::verify_receipt(&receipt, &key)))
 }
 
 fn listen_addr(text: &str) -> Result<SocketAddr, Usage> {
