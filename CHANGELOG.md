@@ -8,6 +8,27 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+giong-gateway can sign a receipt for every answer, off by default (`Builder::receipts`,
+`"receipts"` in the configuration file): each answer carries a `giong-receipt` number, once a
+second the gateway signs the Merkle root of that second's answers with ML-DSA-65, Gióng's own
+post-quantum signature, and `giong-gateway verify-receipt` checks a receipt offline against the
+gateway's public key. A receipt holds the SHA-256 of the request and of the bytes the client got,
+the model, the engine, the tokens and the time: it proves what the gateway sent and received, not
+which weights the engine ran. Off, it costs nothing. On, a small request costs 1 µs more CPU and
+a 31 KB one 25 µs more (77.6 to 102.5 µs), and one worker at full load passes 0.93x the small
+requests and 0.64x the 31 KB ones. Fixed: on Windows a task whose calls all ended at once (reads
+the file cache holds, sends into a socket with room) kept its worker to itself until its loop
+ended, and now lets the worker's other tasks run; the HTTP/2 HPACK decoder refuses an integer
+with more than four continuation octets, as other decoders do. Measured, with raw data in
+`bench/results/gateway/`: in front of llama.cpp streaming every answer, giong-gateway kept
+4.9 MiB and used 48.3 ms of CPU per thousand tokens (vLLM Router 28.0 MiB and 71.6 ms, Bifrost
+137.2 and 146.3, Envoy AI Gateway 289.1 and 292.9, LiteLLM 520.0 and 758.7) and gave its first
+answer 26 ms after its command started (133 ms to 6.5 s for the others); the latencies are level,
+since the engine's own time is what a client sees. In agent sessions of 30 tool-calling turns on
+two engines, routing by prompt prefix read 562 prompt tokens per answer against 1,031 (least
+loaded) and 1,125 (round robin) and cut the first token's p99 from 29.0 s to 12.2 s. With twice
+as many agents as engine slots, routing no longer helps (1,069 tokens per answer either way).
+
 ## [1.6.23] - 2026-12-17
 
 giong-gateway is new, and published from this release: an OpenAI- and Anthropic-compatible
