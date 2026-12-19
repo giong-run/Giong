@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Checks that the giong-gateway command builds to the same bytes twice:
+#
+#   scripts/reproducible.sh <target>
+#
+# builds it here with scripts/build-gateway.sh, then again from a copy of
+# this checkout's tracked files in a directory of another name and with a
+# cargo home of its own (so the crates it compiles sit at another path too),
+# and compares the two binaries. Prints the SHA-256 on success; on a
+# difference, both hashes and where the files first differ, and exits 1. The
+# two builds share nothing but the compiler: about twice a release build's
+# time. The binary built here is left in target/ for packaging. Used by
+# install.yml and release.yml.
+set -euo pipefail
+
+target=$1
+work=$(cd "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$work"' EXIT
+second="$work/another-path/giong"
+mkdir -p "$second"
+git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$second"
+first=$(pwd)
+one=$(scripts/build-gateway.sh "$target")
+two=$(cd "$second" && CARGO_HOME="$work/cargo-home" scripts/build-gateway.sh "$target")
+case "$target" in *windows*) bin="target/$target/release/giong-gateway.exe" ;; *) bin="target/$target/release/giong-gateway" ;; esac
+if [ "$one" != "$two" ]; then
+    echo "giong-gateway for $target is not reproducible:" >&2
+    echo "  $one  $first/$bin" >&2
+    echo "  $two  $second/$bin" >&2
+    cmp "$first/$bin" "$second/$bin" | head -1 >&2 || true
+    exit 1
+fi
+echo "$one"

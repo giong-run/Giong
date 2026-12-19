@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Builds the giong-gateway command as a release ships it:
+#
+#   scripts/build-gateway.sh <target>
+#
+# writes target/<target>/release/giong-gateway[.exe] and prints its SHA-256.
+# The build is made to give the same bytes wherever it runs: the lock file's
+# crates (--locked), no symbol table, and the two paths a build bakes into a
+# binary (this checkout and cargo's home, in panic messages) replaced with
+# /giong and /cargo. The same commit, compiler, target and C compiler (ring
+# compiles C and assembly) then give the same file from any directory, which
+# scripts/reproducible.sh checks by building twice. Windows also needs the
+# linker told to leave out its time stamp (/Brepro).
+#
+# cargo auditable embeds the list of crates compiled in, as for the giong
+# command (release.yml). Used by release.yml, install.yml and
+# scripts/reproducible.sh. Needs cargo-auditable.
+set -euo pipefail
+
+target=$1
+native() { if command -v cygpath > /dev/null; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
+# Through any symbolic link (macOS's /tmp and /var are links): cargo hands
+# the compiler the directory's real path.
+root=$(native "$(pwd -P)")
+home=${CARGO_HOME:-$HOME/.cargo}
+mkdir -p "$home"
+home=$(native "$(cd "$home" && pwd -P)")
+export CARGO_HOME=$home
+# Flags from the environment would replace the ones below, and change the
+# binary: a release has one set.
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+flags="'--remap-path-prefix=$root=/giong', '--remap-path-prefix=$home=/cargo'"
+case "$target" in
+    *windows-msvc) flags="$flags, '-Clink-arg=/Brepro'" ;;
+esac
+# The C compiler's copy of the same two paths (ring's C and assembly), where
+# the compiler takes the flag.
+case "$target" in
+    *windows*) ;;
+    *) export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$root=/giong -ffile-prefix-map=$home=/cargo" ;;
+esac
+CARGO_PROFILE_RELEASE_STRIP=symbols cargo auditable build --release --locked -p giong-gateway \
+    --bin giong-gateway --target "$target" --config "target.$target.rustflags=[$flags]" >&2
+case "$target" in *windows*) bin="target/$target/release/giong-gateway.exe" ;; *) bin="target/$target/release/giong-gateway" ;; esac
+if command -v sha256sum > /dev/null; then
+    sha256sum "$bin" | cut -d' ' -f1
+else
+    shasum -a 256 "$bin" | cut -d' ' -f1
+fi

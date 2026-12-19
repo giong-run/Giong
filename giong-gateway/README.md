@@ -28,6 +28,10 @@ vLLM, unless the id says GGUF (llama.cpp) or MLX; its first start may download i
 is given an hour. An engine that is not installed is `GIONG-E4414`, with the command that
 installs it. Ctrl+C or SIGTERM stops the gateway and kills its engines.
 
+Each release also carries the command built for Linux, macOS and Windows, with a bill of
+materials, a signed provenance, and a build anyone can repeat to the same bytes: see
+[Release binaries](#release-binaries).
+
 In a program:
 
 ```rust,no_run
@@ -698,6 +702,57 @@ giong-http learns that a client left only when it next writes to it (see
 `BodySender::closed`), so the gateway drops the engine's request when the next token
 arrives, and the engine notices when it writes the one after. A read kept waiting on the
 client's connection while an answer streams would remove that token; it is not built yet.
+
+## Release binaries
+
+A [release](https://github.com/giong-run/Giong/releases/latest) carries
+`giong-gateway-<version>-<target>.tar.gz` (`.zip` for Windows) for
+`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, no libc to match),
+`aarch64-apple-darwin`, `x86_64-apple-darwin` and `x86_64-pc-windows-msvc`, each with:
+
+- `.sha256`, the archive's checksum;
+- `.cdx.json`, a CycloneDX bill of materials: every crate compiled in and the three that
+  run only at build time (`cc` and what it needs, for ring's C), each with its version,
+  license and package URL, and no other. The binary carries a list of its own
+  (`cargo auditable`), so `cargo audit bin giong-gateway` checks the file you run against
+  the advisory database; that list names seven crates more (serde and what builds it),
+  which another crate of the workspace uses and this binary does not hold: cargo-auditable
+  resolves features for the whole workspace, the bill of materials for this command alone;
+- GitHub artifact attestations of the archive and of the binary in it: a SLSA build
+  provenance and the bill of materials, signed with the release job's identity.
+
+```sh
+tar -xzf giong-gateway-<version>-x86_64-unknown-linux-musl.tar.gz
+gh attestation verify giong-gateway-<version>-x86_64-unknown-linux-musl/giong-gateway \
+    --repo giong-run/Giong \
+    --signer-workflow giong-run/Giong/.github/workflows/release.yml
+```
+
+The crates of others in the binary are the ones [`third-party.txt`](third-party.txt)
+names: the TLS stack (rustls, ring and what they need) and nothing else. HTTP, JSON, the
+runtime, the signatures of receipts and the gateway are this repository's code. CI fails a
+pull request that compiles in a crate the file does not name.
+
+The build can be repeated. The release job builds the command twice, in its checkout and
+from a copy of the sources in another directory with a cargo home of its own, and ships it
+only if the two binaries are the same bytes; so does CI, on all five targets, for every
+pull request that changes the build scripts, the gateway's manifest or `Cargo.lock`. To
+check a release yourself, build its tag with the
+same script and compare with the binary in the archive:
+
+```sh
+git clone --branch v<version> https://github.com/giong-run/Giong && cd Giong
+cargo install cargo-auditable@0.7.7 --locked
+scripts/build-gateway.sh x86_64-unknown-linux-musl     # prints the binary's SHA-256
+sha256sum target/x86_64-unknown-linux-musl/release/giong-gateway
+```
+
+It is the same binary when the tools are the same: the Rust release the tag's
+`.github/workflows/release.yml` names (`RUST_STABLE`) and, for the C in ring, the compiler of the runner image the release
+ran on (`musl-gcc` of Ubuntu 24.04's `musl-tools` for Linux, Xcode's clang on macOS 15,
+MSVC on Windows Server 2025). Another C compiler gives a working binary with another hash.
+The archive itself is not byte-for-byte repeatable (it holds file times); the binary in it
+is.
 
 ## Not yet
 
