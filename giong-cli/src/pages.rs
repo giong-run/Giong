@@ -4543,6 +4543,28 @@ The gateway gives every answer a receipt number in its `giong-receipt` header, a
 
 [All error codes](README.md)
 "#),
+    (4418, r#"# GIONG-E4418: the gateway's process could not be sealed
+
+Raised by giong-gateway, when the gateway is built or starts to serve. In code: `giong_gateway::ErrorKind::SealFailed`.
+
+## What happened
+
+The gateway was configured to seal its process (`Builder::seal(true)`, `"seal": true` in the file) and could not. One of:
+
+- its runtime has no sandbox: sealing applies the sandbox's last layers, so the runtime must be built with `giong::Builder::sandbox`;
+- the kernel refused giong's seccomp filter (a container that forbids installing one, an architecture other than x86-64 and arm64), or giong's self-proof found an operation the seal should refuse and did not;
+- the launch helper, the process that starts the gateway's engines once it is sealed, could not be started (the process may not run `/proc/self/exe`).
+
+The gateway does not serve unsealed when it was told to seal.
+
+## How to fix it
+
+- Build the runtime with a sandbox: `giong::Builder::new().sandbox(Sandbox::best_effort())` (the default `FileAccess::None` and `Network::Connect` are what the gateway needs), or run the `giong-gateway` command, which does.
+- On a kernel or in a container without seccomp filters, leave `seal` off.
+- The detail names the layer and what the kernel said; `giong::sandbox::report()` lists every layer.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.

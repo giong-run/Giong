@@ -251,6 +251,33 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   `serve` runs), and the models and engines in giong-mcp's `sources` tool. When API keys
   are set, `/metrics` needs one like every route but `/health`: give the scraper a key
   (Prometheus' `authorization` with `credentials`).
+- **Engines' keys kept out of memory reads.** `Backend::api_key_file(path)`
+  (`"api_key_file"`) reads an engine's key from a file the gateway keeps open, by each
+  worker into its thread's key vault (giong-tls's: `memfd_secret` pages, out of the
+  kernel's direct map, behind the thread's memory protection key where the CPU has PKU),
+  so the copy the gateway keeps is neither in the configuration nor on the heap. The
+  limits: a request to the engine carries the key in its headers, so a copy is in the
+  request's buffers while it is sent, and stays in that memory until something else is
+  written there (giong-http does not wipe a buffer it frees); and a worker whose vault
+  has no memory keeps the key on the heap. It narrows what a bug that reads the
+  gateway's memory can find; it does not hide the key from code that runs in the
+  gateway.
+- **A sealed process** (off by default). With `Builder::seal(true)` (`"seal": true`), the
+  first `serve` that has bound its address seals the process with
+  `giong::sandbox::seal()`: seccomp on every thread (and Landlock where the kernel has
+  ABI 8), checked by giong's self-proof, so a compromised gateway cannot run a program,
+  read another process, or open a file by its path (`~/.ssh`, a `.env`, a cloud token).
+  It keeps connecting to its engines, reading the key files it has open and writing
+  signed receipts to the files it opened before. Engines it starts
+  are started by a small launch helper, the gateway's own program started again before
+  the seal: it takes orders only on the socket its parent made for it, and starts and
+  stops only the engines of the configuration, with their own command, arguments and
+  environment. Linux only; engine URLs then give their host as an address over `http://`
+  (a sealed process reads no `/etc/hosts` and no root certificates). The limit: a sealed
+  gateway can still open connections, as it must to reach its engines, so the seal does
+  not keep what a compromised gateway already holds from leaving over the network. The `giong-gateway` command builds
+  its runtime with a sandbox when the file says `"seal": true`; serving fails with
+  `GIONG-E4418` when the process cannot be sealed.
 
 ## Metrics
 
@@ -334,6 +361,44 @@ gives 0.64x the requests with receipts on; with small requests, 0.93x. There the
 of a second is some 44,000 leaves, hashed, signed and written to the log on a blocking
 thread that shares the worker's one CPU: p99 goes from 0.8 to 1.0 ms and p99.9 from 1.5
 to 5.0 ms. Beside a model reading a 31 KB prompt, 25 µs does not show.
+
+A seal and a key file cost nothing when they are off, the default. On, a request to the
+engine opens the worker's key vault once, and every system call the gateway makes passes
+the seal's seccomp filter. Same setup, a gateway that sends the engine a key from its
+configuration against one sealed with that key in a file, medians of 5 rounds
+([`2026-12-18-seal`](../bench/results/gateway/2026-12-18-seal/)):
+
+| | key in the configuration | sealed, key in a file |
+|---|---|---|
+| 1,000 req/s, 84-byte request: p50 / p99, CPU each | 127 / 354 µs, 50.7 µs | 119 / 348 µs, 46.8 µs |
+| as fast as it goes, 84-byte request | 46.8k req/s (21.2 µs CPU each) | 45.2k req/s (22.0 µs) |
+| as fast as it goes, 31 KB agent request | 18.8k req/s (53.0 µs CPU each) | 18.9k req/s (52.8 µs) |
+| 100 streams of 50 tokens: CPU per stream | 710 µs | 730 µs |
+
+With the smallest request as fast as it goes, sealed gives 0.97x the requests (lower in
+each of the 5 rounds, by 0.4% to 9%); the other rows are within what a row moves between
+rounds. On that machine (Linux 6.18) the seal is seccomp and the self-proof: Landlock
+covers every thread of a running process only from its ABI 8.
+
+### An hour of work
+
+Does its memory grow with the work it has done? `bench/gateway-endurance.sh` gives one
+gateway worker 400 streamed answers a second from the mock engine for an hour, every
+prompt its own, so the table of prompt prefixes fills and turns over many times. Raw data
+in `bench/results/gateway/2026-12-18-endurance`:
+
+| | |
+|---|---|
+| answers | 1,439,856, none failed or cut short |
+| resident memory after minute 1 | 9.57 MiB |
+| after minute 12 | 10.17 MiB |
+| after minute 60 | 10.21 MiB |
+| first token p99, first and last ten minutes | 0.5 ms, 0.6 ms |
+
+Memory rose in steps and stood still between them, the last one 36 kB at minute 52, over
+the 1.15 million answers after minute 12. That last step was heap (5.5 of the 10.2 MiB;
+the rest is the program's own pages). It is one hour of one run: it shows no growth with
+the number of answers, not that there is none over days.
 
 ### Against other gateways
 

@@ -378,6 +378,7 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4415](E4415.md) | `ErrorKind::StreamBroken` | the engine's streamed answer broke off |
 | [GIONG-E4416](E4416.md) | `ErrorKind::ReceiptsUnavailable` | signed receipts cannot start |
 | [GIONG-E4417](E4417.md) | `ErrorKind::NoReceipt` | the gateway has no such receipt |
+| [GIONG-E4418](E4418.md) | `ErrorKind::SealFailed` | the gateway's process could not be sealed |
 
 ## giong-grpc
 

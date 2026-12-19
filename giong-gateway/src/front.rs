@@ -693,10 +693,11 @@ async fn send(
             }
         }
     }
-    if let Some(key) = &backend.api_key {
-        out = out
-            .header("authorization", format!("Bearer {key}"))
-            .header("x-api-key", key);
+    if let Some(key) = &backend.upstream_key {
+        out = key.with(|key| {
+            out.header("authorization", format!("Bearer {key}"))
+                .header("x-api-key", key)
+        });
     }
     Ok(out
         .body(body)

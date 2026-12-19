@@ -1,0 +1,754 @@
+//! The launch helper of giong-gateway: the small process that starts and
+//! stops the engines of a sealed gateway (its `Builder::seal`), which cannot
+//! run a program itself. It lives here, beside the key process
+//! (`key_process.rs`) it is made like, so that giong-gateway itself has no
+//! unsafe code; giong-gateway reaches it through [`crate::sibling`].
+//!
+//! # How it is made
+//!
+//! As giong-tls's key process is: the running program again
+//! (`/proc/self/exe`), started when the gateway is built (before the seal)
+//! with the environment variable `GIONG_GATEWAY_LAUNCH_HELPER` and one end
+//! of a Unix socket pair as its standard input. A function of this crate in
+//! `.init_array` runs before `main` in every program that links giong-tls;
+//! it sees the variable and the socket, serves as the helper,
+//! and exits without returning to the program's `main`. Without both it
+//! returns at once.
+//!
+//! The gateway first sends the engines of its configuration, each with its
+//! command, arguments and environment, port and model filled in. From then
+//! on the helper takes only "start engine i", "stop engine i" (`SIGTERM`)
+//! and "kill engine i" (`SIGKILL`), and says when one runs (its process id),
+//! could not start, or exited (its wait status). A compromised gateway can
+//! start, stop and kill its own engines, as before the seal, and nothing
+//! else: no other program, no other argument.
+//!
+//! When the gateway's end closes (the gateway dropped, or its process gone
+//! for any reason), the helper stops every engine it runs (`SIGTERM`, then
+//! `SIGKILL` after 10 seconds) and exits.
+//!
+//! Frames on the socket are a 4-byte length (little endian) and the bytes.
+//! The engines' list: their number, then each as its program, its number
+//! of arguments and the arguments, its number of variables and each name
+//! and value, then the address it listens on (a byte: 0 for none, 4 or 6
+//! and that many address bytes, then the port); every number 4 bytes and
+//! every string its length (4 bytes) and its bytes. A command: one byte (`S`, `T` or `K`) and the engine's
+//! index. An answer: `R` index pid, `F` index why (one byte: 0, 1 for a
+//! command not found, 2 for a port in use) message, or `X` index status.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const ENV: &str = "GIONG_GATEWAY_LAUNCH_HELPER";
+
+/// How long the helper waits for its engines to exit after `SIGTERM`, when
+/// the gateway is gone.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// An engine the helper may start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spec {
+    /// Its command.
+    pub program: String,
+    /// The command's arguments.
+    pub args: Vec<String>,
+    /// Variables added to the helper's environment for it.
+    pub env: Vec<(String, String)>,
+    /// The address the engine will listen on. The helper starts the engine
+    /// only while nothing listens there: another program on it would
+    /// answer in the engine's place. (The gateway looks too, but a sandbox
+    /// whose rules name the ports it may bind refuses its look.)
+    pub listens_on: Option<std::net::SocketAddr>,
+}
+
+/// Why an engine could not start, in an `F` answer.
+const FAILED: u8 = 0;
+const NOT_FOUND: u8 = 1;
+const PORT_IN_USE: u8 = 2;
+
+/// The gateway's side of a helper.
+pub struct Helper {
+    out: Mutex<UnixStream>,
+    state: Arc<Mutex<Vec<Engine>>>,
+}
+
+/// What the helper last said about an engine.
+#[derive(Default)]
+struct Engine {
+    /// The answer to the last start: its pid, or why it could not start
+    /// ([`FAILED`], [`NOT_FOUND`] or [`PORT_IN_USE`], and the text).
+    started: Option<Result<u32, (u8, String)>>,
+    /// Its wait status once it exited.
+    exited: Option<i32>,
+}
+
+impl Helper {
+    /// Starts the helper for `engines`, which it starts by their index.
+    pub fn start(engines: &[Spec]) -> io::Result<Arc<Helper>> {
+        // The helper is this program with `HOOK` run before `main`: keep it
+        // linked in wherever the helper can be started.
+        std::hint::black_box(&HOOK);
+        let (ours, theirs) = UnixStream::pair()?;
+        let child = std::process::Command::new("/proc/self/exe")
+            .env(ENV, "1")
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                theirs,
+            )))
+            .spawn()
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "the launch helper could not be started from /proc/self/exe ({e}): the \
+                         process must be allowed to run its own program before the seal"
+                    ),
+                )
+            })?;
+        let mut hello = Vec::new();
+        put_u32(&mut hello, engines.len() as u32);
+        for spec in engines {
+            put_spec(&mut hello, spec);
+        }
+        let mut out = ours.try_clone()?;
+        write_frame(&mut out, &hello)?;
+        let state = Arc::new(Mutex::new(
+            (0..engines.len()).map(|_| Engine::default()).collect(),
+        ));
+        let seen = state.clone();
+        std::thread::Builder::new()
+            .name("giong-gateway-launch".into())
+            .spawn(move || read_answers(ours, child, seen))?;
+        Ok(Arc::new(Helper {
+            out: Mutex::new(out),
+            state,
+        }))
+    }
+
+    fn send(&self, op: u8, index: usize) -> io::Result<()> {
+        let mut frame = vec![op];
+        put_u32(&mut frame, index as u32);
+        write_frame(&mut lock(&self.out), &frame)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        // The helper sees the end, stops the engines and exits; the
+        // reading thread then reaps it.
+        let _ = lock(&self.out).shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// The gateway's thread that reads the helper's answers, until it exits.
+fn read_answers(
+    mut from: UnixStream,
+    mut child: std::process::Child,
+    state: Arc<Mutex<Vec<Engine>>>,
+) {
+    while let Ok(frame) = read_frame(&mut from) {
+        let mut r = Reader(&frame);
+        let (Some(op), Some(i)) = (r.u8(), r.u32()) else {
+            break;
+        };
+        let mut st = lock(&state);
+        let Some(e) = st.get_mut(i as usize) else {
+            break;
+        };
+        match op {
+            b'R' => {
+                // An exit read before this answer was the engine's last
+                // run (the helper says an exit before it starts again).
+                e.exited = None;
+                e.started = r.u32().map(Ok);
+            }
+            b'F' => {
+                let why = r.u8().unwrap_or(FAILED);
+                e.started = Some(Err((why, r.str().unwrap_or_default())));
+            }
+            b'X' => e.exited = r.u32().map(|s| s as i32),
+            _ => break,
+        }
+    }
+    let _ = child.wait();
+    // Gone: every engine counts as exited, so nothing waits for it.
+    for e in lock(&state).iter_mut() {
+        if e.started.is_none() {
+            e.started = Some(Err((FAILED, "the launch helper exited".into())));
+        }
+        e.exited.get_or_insert(libc::SIGKILL);
+    }
+}
+
+/// An engine started by the helper.
+pub struct RemoteChild {
+    helper: Arc<Helper>,
+    index: usize,
+    exited: bool,
+}
+
+impl RemoteChild {
+    /// Asks the helper to start engine `index`, and waits for its answer.
+    ///
+    /// Not cancel safe: dropped once the order is sent, the engine may
+    /// still start, and nothing holds it then; only the helper's own end
+    /// stops it. Call it from a task that runs to its end, as the
+    /// gateway's task for an engine does.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when the engine's command is not on the helper's `PATH`,
+    /// `AddrInUse` when another program listens on the engine's address
+    /// ([`Spec::listens_on`]), the start's own error otherwise.
+    pub async fn spawn(helper: Arc<Helper>, index: usize) -> io::Result<RemoteChild> {
+        *lock(&helper.state)
+            .get_mut(index)
+            .ok_or_else(|| io::Error::other("no such engine"))? = Engine::default();
+        helper.send(b'S', index)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(answer) = lock(&helper.state)[index].started.take() {
+                return match answer {
+                    Ok(_pid) => Ok(RemoteChild {
+                        helper: helper.clone(),
+                        index,
+                        exited: false,
+                    }),
+                    Err((NOT_FOUND, why)) => Err(io::Error::new(io::ErrorKind::NotFound, why)),
+                    Err((PORT_IN_USE, why)) => Err(io::Error::new(io::ErrorKind::AddrInUse, why)),
+                    Err((_, why)) => Err(io::Error::other(why)),
+                };
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the launch helper did not answer within 30 seconds",
+                ));
+            }
+            giong::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Its wait status, once it has exited.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = lock(&self.helper.state)[self.index].exited;
+        if status.is_some() {
+            self.exited = true;
+        }
+        Ok(status.map(ExitStatus::from_raw))
+    }
+
+    /// Cancel safe: it only looks.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            giong::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `SIGTERM`, then `SIGKILL` if it has not exited within `grace`.
+    ///
+    /// Cancel safe: dropped, the engine has been told to end, and one
+    /// that has not is killed when this value is dropped.
+    pub async fn stop(&mut self, grace: Duration) {
+        if self.exited {
+            return;
+        }
+        let _ = self.helper.send(b'T', self.index);
+        if giong::time::timeout(grace, self.wait()).await.is_err() {
+            let _ = self.helper.send(b'K', self.index);
+            let _ = giong::time::timeout(grace, self.wait()).await;
+        }
+    }
+}
+
+impl Drop for RemoteChild {
+    fn drop(&mut self) {
+        if !self.exited && lock(&self.helper.state)[self.index].exited.is_none() {
+            let _ = self.helper.send(b'K', self.index);
+        }
+    }
+}
+
+// The helper itself, before `main`.
+
+#[used]
+#[link_section = ".init_array"]
+static HOOK: extern "C" fn() = hook;
+
+extern "C" fn hook() {
+    if std::env::var_os(ENV).is_none() || !is_parents_socket(0) {
+        return;
+    }
+    // Before `main`, std has not ignored SIGPIPE: a write to a gateway that
+    // is gone must fail, not kill the helper before it stops the engines.
+    // SAFETY: setting a signal's disposition to "ignore".
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    close_inherited();
+    // SAFETY: descriptor 0 is the socket the gateway gave; owned from now.
+    let socket = unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(0) };
+    serve(socket);
+    // SAFETY: ends the process without running the program's `main` or
+    // its exit handlers.
+    unsafe { libc::_exit(0) };
+}
+
+/// `true` if `fd` is a Unix stream socket whose other end was made by this
+/// process's parent, as the same user: the pair the gateway made for its
+/// helper. A socket from anywhere else (a network connection handed over as
+/// standard input, say) never makes a program a helper, whatever its
+/// environment says.
+fn is_parents_socket(fd: libc::c_int) -> bool {
+    let int_option = |name: libc::c_int| {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: getsockopt into an int of the length given.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                name,
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut len,
+            )
+        };
+        (r == 0).then_some(value)
+    };
+    if int_option(libc::SO_DOMAIN) != Some(libc::AF_UNIX)
+        || int_option(libc::SO_TYPE) != Some(libc::SOCK_STREAM)
+    {
+        return false;
+    }
+    // SAFETY: getsockopt into a zeroed ucred of the length given; getppid
+    // and geteuid only read this process's identity.
+    unsafe {
+        let mut peer: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(peer).cast(),
+            &mut len,
+        ) == 0
+            && peer.pid == libc::getppid()
+            && peer.uid == libc::geteuid()
+    }
+}
+
+/// Closes every descriptor but standard input, output and error: the
+/// engines inherit nothing the gateway had open without close-on-exec (a
+/// listening socket from systemd, say).
+fn close_inherited() {
+    // SAFETY: closes descriptors this process does not use; the helper has
+    // not opened any, and the program's `main`, whose descriptors these
+    // might have been, never runs.
+    unsafe {
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+            // Before Linux 5.9.
+            for fd in 3..libc::sysconf(libc::_SC_OPEN_MAX).clamp(3, 65_536) as libc::c_int {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// The helper's engines: the pid of each one running.
+type Running = Arc<Mutex<Vec<Option<u32>>>>;
+
+fn serve(mut socket: UnixStream) {
+    let Ok(hello) = read_frame(&mut socket) else {
+        return;
+    };
+    let Some(specs) = parse_specs(&hello) else {
+        return;
+    };
+    let running: Running = Arc::new(Mutex::new(vec![None; specs.len()]));
+    let Ok(out) = socket.try_clone() else {
+        return;
+    };
+    let out = Arc::new(Mutex::new(out));
+    while let Ok(frame) = read_frame(&mut socket) {
+        let mut r = Reader(&frame);
+        let (Some(op), Some(i)) = (r.u8(), r.u32()) else {
+            break;
+        };
+        let i = i as usize;
+        let Some(spec) = specs.get(i) else {
+            break;
+        };
+        match op {
+            b'S' => {
+                if lock(&running)[i].is_some() {
+                    answer_failed(&out, i, FAILED, "it is already running");
+                    continue;
+                }
+                if let Some(at) = spec.listens_on.filter(|at| in_use(*at)) {
+                    let why = format!("another program listens on its port {}", at.port());
+                    answer_failed(&out, i, PORT_IN_USE, &why);
+                    continue;
+                }
+                let spawned = std::process::Command::new(&spec.program)
+                    .args(&spec.args)
+                    .envs(spec.env.iter().map(|(k, v)| (k, v)))
+                    .env_remove(ENV)
+                    .stdin(std::process::Stdio::null())
+                    .spawn();
+                match spawned {
+                    Ok(child) => {
+                        let pid = child.id();
+                        lock(&running)[i] = Some(pid);
+                        let mut frame = vec![b'R'];
+                        put_u32(&mut frame, i as u32);
+                        put_u32(&mut frame, pid);
+                        let _ = write_frame(&mut lock(&out), &frame);
+                        let (running, out) = (running.clone(), out.clone());
+                        let _ = std::thread::Builder::new()
+                            .name("giong-gateway-engine".into())
+                            .spawn(move || watch(child, i, running, out));
+                    }
+                    Err(e) => {
+                        let why = if e.kind() == io::ErrorKind::NotFound {
+                            NOT_FOUND
+                        } else {
+                            FAILED
+                        };
+                        answer_failed(&out, i, why, &e.to_string());
+                    }
+                }
+            }
+            b'T' | b'K' => {
+                let sig = if op == b'T' {
+                    libc::SIGTERM
+                } else {
+                    libc::SIGKILL
+                };
+                if let Some(pid) = lock(&running)[i] {
+                    // SAFETY: a signal to a child of this process that has
+                    // not been reaped (see `watch`), so the pid is still its.
+                    unsafe { libc::kill(pid as libc::pid_t, sig) };
+                }
+            }
+            _ => break,
+        }
+    }
+    // The gateway is gone: stop every engine, then kill what is left.
+    let signal_all = |sig| {
+        for pid in lock(&running).iter().flatten() {
+            // SAFETY: as above.
+            unsafe { libc::kill(*pid as libc::pid_t, sig) };
+        }
+    };
+    signal_all(libc::SIGTERM);
+    let deadline = Instant::now() + GRACE;
+    while lock(&running).iter().any(Option::is_some) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    signal_all(libc::SIGKILL);
+    while lock(&running).iter().any(Option::is_some) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits for engine `i` to exit, then says so. It waits without reaping
+/// first (`WNOWAIT`), takes the engine off the list, and only then reaps:
+/// a signal sent meanwhile can never reach another process that took the
+/// pid.
+fn watch(mut child: std::process::Child, i: usize, running: Running, out: Arc<Mutex<UnixStream>>) {
+    loop {
+        // SAFETY: waitid into a zeroed siginfo_t, for our own child.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+    // The list stays locked until the exit is said: a start of the same
+    // engine waits for it, so the gateway never reads this exit after the
+    // next start's answer.
+    let mut list = lock(&running);
+    list[i] = None;
+    let status = child.wait().map_or(libc::SIGKILL, |s| s.into_raw());
+    let mut frame = vec![b'X'];
+    put_u32(&mut frame, i as u32);
+    put_u32(&mut frame, status as u32);
+    let _ = write_frame(&mut lock(&out), &frame);
+    drop(list);
+}
+
+fn answer_failed(out: &Mutex<UnixStream>, i: usize, why: u8, text: &str) {
+    let mut frame = vec![b'F'];
+    put_u32(&mut frame, i as u32);
+    frame.push(why);
+    put_str(&mut frame, text);
+    let _ = write_frame(&mut lock(out), &frame);
+}
+
+/// Whether something listens on `at` already: listens there and lets it
+/// go. Linux 6.0.16 to 6.0.19 answer `bind` on a busy TCP address with
+/// success and leave the socket unbound, and `listen` then picks another
+/// port; so the port listened on is compared with the one asked for.
+fn in_use(at: std::net::SocketAddr) -> bool {
+    match std::net::TcpListener::bind(at) {
+        Ok(l) => l.local_addr().map_or(true, |got| got.port() != at.port()),
+        Err(e) => e.kind() == io::ErrorKind::AddrInUse,
+    }
+}
+
+fn put_spec(to: &mut Vec<u8>, spec: &Spec) {
+    put_str(to, &spec.program);
+    put_u32(to, spec.args.len() as u32);
+    for a in &spec.args {
+        put_str(to, a);
+    }
+    put_u32(to, spec.env.len() as u32);
+    for (k, v) in &spec.env {
+        put_str(to, k);
+        put_str(to, v);
+    }
+    match spec.listens_on {
+        None => to.push(0),
+        Some(at) => {
+            match at.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    to.push(4);
+                    to.extend_from_slice(&ip.octets());
+                }
+                std::net::IpAddr::V6(ip) => {
+                    to.push(6);
+                    to.extend_from_slice(&ip.octets());
+                }
+            }
+            put_u32(to, u32::from(at.port()));
+        }
+    }
+}
+
+fn parse_specs(bytes: &[u8]) -> Option<Vec<Spec>> {
+    let mut r = Reader(bytes);
+    let n = r.u32()?;
+    let mut specs = Vec::new();
+    for _ in 0..n {
+        let program = r.str()?;
+        let args = (0..r.u32()?).map(|_| r.str()).collect::<Option<Vec<_>>>()?;
+        let env = (0..r.u32()?)
+            .map(|_| Some((r.str()?, r.str()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let ip: Option<std::net::IpAddr> = match r.u8()? {
+            0 => None,
+            4 => Some(std::net::Ipv4Addr::from(r.u32()?.to_le_bytes()).into()),
+            6 => {
+                let mut octets = [0; 16];
+                for four in octets.chunks_exact_mut(4) {
+                    four.copy_from_slice(&r.u32()?.to_le_bytes());
+                }
+                Some(std::net::Ipv6Addr::from(octets).into())
+            }
+            _ => return None,
+        };
+        let listens_on = match ip {
+            Some(ip) => Some((ip, u16::try_from(r.u32()?).ok()?).into()),
+            None => None,
+        };
+        specs.push(Spec {
+            program,
+            args,
+            env,
+            listens_on,
+        });
+    }
+    r.0.is_empty().then_some(specs)
+}
+
+/// The largest frame either side accepts.
+const MAX_FRAME: usize = 1 << 20;
+
+fn write_frame(to: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(bytes);
+    to.write_all(&frame)
+}
+
+fn read_frame(from: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    from.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too long"));
+    }
+    let mut bytes = vec![0; len];
+    from.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn put_u32(to: &mut Vec<u8>, n: u32) {
+    to.extend_from_slice(&n.to_le_bytes());
+}
+
+fn put_str(to: &mut Vec<u8>, s: &str) {
+    put_u32(to, s.len() as u32);
+    to.extend_from_slice(s.as_bytes());
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn u8(&mut self) -> Option<u8> {
+        let (&b, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(b)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let (n, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(*n))
+    }
+
+    fn str(&mut self) -> Option<String> {
+        let n = self.u32()? as usize;
+        if n > self.0.len() {
+            return None;
+        }
+        let (s, rest) = self.0.split_at(n);
+        self.0 = rest;
+        String::from_utf8(s.to_vec()).ok()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_engines_list_reads_back() {
+        let specs = vec![
+            Spec {
+                program: "llama-server".into(),
+                args: vec!["-m".into(), "/m/q.gguf".into()],
+                env: vec![("LLAMA_ARG_CTX_SIZE".into(), "8192".into())],
+                listens_on: Some("127.0.0.1:20001".parse().unwrap()),
+            },
+            Spec {
+                program: "ollama".into(),
+                args: vec![],
+                env: vec![],
+                listens_on: Some("[::1]:11434".parse().unwrap()),
+            },
+            Spec {
+                program: "mlx_lm.server".into(),
+                args: vec![],
+                env: vec![],
+                listens_on: None,
+            },
+        ];
+        let mut hello = Vec::new();
+        put_u32(&mut hello, specs.len() as u32);
+        specs.iter().for_each(|s| put_spec(&mut hello, s));
+        assert_eq!(parse_specs(&hello).unwrap(), specs);
+        // Cut anywhere, or with more after it: refused, never a panic.
+        for n in 0..hello.len() {
+            assert!(parse_specs(&hello[..n]).is_none(), "{n}");
+        }
+        hello.push(0);
+        assert!(parse_specs(&hello).is_none());
+    }
+
+    #[test]
+    fn a_port_something_listens_on_is_in_use() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = taken.local_addr().unwrap();
+        assert!(in_use(at));
+        drop(taken);
+        assert!(!in_use(at));
+    }
+
+    #[test]
+    fn only_the_parent_s_unix_socket_makes_a_helper() {
+        use std::os::fd::AsRawFd;
+        // A pair this process made: its maker is not this process's parent.
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(!is_parents_socket(a.as_raw_fd()));
+        // A network socket, a file, a closed descriptor.
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!is_parents_socket(tcp.as_raw_fd()));
+        let file = std::fs::File::open("/proc/self/exe").unwrap();
+        assert!(!is_parents_socket(file.as_raw_fd()));
+        assert!(!is_parents_socket(-1));
+    }
+
+    const ENGINE: &str = "GIONG_TLS_TEST_ENGINE";
+
+    /// Not a test of its own: the engine of the test below, which waits to
+    /// be stopped (no program of the system is needed).
+    #[test]
+    fn engine_process() {
+        if std::env::var_os(ENGINE).is_some() {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// The helper is this test binary again, as it is the gateway's
+    /// program in a gateway; so are its engines.
+    #[test]
+    fn the_helper_starts_and_stops_its_engines_and_no_other() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let this = std::env::current_exe().unwrap();
+        let engine = |program: &str, listens_on| Spec {
+            program: program.into(),
+            args: ["--exact", "launch_helper::tests::engine_process"]
+                .map(String::from)
+                .to_vec(),
+            env: vec![(ENGINE.into(), "1".into())],
+            listens_on,
+        };
+        let this = this.to_str().unwrap();
+        let helper = Helper::start(&[
+            engine(this, None),
+            engine(this, Some(taken.local_addr().unwrap())),
+            engine("/nonexistent/giong-engine", None),
+        ])
+        .unwrap();
+        giong::block_on(async {
+            let grace = Duration::from_secs(5);
+            // Twice: an engine that exited starts again.
+            for _ in 0..2 {
+                let mut child = RemoteChild::spawn(helper.clone(), 0).await.unwrap();
+                assert!(child.try_wait().unwrap().is_none());
+                let again = RemoteChild::spawn(helper.clone(), 0).await;
+                // The second start is refused, and its answer is not the
+                // running engine's.
+                let again = again.err().unwrap().to_string();
+                assert!(again.contains("already running"), "{again}");
+                child.stop(grace).await;
+                let status = child.try_wait().unwrap().unwrap();
+                assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+            }
+            let e = RemoteChild::spawn(helper.clone(), 1).await.err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+            let port = taken.local_addr().unwrap().port();
+            assert!(e.to_string().contains(&port.to_string()), "{e}");
+            let e = RemoteChild::spawn(helper.clone(), 2).await.err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+            let e = RemoteChild::spawn(helper.clone(), 3).await.err().unwrap();
+            assert!(e.to_string().contains("no such engine"), "{e}");
+        });
+    }
+}

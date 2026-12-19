@@ -21,8 +21,12 @@
 #     gateway on the same CPU with Policy::LeastLoaded, which does not, shows
 #     what that hashing costs; `receipts`, a fourth with signed receipts on
 #     (Builder::receipts, giong-tls's test ML-DSA-65 key, a log folder in a
-#     temporary directory), what they cost. Only one target has load at a
-#     time. ONLY (a regular expression) runs only the scenarios it matches.
+#     temporary directory), what they cost; `keyed`, a fifth that sends the
+#     engine a key from its configuration (Backend::api_key), and `sealed`, a
+#     sixth with that key in a file (Backend::api_key_file, read into the
+#     worker's key vault) and its process sealed (Builder::seal), so that
+#     sealed against keyed is what the seal and the vault cost. Only one
+#     target has load at a time. ONLY (a regular expression) runs only the scenarios it matches.
 #   * Every scenario runs against its targets in an order that rotates each
 #     round, for ROUNDS rounds (default 5). Mock and gateways are started
 #     fresh each round.
@@ -64,6 +68,8 @@ GW_PORT=${GW_PORT:-18102}
 TR_PORT=${TR_PORT:-18103}
 LL_PORT=${LL_PORT:-18104}
 RC_PORT=${RC_PORT:-18105}
+KY_PORT=${KY_PORT:-18106}
+SL_PORT=${SL_PORT:-18107}
 ONLY=${ONLY:-.}
 mkdir -p "$OUT"
 RAW="$OUT/raw.txt"
@@ -133,13 +139,28 @@ start_servers() {
   GW_RECEIPTS="$PWD/../giong-tls/tests/data/mldsa/client.key,$WORK/receipts" taskset -c "$GW_CPU" \
     "$BIN/gw" "$RC_PORT" 1 "http://127.0.0.1:$MOCK_PORT" 4096 >/dev/null 2>&1 &
   RC_PID=$!
+  GW_API_KEY=sk-bench-engine-key-0123456789abcdef taskset -c "$GW_CPU" \
+    "$BIN/gw" "$KY_PORT" 1 "http://127.0.0.1:$MOCK_PORT" 4096 >/dev/null 2>&1 &
+  KY_PID=$!
+  echo sk-bench-engine-key-0123456789abcdef >"$WORK/engine-key"
+  GW_SEAL="$WORK/engine-key" taskset -c "$GW_CPU" \
+    "$BIN/gw" "$SL_PORT" 1 "http://127.0.0.1:$MOCK_PORT" 4096 >/dev/null 2>"$WORK/sealed.err" &
+  SL_PID=$!
   sleep 1
+  # A gateway that cannot seal does not serve: say why instead of measuring
+  # refused connections. What the sandbox said is kept with the results.
+  if ! kill -0 "$SL_PID" 2>/dev/null; then
+    echo "the sealed gateway did not start:" >&2
+    cat "$WORK/sealed.err" >&2
+    exit 1
+  fi
+  cp "$WORK/sealed.err" "$OUT/sealed-stderr.txt"
   GW_IDLE=$(status_kb "$GW_PID" VmRSS)
 }
 
 stop_servers() {
-  kill "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" "$RC_PID" 2>/dev/null || true
-  wait "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" "$RC_PID" 2>/dev/null || true
+  kill "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" "$RC_PID" "$KY_PID" "$SL_PID" 2>/dev/null || true
+  wait "$MOCK_PID" "$GW_PID" "$TR_PID" "$LL_PID" "$RC_PID" "$KY_PID" "$SL_PID" 2>/dev/null || true
 }
 
 # run ROUND SCENARIO TARGET PATH BODY RATE CONNS
@@ -150,6 +171,8 @@ run() {
     translated) port=$TR_PORT pid=$TR_PID ;;
     least_loaded) port=$LL_PORT pid=$LL_PID ;;
     receipts) port=$RC_PORT pid=$RC_PID ;;
+    keyed) port=$KY_PORT pid=$KY_PID ;;
+    sealed) port=$SL_PORT pid=$SL_PID ;;
     *) port=$MOCK_PORT pid=$GW_PID ;;
   esac
   local log="$WORK/load.out"
@@ -178,11 +201,11 @@ run() {
 }
 
 SCENARIOS=(
-  "small_fixed /v1/chat/completions small 1000 50 direct,gateway,receipts"
+  "small_fixed /v1/chat/completions small 1000 50 direct,gateway,receipts,keyed,sealed"
   "agent_fixed /v1/chat/completions agent 1000 50 direct,gateway,receipts"
-  "small_max /v1/chat/completions small 0 32 direct,gateway,least_loaded,receipts"
-  "agent_max /v1/chat/completions agent 0 32 direct,gateway,least_loaded,receipts"
-  "openai_stream /v1/chat/completions small_stream 0 100 direct,gateway,receipts"
+  "small_max /v1/chat/completions small 0 32 direct,gateway,least_loaded,receipts,keyed,sealed"
+  "agent_max /v1/chat/completions agent 0 32 direct,gateway,least_loaded,receipts,keyed,sealed"
+  "openai_stream /v1/chat/completions small_stream 0 100 direct,gateway,receipts,keyed,sealed"
   "anthropic_stream /v1/messages anthropic_stream 0 100 direct,gateway,translated"
   "streams_1000 /v1/chat/completions small_stream 0 1000 direct,gateway"
   "msg_fixed /v1/messages msg_small 1000 50 direct,gateway,translated"
@@ -231,7 +254,7 @@ for r in rows:
     if r["scenario"] != "memory" and r["scenario"] not in scenarios:
         scenarios.append(r["scenario"])
 for s in scenarios:
-    for t in ("direct", "gateway", "translated", "least_loaded", "receipts"):
+    for t in ("direct", "gateway", "translated", "least_loaded", "receipts", "keyed", "sealed"):
         if not any(r["scenario"] == s and r["target"] == t for r in rows):
             continue
         cells = []
@@ -240,7 +263,7 @@ for s in scenarios:
             cells.append("" if v != v or (key == "gw_cpu_us" and t == "direct") else f"{v:.0f}" if key != "gw_cpu_us" else f"{v:.1f}")
         print(f"| {s} | {t} | " + " | ".join(cells) + " |")
 print()
-print("Added by the gateway (median of gateway minus median of direct), by translation (translated minus gateway), and by prefix routing (gateway minus least_loaded):")
+print("Added by the gateway (median of gateway minus median of direct), by translation (translated minus gateway), by prefix routing (gateway minus least_loaded), by signed receipts (receipts minus gateway), and by the seal and the key vault (sealed minus keyed):")
 print()
 for s in scenarios:
     d = lambda k: get(s, "gateway", k) - get(s, "direct", k)
@@ -273,6 +296,15 @@ for s in scenarios:
         if s.endswith("_max"):
             parts.append(f"throughput {get(s, 'receipts', 'rate') / get(s, 'gateway', 'rate'):.2f}x of no receipts")
         print(f"- {s}, with signed receipts: " + ", ".join(parts))
+    if any(r["scenario"] == s and r["target"] == "sealed" for r in rows):
+        t = lambda k: get(s, "sealed", k) - get(s, "keyed", k)
+        parts = [f"p50 {t('svc_p50'):+.0f} µs", f"p99 {t('svc_p99'):+.0f} µs",
+                 f"CPU {t('gw_cpu_us'):+.1f} µs/request"]
+        if get(s, "keyed", "ttfb_p50") == get(s, "keyed", "ttfb_p50"):
+            parts += [f"first piece p50 {t('ttfb_p50'):+.0f} µs", f"gap p99 {t('gap_p99'):+.0f} µs"]
+        if s.endswith("_max"):
+            parts.append(f"throughput {get(s, 'sealed', 'rate') / get(s, 'keyed', 'rate'):.2f}x of unsealed")
+        print(f"- {s}, sealed with the engine's key in the vault rather than unsealed with it in the configuration: " + ", ".join(parts))
 print()
 idle = med([float(r["gw_rss_idle_kb"]) for r in rows if r["scenario"] == "memory"])
 hwm = med([float(r["gw_hwm_kb"]) for r in rows if r["scenario"] == "memory"])

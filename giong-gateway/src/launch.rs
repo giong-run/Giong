@@ -8,10 +8,15 @@
 //!
 //! The process is a child of the worker that started it, which watches it;
 //! the state the other workers read is behind a mutex, and a
-//! `giong::sync::watch` channel tells requests when a start ends.
+//! `giong::sync::watch` channel tells requests when a start ends. In a
+//! sealed gateway ([`Builder::seal`](crate::Builder::seal)) the process is
+//! a child of the launch helper instead (giong-tls's `launch_helper.rs`), which the worker
+//! asks to start and stop it.
 
 use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -200,6 +205,16 @@ fn ephemeral_start() -> u16 {
 /// launched engine's URL, before the engine is started: then the health
 /// URL would be answered, and prompts read, by that program.
 fn port_taken(url: &str) -> Option<u16> {
+    let (host, port) = loopback_of(url)?;
+    match bind_exactly(host, port) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some(port),
+        _ => None,
+    }
+}
+
+/// The loopback host and port of a launched engine's URL, if it is on
+/// this machine.
+fn loopback_of(url: &str) -> Option<(&'static str, u16)> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split('/').next()?;
     let (host, port) = authority.rsplit_once(':')?;
@@ -209,10 +224,7 @@ fn port_taken(url: &str) -> Option<u16> {
         "[::1]" => "::1",
         _ => return None,
     };
-    match bind_exactly(host, port) {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some(port),
-        _ => None,
-    }
+    Some((host, port))
 }
 
 /// Listens on `host:port` and lets it go, to learn whether the port is
@@ -265,6 +277,10 @@ pub(crate) struct Launcher {
     /// The other members of its exclusive group, and the group's turn:
     /// one member at a time stops the others and starts.
     group: Mutex<(Vec<Arc<Launcher>>, Option<Turn>)>,
+    /// In a sealed gateway: the launch helper that starts it, and its
+    /// index there.
+    #[cfg(target_os = "linux")]
+    helper: OnceLock<(Arc<giong_tls::sibling::LaunchHelper>, usize)>,
 }
 
 /// The turn of an exclusive group.
@@ -312,7 +328,31 @@ impl Launcher {
             last_used: AtomicU64::new(0),
             born: Instant::now(),
             group: Mutex::new((Vec::new(), None)),
+            #[cfg(target_os = "linux")]
+            helper: OnceLock::new(),
         }
+    }
+
+    /// What the launch helper needs to start it: its command, arguments
+    /// and environment, filled in, and the loopback address it will listen
+    /// on (the helper looks whether another program has it, as `port_taken`
+    /// does here, which a sandbox's port rules can refuse).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spec(&self) -> giong_tls::sibling::LaunchSpec {
+        giong_tls::sibling::LaunchSpec {
+            program: self.launch.program.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+            listens_on: loopback_of(&self.url)
+                .and_then(|(host, port)| Some((host.parse::<std::net::IpAddr>().ok()?, port)))
+                .map(Into::into),
+        }
+    }
+
+    /// Has `helper` start it, as its engine `index`, from now on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_helper(&self, helper: Arc<giong_tls::sibling::LaunchHelper>, index: usize) {
+        let _ = self.helper.set((helper, index));
     }
 
     pub(crate) fn group_name(&self) -> Option<&str> {
@@ -462,8 +502,25 @@ impl Launcher {
                 ),
             ));
         }
-        let mut child = match EngineChild::spawn(&self.launch.program, &self.args, &self.env) {
+        #[cfg(target_os = "linux")]
+        let spawned = match self.helper.get() {
+            Some((helper, i)) => giong_tls::sibling::LaunchedChild::spawn(helper.clone(), *i)
+                .await
+                .map(Proc::Remote),
+            None => EngineChild::spawn(&self.launch.program, &self.args, &self.env).map(Proc::Own),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let spawned =
+            EngineChild::spawn(&self.launch.program, &self.args, &self.env).map(Proc::Own);
+        let mut child = match spawned {
             Ok(c) => c,
+            // The launch helper's look at the port, as `port_taken` above.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                return self.failed(self.error(
+                    ErrorKind::EngineLaunchFailed,
+                    format!("could not be started: {e}, and would answer in its place"),
+                ));
+            }
             Err(e) => {
                 let kind = if e.kind() == std::io::ErrorKind::NotFound {
                     ErrorKind::EngineNotFound
@@ -587,6 +644,39 @@ impl Launcher {
             retry_at: None,
             error,
         });
+    }
+}
+
+/// The engine's process: the gateway's own child, or the launch helper's.
+enum Proc {
+    Own(EngineChild),
+    #[cfg(target_os = "linux")]
+    Remote(giong_tls::sibling::LaunchedChild),
+}
+
+impl Proc {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Proc::Own(c) => c.try_wait(),
+            #[cfg(target_os = "linux")]
+            Proc::Remote(c) => c.try_wait(),
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Proc::Own(c) => c.wait().await,
+            #[cfg(target_os = "linux")]
+            Proc::Remote(c) => c.wait().await,
+        }
+    }
+
+    async fn stop(&mut self) {
+        match self {
+            Proc::Own(c) => c.stop().await,
+            #[cfg(target_os = "linux")]
+            Proc::Remote(c) => c.stop(STOP_GRACE).await,
+        }
     }
 }
 

@@ -88,6 +88,9 @@ pub struct Backend {
     pub(crate) engine_model: Option<String>,
     pub(crate) slots: u32,
     pub(crate) api_key: Option<String>,
+    pub(crate) api_key_file: Option<std::path::PathBuf>,
+    /// `api_key` or `api_key_file`'s key, set when the gateway is built.
+    pub(crate) upstream_key: Option<crate::secret::UpstreamKey>,
     pub(crate) launch: Option<Launch>,
 }
 
@@ -102,6 +105,8 @@ impl Backend {
             engine_model: None,
             slots: 1,
             api_key: None,
+            api_key_file: None,
+            upstream_key: None,
             launch: None,
         }
     }
@@ -133,6 +138,28 @@ impl Backend {
     /// `x-api-key`. The client's own `Authorization` is never passed on.
     pub fn api_key(mut self, key: &str) -> Backend {
         self.api_key = Some(key.to_owned());
+        self
+    }
+
+    /// The key the engine asks for, read from `path` (white space around
+    /// it left out), sent as [`api_key`](Self::api_key) is. The
+    /// configuration then holds no key, and neither does the gateway's
+    /// heap: [`Builder::build`] opens the file and keeps it open, and each
+    /// worker reads the key from it once, by position, into its thread's
+    /// key vault (giong-tls's: pages out of the kernel's direct map where
+    /// `memfd_secret` is allowed, behind a memory protection key where the
+    /// CPU has PKU), so the copy the gateway keeps is not on its heap. A
+    /// sealed gateway ([`Builder::seal`]) can still read it, from the file
+    /// it has open.
+    ///
+    /// The limits: each request to the engine carries the key in its
+    /// headers, so a copy is in the request's buffers while it is sent,
+    /// and stays in that memory until something else is written there (a
+    /// freed buffer is not wiped). On a worker whose vault has no memory
+    /// the key is kept on the heap. Code that runs in the gateway can read
+    /// the key as the gateway does.
+    pub fn api_key_file(mut self, path: impl AsRef<std::path::Path>) -> Backend {
+        self.api_key_file = Some(path.as_ref().to_owned());
         self
     }
 
@@ -369,6 +396,7 @@ pub struct Builder {
     pub(crate) max_body: usize,
     pub(crate) api_keys: Vec<String>,
     pub(crate) receipts: Option<crate::Receipts>,
+    pub(crate) seal: bool,
 }
 
 impl Default for Builder {
@@ -377,6 +405,7 @@ impl Default for Builder {
             models: Vec::new(),
             api_keys: Vec::new(),
             receipts: None,
+            seal: false,
             max_waiting: DEFAULT_MAX_WAITING,
             max_wait: DEFAULT_MAX_WAIT,
             max_body: DEFAULT_MAX_BODY,
@@ -462,6 +491,36 @@ impl Builder {
         self
     }
 
+    /// Seals the gateway's process once it serves (off by default): the
+    /// first [`Gateway::serve`](crate::Gateway::serve) to have bound its
+    /// address calls `giong::sandbox::seal()`, and from then on the process
+    /// cannot run a program, read another process, or open a file by its
+    /// path (`~/.ssh`, a `.env`, a cloud token): Landlock and seccomp on
+    /// every thread, checked by giong's self-proof. It keeps connecting to
+    /// its engines, writing to the files it has open (signed receipts) and
+    /// reading the key files it has open ([`Backend::api_key_file`]). It
+    /// can also still open connections, as it must to reach its engines:
+    /// the seal does not keep what the process holds from leaving over the
+    /// network.
+    ///
+    /// The runtime must have a sandbox (`giong::Builder::sandbox`, with
+    /// `FileAccess::None` and `Network::Connect`); the `giong-gateway`
+    /// command sets one up when the configuration says `"seal": true`.
+    /// Engines the gateway starts ([`Backend::launch`]) are started by a
+    /// small process of its own, made when the gateway is built, before the
+    /// seal: it starts and stops only the engines of the configuration,
+    /// with their own command, arguments and environment, and nothing else
+    /// the gateway asks.
+    ///
+    /// Linux only. Engine URLs must name their host by address
+    /// (`127.0.0.1`, not `localhost`: a sealed process reads no
+    /// `/etc/hosts`) and use `http://`. Serving fails with `GIONG-E4418`
+    /// when the process cannot be sealed.
+    pub fn seal(mut self, on: bool) -> Builder {
+        self.seal = on;
+        self
+    }
+
     /// Checks the configuration and builds the gateway.
     ///
     /// # Errors
@@ -470,8 +529,12 @@ impl Builder {
     /// backend, a name or alias used twice, an empty name, a URL that is
     /// not `http://` or `https://` with a host, a backend with 0 slots, an
     /// API key digest that is not 64 hex digits, [`QueueOrder::FairByKey`]
-    /// without API keys. `GIONG-E4416` when
-    /// [`receipts`](Builder::receipts) cannot start.
+    /// without API keys, a backend with both an
+    /// [`api_key`](Backend::api_key) and an
+    /// [`api_key_file`](Backend::api_key_file), a key file that cannot be
+    /// read or holds no key, a [`seal`](Self::seal) off Linux or with an
+    /// engine URL that names its host or uses `https://`. `GIONG-E4416`
+    /// when [`receipts`](Builder::receipts) cannot start.
     pub fn build(self) -> Result<crate::Gateway, Error> {
         self.check()?;
         crate::Gateway::from_builder(self)
@@ -481,6 +544,11 @@ impl Builder {
         let bad = |detail: String| Err(Error::new(ErrorKind::Config, detail));
         if self.models.is_empty() {
             return bad("the gateway has no model".into());
+        }
+        if self.seal && !cfg!(target_os = "linux") {
+            return bad(
+                "seal needs Linux (Landlock and seccomp): leave it off on this system".into(),
+            );
         }
         for (i, hex) in self.api_keys.iter().enumerate() {
             if crate::auth::digest_from_hex(hex).is_none() {
@@ -512,6 +580,20 @@ impl Builder {
                 ));
             }
             for b in &m.backends {
+                if b.api_key.is_some() && b.api_key_file.is_some() {
+                    return bad(format!(
+                        "model \"{}\": backend {} has both api_key and api_key_file: give one",
+                        m.name, b.url
+                    ));
+                }
+                if self.seal {
+                    if let Some(why) = unsealable(&b.url) {
+                        return bad(format!(
+                            "model \"{}\": backend URL \"{}\" {why}",
+                            m.name, b.url
+                        ));
+                    }
+                }
                 check_url(&b.url).map_err(|why| {
                     Error::new(
                         ErrorKind::Config,
@@ -547,6 +629,30 @@ impl Builder {
         }
         Ok(())
     }
+}
+
+/// Why a sealed gateway cannot reach `url`, if it cannot: a host name
+/// needs `/etc/hosts` or `/etc/resolv.conf`, and `https://` the system's
+/// root certificates, files a sealed process does not open.
+fn unsealable(url: &str) -> Option<&'static str> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return url.starts_with("https://").then_some(
+            "uses https://, and a sealed gateway reads no root certificates: \
+             reach the engine over http:// on a private address, or leave seal off",
+        );
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Some(
+            "names its host, and a sealed gateway reads no /etc/hosts or /etc/resolv.conf: \
+             give its address (127.0.0.1 for localhost)",
+        );
+    }
+    None
 }
 
 /// Whether `url` is `http(s)://host[:port][/path]`, with no query, no
@@ -586,6 +692,7 @@ pub(crate) fn from_json(text: &[u8]) -> Result<Builder, Error> {
     for (key, v) in top.iter() {
         match key.as_str() {
             "max_body_bytes" => b.max_body = number(v, "max_body_bytes")? as usize,
+            "seal" => b.seal = v.as_bool().ok_or_else(|| wrong("seal", "true or false"))?,
             "queue" => {
                 for (k, v) in object(v, "queue")?.iter() {
                     match k.as_str() {
@@ -719,6 +826,7 @@ fn backend(v: &Value, at: &str) -> Result<Backend, Error> {
                     .map_err(|_| wrong(&here, "a number of slots below 2^32"))?
             }
             "api_key" => b.api_key = Some(string(v, &here)?.to_owned()),
+            "api_key_file" => b.api_key_file = Some(string(v, &here)?.into()),
             "launch" => b.launch = Some(launch(v, &here)?),
             other => return unknown(&format!("{at}.{other}")),
         }
@@ -806,6 +914,36 @@ mod tests {
         let e = from_json(bad.as_bytes()).err().unwrap();
         assert!(e.detail().contains("fifo, fair_by_key"), "{e}");
         assert_eq!(QueueOrder::default().name(), "fifo");
+    }
+
+    #[test]
+    fn a_seal_and_a_key_file_are_read() {
+        let b = from_json(
+            br#"{"seal": true, "models": [{"name": "q", "backends": [
+              {"url": "http://127.0.0.1:8080", "api_key_file": "/run/secrets/engine"}]}]}"#,
+        )
+        .unwrap();
+        assert!(b.seal);
+        let file = b.models[0].backends[0].api_key_file.as_deref();
+        assert_eq!(file, Some(std::path::Path::new("/run/secrets/engine")));
+        // The file is opened when the gateway is built.
+        let e = b.build().err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        let opened = e.detail().contains("/run/secrets/engine cannot be opened");
+        assert!(opened || !cfg!(target_os = "linux"), "{e}");
+        let e = from_json(br#"{"seal": "yes", "models": []}"#)
+            .err()
+            .unwrap();
+        assert!(e.detail().contains("true or false"), "{e}");
+        let both = Builder::default().model(
+            Model::new("q").backend(
+                Backend::url("http://127.0.0.1:8080")
+                    .api_key("k")
+                    .api_key_file("/nonexistent"),
+            ),
+        );
+        let e = both.build().err().unwrap();
+        assert!(e.detail().contains("both api_key and api_key_file"), "{e}");
     }
 
     #[test]

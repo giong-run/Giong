@@ -74,6 +74,10 @@
 //!   the model, the engine and the tokens, in a Merkle tree signed once a
 //!   second with ML-DSA-65, checked offline with `giong-gateway
 //!   verify-receipt`.
+//! * Keeps an engine's key out of its configuration and heap when the key
+//!   comes from a file ([`Backend::api_key_file`]), and seals its own
+//!   process once it serves when asked to ([`Builder::seal`], Linux): it
+//!   can then no longer run a program or open a file by its path.
 //! * Serves its metrics at `GET /metrics` (requests, queue wait, time to
 //!   first byte, gaps in streams, tokens, errors by code, each engine's
 //!   slots and health), and shows its models and engines to giong-mcp's
@@ -113,6 +117,7 @@ mod pool;
 mod receipts;
 mod route;
 mod scan;
+mod secret;
 mod sha256;
 mod translate;
 
@@ -140,6 +145,21 @@ pub struct Gateway {
     inner: Arc<Inner>,
 }
 
+/// Whether the process was sealed: `None` until the first worker tried.
+struct SealOnce(giong::sync::Mutex<Option<Result<(), Error>>>);
+
+// The lock guards one value that is whole whenever it is written: a panic
+// while it is held leaves "not tried" or the result, never half of one.
+impl std::panic::UnwindSafe for SealOnce {}
+impl std::panic::RefUnwindSafe for SealOnce {}
+
+/// `Gateway` keeps the auto traits of its first release: a field that is
+/// not one of them would take it from every program that holds a gateway.
+const _: fn() = || {
+    fn has<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    has::<Gateway>();
+};
+
 pub(crate) struct Inner {
     models: Vec<ModelState>,
     max_waiting: usize,
@@ -152,6 +172,9 @@ pub(crate) struct Inner {
     observed: AtomicBool,
     /// Signed receipts, when [`Builder::receipts`] turned them on.
     receipts: Option<Arc<receipts::Book>>,
+    /// With [`Builder::seal`]: whether the process was sealed, once the
+    /// first worker that served tried; every worker waits for it.
+    seal: Option<SealOnce>,
 }
 
 pub(crate) struct ModelState {
@@ -226,9 +249,10 @@ impl Gateway {
     /// ([`Policy`]); `api_keys_sha256` lists [`Builder::api_key_sha256`]'s
     /// digests; `rate_limit` is [`Model::rate_limit`]; a model's
     /// `queue_order` (`fifo` or `fair_by_key`) is [`Model::queue_order`];
-    /// `receipts` is [`Builder::receipts`]; `engine` is one of `auto`,
-    /// `llama_cpp`, `ollama`, `mlx`, `vllm`, `sglang` and
-    /// `openai_compatible`.
+    /// `receipts` is [`Builder::receipts`]; a backend's `api_key_file` is
+    /// [`Backend::api_key_file`]; `"seal": true` is [`Builder::seal`];
+    /// `engine` is one of `auto`, `llama_cpp`, `ollama`, `mlx`, `vllm`,
+    /// `sglang` and `openai_compatible`.
     ///
     /// # Errors
     ///
@@ -277,6 +301,21 @@ impl Gateway {
                 ports.push(port);
             }
         }
+        // Each engine's key, its file opened and checked now.
+        for m in &mut b.models {
+            for back in &mut m.backends {
+                back.upstream_key = match (&back.api_key, &back.api_key_file) {
+                    (Some(k), _) => Some(secret::UpstreamKey::Inline(k.as_str().into())),
+                    (None, Some(path)) => Some(secret::UpstreamKey::open(path).map_err(|e| {
+                        Error::new(
+                            ErrorKind::Config,
+                            format!("model \"{}\": {}", m.name, e.detail()),
+                        )
+                    })?),
+                    (None, None) => None,
+                };
+            }
+        }
         let mut ports = ports.into_iter();
         let mut groups: Vec<Arc<launch::Launcher>> = Vec::new();
         let mut models = Vec::with_capacity(b.models.len());
@@ -285,7 +324,7 @@ impl Gateway {
             let checks: Vec<health::Check> = m
                 .backends
                 .iter()
-                .map(|b| health::Check::new(&b.url, b.engine, b.api_key.as_deref()))
+                .map(|b| health::Check::new(&b.url, b.engine, b.upstream_key.clone()))
                 .collect();
             let mut pool = Pool::new(
                 m.name.clone(),
@@ -360,6 +399,21 @@ impl Gateway {
                 .collect();
             l.set_group(others, turn);
         }
+        // Sealed, the gateway cannot start a program: its engines are
+        // started by the launch helper, made now, before the seal.
+        #[cfg(target_os = "linux")]
+        if b.seal {
+            let all: Vec<&Arc<launch::Launcher>> =
+                models.iter().flat_map(|m| m.launchers.iter()).collect();
+            if !all.is_empty() {
+                let specs: Vec<_> = all.iter().map(|l| l.spec()).collect();
+                let helper = giong_tls::sibling::LaunchHelper::start(&specs)
+                    .map_err(|e| Error::new(ErrorKind::SealFailed, e.to_string()))?;
+                for (i, l) in all.iter().enumerate() {
+                    l.set_helper(helper.clone(), i);
+                }
+            }
+        }
         Ok(Gateway {
             inner: Arc::new(Inner {
                 models,
@@ -370,6 +424,7 @@ impl Gateway {
                 metrics,
                 observed: AtomicBool::new(false),
                 receipts,
+                seal: b.seal.then(|| SealOnce(giong::sync::Mutex::new(None))),
             }),
         })
     }
@@ -385,7 +440,10 @@ impl Gateway {
     /// `GIONG-E4407` when `addr` is not a loopback address and the gateway
     /// has no API keys ([`Builder::api_key_sha256`]): a model on a public
     /// address would serve anyone who finds it. `GIONG-E4400` when the
-    /// address cannot be bound.
+    /// address cannot be bound. `GIONG-E4418` when the gateway is to seal
+    /// its process ([`Builder::seal`]) and cannot: the runtime has no
+    /// sandbox, or the kernel refused giong's seccomp filter, or its
+    /// self-proof found an operation that was not refused.
     pub async fn serve(self, addr: SocketAddr) -> Result<(), Error> {
         if !addr.ip().is_loopback() && !self.inner.keys.any() {
             return Err(Error::new(
@@ -404,6 +462,15 @@ impl Gateway {
             .with_runtime(&giong::handle());
         let listener = giong::net::TcpListener::bind(addr)
             .map_err(|e| Error::new(ErrorKind::Config, format!("cannot listen on {addr}: {e}")))?;
+        if let Some(sealed) = &self.inner.seal {
+            let mut sealed = sealed.0.lock().await;
+            if sealed.is_none() {
+                *sealed = Some(seal_process().await);
+            }
+            if let Some(Err(e)) = &*sealed {
+                return Err(e.clone());
+            }
+        }
         // giong-mcp's `sources` shows each model and engine, from the first
         // worker that serves: held while it serves.
         let _sources = (!self.inner.observed.swap(true, Ordering::Relaxed))
@@ -413,6 +480,14 @@ impl Gateway {
             .serve(listener, self)
             .await;
         Ok(())
+    }
+
+    /// Whether the gateway seals its process ([`Builder::seal`]), so that
+    /// its runtime needs a sandbox: for the `giong-gateway` command. Not
+    /// part of the API.
+    #[doc(hidden)]
+    pub fn seals(&self) -> bool {
+        self.inner.seal.is_some()
     }
 
     /// What every model's engines are doing now.
@@ -445,6 +520,41 @@ impl Gateway {
                 })
                 .collect(),
         }
+    }
+}
+
+/// Seals the process ([`Builder::seal`]): `giong::sandbox::seal`, which
+/// must at least have applied its seccomp filter (Landlock, where the
+/// kernel lacks it, is said on stderr by giong) and proved it.
+async fn seal_process() -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        use giong::sandbox::{Layer, LayerState};
+        let failed = |why: String| Err(Error::new(ErrorKind::SealFailed, why));
+        let report = match giong::sandbox::seal().await {
+            Ok(r) => r,
+            Err(e) => return failed(format!("giong::sandbox::seal failed: {e}")),
+        };
+        for layer in [Layer::Seccomp, Layer::SelfProof] {
+            match report.layer(layer) {
+                Some(l) if l.state == LayerState::Applied => {}
+                Some(l) => {
+                    return failed(format!(
+                        "the sandbox's {layer:?} layer is {:?}: {}",
+                        l.state, l.detail
+                    ))
+                }
+                None => return failed(format!("the sandbox has no {layer:?} layer")),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(Error::new(
+            ErrorKind::SealFailed,
+            "sealing needs Linux (Landlock and seccomp)",
+        ))
     }
 }
 

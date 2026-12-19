@@ -93,6 +93,8 @@ mod key_process;
 #[cfg(target_os = "macos")]
 mod keychain;
 mod ktls;
+#[cfg(target_os = "linux")]
+mod launch_helper;
 mod observed;
 // With the `post-quantum` feature aws-lc-rs brings the group; this one is
 // then built for the tests that pair the two.
@@ -110,6 +112,7 @@ mod records;
 mod sys;
 mod user;
 mod vault;
+mod vaulted_secret;
 #[cfg(windows)]
 mod winstore;
 #[cfg(test)]
@@ -141,11 +144,24 @@ pub mod fuzzing {
 /// What giong's other crates use of giong-tls's own cryptography: ECDSA
 /// P-384 verification for giong-web's `jwt` feature (`ES384` tokens);
 /// ML-DSA-65 signing and verification and SHA-256 for giong-gateway's
-/// signed receipts. Not
+/// signed receipts; short secrets in the key vault for giong-gateway's
+/// upstream API keys ([`VaultedSecret`](sibling::VaultedSecret)), and the
+/// process that starts a sealed gateway's engines. Not
 /// part of the API: hidden from the documentation, outside the semver
 /// promise, and it may change in any release.
 #[doc(hidden)]
 pub mod sibling {
+    #[cfg(target_os = "linux")]
+    pub use crate::launch_helper::{
+        Helper as LaunchHelper, RemoteChild as LaunchedChild, Spec as LaunchSpec,
+    };
+    pub use crate::vaulted_secret::VaultedSecret;
+
+    /// Zeroes `secret` with writes the compiler keeps.
+    pub fn wipe(secret: &mut [u8]) {
+        crate::pq::wipe(secret);
+    }
+
     /// Whether `signature` (DER) is an ECDSA signature by `public_key` (an
     /// uncompressed P-384 point) of the message whose hash is `digest`.
     pub fn p384_verify(public_key: &[u8], digest: &[u8], signature: &[u8]) -> bool {

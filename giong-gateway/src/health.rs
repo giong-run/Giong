@@ -32,14 +32,18 @@ pub(crate) enum Probe {
 #[derive(Debug, Clone)]
 pub(crate) struct Check {
     url: String,
-    api_key: Option<String>,
+    api_key: Option<crate::secret::UpstreamKey>,
 }
 
 impl Check {
     /// The check of the engine at `base` (its URL without `/v1`): `/health`
     /// for llama.cpp, vLLM and SGLang, `/api/version` for Ollama, and the
     /// model list for the others, which every OpenAI-compatible server has.
-    pub(crate) fn new(base: &str, engine: Engine, api_key: Option<&str>) -> Check {
+    pub(crate) fn new(
+        base: &str,
+        engine: Engine,
+        api_key: Option<crate::secret::UpstreamKey>,
+    ) -> Check {
         let path = match engine {
             Engine::LlamaCpp | Engine::Vllm | Engine::Sglang => "/health",
             Engine::Ollama => "/api/version",
@@ -47,16 +51,17 @@ impl Check {
         };
         Check {
             url: format!("{base}{path}"),
-            api_key: api_key.map(str::to_owned),
+            api_key,
         }
     }
 
     pub(crate) async fn probe(&self) -> Probe {
         let mut req = crate::front::client().get(&self.url).timeout(TIMEOUT);
         if let Some(key) = &self.api_key {
-            req = req
-                .header("authorization", format!("Bearer {key}"))
-                .header("x-api-key", key);
+            req = key.with(|key| {
+                req.header("authorization", format!("Bearer {key}"))
+                    .header("x-api-key", key)
+            });
         }
         match req.send().await {
             Ok(r) if r.is_success() => Probe::Ready,
@@ -118,7 +123,12 @@ mod tests {
             "http://h:1/api/version"
         );
         assert_eq!(
-            Check::new("http://h:1", Engine::Mlx, Some("k")).url,
+            Check::new(
+                "http://h:1",
+                Engine::Mlx,
+                Some(crate::secret::UpstreamKey::Inline("k".into()))
+            )
+            .url,
             "http://h:1/v1/models"
         );
         assert_eq!(

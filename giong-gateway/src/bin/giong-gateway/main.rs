@@ -248,10 +248,16 @@ fn listen_addr(text: &str) -> Result<SocketAddr, Usage> {
 
 /// Serves until Ctrl+C or SIGTERM; the engines started are killed then.
 fn run(gateway: Gateway, addr: SocketAddr) -> Result<(), String> {
-    let runtime = giong::Builder::new()
-        .shutdown_on_signals(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+    #[allow(unused_mut)]
+    let mut builder = giong::Builder::new().shutdown_on_signals(true);
+    // "seal": true: a sandbox that opens no file by path and keeps
+    // connecting, applied as far as the kernel allows; serving then seals
+    // it, and fails with GIONG-E4418 unless seccomp was applied and proved.
+    #[cfg(target_os = "linux")]
+    if gateway.seals() {
+        builder = builder.sandbox(giong::sandbox::Sandbox::best_effort());
+    }
+    let runtime = builder.build().map_err(|e| e.to_string())?;
     let failed = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let seen = failed.clone();
     runtime

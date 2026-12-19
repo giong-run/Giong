@@ -73,6 +73,9 @@ pub enum ErrorKind {
     /// gateway does not have: not signed yet, older than those it keeps in
     /// memory, or never given out.
     NoReceipt,
+    /// `GIONG-E4418`: the gateway was to seal its process
+    /// ([`Builder::seal`](crate::Builder::seal)) and could not.
+    SealFailed,
 }
 
 impl ErrorKind {
@@ -96,6 +99,7 @@ impl ErrorKind {
         ErrorKind::StreamBroken,
         ErrorKind::ReceiptsUnavailable,
         ErrorKind::NoReceipt,
+        ErrorKind::SealFailed,
     ];
 
     /// The number in the kind's code: 4401 for `GIONG-E4401`.
@@ -119,6 +123,7 @@ impl ErrorKind {
             ErrorKind::StreamBroken => 4415,
             ErrorKind::ReceiptsUnavailable => 4416,
             ErrorKind::NoReceipt => 4417,
+            ErrorKind::SealFailed => 4418,
         }
     }
 
@@ -145,6 +150,7 @@ impl ErrorKind {
             ErrorKind::StreamBroken => "the engine's streamed answer broke off",
             ErrorKind::ReceiptsUnavailable => "signed receipts cannot start",
             ErrorKind::NoReceipt => "the gateway has no such receipt",
+            ErrorKind::SealFailed => "the gateway's process could not be sealed",
         }
     }
 
@@ -216,13 +222,19 @@ impl ErrorKind {
                 "ask again after the retry-after header's second when it is not signed yet; \
                  an older receipt is in the batch lines of the log folder's receipts.jsonl"
             }
+            ErrorKind::SealFailed => {
+                "build the runtime with a sandbox (giong::Builder::sandbox, FileAccess::None, \
+                 Network::Connect), or run the giong-gateway command, which does; on a kernel \
+                 without seccomp filters, or in a container that forbids installing them, leave \
+                 seal off"
+            }
         }
     }
 
     /// The HTTP status a client gets for this kind.
     pub(crate) fn status(self) -> u16 {
         match self {
-            ErrorKind::Config | ErrorKind::ReceiptsUnavailable => 500,
+            ErrorKind::Config | ErrorKind::ReceiptsUnavailable | ErrorKind::SealFailed => 500,
             ErrorKind::UnknownModel | ErrorKind::NoReceipt => 404,
             ErrorKind::NoHealthyEngine | ErrorKind::QueueFull | ErrorKind::QueueTimeout => 503,
             ErrorKind::RateLimited | ErrorKind::TokenRateLimited => 429,

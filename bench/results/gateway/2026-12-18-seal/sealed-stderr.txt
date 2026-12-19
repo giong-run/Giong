@@ -1,0 +1,2 @@
+giong: the sandbox runs without TaskRestrictions (Linux 6.18.44-fc-v2836 has no per-task io_uring restrictions (Linux 7.0 has them; the kernel said EINVAL): rings created after start are not restricted) (Sandbox::best_effort; giong::sandbox::report() tells what each worker got)
+giong: the sealed sandbox runs without Landlock (Linux 6.18.44-fc-v2836: Landlock ABI 7 cannot restrict every thread of a running process at once (LANDLOCK_RESTRICT_SELF_TSYNC, ABI 8)) (Sandbox::best_effort)

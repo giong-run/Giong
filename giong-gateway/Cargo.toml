@@ -23,8 +23,10 @@ doc = false
 giong = { path = "..", version = "1.6.24" }
 giong-http = { path = "../giong-http", version = "1.6.24", features = ["client"] }
 giong-json = { path = "../giong-json", version = "1.6.24" }
-# ML-DSA-65 and SHA-256 for signed receipts (already in the tree through
-# giong-http's client).
+# ML-DSA-65 and SHA-256 for signed receipts, upstream API keys in the key
+# vault (`Backend::api_key_file`) and the launch helper of a sealed gateway,
+# through its hidden `sibling` module; already in the tree through
+# giong-http's client.
 giong-tls = { path = "../giong-tls", version = "1.6.24" }
 
 [lints.rust]
