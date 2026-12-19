@@ -112,6 +112,32 @@ ahead of base outside the ranges, and its ranges overlap epoll's (throughput and
 favour, p50 and p99 in epoll's). At 1,000 the three are inside each other's ranges. The
 peak memory is that of base (most of it is the handler's own 64 KiB per connection).
 
+**The comparison with epoll in that table does not hold up; the one with base does.** Over
+loopback an answer is delivered into the client's socket by the sender, and when the
+client's thread sleeps in `epoll_wait` the sender wakes it: in a profile of the server's
+CPU (`perf record -e cpu-clock -g -C 3`, 1,000 connections, `/json`) 29% of the samples
+are in `sock_def_readable`, under the server's own `send`. How often the load generator
+sleeps depends on the rhythm of the answers, so a server is charged more or less for it
+by how it batches, and the drivers batch differently. With a load generator whose threads
+never sleep (`lab-loadgen --spin`, `epoll_wait` with no timeout; `raw/upload-64k-spin.csv`),
+5 rounds:
+
+| connections | variant | requests/s | CPU µs/request | p50 | p99 |
+|---:|---|---:|---:|---:|---:|
+| 8,000 | base | 30,093 (25,212 to 32,550) | 31.2 (28.2 to 36.4) | 269 (170 to 288) | 362 (282 to 984) |
+| | fix | 44,486 (38,349 to 45,319) | 21.1 (20.5 to 24.0) | 193 (172 to 215) | 250 (203 to 255) |
+| | epoll | 49,415 (43,674 to 49,794) | 19.4 (19.3 to 21.9) | 156 (155 to 179) | 174 (170 to 192) |
+| 4,000 | base | 39,886 (38,002 to 41,610) | 23.7 (22.7 to 24.6) | 122 (118 to 126) | 177 (167 to 185) |
+| | fix | 46,986 (45,583 to 47,232) | 20.3 (20.1 to 20.5) | 97 (88 to 104) | 107 (99 to 133) |
+| | epoll | 49,186 (47,611 to 52,565) | 19.8 (18.7 to 20.6) | 79 (75 to 82) | 94 (80 to 98) |
+
+The fix is ahead of base outside the ranges on both rows, by what it was before (the
+receives that were refused are the server's own work, whoever wakes the client). Epoll is
+ahead of the fix: by a tenth at 8,000 connections (the ranges of requests a second touch),
+by a twentieth at 4,000 (outside the ranges). `base` here is `bench-giong` at the commit
+before the fix on main (#1030 included), built again; the counters of "The cause" do not
+depend on the load generator's sleep.
+
 The same row on the older ring setups (`GIONG_RING_TIER`), 8,000 connections:
 
 | tier | variant | requests/s | CPU µs/request | p50 | p99 |
@@ -173,6 +199,9 @@ in `Uring::poll_is_idle` (io_uring `yield`: 316.2 to 317.2).
 
 ## What is left
 
+- io_uring is still behind epoll on this row when the load generator never sleeps: 44,486
+  against 49,415 requests a second at 8,000 connections, 21.1 against 19.4 µs of CPU per
+  request (the table above). What the remaining 1.7 µs are was not traced.
 - A request's p50 at 4,000 connections is 101 ms (97 to 110) with the fix against 94 (93
   to 104) with epoll, while the fix serves more requests a second (4,000 connections at
   46,698 requests a second are one request per connection every 86 ms). Where the load
@@ -208,7 +237,13 @@ by `GIONG_STARVED_STATS`).
         base-counted=bench-giong-base-stats:$C fix-counted=bench-giong-fix-stats:$C \
         --out $R/raw/upload-64k.csv
     done
-    # at 1,000 connections
+    # the same with a load generator that never sleeps (raw/upload-64k-spin.csv)
+    for n in 8000 4000; do
+      flock /home/user/bench.lock python3 $R/run.py --bin-dir $B --conns $n --rate 0 --rounds 5 \
+        --duration 5 --warmup 3 --loadgen-args "$UP --spin" --point upload-64k-$n-spin \
+        --variants base=bench-giong-base fix=bench-giong-fix epoll=bench-giong-base:GIONG_DRIVER=epoll \
+        --out $R/raw/upload-64k-spin.csv
+    done
     flock /home/user/bench.lock python3 $R/run.py --bin-dir $B --conns 1000 --rate 0 --rounds 5 \
         --duration 5 --warmup 3 --loadgen-args "$UP" --point upload-64k-1000 \
         --variants base=bench-giong-base fix=bench-giong-fix epoll=bench-giong-base:GIONG_DRIVER=epoll \
