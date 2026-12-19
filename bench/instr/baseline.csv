@@ -526,72 +526,113 @@
 # h2-streams 198450.4 -> 198008.2: 0.11% over its own tree's reading when #796
 # set it, then #847 -276.9 and steps of up to 0.1% either way at commits that
 # change no code under the case. No step is waste to take back.
+# The rows below: the run queue of pointers to the tasks' blocks
+# (changelog.d/perf-run-queue-block-pointers.md, bench/results/run-queue/): a
+# poll no longer takes the task out of its table slot and puts it back, and
+# a table slot is 8 bytes smaller. scripts/instr.py check on the change
+# merged with main 25f03e68, 3 rounds, on a 4-vCPU cloud VM (Linux 6.18, the
+# same rustc); every instruction row that fell by 0.3% or more is moved to
+# its count there, and the idle heap rows by their 8 bytes. No row rose
+# against main measured on the same VM (bench/results/run-queue/
+# instr-main.csv). The resident-set rows are left as they are.
+#   spawn: io_uring 900.4 -> 891.4 (-1.0%)
+#          epoll 864.6 -> 857.1 (-0.9%)
+#   yield: io_uring 316.2 -> 315.2 (-0.3%)
+#          epoll 301.3 -> 298.0 (-1.1%)
+#   channel: io_uring 1371.4 -> 1344.4 (-2.0%)
+#            epoll 1341.6 -> 1310.1 (-2.3%)
+#   tcp-echo: io_uring 3079.0 -> 3066.0 (-0.4%)
+#             epoll 3679.4 -> 3650.4 (-0.8%)
+#   udp-echo: io_uring 3613.4 -> 3601.4 (-0.3%)
+#             epoll 4075.8 -> 4049.7 (-0.6%)
+#   conn-churn: io_uring 9200.6 -> 9151.6 (-0.5%)
+#               epoll 7964.1 -> 7926.8 (-0.5%)
+#   http1: io_uring 6255.9 -> 6234.3 (-0.3%)
+#   h2: io_uring 24380.6 -> 24238.6 (-0.6%)
+#       epoll 25011.6 -> 24850.2 (-0.6%)
+#   h2-streams: io_uring 198008.2 -> 197001.5 (-0.5%)
+#               epoll 198483.1 -> 197566.8 (-0.5%)
+#   redis-get: io_uring 6861.4 -> 6784.2 (-1.1%)
+#              epoll 7302.7 -> 7217.7 (-1.2%)
+#   postgres-query: io_uring 9147.5 -> 9092.5 (-0.6%)
+#                   epoll 9623.7 -> 9573.6 (-0.5%)
+#   mysql-query: io_uring 12707.6 -> 12630.6 (-0.6%)
+#                epoll 13197.7 -> 13112.6 (-0.6%)
+#   idle-http1 heap: io_uring 1031.6 -> 1023.7 (-0.8%)
+#                    epoll 1088.2 -> 1080.1 (-0.7%)
+#   idle-h2 heap: io_uring 2286.2 -> 2278.0 (-0.4%)
+#                 epoll 2246.3 -> 2238.1 (-0.4%)
+#   idle-https heap: io_uring 911.4 -> 903.2 (-0.9%)
+#                    epoll 968.1 -> 960.0 (-0.8%)
+#   idle-h2-tls heap: io_uring 3250.1 -> 3241.9 (-0.3%)
+#                     epoll 3210.8 -> 3202.7 (-0.3%)
+#   http1-client: epoll 16854.2 -> 16795.2 (-0.4%)
 driver,case,metric,value,tolerance_pct
-io_uring,spawn,instructions,900.4,1
+io_uring,spawn,instructions,891.4,1
 io_uring,spawn,allocations,0.000,1
-io_uring,yield,instructions,316.2,1
+io_uring,yield,instructions,315.2,1
 io_uring,yield,allocations,0.000,1
 io_uring,oneshot,instructions,190.1,1
 io_uring,oneshot,allocations,0.000,1
-io_uring,channel,instructions,1371.4,1
+io_uring,channel,instructions,1344.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
-io_uring,tcp-echo,instructions,3079.0,1
+io_uring,tcp-echo,instructions,3066.0,1
 io_uring,tcp-echo,allocations,1.000,1
-io_uring,udp-echo,instructions,3613.4,1
+io_uring,udp-echo,instructions,3601.4,1
 io_uring,udp-echo,allocations,1.000,1
-io_uring,conn-churn,instructions,9200.6,1
+io_uring,conn-churn,instructions,9151.6,1
 io_uring,conn-churn,allocations,8.000,1
 io_uring,file-read,instructions,189.8,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6255.9,1
+io_uring,http1,instructions,6234.3,1
 io_uring,http1,allocations,0.000,1
 io_uring,http1-browser,instructions,13764.9,1
 io_uring,http1-browser,allocations,0.000,1
 io_uring,http1-client,instructions,16140.7,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,24380.6,1
+io_uring,h2,instructions,24238.6,1
 io_uring,h2,allocations,13.001,1
-io_uring,h2-streams,instructions,198008.2,0.5
+io_uring,h2-streams,instructions,197001.5,0.5
 io_uring,h2-streams,allocations,130.004,0.5
 io_uring,https,instructions,23389.8,1
 io_uring,https,allocations,8.035,1
 io_uring,web,instructions,8717.8,1
 io_uring,web,allocations,2.000,1
-io_uring,redis-get,instructions,6861.4,1
+io_uring,redis-get,instructions,6784.2,1
 io_uring,redis-get,allocations,2.000,1
-io_uring,postgres-query,instructions,9147.5,1
+io_uring,postgres-query,instructions,9092.5,1
 io_uring,postgres-query,allocations,14.000,1
-io_uring,mysql-query,instructions,12707.6,1
+io_uring,mysql-query,instructions,12630.6,1
 io_uring,mysql-query,allocations,23.000,1
-io_uring,idle-http1,heap_bytes,1031.6,1
+io_uring,idle-http1,heap_bytes,1023.7,1
 io_uring,idle-http1,rss_bytes,1122.3,10
 io_uring,idle-http1,allocations,2.030,1
-io_uring,idle-h2,heap_bytes,2286.2,1
+io_uring,idle-h2,heap_bytes,2278.0,1
 io_uring,idle-h2,rss_bytes,2506.8,10
 io_uring,idle-h2,allocations,22.040,1
-io_uring,idle-https,heap_bytes,911.4,1
+io_uring,idle-https,heap_bytes,903.2,1
 io_uring,idle-https,rss_bytes,3882.9,10
 io_uring,idle-https,allocations,123.500,1
-io_uring,idle-h2-tls,heap_bytes,3250.1,1
+io_uring,idle-h2-tls,heap_bytes,3241.9,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,141.480,1
-epoll,spawn,instructions,864.6,1
+epoll,spawn,instructions,857.1,1
 epoll,spawn,allocations,0.000,1
-epoll,yield,instructions,301.3,1
+epoll,yield,instructions,298.0,1
 epoll,yield,allocations,0.000,1
 epoll,oneshot,instructions,190.1,1
 epoll,oneshot,allocations,0.000,1
-epoll,channel,instructions,1341.6,1
+epoll,channel,instructions,1310.1,1
 epoll,channel,allocations,0.000,1
 epoll,timeout,instructions,98.1,1
 epoll,timeout,allocations,0.000,1
-epoll,tcp-echo,instructions,3679.4,1
+epoll,tcp-echo,instructions,3650.4,1
 epoll,tcp-echo,allocations,1.000,1
-epoll,udp-echo,instructions,4075.8,1
+epoll,udp-echo,instructions,4049.7,1
 epoll,udp-echo,allocations,1.000,1
-epoll,conn-churn,instructions,7964.1,1
+epoll,conn-churn,instructions,7926.8,1
 epoll,conn-churn,allocations,7.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
@@ -599,31 +640,31 @@ epoll,http1,instructions,6801.1,1
 epoll,http1,allocations,0.000,1
 epoll,http1-browser,instructions,14272.6,1
 epoll,http1-browser,allocations,0.000,1
-epoll,http1-client,instructions,16854.2,1
+epoll,http1-client,instructions,16795.2,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,25011.6,1
+epoll,h2,instructions,24850.2,1
 epoll,h2,allocations,13.000,1
-epoll,h2-streams,instructions,198483.1,0.5
+epoll,h2-streams,instructions,197566.8,0.5
 epoll,h2-streams,allocations,130.004,0.5
 epoll,https,instructions,24086.2,1
 epoll,https,allocations,8.000,1
 epoll,web,instructions,9273.0,1
 epoll,web,allocations,2.000,1
-epoll,redis-get,instructions,7302.7,1
+epoll,redis-get,instructions,7217.7,1
 epoll,redis-get,allocations,2.000,1
-epoll,postgres-query,instructions,9623.7,1
+epoll,postgres-query,instructions,9573.6,1
 epoll,postgres-query,allocations,14.000,1
-epoll,mysql-query,instructions,13197.7,1
+epoll,mysql-query,instructions,13112.6,1
 epoll,mysql-query,allocations,23.000,1
-epoll,idle-http1,heap_bytes,1088.2,1
+epoll,idle-http1,heap_bytes,1080.1,1
 epoll,idle-http1,rss_bytes,1177.6,10
 epoll,idle-http1,allocations,2.030,1
-epoll,idle-h2,heap_bytes,2246.3,1
+epoll,idle-h2,heap_bytes,2238.1,1
 epoll,idle-h2,rss_bytes,2418.7,10
 epoll,idle-h2,allocations,21.030,1
-epoll,idle-https,heap_bytes,968.1,1
+epoll,idle-https,heap_bytes,960.0,1
 epoll,idle-https,rss_bytes,3708.9,10
 epoll,idle-https,allocations,122.400,1
-epoll,idle-h2-tls,heap_bytes,3210.8,1
+epoll,idle-h2-tls,heap_bytes,3202.7,1
 epoll,idle-h2-tls,rss_bytes,4401.6,10
 epoll,idle-h2-tls,allocations,140.430,1

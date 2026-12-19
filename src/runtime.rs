@@ -21,7 +21,7 @@ use crate::buf::BufPool;
 use crate::driver::Io;
 use crate::driver::{ChosenBy, Driver, DriverChoice, DriverKind, Park};
 use crate::error::Code;
-use crate::executor::{RemoteJoinHandle, TaskSlot, TaskWaker, MAIN_TASK};
+use crate::executor::{Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
 use crate::lane::{BlockingHandle, LaneConfig, LaneStats, Lanes};
 use crate::notify::{Doorbell, JobCount};
 use crate::observe::{self, Counters, Location, Pulse, WorkerState};
@@ -714,7 +714,7 @@ pub(crate) struct Worker {
     pub(crate) short_first_ticks: Option<u32>,
     /// With [`Builder::short_polls_first`]: the tasks of the running turn
     /// whose recent polls were long, polled after the others.
-    pub(crate) heavy: RefCell<VecDeque<usize>>,
+    pub(crate) heavy: RefCell<VecDeque<Entry>>,
     /// Driver work that came up while the driver was borrowed (code a
     /// waker's `wake` or `drop` runs is inside the borrow); done at the next
     /// turn of the event loop.
@@ -723,11 +723,11 @@ pub(crate) struct Worker {
     /// load per turn instead of a borrow and a look at every list.
     deferred_waiting: Cell<bool>,
     pub(crate) tasks: RefCell<Slab<TaskSlot>>,
-    pub(crate) queue: RefCell<VecDeque<usize>>,
+    pub(crate) queue: RefCell<VecDeque<Entry>>,
     /// Tasks left during the running batch to be polled at its end
     /// (`spawn_at_turn_end`, `yield_to_turn_end`), and whether those are
     /// being polled.
-    pub(crate) late: RefCell<VecDeque<usize>>,
+    pub(crate) late: RefCell<VecDeque<Entry>>,
     pub(crate) late_running: Cell<bool>,
     /// With [`Builder::lifo_slot`]: how many more entries the run queue's
     /// front gives before the last task of the latest fan-out (a poll that
@@ -1205,7 +1205,7 @@ impl Worker {
         // Lent to each poll without a count of its own; `main` outlives it.
         let waker = main.lend();
         let mut output = None;
-        self.queue.borrow_mut().push_back(MAIN_TASK);
+        self.queue.borrow_mut().push_back(MAIN);
 
         self.drive(
             &mut || {
@@ -1238,7 +1238,7 @@ impl Worker {
         // The deadline is an ordinary timer owned by the main task slot.
         let mut deadline = pin!(crate::time::sleep(self.shutdown_grace));
         let mut expired = false;
-        self.queue.borrow_mut().push_back(MAIN_TASK);
+        self.queue.borrow_mut().push_back(MAIN);
         self.drive(
             &mut || {
                 if !expired {
@@ -1564,13 +1564,10 @@ impl Worker {
             self.close_deferred();
             match crate::record::step() {
                 Step::Poll(id) => {
-                    {
-                        // Wake-ups decide nothing in a replay: the recording
-                        // says which task runs next.
-                        let mut queue = self.queue.borrow_mut();
-                        queue.clear();
-                        queue.push_back(id);
-                    }
+                    // Wake-ups decide nothing in a replay: the recording
+                    // says which task runs next.
+                    Self::clear_queue(&self.queue);
+                    self.enqueue(id);
                     let before = crate::record::position();
                     self.run_tasks(&mut || {
                         poll_main();
@@ -1586,7 +1583,7 @@ impl Worker {
                 Step::DriveEnd => break,
             }
         }
-        self.queue.borrow_mut().clear();
+        Self::clear_queue(&self.queue);
     }
 
     /// Keeps [`PARK_PROBES`] in `park_work` in step with the probes left.
@@ -1969,7 +1966,10 @@ impl Worker {
         mem::swap(&mut items, &mut *lock(&self.shared.injector));
         for item in items.drain(..) {
             match item {
-                Inject::Wake(id) => self.queue.borrow_mut().push_back(id),
+                // By its slot, which is all another thread may know of a
+                // task: the table says whether the task is still there, and
+                // where its block is.
+                Inject::Wake(id) => self.enqueue(id),
                 // A panic while building the future is treated like a panic in
                 // a task: it must not take the worker down.
                 Inject::Run(f) => {

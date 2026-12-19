@@ -9,6 +9,14 @@
 //! connection's parser would. Prints `runtime,tasks,rounds,ns_per_poll`
 //! (the mean of the rounds after the first).
 //!
+//! `bench-prefetch idle <giong|tokio> <tasks>`: that many tasks, each polled
+//! once and then waiting for ever with nothing of its own (their handles
+//! dropped, as a server's connection tasks are). Prints
+//! `runtime,tasks,heap_bytes_per_task`: what the allocator has handed out
+//! once they all wait, less what it had before the first spawn, by glibc's
+//! count (chunk headers included; the task table and the run queue the
+//! spawns grew are in it).
+//!
 //! `bench-prefetch server <ports> <secs>` and
 //! `bench-prefetch client <ports> <conns>`: a giong echo server on one
 //! worker and a giong client on two, `conns` connections doing 32-byte
@@ -24,6 +32,16 @@ use std::time::{Duration, Instant};
 
 /// Polls, total, that a `tasks` run aims for (at least 3 rounds).
 const POLLS: usize = 20_000_000;
+
+/// [`POLLS`], or `BENCH_PREFETCH_POLLS`: a run short enough for a cache
+/// simulation (callgrind), where two runs of different lengths are
+/// subtracted so that start-up and the spawns cancel out.
+fn polls() -> usize {
+    std::env::var("BENCH_PREFETCH_POLLS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(POLLS)
+}
 
 struct Shared {
     wakers: RefCell<Vec<Option<Waker>>>,
@@ -101,7 +119,7 @@ where
     while shared.wakers.borrow().iter().any(Option::is_none) {
         yield_now().await;
     }
-    let rounds = (POLLS / n).max(3);
+    let rounds = (polls() / n).max(3);
     let mut order: Vec<usize> = (0..n).collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let (mut total, mut counted) = (0.0, 0);
@@ -153,9 +171,75 @@ fn tasks(runtime: &str, n: usize) {
         }
         other => panic!("unknown runtime {other}"),
     };
-    let rounds = (POLLS / n).max(3);
+    let rounds = (polls() / n).max(3);
     println!("{runtime},{n},{rounds},{ns:.1}");
     // The tasks never end; leave without dropping a million of them.
+    std::process::exit(0);
+}
+
+/// Bytes the allocator has handed out, with its chunk headers and what it
+/// mapped for large blocks (glibc; 0 elsewhere).
+fn heap_in_use() -> usize {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: mallinfo2 only reads the allocator's counters.
+        let info = unsafe { libc::mallinfo2() };
+        info.uordblks + info.hblkhd
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    0
+}
+
+/// One idle task: says it was polled, then waits for ever.
+async fn idle_task(polled: Rc<Cell<usize>>) {
+    polled.set(polled.get() + 1);
+    drop(polled);
+    std::future::pending::<()>().await
+}
+
+/// Spawns `n` idle tasks and waits until each was polled: heap bytes per
+/// task.
+async fn idle_tasks<Y, YF>(n: usize, spawn: impl Fn(Rc<Cell<usize>>), yield_now: Y) -> f64
+where
+    Y: Fn() -> YF,
+    YF: Future<Output = ()>,
+{
+    let polled = Rc::new(Cell::new(0));
+    let before = heap_in_use();
+    for _ in 0..n {
+        spawn(polled.clone());
+    }
+    while polled.get() < n {
+        yield_now().await;
+    }
+    (heap_in_use() - before) as f64 / n as f64
+}
+
+fn idle(runtime: &str, n: usize) {
+    let bytes = match runtime {
+        "giong" => giong::block_on(idle_tasks(
+            n,
+            |p| drop(giong::spawn(idle_task(p))),
+            giong::yield_now,
+        )),
+        "tokio" => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let local = tokio::task::LocalSet::new();
+            local.block_on(
+                &rt,
+                idle_tasks(
+                    n,
+                    |p| drop(tokio::task::spawn_local(idle_task(p))),
+                    tokio::task::yield_now,
+                ),
+            )
+        }
+        other => panic!("unknown runtime {other}"),
+    };
+    println!("{runtime},{n},{bytes:.1}");
+    // The tasks never end; leave without dropping them.
     std::process::exit(0);
 }
 
@@ -258,9 +342,10 @@ fn main() -> std::io::Result<()> {
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     match arg(1) {
         "tasks" => tasks(arg(2), arg(3).parse().expect("tasks")),
+        "idle" => idle(arg(2), arg(3).parse().expect("tasks")),
         "server" => server(arg(2).parse().expect("ports"), arg(3).parse().expect("secs"))?,
         "client" => client(arg(2).parse().expect("ports"), arg(3).parse().expect("conns"))?,
-        _ => eprintln!("usage: bench-prefetch tasks <giong|tokio> <n> | server <ports> <secs> | client <ports> <conns>"),
+        _ => eprintln!("usage: bench-prefetch tasks <giong|tokio> <n> | idle <giong|tokio> <n> | server <ports> <secs> | client <ports> <conns>"),
     }
     Ok(())
 }

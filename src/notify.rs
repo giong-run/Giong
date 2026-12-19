@@ -525,7 +525,9 @@ mod models {
     /// The task ends once it has seen every event. Its `TaskRef` is then
     /// dropped, which sets `queued` while a waker remains, and the timer's
     /// waker, used after that on the worker's thread, must find the task
-    /// queued: a push would put the slot of a finished task in the run queue.
+    /// queued: a push would put a finished task in the run queue (an entry
+    /// that points to its block, which the poll loop then skips: wasted,
+    /// not unsound, as the entry holds a count of the block).
     fn task_head_model(wakers: usize, timer: bool) {
         let flag = Arc::new(RunFlag::new(true));
         let events = Arc::new(AtomicUsize::new(0));

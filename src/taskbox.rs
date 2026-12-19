@@ -3,7 +3,10 @@
 //! Each spawn takes one block, which holds the state its wakers share with
 //! the executor ([`Head`]), the task's future and the slot its result goes
 //! to; the block is free again once the executor, the
-//! [`JoinHandle`](crate::JoinHandle) and every waker have let go of it. Tasks often come
+//! [`JoinHandle`](crate::JoinHandle), every waker and every entry of the
+//! worker's run queue have let go of it. The run queue holds pointers to
+//! blocks: waking a task and polling it touch the block and nothing else.
+//! Tasks often come
 //! in bursts: a turn of the event loop can spawn and finish dozens, far more
 //! than the allocator's own per-thread cache keeps (seven blocks of each
 //! size in glibc), and its slow path then cost more than a quarter of a
@@ -31,10 +34,12 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use crate::notify::RunFlag;
+use crate::observe::Location;
 use crate::runtime::WorkerShared;
 
 /// Most bytes of free blocks kept for each block size. A task larger than
@@ -301,46 +306,129 @@ pub(crate) fn release() {
     });
 }
 
+/// What the executor needs from a spawned task, whatever its future.
+pub(crate) trait Runnable {
+    /// Polls the future, catching its panics, until its result is delivered.
+    fn run(&self, cx: &mut Context<'_>) -> Poll<()>;
+    /// Drops the future if it has not finished, and tells the handle so.
+    fn cancel(&self);
+}
+
+/// What the executor and the last waker call on a block they know only by
+/// its [`Head`]: one per type of task, as a trait object's table is, but
+/// reached from the block itself, so that a run-queue entry is one pointer.
+pub(crate) struct Vtable {
+    /// Polls the task in the block ([`Runnable::run`]).
+    poll: unsafe fn(NonNull<Head>, &mut Context<'_>) -> Poll<()>,
+    /// Gives the block back, with the layout it was taken with, from the
+    /// thread that lets go of it last.
+    free: unsafe fn(NonNull<Head>),
+}
+
+/// The tables of the blocks that hold a `T`.
+struct Tables<T>(PhantomData<T>);
+
+impl<T> Tables<T> {
+    /// A block that the executor never polls (the tests' boxes).
+    #[cfg(test)]
+    const PLAIN: Vtable = Vtable {
+        poll: never_polled,
+        free: free_block::<T>,
+    };
+}
+
+impl<T: Runnable> Tables<T> {
+    const TASK: Vtable = Vtable {
+        poll: poll_block::<T>,
+        free: free_block::<T>,
+    };
+}
+
+/// [`Vtable::poll`] for a block made as a `Block<T>`.
+unsafe fn poll_block<T: Runnable>(head: NonNull<Head>, cx: &mut Context<'_>) -> Poll<()> {
+    // SAFETY: the caller's promise ([`Head::poll`]): the head of a
+    // `Block<T>` whose value is alive, reached through a pointer to the
+    // whole block. Only the value is borrowed, and shared.
+    let task = unsafe { &*ptr::addr_of!((*head.cast::<Block<T>>().as_ptr()).value) };
+    task.run(cx)
+}
+
+#[cfg(test)]
+unsafe fn never_polled(_: NonNull<Head>, _: &mut Context<'_>) -> Poll<()> {
+    unreachable!("a block that is not a task was polled")
+}
+
+/// One reference of the owning thread in [`Head::refs`] (the executor's,
+/// the handle's), and the bits that count them.
+const OWNER: u32 = 1;
+const OWNERS: u32 = 0xff;
+/// One run-queue entry in [`Head::refs`]: the bits above [`OWNERS`].
+const ENTRY: u32 = 0x100;
+
+/// [`Head::state`]: the task is being polled.
+const POLLING: u8 = 1;
+/// [`Head::state`]: an abort was asked for while the task was being polled;
+/// the executor lets go of the task when the poll returns.
+const ABORT: u8 = 2;
+/// [`Head::state`]: the executor has let go of the task (it finished or was
+/// aborted): a run-queue entry left for it is stale.
+const DONE: u8 = 4;
+
 /// The start of every task's block: what the executor and the task's
 /// wakers share, in the block's first cache line, ahead of the task itself.
 ///
-/// A waker of a spawned task points here, as Tokio's task header does: a
-/// wake-up and the poll after it touch the block alone, not a waker state
-/// in an allocation of its own besides (a cache miss more per poll with
-/// thousands of tasks, and a pool of spare states to keep).
+/// A waker of a spawned task points here, as Tokio's task header does, and
+/// so does each entry of the worker's run queue: a wake-up and the poll
+/// after it touch the block alone, not a waker state in an allocation of its
+/// own nor a slot of the worker's task table besides (a cache miss more
+/// per poll each with thousands of tasks; `bench/results/run-queue/`).
 ///
-/// Two counts keep the block alive. `refs` counts the references of this
-/// thread (the executor's and the [`JoinHandle`](crate::JoinHandle)'s), as
-/// `Rc` does, without atomics: when it reaches zero the value is dropped
-/// here, on the thread that owns it (a task and its result need not be
-/// `Send`). `wakers` counts the wakers, which any thread may hold, plus one
-/// for all of `refs` together: whoever takes it to zero, here or on another
-/// thread, gives the block back, which by then holds no value.
+/// Two counts keep the block alive. `refs` counts what the owning thread
+/// holds, without atomics: its references (the executor's and the
+/// [`JoinHandle`](crate::JoinHandle)'s), as `Rc` does, and the run-queue
+/// entries that point here. When the references reach zero the value is
+/// dropped here, on the thread that owns it (a task and its result need
+/// not be `Send`), whatever entries are left: an entry keeps the block, not
+/// the value. `wakers` counts the wakers, which any thread may hold, plus
+/// one for all of `refs` together: whoever takes it to zero, here or on
+/// another thread, gives the block back, which by then holds no value.
+///
+/// What a wake-up touches (`shared`, `queued`, `refs`) is the first sixteen
+/// bytes: in one cache line wherever an allocator that aligns to sixteen
+/// bytes put the block (with `shared` after `wakers` and `id`, a wake-up
+/// took a second line for almost half of the blocks of `bench/prefetch`).
 #[repr(C)]
 pub(crate) struct Head {
-    /// The references of the owning thread.
+    /// What the owning thread holds: its references in the low byte
+    /// ([`OWNERS`]), one [`ENTRY`] per run-queue entry above it.
     refs: Cell<u32>,
-    /// Where in the block the task's result slot is, from its start (see
-    /// `JoinHandle::state`): after the future, so that the head and the
-    /// future's start share the first cache line.
-    pub(crate) join_at: u32,
-    /// 1 while `refs` is not zero, plus one per waker.
-    wakers: AtomicUsize,
-    /// The task's slot in its worker's table; set before the block is
-    /// shared, never changed after.
-    id: u32,
     /// Set while the task sits in a run queue (see [`RunFlag`]).
     pub(crate) queued: RunFlag,
     /// A waker was cloned once: the block holds a strong count of `shared`
     /// from then on, since a waker can outlive the worker.
     escaped: AtomicBool,
+    /// [`POLLING`], [`ABORT`] and [`DONE`]; the owning thread's alone.
+    state: Cell<u8>,
     /// The worker the task runs on: alive while the task is polled, and
     /// while a waker exists once `escaped` is set.
     pub(crate) shared: *const WorkerShared,
-    /// Gives the block back, with the layout it was taken with, from the
-    /// thread that drops the last waker.
-    free: unsafe fn(NonNull<Head>),
+    /// 1 while `refs` is not zero, plus one per waker (two billion at
+    /// most: see [`clone_waker`](Self::clone_waker)).
+    wakers: AtomicU32,
+    /// The task's slot in its worker's table; set before the block is
+    /// shared, never changed after.
+    id: u32,
+    /// How to poll the task, and how to give the block back.
+    vtable: &'static Vtable,
+    /// Where the task was spawned (see [`crate::observe`]).
+    pub(crate) location: Location,
 }
+
+// Forty bytes, as before the run queue pointed here (the task's place in
+// its block, and so which cache lines a small task spans, is unchanged).
+// Not under loom, whose atomics are larger.
+#[cfg(all(target_pointer_width = "64", not(loom)))]
+const _: () = assert!(mem::size_of::<Head>() == 40);
 
 impl Head {
     /// The task's slot in its worker's table.
@@ -367,7 +455,9 @@ impl Head {
     #[inline(always)]
     pub(crate) unsafe fn clone_waker(&self) {
         let old = self.wakers.fetch_add(1, Ordering::Relaxed);
-        if old > isize::MAX as usize {
+        // As `Arc` does: a count that wrapped would free the block under
+        // its wakers. Two billion wakers of one task hold 32 GiB.
+        if old > i32::MAX as u32 {
             std::process::abort();
         }
         if !self.escaped.load(Ordering::Relaxed) {
@@ -402,7 +492,7 @@ impl Head {
     #[inline(always)]
     pub(crate) unsafe fn drop_waker(head: NonNull<Head>) {
         // SAFETY: alive until this count is given back.
-        let (wakers, free) = unsafe { (&(*head.as_ptr()).wakers, (*head.as_ptr()).free) };
+        let (wakers, free) = unsafe { (&(*head.as_ptr()).wakers, (*head.as_ptr()).vtable.free) };
         if wakers.fetch_sub(1, Ordering::Release) == 1 {
             // Whatever the other owners did with the block happens before
             // it is given back.
@@ -416,6 +506,125 @@ impl Head {
             // dropped) and no waker is left.
             unsafe { free(head) };
         }
+    }
+
+    /// One more run-queue entry points to this block.
+    #[inline(always)]
+    pub(crate) fn add_entry(&self) {
+        // Sixteen million entries for one task: the queue would hold 128 MiB
+        // of them. Checked all the same: a count that wrapped would free
+        // the block under its entries.
+        let refs = self.refs.get().checked_add(ENTRY);
+        self.refs.set(refs.expect("run-queue entry count overflow"));
+    }
+
+    /// A run-queue entry is gone: gives the block back if it was the last
+    /// reference of any kind.
+    ///
+    /// A pointer rather than `&self`, as for [`drop_waker`](Self::drop_waker).
+    ///
+    /// # Safety
+    ///
+    /// Called on the owning thread, once per [`add_entry`](Self::add_entry);
+    /// `head` is not used after.
+    #[inline(always)]
+    pub(crate) unsafe fn drop_entry(head: NonNull<Head>) {
+        // SAFETY: alive until this count is given back.
+        let refs = unsafe { &(*head.as_ptr()).refs };
+        let left = refs.get() - ENTRY;
+        refs.set(left);
+        if left == 0 {
+            // SAFETY: no reference and no entry is left on this thread, so
+            // the value was dropped when the last reference went.
+            unsafe { Self::release(head) };
+        }
+    }
+
+    /// Lets go of the count `refs` held in `wakers`, now that `refs` is
+    /// zero: gives the block back if no waker is left.
+    ///
+    /// # Safety
+    ///
+    /// On the owning thread, with `refs` zero and the value dropped; `head`
+    /// is not used after.
+    #[cold]
+    #[inline(never)]
+    unsafe fn release(head: NonNull<Head>) {
+        // SAFETY: alive until the count is given back.
+        let (wakers, free) = unsafe { (&(*head.as_ptr()).wakers, (*head.as_ptr()).vtable.free) };
+        // Without a read-modify-write when no waker is left: none can be
+        // made any more (the task cannot be polled), so nobody else can
+        // touch the count.
+        if wakers.load(Ordering::Acquire) == 1 || wakers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // SAFETY: the last reference of any kind.
+            unsafe { free(head) };
+        }
+    }
+
+    /// Whether a run-queue entry for this task is stale: the executor has
+    /// let go of the task ([`DONE`]). (Or the task is being polled, which
+    /// no entry finds: a worker polls one task at a time.)
+    #[inline(always)]
+    pub(crate) fn is_gone(&self) -> bool {
+        self.state.get() != 0
+    }
+
+    /// The task's poll begins.
+    #[inline(always)]
+    pub(crate) fn begin_poll(&self) {
+        self.state.set(POLLING);
+    }
+
+    /// Whether an abort was asked for during the poll that just returned
+    /// (the caller then lets go of the task).
+    #[inline(always)]
+    pub(crate) fn aborted_in_poll(&self) -> bool {
+        self.state.get() != POLLING
+    }
+
+    /// The task's poll is over and the task goes on: the entry the poll
+    /// came through gives its count back. The executor's reference remains
+    /// (the task was not let go of), so the block stays.
+    #[inline(always)]
+    pub(crate) fn end_poll(&self) {
+        self.state.set(0);
+        let refs = self.refs.get();
+        debug_assert!(refs & OWNERS != 0 && refs >= ENTRY);
+        self.refs.set(refs - ENTRY);
+    }
+
+    /// An abort of the task: `true` if the task is being polled, and the
+    /// executor lets go of it when the poll returns; `false` if the caller
+    /// is to take it from the worker's table and drop it.
+    #[inline]
+    pub(crate) fn abort_in_poll(&self) -> bool {
+        let state = self.state.get();
+        if state & POLLING != 0 {
+            self.state.set(state | ABORT);
+        }
+        state & POLLING != 0
+    }
+
+    /// The executor lets go of the task: run-queue entries left for it are
+    /// stale from here on.
+    #[inline(always)]
+    pub(crate) fn set_done(&self) {
+        self.state.set(DONE);
+    }
+
+    /// Polls the task in the block `head` is the head of.
+    ///
+    /// # Safety
+    ///
+    /// `head` points to the head of a block made by [`TaskBox::task`],
+    /// with the provenance of the whole block (from
+    /// [`TaskBox::head_ptr`]: a waker's or a run-queue entry's pointer),
+    /// on the owning thread; the block's value is alive (a reference of the
+    /// owning thread exists) for the whole call.
+    #[inline(always)]
+    pub(crate) unsafe fn poll(head: NonNull<Head>, cx: &mut Context<'_>) -> Poll<()> {
+        // SAFETY: the caller's promise.
+        unsafe { ((*head.as_ptr()).vtable.poll)(head, cx) }
     }
 
     /// Lets go of the worker's state, if the block holds a count of it.
@@ -432,15 +641,19 @@ impl Head {
     }
 }
 
-/// [`Head::free`] for a block made as a `Block<T>`.
+/// [`Vtable::free`] for a block made as a `Block<T>`.
 unsafe fn free_block<T>(head: NonNull<Head>) {
     let layout = Layout::new::<Block<T>>();
-    // SAFETY: the caller is the block's last reference, a waker: the block
+    // SAFETY: the caller is the block's last reference. A waker: the block
     // holds a count of the worker's state (`Head::escape`) until
-    // `release_worker`.
+    // `release_worker`. A reference or a run-queue entry of the owning
+    // thread: its worker is alive (and `shared` is not read at all for a
+    // block that no worker runs, whose `escaped` is never set: the null of
+    // the tests' boxes).
     let here = unsafe {
         let head = head.as_ref();
-        let here = crate::runtime::current_uid() == (*head.shared).uid;
+        let here = !head.escaped.load(Ordering::Relaxed)
+            || crate::runtime::current_uid() == (*head.shared).uid;
         head.release_worker();
         here
     };
@@ -477,19 +690,42 @@ pub(crate) struct TaskBox<T: ?Sized> {
     _owns: PhantomData<Block<T>>,
 }
 
-impl<T> TaskBox<T> {
-    /// The value `make` returns, in a block of its own, made where it is to
+impl<T: Runnable> TaskBox<T> {
+    /// The task `make` returns, in a block of its own, made where it is to
     /// live: written into the block as it is made rather than made on the
     /// stack and copied there (two calls to `memcpy` for a spawned task).
     /// `make` must not panic (the block would be lost to the cache, not
     /// freed twice). `id` and `shared` are the task's slot and worker, for
-    /// its wakers, and `join_at` [`Head::join_at`]; the task starts out
+    /// its wakers, and `location` where it was spawned; the task starts out
     /// queued.
     #[inline(always)]
-    pub(crate) fn with(
+    pub(crate) fn task(
         id: usize,
-        join_at: u32,
         shared: *const WorkerShared,
+        location: Location,
+        make: impl FnOnce() -> T,
+    ) -> Self {
+        Self::with_vtable(&Tables::<T>::TASK, id, shared, location, make)
+    }
+}
+
+impl<T> TaskBox<T> {
+    /// A value that is not a task, in a block of its own: for the tests of
+    /// the box itself.
+    #[cfg(test)]
+    pub(crate) fn with(id: usize, shared: *const WorkerShared, make: impl FnOnce() -> T) -> Self {
+        let location = std::panic::Location::caller();
+        Self::with_vtable(&Tables::<T>::PLAIN, id, shared, location, make)
+    }
+
+    /// `vtable` is one of [`Tables<T>`]'s: it frees the block as a
+    /// `Block<T>`.
+    #[inline(always)]
+    fn with_vtable(
+        vtable: &'static Vtable,
+        id: usize,
+        shared: *const WorkerShared,
+        location: Location,
         make: impl FnOnce() -> T,
     ) -> Self {
         let layout = Layout::new::<Block<T>>();
@@ -501,14 +737,15 @@ impl<T> TaskBox<T> {
         unsafe {
             let p = ptr.as_ptr();
             ptr::addr_of_mut!((*p).head).write(Head {
-                refs: Cell::new(1),
-                join_at,
-                wakers: AtomicUsize::new(1),
-                id: u32::try_from(id).expect("more than 4 billion tasks on one worker"),
+                refs: Cell::new(OWNER),
                 queued: RunFlag::new(true),
                 escaped: AtomicBool::new(false),
+                state: Cell::new(0),
                 shared,
-                free: free_block::<T>,
+                wakers: AtomicU32::new(1),
+                id: u32::try_from(id).expect("more than 4 billion tasks on one worker"),
+                vtable,
+                location,
             });
             ptr::addr_of_mut!((*p).value).write(make());
         }
@@ -559,15 +796,6 @@ impl<T> TaskBox<T> {
 impl<T: ?Sized> Unpin for TaskBox<T> {}
 
 impl<T: ?Sized> TaskBox<T> {
-    /// Starts loading the block's first two cache lines, the head and the
-    /// value's start (see [`crate::sys::prefetch`]).
-    #[inline(always)]
-    pub(crate) fn prefetch(&self) {
-        let p = self.ptr.as_ptr().cast::<u8>();
-        crate::sys::prefetch(p);
-        crate::sys::prefetch(p.wrapping_add(64));
-    }
-
     /// The block's start, where its head is.
     #[inline(always)]
     pub(crate) fn as_ptr(&self) -> *const u8 {
@@ -602,9 +830,11 @@ impl<T: ?Sized> Clone for TaskBox<T> {
     fn clone(&self) -> Self {
         let refs = &self.head().refs;
         // A task has two references (the executor's and its handle's); a
-        // count that wrapped would free the block under its owners.
-        let n = refs.get().checked_add(1).expect("TaskBox count overflow");
-        refs.set(n);
+        // count that ran into the entries' bits would free the block under
+        // its owners.
+        let n = refs.get();
+        assert!(n & OWNERS != OWNERS, "TaskBox count overflow");
+        refs.set(n + OWNER);
         Self {
             ptr: self.ptr,
             _owns: PhantomData,
@@ -625,33 +855,42 @@ impl<T: ?Sized> Drop for TaskBox<T> {
     #[inline(always)]
     fn drop(&mut self) {
         let head = self.head();
-        let refs = head.refs.get() - 1;
-        if refs != 0 {
+        let refs = head.refs.get() - OWNER;
+        if refs & OWNERS != 0 {
             head.refs.set(refs);
             return;
         }
-        // The layout `with` took the block with: the value's size and
+        // The layout the block was taken with: the value's size and
         // alignment are those of the type it was made as.
         let layout = Layout::for_value(self.block());
         // Lets go of the block even when the value's destructor panics.
         let _release = Release(self.ptr.cast(), layout);
         // SAFETY: this was the last reference of this thread: the value is
-        // dropped once, in place, and not read again; wakers reach only the
-        // head.
+        // dropped once, in place, and not read again; wakers and run-queue
+        // entries reach only the head.
         unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*self.ptr.as_ptr()).value)) };
     }
 }
 
-/// Lets go of the count `refs` held in `wakers` when dropped, even while a
-/// panic unwinds: gives the block back if no waker is left.
+/// Lets go of the last reference of the owning thread when dropped, even
+/// while a panic unwinds: the count it held in `refs` and, unless a
+/// run-queue entry still points to the block (its `drop_entry` then does
+/// this), the count `refs` held in `wakers`, which gives the block back if
+/// no waker is left.
 struct Release(NonNull<Head>, Layout);
 
 impl Drop for Release {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: the head of a block whose value was dropped; this is the
-        // count `refs` held.
+        // last reference `refs` counted. Taken off only now: what the
+        // value's destructor did with the block's entries is in the count.
         let head = unsafe { self.0.as_ref() };
+        let refs = head.refs.get() - OWNER;
+        head.refs.set(refs);
+        if refs != 0 {
+            return;
+        }
         // Without a read-modify-write when no waker is left: none can be
         // made any more (the task cannot be polled), so nobody else can
         // touch the count.
@@ -690,7 +929,7 @@ mod tests {
     }
 
     fn new_box<T>(value: T) -> TaskBox<T> {
-        TaskBox::with(0, 0, ptr::null(), || value)
+        TaskBox::with(0, ptr::null(), || value)
     }
 
     fn free_blocks(layout: Layout) -> usize {
@@ -739,6 +978,92 @@ mod tests {
     }
 
     #[test]
+    fn a_run_queue_entry_keeps_the_block_but_not_the_value() {
+        let layout = Layout::new::<Block<Counted>>();
+        let drops = Rc::new(Cell::new(0));
+        let before = free_blocks(layout);
+        let a = new_box(Counted(drops.clone(), [1; 100]));
+        let head = a.head_ptr();
+        a.head().add_entry();
+        a.head().add_entry();
+        let b = a.clone();
+        drop(a);
+        assert_eq!(drops.get(), 0);
+        drop(b);
+        // The value went with the last reference; the block waits for the
+        // entries, and is not handed out meanwhile.
+        assert_eq!(drops.get(), 1);
+        assert_eq!(free_blocks(layout), before);
+        // SAFETY: the two counts taken above, given back once each.
+        unsafe { Head::drop_entry(head) };
+        assert_eq!(free_blocks(layout), before);
+        // SAFETY: the second of the two counts; the block is live until it.
+        unsafe { Head::drop_entry(head) };
+        assert_eq!(free_blocks(layout), before + 1);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn an_entry_that_goes_first_leaves_the_block_to_its_references() {
+        let layout = Layout::new::<Block<Counted>>();
+        let drops = Rc::new(Cell::new(0));
+        let before = free_blocks(layout);
+        let a = new_box(Counted(drops.clone(), [2; 100]));
+        a.head().add_entry();
+        // SAFETY: the count taken above.
+        unsafe { Head::drop_entry(a.head_ptr()) };
+        assert_eq!(drops.get(), 0);
+        assert_eq!(a.1[0], 2);
+        assert_eq!(free_blocks(layout), before);
+        // A poll through an entry, of a task that goes on.
+        a.head().add_entry();
+        assert!(!a.head().is_gone());
+        a.head().begin_poll();
+        assert!(a.head().is_gone());
+        assert!(!a.head().aborted_in_poll());
+        a.head().end_poll();
+        assert!(!a.head().is_gone());
+        drop(a);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(free_blocks(layout), before + 1);
+    }
+
+    #[test]
+    fn an_abort_during_a_poll_is_only_marked() {
+        let a = new_box([0u8; 24]);
+        let head = a.head();
+        // Not being polled: the caller drops the task itself.
+        assert!(!head.abort_in_poll());
+        assert!(!head.is_gone());
+        head.begin_poll();
+        assert!(!head.aborted_in_poll());
+        assert!(head.abort_in_poll());
+        assert!(head.aborted_in_poll());
+        head.set_done();
+        assert!(head.is_gone());
+    }
+
+    #[test]
+    fn an_entry_gives_the_block_back_after_a_value_that_panicked_in_drop() {
+        struct Bomb(#[allow(dead_code)] [u8; 56]);
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("boom");
+            }
+        }
+        let layout = Layout::new::<Block<Bomb>>();
+        let before = free_blocks(layout);
+        let a = new_box(Bomb([0; 56]));
+        let head = a.head_ptr();
+        a.head().add_entry();
+        assert!(panic::catch_unwind(AssertUnwindSafe(|| drop(a))).is_err());
+        assert_eq!(free_blocks(layout), before);
+        // SAFETY: the count taken above.
+        unsafe { Head::drop_entry(head) };
+        assert_eq!(free_blocks(layout), before + 1);
+    }
+
+    #[test]
     fn gives_the_block_back_when_the_value_panics_in_drop() {
         struct Bomb(#[allow(dead_code)] [u8; 48]);
         impl Drop for Bomb {
@@ -762,7 +1087,7 @@ mod tests {
         assert_eq!(free_blocks(layout), KEEP_BYTES / layout.size());
         // A task larger than KEEP_BYTES is not kept.
         let huge = Layout::new::<Block<[u8; KEEP_BYTES]>>();
-        drop(TaskBox::with(0, 0, ptr::null(), || [0u8; KEEP_BYTES]));
+        drop(TaskBox::with(0, ptr::null(), || [0u8; KEEP_BYTES]));
         assert_eq!(free_blocks(huge), 0);
     }
 
@@ -831,12 +1156,21 @@ mod tests {
 #[cfg(all(test, loom))]
 mod models {
     //! The counts of a task's block ([`Head`]) under loom: the owning
-    //! thread lets go of its references while wakers are dropped on other
-    //! threads, and the block must be given back exactly once, after the
-    //! value was dropped and after every waker's last use of the worker's
-    //! state. A mirror of `Release` and `Head::{clone_waker, drop_waker}`
-    //! with loom's atomics (the real ones are std's): loom reports a data
-    //! race on the cells below if an ordering is too weak.
+    //! thread lets go of its references, and of the run-queue entries that
+    //! point to the block, while wakers are dropped on other threads, and
+    //! the block must be given back exactly once, after the value was
+    //! dropped and after every waker's last use of the worker's state. A
+    //! mirror of `Release`, `Head::release` and
+    //! `Head::{clone_waker, drop_waker}` with loom's atomics (the real ones
+    //! are std's): loom reports a data race on the cells below if an
+    //! ordering is too weak.
+    //!
+    //! The owning thread's own count (`Head::refs`: references and entries)
+    //! is a plain cell that no other thread reads, so the model has only
+    //! what it comes to: the value is dropped when the last reference
+    //! goes, and the count held in `wakers` is let go of when the last of
+    //! the references and entries goes, at once (`Release`) or, with an
+    //! entry left in a run queue, some polls later (`Head::release`).
     //!
     //! `RUSTFLAGS="--cfg loom" cargo test --release --lib taskbox::models`
 
@@ -852,7 +1186,7 @@ mod models {
         worker: UnsafeCell<Option<Arc<AtomicUsize>>>,
         /// The task's value: dropped by the owning thread.
         value: UnsafeCell<u64>,
-        /// The head's plain fields (`free`, `id`, `shared`): read by a waker
+        /// The head's plain fields (`vtable`, `id`, `shared`): read by a waker
         /// before its count goes, written again when the block is reused.
         plain: UnsafeCell<u64>,
         freed: AtomicUsize,
@@ -879,10 +1213,15 @@ mod models {
             }
         }
 
-        /// `TaskBox`'s drop of the last reference of the owning thread and
-        /// `Release`.
-        fn drop_local(&self) {
+        /// `TaskBox`'s drop of the last reference of the owning thread:
+        /// the value goes.
+        fn drop_value(&self) {
             self.value.with_mut(|v| unsafe { *v = 0 });
+        }
+
+        /// `Release` (the last reference, with no run-queue entry left)
+        /// or `Head::release` (the last entry, after the references).
+        fn release(&self) {
             if self.wakers.load(Ordering::Acquire) == 1
                 || self.wakers.fetch_sub(1, Ordering::AcqRel) == 1
             {
@@ -900,7 +1239,10 @@ mod models {
         }
     }
 
-    fn model(foreign: usize) {
+    /// `foreign` wakers on other threads; with `entry`, a run-queue entry
+    /// outlives the owning thread's references, and gives the block back
+    /// when its turn comes.
+    fn model(foreign: usize, entry: bool) {
         loom::model(move || {
             let worker = Arc::new(AtomicUsize::new(0));
             let block = Arc::new(Block {
@@ -921,7 +1263,13 @@ mod models {
                     thread::spawn(move || b.wake_and_drop(&w))
                 })
                 .collect();
-            block.drop_local();
+            block.drop_value();
+            if entry {
+                // The worker goes on (other tasks' polls) until the stale
+                // entry's turn.
+                thread::yield_now();
+            }
+            block.release();
             for t in threads {
                 t.join().unwrap();
             }
@@ -932,11 +1280,21 @@ mod models {
 
     #[test]
     fn one_waker_on_another_thread() {
-        model(1);
+        model(1, false);
     }
 
     #[test]
     fn two_wakers_on_other_threads() {
-        model(2);
+        model(2, false);
+    }
+
+    #[test]
+    fn one_waker_on_another_thread_and_a_run_queue_entry() {
+        model(1, true);
+    }
+
+    #[test]
+    fn two_wakers_on_other_threads_and_a_run_queue_entry() {
+        model(2, true);
     }
 }

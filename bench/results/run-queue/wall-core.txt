@@ -1,0 +1,26 @@
+workload   build     median      min      max   ns per operation, wall clock
+spawn      before      58.1     51.5     80.1
+spawn      after       53.7     51.1     59.6
+spawn      change     -7.6%  (min to min -0.8%)
+yield      before      16.8     15.5     24.6
+yield      after       12.7     11.8     13.0
+yield      change    -24.6%  (min to min -24.1%)
+pingpong   before     163.8    160.2    181.0
+pingpong   after      161.5    156.6    180.9
+pingpong   change     -1.4%  (min to min -2.2%)
+chain      before      93.3     80.1    115.1
+chain      after       83.7     79.7    112.9
+chain      change    -10.3%  (min to min -0.5%)
+oneshot    before     123.6    119.5    132.3
+oneshot    after      122.4    120.1    134.2
+oneshot    change     -1.0%  (min to min +0.5%)
+mpsc       before      26.0     24.6     27.9
+mpsc       after       25.9     24.6     26.6
+mpsc       change     -0.5%  (min to min +0.2%)
+bounded    before      49.9     46.5     60.5
+bounded    after       47.7     46.7     50.2
+bounded    change     -4.2%  (min to min +0.3%)
+
+real	5m46.595s
+user	0m7.073s
+sys	0m0.202s
