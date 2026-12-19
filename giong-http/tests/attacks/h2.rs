@@ -989,7 +989,13 @@ fn http2_bomb_of_near_empty_fields_behind_a_zero_window() {
     // Nothing waits for the window: the connections hold what idle ones do.
     held_falls_to(&target, &before, 256 * KIB, "HTTP/2 Bomb, answered");
     drop(conns);
-    held_falls_to(&target, &before, 64 * KIB, "HTTP/2 Bomb, closed");
+    // What a closed connection leaves is its buffers, which the worker
+    // keeps for the next connection: the one it read into and two for its
+    // output (one of them being written), 16 KiB each at most (a larger one
+    // is freed). How far each grew depends on how much of the flood one
+    // read and one write took, so on the machine: 37 to 84 KB measured.
+    const POOLED: u64 = CONNS as u64 * 3 * 16 * KIB;
+    held_falls_to(&target, &before, POOLED + 64 * KIB, "HTTP/2 Bomb, closed");
 }
 
 /// The same bomb from a client that knows the limit: every stream stays
