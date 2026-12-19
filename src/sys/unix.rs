@@ -519,7 +519,7 @@ pub(crate) unsafe fn send_nowait(fd: RawSock, buf: *const u8, len: usize) -> isi
 /// # Safety
 ///
 /// `msg` must point at a live header whose pointers are valid.
-#[cfg(feature = "unstable-udp-offload")]
+#[cfg(any(feature = "unstable-udp-offload", target_os = "linux"))]
 #[inline(always)]
 pub(crate) unsafe fn sendmsg_nowait(fd: RawSock, msg: *const super::MsgHdr) -> isize {
     libc::sendmsg(fd, msg, super::MSG_NOSIGNAL | SEND_DONTWAIT)

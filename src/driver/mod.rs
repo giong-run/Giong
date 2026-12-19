@@ -1539,8 +1539,9 @@ impl Driver {
     }
 
     /// [`try_send_to`](Self::try_send_to) for a prepared message (control
-    /// data such as `UDP_SEGMENT`): `sendmsg(2)`.
-    #[cfg(feature = "unstable-udp-offload")]
+    /// data such as `UDP_SEGMENT`, or the pieces of a large vectored stream
+    /// send): `sendmsg(2)`.
+    #[cfg(any(feature = "unstable-udp-offload", target_os = "linux"))]
     pub(crate) fn try_sendmsg(&mut self, fd: RawSock, msg: *const MsgHdr) -> Option<i32> {
         #[cfg(feature = "unstable-record")]
         if crate::record::on() {
@@ -1549,7 +1550,7 @@ impl Driver {
         self.try_sendmsg_now(fd, msg)
     }
 
-    #[cfg(feature = "unstable-udp-offload")]
+    #[cfg(any(feature = "unstable-udp-offload", target_os = "linux"))]
     fn try_sendmsg_now(&mut self, fd: RawSock, msg: *const MsgHdr) -> Option<i32> {
         if self.blocks_direct_send() {
             return None;
