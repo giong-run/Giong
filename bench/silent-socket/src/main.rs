@@ -6,8 +6,10 @@
 //! Each wave starts `TASKS` tasks that wait `WAIT_MS` and give up, and ends
 //! when all have. Prints the process's resident memory and the time after
 //! each wave: both must stay level, since nothing is left of a wave when
-//! it is over. One worker; the driver is the runtime's choice
-//! (`GIONG_DRIVER=epoll` for the other one on Linux).
+//! it is over. The last line, `end`, is printed when the runtime has shut
+//! down: the time between it and the last wave is what the worker took to
+//! end. One worker; the driver is the runtime's choice (`GIONG_DRIVER=epoll`
+//! for the other one on Linux).
 //!
 //! ```sh
 //! cd bench/silent-socket && cargo run --release -- recv_from
@@ -47,13 +49,13 @@ fn main() {
         matches!(what.as_str(), "recv_from" | "read_from" | "accept"),
         "the first argument is recv_from, read_from or accept"
     );
+    let start = Instant::now();
     giong::block_on(async move {
         let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").expect("bind"));
         let listener = Rc::new(TcpListener::bind("127.0.0.1:0").expect("bind"));
         let wait = Duration::from_millis(WAIT_MS);
         println!("wave,rss_kib,seconds");
-        println!("0,{},0.000", rss_kib());
-        let start = Instant::now();
+        println!("0,{},{:.3}", rss_kib(), start.elapsed().as_secs_f64());
         for wave in 1..=waves {
             let waiting: Vec<_> = (0..tasks)
                 .map(|_| {
@@ -84,4 +86,5 @@ fn main() {
             );
         }
     });
+    println!("end,{},{:.3}", rss_kib(), start.elapsed().as_secs_f64());
 }
