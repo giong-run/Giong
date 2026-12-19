@@ -35,12 +35,31 @@ pub enum Engine {
     Sglang,
     /// Any other server of the OpenAI API: OpenAI API only.
     OpenAiCompatible,
+    /// OpenAI's own API (`https://api.openai.com`), or a service that is
+    /// used as it is: OpenAI API only. The backend's key goes as
+    /// `Authorization: Bearer` alone; a `401` to it is `GIONG-E4419`.
+    OpenAi,
+    /// Anthropic's own API (`https://api.anthropic.com`): the Messages API,
+    /// with the backend's key as `x-api-key` and an `anthropic-version`
+    /// when the client sent none; a request in the OpenAI API goes to
+    /// Anthropic's OpenAI compatibility endpoint as it is, with the key as
+    /// `Authorization: Bearer`. A `401` to the key is `GIONG-E4419`.
+    Anthropic,
 }
 
 impl Engine {
     /// Whether the engine answers `/v1/messages` itself.
     pub(crate) fn speaks_anthropic(self) -> bool {
-        !matches!(self, Engine::Mlx | Engine::OpenAiCompatible)
+        !matches!(
+            self,
+            Engine::Mlx | Engine::OpenAiCompatible | Engine::OpenAi
+        )
+    }
+
+    /// Whether it is a provider's own API ([`Engine::OpenAi`],
+    /// [`Engine::Anthropic`]) and not an engine someone runs.
+    pub(crate) fn is_cloud(self) -> bool {
+        matches!(self, Engine::OpenAi | Engine::Anthropic)
     }
 
     fn from_name(name: &str) -> Option<Engine> {
@@ -52,6 +71,8 @@ impl Engine {
             "vllm" => Engine::Vllm,
             "sglang" => Engine::Sglang,
             "openai_compatible" => Engine::OpenAiCompatible,
+            "openai" => Engine::OpenAi,
+            "anthropic" => Engine::Anthropic,
             _ => return None,
         })
     }
@@ -66,6 +87,8 @@ impl Engine {
             Engine::Vllm => "vllm",
             Engine::Sglang => "sglang",
             Engine::OpenAiCompatible => "openai_compatible",
+            Engine::OpenAi => "openai",
+            Engine::Anthropic => "anthropic",
         }
     }
 }
@@ -92,6 +115,7 @@ pub struct Backend {
     /// `api_key` or `api_key_file`'s key, set when the gateway is built.
     pub(crate) upstream_key: Option<crate::secret::UpstreamKey>,
     pub(crate) launch: Option<Launch>,
+    pub(crate) cache_hints: bool,
 }
 
 impl Backend {
@@ -108,6 +132,7 @@ impl Backend {
             api_key_file: None,
             upstream_key: None,
             launch: None,
+            cache_hints: false,
         }
     }
 
@@ -168,6 +193,40 @@ impl Backend {
     /// `{port}` for a port the gateway picks.
     pub fn launch(mut self, launch: Launch) -> Backend {
         self.launch = Some(launch);
+        self
+    }
+
+    /// Whether the gateway marks a request for the provider's prompt cache
+    /// when the client did not (default `false`): the one case where the
+    /// gateway changes a request's body beyond its `model`. Only for
+    /// [`Engine::Anthropic`] and [`Engine::OpenAi`]; [`Builder::build`]
+    /// refuses it on another engine.
+    ///
+    /// For Anthropic's Messages API, a request with no `cache_control`
+    /// anywhere is marked where the gateway has seen its prompt repeat.
+    /// From the second request with the same tools and `system`, the last
+    /// block of the `system` (or, without a `system`, the last tool) gets
+    /// a `cache_control`, so that requests that share them read them from
+    /// the cache. A request whose messages go on from those of a request
+    /// sent before gets a top-level `cache_control` (Anthropic's automatic
+    /// caching), so that each turn of a conversation reads the turns
+    /// before it. A request that sets any `cache_control` itself goes on
+    /// as it is. The gateway remembers what it sent since it started, as
+    /// 16,384 digests in 128 KiB.
+    ///
+    /// For OpenAI's Chat Completions, a request without a
+    /// `prompt_cache_key` gets one made from its tools and its leading
+    /// system and developer messages, so that requests with that prefix
+    /// are routed to the same cache.
+    ///
+    /// The cost: Anthropic charges a prompt written to the cache more than
+    /// one it only reads (1.25 times the input price at the time of
+    /// writing). A prompt sent only once is never marked, so it costs the
+    /// same; a prompt sent exactly twice costs more with hints than
+    /// without (the second request writes it and none reads it), and so
+    /// does the new part of a conversation's last turn.
+    pub fn cache_hints(mut self, on: bool) -> Backend {
+        self.cache_hints = on;
         self
     }
 }
@@ -606,6 +665,15 @@ impl Builder {
                         m.name, b.url
                     ));
                 }
+                if b.cache_hints && !b.engine.is_cloud() {
+                    return bad(format!(
+                        "model \"{}\": backend {} has cache_hints, which mark requests for \
+                         the prompt cache of the engines openai and anthropic: its engine is {}",
+                        m.name,
+                        b.url,
+                        b.engine.name()
+                    ));
+                }
                 match &b.launch {
                     None if b.url.contains("{port}") => {
                         return bad(format!(
@@ -816,7 +884,8 @@ fn backend(v: &Value, at: &str) -> Result<Backend, Error> {
                 b.engine = Engine::from_name(name).ok_or_else(|| {
                     wrong(
                         &here,
-                        "one of auto, llama_cpp, ollama, mlx, vllm, sglang, openai_compatible",
+                        "one of auto, llama_cpp, ollama, mlx, vllm, sglang, openai_compatible, \
+                         openai, anthropic",
                     )
                 })?;
             }
@@ -828,6 +897,9 @@ fn backend(v: &Value, at: &str) -> Result<Backend, Error> {
             "api_key" => b.api_key = Some(string(v, &here)?.to_owned()),
             "api_key_file" => b.api_key_file = Some(string(v, &here)?.into()),
             "launch" => b.launch = Some(launch(v, &here)?),
+            "cache_hints" => {
+                b.cache_hints = v.as_bool().ok_or_else(|| wrong(&here, "true or false"))?
+            }
             other => return unknown(&format!("{at}.{other}")),
         }
     }
@@ -914,6 +986,49 @@ mod tests {
         let e = from_json(bad.as_bytes()).err().unwrap();
         assert!(e.detail().contains("fifo, fair_by_key"), "{e}");
         assert_eq!(QueueOrder::default().name(), "fifo");
+    }
+
+    #[test]
+    fn cloud_engines_and_cache_hints_are_read() {
+        let b = from_json(
+            br#"{"models": [{"name": "m", "backends": [
+              {"url": "https://api.anthropic.com", "engine": "anthropic", "cache_hints": true},
+              {"url": "https://api.openai.com", "engine": "openai"}]}]}"#,
+        )
+        .unwrap();
+        let backends = &b.models[0].backends;
+        assert_eq!(backends[0].engine, Engine::Anthropic);
+        assert!(backends[0].cache_hints);
+        assert_eq!(backends[1].engine, Engine::OpenAi);
+        assert!(!backends[1].cache_hints, "off unless asked for");
+        assert!(b.build().is_ok());
+        for engine in [Engine::OpenAi, Engine::Anthropic] {
+            assert_eq!(Engine::from_name(engine.name()), Some(engine));
+            assert!(engine.is_cloud());
+        }
+        assert!(!Engine::OpenAi.speaks_anthropic());
+        assert!(Engine::Anthropic.speaks_anthropic());
+        assert!(!Engine::LlamaCpp.is_cloud());
+
+        // Hints are the two providers' own: a local engine has no such cache.
+        let local = Builder::default().model(
+            Model::new("m").backend(
+                Backend::url("http://127.0.0.1:8080")
+                    .engine(Engine::Vllm)
+                    .cache_hints(true),
+            ),
+        );
+        let e = local.build().err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.detail().contains("has cache_hints"), "{e}");
+        assert!(e.detail().contains("its engine is vllm"), "{e}");
+        let e = from_json(
+            br#"{"models": [{"name": "m", "backends": [
+              {"url": "https://api.openai.com", "engine": "openai", "cache_hints": 1}]}]}"#,
+        )
+        .err()
+        .unwrap();
+        assert!(e.detail().contains("true or false"), "{e}");
     }
 
     #[test]

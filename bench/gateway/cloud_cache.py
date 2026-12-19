@@ -1,0 +1,264 @@
+"""The client of bench/gateway-cloud-cache.sh: sends the same requests to a
+provider through two models of one giong-gateway, one with cache_hints off
+(`plain`) and one with it on (`hints`), and prints what the provider's
+`usage` says was read from and written to its prompt cache.
+
+    cloud_cache.py run ADDR PROVIDER MODEL_PLAIN MODEL_HINTS LABEL
+    cloud_cache.py summary RAW
+
+PROVIDER is anthropic (/v1/messages) or openai (/v1/chat/completions).
+Settings come from the environment (see the script). `run` prints one
+key=value line per request; `summary` turns such lines into a table.
+
+Every (run, arm, workload) starts its system prompt with a text of its own,
+so no arm reads what another wrote and no run reads an earlier run's cache.
+
+Workloads
+  shared        REQUESTS requests, one every INTERVAL seconds, that share
+                the tools and a system prompt of PREFIX_WORDS words and
+                differ in the user's question.
+  shared_fast   (openai) the same at FAST_RATE requests a minute, above the
+                15 a minute per prefix and key that OpenAI's guide names.
+  conversation  CONVERSATIONS conversations of TURNS turns; a turn sends
+                every turn before it and TURN_WORDS new words, one every
+                INTERVAL seconds. The assistant's turns are fixed text, so
+                both arms send the same bytes.
+  once          (anthropic) ONCE requests whose whole prompt is their own
+                and is never sent again: the gateway marks only what it
+                has seen repeat, so these must cost the same in both arms.
+"""
+import http.client
+import json
+import os
+import random
+import sys
+import threading
+import time
+
+VOCAB = ("the of and to in is that for it as with on be at by this from or an are not have "
+         "one can all more if when which their has will each about how up out them then she "
+         "many some so these would other into two could time than first been its who now "
+         "people my made over did down only way find use may water long little very after "
+         "words called just where most know get through back much before go good new write "
+         "our me man too any day same right look think also around another came come work "
+         "three must because does part even place well such here take why help put different "
+         "away again off went old number great tell men say small every found still between "
+         "name should home big give air line set own under read last never us left end along "
+         "while might next sound below saw something thought both few those always show large "
+         "often together asked house world going want school important until form food keep "
+         "children feet land side without boy once animal life enough took four head above "
+         "kind began almost live page got earth need far hand high year mother light country "
+         "father let night picture being study second soon story since white ever paper hard "
+         "near sentence better best across during today however sure knew try told young sun "
+         "thing whole hear example heard several change answer room sea against top turned "
+         "learn point city play toward five himself usually money seen car morning").split()
+
+
+def env(name, default):
+    return type(default)(os.environ.get(name, default))
+
+
+def words(rng, n):
+    return " ".join(rng.choice(VOCAB) for _ in range(n))
+
+
+def tools(provider):
+    out = []
+    for name, what in (("read_file", "Reads a file of the workspace and returns its lines."),
+                       ("search", "Searches the workspace for a pattern and returns the matches."),
+                       ("run", "Runs a command in the workspace and returns what it printed.")):
+        schema = {"type": "object",
+                  "properties": {"arg": {"type": "string", "description": "the path, pattern or command"}},
+                  "required": ["arg"]}
+        if provider == "anthropic":
+            out.append({"name": name, "description": what, "input_schema": schema})
+        else:
+            out.append({"type": "function",
+                        "function": {"name": name, "description": what, "parameters": schema}})
+    return out
+
+
+def body(provider, model, system, turns):
+    """`turns` is a list of (role, text)."""
+    messages = [{"role": role, "content": text} for role, text in turns]
+    if provider == "anthropic":
+        return {"model": model, "max_tokens": MAX_TOKENS, "system": system,
+                "tools": tools(provider), "messages": messages}
+    return {"model": model, "max_completion_tokens": MAX_TOKENS, "tools": tools(provider),
+            "messages": [{"role": "system", "content": system}] + messages}
+
+
+def usage(provider, answer):
+    """(tokens computed at full price, read from the cache, written to it, output)."""
+    u = answer.get("usage") or {}
+    if provider == "anthropic":
+        return (u.get("input_tokens", 0), u.get("cache_read_input_tokens", 0),
+                u.get("cache_creation_input_tokens", 0), u.get("output_tokens", 0))
+    read = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    return (u.get("prompt_tokens", 0) - read, read, 0, u.get("completion_tokens", 0))
+
+
+LOCK = threading.Lock()
+
+
+def send(addr, provider, request, tag):
+    host, port = addr.split(":")
+    path = "/v1/messages" if provider == "anthropic" else "/v1/chat/completions"
+    data = json.dumps(request).encode()
+    start = time.perf_counter()
+    status, code, parts = 0, "", (0, 0, 0, 0)
+    try:
+        conn = http.client.HTTPConnection(host, int(port), timeout=600)
+        conn.request("POST", path, data, {"content-type": "application/json"})
+        resp = conn.getresponse()
+        text = resp.read()
+        status = resp.status
+        code = resp.getheader("giong-error") or ""
+        if status == 200:
+            parts = usage(provider, json.loads(text))
+        else:
+            # A provider's refusal says why (a rate limit, a model's name): the
+            # first line of it goes to stderr, never a header.
+            sys.stderr.write(f"{tag} status={status} {text[:300]!r}\n")
+        conn.close()
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        sys.stderr.write(f"{tag} failed: {e}\n")
+    ms = (time.perf_counter() - start) * 1000
+    with LOCK:
+        print(f"{tag} status={status} error={code or '-'} ms={ms:.0f} input={parts[0]} "
+              f"cache_read={parts[1]} cache_write={parts[2]} output={parts[3]}", flush=True)
+
+
+def paced(count, interval, job):
+    """Starts job(n) every `interval` seconds, each on a thread of its own, and
+    waits for all: a slow answer does not delay the next request."""
+    threads = []
+    begin = time.perf_counter()
+    for n in range(count):
+        wait = begin + n * interval - time.perf_counter()
+        if wait > 0:
+            time.sleep(wait)
+        t = threading.Thread(target=job, args=(n,))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+
+
+def run(addr, provider, models, label):
+    run_id = f"{label}-{int(time.time())}"
+    content = random.Random(SEED)
+    prefix = words(content, PREFIX_WORDS)
+    questions = [words(content, 30) for _ in range(max(REQUESTS, FAST_REQUESTS, ONCE))]
+    steps = [[words(content, TURN_WORDS) for _ in range(TURNS)] for _ in range(CONVERSATIONS)]
+    once = [words(content, PREFIX_WORDS) for _ in range(ONCE)]
+    workloads = ["shared", "conversation"]
+    workloads += ["once"] if provider == "anthropic" else ["shared_fast"]
+    workloads = [w for w in workloads if not ONLY or w in ONLY]
+    for workload in workloads:
+        # The arms take turns going first, so neither always meets the
+        # provider at the same moment of the run.
+        arms = ["plain", "hints"] if workloads.index(workload) % 2 == 0 else ["hints", "plain"]
+        for arm in arms:
+            model = models[arm]
+            own = f"Run {run_id}, {arm}, {workload}. "
+            tag = f"provider={provider} model={label} arm={arm} workload={workload}"
+            if workload in ("shared", "shared_fast"):
+                count = REQUESTS if workload == "shared" else FAST_REQUESTS
+                interval = INTERVAL if workload == "shared" else 60.0 / FAST_RATE
+                system = own + prefix
+                paced(count, interval, lambda n: send(
+                    addr, provider, body(provider, model, system, [("user", questions[n])]),
+                    f"{tag} n={n}"))
+            elif workload == "once":
+                paced(ONCE, INTERVAL, lambda n: send(
+                    addr, provider,
+                    body(provider, model, f"{own}Request {n}. {once[n]}", [("user", questions[n])]),
+                    f"{tag} n={n}"))
+            else:
+                for c in range(CONVERSATIONS):
+                    system = f"{own}Conversation {c}. {prefix}"
+                    turns = []
+                    for t in range(TURNS):
+                        begin = time.perf_counter()
+                        turns.append(("user", steps[c][t]))
+                        send(addr, provider, body(provider, model, system, turns),
+                             f"{tag} n={c}.{t}")
+                        turns.append(("assistant", f"Noted, step {t} of conversation {c} is done."))
+                        rest = INTERVAL - (time.perf_counter() - begin)
+                        if rest > 0 and t + 1 < TURNS:
+                            time.sleep(rest)
+
+
+def summary(raw):
+    rows = []
+    for line in open(raw):
+        if line.startswith("provider="):
+            rows.append(dict(kv.split("=", 1) for kv in line.split()))
+    keys = []
+    for r in rows:
+        k = (r["provider"], r["model"], r["workload"])
+        if k not in keys:
+            keys.append(k)
+    print("Tokens are sums over the requests that got an answer. `price` is what the prompts cost "
+          "in tokens at the full input price: tokens computed, plus those written to the cache "
+          f"times {WRITE_PRICE} (Anthropic), plus those read from it times the provider's price for a "
+          f"read ({ANTHROPIC_READ_PRICE} Anthropic, {OPENAI_READ_PRICE} OpenAI as set for this run).\n")
+    print("| provider | model | workload | arm | answers | errors | prompt tokens | read from cache | "
+          "written to cache | price | against plain | median ms |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for provider, model, workload in keys:
+        base = None
+        for arm in ("plain", "hints"):
+            rs = [r for r in rows if (r["provider"], r["model"], r["workload"], r["arm"]) ==
+                  (provider, model, workload, arm)]
+            ok = [r for r in rs if r["status"] == "200"]
+            if not rs:
+                continue
+            computed = sum(int(r["input"]) for r in ok)
+            read = sum(int(r["cache_read"]) for r in ok)
+            written = sum(int(r["cache_write"]) for r in ok)
+            total = computed + read + written
+            read_price = ANTHROPIC_READ_PRICE if provider == "anthropic" else OPENAI_READ_PRICE
+            price = computed + WRITE_PRICE * written + read_price * read
+            if arm == "plain":
+                base = price
+            against = f"{price / base:.2f}x" if base else "-"
+            ms = sorted(float(r["ms"]) for r in ok)
+            median = f"{ms[len(ms) // 2]:.0f}" if ms else "-"
+            share = f"{read} ({100 * read / total:.0f}%)" if total else "0"
+            print(f"| {provider} | {model} | {workload} | {arm} | {len(ok)} | {len(rs) - len(ok)} | "
+                  f"{total} | {share} | {written} | {price:.0f} | {against} | {median} |")
+    refused = [r for r in rows if r["workload"] == "refused_key"]
+    if refused:
+        print("\nA key the provider does not know, through the gateway:\n")
+        for r in refused:
+            print(f"- {r['provider']}: status {r['status']}, `giong-error: {r['error']}`")
+
+
+MAX_TOKENS = env("MAX_TOKENS", 32)
+PREFIX_WORDS = env("PREFIX_WORDS", 6000)
+REQUESTS = env("REQUESTS", 20)
+INTERVAL = env("INTERVAL", 8.0)
+FAST_REQUESTS = env("FAST_REQUESTS", 30)
+FAST_RATE = env("FAST_RATE", 30.0)
+CONVERSATIONS = env("CONVERSATIONS", 3)
+TURNS = env("TURNS", 10)
+TURN_WORDS = env("TURN_WORDS", 300)
+ONCE = env("ONCE", 10)
+SEED = env("SEED", 1)
+ONLY = os.environ.get("ONLY", "").split()
+WRITE_PRICE = env("WRITE_PRICE", 1.25)
+ANTHROPIC_READ_PRICE = env("ANTHROPIC_READ_PRICE", 0.1)
+OPENAI_READ_PRICE = env("OPENAI_READ_PRICE", 0.1)
+
+if __name__ == "__main__":
+    if sys.argv[1] == "summary":
+        summary(sys.argv[2])
+    elif sys.argv[1] == "refused":
+        addr, provider, model = sys.argv[2:5]
+        send(addr, provider, body(provider, model, "hi", [("user", "hi")]),
+             f"provider={provider} model=- arm=- workload=refused_key n=0")
+    else:
+        addr, provider, plain, hints, label = sys.argv[2:7]
+        run(addr, provider, {"plain": plain, "hints": hints}, label)

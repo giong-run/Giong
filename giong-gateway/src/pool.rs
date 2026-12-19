@@ -92,6 +92,8 @@ struct Health {
     /// An engine the gateway starts itself that is not running: requests
     /// wait for it (and start it).
     held: bool,
+    /// Its last failure was a provider refusing the backend's API key.
+    refused: bool,
 }
 
 /// What became of a request on an engine, when the gateway knows.
@@ -99,6 +101,9 @@ struct Health {
 enum Outcome {
     Succeeded,
     Failed,
+    /// A provider refused the backend's API key: set aside as a failed
+    /// engine is, and said so to the requests refused meanwhile.
+    Refused,
     /// It is loading its model: not to be asked again for this long.
     Loading(Duration),
 }
@@ -161,6 +166,13 @@ impl Slot {
     /// it is set aside when the slot is given back.
     pub(crate) fn failed(&mut self) {
         self.outcome = Some(Outcome::Failed);
+    }
+
+    /// A provider answered `401` to the backend's API key: the engine is
+    /// set aside as a failed one is, and while every engine of the model
+    /// is, requests are refused with `GIONG-E4419` rather than `E4402`.
+    pub(crate) fn refused(&mut self) {
+        self.outcome = Some(Outcome::Refused);
     }
 
     /// The engine is loading its model: requests are kept off it for
@@ -624,7 +636,8 @@ impl Pool {
         }
     }
 
-    /// `GIONG-E4402`, naming each engine and when it is tried again.
+    /// `GIONG-E4402`, naming each engine and when it is tried again; or
+    /// `GIONG-E4419` when what every engine failed on was its API key.
     fn no_engine(&self, st: &State) -> Error {
         let now = Instant::now();
         let engines: Vec<String> = self
@@ -635,11 +648,24 @@ impl Pool {
                 let back = h
                     .out_until
                     .map_or(0, |t| t.saturating_duration_since(now).as_millis());
-                format!("{url} ({} failures, tried again in {back} ms)", h.fails)
+                if h.refused {
+                    format!(
+                        "{url} (refused the backend's API key, {} failures, tried again in \
+                         {back} ms)",
+                        h.fails
+                    )
+                } else {
+                    format!("{url} ({} failures, tried again in {back} ms)", h.fails)
+                }
             })
             .collect();
+        let kind = if st.health.iter().all(|h| h.refused) {
+            ErrorKind::UpstreamKeyRefused
+        } else {
+            ErrorKind::NoHealthyEngine
+        };
         Error::new(
-            ErrorKind::NoHealthyEngine,
+            kind,
             format!(
                 "model \"{}\": every engine failed its last request: {}",
                 self.name,
@@ -661,8 +687,9 @@ impl Pool {
                     ..Health::default()
                 }
             }
-            Some(Outcome::Failed) => {
+            Some(Outcome::Failed | Outcome::Refused) => {
                 h.loading = false;
+                h.refused = outcome == Some(Outcome::Refused);
                 h.fails = h.fails.saturating_add(1);
                 let backoff = FIRST_BACKOFF
                     .saturating_mul(1 << (h.fails - 1).min(5))
@@ -675,8 +702,10 @@ impl Pool {
             }
             None => {}
         }
-        let watch = matches!(outcome, Some(Outcome::Failed | Outcome::Loading(_)))
-            && !h.watched
+        let watch = matches!(
+            outcome,
+            Some(Outcome::Failed | Outcome::Refused | Outcome::Loading(_))
+        ) && !h.watched
             && !self.checks.is_empty();
         if watch {
             h.watched = true;

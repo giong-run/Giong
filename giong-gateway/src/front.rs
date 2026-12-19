@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use giong_http::client::{Client, ErrorKind as ClientErrorKind, StreamingResponse};
 use giong_http::{Body, BodySender, Request, Response};
 
+use crate::cloud;
 use crate::error::{Error, ErrorKind};
 use crate::health;
 use crate::launch::Phase;
@@ -413,8 +414,25 @@ async fn answer(
             req, body, scanned, name, model, backend, upstream, translate,
         )
         .await?;
+        let mut refused = false;
         let failed = match sent {
+            Ok(answer) if answer.status() == 401 && backend.engine.is_cloud() => {
+                // The provider refused the backend's key, not the client's:
+                // its answer is not the client's to read.
+                refused_key(backend);
+                refused = true;
+                Failed::Error(cloud::key_refused(
+                    &model.name,
+                    backend.engine,
+                    &backend.url,
+                    backend.upstream_key.is_some(),
+                ))
+            }
             Ok(answer) if !matches!(answer.status(), 502..=504) => {
+                if answer.status() == 401 {
+                    // An engine someone runs: its 401 goes to the client.
+                    refused_key(backend);
+                }
                 slot.succeeded();
                 break (answer, backend, translate);
             }
@@ -443,7 +461,11 @@ async fn answer(
             Err(e) => Failed::Error(e),
         };
         // Nothing has reached the client yet: another engine may answer.
-        slot.failed();
+        if refused {
+            slot.refused();
+        } else {
+            slot.failed();
+        }
         tried.push(slot.backend());
         let next = model.pool.try_take(prompt.as_ref(), &tried);
         match (failed, next) {
@@ -531,6 +553,14 @@ async fn answer(
     watch.sent(&whole);
     watch.whole(&whole);
     Ok(resp.body(whole))
+}
+
+/// `backend`'s engine answered `401` to its key: a key file is read again
+/// for the next request, in case it holds a new key by then.
+fn refused_key(backend: &Backend) {
+    if let Some(key) = &backend.upstream_key {
+        key.forget();
+    }
 }
 
 /// A receipt for the answer of `model`'s engine `engine` to the request
@@ -666,13 +696,40 @@ async fn send(
             ));
         }
         let body = translate::request(body, backend.engine_model.as_deref())?;
+        let body = if backend.cache_hints {
+            cloud::hint_translated(body)
+        } else {
+            body
+        };
         (body, "/v1/chat/completions")
     } else {
-        let body = match (&backend.engine_model, &scanned.model_span) {
+        // The marks for the provider's prompt cache, when the backend asks
+        // for them: the only change to a body beyond its model's name.
+        let mut edits = Vec::new();
+        if backend.cache_hints {
+            cloud::hints(backend.engine, upstream, body, scanned, &mut edits);
+        }
+        let renamed = match (&backend.engine_model, &scanned.model_span) {
             (Some(engine_model), Some(span)) if engine_model != name => {
-                scan::replace_model(body, span.clone(), engine_model)
+                Some((span.clone(), engine_model))
             }
-            _ => body.to_vec(),
+            _ => None,
+        };
+        let body = match renamed {
+            Some((span, engine_model)) if edits.is_empty() => {
+                scan::replace_model(body, span, engine_model)
+            }
+            Some((span, engine_model)) => {
+                let mut quoted = String::with_capacity(engine_model.len() + 2);
+                giong_json::write_str(&mut quoted, engine_model);
+                edits.push(scan::Edit {
+                    at: span,
+                    with: quoted.into_bytes(),
+                });
+                scan::apply(body, edits)
+            }
+            None if edits.is_empty() => body.to_vec(),
+            None => scan::apply(body, edits),
         };
         (body, upstream)
     };
@@ -693,11 +750,12 @@ async fn send(
             }
         }
     }
+    if cloud::needs_version(backend.engine, upstream) && req.header("anthropic-version").is_none() {
+        out = out.header("anthropic-version", cloud::ANTHROPIC_VERSION);
+    }
     if let Some(key) = &backend.upstream_key {
-        out = key.with(|key| {
-            out.header("authorization", format!("Bearer {key}"))
-                .header("x-api-key", key)
-        });
+        let form = cloud::KeyForm::of(backend.engine, upstream);
+        out = key.with(|key| form.put(out, key));
     }
     Ok(out
         .body(body)
