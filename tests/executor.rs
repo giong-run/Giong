@@ -906,6 +906,249 @@ fn a_stale_waker_does_not_wake_the_next_task_in_its_slot() {
     });
 }
 
+/// A task that is aborted while it waits in the run queue is not polled
+/// again, and the queue's entry for it does no harm when its turn comes:
+/// the tasks spawned next, which take its slot (and its block's size), are
+/// each polled as they should be.
+#[test]
+fn a_task_aborted_while_it_is_queued_leaves_a_stale_entry_that_is_skipped() {
+    giong::block_on(async {
+        for detach in [false, true] {
+            let polls = Rc::new(Cell::new(0));
+            let waker: Rc<RefCell<Option<std::task::Waker>>> = Rc::default();
+            let (p, w) = (polls.clone(), waker.clone());
+            let task = giong::spawn(std::future::poll_fn(move |cx| {
+                p.set(p.get() + 1);
+                *w.borrow_mut() = Some(cx.waker().clone());
+                std::task::Poll::<()>::Pending
+            }));
+            giong::yield_now().await;
+            assert_eq!(polls.get(), 1);
+            // Queued, then aborted before its turn.
+            waker.borrow().as_ref().unwrap().wake_by_ref();
+            task.abort();
+            assert!(task.is_finished());
+            if detach {
+                // The queue's entry is then all that holds the block
+                // (besides the waker, dropped next).
+                drop(task);
+                waker.borrow_mut().take();
+            }
+            // Tasks of the same size, spawned while the stale entry waits.
+            let others = Rc::new(Cell::new(0));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (o, w) = (others.clone(), waker.clone());
+                    giong::spawn(std::future::poll_fn(move |_| {
+                        o.set(o.get() + 1);
+                        // Keeps the future the size of the aborted one.
+                        let _ = &w;
+                        std::task::Poll::Ready(())
+                    }))
+                })
+                .collect();
+            for _ in 0..4 {
+                giong::yield_now().await;
+            }
+            assert_eq!(polls.get(), 1, "an aborted task was polled");
+            assert_eq!(others.get(), 8);
+            for h in handles {
+                h.await.unwrap();
+            }
+            let stats = giong::observe::worker_stats();
+            assert_eq!(stats.tasks, 0, "{stats:?}");
+        }
+    });
+}
+
+/// A task that wakes itself in the poll it finishes in leaves an entry in
+/// the run queue behind: its result is dropped when the task ends, not when
+/// that entry's turn comes, and the entry is skipped.
+#[test]
+fn a_task_that_wakes_itself_and_finishes_is_not_polled_again() {
+    let drops = Rc::new(Cell::new(0));
+    giong::block_on({
+        let drops = drops.clone();
+        async move {
+            let polls = Rc::new(Cell::new(0));
+            for round in 0..20 {
+                let (p, d) = (polls.clone(), drops.clone());
+                let mut result = Some(Counted(d));
+                let task = giong::spawn(std::future::poll_fn(move |cx| {
+                    p.set(p.get() + 1);
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Ready(result.take().unwrap())
+                }));
+                if round % 2 == 0 {
+                    // Detached: the task itself drops what it returned, in
+                    // the batch it finishes in.
+                    drop(task);
+                    giong::yield_now().await;
+                    assert_eq!(drops.get(), round + 1, "the result outlived its task");
+                } else {
+                    drop(task.await.unwrap());
+                }
+                assert_eq!(polls.get(), round + 1);
+            }
+            for _ in 0..4 {
+                giong::yield_now().await;
+            }
+            assert_eq!(polls.get(), 20, "a finished task was polled again");
+            assert_eq!(giong::observe::worker_stats().tasks, 0);
+        }
+    });
+    assert_eq!(drops.get(), 20);
+}
+
+/// A task that aborts itself, through its own handle, after waking itself:
+/// the abort takes effect when the poll returns, the future is dropped
+/// once, and the wake-up left in the queue finds no task.
+#[test]
+fn a_task_that_wakes_and_aborts_itself_is_dropped_once_its_poll_returns() {
+    let drops = Rc::new(Cell::new(0));
+    giong::block_on({
+        let drops = drops.clone();
+        async move {
+            let own: Rc<RefCell<Option<giong::JoinHandle<()>>>> = Rc::default();
+            let polls = Rc::new(Cell::new(0));
+            let (o, p) = (own.clone(), polls.clone());
+            let guard = Counted(drops.clone());
+            let task = giong::spawn(async move {
+                let _guard = guard;
+                std::future::poll_fn(|cx| {
+                    p.set(p.get() + 1);
+                    if let Some(own) = o.borrow().as_ref() {
+                        cx.waker().wake_by_ref();
+                        own.abort();
+                        // Still running: the abort waits for this poll.
+                        assert!(!own.is_finished());
+                    }
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::<()>::Pending
+                })
+                .await
+            });
+            giong::yield_now().await;
+            assert_eq!(polls.get(), 1);
+            *own.borrow_mut() = Some(task);
+            giong::yield_now().await;
+            assert_eq!(polls.get(), 2);
+            assert_eq!(drops.get(), 1, "the aborted task's future was not dropped");
+            let task = own.borrow_mut().take().unwrap();
+            assert!(task.is_finished());
+            assert!(task.await.unwrap_err().is_cancelled());
+            for _ in 0..4 {
+                giong::yield_now().await;
+            }
+            assert_eq!(polls.get(), 2, "an aborted task was polled");
+        }
+    });
+    assert_eq!(drops.get(), 1);
+}
+
+/// Tasks that were woken and never polled again when the runtime ends:
+/// the run queue's entries for them are let go of with the tasks, whoever
+/// else still holds the block (a handle, a waker, nobody).
+#[test]
+fn a_runtime_that_ends_with_woken_tasks_in_its_run_queue_frees_them() {
+    let drops = Rc::new(Cell::new(0));
+    let (kept_handles, kept_wakers) = giong::block_on({
+        let drops = drops.clone();
+        async move {
+            let wakers: Rc<RefCell<Vec<std::task::Waker>>> = Rc::default();
+            let mut handles = Vec::new();
+            for _ in 0..12 {
+                let (w, guard) = (wakers.clone(), Counted(drops.clone()));
+                handles.push(giong::spawn(async move {
+                    let _guard = guard;
+                    std::future::poll_fn(|cx| {
+                        w.borrow_mut().push(cx.waker().clone());
+                        std::task::Poll::<()>::Pending
+                    })
+                    .await
+                }));
+            }
+            giong::yield_now().await;
+            let wakers = std::mem::take(&mut *wakers.borrow_mut());
+            assert_eq!(wakers.len(), 12);
+            // Every task back in the run queue, and the runtime ends.
+            for w in &wakers {
+                w.wake_by_ref();
+            }
+            // A third with their handle kept, a third with a waker kept, a
+            // third with neither.
+            let kept_handles: Vec<_> = handles.drain(..4).collect();
+            let kept_wakers: Vec<_> = wakers.into_iter().skip(4).take(4).collect();
+            (kept_handles, kept_wakers)
+        }
+    });
+    assert_eq!(drops.get(), 12, "the runtime left tasks behind");
+    for w in &kept_wakers {
+        w.wake_by_ref();
+    }
+    drop(kept_wakers);
+    for h in &kept_handles {
+        assert!(h.is_finished());
+    }
+    drop(kept_handles);
+}
+
+/// A task woken many times between two polls, from its own thread and
+/// from others at once, is polled, sees every wake-up, and ends: the run
+/// queue may hold several entries for it, each with its own count of the
+/// block.
+#[test]
+fn a_task_woken_from_its_thread_and_from_others_at_once_sees_every_wake_up() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    giong::block_on(async {
+        for _ in 0..if cfg!(miri) { 3 } else { 40 } {
+            let events = Arc::new(AtomicUsize::new(0));
+            let local: Rc<RefCell<Option<std::task::Waker>>> = Rc::default();
+            let (tx, rx) = std::sync::mpsc::channel::<std::task::Waker>();
+            let e = events.clone();
+            let thread = std::thread::spawn(move || {
+                let w = rx.recv().unwrap();
+                for _ in 0..3 {
+                    e.fetch_add(1, Ordering::SeqCst);
+                    w.wake_by_ref();
+                    std::thread::yield_now();
+                }
+            });
+            let (e, l) = (events.clone(), local.clone());
+            let mut sent = Some(tx);
+            let task = giong::spawn(std::future::poll_fn(move |cx| {
+                if let Some(tx) = sent.take() {
+                    tx.send(cx.waker().clone()).unwrap();
+                }
+                *l.borrow_mut() = Some(cx.waker().clone());
+                if e.load(Ordering::SeqCst) == 6 {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }));
+            for _ in 0..3 {
+                giong::yield_now().await;
+                events.fetch_add(1, Ordering::SeqCst);
+                if let Some(w) = local.borrow().as_ref() {
+                    w.wake_by_ref();
+                }
+            }
+            thread.join().unwrap();
+            // The last wake-up may have come before the task stored the
+            // waker this thread uses: wake it once more.
+            giong::yield_now().await;
+            if let Some(w) = local.borrow().as_ref() {
+                w.wake_by_ref();
+            }
+            task.await.unwrap();
+            local.borrow_mut().take();
+        }
+        assert_eq!(giong::observe::worker_stats().tasks, 0);
+    });
+}
+
 /// A task woken from another thread while its waker's last clone is
 /// dropped there: the block is given back by whichever side lets go last.
 #[test]

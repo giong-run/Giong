@@ -8,6 +8,14 @@
 //! count that keeps the block's memory (not the task) alive: waking from the
 //! owning thread pushes onto the local run queue; waking from any other
 //! thread goes through the worker's injector and its eventfd.
+//!
+//! The run queue holds pointers to the tasks' blocks ([`Entry`]), each with
+//! a count of its own in the block's head: a wake-up and the poll after it
+//! read and write the block and nothing else. The worker's table of tasks
+//! ([`TaskSlot`]) owns each task, and is touched when a task is spawned,
+//! when it ends, and by what looks for a task by its number: an abort, a
+//! wake-up from another thread (the injector carries the slot's index, not
+//! a pointer), a replay.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -26,37 +34,60 @@ use std::time::Instant;
 use crate::notify::RunFlag;
 use crate::observe::Location;
 use crate::runtime::{self, lock, Inject, Worker, WorkerShared};
-use crate::taskbox::{Block, Head, TaskBox};
+use crate::taskbox::{Block, Head, Runnable, TaskBox};
 
+/// A task in the worker's table: the executor's reference to it, and what
+/// only the paths that look a task up by its slot need. A poll does not
+/// come here: the run queue points to the task's block, whose head has
+/// what a poll reads.
 pub(crate) struct TaskSlot {
-    /// `None` while the task is being polled.
-    task: Option<Task>,
-    /// Where the task was spawned (see [`crate::observe`]).
-    location: Location,
+    /// The task's block, whose head its wakers and its run-queue entries
+    /// point to: lent to each poll as a waker without a reference count of
+    /// its own (see [`Worker::run_batch`]), so a spawn and a finished task
+    /// touch no atomic counter unless the future keeps a waker.
+    task: TaskRef,
     /// Unique per spawned task; guards [`JoinHandle::abort`] against slot reuse.
     uid: u64,
-    /// Abort requested while the task was being polled.
-    abort: bool,
     /// With [`Builder::short_polls_first`](crate::Builder::short_polls_first):
     /// the task's recent poll time, in the driver's ticks, halved at each
     /// poll (see `Worker::run_short_first`).
     service: u32,
 }
 
-struct Task {
-    /// The task's block, whose head its wakers point to: lent to each poll
-    /// as a waker without a reference count of its own (see
-    /// [`Worker::run_batch`]), so a spawn and a finished task touch no
-    /// atomic counter unless the future keeps a waker.
-    fut: TaskRef,
+impl TaskSlot {
+    /// Where the task was spawned (see [`crate::observe`]).
+    fn location(&self) -> Location {
+        self.task.0.head().location
+    }
 }
 
-/// What the executor needs from a spawned task, whatever its future.
-trait Runnable {
-    /// Polls the future, catching its panics, until its result is delivered.
-    fn run(&self, cx: &mut Context<'_>) -> Poll<()>;
-    /// Drops the future if it has not finished, and tells the handle so.
-    fn cancel(&self);
+/// An entry of a run queue: the head of a task's block, or [`MAIN`] for the
+/// worker's main future.
+///
+/// An entry holds a count of its block ([`Head::add_entry`]), given back by
+/// whoever takes the entry out of its queue: the poll it leads to, or
+/// [`drop_entry`] for an entry that is dropped unpolled. So the block an
+/// entry points to is allocated for as long as the entry exists, whatever
+/// became of the task: an entry whose task the executor has let go of
+/// ([`Head::is_gone`]) is stale, and skipped.
+pub(crate) type Entry = *const Head;
+
+/// The [`Entry`] of the worker's main future, which lives on the stack of
+/// `Worker::run` rather than in a block.
+pub(crate) const MAIN: Entry = std::ptr::null();
+
+/// Lets go of an entry taken out of a run queue without a poll.
+///
+/// # Safety
+///
+/// `entry` came out of one of this thread's run queues, and is not used
+/// after.
+#[inline(always)]
+pub(crate) unsafe fn drop_entry(entry: Entry) {
+    if let Some(head) = NonNull::new(entry.cast_mut()) {
+        // SAFETY: the entry's own count, given back once.
+        unsafe { Head::drop_entry(head) };
+    }
 }
 
 /// The executor's reference to a task. The task's memory is shared with its
@@ -65,14 +96,27 @@ trait Runnable {
 /// this drops the future, even while the handle lives on.
 struct TaskRef(TaskBox<dyn Runnable>);
 
+impl TaskRef {
+    /// A run-queue entry for the task, with its count.
+    #[inline(always)]
+    fn entry(&self) -> Entry {
+        self.0.head().add_entry();
+        self.0.head_ptr().as_ptr().cast_const()
+    }
+}
+
 impl Drop for TaskRef {
     fn drop(&mut self) {
-        self.0.cancel();
         let head = self.0.head();
+        // The task will not be polled again: an entry of a run queue that
+        // still points to it is stale from here on.
+        head.set_done();
+        self.0.cancel();
         if head.has_wakers() {
-            // The task will not be polled again: wakers still held by a
-            // timer, a channel or another thread find it queued and do
-            // nothing, rather than wake whatever task takes its slot next.
+            // Wakers still held by a timer, a channel or another thread
+            // find it queued and do nothing, rather than put a finished
+            // task in the run queue (or, from another thread, wake
+            // whatever task takes its slot next).
             let _ = head.queued.try_enqueue();
         }
     }
@@ -112,9 +156,14 @@ unsafe fn waker_wake_by_ref(p: *const ()) {
     let shared = unsafe { &*head.shared };
     if runtime::current_uid() == shared.uid {
         // Same thread: straight onto the local run queue, and the flag set
-        // without a read-modify-write (`RunFlag::try_enqueue_here`).
+        // without a read-modify-write (`RunFlag::try_enqueue_here`). The
+        // entry is the waker's own pointer, which has the provenance of the
+        // whole block, and takes a count of the block with it.
         if head.queued.try_enqueue_here() {
-            runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(head.id()));
+            runtime::try_with_worker(|w| {
+                head.add_entry();
+                w.queue.borrow_mut().push_back(p.cast::<Head>());
+            });
         }
     } else if head.queued.try_enqueue() {
         shared.inject(Inject::Wake(head.id()));
@@ -157,16 +206,16 @@ pub(crate) struct TaskWaker {
     queued: RunFlag,
 }
 
-/// Run-queue id of the worker's main future, which lives on the stack of
-/// `Worker::run` rather than in the task table.
+/// The number of the worker's main future, which lives on the stack of
+/// `Worker::run` rather than in the task table: what the injector and a
+/// recording call it (in a run queue it is [`MAIN`]).
 pub(crate) const MAIN_TASK: usize = usize::MAX;
 
 /// How far ahead in the run queue (counted from the task after the one
-/// being polled) [`Worker::prefetch_ahead`] starts loading a task's table
-/// slot, and its waker state and future. Tuned on 16k to 1M tasks
-/// (bench/results/prefetch): nearer leaves part of each miss exposed, as a
-/// short poll takes less time than a miss.
-const PREFETCH_SLOT_AHEAD: usize = 6;
+/// being polled) [`Worker::prefetch_ahead`] starts loading a task's block.
+/// Tuned on 16k to 1M tasks (bench/results/prefetch, and
+/// bench/results/run-queue for the queue of block pointers): nearer leaves
+/// part of each miss exposed, as a short poll takes less time than a miss.
 const PREFETCH_TASK_AHEAD: usize = 3;
 
 /// A batch of tasks prefetches ([`Worker::prefetch_ahead`]) when it has at
@@ -250,7 +299,7 @@ impl Wake for TaskWaker {
             // Same thread: straight onto the local run queue, and the flag
             // set without a read-modify-write.
             if self.queued.try_enqueue_here() {
-                runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(self.id()));
+                runtime::try_with_worker(|w| w.queue.borrow_mut().push_back(MAIN));
             }
         } else if self.queued.try_enqueue() {
             self.shared.inject(Inject::Wake(self.id()));
@@ -473,21 +522,33 @@ impl<T> JoinState<T> {
 /// Dropping the handle detaches the task: it keeps running in the background.
 pub struct JoinHandle<T> {
     task: TaskBox<dyn Joinable<T>>,
-    slot: usize,
+    /// The task's slot in its worker's table.
+    slot: u32,
+    /// Where in the task's block its result slot is, from the block's
+    /// start: after the future (`LocalTask::JOIN_AT`). Kept here rather
+    /// than in the block: a poll of the handle then reads the result slot
+    /// alone, not the block's head as well.
+    join_at: u32,
     uid: u64,
     worker_uid: usize,
 }
 
 impl<T> JoinHandle<T> {
+    /// The task's slot in its worker's table.
+    #[inline(always)]
+    fn slot(&self) -> usize {
+        self.slot as usize
+    }
+
     #[inline(always)]
     fn state(&self) -> &JoinState<T> {
-        let at = self.task.head().join_at as usize;
+        let at = self.join_at as usize;
         // SAFETY: every `Joinable<T>` is a `LocalTask<F>` with
         // `F::Output = T` (the trait is private and has that one impl), in a
-        // block whose head says where its `JoinState<T>` is
-        // (`LocalTask::JOIN_AT`). Read this way rather than through the
-        // trait object's vtable, which cost an indirect call on every poll
-        // of the handle.
+        // block whose `JoinState<T>` is at `join_at`, which `spawn_wrapped`
+        // took from that `LocalTask<F>` (`LocalTask::JOIN_AT`). Read this
+        // way rather than through the trait object's vtable, which cost an
+        // indirect call on every poll of the handle.
         unsafe { &*self.task.as_ptr().add(at).cast::<JoinState<T>>() }
     }
 
@@ -502,19 +563,13 @@ impl<T> JoinHandle<T> {
                 return None;
             }
             let mut tasks = w.tasks.borrow_mut();
-            match tasks.get_mut(self.slot) {
-                Some(slot) if slot.uid == self.uid => match slot.task.take() {
-                    Some(task) => {
-                        tasks.remove(self.slot);
-                        Some(task)
-                    }
-                    None => {
-                        // The task is aborting itself; the executor drops it
-                        // as soon as the current poll returns.
-                        slot.abort = true;
-                        None
-                    }
-                },
+            let slot = self.slot();
+            match tasks.get(slot) {
+                // The task is aborting itself (or is aborted from inside
+                // its own poll); the executor drops it as soon as the
+                // current poll returns.
+                Some(task) if task.uid == self.uid && task.task.0.head().abort_in_poll() => None,
+                Some(task) if task.uid == self.uid => tasks.remove(slot).map(|task| task.task),
                 _ => None,
             }
         })
@@ -737,7 +792,8 @@ struct LocalTask<F: Future> {
 }
 
 impl<F: Future> LocalTask<F> {
-    /// Where `join` is in the task's block, from its start ([`Head::join_at`]).
+    /// Where `join` is in the task's block, from its start
+    /// ([`JoinHandle::join_at`]).
     const JOIN_AT: u32 = {
         let at = std::mem::offset_of!(Block<LocalTask<F>>, value)
             + std::mem::offset_of!(LocalTask<F>, join);
@@ -750,6 +806,12 @@ impl<F: Future> LocalTask<F> {
 }
 
 impl<F: Future> Runnable for LocalTask<F> {
+    // Into the block's own poll function (`taskbox::poll_block`), which
+    // the executor calls through the block's head, or a jump from it: one
+    // call per poll, as when the executor called this through the trait
+    // object. (Not `inline(always)`: the future's poll then stays out of
+    // line, behind `catch_unwind`'s call, +23 instructions per poll.)
+    #[inline]
     fn run(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut slot = self.fut.borrow_mut();
         let Some(fut) = slot.as_mut() else {
@@ -945,10 +1007,11 @@ fn charged(
     task: TaskBox<dyn Runnable>,
     charge: crate::budget::TaskCharge,
 ) -> TaskBox<dyn Runnable> {
-    let (id, shared) = (task.head().id(), task.head().shared);
+    let head = task.head();
+    let (id, shared, location) = (head.id(), head.shared, head.location);
     // SAFETY: the cast only unsizes.
     unsafe {
-        TaskBox::with(id, 0, shared, || Charged { task, charge })
+        TaskBox::task(id, shared, location, || Charged { task, charge })
             .unsize(|p| p as *mut Block<dyn Runnable>)
     }
 }
@@ -981,30 +1044,36 @@ fn granted(task: TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable> {
     match crate::grant::current_node() {
         // SAFETY: the cast only unsizes.
         Some(node) => unsafe {
-            let (id, shared) = (task.head().id(), task.head().shared);
-            TaskBox::with(id, 0, shared, || Granted { task, node })
+            let head = task.head();
+            let (id, shared, location) = (head.id(), head.shared, head.location);
+            TaskBox::task(id, shared, location, || Granted { task, node })
                 .unsize(|p| p as *mut Block<dyn Runnable>)
         },
         None => task,
     }
 }
 
-/// The poll of entry `id` of a batch: [`Worker::run_batch`]'s and
+/// The poll of `entry`, taken from a run queue: [`Worker::run_batch`]'s and
 /// [`Worker::run_lifo`]'s, written once and expanded into each, so that
 /// `run_batch`, which the event loop inlines, is the same code it was
 /// before the slot had a batch of its own. `$skip` leaves the entry: an
 /// entry whose task is gone (a stale wake-up) or that the short pass leaves
-/// for the heavy one.
+/// for the heavy one. `$ended` is set when the entry's task will not be
+/// polled again (it finished, was aborted, or was gone already).
+///
+/// The entry's count of its block is held through the poll and given back
+/// after it, so the block (and the waker lent to the poll, which points to
+/// it) outlives the poll whatever the poll does to the task.
 macro_rules! poll_entry {
     (
-        $w:ident, $id:ident, $counters:ident, $poll_main:ident, $measuring:ident,
-        $heavy_from:ident, $marks:ident, $($skip:tt)+
+        $w:ident, $entry:ident, $counters:ident, $poll_main:ident, $measuring:ident,
+        $heavy_from:ident, $marks:ident, $ended:ident, $($skip:tt)+
     ) => {
-        if $id == MAIN_TASK {
+        if $entry.is_null() {
             let location = $w.main_location();
             $counters.polling(location);
             let start = if TIMED {
-                $w.timing($id, $measuring)
+                $w.timing(MAIN_TASK, $measuring)
             } else {
                 None
             };
@@ -1018,21 +1087,22 @@ macro_rules! poll_entry {
             }
             $($skip)+;
         }
-        let (task, location) = {
-            let mut tasks = $w.tasks.borrow_mut();
-            let Some(slot) = tasks.get_mut($id) else {
-                $($skip)+;
-            };
-            if SHORT == SHORT_PASS && slot.service >= $heavy_from && slot.task.is_some() {
-                // Long recent polls: after the short ones (`run_short_first`).
-                drop(tasks);
-                $w.heavy.borrow_mut().push_back($id);
-                $($skip)+;
-            }
-            (slot.task.take(), slot.location)
-        };
-        // A stale wake-up for a slot that is empty (or being polled).
-        let Some(task) = task else { $($skip)+ };
+        // SAFETY: an entry of a run queue points to a block that its count
+        // keeps allocated; the head is only shared (cells and atomics).
+        let head = unsafe { &*$entry };
+        if head.is_gone() {
+            // A stale wake-up: the task ended (or was aborted) with this
+            // entry in the queue.
+            $ended = true;
+            // SAFETY: the entry was taken out of its queue; not used again.
+            unsafe { drop_entry($entry) };
+            $($skip)+;
+        }
+        if SHORT == SHORT_PASS && $w.served(head.id()) >= $heavy_from {
+            // Long recent polls: after the short ones (`run_short_first`).
+            $w.heavy.borrow_mut().push_back($entry);
+            $($skip)+;
+        }
         #[cfg(target_os = "linux")]
         let polled_at = if SHORT != 0 {
             crate::driver::ticks()
@@ -1040,29 +1110,34 @@ macro_rules! poll_entry {
             0
         };
 
-        let head = task.fut.0.head();
         start_poll(head);
+        head.begin_poll();
+        let location = head.location;
         $counters.polling(location);
         let start = if TIMED {
-            $w.timing($id, $measuring)
+            $w.timing(head.id(), $measuring)
         } else {
             None
         };
         let finished = {
-            // SAFETY: a waker that borrows the executor's reference to the
-            // task's block: no count of its own, and never dropped
+            // SAFETY: a waker that borrows the entry's count of the task's
+            // block: no count of its own, and never dropped
             // (`ManuallyDrop`), so the count stays balanced. Its clones
-            // count as usual. `task` outlives the poll.
+            // count as usual. The entry's count is given back after the
+            // poll.
             let waker = ManuallyDrop::new(unsafe {
-                Waker::from_raw(RawWaker::new(
-                    task.fut.0.head_ptr().as_ptr().cast_const().cast::<()>(),
-                    &TASK_WAKER,
-                ))
+                Waker::from_raw(RawWaker::new($entry.cast::<()>(), &TASK_WAKER))
             });
             let mut cx = Context::from_waker(&waker);
             // The task wrapper already catches panics from the user's future;
             // this guards the wrapper's own cleanup (destructors).
-            match panic::catch_unwind(AssertUnwindSafe(|| task.fut.0.run(&mut cx))) {
+            // SAFETY: the entry's pointer came from `TaskBox::head_ptr`
+            // (through `TaskRef::entry` or a waker), on this thread; the
+            // task is not gone, so the worker's table holds a reference to
+            // its block, which nothing takes away during a poll (an abort
+            // of a task that is being polled only marks it).
+            let poll = || unsafe { Head::poll(NonNull::new_unchecked($entry.cast_mut()), &mut cx) };
+            match panic::catch_unwind(AssertUnwindSafe(poll)) {
                 Ok(Poll::Pending) => false,
                 Ok(Poll::Ready(())) | Err(_) => true,
             }
@@ -1079,18 +1154,13 @@ macro_rules! poll_entry {
         #[cfg(not(target_os = "linux"))]
         let took = 0u32;
 
-        {
-            let mut tasks = $w.tasks.borrow_mut();
-            let abort = tasks.get($id).map(|slot| slot.abort).unwrap_or(true);
-            if finished || abort {
-                tasks.remove($id);
-                drop(tasks);
-                $w.retire(task);
-            } else if let Some(slot) = tasks.get_mut($id) {
-                slot.task = Some(task);
-                if SHORT != 0 {
-                    slot.service = slot.service / 2 + took / 2;
-                }
+        if finished || head.aborted_in_poll() {
+            $ended = true;
+            $w.retire($entry);
+        } else {
+            head.end_poll();
+            if SHORT != 0 {
+                $w.serve(head.id(), took);
             }
         }
         #[cfg(target_os = "linux")]
@@ -1139,9 +1209,14 @@ impl Worker {
         let handle = self.spawn_local(fut, location);
         if self.can_defer() {
             let mut queue = self.queue.borrow_mut();
-            if queue.back() == Some(&handle.slot) {
-                queue.pop_back();
-                self.defer(handle.slot);
+            // SAFETY: an entry in the queue points to a block that its
+            // count keeps allocated.
+            let spawned = queue
+                .back()
+                .is_some_and(|&last| !last.is_null() && unsafe { (*last).id() } == handle.slot());
+            if spawned {
+                let entry = queue.pop_back().expect("looked at just above");
+                self.defer(entry);
             }
         }
         handle
@@ -1157,9 +1232,10 @@ impl Worker {
         self.shared.counters.in_batch() && !self.late_running.get()
     }
 
-    /// Leaves runnable task `id` for the end of the running batch.
-    pub(crate) fn defer(&self, id: usize) {
-        self.late.borrow_mut().push_back(id);
+    /// Leaves a runnable task, by its entry, for the end of the running
+    /// batch.
+    pub(crate) fn defer(&self, entry: Entry) {
+        self.late.borrow_mut().push_back(entry);
         self.turn_end
             .set(self.turn_end.get() | runtime::LATE_WAITING);
     }
@@ -1209,15 +1285,10 @@ impl Worker {
         // its block in one copy (built after the table's borrow and
         // `vacant_key`, it was copied twice, +270 instructions per spawn of
         // a 2 KiB future in the `h2-streams` case).
-        let mut task = TaskBox::with(
-            0,
-            LocalTask::<F>::JOIN_AT,
-            Arc::as_ptr(&self.shared),
-            || LocalTask {
-                fut: RefCell::new(Some(fut)),
-                join: JoinState::new(),
-            },
-        );
+        let mut task = TaskBox::task(0, Arc::as_ptr(&self.shared), location, || LocalTask {
+            fut: RefCell::new(Some(fut)),
+            join: JoinState::new(),
+        });
 
         let uid = self.next_task_uid.get();
         self.next_task_uid.set(uid + 1);
@@ -1236,32 +1307,94 @@ impl Worker {
         // SAFETY: as above.
         let task = unsafe { task.unsize(|p| p as *mut Block<dyn Runnable>) };
         let task = TaskRef(wrap(task));
+        // The task starts out queued: its entry, with a count of the block
+        // the executor polls (the wrapper's, for a task of a budget).
+        let entry = task.entry();
         // Built where it is stored: a `TaskSlot` made first and then moved
         // into the table was copied through the stack, with loads wider than
         // the stores that wrote it (a stalled store forward on every spawn).
         tasks.fill_vacant(move || TaskSlot {
-            task: Some(Task { fut: task }),
-            location,
+            task,
             uid,
-            abort: false,
             service: 0,
         });
         drop(tasks);
-        self.queue.borrow_mut().push_back(slot);
+        self.queue.borrow_mut().push_back(entry);
         self.shared.counters.spawned();
 
         JoinHandle {
             task: handle_task,
-            slot,
+            // Fits: `set_id` checked it.
+            slot: slot as u32,
+            join_at: LocalTask::<F>::JOIN_AT,
             uid,
             worker_uid: self.shared.uid,
         }
     }
 
-    /// Drops a task that is done.
-    fn retire(&self, task: Task) {
-        drop_quietly(task.fut);
+    /// Lets go of the task that was just polled through `entry` (it
+    /// finished, or was aborted during the poll), and of the entry.
+    fn retire(&self, entry: Entry) {
+        // SAFETY: the entry's count, still held, keeps the block.
+        let id = unsafe { (*entry).id() };
+        let slot = self.tasks.borrow_mut().remove(id);
+        debug_assert!(slot
+            .as_ref()
+            .is_some_and(|slot| std::ptr::eq(slot.task.0.head(), entry)));
+        // Dropped outside of the task table borrow: destructors may spawn.
+        drop_quietly(slot.map(|slot| slot.task));
+        // SAFETY: the entry was taken out of its queue and polled; it is
+        // not used after this.
+        unsafe { drop_entry(entry) };
         self.note_done();
+    }
+
+    /// Puts task `id` (its slot, or [`MAIN_TASK`]) at the back of the run
+    /// queue: a wake-up that came through the injector, or a replay's next
+    /// poll. Nothing for a slot that is empty (the task has ended).
+    pub(crate) fn enqueue(&self, id: usize) {
+        let entry = if id == MAIN_TASK {
+            MAIN
+        } else {
+            match self.tasks.borrow().get(id) {
+                Some(slot) => slot.task.entry(),
+                None => return,
+            }
+        };
+        self.queue.borrow_mut().push_back(entry);
+    }
+
+    /// Empties a run queue, giving back the counts its entries hold.
+    pub(crate) fn clear_queue(queue: &RefCell<VecDeque<Entry>>) {
+        // Taken out first: giving a block back does not come back here,
+        // but nothing is held across it either way.
+        let mut entries = std::mem::take(&mut *queue.borrow_mut());
+        for entry in entries.drain(..) {
+            // SAFETY: taken out of the queue above, not used again.
+            unsafe { drop_entry(entry) };
+        }
+        // The queue keeps its buffer (unless something was queued meanwhile).
+        let mut queue = queue.borrow_mut();
+        if queue.is_empty() {
+            *queue = entries;
+        }
+    }
+
+    /// With [`Builder::short_polls_first`](crate::Builder::short_polls_first):
+    /// the recent poll time of task `id` (see [`TaskSlot`]).
+    #[inline(always)]
+    fn served(&self, id: usize) -> u32 {
+        self.tasks.borrow().get(id).map_or(0, |slot| slot.service)
+    }
+
+    /// With [`Builder::short_polls_first`](crate::Builder::short_polls_first):
+    /// adds a poll that `took` that many ticks to the recent poll time of
+    /// task `id`, halved first.
+    #[inline(always)]
+    fn serve(&self, id: usize, took: u32) {
+        if let Some(slot) = self.tasks.borrow_mut().get_mut(id) {
+            slot.service = slot.service / 2 + took / 2;
+        }
     }
 
     /// Polls every task that was runnable when the call started. Tasks woken in
@@ -1402,36 +1535,41 @@ impl Worker {
         let mut fanned = self.fanned.get();
         // The entry to poll, and the length of the queue without it: what
         // a poll queued is what the queue holds past that.
-        let (mut id, mut queued) = {
+        let (mut entry, mut queued) = {
             let mut queue = self.queue.borrow_mut();
-            let Some(id) = queue.pop_front() else {
+            let Some(entry) = queue.pop_front() else {
                 return;
             };
-            (id, queue.len())
+            (entry, queue.len())
         };
         fanned = fanned.saturating_sub(1);
         if PREFETCH {
-            self.prefetch_ahead(&self.queue);
+            Self::prefetch_ahead(&self.queue);
         }
         let mut lifo_polls = 0;
         loop {
             crate::driver::refill_budget();
+            // Whether this poll was the task's last (or found it gone).
+            let mut ended = false;
             'entry: {
                 poll_entry!(
                     self,
-                    id,
+                    entry,
                     counters,
                     poll_main,
                     measuring,
                     heavy_from,
                     marks,
+                    ended,
                     break 'entry
                 );
             }
             let mut queue = self.queue.borrow_mut();
-            if let Some(next) = self.lifo_next(&mut queue, id, queued, lifo_polls, &mut fanned) {
+            if let Some(next) =
+                Self::lifo_next(&mut queue, entry, ended, queued, lifo_polls, &mut fanned)
+            {
                 lifo_polls += 1;
-                id = next;
+                entry = next;
                 queued = queue.len();
                 continue;
             }
@@ -1443,25 +1581,31 @@ impl Worker {
             let Some(next) = queue.pop_front() else {
                 break;
             };
-            id = next;
+            entry = next;
             queued = queue.len();
             drop(queue);
             fanned = fanned.saturating_sub(1);
             lifo_polls = 0;
             if PREFETCH {
-                self.prefetch_ahead(&self.queue);
+                Self::prefetch_ahead(&self.queue);
             }
         }
         self.fanned.set(fanned);
     }
 
     /// With [`Builder::lifo_slot`](crate::Builder::lifo_slot), after the
-    /// poll of `id`, which found `queued` entries in the run queue: the
-    /// task to poll at once, taken from the back of the run queue. That is
-    /// the task the poll woke or spawned if it was the only one besides
-    /// `id` itself, `id` did not finish, fewer than [`LIFO_POLLS`] polls in
-    /// a row came from the slot (`lifo_polls`), and no task of a fan-out is
-    /// still waiting (`fanned`).
+    /// poll of the task of entry `polled`, which found `queued` entries in
+    /// the run queue: the task to poll at once, taken from the back of the
+    /// run queue. That is the task the poll woke or spawned if it was the
+    /// only one besides the polled task itself, that task did not finish
+    /// (`ended`), fewer than [`LIFO_POLLS`] polls in a row came from the
+    /// slot (`lifo_polls`), and no task of a fan-out is still waiting
+    /// (`fanned`).
+    ///
+    /// `polled` is only compared, never read through: its count was given
+    /// back after the poll. An entry queued during the poll that equals it
+    /// is the task's own wake-up (the block was not free to be any other
+    /// task's while the poll ran).
     ///
     /// One task woken: a hand-over (a request sent over a channel, its
     /// answer, a pool's connection), whose next step is that task's poll.
@@ -1491,25 +1635,26 @@ impl Worker {
     /// poll, so they never come here.
     #[inline(always)]
     fn lifo_next(
-        &self,
-        queue: &mut VecDeque<usize>,
-        id: usize,
+        queue: &mut VecDeque<Entry>,
+        polled: Entry,
+        ended: bool,
         queued: usize,
         lifo_polls: u32,
         fanned: &mut usize,
-    ) -> Option<usize> {
+    ) -> Option<Entry> {
         let len = queue.len();
         let pushed = len.wrapping_sub(queued);
         if pushed != 1 {
             if pushed == 0 || pushed > len {
                 return None;
             }
-            return self.lifo_after_several(queue, id, pushed, lifo_polls, fanned);
+            return Self::lifo_after_several(queue, polled, ended, pushed, lifo_polls, fanned);
         }
         let last = *queue.back()?;
-        if last == id || *fanned != 0 || lifo_polls == LIFO_POLLS || self.finished(id) {
+        if last == polled || *fanned != 0 || lifo_polls == LIFO_POLLS || ended {
             return None;
         }
+        // The entry moves from the queue to the caller, with its count.
         queue.truncate(len - 1);
         Some(last)
     }
@@ -1520,35 +1665,31 @@ impl Worker {
     #[cold]
     #[inline(never)]
     fn lifo_after_several(
-        &self,
-        queue: &mut VecDeque<usize>,
-        id: usize,
+        queue: &mut VecDeque<Entry>,
+        polled: Entry,
+        ended: bool,
         pushed: usize,
         lifo_polls: u32,
         fanned: &mut usize,
-    ) -> Option<usize> {
+    ) -> Option<Entry> {
         let len = queue.len();
-        let at = if pushed == 2 && queue[len - 1] == id {
+        let at = if pushed == 2 && queue[len - 1] == polled {
             len - 2
-        } else if pushed == 2 && queue[len - 2] == id {
+        } else if pushed == 2 && queue[len - 2] == polled {
             len - 1
         } else {
             // A fan-out: its last task is the queue's last entry.
             *fanned = len;
             return None;
         };
-        if *fanned != 0 || lifo_polls == LIFO_POLLS || self.finished(id) {
+        // A poll that was the task's last hands the slot to no one: what
+        // it woke, most often a task joining it and maybe others, then
+        // waits at the back, where it finds more of them done when its
+        // turn comes.
+        if *fanned != 0 || lifo_polls == LIFO_POLLS || ended {
             return None;
         }
         queue.remove(at)
-    }
-
-    /// Whether the poll of `id` that just ended was its last: what it woke,
-    /// most often a task joining it and maybe others, then waits at the
-    /// back, where it finds more of them done when its turn comes.
-    #[inline(always)]
-    fn finished(&self, id: usize) -> bool {
-        id != MAIN_TASK && self.tasks.borrow().get(id).is_none()
     }
 
     /// A turn with [`Builder::short_polls_first`](crate::Builder::short_polls_first):
@@ -1670,15 +1811,19 @@ impl Worker {
         } else {
             LongPolls::default()
         };
+        // `poll_entry!`'s, for the slot's batch: nothing reads it here.
+        let mut _ended = false;
         for _ in 0..budget {
-            let Some(id) = source.borrow_mut().pop_front() else {
+            let Some(entry) = source.borrow_mut().pop_front() else {
                 break;
             };
             crate::driver::refill_budget();
             if PREFETCH {
-                self.prefetch_ahead(source);
+                Self::prefetch_ahead(source);
             }
-            poll_entry!(self, id, counters, poll_main, measuring, heavy_from, marks, continue);
+            poll_entry!(
+                self, entry, counters, poll_main, measuring, heavy_from, marks, _ended, continue
+            );
         }
     }
 
@@ -1714,28 +1859,20 @@ impl Worker {
 
     /// Hides the cache misses of the tasks polled next, for a worker with
     /// many live tasks woken in the order their I/O completes, which finds
-    /// each one cold in the cache otherwise: starts loading the table slot
-    /// of the task [`PREFETCH_SLOT_AHEAD`] places ahead in the queue, and
-    /// the waker state and first two cache lines of the future of the task
-    /// [`PREFETCH_TASK_AHEAD`] places ahead (whose slot an earlier call
-    /// started loading). Software pipelining of a pointer chase, as in
-    /// group prefetching for hash joins (Chen et al., ICDE 2004) and
-    /// interleaved coroutines (CoroBase, VLDB 2021): the misses of several
-    /// tasks overlap instead of coming one at a time.
+    /// each one cold in the cache otherwise: starts loading the head and
+    /// the first two cache lines of the block of the task
+    /// [`PREFETCH_TASK_AHEAD`] places ahead in the queue. The queue holds
+    /// the blocks' addresses, so there is no pointer to chase first: the
+    /// misses of several tasks overlap instead of coming one at a time
+    /// (software pipelining, as in group prefetching for hash joins, Chen
+    /// et al., ICDE 2004, and interleaved coroutines, CoroBase, VLDB 2021).
     #[inline(always)]
-    fn prefetch_ahead(&self, source: &RefCell<VecDeque<usize>>) {
-        let queue = source.borrow();
-        let tasks = self.tasks.borrow();
-        if let Some(&next) = queue.get(PREFETCH_TASK_AHEAD) {
-            if let Some(TaskSlot {
-                task: Some(task), ..
-            }) = tasks.get(next)
-            {
-                task.fut.0.prefetch();
-            }
-        }
-        if let Some(&later) = queue.get(PREFETCH_SLOT_AHEAD) {
-            tasks.prefetch(later);
+    fn prefetch_ahead(source: &RefCell<VecDeque<Entry>>) {
+        if let Some(&next) = source.borrow().get(PREFETCH_TASK_AHEAD) {
+            // The main future's entry is null: a prefetch of it does nothing.
+            let block = next.cast::<u8>();
+            crate::sys::prefetch(block);
+            crate::sys::prefetch(block.wrapping_add(64));
         }
     }
 
@@ -1744,7 +1881,7 @@ impl Worker {
         self.tasks
             .borrow()
             .iter()
-            .map(|slot| slot.location)
+            .map(|slot| slot.location())
             .collect()
     }
 
@@ -1759,8 +1896,9 @@ impl Worker {
                 drop_quietly(slot.task);
             }
         }
-        self.queue.borrow_mut().clear();
-        self.late.borrow_mut().clear();
+        Self::clear_queue(&self.queue);
+        Self::clear_queue(&self.late);
+        Self::clear_queue(&self.heavy);
         self.turn_end
             .set(self.turn_end.get() & !runtime::LATE_WAITING);
     }
@@ -1830,8 +1968,8 @@ pub async fn yield_to_turn_end() {
                 (queue.len() == before + 1).then(|| queue.pop_back().expect("just queued"))
             };
             // Our own wake-up, just queued: moved to the batch's end.
-            if let Some(id) = moved {
-                w.defer(id);
+            if let Some(entry) = moved {
+                w.defer(entry);
             }
             true
         })

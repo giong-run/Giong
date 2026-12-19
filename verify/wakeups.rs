@@ -85,7 +85,10 @@ pub struct Task {
 pub struct State {
     pub tasks: Map<nat, Task>,
     pub next_id: nat,
-    /// The worker's run queue (`Worker::queue`).
+    /// The worker's run queue (`Worker::queue`). The code's entries are
+    /// pointers to the tasks' blocks (each with a count of its block, so an
+    /// entry can be read whatever became of its task); here an entry is the
+    /// task it stands for.
     pub q: Seq<nat>,
     /// `WorkerShared::injector` (wake-ups only).
     pub inj: Seq<nat>,
@@ -173,7 +176,12 @@ pub open spec fn worker_next(s: State, choice: bool) -> State {
             State { pc: Pc::BatchStart, ..s }
         },
         // `mem::swap` of the injector's buffer (under its lock) with the
-        // worker's empty spare one: the contents leave at once; each pushed back.
+        // worker's empty spare one: the contents leave at once; each pushed back
+        // (`Worker::enqueue`, which finds the task's block through the task
+        // table, by the slot the injector carried, and drops a wake-up whose
+        // task has ended there and then; here such an entry is pushed and
+        // skipped at its turn, the `else` of `live` below: the same for every
+        // live task, and the proof speaks of no other).
         Pc::Draining => State { q: s.q + s.inj, inj: Seq::empty(), pc: Pc::BatchStart, ..s },
         // `let budget = self.queue.borrow().len();`
         Pc::BatchStart => State { pc: Pc::Batch { left: s.q.len() }, ..s },
@@ -200,7 +208,8 @@ pub open spec fn worker_next(s: State, choice: bool) -> State {
                     ..s
                 }
             } else {
-                // A stale wake-up for a finished task.
+                // A stale wake-up for a finished task (`Head::is_gone`: the
+                // executor has let go of the task the entry points to).
                 State { q, pc: Pc::Batch { left: (left - 1) as nat }, ..s }
             }
         },

@@ -70,7 +70,9 @@ threads; Verus covers what loom cannot, any number of tasks, threads and steps, 
 
 The worker's steps follow `Worker::drive` and `run_batch`: `drain_injected` (`take`: a load
 of `pending`, and only when it is set a swap, then the injector's contents onto the run
-queue), the batch (its budget is the queue's length; each entry popped is skipped if its
+queue: the injector carries a task's slot, and `Worker::enqueue` finds its block through
+the task table, or drops the wake-up if the task has ended), the batch (its budget is the
+queue's length; each entry popped is skipped if its
 task is gone, else `start_poll`, which clears both halves of the run flag, and a poll that
 reads the task's state and may finish it), then either another turn (tasks are runnable, or the
 spin loop, a probe or a timer found work) or `prepare_park` (swap `sleeping`, read
@@ -100,7 +102,11 @@ hands the worker to `drive_replay`, which polls the tasks a recording names in i
 so the wake-ups that mattered are the recorded ones; the recording hooks in `run_batch`
 and `drain_injected` touch only the worker's own thread-locals. The prefetch hints in `run_batch`
 (a worker with many tasks starts loading the tasks a few places ahead in the queue) read
-the queue and the task table and change nothing. With `Builder::short_polls_first`, a
+the queue and change nothing. The run queue's entries are pointers to the tasks' blocks,
+each with a count of its block in the block's head (plain, the worker's own: no other
+thread reads it); the model's entries are the tasks themselves, and the count is memory
+management, checked by Miri and by loom's `taskbox::models`, not part of the handshake.
+With `Builder::short_polls_first`, a
 batch moves an entry whose task's recent polls were long from the run queue to a list of
 its own instead of polling it, without `begin_poll` (its flag stays set, so a wake-up
 meanwhile adds no second entry); the same turn polls that list, one task at a time with a
@@ -131,7 +137,7 @@ The code it models is pinned: `verify/pins.txt` holds a hash of the tokens of ea
 function the model describes (`RunFlag`, `Doorbell`, `waker_wake_by_ref`, `start_poll`,
 `TaskWaker`'s `wake_by_ref` and `start_poll` for the main future, `run_batch` and the
 `poll_entry!` macro that holds its poll, `inject`,
-`drive`, `drain_injected`). A change to any of them fails the `lint`
+`drive`, `drain_injected` and the `Worker::enqueue` it calls for each wake-up). A change to any of them fails the `lint`
 job's drift check until someone has checked the model against it and updated the line
 (`scripts/verus.py pins` prints the new ones). That is a prompt for review, not a proof
 that model and code agree.
@@ -259,8 +265,9 @@ What Verus takes on faith, in `verify/ipc_ring.rs`'s `mem` module and in `TRUSTE
   bounds. Verus assumes each atomic operation takes effect at once, in one order.
 - **What the wake-up model leaves out**: that a balanced job itself is taken (`JobCount`,
   `spawn_balanced`; only its effect on the sleep is modelled), `Inject::Run`, `Shutdown`
-  and `Poke`, a closed injector, the reuse of slots and of waker states (a stale entry that
-  polls the slot's next task is an extra poll, harmless), and polls that never return (a
+  and `Poke`, a closed injector, the reuse of slots (a wake-up from another thread that
+  reaches the worker after its task ended wakes the task that took the slot since: an
+  extra poll, harmless), and polls that never return (a
   task that blocks its worker is outside any runtime's promise). Completions the driver
   handles on the way out of a sleep wake tasks before `unpark`; the model has them just
   after it, which is the same (they touch neither `pending` nor `sleeping`).

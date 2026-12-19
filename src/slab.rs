@@ -345,6 +345,8 @@ impl<T> Slab<T> {
 
     /// Asks the CPU to start loading slot `key` into its cache, if the
     /// table has it. Reads nothing and changes nothing.
+    // Only the io_uring driver's table of operations asks.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn prefetch(&self, key: usize) {
         if key < self.entries.len() {
