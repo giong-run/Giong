@@ -1,0 +1,20 @@
+## tokio-r5: 80052 requests in 4.00 s
+server latency (arrive -> answer), us: p50 22 p90 675 p99 4184 p99.9 5124 max 6217
+  requests with no other process on the server's CPU meanwhile (65192, 81.44%): p50 21 p90 95 p99 931 p99.9 1820 max 2338
+      0-100     us:  66511 requests (83.085%); of their time: server running  66.6%, CPU idle  25.8%, other processes   7.6%
+    100-250     us:   2788 requests ( 3.483%); of their time: server running  92.1%, CPU idle   4.3%, other processes   3.6%
+    250-500     us:   1860 requests ( 2.323%); of their time: server running  95.0%, CPU idle   0.6%, other processes   4.3%
+    500-1000    us:   2071 requests ( 2.587%); of their time: server running  86.5%, CPU idle   0.3%, other processes  13.2%
+   1000-2000    us:   2375 requests ( 2.967%); of their time: server running  53.3%, CPU idle   0.4%, other processes  46.3%
+   2000-1000000 us:   4447 requests ( 5.555%); of their time: server running  20.8%, CPU idle   0.0%, other processes  79.2%
+  other processes seen during a request: rustc (5594), opt cgu.09 (2840), opt cgu.05 (1742), opt cgu.06 (1527), opt cgu.11 (1024), rust-lld (870), rcu_preempt (297), opt cgu.08 (269)
+  silences over 100 us with a process on the server's CPU: 592.0 ms in all; steal time of that CPU in the window: 10 ms
+  quiet      56700 requests ( 70.83%), busy periods the runtime alone decides: p50 20 p90 47 p99 281 p99.9 804 p99.99 1050 max 1082
+  stall        314 requests (  0.39%), periods with the server's CPU silent for over 100 us (host): p50 140 p90 422 p99 1395 p99.9 1583 p99.99 1583 max 1583
+  neighbour  23038 requests ( 28.78%), periods with another process on the server's CPU: p50 99 p90 3123 p99 4682 p99.9 5605 p99.99 6160 max 6217
+  quiet, share of requests over: 50 us 8.937%, 100 us 3.265%, 150 us 2.090%, 200 us 1.497%, 300 us 0.922%, 500 us 0.414%
+  periods of 8 or more requests: 238, 4484 requests, 14.0 us of server time per request (includes the silences)
+  40681 busy periods; quiet ones longer than 150 us: 203, than 250 us: 70, than 500 us: 27
+server's CPU over the window: idle 46.1%, server 33.8%, others 20.1%
+per request: recvfrom 1.000, sendto 1.000, epoll_wait 0.689; server switched out, state R 0.002, server switched out, state S 0.438, wake-ups of the server 0.438
+answers between two waits (10 = more): 0: 1532, 1: 42258, 2: 8913, 3: 1276, 4: 312, 5: 153, 6: 78, 7: 68, 8: 45, 9: 51, 10: 456

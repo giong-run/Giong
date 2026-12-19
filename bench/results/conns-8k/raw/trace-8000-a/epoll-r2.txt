@@ -1,0 +1,19 @@
+## epoll-r2: 80047 requests in 4.00 s
+server latency (arrive -> answer), us: p50 40 p90 2323 p99 4415 p99.9 7492 max 8577
+  requests with no other process on the server's CPU meanwhile (29382, 36.71%): p50 54 p90 413 p99 938 p99.9 1602 max 2258
+      0-100     us:  48084 requests (60.070%); of their time: server running  71.1%, CPU idle   0.3%, other processes  28.6%
+    100-250     us:   5559 requests ( 6.945%); of their time: server running  97.0%, CPU idle   0.0%, other processes   3.0%
+    250-500     us:   3432 requests ( 4.287%); of their time: server running  89.3%, CPU idle   0.0%, other processes  10.7%
+    500-1000    us:   5060 requests ( 6.321%); of their time: server running  67.9%, CPU idle   0.0%, other processes  32.1%
+   1000-2000    us:   7780 requests ( 9.719%); of their time: server running  32.8%, CPU idle   0.0%, other processes  67.2%
+   2000-1000000 us:  10132 requests (12.658%); of their time: server running  12.4%, CPU idle   0.0%, other processes  87.6%
+  other processes seen during a request: rustc (22326), opt cgu.0 (4908), opt cgu.02 (3497), opt cgu.03 (2532), opt cgu.07 (1750), rust-lld (1736), opt cgu.1 (1718), opt cgu.5 (1709)
+  silences over 100 us with a process on the server's CPU: 2068.4 ms in all; steal time of that CPU in the window: 0 ms
+  quiet       6010 requests (  7.51%), busy periods the runtime alone decides: p50 12 p90 46 p99 137 p99.9 239 p99.99 266 max 266
+  stall         16 requests (  0.02%), periods with the server's CPU silent for over 100 us (host): p50 72 p90 124 p99 139 p99.9 139 p99.99 139 max 139
+  neighbour  74021 requests ( 92.47%), periods with another process on the server's CPU: p50 51 p90 2425 p99 4461 p99.9 7561 p99.99 8563 max 8577
+  quiet, share of requests over: 50 us 9.035%, 100 us 3.111%, 150 us 0.715%, 200 us 0.300%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 32, 906 requests, 9.2 us of server time per request (includes the silences)
+  27599 busy periods; quiet ones longer than 150 us: 27, than 250 us: 15, than 500 us: 4
+server's CPU over the window: others 73.0%, server 26.4%, idle 0.6%
+per request: recvfrom 1.000, sendto 1.000, epoll_pwait2 0.443; server switched out, state R 0.001, server switched out, state S 0.302, wake-ups of the server 0.302

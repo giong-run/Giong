@@ -1,0 +1,21 @@
+## epoll-r2: 80037 requests in 4.00 s
+server latency (arrive -> answer), us: p50 20 p90 44 p99 1545 p99.9 4028 max 5408
+  requests with no other process on the server's CPU meanwhile (70375, 87.93%): p50 19 p90 34 p99 118 p99.9 749 max 2435
+      0-100     us:  77126 requests (96.363%); of their time: server running  53.0%, CPU idle  38.6%, other processes   8.5%
+    100-250     us:    798 requests ( 0.997%); of their time: server running  66.1%, CPU idle  13.2%, other processes  20.6%
+    250-500     us:    407 requests ( 0.509%); of their time: server running  71.4%, CPU idle   0.8%, other processes  27.8%
+    500-1000    us:    507 requests ( 0.633%); of their time: server running  49.1%, CPU idle   2.1%, other processes  48.8%
+   1000-2000    us:    628 requests ( 0.785%); of their time: server running  23.4%, CPU idle   3.3%, other processes  73.3%
+   2000-1000000 us:    571 requests ( 0.713%); of their time: server running   8.2%, CPU idle   0.5%, other processes  91.4%
+  other processes seen during a request: giong-3 (3858), a_dropped_splic (2648), a_splice_works_ (980), mutex_excludes_ (574), ksoftirqd/3 (382), broadcast_fans_ (339), semaphore_with_ (292), kworker/u16:56 (119)
+  silences over 100 us with a process on the server's CPU: 125.1 ms in all; steal time of that CPU in the window: 10 ms
+  quiet      67187 requests ( 83.94%), busy periods the runtime alone decides: p50 19 p90 32 p99 65 p99.9 110 p99.99 228 max 280
+  stall        666 requests (  0.83%), periods with the server's CPU silent for over 100 us (host): p50 151 p90 767 p99 1785 p99.9 2435 p99.99 2435 max 2435
+  neighbour  12184 requests ( 15.22%), periods with another process on the server's CPU: p50 35 p90 917 p99 3624 p99.9 4994 p99.99 5404 max 5408
+  quiet, share of requests over: 50 us 2.579%, 100 us 0.146%, 150 us 0.018%, 200 us 0.013%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 304, 3393 requests, 12.5 us of server time per request (includes the silences)
+  one request alone, server asleep (27470): wake-up mean 14.17 us (median 13), to the answer 6.26 (6), then until asleep 7.81 (4); on the CPU 14.07
+  50053 busy periods; quiet ones longer than 150 us: 74, than 250 us: 5, than 500 us: 1
+server's CPU over the window: idle 64.5%, server 25.4%, others 10.1%
+per request: recvfrom 1.000, sendto 1.000, epoll_pwait2 0.787; server switched out, state R 0.008, server switched out, state S 0.584, task-work items 0.352, task-work runs 0.348, wake-ups of the server 0.584
+task-work runs by items (21 = more): 1: 27627, 2: 104, 3: 90, 4: 25
