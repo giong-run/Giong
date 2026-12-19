@@ -15,9 +15,14 @@
 # paths, and the binary's UUID is a hash that takes it in, so the UUID would
 # stay another one after the map is stripped.
 #
-# cargo auditable embeds the list of crates compiled in, as for the giong
-# command (release.yml). Used by release.yml, install.yml and
-# scripts/reproducible.sh. Needs cargo-auditable.
+# cargo-auditable embeds the list of crates compiled in, as for the giong
+# command (release.yml). It is run here as the compiler's wrapper by its bare
+# name, not through `cargo auditable build`: that command names the wrapper by
+# the full path of its own executable, and cargo mixes the wrapper's path into
+# the name of every item it compiles in the workspace, so where the tool is
+# installed (/home/runner/.cargo/bin, /root/.cargo/bin) decided the order of
+# the code in the binary. Used by release.yml, install.yml and
+# scripts/reproducible.sh. Needs cargo-auditable in PATH.
 set -euo pipefail
 
 target=$1
@@ -55,8 +60,20 @@ fi
     echo "build-gateway.sh: $(rustc --version), $(cargo --version)"
     [ -z "$cc" ] || echo "build-gateway.sh: C compiler $cc: $("$cc" --version 2> /dev/null | head -1)"
 } >&2
-CARGO_PROFILE_RELEASE_STRIP=symbols cargo auditable build --release --locked -p giong-gateway \
-    --bin giong-gateway --target "$target" --config "target.$target.rustflags=[$flags]" >&2
+# What `cargo auditable build` does, but for the wrapper's name: it makes
+# cargo-auditable the wrapper of the workspace's compiler, and hands it the
+# arguments its own `cargo metadata` has to repeat (as JSON).
+command -v cargo-auditable > /dev/null || {
+    echo "build-gateway.sh: cargo-auditable is not in PATH (cargo install cargo-auditable@0.7.7 --locked)" >&2
+    exit 1
+}
+config="target.$target.rustflags=[$flags]"
+quoted=${config//\\/\\\\}
+quoted=${quoted//\"/\\\"}
+RUSTC_WORKSPACE_WRAPPER=cargo-auditable \
+    CARGO_AUDITABLE_ORIG_ARGS="{\"config\":[\"$quoted\"],\"offline\":false,\"locked\":true,\"frozen\":false}" \
+    CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p giong-gateway \
+    --bin giong-gateway --target "$target" --config "$config" >&2
 case "$target" in *windows*) bin="target/$target/release/giong-gateway.exe" ;; *) bin="target/$target/release/giong-gateway" ;; esac
 if command -v sha256sum > /dev/null; then
     sha256sum "$bin" | cut -d' ' -f1

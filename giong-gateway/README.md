@@ -751,8 +751,11 @@ It is the same binary when the tools are the same: the Rust release the tag's
 `.github/workflows/release.yml` names (`RUST_STABLE`) and, for the C in ring, the compiler of the runner image the release
 ran on (`musl-gcc` of Ubuntu 24.04's `musl-tools` for Linux, Xcode's clang on macOS 15,
 MSVC on Windows Server 2025). Another C compiler gives a working binary with another hash.
-The archive itself is not byte-for-byte repeatable (it holds file times); the binary in it
-is.
+Where the checkout, cargo's home, the Rust toolchain and cargo-auditable are on the disk
+does not matter: for `x86_64-unknown-linux-musl`, a build on another machine under other
+paths gave the bytes CI built. The other four targets are checked from two directories on
+one runner, not yet across machines. The archive itself is not byte-for-byte repeatable
+(it holds file times); the binary in it is.
 
 ## Not yet
 

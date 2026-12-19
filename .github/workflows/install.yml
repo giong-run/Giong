@@ -214,6 +214,22 @@ jobs:
           scripts/package-cli.sh "$TARGET" "$version" dist giong-gateway
           scripts/sbom-cli.sh "$TARGET" "$version" sbom giong-gateway
           ls -l dist sbom
+      # scripts/build-gateway.sh runs cargo-auditable as the compiler's
+      # wrapper itself, not through `cargo auditable build`: the list
+      # `cargo audit bin` reads must still be in the binary.
+      - name: The binary lists its crates
+        if: runner.os == 'Linux'
+        run: |
+          version=$(python3 scripts/release.py version)
+          objcopy --dump-section .dep-v0=deps.z "target/$TARGET/release/giong-gateway" "$RUNNER_TEMP/giong-gateway.copy"
+          python3 -I -c '
+          import json, sys, zlib
+          deps = json.loads(zlib.decompress(open("deps.z", "rb").read()))["packages"]
+          names = {(p["name"], p["version"]) for p in deps}
+          print(len(deps), "crates:", " ".join(sorted(n for n, _ in names)))
+          assert ("giong-gateway", sys.argv[1]) in names, names
+          assert any(n == "ring" for n, _ in names), names
+          ' "$version"
       # The archive this commit builds, kept a week: to compare with a build
       # of the same commit made elsewhere.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
