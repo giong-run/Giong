@@ -26,3 +26,12 @@
   however the request went, so at the default a gRPC service called that way lost its
   connection every 200 requests, and the requests in flight on it. `giong-gateway epp`
   sets it for its own port.
+
+### Fixed
+
+- **giong-gateway**: a `Gateway` with an exclusive group (`Launch::exclusive_group`) is
+  freed when it is dropped. The launchers of a group held each other, so the gateway's
+  launchers, with their commands and logs, stayed allocated for the life of the process:
+  a few kilobytes for each gateway built, which a process that builds one and serves
+  until it exits never noticed, and which kept the nightly AddressSanitizer run red
+  ([#1038](https://github.com/giong-run/Giong/issues/1038)).

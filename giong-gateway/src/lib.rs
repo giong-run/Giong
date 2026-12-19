@@ -395,12 +395,12 @@ impl Gateway {
                     t
                 }
             };
-            let others = groups
+            let others: Vec<_> = groups
                 .iter()
                 .filter(|o| !Arc::ptr_eq(o, l) && o.group_name() == l.group_name())
                 .cloned()
                 .collect();
-            l.set_group(others, turn);
+            l.set_group(&others, turn);
         }
         // Sealed, the gateway cannot start a program: its engines are
         // started by the launch helper, made now, before the seal.
