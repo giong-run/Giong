@@ -379,6 +379,9 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4416](E4416.md) | `ErrorKind::ReceiptsUnavailable` | signed receipts cannot start |
 | [GIONG-E4417](E4417.md) | `ErrorKind::NoReceipt` | the gateway has no such receipt |
 | [GIONG-E4418](E4418.md) | `ErrorKind::SealFailed` | the gateway's process could not be sealed |
+| [GIONG-E4420](E4420.md) | `ErrorKind::PoolUnreadable` | the endpoint picker cannot read its inference pool |
+| [GIONG-E4421](E4421.md) | `ErrorKind::KubernetesApiFailed` | the endpoint picker cannot use the Kubernetes API |
+| [GIONG-E4422](E4422.md) | `ErrorKind::InvalidProxyMessage` | the proxy sent the endpoint picker an invalid message |
 
 ## giong-grpc
 

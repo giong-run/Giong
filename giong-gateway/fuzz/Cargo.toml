@@ -49,5 +49,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "epp_kube"
+path = "fuzz_targets/epp_kube.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "epp_exchange"
+path = "fuzz_targets/epp_exchange.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

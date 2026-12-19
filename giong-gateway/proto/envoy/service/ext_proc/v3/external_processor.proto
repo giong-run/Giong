@@ -1,0 +1,152 @@
+// Envoy's external processing protocol, as much of it as an endpoint picker
+// of the Gateway API Inference Extension speaks: the service, and the
+// messages and fields `giong-gateway epp` reads or writes.
+//
+// A subset of Envoy's API (github.com/envoyproxy/envoy, Apache License 2.0),
+// from api/envoy/service/ext_proc/v3/external_processor.proto and the
+// messages it uses of api/envoy/config/core/v3/base.proto and
+// api/envoy/type/v3/http_status.proto. The service's name, the messages'
+// names in this package and every field number are Envoy's, so the bytes on
+// the wire are the same. Messages that Envoy defines in other packages
+// (HeaderMap, HeaderValue, HeaderValueOption, Metadata, HttpStatus) are
+// declared here, which changes no byte: a message's package is not sent.
+// Fields left out are skipped when read and never written; enums the picker
+// does not interpret are int32, which is how an enum is sent.
+
+syntax = "proto3";
+
+package envoy.service.ext_proc.v3;
+
+import "google/protobuf/struct.proto";
+
+service ExternalProcessor {
+  // One stream for each HTTP request: the proxy sends the request's and
+  // the response's parts as they come, and applies each answer.
+  rpc Process(stream ProcessingRequest) returns (stream ProcessingResponse);
+}
+
+message ProcessingRequest {
+  oneof request {
+    HttpHeaders request_headers = 2;
+    HttpHeaders response_headers = 3;
+    HttpBody request_body = 4;
+    HttpBody response_body = 5;
+    HttpTrailers request_trailers = 6;
+    HttpTrailers response_trailers = 7;
+  }
+  // Where the proxy puts the subset of endpoints to pick from, and the
+  // endpoint that served the request.
+  Metadata metadata_context = 8;
+  // The proxy only tells and takes no answer.
+  bool observability_mode = 10;
+}
+
+message ProcessingResponse {
+  oneof response {
+    HeadersResponse request_headers = 1;
+    HeadersResponse response_headers = 2;
+    BodyResponse request_body = 3;
+    BodyResponse response_body = 4;
+    TrailersResponse request_trailers = 5;
+    TrailersResponse response_trailers = 6;
+    ImmediateResponse immediate_response = 7;
+  }
+  // Where the picker puts the endpoint it chose.
+  google.protobuf.Struct dynamic_metadata = 8;
+}
+
+message HttpHeaders {
+  HeaderMap headers = 1;
+  bool end_of_stream = 3;
+}
+
+message HttpBody {
+  bytes body = 1;
+  bool end_of_stream = 2;
+  bool end_of_stream_without_message = 3;
+}
+
+message HttpTrailers {
+  HeaderMap trailers = 1;
+}
+
+message HeadersResponse {
+  CommonResponse response = 1;
+}
+
+message BodyResponse {
+  CommonResponse response = 1;
+}
+
+message TrailersResponse {
+  HeaderMutation header_mutation = 1;
+}
+
+message CommonResponse {
+  // CommonResponse.ResponseStatus: 0 is CONTINUE.
+  int32 status = 1;
+  HeaderMutation header_mutation = 2;
+  BodyMutation body_mutation = 3;
+  bool clear_route_cache = 5;
+}
+
+message ImmediateResponse {
+  HttpStatus status = 1;
+  HeaderMutation headers = 2;
+  bytes body = 3;
+  GrpcStatus grpc_status = 4;
+  string details = 5;
+}
+
+message GrpcStatus {
+  uint32 status = 1;
+}
+
+message HeaderMutation {
+  repeated HeaderValueOption set_headers = 1;
+  repeated string remove_headers = 2;
+}
+
+message StreamedBodyResponse {
+  bytes body = 1;
+  bool end_of_stream = 2;
+}
+
+message BodyMutation {
+  oneof mutation {
+    bytes body = 1;
+    bool clear_body = 2;
+    StreamedBodyResponse streamed_response = 3;
+  }
+}
+
+// envoy.config.core.v3.HeaderMap
+message HeaderMap {
+  repeated HeaderValue headers = 1;
+}
+
+// envoy.config.core.v3.HeaderValue: the proxy sets `value` or `raw_value`.
+message HeaderValue {
+  string key = 1;
+  string value = 2;
+  bytes raw_value = 3;
+}
+
+// envoy.config.core.v3.HeaderValueOption
+message HeaderValueOption {
+  HeaderValue header = 1;
+  // HeaderAppendAction: 0 is APPEND_IF_EXISTS_OR_ADD, 2 is
+  // OVERWRITE_IF_EXISTS_OR_ADD.
+  int32 append_action = 3;
+}
+
+// envoy.config.core.v3.Metadata
+message Metadata {
+  map<string, google.protobuf.Struct> filter_metadata = 1;
+}
+
+// envoy.type.v3.HttpStatus
+message HttpStatus {
+  // envoy.type.v3.StatusCode: the HTTP status as a number.
+  int32 code = 1;
+}

@@ -55,11 +55,16 @@ retry() {
         echo "usage: $0 retry [-n TRIES] [-t SECS] -- CMD..." >&2
         exit 2
     fi
+    # --kill-after: a command that ignores SIGTERM (apt holding a lock)
+    # still ends. macOS has no timeout(1): there perl's alarm ends the
+    # command (exit 142).
+    local limit=(timeout --kill-after=30 "$secs")
+    if ! command -v timeout > /dev/null; then
+        limit=(perl -e 'alarm shift; exec @ARGV or die "$ARGV[0]: $!\n"' "$secs")
+    fi
     local try=1 wait=10 status
     while :; do
-        # --kill-after: a command that ignores SIGTERM (apt holding a lock)
-        # still ends.
-        if timeout --kill-after=30 "$secs" "$@"; then
+        if "${limit[@]}" "$@"; then
             return 0
         else
             status=$?
@@ -68,7 +73,7 @@ retry() {
             say "gave up after $try tries (last exit $status): $*"
             return "$status"
         fi
-        if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+        if [ "$status" -eq 124 ] || [ "$status" -eq 137 ] || [ "$status" -eq 142 ]; then
             say "try $try of $tries took longer than ${secs}s, retrying in ${wait}s: $*"
         else
             say "try $try of $tries failed with exit $status, retrying in ${wait}s: $*"

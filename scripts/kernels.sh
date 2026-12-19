@@ -79,9 +79,12 @@ import json, sys
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg["profile"]["test"]:
-        # giong-grpc/tests/generated.rs compares files of the source tree,
-        # which the guests do not have, and does not depend on the kernel.
-        if msg["target"]["name"] == "generated" and "giong-grpc" in msg["package_id"]:
+        # tests/generated.rs of giong-grpc and of giong-gateway compare files
+        # of the source tree, which the guests do not have, and do not depend
+        # on the kernel.
+        if msg["target"]["name"] == "generated" and (
+            "giong-grpc" in msg["package_id"] or "giong-gateway" in msg["package_id"]
+        ):
             continue
         # giong-cli runs the giong binary, cargo, git and containers, none of
         # which the guests have, and does not depend on the kernel.

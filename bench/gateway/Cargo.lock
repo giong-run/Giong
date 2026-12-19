@@ -61,8 +61,21 @@ name = "giong-gateway"
 version = "1.6.26"
 dependencies = [
  "giong",
+ "giong-grpc",
  "giong-http",
  "giong-json",
+ "giong-proto",
+ "giong-tls",
+]
+
+[[package]]
+name = "giong-grpc"
+version = "1.6.26"
+dependencies = [
+ "giong",
+ "giong-flate",
+ "giong-http",
+ "giong-proto",
  "giong-tls",
 ]
 
@@ -79,6 +92,10 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
+version = "1.6.26"
+
+[[package]]
+name = "giong-proto"
 version = "1.6.26"
 
 [[package]]

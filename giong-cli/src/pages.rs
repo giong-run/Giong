@@ -1697,7 +1697,7 @@ Sent by giong-http's server to an HTTP/2 client, in the debug data of the GOAWAY
 
 ## What happened
 
-The client cancelled (`RST_STREAM`) more streams before their answer than the server allows in a short time, or had that many refused or reset by the server. Opening a stream and cancelling it at once makes the server start work that nobody waits for; done in a loop, this is the "rapid reset" attack (CVE-2023-44487). The server allows a burst of twice `max_concurrent_streams` (at least 100) and then `max_concurrent_streams` per second (at least 50).
+The client cancelled (`RST_STREAM`) more streams before their answer than the server allows in a short time, or had that many refused or reset by the server. Opening a stream and cancelling it at once makes the server start work that nobody waits for; done in a loop, this is the "rapid reset" attack (CVE-2023-44487). The server allows `Server::max_stream_resets` a second and twice that at once; unless set, that is `max_concurrent_streams` a second (at least 50), so 100 a second and 200 at once with the defaults.
 
 The server also drops the handler of a cancelled stream at once, so a cancelled request costs little; the limit keeps the cost per connection bounded.
 
@@ -1705,6 +1705,7 @@ The server also drops the handler of a cancelled stream at once, so a cancelled 
 
 - If the client is yours: cancel fewer requests, or open new streams more slowly after cancelling. Browsers and well-known HTTP/2 libraries stay far below the limit.
 - A client that keeps opening streams beyond `SETTINGS_MAX_CONCURRENT_STREAMS` has them refused, which counts too: make it respect the limit the server announces (`Server::max_concurrent_streams`, default 100).
+- If the client is a proxy of yours that ends streams by cancelling them, raise `Server::max_stream_resets` on that listener above the requests a second one connection of the proxy carries. Envoy ends every stream to an external processor (`ext_proc`) with `RST_STREAM`, however the request went, so a gRPC service it calls that way sees one reset per request.
 - Otherwise the client is misbehaving or attacking, and closing the connection is the intended outcome.
 
 [All error codes](README.md)
@@ -4275,11 +4276,14 @@ An engine fails a request when the gateway cannot connect to it, when it answers
 
 An engine that is loading its model (a `503` that says "loading", as llama.cpp's `Loading model` does, or one with `Retry-After`) is not failing: requests wait in the queue for it, and end with `GIONG-E4404` if it is not ready within `max_wait`, not with this error.
 
+From the endpoint picker (`giong-gateway epp`) the code means that the pool has no pod to send the request to: none of the pods its selector matches is ready, or none of the ready ones is among the endpoints the proxy allows the request. The proxy answers the client `503` with `Retry-After: 1`.
+
 ## How to fix it
 
 - Check that the engines run and listen on the URLs the message names; their logs say why they stopped.
 - An engine that crashed while loading its model counts as failing from then on: its log says why.
 - Give the model another engine (`Model::backend`), so that one failing engine leaves the others to answer.
+- For the endpoint picker: look at the pool's pods (`kubectl get pods -l <the pool's selector>`); a pod counts once its `Ready` condition is true and it has an address.
 
 [All error codes](README.md)
 "#),
@@ -4312,11 +4316,14 @@ The request waited in the model's queue for `max_wait` (30 seconds by default) a
 
 The engines may all be busy, or still loading their model: a request that an engine answered with a `503` that says it is loading waits in the queue again, within the same `max_wait`, for that engine or another.
 
+From the endpoint picker (`giong-gateway epp`) the code means that every pod the request may go to stayed at `--pod-limit` requests for `--max-wait`. The proxy answers the client `429` with `Retry-After: 1`.
+
 ## How to fix it
 
 - Retry later.
 - An engine loading a large model can take longer than `max_wait`: raise `max_wait`, or wait for the engine (its health URL, or `loading` in giong-mcp's `sources`) before sending requests.
 - For shorter waits, add slots or engines; to wait longer, raise `max_wait` (`Builder::queue`, `queue.max_wait_ms`).
+- For the endpoint picker: add pods to the pool, or raise `--pod-limit` or `--max-wait`.
 
 [All error codes](README.md)
 "#),
@@ -4565,6 +4572,80 @@ The gateway does not serve unsealed when it was told to seal.
 - On a kernel or in a container without seccomp filters, leave `seal` off.
 - Give a gateway that starts its engines its rights from the service manager, not from its file: systemd's `AmbientCapabilities=` or a socket passed in instead of `setcap`. Or start the engines outside the gateway.
 - The detail names the layer and what the kernel said; `giong::sandbox::report()` lists every layer.
+
+[All error codes](README.md)
+"#),
+    (4420, r#"# GIONG-E4420: the endpoint picker cannot read its inference pool
+
+Raised by giong-gateway's endpoint picker (`giong-gateway epp`), on stderr and for a request. In code: `giong_gateway::ErrorKind::PoolUnreadable`.
+
+## What happened
+
+The picker serves one `InferencePool` (`inference.networking.k8s.io/v1`) of its own namespace: it reads the pool's `spec.selector.matchLabels` and `spec.targetPorts`, then follows the pods with those labels. One of these went wrong, and the detail says which:
+
+- the Kubernetes API answered `404`: there is no pool by the name given with `--pool-name` in the namespace (`--pool-namespace`, or the picker's own), or the cluster does not have the `InferencePool` resource at version `v1`;
+- the API answered `403`: the picker's service account may not read the pool, or may not list and watch pods;
+- the pool has no `matchLabels`, an empty one (which would select every pod of the namespace), or no target port;
+- the pods were not read yet: the picker has just started.
+
+While the pool cannot be read the picker has no pods: its readiness (the gRPC health service `readiness`) is not serving, and a request the proxy still sends it is answered `503` with this code and a `retry-after`. The picker reads the pool again by itself, after a wait that grows from 1 to 30 seconds, and says on stderr when it reads again.
+
+A pool that reads and has no ready pod is not this code: its requests get `503` with [GIONG-E4402](E4402.md).
+
+## How to fix it
+
+- Check the name and the namespace: `kubectl get inferencepools -n <namespace>`. The picker and its pool are in one namespace.
+- Give the picker's service account a `Role` in that namespace with `get` and `watch` on `inferencepools` (API group `inference.networking.k8s.io`) and `list` and `watch` on `pods`, and a `RoleBinding` to it. Without `watch` on `inferencepools` the picker still works, says so once on stderr, and sees a change of the pool up to 50 seconds late. `kubectl auth can-i list pods --as=system:serviceaccount:<namespace>:<account> -n <namespace>` says whether it holds.
+- Give the pool the labels of its model servers' pods under `spec.selector.matchLabels` and at least one port under `spec.targetPorts`.
+- Right after a start, wait: the first read takes as long as one list of the pods. The proxy should send requests only once `readiness` is serving.
+
+[All error codes](README.md)
+"#),
+    (4421, r#"# GIONG-E4421: the endpoint picker cannot use the Kubernetes API
+
+Raised by giong-gateway's endpoint picker (`giong-gateway epp`), at its start and on stderr while it runs. In code: `giong_gateway::ErrorKind::KubernetesApiFailed`.
+
+## What happened
+
+The picker reads its pool and the pool's pods from the Kubernetes API, as a pod does: the API server of `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, over HTTPS checked against the cluster's certificate authority, with the service account's token (both under `/var/run/secrets/kubernetes.io/serviceaccount`). The detail says what failed:
+
+- at the start, the two variables are not set or the service account is not mounted: the picker is not running in a pod, or the pod has `automountServiceAccountToken: false`. The picker does not start (exit status 2);
+- the API server could not be reached, did not answer within 60 seconds, or its certificate is not one of the cluster's authority;
+- the API answered `401` (the token is not accepted), `429` or a `5xx`;
+- an answer is not what the API gives: not JSON, a list without a `resourceVersion`, a line of the pods' watch longer than 4 MiB.
+
+While it runs, the picker keeps the pods it read last and goes on picking among them; it tries again after a wait that grows from 1 to 30 seconds, prints the failure once, and says on stderr when it reads again. Pods that changed in between are not seen until then: a request picked for a pod that is gone fails at the proxy, which may try the next endpoint of the picker's list.
+
+`403` and `404` are not this code: the API works, and the pool is what cannot be read ([GIONG-E4420](E4420.md)).
+
+## How to fix it
+
+- In a cluster, run the picker in a pod whose service account token is mounted, and let the pod reach the API server (a `NetworkPolicy` that allows egress to it).
+- Outside a cluster, to try the picker: run `kubectl proxy` and start the picker with `--kube-api http://127.0.0.1:8001` and `--pool-namespace <namespace>`. The picker then sends no token; `kubectl proxy` adds yours.
+- For `401`, check that the token file is the projected one the kubelet renews (the picker reads it again for every request) and that the service account still exists.
+- For `429` and `5xx`, look at the API server: the picker's load on it is one read of the pool, one watch of the pool and one watch of the pool's pods every 50 seconds.
+
+[All error codes](README.md)
+"#),
+    (4422, r#"# GIONG-E4422: the proxy sent the endpoint picker an invalid message
+
+Raised by giong-gateway's endpoint picker (`giong-gateway epp`), as the status of an external processing stream. In code: `giong_gateway::ErrorKind::InvalidProxyMessage`.
+
+## What happened
+
+A proxy (Envoy, or a gateway built on it) opens one external processing stream to the picker for each request and sends what it sees of the request and its response. The Endpoint Picker Protocol fixes the order: the request's headers first, then its body in pieces. A message did not fit, and the detail says how:
+
+- it is not a valid `ProcessingRequest`, or it is none of headers, body or trailers;
+- the request's headers came twice on one stream;
+- a piece of the request's body, or its trailers, came before its headers: the proxy's filter does not send request headers to the picker.
+
+The picker ends the stream with the gRPC status `INVALID_ARGUMENT` and this code in its message. What the client then gets is the proxy's choice: with the pool's `endpointPickerRef.failureMode` at `FailClose` (the default) the request fails, with `FailOpen` the proxy picks a pod itself.
+
+## How to fix it
+
+- Let the gateway implementation configure the filter from the `InferencePool` (its `endpointPickerRef` names the picker's `Service` and port); do not write the external processing filter by hand unless you must.
+- A filter written by hand follows the protocol: `request_header_mode: SEND`, `request_body_mode` and `response_body_mode` `FULL_DUPLEX_STREAMED`, `request_trailer_mode` and `response_trailer_mode` `SEND`, and the proxy's routing reads the endpoint from the `x-gateway-destination-endpoint` header or the `envoy.lb` metadata.
+- A proxy and a picker of different versions of the protocol: the picker speaks version 1.0.0 of the Gateway API Inference Extension's Endpoint Picker Protocol.
 
 [All error codes](README.md)
 "#),

@@ -1359,6 +1359,50 @@ fn rapid_resets_end_the_connection() {
     assert!(server.state.started.load(Ordering::SeqCst) <= 300);
 }
 
+/// Opens `streams` streams and cancels each at once, in one write.
+fn open_and_cancel(c: &mut Client, streams: usize) {
+    let mut out = Vec::new();
+    for _ in 0..streams {
+        let id = c.next_id;
+        c.next_id += 2;
+        let block = c.encode(&[
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":path", "/wait"),
+            (":authority", "x"),
+        ]);
+        frame::write_headers(&mut out, id, &block, true, frame::DEFAULT_FRAME_SIZE);
+        frame::write_rst(&mut out, id, Reason::Cancel);
+    }
+    c.try_write(&out);
+}
+
+#[test]
+fn a_listener_of_proxies_takes_the_resets_it_is_set_for() {
+    // A proxy that ends every stream with a reset (Envoy to an external
+    // processor): ten times what the default allows, and the connection
+    // goes on.
+    let server = TestServer::start(Server::new().max_stream_resets(100_000));
+    let mut c = server.client();
+    open_and_cancel(&mut c, 2000);
+    assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
+}
+
+#[test]
+fn the_reset_limit_set_is_the_one_kept() {
+    // Two at once for a limit of one a second: the third ends it.
+    let server = TestServer::start(Server::new().max_stream_resets(1));
+    let mut c = server.client();
+    open_and_cancel(&mut c, 3);
+    match c.goaway() {
+        Ended::GoAway(code, debug) => {
+            assert_eq!(reason(code), "ENHANCE_YOUR_CALM");
+            assert!(debug.starts_with("GIONG-E1116"), "{debug}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn floods_of_frames_that_do_no_work_end_the_connection() {
     let server = TestServer::start(Server::new());

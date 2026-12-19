@@ -703,6 +703,148 @@ giong-http learns that a client left only when it next writes to it (see
 arrives, and the engine notices when it writes the one after. A read kept waiting on the
 client's connection while an answer streams would remove that token; it is not built yet.
 
+## In Kubernetes: an endpoint picker
+
+In a cluster the proxy is already there: a gateway of the
+[Gateway API Inference Extension](https://gateway-api-inference-extension.sigs.k8s.io/)
+(Envoy Gateway, Istio, kgateway, GKE's gateways) routes a request to an `InferencePool`
+and asks the pool's *endpoint picker* which pod should serve it. `giong-gateway epp` is
+such a picker: the gateway's routing without its proxy. It answers over Envoy's external
+processing protocol (the extension's Endpoint Picker Protocol 1.0.0) with the pods to
+try, in order, and never sees the model's answer pass.
+
+```sh
+giong-gateway epp --pool-name qwen        # in a pod, next to the InferencePool "qwen"
+```
+
+For each request it reads the body's prompt as the gateway does, and picks among the
+pool's ready pods as [Routing](#routing) says: the pod that was sent the longest known
+start of the prompt, so that a conversation stays where its prompt cache is; for a prompt
+seen for the first time, the pod its first block hashes to, so that prompts with one
+start meet on one pod and a pod that leaves moves only its own; and never a pod that
+would have more than 1.25 times its share of the requests in flight. The proxy is given
+up to three endpoints, the picked one first, for its retries.
+
+| Flag | Default | What it sets |
+|---|---|---|
+| `--pool-name` | required | the `InferencePool` (`inference.networking.k8s.io/v1`) to pick for |
+| `--pool-namespace` | the picker's own | its namespace |
+| `--grpc-port` | 9002 | where proxies reach the picker |
+| `--grpc-health-port` | 9003 | gRPC health checks without TLS, for the kubelet: `liveness`, `readiness` (serving once the pool's pods are read) |
+| `--secure-serving` | `true` | TLS for the proxies, with a certificate the picker signs itself at each start (gateways do not verify a picker's certificate) |
+| `--cert-path` | none | a folder with `tls.crt` and `tls.key` to serve with instead |
+| `--pod-limit` | none | requests a pod takes at once from this picker; one more waits |
+| `--max-wait` | 30 | seconds a request waits for a pod under the limit before it is refused with `429` |
+| `--max-body` | 16 MiB | the longest body read for its prompt; a longer one is passed on and goes by load |
+| `--kube-api` | the pod's | the Kubernetes API for a picker outside a pod: `http://127.0.0.1:8001` with `kubectl proxy` |
+
+The first five are the flags of the extension's own picker, so a chart written for that
+one starts this one. What its service account must be allowed, in the pool's namespace:
+
+```yaml
+rules:
+  - apiGroups: [inference.networking.k8s.io]
+    resources: [inferencepools]
+    verbs: [get, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+```
+
+What it does when things change, each checked against a real API server
+(`scripts/epp-kube.sh`):
+
+- A pod gets requests while it is ready, has an address, matches the pool's selector and
+  is not being deleted. A change is acted on when the API's watch reports it (under a
+  second in the test).
+- The pool is watched too: another selector or port, or a pool deleted and made anew, is
+  seen at once. A service account without `watch` on `inferencepools` still works; the
+  picker says so once and sees such a change up to 50 seconds late.
+- While the API server cannot be reached, restarts, goes silent or refuses the token, the
+  picker keeps the pods it read last and goes on picking ([`GIONG-E4421`](../docs/errors/E4421.md)
+  on stderr, once); it follows again by itself. The token is read from its file for each
+  request, so the one the kubelet replaces is picked up. Whatever the API answers, the
+  picker reads the pool and starts its two watches at most once a second: a pool older
+  than a restarted API server, whose version that server calls too old to watch from
+  (`410`), is watched from no version instead of being asked for again and again.
+- Without a pool, or without the right to read it, it has no pods: `503` with
+  [`GIONG-E4420`](../docs/errors/E4420.md), and `readiness` stops serving. A pool with no
+  ready pod, or none among the endpoints the proxy allows, is `503` with `GIONG-E4402`;
+  pods at their limit for longer than `--max-wait`, `429` with `GIONG-E4404`.
+- Several pickers of one pool put a prompt on the same pod: the key their hashes start
+  from is the pool's `uid`. What each has learned of the prompts it routed, and the
+  requests it counts in flight, are its own: a `--pod-limit` holds per picker.
+
+`scripts/epp-envoy.sh` runs the picker behind Envoy 1.36.2, set up as those gateways set
+it up (ext_proc with streamed bodies, the `override_host` policy): the pod picked is the
+one that serves; 24 conversations of 4 turns stay on their pods and spread over all
+three, also with two pickers behind the proxy; bodies of 1 byte to 5 MB arrive whole;
+streamed answers stay streamed; a destination header a client sends itself is
+overwritten; the proxy's subset of endpoints is kept to; and Envoy counts no failed
+stream and no message it did not expect. Envoy ends every stream to a picker with a
+reset, however the request went, so the picker's port takes a proxy's resets
+(`giong_http::Server::max_stream_resets`) where a server on the internet would close the
+connection as a rapid reset attack. CI runs both scripts in the merge queue
+(`epp-envoy`).
+
+The picker's port is for the gateway's proxies alone, and the picker cannot tell them
+from anyone else: it asks a client for no certificate and no key, takes resets without
+a limit that matters (a million a second for each connection), and keeps for each stream
+a body of up to `--max-body` until it has picked. Allow only the proxies to reach it,
+with a `NetworkPolicy` for the picker's pods that admits the gateway's pods on
+`--grpc-port` and the kubelet on `--grpc-health-port`.
+
+### Beside the extension's own picker
+
+`bench/gateway-epp.sh` puts this picker and the extension's own (`epp` 1.0.0, built from
+its source, with the plugins its chart configures) behind the same Envoy, reading the
+same pool from the same Kubernetes API, each picker on one CPU and Envoy with one worker
+on another ([results](../bench/results/gateway/2026-12-19-epp/summary.md): a 4-CPU cloud
+VM, medians of 3 rounds).
+
+What asking a picker costs, with engines that answer at once:
+
+| | no picker | giong-gateway epp | the extension's epp |
+|---|---|---|---|
+| 84-byte request, 1,000 a second: p50 / p99 | 0.32 / 0.72 ms | 0.65 / 1.91 ms | 0.78 / 2.28 ms |
+| 31 KB agent request, 1,000 a second: p50 / p99 | 0.39 / 0.82 ms | 0.82 / 1.97 ms | 6.36 / 83.1 ms |
+| the picker's CPU per request at full load, small / 31 KB | | 16 / 68 µs | 157 / 922 µs |
+| most requests a second through one Envoy worker, small / 31 KB | 19,316 / 14,533 | 7,314 / 4,571 | 4,784 / 1,023 |
+| the picker's CPU for a streamed answer of 50 events | | 460 µs | 2,110 µs |
+| the picker's resident memory, idle / at its peak | | 7.0 / 12.7 MiB | 51.3 / 77.2 MiB |
+
+A picker is not free, whoever wrote it. Every request, and every piece of a streamed
+answer, goes to the picker and back: with this one the proxy's own CPU for a small
+request goes from 146 to 395 µs, one Envoy worker carries 7,314 small requests a second
+in place of 19,316, and the first piece of a streamed answer comes after 1.50 ms in
+place of 0.36 (p50). At 1,000 requests a second of 31 KB the extension's picker used 96%
+of its one CPU, which is where its p99 comes from; with more CPUs it has more room.
+
+Where conversations go, with engines that keep a prompt cache (18 agents, conversations
+of 8 turns over a shared system prompt, three engines of 4 slots): the mean time to the
+first piece of an answer, and the share of all prompt bytes an engine already held.
+
+| shared system prompt | no picker | giong-gateway epp | two of them | the extension's epp |
+|---|---|---|---|---|
+| 24 KiB | 74 ms, 69% | 47 ms, 81% | 72 ms, 76% | 110 ms, 65% |
+| 2 KiB ([results](../bench/results/gateway/2026-12-19-epp-short-system/summary.md)) | 71 ms, 49% | 48 ms, 68% | 68 ms, 61% | 38 ms, 73% |
+
+Behind a long system prompt the extension's picker cannot tell conversations apart: its
+prefix scorer reads the first 16,384 characters of a prompt unless configured otherwise
+(256 blocks of 64). Behind a short one it is ahead of this picker (38 ms against 48, 73%
+against 68%): it reads each engine's queue from the engine's metrics, which this picker
+does not, and the busiest and the idlest engine got 34% and 33% of its requests against
+37% and 28%. And two of these pickers lose most of what one gains (72 ms against 47):
+each knows only the turns it routed itself, so a turn that reaches the other picker goes
+by the prompt's start, which the conversations share. One picker keeps the gain; a second
+is there for when the first is not.
+
+Not there: it has not run in a cluster behind one of those gateways, nor against the
+extension's conformance suite; there is no container image (the image is yours to build
+around the binary); it reads no metrics from the model servers, so load is the requests
+this picker has in flight, not an engine's queue or cache use; it knows no
+`InferenceObjective` (priorities); and it writes no status to the pool.
+
 ## Release binaries
 
 A [release](https://github.com/giong-run/Giong/releases/latest) carries
@@ -766,11 +908,16 @@ OpenAI's API.
 
 ## Fuzzing
 
-`fuzz/` holds five targets: `scan` (the request scanner, held against giong-json on every
+`fuzz/` holds seven targets: `scan` (the request scanner, held against giong-json on every
 input), `config` (the configuration file), `translate_request` (Messages requests and
 Chat Completions answers), `translate_stream` (a Chat Completions stream, which must
-give the same events whole and cut into pieces) and `usage` (the scanner that finds
-`usage` in a streamed answer, the same whole and in pieces, with bounded memory).
+give the same events whole and cut into pieces), `usage` (the scanner that finds
+`usage` in a streamed answer, the same whole and in pieces, with bounded memory),
+`epp_kube` (what the Kubernetes API sends the endpoint picker: watch lines the
+same whole and in pieces, events of the pods and of the pool, an `InferencePool`) and
+`epp_exchange` (what a proxy sends the picker on one stream: a request is answered at
+most once and with pods of the pool, its body comes back byte for byte, and no pod is
+left with a request when the stream is gone).
 
 ```bash
 cd giong-gateway && cargo +nightly fuzz run scan fuzz/seeds/scan -- -max_total_time=60

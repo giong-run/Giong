@@ -3,14 +3,15 @@
 //! conversation every turn as agents do, and times each answer's first
 //! piece.
 //!
-//! agents ADDR AGENTS TURNS SYSTEM_KB TURN_KB THINK_MS SECONDS WARMUP_SECONDS [MAX_TOKENS]
+//! agents ADDR AGENTS TURNS SYSTEM_KB TURN_KB THINK_MS SECONDS WARMUP_SECONDS [MAX_TOKENS [API]]
 //!
 //! Every agent shares one system prompt of SYSTEM_KB KiB. A conversation
 //! has TURNS turns; each turn adds a user message and an answer of TURN_KB
 //! KiB each, then the agent thinks THINK_MS (spread from half to one and a
 //! half times that, so agents drift apart) and sends the next. After the
 //! last turn it starts a new conversation. Streams on `/v1/messages`,
-//! asking for MAX_TOKENS tokens (256 by default).
+//! asking for MAX_TOKENS tokens (256 by default); with API `openai`, on
+//! `/v1/chat/completions`, the system prompt as the first message.
 //! Prints `key=value`: answers, errors, first-piece latency (`ttft_*`) and
 //! whole-answer latency (`lat_*`) in microseconds.
 
@@ -29,6 +30,7 @@ fn main() {
     let secs: f64 = a[7].parse().unwrap();
     let warmup: f64 = a[8].parse().unwrap();
     let max_tokens: u32 = a.get(9).map_or(256, |m| m.parse().unwrap());
+    let openai = a.get(10).is_some_and(|api| api == "openai");
     let system = words(0x5157, system_kb * 1024);
     let start = Instant::now();
     let measure_from = start + Duration::from_secs_f64(warmup);
@@ -55,12 +57,20 @@ fn main() {
                             r#"{{"role":"user","content":"agent {agent} conversation {conv} turn {turn}: {}"}}"#,
                             words(seed, turn_kb * 1024)
                         ));
-                        let body = format!(
-                            r#"{{"model":"m","max_tokens":{max_tokens},"stream":true,"system":"{system}","messages":[{}]}}"#,
-                            messages.join(",")
-                        );
+                        let body = if openai {
+                            format!(
+                                r#"{{"model":"m","max_tokens":{max_tokens},"stream":true,"messages":[{{"role":"system","content":"{system}"}},{}]}}"#,
+                                messages.join(",")
+                            )
+                        } else {
+                            format!(
+                                r#"{{"model":"m","max_tokens":{max_tokens},"stream":true,"system":"{system}","messages":[{}]}}"#,
+                                messages.join(",")
+                            )
+                        };
+                        let path = if openai { "/v1/chat/completions" } else { "/v1/messages" };
                         let req = format!(
-                            "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nanthropic-version: 2023-06-01\r\nContent-Length: {}\r\n\r\n{body}",
+                            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nanthropic-version: 2023-06-01\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
                         );
                         let sent = Instant::now();

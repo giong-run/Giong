@@ -157,6 +157,11 @@ impl Prompt {
     }
 }
 
+/// The hash of `bytes` after `prev`, the hash of what came before them.
+pub(crate) fn chain(prev: u64, bytes: &[u8]) -> u64 {
+    block_hash(prev, bytes)
+}
+
 /// A random key for one gateway's hashes.
 pub(crate) fn random_key() -> u64 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();

@@ -1,0 +1,2 @@
+{"spec": {"selector": {"matchLabels": {}}, "targetPorts": [{"number": 0}]}}
+{"spec": {"selector": {"matchLabels": {"a": 1}}}}

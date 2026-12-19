@@ -172,6 +172,19 @@ pub fn usage(data: &[u8]) {
     assert_eq!(whole.usage(), split.usage(), "pieces of {size}");
 }
 
+/// What the Kubernetes API sends the endpoint picker: watch lines whole
+/// and in pieces, events of the pods' and of the pool's watch, a pool
+/// (`epp::fuzz::kube` says what must hold).
+pub fn epp_kube(data: &[u8]) {
+    crate::epp::fuzz::kube(data);
+}
+
+/// What a proxy sends the endpoint picker on one stream
+/// (`epp::fuzz::exchange` says what must hold).
+pub fn epp_exchange(data: &[u8]) {
+    crate::epp::fuzz::exchange(data);
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -183,6 +196,8 @@ mod tests {
             ("translate_request", super::translate_request),
             ("translate_stream", super::translate_stream),
             ("usage", super::usage),
+            ("epp_kube", super::epp_kube),
+            ("epp_exchange", super::epp_exchange),
         ] {
             let Ok(entries) = std::fs::read_dir(root.join(target)) else {
                 continue; // run without the source tree

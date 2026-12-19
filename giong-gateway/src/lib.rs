@@ -105,6 +105,7 @@
 
 mod auth;
 mod config;
+mod epp;
 mod error;
 mod front;
 #[cfg(any(test, fuzzing))]
@@ -132,6 +133,8 @@ pub use config::{
     Backend, Builder, Engine, Model, Policy, QueueOrder, DEFAULT_MAX_BODY, DEFAULT_MAX_WAIT,
     DEFAULT_MAX_WAITING,
 };
+#[doc(hidden)]
+pub use epp::{Epp, EPP_USAGE};
 pub use error::{Error, ErrorKind};
 pub use launch::Launch;
 pub use receipts::Receipts;
@@ -392,12 +395,12 @@ impl Gateway {
                     t
                 }
             };
-            let others = groups
+            let others: Vec<_> = groups
                 .iter()
                 .filter(|o| !Arc::ptr_eq(o, l) && o.group_name() == l.group_name())
                 .cloned()
                 .collect();
-            l.set_group(others, turn);
+            l.set_group(&others, turn);
         }
         // Sealed, the gateway cannot start a program: its engines are
         // started by the launch helper, made now, before the seal.

@@ -1,0 +1,9 @@
+    tasks build     median      min      max   ns per wake-up and poll
+  1000000 before     179.7    162.3    236.2
+  1000000 after      194.3    163.9    210.6
+  1000000 tokio      266.4    247.9    290.1
+  1000000 change     +8.1%  (min to min +1.0%)
+
+real	7m6.572s
+user	1m57.279s
+sys	0m27.113s

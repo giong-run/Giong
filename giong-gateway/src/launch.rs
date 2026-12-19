@@ -17,7 +17,7 @@ use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -275,8 +275,10 @@ pub(crate) struct Launcher {
     last_used: AtomicU64,
     born: Instant,
     /// The other members of its exclusive group, and the group's turn:
-    /// one member at a time stops the others and starts.
-    group: Mutex<(Vec<Arc<Launcher>>, Option<Turn>)>,
+    /// one member at a time stops the others and starts. Weak: members
+    /// that held each other would never be freed, and one whose engine
+    /// runs is kept by its `run` task.
+    group: Mutex<(Vec<Weak<Launcher>>, Option<Turn>)>,
     /// In a sealed gateway: the launch helper that starts it, and its
     /// index there.
     #[cfg(target_os = "linux")]
@@ -359,7 +361,8 @@ impl Launcher {
         self.launch.group.as_deref()
     }
 
-    pub(crate) fn set_group(&self, others: Vec<Arc<Launcher>>, turn: Turn) {
+    pub(crate) fn set_group(&self, others: &[Arc<Launcher>], turn: Turn) {
+        let others = others.iter().map(Arc::downgrade).collect();
         *lock(&self.group) = (others, Some(turn));
     }
 
@@ -490,7 +493,7 @@ impl Launcher {
             Some(t) => Some(t.lock().await),
             None => None,
         };
-        for o in &others {
+        for o in others.iter().filter_map(Weak::upgrade) {
             o.stop_and_wait().await;
         }
         if let Some(port) = port_taken(&self.url) {
@@ -793,6 +796,35 @@ mod tests {
             .check()
             .is_err());
         assert!(Launch::command("x").exclusive_group("").check().is_err());
+    }
+
+    /// The members of an exclusive group know each other, and a gateway
+    /// that is dropped still frees every one of them.
+    #[test]
+    fn a_dropped_gateway_frees_the_engines_of_an_exclusive_group() {
+        use crate::{Backend, Engine, Gateway, Model};
+        let backend = || {
+            Backend::url("http://127.0.0.1:{port}")
+                .engine(Engine::LlamaCpp)
+                .launch(Launch::command("engine").exclusive_group("gpu"))
+        };
+        let gateway = Gateway::builder()
+            .model(Model::new("a").backend(backend()))
+            .model(Model::new("b").backend(backend()))
+            .build()
+            .unwrap();
+        let launchers: Vec<Weak<Launcher>> = gateway
+            .inner
+            .models
+            .iter()
+            .flat_map(|m| m.launchers.iter().map(Arc::downgrade))
+            .collect();
+        assert_eq!(launchers.len(), 2);
+        for l in &launchers {
+            assert_eq!(lock(&l.upgrade().unwrap().group).0.len(), 1);
+        }
+        drop(gateway);
+        assert!(launchers.iter().all(|l| l.upgrade().is_none()));
     }
 
     #[test]
