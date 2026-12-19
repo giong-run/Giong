@@ -1373,8 +1373,13 @@ mod linux {
             }
             let name = format!("giong-tls-busy-{}", std::process::id());
             let script = Script(std::env::current_exe().unwrap().with_file_name(name));
-            std::fs::write(&script.0, "#!/bin/sh\nexit 7\n").unwrap();
-            std::fs::set_permissions(&script.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            if std::fs::write(&script.0, "#!/bin/sh\nexit 7\n").is_err()
+                || std::fs::set_permissions(&script.0, mode).is_err()
+            {
+                eprintln!("skipped: no program can be written beside the test binary");
+                return;
+            }
             let writer = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&script.0)

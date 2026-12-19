@@ -11,6 +11,11 @@
 # exits 1. The two builds share nothing but the compiler: about twice a
 # release build's time. The binary built here is left in target/ for
 # packaging. Used by install.yml and release.yml.
+#
+# REPRODUCIBLE_CARGO_HOME names the second build's cargo home, for a caller
+# that has fetched the crates into it beforehand (the workflows do, in a
+# step of their own, so that the builds need no network); it is kept.
+# Unset, one is made here, filled by the build and removed.
 set -euo pipefail
 
 target=$1
@@ -20,8 +25,13 @@ second="$work/another-path/giong"
 mkdir -p "$second"
 git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$second"
 first=$(pwd)
+home="$work/cargo-home"
+if [ -n "${REPRODUCIBLE_CARGO_HOME:-}" ]; then
+    mkdir -p "$REPRODUCIBLE_CARGO_HOME"
+    home=$(cd "$REPRODUCIBLE_CARGO_HOME" && pwd -P)
+fi
 one=$(scripts/build-gateway.sh "$target")
-two=$(cd "$second" && CARGO_HOME="$work/cargo-home" scripts/build-gateway.sh "$target")
+two=$(cd "$second" && CARGO_HOME="$home" scripts/build-gateway.sh "$target")
 case "$target" in *windows*) bin="target/$target/release/giong-gateway.exe" ;; *) bin="target/$target/release/giong-gateway" ;; esac
 if [ "$one" != "$two" ]; then
     echo "giong-gateway for $target is not reproducible:" >&2

@@ -329,17 +329,28 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: musl-tools
+      # The crates of both builds, each into its own cargo home, so that the
+      # builds below need no network.
+      - name: "net: fetch the crates of both giong-gateway builds"
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          scripts/ci-net.sh retry -n 4 -t 300 -- cargo fetch --locked --target "$TARGET"
+          CARGO_HOME="$RUNNER_TEMP/second-cargo-home" \
+            scripts/ci-net.sh retry -n 4 -t 300 -- cargo fetch --locked --target "$TARGET"
       - id: gateway
         name: Build giong-gateway twice, compare, package
         shell: bash
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           TARGET: ${{ matrix.target }}
+          REPRODUCIBLE_CARGO_HOME: ${{ runner.temp }}/second-cargo-home
           # ring's C code is built with musl's compiler wrapper.
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          sum=$(scripts/reproducible.sh "$TARGET")
+          sum=$(CARGO_NET_OFFLINE=true scripts/reproducible.sh "$TARGET")
           echo "giong-gateway for $TARGET: sha256 $sum, the same from two directories" | tee -a "$GITHUB_STEP_SUMMARY"
           case "$TARGET" in *windows*) bin="target/$TARGET/release/giong-gateway.exe" ;; *) bin="target/$TARGET/release/giong-gateway" ;; esac
           "$bin" --version || [ "$TARGET" = x86_64-apple-darwin ]
