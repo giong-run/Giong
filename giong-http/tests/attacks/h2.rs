@@ -857,3 +857,137 @@ fn header_table_sizes_beyond_any_limit() {
     );
     let _ = KIB;
 }
+
+/// One connection of an HTTP/2 Bomb: SETTINGS_INITIAL_WINDOW_SIZE of 0,
+/// one entry (`name`, `value`) put into the HPACK dynamic table by the
+/// first request, then `streams` requests for `path` whose blocks name
+/// that entry `refs` times, one byte on the wire each. Returns the
+/// connection and the bytes its requests took on the wire. (The client
+/// also sets SETTINGS_HEADER_TABLE_SIZE to 0, so that every answer spells
+/// its status out and the test can read it without an HPACK decoder.)
+fn bomb_conn(
+    target: &Target,
+    (name, value): (&[u8], &[u8]),
+    refs: usize,
+    streams: usize,
+    (method, path): (&str, &str),
+    end_stream: bool,
+) -> (Conn, usize) {
+    const HEADER_TABLE_SIZE: u16 = 1;
+    let mut c = Conn::open(
+        target.connect(),
+        &[(INITIAL_WINDOW_SIZE, 0), (HEADER_TABLE_SIZE, 0)],
+    );
+    c.ack();
+    let mut out = Vec::new();
+    for i in 0..streams {
+        let id = c.new_stream();
+        let mut block = request(method, path);
+        if i == 0 {
+            literal_indexed(&mut block, name, value);
+        } else {
+            indexed(&mut block, 62);
+        }
+        for _ in 1..refs {
+            indexed(&mut block, 62);
+        }
+        headers(&mut out, id, &block, end_stream);
+    }
+    c.send(&out);
+    (c, out.len())
+}
+
+/// The status a response block starts with, from a server whose encoder
+/// has no dynamic table: a static entry (200, 204, 206, 304, 400, 404,
+/// 500) or a literal with the name `:status` and three digits not
+/// Huffman-coded.
+fn status_of(mut block: &[u8]) -> Option<u16> {
+    // A dynamic table size update to 0 comes first, once.
+    if block.first() == Some(&0x20) {
+        block = &block[1..];
+    }
+    match *block.first()? {
+        0x88 => Some(200),
+        0x89 => Some(204),
+        0x8a => Some(206),
+        0x8b => Some(304),
+        0x8c => Some(400),
+        0x8d => Some(404),
+        0x8e => Some(500),
+        // Without indexing or never indexed, name 8 to 14 (`:status`).
+        0x08..=0x0e | 0x18..=0x1e if block.get(1) == Some(&3) => {
+            std::str::from_utf8(block.get(2..5)?).ok()?.parse().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Waits until the server's worker holds at most `bytes` above `mark`,
+/// for 30 s at most.
+fn held_falls_to(target: &Target, mark: &crate::TargetMark, bytes: u64, what: &str) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while target.held_since(mark) > bytes as i64 {
+        assert!(
+            Instant::now() < until,
+            "{what}: {} bytes still held",
+            target.held_since(mark)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The HTTP/2 Bomb (Calif, June 2026; CVE-2026-47774 in Envoy,
+/// CVE-2026-49160 in IIS; nginx 1.29.8 added `max_headers` against it), in
+/// the numbers it was reported with: SETTINGS_INITIAL_WINDOW_SIZE of 0, so
+/// that no response body can leave, then streams of 2,000 near-empty
+/// fields each, every field one byte on the wire (a reference to one
+/// HPACK entry). A server that keeps each decoded field in a structure of
+/// its own, for as long as the window keeps the stream open, holds far
+/// more than it was sent.
+///
+/// Here a field counts its name, its value and 32 bytes against
+/// `max_head_size` as it is decoded, so 2,000 fields of one byte are over
+/// the default 64 KiB: each stream is answered with 431 at once, in a
+/// HEADERS frame that ends it (no body for the window to hold back),
+/// nothing of the block is kept, and no handler runs.
+#[test]
+fn http2_bomb_of_near_empty_fields_behind_a_zero_window() {
+    const CONNS: usize = 4;
+    const STREAMS: usize = 128;
+    let target = Target::start(Server::new());
+    let before = target.measure();
+    let mut conns = Vec::new();
+    let mut sent = 0;
+    for _ in 0..CONNS {
+        let request = ("GET", "/bytes?n=1000000");
+        let (c, n) = bomb_conn(&target, (b"a", b""), 2_000, STREAMS, request, true);
+        sent += n;
+        conns.push(c);
+    }
+    for c in &mut conns {
+        let answered = |frames: &[Frame]| frames.iter().filter(|f| f.kind == HEADERS).count();
+        let ended = |frames: &[Frame]| frames.iter().any(|f| f.kind == GOAWAY);
+        let frames = c.frames_until(|f| answered(f) >= STREAMS || ended(f));
+        assert!(!ended(&frames), "the server gave up: {frames:?}");
+        assert_eq!(answered(&frames), STREAMS, "streams answered");
+        for f in frames.iter().filter(|f| f.kind == HEADERS) {
+            assert_eq!(status_of(&f.payload), Some(431), "stream {}", f.stream);
+            assert!(
+                f.flags & END_STREAM != 0,
+                "a 431 the window can hold open on stream {}",
+                f.stream
+            );
+        }
+    }
+    assert_eq!(target.started(), 0, "a handler saw a bomb");
+    // 512 streams of 2,000 fields: a million fields in a megabyte of frames.
+    let peak = target.heap_within(&before, MIB, "HTTP/2 Bomb, 2,000 fields a stream");
+    target.cpu_within(&before, 300 * MS, "HTTP/2 Bomb, 2,000 fields a stream");
+    eprintln!(
+        "attack cost: HTTP/2 Bomb, 2,000 fields a stream: {sent} B sent, {peak} B held at most"
+    );
+    // Nothing waits for the window: the connections hold what idle ones do.
+    held_falls_to(&target, &before, 256 * KIB, "HTTP/2 Bomb, answered");
+    drop(conns);
+    held_falls_to(&target, &before, 64 * KIB, "HTTP/2 Bomb, closed");
+}

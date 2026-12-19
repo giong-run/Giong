@@ -610,3 +610,100 @@ fn file_ranges_past_the_end_send_only_the_file_over_http3_iis2bleed() {
         assert!(read > 0, "no range came before its reset");
     });
 }
+
+/// The status of a response from its first frame, a HEADERS frame whose
+/// field section starts with `:status` as giong-http writes it: the
+/// static entry for 200, or a literal with the static name and three
+/// digits.
+fn status_of(response: &[u8]) -> Option<u16> {
+    let (kind, a) = read_varint(response)?;
+    let (len, b) = read_varint(response.get(a..)?)?;
+    if kind != 0x01 {
+        return None;
+    }
+    let section = response.get(a + b..a + b + len as usize)?;
+    match section.get(2..)? {
+        [0xd9, ..] => Some(200),
+        [0x5f, 0x09, 0x03, digits @ ..] => std::str::from_utf8(digits.get(..3)?).ok()?.parse().ok(),
+        _ => None,
+    }
+}
+
+/// An encoder stream that sets the table's capacity to 4,096 bytes and
+/// inserts one entry of exactly that size (32, a name of 11 and a value
+/// of 4,053 bytes): the largest field one byte can name.
+async fn accordion_entry(conn: &quinn::Connection) -> quinn::SendStream {
+    let mut encoder = conn.open_uni().await.unwrap();
+    let mut out = vec![0x02];
+    qint(&mut out, 0x20, 5, 4096);
+    qint(&mut out, 0x40, 5, 11);
+    out.extend_from_slice(b"x-accordion");
+    qint(&mut out, 0, 7, 4053);
+    out.extend_from_slice(&[b'a'; 4053]);
+    encoder.write_all(&out).await.unwrap();
+    encoder
+}
+
+/// QPACK "header accordions" (FoxIO, October 2026; CVE-2025-64702 in
+/// quic-go, CVE-2026-12523 in quiche): a field section a few kilobytes
+/// long that unfolds into far more, because a server bound the encoded
+/// section and built the decoded fields before it looked at their size.
+/// Two folds, in sections as long as the server reads (just under
+/// `max_head_size` encoded): 65,000 references to one 4 KB entry of the
+/// dynamic table, 264 MB decoded from 65 KB, and 65,000 references to the
+/// longest entry of the static table (`strict-transport-security`, 69
+/// bytes; quic-go's advisory: about 50 times the encoded size from static
+/// entries), which needs no table from the server at all.
+///
+/// Each field counts against `max_head_size` as it is decoded and nothing
+/// past the limit is kept, so a section costs what its bytes cost to
+/// walk: every one is answered with 431, no handler runs.
+#[test]
+fn qpack_header_accordions_cve_2025_64702() {
+    const SECTIONS: usize = 20;
+    let target = H3Target::start(Server::new().qpack_table_size(4096));
+    let mark = target.meter.start();
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let encoder = accordion_entry(&conn).await;
+        // One after another, so that the bound below is on what decoding
+        // one section holds (`qpack_bomb` sends its 50 at once).
+        for i in 0..SECTIONS {
+            // Dynamic: Required Insert Count 1 (encoded 2 with 128 entries
+            // at most), base 1, the entry by its relative index 0. Static:
+            // entry 58.
+            let (prefix, reference) = if i % 2 == 0 {
+                ([0x02, 0x00], 0x80)
+            } else {
+                ([0x00, 0x00], 0xc0 | 58)
+            };
+            let mut section = prefix.to_vec();
+            section.extend_from_slice(&request_section("GET", "/")[2..]);
+            section.extend(std::iter::repeat_n(reference, 65_000));
+            let mut frame = Vec::new();
+            h3_frame(&mut frame, 0x01, &section);
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let _ = send.write_all(&frame).await;
+            let _ = send.finish();
+            let read = recv.read_to_end(1 << 20);
+            if let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(20), read).await {
+                if status_of(&response) == Some(431) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        drop(encoder);
+    });
+    assert_eq!(target.started(), 0, "a handler saw an accordion");
+    assert_eq!(
+        refused.load(Ordering::SeqCst),
+        SECTIONS,
+        "accordions answered with 431"
+    );
+    // 2.7 GB decoded from 1.3 MB; a section of 65 KB is held twice while
+    // it is read (the stream's buffer, then the frame).
+    target.meter.heap_within(&mark, MIB, "QPACK accordions");
+    target.meter.cpu_within(&mark, 500 * MS, "QPACK accordions");
+}
