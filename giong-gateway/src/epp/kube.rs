@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong_http::client::{Client, StreamingResponse};
 use giong_json::Value;
@@ -320,16 +320,26 @@ pub(crate) fn event(line: &[u8]) -> Result<(Event, Option<String>), Error> {
     Ok((event, at))
 }
 
-/// Reads a line of the pool's watch: whether the pool is still `known`,
-/// the pool the picker goes by. `false` when its selector, ports or
-/// identity changed, when it can no longer be read as a pool, when it was
-/// deleted and when the version the watch started from is too old: the
-/// pool is then read anew.
+/// What a line of the pool's watch says of the pool the picker goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolEvent {
+    /// It is still that pool.
+    Known,
+    /// Its selector, ports or identity changed, it can no longer be read
+    /// as a pool, or it was deleted: the pool is read anew.
+    Changed,
+    /// The version the watch started from is too old for the API (410):
+    /// the pool is read anew, and its next watch starts from no version.
+    Expired,
+}
+
+/// Reads a line of the pool's watch against `known`, the pool the picker
+/// goes by.
 ///
 /// # Errors
 ///
 /// `GIONG-E4421` for a line that is not an event of the API.
-pub(crate) fn pool_event(line: &[u8], known: &Pool) -> Result<bool, Error> {
+pub(crate) fn pool_event(line: &[u8], known: &Pool) -> Result<PoolEvent, Error> {
     let text = std::str::from_utf8(line)
         .map_err(|_| api_failed("a line of the pool's watch is not UTF-8"))?;
     let value = giong_json::parse(text)
@@ -339,12 +349,18 @@ pub(crate) fn pool_event(line: &[u8], known: &Pool) -> Result<bool, Error> {
         .ok_or_else(|| api_failed("a line of the pool's watch has no object"))?;
     match value.get("type").and_then(Value::as_str).unwrap_or("") {
         // Its status changes far more often than what the picker reads.
-        "ADDED" | "MODIFIED" => Ok(Pool::read(object).is_ok_and(|now| now == *known)),
-        "DELETED" => Ok(false),
-        "BOOKMARK" => Ok(true),
+        "ADDED" | "MODIFIED" => {
+            if Pool::read(object).is_ok_and(|now| now == *known) {
+                Ok(PoolEvent::Known)
+            } else {
+                Ok(PoolEvent::Changed)
+            }
+        }
+        "DELETED" => Ok(PoolEvent::Changed),
+        "BOOKMARK" => Ok(PoolEvent::Known),
         "ERROR" => {
             if object.get("code").and_then(Value::as_u64) == Some(410) {
-                Ok(false)
+                Ok(PoolEvent::Expired)
             } else {
                 let message = object.get("message").and_then(Value::as_str).unwrap_or("");
                 Err(api_failed(format!("the pool's watch failed: {message}")))
@@ -372,6 +388,9 @@ struct Seen {
     pool: Option<Pool>,
     /// The pool's own version when it was read, where its watch starts.
     pool_version: Option<String>,
+    /// The version of the pool the API called too old to watch from. While
+    /// the pool still has it, its watch starts from no version.
+    pool_expired: Option<String>,
     /// Whether the API refused the pool's watch last time, which is said
     /// once.
     pool_unwatched: bool,
@@ -405,6 +424,9 @@ impl Seen {
 pub(crate) struct Kube {
     client: Client,
     access: Access,
+    /// The least time from the start of a round to the start of the next
+    /// ([`follow`](Self::follow)).
+    pace: Duration,
 }
 
 impl Kube {
@@ -437,6 +459,7 @@ impl Kube {
         Ok(Kube {
             client: builder.build(),
             access,
+            pace: RETRY_MIN,
         })
     }
 
@@ -620,10 +643,17 @@ impl Kube {
         )
     }
 
-    /// Follows the pool itself from the version it was read at. Ends when
-    /// it is not the pool the picker goes by any more ([`pool_event`]), and
-    /// when the API ends the watch.
-    async fn watch_pool(&self, name: &str, known: &Pool, from: &str) -> Result<(), Error> {
+    /// Follows the pool itself from the version it was read at, or, with
+    /// no version, from the pool as it is now, which the API then sends
+    /// first. Ends when it is not the pool the picker goes by any more
+    /// ([`pool_event`]), and when the API ends the watch; `true` when the
+    /// API called `from` too old.
+    async fn watch_pool(
+        &self,
+        name: &str,
+        known: &Pool,
+        from: Option<&str>,
+    ) -> Result<bool, Error> {
         let what = format!(
             "the watch of InferencePool {name:?} of namespace {:?}",
             self.access.namespace
@@ -633,10 +663,13 @@ impl Kube {
         let mut path = format!("{}?fieldSelector=", self.pools_path());
         escape(&mut path, &format!("metadata.name={name}"));
         path.push_str(&format!(
-            "&watch=1&allowWatchBookmarks=true&timeoutSeconds={}&resourceVersion=",
+            "&watch=1&allowWatchBookmarks=true&timeoutSeconds={}",
             WATCH.as_secs()
         ));
-        escape(&mut path, from);
+        if let Some(from) = from {
+            path.push_str("&resourceVersion=");
+            escape(&mut path, from);
+        }
         let mut answer: StreamingResponse = self
             .ask(&path)
             .await?
@@ -653,7 +686,7 @@ impl Kube {
                 }
             }
             if status == 410 {
-                return Ok(());
+                return Ok(true);
             }
             return Err(self.refused(&what, status, &body));
         }
@@ -665,12 +698,14 @@ impl Kube {
         {
             lines.push(&piece)?;
             while let Some(line) = lines.next() {
-                if !pool_event(&line, known)? {
-                    return Ok(());
+                match pool_event(&line, known)? {
+                    PoolEvent::Known => {}
+                    PoolEvent::Changed => return Ok(false),
+                    PoolEvent::Expired => return Ok(true),
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The first half of a round: the pool, and a new list of its pods
@@ -713,11 +748,24 @@ impl Kube {
             _ => None,
         };
         let mut unwatched = seen.pool_unwatched;
+        // A version the API called too old stays too old until the pool is
+        // written: an API server that was restarted keeps events from its
+        // own first list on, and a pool older than that would be refused
+        // again in every round.
+        let unversioned = pool
+            .as_ref()
+            .is_some_and(|(_, from)| seen.pool_expired.as_ref() == Some(from));
+        let mut expired = None;
         let pool = async {
             let Some((known, from)) = &pool else {
                 return std::future::pending().await;
             };
-            match self.watch_pool(name, known, from).await {
+            let start = if unversioned {
+                None
+            } else {
+                Some(from.as_str())
+            };
+            match self.watch_pool(name, known, start).await {
                 // An account that may read the pool and not watch it: the
                 // pool is read again when the pods' watch ends, as it is
                 // between any two watches.
@@ -737,12 +785,19 @@ impl Kube {
                         eprintln!("giong-gateway epp: the pool is watched again");
                     }
                     unwatched = false;
-                    ended
+                    ended.map(|too_old| {
+                        if too_old {
+                            expired = Some(from.clone());
+                        }
+                    })
                 }
             }
         };
         let ended = first(self.watch(seen, to), pool).await;
         seen.pool_unwatched = unwatched;
+        if expired.is_some() {
+            seen.pool_expired = expired;
+        }
         ended
     }
 
@@ -759,7 +814,13 @@ impl Kube {
     /// are known ([`Pods::synced`]).
     ///
     /// A failure is printed once, on stderr, with its code, and tried
-    /// again after a wait that grows from 1 to 30 seconds.
+    /// again after a wait that grows from 1 to 30 seconds. A round that
+    /// ends without one, as it does when a watch ends or the pool changed,
+    /// is followed by the next at once, unless it began less than a second
+    /// before: then the next begins when that second is over, so that
+    /// nothing the API answers makes the picker ask it without a pause. A
+    /// change of the pool within a second of the one before it is so acted
+    /// on up to a second late.
     ///
     /// Cancel safe: dropped, it stops following.
     pub(crate) async fn follow(&self, name: &str, to: Arc<Pods>, changed: impl Fn(bool)) {
@@ -767,6 +828,7 @@ impl Kube {
         let mut wait = RETRY_MIN;
         let mut said = None;
         loop {
+            let began = Instant::now();
             let round = async {
                 self.read(name, &mut seen, &to).await?;
                 // Known from here on, not only once the first watch ends:
@@ -781,6 +843,10 @@ impl Kube {
                         eprintln!("giong-gateway epp: the pool's pods are read again");
                     }
                     wait = RETRY_MIN;
+                    let left = self.pace.saturating_sub(began.elapsed());
+                    if !left.is_zero() {
+                        giong::time::sleep(left).await;
+                    }
                 }
                 Err(e) => {
                     if e.kind() == ErrorKind::PoolUnreadable {
@@ -1038,11 +1104,18 @@ pub(super) mod tests {
         pub(in crate::epp) pods_quiet: bool,
         /// Whether the pool may be read and not watched (403).
         pub(in crate::epp) pool_unwatchable: bool,
+        /// A version of the pool this API calls too old to watch from, as
+        /// an API server does that started after the pool was written.
+        pub(in crate::epp) pool_too_old: Option<String>,
         /// Lines for the watch of the pool that is open: it sends each as
         /// it finds it here, and is silent otherwise.
         pub(in crate::epp) pool_lines: std::collections::VecDeque<String>,
-        /// How many watches of the pool were started: only the last one
-        /// takes lines, an earlier one may be a connection nobody reads.
+        /// Counts the watches of the pool that were started and the times
+        /// the pool was read: a watch takes lines only while the count is
+        /// its own. One started before the pool was read again, or before
+        /// another watch, is a connection nobody reads, and a line it took
+        /// would be lost, where the real API gives a new watch every event
+        /// since the version it starts from.
         pub(in crate::epp) pool_watches: u64,
         /// Every request: its target and its `authorization`.
         pub(in crate::epp) asked: Vec<(String, Option<String>)>,
@@ -1065,6 +1138,8 @@ pub(super) mod tests {
                             req.header_str("authorization").map(str::to_owned),
                         ));
                         if req.path().ends_with("/inferencepools/qwen") {
+                            // Whoever reads the pool has left its watches.
+                            f.pool_watches += 1;
                             return match &f.pool {
                                 Some(pool) => Response::json(pool.clone()),
                                 None => Response::new(404)
@@ -1091,6 +1166,24 @@ pub(super) mod tests {
                                 );
                         }
                         if of_pool {
+                            let from = target.split_once("&resourceVersion=").map(|(_, v)| v);
+                            if from.is_some() && from == f.pool_too_old.as_deref() {
+                                return Response::new(200)
+                                    .header("content-type", "application/json")
+                                    .body(format!(
+                                        "{}\n",
+                                        r#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","reason":"Expired","code":410,"message":"too old resource version"}}"#
+                                    ));
+                            }
+                            // A watch from no version begins with the pool
+                            // as it is.
+                            let mut first = match (from, &f.pool) {
+                                (None, Some(pool)) => Some(format!(
+                                    r#"{{"type":"ADDED","object":{}}}"#,
+                                    pool.replace('\n', " ")
+                                )),
+                                _ => None,
+                            };
                             let (tx, body) = Body::channel();
                             f.pool_watches += 1;
                             let mine = f.pool_watches;
@@ -1102,7 +1195,7 @@ pub(super) mod tests {
                                         if f.pool_watches != mine {
                                             return;
                                         }
-                                        f.pool_lines.pop_front()
+                                        first.take().or_else(|| f.pool_lines.pop_front())
                                     };
                                     match line {
                                         Some(line) => {
@@ -1204,13 +1297,15 @@ pub(super) mod tests {
                     .into(),
                     ..Default::default()
                 }));
-                let kube = Kube::new(Access {
+                let mut kube = Kube::new(Access {
                     api: serve(fake.clone()),
                     token_file: Some(token_file),
                     ca_file: None,
                     namespace: "models".into(),
                 })
                 .unwrap();
+                // This API ends a watch of the pods after a moment.
+                kube.pace = Duration::from_millis(10);
                 let pods = Pods::new(None, Duration::from_millis(50));
                 let known = Rc::new(std::cell::Cell::new(None));
                 {
@@ -1316,21 +1411,32 @@ pub(super) mod tests {
                 r#""status": {"parents": [{"conditions": []}]}, "spec":"#,
             );
         assert_ne!(touched, POOL);
-        assert!(line("MODIFIED", &touched).unwrap());
-        assert!(line("ADDED", POOL).unwrap());
-        assert!(line("BOOKMARK", r#"{"metadata": {"resourceVersion": "40"}}"#).unwrap());
+        assert_eq!(line("MODIFIED", &touched).unwrap(), PoolEvent::Known);
+        assert_eq!(line("ADDED", POOL).unwrap(), PoolEvent::Known);
+        assert_eq!(
+            line("BOOKMARK", r#"{"metadata": {"resourceVersion": "40"}}"#).unwrap(),
+            PoolEvent::Known
+        );
         // Another port, another selector, another pool of the name, no
-        // pool at all, a version too old: read it anew.
+        // pool at all: read it anew.
         for changed in [
             POOL.replace(r#", {"number": 8001}"#, ""),
             POOL.replace(r#""app": "vllm""#, r#""app": "sglang""#),
             POOL.replace(r#""name": "qwen","#, r#""name": "qwen", "uid": "1f0e-7","#),
             r#"{"metadata": {"name": "qwen"}, "spec": {}}"#.to_string(),
         ] {
-            assert!(!line("MODIFIED", &changed).unwrap(), "{changed}");
+            assert_eq!(
+                line("MODIFIED", &changed).unwrap(),
+                PoolEvent::Changed,
+                "{changed}"
+            );
         }
-        assert!(!line("DELETED", POOL).unwrap());
-        assert!(!line("ERROR", r#"{"kind": "Status", "code": 410}"#).unwrap());
+        assert_eq!(line("DELETED", POOL).unwrap(), PoolEvent::Changed);
+        // The version the watch started from is too old.
+        assert_eq!(
+            line("ERROR", r#"{"kind": "Status", "code": 410}"#).unwrap(),
+            PoolEvent::Expired
+        );
         for (kind, object) in [
             (
                 "ERROR",
@@ -1367,13 +1473,14 @@ pub(super) mod tests {
                     pods_quiet: true,
                     ..Default::default()
                 }));
-                let kube = Kube::new(Access {
+                let mut kube = Kube::new(Access {
                     api: serve(fake.clone()),
                     token_file: None,
                     ca_file: None,
                     namespace: "models".into(),
                 })
                 .unwrap();
+                kube.pace = Duration::from_millis(10);
                 let pods = Pods::new(None, Duration::from_millis(50));
                 let known = Rc::new(std::cell::Cell::new(None));
                 {
@@ -1437,13 +1544,14 @@ pub(super) mod tests {
                     pool_unwatchable: true,
                     ..Default::default()
                 }));
-                let kube = Kube::new(Access {
+                let mut kube = Kube::new(Access {
                     api: serve(fake.clone()),
                     token_file: None,
                     ca_file: None,
                     namespace: "models".into(),
                 })
                 .unwrap();
+                kube.pace = Duration::from_millis(10);
                 let pods = Pods::new(None, Duration::from_millis(50));
                 let known = Rc::new(RefCell::new(Vec::new()));
                 {
@@ -1471,6 +1579,164 @@ pub(super) mod tests {
                 // A change of the pool is seen when the pods' watch ends.
                 fake.borrow_mut().pool = Some(POOL.replace(r#", {"number": 8001}"#, ""));
                 pods_are(&pods, &["10.0.0.1:8000"]).await;
+            })
+            .unwrap();
+    }
+
+    /// The requests for the pool itself, and those for a watch of it.
+    fn pool_asks(fake: &std::rc::Rc<std::cell::RefCell<Fake>>) -> (usize, Vec<String>) {
+        let f = fake.borrow();
+        let reads = f
+            .asked
+            .iter()
+            .filter(|a| a.0.ends_with("/inferencepools/qwen"))
+            .count();
+        let watches = f
+            .asked
+            .iter()
+            .filter(|a| a.0.contains("/inferencepools?"))
+            .map(|a| a.0.clone())
+            .collect();
+        (reads, watches)
+    }
+
+    #[test]
+    fn a_pool_older_than_the_apis_start_is_watched_from_no_version() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        giong::Builder::new()
+            .workers(1)
+            .block_on(async move {
+                let event = |kind: &str, object: &str| {
+                    format!(
+                        r#"{{"type":"{kind}","object":{}}}"#,
+                        object.replace('\n', " ")
+                    )
+                };
+                // An API server that was started after the pool was written
+                // keeps no events as old as the pool's own version.
+                let fake = Rc::new(RefCell::new(Fake {
+                    pool: Some(POOL.to_string()),
+                    pods: vec![a_pod("a", "10.0.0.1", "True", "")],
+                    pods_quiet: true,
+                    pool_too_old: Some("7".to_string()),
+                    ..Default::default()
+                }));
+                let kube = Kube::new(Access {
+                    api: serve(fake.clone()),
+                    token_file: None,
+                    ca_file: None,
+                    namespace: "models".into(),
+                })
+                .unwrap();
+                let pods = Pods::new(None, Duration::from_millis(50));
+                {
+                    let pods = pods.clone();
+                    giong::spawn(async move {
+                        kube.follow("qwen", pods, |_| {}).await;
+                    });
+                }
+                pods_are(&pods, &["10.0.0.1:8000", "10.0.0.1:8001"]).await;
+
+                // The first round's watch is refused as too old, the
+                // second's starts from no version, and that is all: seven
+                // requests (the pool, the list and two watches, then the
+                // pool and two watches), however long it is left alone.
+                let started = Instant::now();
+                while pool_asks(&fake).1.len() < 2 {
+                    assert!(started.elapsed() < Duration::from_secs(20));
+                    giong::time::sleep(Duration::from_millis(5)).await;
+                }
+                giong::time::sleep(Duration::from_millis(2500)).await;
+                let (reads, watches) = pool_asks(&fake);
+                assert_eq!(reads, 2);
+                assert_eq!(watches.len(), 2, "{watches:?}");
+                assert!(watches[0].ends_with("&timeoutSeconds=50&resourceVersion=7"));
+                assert!(watches[1].ends_with("&timeoutSeconds=50"), "{}", watches[1]);
+                assert_eq!(fake.borrow().asked.len(), 7, "{:?}", fake.borrow().asked);
+                assert!(pods.synced());
+
+                // That watch is the pool's all the same: its status changes
+                // and nothing is read, a port goes and the pool is read
+                // anew.
+                let status = POOL.replace(r#""spec":"#, r#""status": {"parents": []}, "spec":"#);
+                fake.borrow_mut()
+                    .pool_lines
+                    .push_back(event("MODIFIED", &status));
+                giong::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(fake.borrow().asked.len(), 7);
+                let one_port = POOL
+                    .replace(r#", {"number": 8001}"#, "")
+                    .replace(r#""resourceVersion": "7""#, r#""resourceVersion": "9""#);
+                assert!(one_port.contains(r#""resourceVersion": "9""#));
+                {
+                    let mut f = fake.borrow_mut();
+                    f.pool = Some(one_port.clone());
+                    f.pool_lines.push_back(event("MODIFIED", &one_port));
+                }
+                pods_are(&pods, &["10.0.0.1:8000"]).await;
+
+                // The pool has a version the API knows again: its watch
+                // starts from it.
+                let started = Instant::now();
+                while pool_asks(&fake).1.len() < 3 {
+                    assert!(started.elapsed() < Duration::from_secs(20));
+                    giong::time::sleep(Duration::from_millis(5)).await;
+                }
+                let (_, watches) = pool_asks(&fake);
+                assert!(watches[2].ends_with("&resourceVersion=9"), "{}", watches[2]);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn watches_that_end_at_once_are_not_asked_for_without_a_pause() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        giong::Builder::new()
+            .workers(1)
+            .block_on(async move {
+                // This API ends each watch of the pods after 20 ms, with no
+                // failure: a round every 20 ms, were the next not held back.
+                let fake = Rc::new(RefCell::new(Fake {
+                    pool: Some(POOL.to_string()),
+                    pods: vec![a_pod("a", "10.0.0.1", "True", "")],
+                    ..Default::default()
+                }));
+                let kube = Kube::new(Access {
+                    api: serve(fake.clone()),
+                    token_file: None,
+                    ca_file: None,
+                    namespace: "models".into(),
+                })
+                .unwrap();
+                assert_eq!(kube.pace, Duration::from_secs(1));
+                let pods = Pods::new(None, Duration::from_millis(50));
+                {
+                    let pods = pods.clone();
+                    giong::spawn(async move {
+                        kube.follow("qwen", pods, |_| {}).await;
+                    });
+                }
+                pods_are(&pods, &["10.0.0.1:8000", "10.0.0.1:8001"]).await;
+                let started = Instant::now();
+                giong::time::sleep(Duration::from_millis(2500)).await;
+                // A round a second: the first, and one for each second
+                // since (a slow machine sleeps longer than it asked to).
+                let rounds = pool_asks(&fake).0;
+                let most = 2 + started.elapsed().as_secs() as usize;
+                assert!(
+                    (2..=most).contains(&rounds),
+                    "{rounds} rounds, at most {most}"
+                );
+                // A change is still seen, a round later.
+                fake.borrow_mut().pods = vec![a_pod("b", "10.0.0.2", "True", "")];
+                fake.borrow_mut().watches.push_back(vec![
+                    r#"{"type":"ERROR","object":{"kind":"Status","code":410}}"#.to_string(),
+                ]);
+                pods_are(&pods, &["10.0.0.2:8000", "10.0.0.2:8001"]).await;
             })
             .unwrap();
     }

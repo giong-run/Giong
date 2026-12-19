@@ -21,7 +21,9 @@ steps, in the order they run without arguments:
   nopool     the pool is deleted (503, GIONG-E4420) and made anew
   rights     the picker's role binding is deleted and made anew
   restart    the API server stops: the pods read last serve; it starts
-             again: a change made afterwards is seen
+             again: a change made afterwards is seen, and the picker,
+             whose pool is older than the server's start, asks it next
+             to nothing in 20 s (apiserver_request_total)
   token      the service account is made anew, so the API refuses the old
              token: the pods read last serve; a new token in the picker's
              file: it follows again
@@ -245,6 +247,17 @@ def rights():
     until("with it back the picker serves", only(1, 2, 3), within=45)
 
 
+def api_requests():
+    """The requests for pools and for pods the API server has answered since it started."""
+    asked = {"inferencepools": 0, "pods": 0}
+    for line in k("get", "--raw", "/metrics", namespace=False).splitlines():
+        if line.startswith("apiserver_request_total{"):
+            for resource in asked:
+                if f'resource="{resource}"' in line:
+                    asked[resource] += int(float(line.rsplit(" ", 1)[1]))
+    return asked
+
+
 def restart():
     api_stop()
     time.sleep(3)
@@ -252,6 +265,18 @@ def restart():
     check(only(1, 2, 3)(got), "with the API server down the pods read last serve", str(sorted(got.items())))
     api_start()
     a_change_is_seen("the API server back, a change made after it is seen")
+    # A server that has just started keeps no events as old as the pool,
+    # and calls the pool's own version too old to watch from (410). The
+    # picker then watches the pool from no version; asking again from the
+    # same one would be refused again, some hundred times in this time.
+    # Nothing else asks this API server for pools or pods meanwhile: a
+    # watch is counted when it ends, and the picker's last 50 s.
+    before = api_requests()
+    time.sleep(20)
+    after = api_requests()
+    grew = {resource: after[resource] - before[resource] for resource in before}
+    check(max(grew.values()) <= 10, "left alone for 20 s the picker asks the API server next to nothing", str(grew))
+    a_change_is_seen("and a change is still seen")
 
 
 def token():
