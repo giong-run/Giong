@@ -7,10 +7,10 @@
 # this checkout's tracked files in a directory of another name and with a
 # cargo home of its own (so the crates it compiles sit at another path too),
 # and compares the two binaries. Prints the SHA-256 on success; on a
-# difference, both hashes and where the files first differ, and exits 1. The
-# two builds share nothing but the compiler: about twice a release build's
-# time. The binary built here is left in target/ for packaging. Used by
-# install.yml and release.yml.
+# difference, both hashes, how many bytes differ and the first of them, and
+# exits 1. The two builds share nothing but the compiler: about twice a
+# release build's time. The binary built here is left in target/ for
+# packaging. Used by install.yml and release.yml.
 set -euo pipefail
 
 target=$1
@@ -27,7 +27,9 @@ if [ "$one" != "$two" ]; then
     echo "giong-gateway for $target is not reproducible:" >&2
     echo "  $one  $first/$bin" >&2
     echo "  $two  $second/$bin" >&2
-    cmp "$first/$bin" "$second/$bin" | head -1 >&2 || true
+    differ=$(cmp -l "$first/$bin" "$second/$bin" 2> /dev/null | wc -l) || true
+    echo "  $((differ)) bytes differ; the first (offset from 1, then each file's byte in octal):" >&2
+    cmp -l "$first/$bin" "$second/$bin" 2> /dev/null | head -24 >&2 || true
     exit 1
 fi
 echo "$one"

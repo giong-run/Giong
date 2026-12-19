@@ -10,7 +10,10 @@
 # /giong and /cargo. The same commit, compiler, target and C compiler (ring
 # compiles C and assembly) then give the same file from any directory, which
 # scripts/reproducible.sh checks by building twice. Windows also needs the
-# linker told to leave out its time stamp (/Brepro).
+# linker told to leave out its time stamp (/Brepro), and macOS the linker told
+# to write no debug map (-S): the map names the object files it read by their
+# paths, and the binary's UUID is a hash that takes it in, so the UUID would
+# stay another one after the map is stripped.
 #
 # cargo auditable embeds the list of crates compiled in, as for the giong
 # command (release.yml). Used by release.yml, install.yml and
@@ -32,6 +35,7 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
 flags="'--remap-path-prefix=$root=/giong', '--remap-path-prefix=$home=/cargo'"
 case "$target" in
     *windows-msvc) flags="$flags, '-Clink-arg=/Brepro'" ;;
+    *apple-darwin) flags="$flags, '-Clink-arg=-Wl,-S'" ;;
 esac
 # The C compiler's copy of the same two paths (ring's C and assembly), where
 # the compiler takes the flag.
