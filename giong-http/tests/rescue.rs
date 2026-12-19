@@ -180,13 +180,24 @@ impl TestServer {
     }
 
     /// A connection that has sent nothing yet, and the worker that
-    /// accepted it: the one with a task more than before.
+    /// accepted it: the one that has spawned a task since, the
+    /// connection's.
+    ///
+    /// By the tasks each worker has spawned, which only grows, not by the
+    /// tasks alive on it: a task that was alive before and ended meanwhile
+    /// (the connection of the request before, closed after its answer; the
+    /// task that answered for a worker held up, which stops at its next
+    /// look) left the worker that accepted with as many tasks as it had,
+    /// and the wait ran out (#1034).
     fn fresh(&self) -> (Client, usize) {
-        let before = self.tasks();
+        // After a task of this call's own has run on every worker: what
+        // the server spawns as it starts on a worker is counted by then.
+        self.tasks();
+        let before = self.spawned();
         let client = self.client();
         let start = Instant::now();
         loop {
-            let now = self.tasks();
+            let now = self.spawned();
             if let Some(worker) = (0..now.len()).find(|&w| now[w] > before[w]) {
                 return (client, worker);
             }
@@ -196,6 +207,13 @@ impl TestServer {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The tasks each worker has spawned since it started.
+    fn spawned(&self) -> Vec<u64> {
+        (0..self.handle.workers())
+            .map(|worker| self.handle.pulse(worker).spawned)
+            .collect()
     }
 
     /// Two connections of one worker, and that worker.
