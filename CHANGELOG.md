@@ -8,6 +8,29 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+giong-gateway gains three things, all off by default. A queue that is fair between API keys
+(`Model::queue_order`, `"queue_order": "fair_by_key"`): a free slot goes to the waiting request
+whose key has been served the fewest tokens, and a full queue refuses the newest waiting request
+of the key with the most waiting first. With one key sending 10,000 requests at once beside five
+ordinary keys on the default queue, the five lost 14 of their 147 requests and waited 27.2 s
+(p99) for a first token in arrival order; fair by key they lost none and waited 1.5 s (0.26 s at
+the median), against 42 ms with no burst beside them. A sealed process (`Builder::seal`,
+`"seal": true`): once it serves, the gateway seals itself with `giong::sandbox::seal()`, so it
+can no longer run a program or open a file by its path, and it starts its engines through a
+launch helper made before the seal; a sealed gateway can still open connections anywhere. And an
+engine's key read from a file into the key vault (`Backend::api_key_file`), so it is neither in
+the configuration nor on the heap; a request to the engine still carries it. Sealed with the key
+in a file, one worker at full load passes 0.97x the smallest requests; the other rows are within
+noise. In an hour of 400 streamed answers a second, every prompt its own, the gateway's memory
+went from 9.57 MiB after the first minute to 10.21 MiB, with no error in 1.44 million answers
+(raw data in `bench/results/gateway/`). Security: a program that gets rights from its file (a
+set-user-ID or set-group-ID bit, file capabilities) and links giong-tls could be started by a
+local user as a key process and made to sign with a key file that only the program's added
+rights can read; it now exits instead. Programs without such rights were not affected. This
+changes one thing: a server that got its rights by `setcap` and uses
+`Certificates::from_pem_isolated` now fails with `GIONG-E2030`, and works again with its rights
+from the service manager (systemd's `AmbientCapabilities=`, a socket passed in).
+
 ## [1.6.24] - 2026-12-18
 
 giong-gateway can sign a receipt for every answer, off by default (`Builder::receipts`,
