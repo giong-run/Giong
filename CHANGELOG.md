@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.25] - 2026-12-19
+
 giong-gateway gains three things, all off by default. A queue that is fair between API keys
 (`Model::queue_order`, `"queue_order": "fair_by_key"`): a free slot goes to the waiting request
 whose key has been served the fewest tokens, and a full queue refuses the newest waiting request
@@ -30,6 +32,43 @@ rights can read; it now exits instead. Programs without such rights were not aff
 changes one thing: a server that got its rights by `setcap` and uses
 `Certificates::from_pem_isolated` now fails with `GIONG-E2030`, and works again with its rights
 from the service manager (systemd's `AmbientCapabilities=`, a socket passed in).
+
+### Added
+
+- **giong-gateway**: `Model::queue_order` (`"queue_order"` in the configuration file) with
+  `QueueOrder::FairByKey`, off by default: a free slot goes to the waiting request whose
+  API key has been served the fewest tokens, answer tokens counting twice (virtual token
+  counter), so a quiet key is not stuck behind a busy key's backlog; and a full queue
+  refuses the newest waiting request of the key with the most waiting rather than a
+  request of a key with fewer, so that backlog cannot keep the others out. Needs API keys.
+  `QueueOrder::Fifo` stays the default.
+- **giong-gateway**: `Builder::seal` (`"seal": true`), off by default: once it serves, the
+  gateway seals its process with `giong::sandbox::seal()` (seccomp on every thread, Landlock
+  where the kernel has ABI 8, checked by the self-proof), so it can no longer run a
+  program or open a file by its path. It keeps reaching its engines, its key files and
+  its receipts' log, and it can still open connections. Engines it starts go through a launch helper made before the seal,
+  which starts and stops only the configured engines. Linux only; new code
+  `GIONG-E4418`. The `giong-gateway` command builds its runtime with a sandbox when
+  the file seals.
+- **giong-gateway**: `Backend::api_key_file` (`"api_key_file"`): an engine's key read
+  from a file the gateway keeps open into each worker's key vault (giong-tls), so it is
+  neither in the configuration nor on the heap. A request to the engine still carries it,
+  and its buffers are not wiped when they are freed.
+
+### Security
+
+- **giong-tls**: a program that gets rights from its file (a set-user-ID or set-group-ID
+  bit, file capabilities) and links giong-tls no longer serves as a key process for
+  whoever starts it. The function that makes a program a key process
+  (`Certificates::from_pem_isolated`) runs before `main` in every such program; a local
+  user could start one with `GIONG_TLS_KEY_PROCESS` set and a socket as its standard
+  input, and have it read, and sign with, a key file that only the program's added
+  rights can read. It now exits when the kernel says the program was started with
+  rights of its own (`AT_SECURE`), and when the socket was made by a process of another
+  user or group. Programs without such a bit or capabilities were not affected. A server
+  that got its rights by `setcap` and used a key process now fails with `GIONG-E2030`:
+  give it its rights from the service manager instead (systemd's
+  `AmbientCapabilities=`, a socket passed in). Found in review.
 
 ## [1.6.24] - 2026-12-18
 
@@ -7119,7 +7158,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.24...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.25...HEAD
+[1.6.25]: https://github.com/giong-run/Giong/compare/v1.6.24...v1.6.25
 [1.6.24]: https://github.com/giong-run/Giong/compare/v1.6.23...v1.6.24
 [1.6.23]: https://github.com/giong-run/Giong/compare/v1.6.22...v1.6.23
 [1.6.22]: https://github.com/giong-run/Giong/compare/v1.6.21...v1.6.22
