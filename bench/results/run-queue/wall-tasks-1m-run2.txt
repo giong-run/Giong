@@ -1,0 +1,9 @@
+    tasks build     median      min      max   ns per wake-up and poll
+  1000000 before     170.4    160.2    193.8
+  1000000 after      170.8    154.2    199.6
+  1000000 change     +0.2%  (min to min -3.7%)
+  1000000 rounds in which after was faster than the before run just ahead of it: 6 of 10
+
+real	13m20.995s
+user	1m40.339s
+sys	0m33.728s
