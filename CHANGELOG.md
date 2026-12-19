@@ -8,6 +8,27 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+`giong-gateway epp` makes the gateway an endpoint picker for Kubernetes: a gateway built on Envoy
+(Envoy Gateway, Istio, kgateway, GKE) asks it which pod of an `InferencePool` serves a request,
+and it answers with the gateway's own routing, the pod that holds the conversation's prompt cache
+first. It was checked behind Envoy 1.36.2 and against the API server of Kubernetes 1.38, not yet
+in a cluster behind one of those gateways. With it comes `giong_http::Server::max_stream_resets`,
+for a listener whose clients are proxies that end streams by cancelling them, as Envoy does to an
+external processor; the default is unchanged. Security: over HTTP/2 and HTTP/3 a request's
+decoded head now counts against `Server::max_buffered_request_bytes` past its first 4 KiB, as
+that limit's documentation said it did. It did not, and 13 KB sent on a connection made the
+server keep 6.5 MB, 16 connections 104 MB (the "HTTP/2 Bomb" of June 2026, cut to stay under
+`max_head_size`). Streams whose head does not fit the worker's budget are now refused with
+`REFUSED_STREAM` (`H3_REQUEST_REJECTED` over HTTP/3) and `GIONG-E1120`: a change only for a
+server whose budget is full; requests with heads of 4 KiB or less are not affected. Two more
+holes are closed in the native QUIC engine (`unstable-native-quic`), which the default engine did
+not have. Faster: a worker's run queue holds the addresses of its tasks' blocks, so a yield
+between tasks takes 12.7 ns instead of 16.8 and a wake-up and poll among 16,000 tasks 43.4 ns
+instead of 50.0 (Tokio 66.8) on a 4-vCPU cloud VM, and each task takes 8 bytes less. With
+io_uring, 64 KiB uploads over 4,000 connections on one core go from 12,700 to 37,000 requests a
+second, level with epoll; at 8,000 such connections io_uring is still 17% behind epoll. Fixed: a
+`Gateway` with an exclusive group is freed when it is dropped.
+
 ## [1.6.26] - 2026-12-19
 
 Each release now carries the `giong-gateway` command built for Linux (static musl, x86_64 and
