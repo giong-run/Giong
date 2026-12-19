@@ -13,7 +13,11 @@
 //! `.init_array` runs before `main` in every program that links giong-tls;
 //! it sees the variable and the socket, serves as the helper,
 //! and exits without returning to the program's `main`. Without both it
-//! returns at once.
+//! returns at once. It serves only a caller with the program's own rights,
+//! as the key process does (`key_process.rs`, `callers_own`): a program
+//! started with more rights than its caller (set-user-ID, set-group-ID,
+//! file capabilities) exits there, so that it never runs a command its
+//! caller names with rights the caller does not have.
 //!
 //! The gateway first sends the engines of its configuration, each with its
 //! command, arguments and environment, port and model filled in. From then
@@ -33,21 +37,29 @@
 //! and value, then the address it listens on (a byte: 0 for none, 4 or 6
 //! and that many address bytes, then the port); every number 4 bytes and
 //! every string its length (4 bytes) and its bytes. A command: one byte (`S`, `T` or `K`) and the engine's
-//! index. An answer: `R` index pid, `F` index why (one byte: 0, 1 for a
-//! command not found, 2 for a port in use) message, or `X` index status.
+//! index. The helper answers the list with `ready`, and then a command
+//! with `R` index pid, `F` index why (one byte: 0, 1 for a command not
+//! found, 2 for a port in use) message, or `X` index status.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-const ENV: &str = "GIONG_GATEWAY_LAUNCH_HELPER";
+pub(crate) const ENV: &str = "GIONG_GATEWAY_LAUNCH_HELPER";
 
 /// How long the helper waits for its engines to exit after `SIGTERM`, when
 /// the gateway is gone.
 const GRACE: Duration = Duration::from_secs(10);
+/// How long the gateway waits for the helper to say it serves.
+const STARTS_WITHIN: Duration = Duration::from_secs(10);
+/// What the helper says once it has read its engines.
+const READY: &[u8] = b"ready";
+/// How long the gateway waits for the helper's answer to a start.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 /// An engine the helper may start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +88,9 @@ pub struct Helper {
     state: Arc<Mutex<Vec<Engine>>>,
 }
 
+/// What a start is answered once the helper is gone.
+const GONE: &str = "the launch helper exited";
+
 /// What the helper last said about an engine.
 #[derive(Default)]
 struct Engine {
@@ -84,6 +99,23 @@ struct Engine {
     started: Option<Result<u32, (u8, String)>>,
     /// Its wait status once it exited.
     exited: Option<i32>,
+    /// Starts asked for and not answered yet. The helper answers them in
+    /// order, so while more than one is out, the answers and exits read
+    /// belong to starts that were given up, not to the last one.
+    orders: u32,
+    /// The tasks to wake when the helper says something about it.
+    waiting: Vec<Waker>,
+    /// The helper is gone: it starts nothing more.
+    gone: bool,
+}
+
+impl Engine {
+    /// Has the task of `cx` woken at the helper's next word about it.
+    fn wake_me(&mut self, cx: &std::task::Context<'_>) {
+        if !self.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+            self.waiting.push(cx.waker().clone());
+        }
+    }
 }
 
 impl Helper {
@@ -114,7 +146,24 @@ impl Helper {
             put_spec(&mut hello, spec);
         }
         let mut out = ours.try_clone()?;
-        write_frame(&mut out, &hello)?;
+        let mut answers = ours;
+        // The helper says once that it serves: one that does not (a
+        // program started with more rights than its caller, see `hook`)
+        // has said why on standard error and is gone.
+        answers.set_read_timeout(Some(STARTS_WITHIN))?;
+        let ready = write_frame(&mut out, &hello).and_then(|()| read_frame(&mut answers));
+        if !ready.is_ok_and(|frame| frame == READY) {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "the launch helper did not start to serve; what it said is on standard error \
+                 (a program started with more rights than its caller, such as one with file \
+                 capabilities, serves as no helper)",
+            ));
+        }
+        answers.set_read_timeout(None)?;
+        let ours = answers;
         let state = Arc::new(Mutex::new(
             (0..engines.len()).map(|_| Engine::default()).collect(),
         ));
@@ -159,27 +208,71 @@ fn read_answers(
             break;
         };
         match op {
-            b'R' => {
-                // An exit read before this answer was the engine's last
-                // run (the helper says an exit before it starts again).
-                e.exited = None;
-                e.started = r.u32().map(Ok);
+            b'R' | b'F' => {
+                e.orders = e.orders.saturating_sub(1);
+                if e.orders > 0 {
+                    // The answer to a start that was given up (and whose
+                    // engine was killed): the last start's is to come.
+                    continue;
+                }
+                if op == b'R' {
+                    // An exit read before this answer was the engine's
+                    // last run (the helper says an exit before it starts
+                    // again).
+                    e.exited = None;
+                    e.started = r.u32().map(Ok);
+                } else {
+                    let why = r.u8().unwrap_or(FAILED);
+                    e.started = Some(Err((why, r.str().unwrap_or_default())));
+                }
             }
-            b'F' => {
-                let why = r.u8().unwrap_or(FAILED);
-                e.started = Some(Err((why, r.str().unwrap_or_default())));
-            }
+            // The exit of a run before the start still out is not that
+            // start's.
+            b'X' if e.orders > 0 => continue,
             b'X' => e.exited = r.u32().map(|s| s as i32),
             _ => break,
         }
+        let waiting = std::mem::take(&mut e.waiting);
+        drop(st);
+        waiting.into_iter().for_each(Waker::wake);
     }
     let _ = child.wait();
     // Gone: every engine counts as exited, so nothing waits for it.
+    let mut waiting = Vec::new();
     for e in lock(&state).iter_mut() {
+        e.orders = 0;
+        e.gone = true;
         if e.started.is_none() {
-            e.started = Some(Err((FAILED, "the launch helper exited".into())));
+            e.started = Some(Err((FAILED, GONE.into())));
         }
         e.exited.get_or_insert(libc::SIGKILL);
+        waiting.append(&mut e.waiting);
+    }
+    waiting.into_iter().for_each(Waker::wake);
+}
+
+/// A start asked of the helper, until its answer is taken. Given up before
+/// that (the task dropped, the helper silent), it has the engine killed:
+/// the helper takes its orders in turn, so an engine this start still
+/// brings up is killed right after, and no later start finds it running
+/// with nothing to stop it.
+struct Order<'a> {
+    helper: &'a Helper,
+    index: usize,
+    answered: bool,
+}
+
+impl Drop for Order<'_> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        // A start already refused brought nothing up (and "it is already
+        // running" speaks of an engine that is someone else's to stop).
+        let refused = matches!(lock(&self.helper.state)[self.index].started, Some(Err(_)));
+        if !refused {
+            let _ = self.helper.send(b'K', self.index);
+        }
     }
 }
 
@@ -193,42 +286,70 @@ pub struct RemoteChild {
 impl RemoteChild {
     /// Asks the helper to start engine `index`, and waits for its answer.
     ///
-    /// Not cancel safe: dropped once the order is sent, the engine may
-    /// still start, and nothing holds it then; only the helper's own end
-    /// stops it. Call it from a task that runs to its end, as the
-    /// gateway's task for an engine does.
+    /// Cancel safe: dropped before the answer, it has the helper kill the
+    /// engine this start brings up, as it does when the helper stays
+    /// silent for 30 seconds.
     ///
     /// # Errors
     ///
     /// `NotFound` when the engine's command is not on the helper's `PATH`,
     /// `AddrInUse` when another program listens on the engine's address
-    /// ([`Spec::listens_on`]), the start's own error otherwise.
+    /// ([`Spec::listens_on`]), `TimedOut` when the helper did not answer,
+    /// the start's own error otherwise.
     pub async fn spawn(helper: Arc<Helper>, index: usize) -> io::Result<RemoteChild> {
-        *lock(&helper.state)
-            .get_mut(index)
-            .ok_or_else(|| io::Error::other("no such engine"))? = Engine::default();
-        helper.send(b'S', index)?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(answer) = lock(&helper.state)[index].started.take() {
-                return match answer {
-                    Ok(_pid) => Ok(RemoteChild {
-                        helper: helper.clone(),
-                        index,
-                        exited: false,
-                    }),
-                    Err((NOT_FOUND, why)) => Err(io::Error::new(io::ErrorKind::NotFound, why)),
-                    Err((PORT_IN_USE, why)) => Err(io::Error::new(io::ErrorKind::AddrInUse, why)),
-                    Err((_, why)) => Err(io::Error::other(why)),
-                };
+        {
+            let mut st = lock(&helper.state);
+            let e = st
+                .get_mut(index)
+                .ok_or_else(|| io::Error::other("no such engine"))?;
+            if e.gone {
+                return Err(io::Error::other(GONE));
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
+            e.started = None;
+            e.exited = None;
+            e.orders += 1;
+        }
+        let mut order = Order {
+            helper: &helper,
+            index,
+            answered: false,
+        };
+        if let Err(e) = helper.send(b'S', index) {
+            // Not sent: there is no answer to wait for, nothing to kill.
+            let mut st = lock(&helper.state);
+            st[index].orders = st[index].orders.saturating_sub(1);
+            order.answered = true;
+            return Err(e);
+        }
+        let answer = std::future::poll_fn(|cx| {
+            let mut st = lock(&helper.state);
+            let e = &mut st[index];
+            match e.started.take() {
+                Some(answer) => Poll::Ready(answer),
+                None => {
+                    e.wake_me(cx);
+                    Poll::Pending
+                }
+            }
+        });
+        let answer = giong::time::timeout(ANSWER_WITHIN, answer)
+            .await
+            .map_err(|_| {
+                io::Error::new(
                     io::ErrorKind::TimedOut,
                     "the launch helper did not answer within 30 seconds",
-                ));
-            }
-            giong::time::sleep(Duration::from_millis(2)).await;
+                )
+            })?;
+        order.answered = true;
+        match answer {
+            Ok(_pid) => Ok(RemoteChild {
+                helper: helper.clone(),
+                index,
+                exited: false,
+            }),
+            Err((NOT_FOUND, why)) => Err(io::Error::new(io::ErrorKind::NotFound, why)),
+            Err((PORT_IN_USE, why)) => Err(io::Error::new(io::ErrorKind::AddrInUse, why)),
+            Err((_, why)) => Err(io::Error::other(why)),
         }
     }
 
@@ -241,14 +362,25 @@ impl RemoteChild {
         Ok(status.map(ExitStatus::from_raw))
     }
 
+    /// Its wait status, when it has exited: the task sleeps until the
+    /// helper says so.
+    ///
     /// Cancel safe: it only looks.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(status);
+        let status = std::future::poll_fn(|cx| {
+            let mut st = lock(&self.helper.state);
+            let e = &mut st[self.index];
+            match e.exited {
+                Some(status) => Poll::Ready(status),
+                None => {
+                    e.wake_me(cx);
+                    Poll::Pending
+                }
             }
-            giong::time::sleep(Duration::from_millis(20)).await;
-        }
+        })
+        .await;
+        self.exited = true;
+        Ok(ExitStatus::from_raw(status))
     }
 
     /// `SIGTERM`, then `SIGKILL` if it has not exited within `grace`.
@@ -282,7 +414,23 @@ impl Drop for RemoteChild {
 static HOOK: extern "C" fn() = hook;
 
 extern "C" fn hook() {
-    if std::env::var_os(ENV).is_none() || !is_parents_socket(0) {
+    if std::env::var_os(ENV).is_none() || !is_unix_stream(0) {
+        return;
+    }
+    // Whoever started this program chose that variable and that socket.
+    // Not `main` either: a gateway that starts a helper would start one
+    // more, and that one the next.
+    let peer = match crate::key_process::callers_own(0) {
+        Ok(peer) => peer,
+        Err(why) => {
+            eprintln!("giong-gateway's launch helper: {why}");
+            // SAFETY: ends the process without running the program's
+            // `main` or its exit handlers.
+            unsafe { libc::_exit(1) }
+        }
+    };
+    // SAFETY: getppid only reads this process's identity.
+    if peer.pid != unsafe { libc::getppid() } {
         return;
     }
     // Before `main`, std has not ignored SIGPIPE: a write to a gateway that
@@ -298,12 +446,13 @@ extern "C" fn hook() {
     unsafe { libc::_exit(0) };
 }
 
-/// `true` if `fd` is a Unix stream socket whose other end was made by this
-/// process's parent, as the same user: the pair the gateway made for its
-/// helper. A socket from anywhere else (a network connection handed over as
-/// standard input, say) never makes a program a helper, whatever its
-/// environment says.
-fn is_parents_socket(fd: libc::c_int) -> bool {
+/// `true` if `fd` is a Unix stream socket: the kind of pair the gateway
+/// makes for its helper. A socket of another kind (a network connection
+/// handed over as standard input, say) never makes a program a helper,
+/// whatever its environment says; nor does a Unix socket whose other end
+/// this process's parent did not make, as the same user and group (see
+/// `hook`).
+fn is_unix_stream(fd: libc::c_int) -> bool {
     let int_option = |name: libc::c_int| {
         let mut value: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -319,26 +468,19 @@ fn is_parents_socket(fd: libc::c_int) -> bool {
         };
         (r == 0).then_some(value)
     };
-    if int_option(libc::SO_DOMAIN) != Some(libc::AF_UNIX)
-        || int_option(libc::SO_TYPE) != Some(libc::SOCK_STREAM)
-    {
-        return false;
-    }
-    // SAFETY: getsockopt into a zeroed ucred of the length given; getppid
-    // and geteuid only read this process's identity.
-    unsafe {
-        let mut peer: libc::ucred = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(peer).cast(),
-            &mut len,
-        ) == 0
-            && peer.pid == libc::getppid()
-            && peer.uid == libc::geteuid()
-    }
+    int_option(libc::SO_DOMAIN) == Some(libc::AF_UNIX)
+        && int_option(libc::SO_TYPE) == Some(libc::SOCK_STREAM)
+}
+
+/// `true` if `fd` is the socket of a helper's gateway: a Unix stream
+/// socket whose other end this process's parent made, as this process's
+/// user and group.
+#[cfg(test)]
+fn is_parents_socket(fd: libc::c_int) -> bool {
+    is_unix_stream(fd)
+        && crate::key_process::callers_own(fd)
+            // SAFETY: getppid only reads this process's identity.
+            .is_ok_and(|peer| peer.pid == unsafe { libc::getppid() })
 }
 
 /// Closes every descriptor but standard input, output and error: the
@@ -373,6 +515,9 @@ fn serve(mut socket: UnixStream) {
         return;
     };
     let out = Arc::new(Mutex::new(out));
+    if write_frame(&mut lock(&out), READY).is_err() {
+        return;
+    }
     while let Ok(frame) = read_frame(&mut socket) {
         let mut r = Reader(&frame);
         let (Some(op), Some(i)) = (r.u8(), r.u32()) else {
@@ -750,5 +895,69 @@ mod tests {
             let e = RemoteChild::spawn(helper.clone(), 3).await.err().unwrap();
             assert!(e.to_string().contains("no such engine"), "{e}");
         });
+    }
+    /// The test in the helper's place, on the other end of the pair.
+    #[test]
+    fn a_start_given_up_kills_what_it_starts_and_its_answers_are_not_the_next_starts() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(vec![Engine::default()]));
+        // A process for the reading thread to reap at its end: this
+        // binary, running no test.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "launch_helper::tests::no_such_test"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = ours.try_clone().unwrap();
+        let seen = state.clone();
+        let reading = std::thread::spawn(move || read_answers(ours, child, seen));
+        let helper = Arc::new(Helper {
+            out: Mutex::new(out),
+            state,
+        });
+        let frame = |op: u8, more: &[u32]| {
+            let mut frame = vec![op];
+            put_u32(&mut frame, 0);
+            more.iter().for_each(|n| put_u32(&mut frame, *n));
+            frame
+        };
+        giong::block_on(async {
+            use giong::time::timeout;
+            let moment = Duration::from_millis(50);
+
+            // A start the helper does not answer, given up: the engine it
+            // may still bring up is killed.
+            let start = RemoteChild::spawn(helper.clone(), 0);
+            assert!(timeout(moment, start).await.is_err());
+            assert_eq!(read_frame(&mut theirs).unwrap(), frame(b'S', &[]));
+            assert_eq!(read_frame(&mut theirs).unwrap(), frame(b'K', &[]));
+
+            // The next start. What the helper says first is about the
+            // start given up: it ran, it was killed.
+            let mut next = std::pin::pin!(RemoteChild::spawn(helper.clone(), 0));
+            assert!(timeout(moment, next.as_mut()).await.is_err());
+            assert_eq!(read_frame(&mut theirs).unwrap(), frame(b'S', &[]));
+            write_frame(&mut theirs, &frame(b'R', &[111])).unwrap();
+            write_frame(&mut theirs, &frame(b'X', &[libc::SIGKILL as u32])).unwrap();
+            assert!(timeout(moment, next.as_mut()).await.is_err());
+            write_frame(&mut theirs, &frame(b'R', &[222])).unwrap();
+            let mut engine = timeout(Duration::from_secs(10), next.as_mut())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(engine.try_wait().unwrap().is_none());
+
+            // Its exit wakes the task that waits for it.
+            let mut wait = std::pin::pin!(engine.wait());
+            assert!(timeout(moment, wait.as_mut()).await.is_err());
+            write_frame(&mut theirs, &frame(b'X', &[libc::SIGTERM as u32])).unwrap();
+            let status = timeout(Duration::from_secs(10), wait.as_mut())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+        });
+        drop(theirs);
+        reading.join().unwrap();
     }
 }

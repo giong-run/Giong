@@ -272,7 +272,8 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   are started by a small launch helper, the gateway's own program started again before
   the seal: it takes orders only on the socket its parent made for it, and starts and
   stops only the engines of the configuration, with their own command, arguments and
-  environment. Linux only; engine URLs then give their host as an address over `http://`
+  environment. A gateway program that gets rights from its file (`setcap`, a
+  set-user-ID bit) gets no helper, and fails with `GIONG-E4418` when it is built. Linux only; engine URLs then give their host as an address over `http://`
   (a sealed process reads no `/etc/hosts` and no root certificates). The limit: a sealed
   gateway can still open connections, as it must to reach its engines, so the seal does
   not keep what a compromised gateway already holds from leaving over the network. The `giong-gateway` command builds

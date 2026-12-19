@@ -116,6 +116,7 @@ So a bug that lets an attacker read the server's memory, or run code in it, can 
 
 - The server's user can still read `key_file` from disk. Deny it to the server after start-up (Landlock, a container policy, or a file only another user can read) to keep the key out of reach entirely.
 - The child is this program started again (`/proc/self/exe`, entered before `main`), so make the certificates before a sandbox that forbids running programs.
+- The function that makes a program a key process runs in every program that links giong-tls, whoever starts it. It serves only a caller with the program's own rights: in a program that gets rights from its file (`setcap`, a set-user-ID or set-group-ID bit) it exits instead, so such a server cannot use a key process (`GIONG-E2030`); give it its rights from the service manager (systemd's `AmbientCapabilities=`, a socket passed in).
 - A key process that dies (an OOM kill) fails full handshakes with `GIONG-E2031` until the certificates are loaded again (`replace_pem_isolated`); resumed handshakes go on. A key process that hangs holds the worker signing for it up to 2 seconds per full handshake before that handshake fails. It exits when the last set using it is dropped, and with the server.
 - Linux on x86_64 and aarch64 only; elsewhere `GIONG-E2030`. Client certificates (`TlsConnector::client_auth`) still load their key into the process.
 

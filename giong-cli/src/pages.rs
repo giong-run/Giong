@@ -2878,6 +2878,7 @@ These functions keep the private key out of the server: they start a small child
 - the program could not run itself again: forking or executing `/proc/self/exe` was refused (a sandbox that forbids `execve`, or no `/proc`);
 - the key file could not be read by the key process, or holds no private key of a supported type (RSA, ECDSA, Ed25519);
 - the key process could not seal itself (a kernel without seccomp filters, `CONFIG_SECCOMP_FILTER`);
+- the program gets rights from its file (`setcap`, a set-user-ID or set-group-ID bit): started again, it has more rights than whoever starts it, and it then serves as no key process, since it would read and sign with a key file its caller names and cannot read;
 - the system is not Linux, where the key process does not run yet.
 
 A key that reads fine but does not belong to the certificate fails with [GIONG-E2002](E2002.md) instead.
@@ -2887,6 +2888,7 @@ A key that reads fine but does not belong to the certificate fails with [GIONG-E
 - Read the key process's own message: it writes it to the server's standard error.
 - Check that the file exists and that the server's user may read it (`sudo -u <user> cat <file>`); it must be PEM (`-----BEGIN PRIVATE KEY-----`, or the RSA or EC forms).
 - Make the certificates before any sandbox that forbids running programs (giong's own seal, a container profile without `execve`), and keep `/proc` mounted.
+- Give the server its rights from the service manager, not from its file: systemd's `AmbientCapabilities=CAP_NET_BIND_SERVICE` or a listening socket passed in instead of `setcap`. A key process works there.
 - On systems other than Linux, load the key with `Certificates::from_pem`.
 
 [All error codes](README.md)
@@ -4553,7 +4555,7 @@ The gateway was configured to seal its process (`Builder::seal(true)`, `"seal": 
 
 - its runtime has no sandbox: sealing applies the sandbox's last layers, so the runtime must be built with `giong::Builder::sandbox`;
 - the kernel refused giong's seccomp filter (a container that forbids installing one, an architecture other than x86-64 and arm64), or giong's self-proof found an operation the seal should refuse and did not;
-- the launch helper, the process that starts the gateway's engines once it is sealed, could not be started (the process may not run `/proc/self/exe`).
+- the launch helper, the process that starts the gateway's engines once it is sealed, could not be started (the process may not run `/proc/self/exe`), or did not serve: a program that gets rights from its file (`setcap`, a set-user-ID or set-group-ID bit) serves as no helper, since it would run commands for whoever starts it with rights they do not have. It says so on standard error.
 
 The gateway does not serve unsealed when it was told to seal.
 
@@ -4561,6 +4563,7 @@ The gateway does not serve unsealed when it was told to seal.
 
 - Build the runtime with a sandbox: `giong::Builder::new().sandbox(Sandbox::best_effort())` (the default `FileAccess::None` and `Network::Connect` are what the gateway needs), or run the `giong-gateway` command, which does.
 - On a kernel or in a container without seccomp filters, leave `seal` off.
+- Give a gateway that starts its engines its rights from the service manager, not from its file: systemd's `AmbientCapabilities=` or a socket passed in instead of `setcap`. Or start the engines outside the gateway.
 - The detail names the layer and what the kernel said; `giong::sandbox::report()` lists every layer.
 
 [All error codes](README.md)

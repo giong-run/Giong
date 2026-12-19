@@ -74,8 +74,8 @@
 //!   the model, the engine and the tokens, in a Merkle tree signed once a
 //!   second with ML-DSA-65, checked offline with `giong-gateway
 //!   verify-receipt`.
-//! * Keeps an engine's key out of its configuration and heap when the key
-//!   comes from a file ([`Backend::api_key_file`]), and seals its own
+//! * Keeps its own copy of an engine's key out of its configuration and
+//!   heap when the key comes from a file ([`Backend::api_key_file`]), and seals its own
 //!   process once it serves when asked to ([`Builder::seal`], Linux): it
 //!   can then no longer run a program or open a file by its path.
 //! * Serves its metrics at `GET /metrics` (requests, queue wait, time to

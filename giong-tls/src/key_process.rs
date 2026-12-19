@@ -20,6 +20,18 @@
 //! variable and the socket, serves as the key process, and never returns to
 //! the program's `main`. Without both it returns at once.
 //!
+//! Since that function runs whoever starts the program, it serves only a
+//! caller that has the program's own rights: it exits, without reading
+//! anything, in a program started with more rights than its caller
+//! (set-user-ID, set-group-ID, file capabilities or a security module's
+//! transition: the kernel's `AT_SECURE`), and when the socket was made by
+//! a process of another user or group. Such a program would otherwise
+//! read, and sign with, a key file its caller names and cannot read. So a
+//! server that is given its rights by the file it is run from (`setcap`,
+//! a set-user-ID bit) cannot start a key process; one given them by its
+//! service manager (systemd's `AmbientCapabilities=`, a socket passed in)
+//! can.
+//!
 //! The parent sends the key file's path and one socket per channel (as many
 //! channels as the machine has threads, so workers rarely wait for each
 //! other) over the control socket. The child then:
@@ -95,6 +107,9 @@ pub(crate) fn lost(detail: &str) -> io::Error {
     )
     .into()
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::callers_own;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -530,6 +545,14 @@ mod linux {
         if std::env::var_os(ENV).is_none() || !is_seqpacket(0) {
             return;
         }
+        // Whoever started this program chose that variable and that
+        // socket. Not `main` either: a server that starts key processes
+        // would start one more, and that one the next.
+        if let Err(why) = callers_own(0) {
+            eprintln!("{NAME}: {why}");
+            // SAFETY: as below.
+            unsafe { libc::_exit(1) }
+        }
         close_inherited();
         let code = match serve() {
             Ok(()) => 0,
@@ -558,6 +581,61 @@ mod linux {
                     libc::close(fd);
                 }
             }
+        }
+    }
+
+    /// Whether this process may serve whoever gave it the socket `fd`, as a
+    /// key process or as giong-gateway's launch helper: the functions that
+    /// make a program one run in every program that links giong-tls, and it
+    /// is the caller that sets the variable and hands over the socket.
+    ///
+    /// It may when it has no more rights than that caller: the program was
+    /// not started with rights of its own (the kernel's `AT_SECURE`: a
+    /// set-user-ID or set-group-ID program, file capabilities, a security
+    /// module's transition), and the socket's other end was made by a
+    /// process of this one's user and group. Then what it does for the
+    /// caller (read a key file, run a command) the caller could do itself.
+    ///
+    /// Returns the credentials of the process that made the socket, or why
+    /// this process must not serve.
+    pub(crate) fn callers_own(fd: RawFd) -> Result<libc::ucred, &'static str> {
+        // SAFETY: getauxval and the get*id calls only read this process's
+        // own state; getsockopt writes a ucred of the length given, and a
+        // closed or non-socket `fd` only makes it fail.
+        unsafe {
+            if libc::getauxval(libc::AT_SECURE) != 0
+                || libc::getuid() != libc::geteuid()
+                || libc::getgid() != libc::getegid()
+            {
+                return Err(
+                    "this program was started with more rights than its caller has (it is \
+                     set-user-ID or set-group-ID, has file capabilities, or changed its \
+                     security domain), so it serves no caller as a helper process. Give the \
+                     program its rights from the service manager instead of from its file \
+                     (systemd's AmbientCapabilities= or a socket passed in, not setcap), or \
+                     do without the helper (Certificates::from_pem; engines started outside \
+                     a sealed gateway)",
+                );
+            }
+            let mut peer: libc::ucred = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let r = libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::addr_of_mut!(peer).cast(),
+                &mut len,
+            );
+            if r != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+                return Err("the socket given as standard input does not say who made it");
+            }
+            if peer.uid != libc::geteuid() || peer.gid != libc::getegid() {
+                return Err(
+                    "the socket given as standard input was made by a process of another \
+                     user or group",
+                );
+            }
+            Ok(peer)
         }
     }
 
@@ -1150,6 +1228,127 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        const PROBE: &str = "GIONG_TLS_TEST_RIGHTS";
+
+        /// Not a test of its own: says which group this process runs as,
+        /// for the test below.
+        #[test]
+        fn rights_probe() {
+            if std::env::var_os(PROBE).is_some() {
+                // SAFETY: reads this process's identity.
+                println!("egid={}", unsafe { libc::getegid() });
+            }
+        }
+
+        /// A group of this user's other than the one it runs as, to give a
+        /// file to: any for root, one of the user's own otherwise.
+        fn another_group() -> Option<libc::gid_t> {
+            // SAFETY: the get*id calls read this process's identity;
+            // getgroups writes at most as many groups as the list holds.
+            unsafe {
+                let now = libc::getegid();
+                if libc::geteuid() == 0 {
+                    return Some(if now == 54_321 { 54_322 } else { 54_321 });
+                }
+                let mut groups = [0 as libc::gid_t; 256];
+                let n = libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr());
+                groups[..usize::try_from(n).ok()?]
+                    .iter()
+                    .copied()
+                    .find(|g| *g != now && *g != libc::getgid())
+            }
+        }
+
+        /// A copy of this test binary that runs with a group its caller
+        /// does not run as (set-group-ID) is told to be a key process, then
+        /// a launch helper, by that caller. It serves as neither, and does
+        /// not get to its `main`.
+        #[test]
+        fn a_program_with_more_rights_than_its_caller_serves_no_one() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let Some(group) = another_group() else {
+                eprintln!("skipped: this user has one group only");
+                return;
+            };
+            struct Copy(std::path::PathBuf);
+            impl Drop for Copy {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let exe = std::env::current_exe().unwrap();
+            let name = format!("giong-tls-rights-{}", std::process::id());
+            let copy = Copy(exe.with_file_name(&name));
+            if std::fs::copy(&exe, &copy.0).is_err() {
+                eprintln!("skipped: no copy of the test binary can be made beside it");
+                return;
+            }
+            let path = std::ffi::CString::new(copy.0.as_os_str().as_bytes()).unwrap();
+            // SAFETY: chown of a file by its NUL-terminated path; -1 keeps
+            // the owner.
+            let given = unsafe { libc::chown(path.as_ptr(), libc::uid_t::MAX, group) } == 0;
+            let mode = std::fs::Permissions::from_mode(0o2755);
+            if !given || std::fs::set_permissions(&copy.0, mode).is_err() {
+                eprintln!("skipped: the copy cannot be made set-group-ID");
+                return;
+            }
+            let run = |variable: Option<&str>, stdin: Stdio| {
+                let mut command = Command::new(&copy.0);
+                command
+                    .args(["--exact", "key_process::linux::tests::rights_probe"])
+                    .arg("--nocapture")
+                    .env(PROBE, "1")
+                    .stdin(stdin);
+                if let Some(variable) = variable {
+                    command.env(variable, "1");
+                }
+                let out = command.output().unwrap();
+                (
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            };
+            let as_group = format!("egid={group}");
+            // Where set-group-ID files have no effect (a `nosuid` mount),
+            // the copy has its caller's rights and there is nothing to see.
+            let (_, stdout, _) = run(None, Stdio::null());
+            if !stdout.contains(&as_group) {
+                eprintln!("skipped: a set-group-ID file has no effect here");
+                return;
+            }
+
+            // The other ends are closed: a copy that served would read
+            // the end of its orders and leave, not wait.
+            let (_, key_process) = seqpacket_pair().unwrap();
+            let (_, launch_helper) = std::os::unix::net::UnixStream::pair().unwrap();
+            for (variable, stdin) in [
+                (ENV, key_process),
+                (crate::launch_helper::ENV, OwnedFd::from(launch_helper)),
+            ] {
+                let (code, stdout, stderr) = run(Some(variable), Stdio::from(stdin));
+                assert_eq!(code, Some(1), "{variable}: {stderr}");
+                assert!(
+                    stderr.contains("more rights than its caller"),
+                    "{variable}: {stderr}"
+                );
+                assert!(!stdout.contains("egid="), "{variable}: {stdout}");
+            }
+        }
+
+        /// A pair this process made is its own: nothing has more rights
+        /// here, and the maker is of this user and group.
+        #[test]
+        fn a_socket_says_who_made_it() {
+            let (a, _b) = seqpacket_pair().unwrap();
+            let peer = callers_own(a.as_raw_fd()).unwrap();
+            // SAFETY: reads this process's identity.
+            assert_eq!(peer.pid, unsafe { libc::getpid() });
+            let file = std::fs::File::open("/proc/self/exe").unwrap();
+            assert!(callers_own(file.as_raw_fd()).is_err());
+        }
 
         #[test]
         fn the_filter_jumps_land_on_the_endings() {
