@@ -947,18 +947,26 @@ mod tests {
             }
             // A start given up (dropped once it is asked for) has its
             // engine killed, and the start right behind it waits for that
-            // engine to be gone: it is not told "already running".
-            for round in 0..20 {
-                let mut given_up = Box::pin(RemoteChild::spawn(helper.clone(), 0));
-                std::future::poll_fn(|cx| {
-                    assert!(given_up.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-                drop(given_up);
+            // engine to be gone: it is not told "already running". (The
+            // helper may answer before the first look at a start: that
+            // start was not given up, and its engine is stopped as any.)
+            let (mut given_up, mut rounds) = (0, 0);
+            while given_up < 20 {
+                rounds += 1;
+                assert!(rounds < 2_000, "{given_up} starts given up in {rounds}");
+                let mut start = Box::pin(RemoteChild::spawn(helper.clone(), 0));
+                let first = std::future::poll_fn(|cx| Poll::Ready(start.as_mut().poll(cx))).await;
+                drop(start);
+                match first {
+                    Poll::Ready(started) => {
+                        started.unwrap().stop(grace).await;
+                        continue;
+                    }
+                    Poll::Pending => given_up += 1,
+                }
                 let mut child = match RemoteChild::spawn(helper.clone(), 0).await {
                     Ok(child) => child,
-                    Err(e) => panic!("round {round}: {e}"),
+                    Err(e) => panic!("round {rounds}: {e}"),
                 };
                 assert!(child.try_wait().unwrap().is_none());
                 child.stop(grace).await;
