@@ -1070,6 +1070,102 @@ fn a_peer_that_never_acknowledges() {
     m.within(64 * KIB, 100 * MS, "never acknowledged, a response");
 }
 
+/// ACK frames that acknowledge nothing new, against a large set of
+/// packets in flight. Each used to cost a pass over every packet tracked:
+/// a packet holds 280 of the smallest ACK frames (five bytes), and with
+/// 5,967 packets in flight (a peer that took 40 MB, grew the window, then
+/// stopped acknowledging) 2,000 such packets took 3.4 s of CPU, 1.7 ms
+/// for 1,400 bytes, for as long as the peer cared to repeat them. Now
+/// each frame costs its ranges and a search.
+#[test]
+fn ack_frames_that_acknowledge_nothing_new() {
+    let big = Config {
+        stream_window: 64 << 20,
+        conn_window: 64 << 20,
+        pacing: false,
+        ..Config::default()
+    };
+    let setup = std::time::Instant::now();
+    let mut p = Pair::established(big.clone());
+    let id = p.server.open(Dir::Uni).unwrap();
+    let mut buf = vec![0; 2048];
+    for round in 0.. {
+        while p.server.write_room() >= 65536 {
+            assert!(p.server.write(id, Bytes::from(vec![0u8; 65536])));
+        }
+        if round == 6 || p.server.cc.window() >= big.send_buffer {
+            break;
+        }
+        // The client reads and acknowledges: the window grows.
+        p.run(|c, _| while c.read(id, |_| {}).is_some_and(|n| n > 0) {});
+    }
+    while p.server.poll_transmit(p.now, &mut buf).is_some() {}
+    let in_flight = p.server.spaces[2].sent().count();
+    eprintln!(
+        "ACKs of nothing new: {in_flight} packets in flight, window {}, set up in {:?}",
+        p.server.cc.window(),
+        setup.elapsed()
+    );
+    assert!(in_flight >= 2_000, "{in_flight} packets in flight");
+
+    // Largest 0, delay 0, no further range, first range of one packet:
+    // packet 0, acknowledged during the handshake.
+    let mut payload = Vec::new();
+    while payload.len() < 1400 {
+        fr(&mut payload, 0x02, &[0, 0, 0, 0], &[]);
+    }
+    // The same packets against a connection with nothing in flight, for
+    // a bound that does not depend on the machine.
+    let mut idle = Pair::established(big);
+    assert!(idle.server.spaces[2].sent().count() < 10);
+    let start = std::time::Instant::now();
+    for pn in (PN..).take(2_000) {
+        idle.inject(pn, &payload);
+    }
+    let alone = start.elapsed();
+    assert_eq!(idle.server_closed_with(), None);
+
+    let m = mark();
+    for pn in (PN..).take(2_000) {
+        p.inject(pn, &payload);
+    }
+    let took = m.start.elapsed();
+    assert_eq!(p.server_closed_with(), None);
+    assert_eq!(p.server.spaces[2].sent().count(), in_flight);
+    eprintln!("ACKs of nothing new: {took:?}, {alone:?} with nothing in flight");
+    m.within(64 * KIB, 2_000 * MS, "ACKs of nothing new");
+    // 22 times as long before the fix, with these 5,967 packets.
+    assert!(
+        took <= alone * 10 + 100 * MS,
+        "{took:?} with {in_flight} packets in flight, {alone:?} with none"
+    );
+
+    // What is left: an ACK frame that acknowledges one packet more still
+    // costs a pass over the packets in flight, but each such frame uses
+    // up a packet the server sent.
+    let numbers: Vec<u64> = p.server.spaces[2].sent().map(|s| s.pn).collect();
+    let m = mark();
+    let mut payload = Vec::new();
+    let mut pn = PN + 2_000;
+    for n in &numbers {
+        fr(&mut payload, 0x02, &[*n, 0, 0, 0], &[]);
+        if payload.len() > 1400 {
+            p.inject(pn, &payload);
+            pn += 1;
+            payload.clear();
+        }
+    }
+    p.inject(pn, &payload);
+    eprintln!(
+        "ACKs of one packet each: {} frames in {} packets, {} left in flight",
+        numbers.len(),
+        pn - PN - 2_000 + 1,
+        p.server.spaces[2].sent().count()
+    );
+    assert_eq!(p.server_closed_with(), None);
+    m.within(256 * KIB, 4_000 * MS, "ACKs of one packet each");
+}
+
 /// The same peer against the default engine, quinn-proto, which this
 /// crate cannot change: the native client sends PATH_CHALLENGE packets,
 /// from its own address and from a second one, and takes nothing quinn

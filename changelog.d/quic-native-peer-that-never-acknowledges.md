@@ -7,3 +7,7 @@
   no longer tracked. Before, each challenge got a datagram of 1,200 bytes at once, remembered
   until acknowledged: 200,000 challenges left 200,000 packets tracked, 10.5 MB held and
   244 MB sent. The default engine (quinn-proto) did not have this.
+- **giong-quic** (native engine): an ACK frame that acknowledges nothing still tracked now
+  costs its ranges and a search, not a pass over every packet in flight. A packet holds 280
+  of the smallest ACK frames; with 5,967 packets in flight, 2,000 such packets took 3.5 s of
+  CPU, and now take under 0.2 s.
