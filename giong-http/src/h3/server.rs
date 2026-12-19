@@ -1111,6 +1111,19 @@ async fn exchange<H: Handler>(
     let content_length = req.head.content_length;
     let expect_continue = req.head.expect_continue;
 
+    // The head counts against the worker's budget for requests, past its
+    // first 4 KiB as over HTTP/1.1, until the request is dropped: QPACK
+    // lets a client name a field with one byte, on every stream of every
+    // connection.
+    let head_counted = req.head.len.saturating_sub(budget::FREE) as u64;
+    if head_counted > 0 {
+        let limit = cfg.buffered_limit();
+        if !req.charge.grow_to(head_counted, limit) {
+            budget::note_refused(limit);
+            return Err(Stop::Stream(Code::RequestRejected));
+        }
+    }
+
     // A request without a body ends with its HEADERS frame, and the end
     // usually arrives with it.
     if r.rest().is_empty() {
@@ -1144,7 +1157,8 @@ async fn exchange<H: Handler>(
         if expect_continue {
             interim(conn, send, 100).await?;
         }
-        let mut charge = Charge::none();
+        // The head's share, and the body's as it arrives.
+        let mut charge = std::mem::replace(&mut req.charge, Charge::none());
         let mut st = BodyState::default();
         let read = async {
             while let Some(piece) = body_piece(conn.qpack.as_deref(), r, &mut st, max_head).await? {
@@ -1154,7 +1168,7 @@ async fn exchange<H: Handler>(
                 if st.received > max_body {
                     return Ok(Some(413));
                 }
-                if !charge.grow_to(st.received, buffered_limit) {
+                if !charge.grow_to(head_counted + st.received, buffered_limit) {
                     budget::note_refused(buffered_limit);
                     return Err(Stop::Stream(Code::RequestRejected));
                 }

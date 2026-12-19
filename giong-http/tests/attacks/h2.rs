@@ -991,3 +991,99 @@ fn http2_bomb_of_near_empty_fields_behind_a_zero_window() {
     drop(conns);
     held_falls_to(&target, &before, 64 * KIB, "HTTP/2 Bomb, closed");
 }
+
+/// The same bomb from a client that knows the limit: every stream stays
+/// just under `max_head_size`, so that its request is accepted and kept,
+/// and is then held open, by a body that never comes or by the window of
+/// 0. Two blocks: 1,980 fields of one byte (what the server keeps of a
+/// field is five bytes, `a: ` and the line's end), and 16 references to
+/// one field of 4 KB (the HPACK bomb, cut to fit: 16 bytes on the wire
+/// are 64 KB of head, on each of 100 streams, on every connection).
+///
+/// What bounds it: each head by `max_head_size`, a connection's by its
+/// streams, and all the heads a worker holds, past 4 KiB each, by its
+/// budget for requests (`max_buffered_request_bytes`), which refuses the
+/// streams that do not fit with REFUSED_STREAM. Until this test found it
+/// (December 2026) heads did not count against that budget over HTTP/2:
+/// 16 connections sending 13 KB each held 104 MB, 507 bytes for each byte
+/// sent, and each further connection 6.5 MB more. The requests are held
+/// for `request_timeout` (the body that never comes) or `write_timeout`
+/// (the window), not longer.
+#[test]
+fn http2_bomb_just_under_the_head_limit() {
+    const CONNS: usize = 4;
+    const STREAMS: usize = 100;
+    const BUDGET: u64 = 4 * MIB;
+    let big = [b'b'; 4000];
+    type Field<'a> = (&'a [u8], &'a [u8]);
+    let blocks: [(&str, Field<'_>, usize); 2] = [
+        ("1,980 one-byte fields", (b"a", b""), 1_980),
+        ("16 references to 4 KB", (b"x-bomb", &big), 16),
+    ];
+    let holds = [
+        ("a body that never comes", ("POST", "/echo"), false),
+        ("a window of 0", ("GET", "/bytes?n=1000000"), true),
+    ];
+    for (block, entry, refs) in blocks {
+        for (hold, request, end_stream) in holds {
+            let what = format!("HTTP/2 Bomb, {block}, {hold}");
+            let server = Server::new()
+                .max_buffered_request_bytes(BUDGET as usize)
+                .request_timeout(Duration::from_secs(3));
+            let target = Target::start(server);
+            let before = target.measure();
+            let mut conns = Vec::new();
+            let mut sent = 0;
+            for _ in 0..CONNS {
+                let (c, n) = bomb_conn(&target, entry, refs, STREAMS, request, end_stream);
+                sent += n;
+                conns.push(c);
+            }
+            // Every stream is answered, refused or waiting once the server
+            // has read them all: the last one's fate is not known to the
+            // client, so the test waits for the heap to stop growing.
+            std::thread::sleep(Duration::from_secs(1));
+            // The budget; 4 KiB of each head, which do not count; and for
+            // the window of 0, the responses a connection may hold unsent
+            // (4 MiB, as in `zero_initial_window_http2crash`); then what
+            // 400 streams cost on their own.
+            let free = (CONNS * STREAMS) as u64 * 4 * KIB;
+            let responses = if end_stream {
+                CONNS as u64 * 4 * MIB
+            } else {
+                0
+            };
+            let bound = BUDGET + free + responses + MIB;
+            let peak = target.heap_within(&before, bound, &what);
+            target.cpu_within(&before, 500 * MS, &what);
+            eprintln!(
+                "attack cost: {what}: {sent} B sent, {peak} B held at most, {:.0} held for each sent",
+                peak as f64 / sent as f64
+            );
+            if !end_stream {
+                // No handler ran, and the requests go when their time is
+                // up, while the connections stay open.
+                assert_eq!(target.started(), 0, "{what}");
+                held_falls_to(&target, &before, 512 * KIB, &what);
+            }
+            for c in &mut conns {
+                c.stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                while let Some(f) = c.read_frame() {
+                    assert!(
+                        !(f.kind == DATA && !f.payload.is_empty()),
+                        "{what}: {} body bytes into a window of 0",
+                        f.payload.len()
+                    );
+                    assert!(f.kind != GOAWAY, "{what}: the server gave up: {f:?}");
+                }
+            }
+            // What stays is the worker's own (its caches of buffers and of
+            // task memory), not the connections'.
+            drop(conns);
+            held_falls_to(&target, &before, 256 * KIB, &what);
+            target.wait_idle();
+        }
+    }
+}

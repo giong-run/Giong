@@ -221,6 +221,7 @@ async fn closed_with(conn: &quinn::Connection, within: Duration) -> Option<u64> 
 
 const H3_EXCESSIVE_LOAD: u64 = 0x0107;
 const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+const H3_REQUEST_REJECTED: u64 = 0x010b;
 
 // ---------------------------------------------------------------- attacks
 
@@ -706,4 +707,85 @@ fn qpack_header_accordions_cve_2025_64702() {
     // it is read (the stream's buffer, then the frame).
     target.meter.heap_within(&mark, MIB, "QPACK accordions");
     target.meter.cpu_within(&mark, 500 * MS, "QPACK accordions");
+}
+
+/// The accordion from a client that knows the limit: on each of the 100
+/// streams it may open, 15 references to the 4 KB entry and 3 KB more, a
+/// head just under `max_head_size` that the server accepts and keeps, and
+/// then a body that never comes. Each stream holds 64 KB, 61 KB of them
+/// for 15 bytes sent.
+/// The heads count against the worker's budget for requests
+/// (`max_buffered_request_bytes`), past 4 KiB each: the streams that do
+/// not fit are refused with H3_REQUEST_REJECTED, the others answered with
+/// 408 when `request_timeout` is up. Until December 2026 heads did not
+/// count over HTTP/3 either: all 100 streams were held, 64 KB each.
+#[test]
+fn accordions_just_under_the_head_limit() {
+    const STREAMS: usize = 100;
+    const BUDGET: u64 = MIB;
+    let server = Server::new()
+        .qpack_table_size(4096)
+        .max_buffered_request_bytes(BUDGET as usize)
+        .request_timeout(Duration::from_secs(3));
+    let target = H3Target::start(server);
+    let mark = target.meter.start();
+    let (timed_out, rejected) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counts = (timed_out.clone(), rejected.clone());
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let encoder = accordion_entry(&conn).await;
+        // 16 x (11 + 4,053 + 32) is 64 KiB less 32 bytes: the pseudo-header
+        // fields would not fit beside 16, so 15 and a literal for the rest.
+        let mut section = vec![0x02, 0x00];
+        section.extend_from_slice(&request_section("POST", "/echo")[2..]);
+        section.extend(std::iter::repeat_n(0x80, 15));
+        qliteral(&mut section, b"x-rest", &[b'r'; 3_000]);
+        let mut frame = Vec::new();
+        h3_frame(&mut frame, 0x01, &section);
+        let mut tasks = Vec::new();
+        for _ in 0..STREAMS {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let (frame, counts) = (frame.clone(), counts.clone());
+            tasks.push(tokio::spawn(async move {
+                let _ = send.write_all(&frame).await;
+                // No end of stream: a body may follow, and never does.
+                let read = recv.read_to_end(1 << 20);
+                match tokio::time::timeout(Duration::from_secs(30), read).await {
+                    Ok(Ok(response)) if status_of(&response) == Some(408) => {
+                        counts.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))))
+                        if code.into_inner() == H3_REQUEST_REJECTED =>
+                    {
+                        counts.1.fetch_add(1, Ordering::SeqCst);
+                    }
+                    other => eprintln!("an accordion stream ended with {other:?}"),
+                }
+                drop(send);
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        drop(encoder);
+    });
+    let (timed_out, rejected) = (
+        timed_out.load(Ordering::SeqCst),
+        rejected.load(Ordering::SeqCst),
+    );
+    eprintln!(
+        "attack cost: accordions under the limit: {timed_out} held until 408, {rejected} rejected"
+    );
+    // The budget, 4 KiB of each head that does not count, and what a QUIC
+    // connection with 100 streams costs on its own (2 MiB, as above).
+    let bound = BUDGET + STREAMS as u64 * 4096 + 2 * MIB;
+    target
+        .meter
+        .heap_within(&mark, bound, "accordions under the limit");
+    assert_eq!(target.started(), 0, "a handler ran without its body");
+    assert_eq!(timed_out + rejected, STREAMS, "streams answered or refused");
+    assert!(rejected > 0, "every head fit a budget of {BUDGET} bytes");
+    target
+        .meter
+        .cpu_within(&mark, 500 * MS, "accordions under the limit");
 }
