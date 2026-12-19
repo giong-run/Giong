@@ -4,8 +4,8 @@ The I/O traits of Tokio and of the futures crates for [giong](../README.md)'s st
 
 ```toml
 [dependencies]
-giong = "1.6.25"
-giong-compat = "1.6.25"
+giong = "1.6.26"
+giong-compat = "1.6.26"
 ```
 
 ```rust,no_run
