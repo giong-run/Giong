@@ -319,6 +319,13 @@ impl Space {
         // ranges in ascending order alongside the queue.
         let mut ranges: Vec<_> = ack.ranges().collect();
         ranges.reverse();
+        // An ACK of nothing still tracked (acknowledged before, or declared
+        // lost) costs its ranges and a search each, not a pass over every
+        // packet in flight: a packet holds some 280 of the smallest ACK
+        // frames, and a peer may repeat them for as long as it likes.
+        if !ranges.iter().any(|r| self.tracks_one_of(r)) {
+            return Ok(out);
+        }
         let mut r = ranges.iter().peekable();
         let mut largest_newly = None;
         let mut any_eliciting = false;
@@ -343,6 +350,13 @@ impl Space {
             out.rtt_sample = Some(now.saturating_duration_since(t));
         }
         Ok(out)
+    }
+
+    /// Whether a packet sent and not yet acknowledged or lost has its
+    /// number in `range`. The queue is in ascending order of number.
+    fn tracks_one_of(&self, range: &std::ops::RangeInclusive<u64>) -> bool {
+        let first = self.sent.partition_point(|s| s.pn < *range.start());
+        self.sent.get(first).is_some_and(|s| s.pn <= *range.end())
     }
 
     /// Removes packets the loss detector declared lost and returns them.
@@ -472,6 +486,40 @@ mod tests {
         assert_eq!(lost.len(), 2);
         assert_eq!(s.discard().len(), 2);
         assert_eq!(s.sent().count(), 0);
+    }
+
+    /// An ACK whose ranges name nothing still tracked returns before
+    /// the pass over the queue; one tracked packet among stale ranges is
+    /// still found.
+    #[test]
+    fn acks_of_nothing_tracked() {
+        let t0 = Instant::now();
+        let mut s = Space::new(SpaceId::Data);
+        for i in 0..10 {
+            // Every third packet is an ACK alone: numbered, not tracked.
+            s.on_sent(t0, 1200, i % 3 != 0, i % 3 != 0, i, false);
+        }
+        let tracked = |s: &Space| s.sent().map(|p| p.pn).collect::<Vec<_>>();
+        assert_eq!(tracked(&s), [1, 2, 4, 5, 7, 8]);
+        let mut buf = [0; 64];
+        // Between tracked packets, below them and above them.
+        let n = ack_of(&[9..=9, 6..=6, 3..=3, 0..=0], &mut buf);
+        let a = s.on_ack(t0, &parse_ack(&buf[..n])).unwrap();
+        assert!(a.packets.is_empty() && a.rtt_sample.is_none());
+        assert!(a.largest_increased);
+        assert_eq!(s.largest_acked(), Some(9));
+        assert_eq!(tracked(&s), [1, 2, 4, 5, 7, 8]);
+        // The last range alone has one.
+        let n = ack_of(&[9..=9, 6..=6, 3..=4], &mut buf);
+        let a = s.on_ack(t0, &parse_ack(&buf[..n])).unwrap();
+        assert_eq!(a.packets.iter().map(|p| p.pn).collect::<Vec<_>>(), [4]);
+        assert_eq!(tracked(&s), [1, 2, 5, 7, 8]);
+        // A range that spans tracked and untracked packets.
+        let n = ack_of(std::slice::from_ref(&(6..=9)), &mut buf);
+        let a = s.on_ack(t0, &parse_ack(&buf[..n])).unwrap();
+        assert_eq!(a.packets.iter().map(|p| p.pn).collect::<Vec<_>>(), [7, 8]);
+        assert_eq!(tracked(&s), [1, 2, 5]);
+        assert_eq!(s.eliciting_in_flight, 3);
     }
 
     #[test]

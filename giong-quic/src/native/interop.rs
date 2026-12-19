@@ -20,7 +20,7 @@ use super::token::ResetKey;
 
 const OURS: &str = "127.0.0.1:5544";
 
-struct Quinn {
+pub(super) struct Quinn {
     ep: qp::Endpoint,
     conn: Option<(qp::ConnectionHandle, qp::Connection)>,
     /// Streams quinn accepted, with what it read from them.
@@ -28,11 +28,11 @@ struct Quinn {
     /// A server that answers a first Initial with a Retry.
     retry: bool,
     /// Where our datagrams come from, as quinn sees them.
-    peer: SocketAddr,
+    pub(super) peer: SocketAddr,
 }
 
 impl Quinn {
-    fn server(tls: &rustls::ServerConfig, seed: u8) -> Quinn {
+    pub(super) fn server(tls: &rustls::ServerConfig, seed: u8) -> Quinn {
         Self::server_with(tls, seed, qp::EndpointConfig::default())
     }
 
@@ -80,7 +80,7 @@ impl Quinn {
     }
 
     /// A datagram from our side.
-    fn handle(&mut self, now: Instant, data: &[u8], replies: &mut Vec<Vec<u8>>) {
+    pub(super) fn handle(&mut self, now: Instant, data: &[u8], replies: &mut Vec<Vec<u8>>) {
         self.handle_ecn(now, data, None, replies);
     }
 
@@ -137,7 +137,10 @@ impl Quinn {
 
     /// Datagrams quinn wants to send now, with their ECN codepoints and
     /// destinations.
-    fn transmit_to(&mut self, now: Instant) -> Vec<(Vec<u8>, Option<EcnCodepoint>, SocketAddr)> {
+    pub(super) fn transmit_to(
+        &mut self,
+        now: Instant,
+    ) -> Vec<(Vec<u8>, Option<EcnCodepoint>, SocketAddr)> {
         let mut out = Vec::new();
         let Some((h, c)) = self.conn.as_mut() else {
             return out;
@@ -165,7 +168,7 @@ impl Quinn {
         out
     }
 
-    fn c(&mut self) -> &mut qp::Connection {
+    pub(super) fn c(&mut self) -> &mut qp::Connection {
         &mut self.conn.as_mut().unwrap().1
     }
 
@@ -242,7 +245,7 @@ impl Quinn {
 }
 
 /// Moves datagrams between our connection and quinn until both are quiet.
-fn run(
+pub(super) fn run(
     ours: &mut Connection,
     quinn: &mut Quinn,
     now: &mut Instant,
