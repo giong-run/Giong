@@ -1767,7 +1767,7 @@ The message names the header and where the bad byte is, without repeating the va
 "#),
     (1120, r#"# GIONG-E1120: request refused: the server's memory budget for requests is full
 
-Sent by giong-http's server in the body of a `503 Service Unavailable` (with `Retry-After: 1` and `Connection: close`) over HTTP/1.1; over HTTP/2 the request's stream is reset with `REFUSED_STREAM`, which carries no text. In code: `giong::error::Code::HttpServerBusy`. Each worker also says on stderr, at most once a minute, how many requests it refused:
+Sent by giong-http's server in the body of a `503 Service Unavailable` (with `Retry-After: 1` and `Connection: close`) over HTTP/1.1; over HTTP/2 the request's stream is reset with `REFUSED_STREAM` (over HTTP/3 with `H3_REQUEST_REJECTED`), which carries no text. In code: `giong::error::Code::HttpServerBusy`. Each worker also says on stderr, at most once a minute, how many requests it refused:
 
 ```text
 giong-http: GIONG-E1120 refused 37 request(s) on this worker: the requests it receives already hold 33554432 bytes, its max_buffered_request_bytes; see docs/errors/E1120.md
@@ -1777,7 +1777,7 @@ giong-http: GIONG-E1120 refused 37 request(s) on this worker: the requests it re
 
 The server receives a request in full (head and body) before calling its handler, unless the handler reads the body as a stream. The requests one worker is receiving share a budget, `Server::max_buffered_request_bytes`: by default 64 MiB per worker, or a quarter of the process's cgroup memory limit divided among the workers if that is less (32 MiB for one worker in a 128 MiB container). The request would have taken the worker past it, so the server refused it without calling the handler, and without reading its body if its `Content-Length` already did not fit.
 
-Bytes count as they arrive and until the request is dropped by its handler. Over HTTP/1.1 the first 4 KiB of each request do not count, so small requests keep being served while large uploads fill the budget. Without the budget, a few hundred clients sending large bodies slowly could make the process run out of memory (in a container: be killed by the kernel's OOM killer) and take every other client with it.
+Bytes count as they arrive and until the request is dropped by its handler. Over HTTP/1.1 the first 4 KiB of each request do not count, so small requests keep being served while large uploads fill the budget; over HTTP/2 and HTTP/3 the first 4 KiB of each request's head, as decoded, do not count, and the rest does (1.6.26 and earlier did not count heads there at all: a client that named one 4 KiB field sixteen times on each of a connection's hundred streams, sixteen bytes a stream, made the server hold 6.4 MiB per connection outside the budget). Without the budget, a few hundred clients sending large bodies slowly could make the process run out of memory (in a container: be killed by the kernel's OOM killer) and take every other client with it.
 
 A request larger than the whole budget gets `413 Content Too Large` instead, since retrying it cannot help.
 
@@ -1787,7 +1787,7 @@ A request larger than the whole budget gets `413 Content Too Large` instead, sin
 - If many legitimate uploads arrive at once and the machine has the memory: raise `Server::max_buffered_request_bytes`. Size it so that the workers times this limit, plus what the connections cost on their own, fits the container's memory limit with room for the rest of the program (see "Sizing memory" in `docs/DEPLOYMENT.md`).
 - For large uploads, read the body as it arrives instead of in full: return a limit from `Handler::stream_body` (giong-web: `Router::stream_bodies`) and write the pieces to a file or another service as they come. Such bodies hold one piece at a time and do not count against the budget.
 - Lower `Server::max_body_size` if requests that large are not expected: the same budget then holds more requests.
-- If the requests are an attack (many connections sending bodies slowly), the refusals are the intended outcome: the server stays up and keeps answering other requests. Lower `request_timeout` to free the budget sooner, and rate-limit at the load balancer.
+- If the requests are an attack (many connections sending bodies slowly, or many streams with heads just under `max_head_size`), the refusals are the intended outcome: the server stays up and keeps answering other requests. Lower `request_timeout` to free the budget sooner, and rate-limit at the load balancer.
 
 [All error codes](README.md)
 "#),
