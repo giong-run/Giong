@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use giong::net::TcpListener;
-use giong::time::{sleep, Alarm, Rang};
+use giong::net::{TcpListener, UdpSocket};
+use giong::time::{sleep, timeout, Alarm, Rang};
 
 /// Sets its flag when dropped, to observe a task being torn down.
 struct OnDrop(Rc<Cell<bool>>);
@@ -304,4 +304,75 @@ fn until_shutdown_is_as_large_as_its_future_plus_a_signal() {
     let size = std::mem::size_of::<giong::UntilShutdown<Big>>();
     let parts = std::mem::size_of::<Big>() + std::mem::size_of::<giong::ShutdownSignal>();
     assert!(size <= parts + 8, "{size} bytes for {parts} bytes of parts");
+}
+
+/// Operations a worker ends with, in the two tests below: enough that a
+/// shutdown which takes the square of their number does not end in the
+/// time allowed (io_uring on Linux 6.18, before the fix: 15 s).
+const LEFT_WAITING: usize = 8_000;
+
+/// The time such a worker may take to end. With the fix both tests take
+/// 0.05 s.
+const ENDS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Requests that waited for an answer on a UDP socket and gave up, all at
+/// once (an upstream that is down), and then the worker ends: each receive
+/// was cancelled, and the kernel has not said so yet. The worker must not
+/// take long to collect that.
+#[test]
+fn a_worker_ends_at_once_after_thousands_of_receives_were_given_up() {
+    let start = Instant::now();
+    giong::block_on(async {
+        let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let tasks: Vec<_> = (0..LEFT_WAITING)
+            .map(|_| {
+                let socket = socket.clone();
+                giong::spawn(async move {
+                    let buf = Vec::with_capacity(64);
+                    timeout(Duration::from_millis(5), socket.read_from(buf))
+                        .await
+                        .is_err()
+                })
+            })
+            .collect();
+        for task in tasks {
+            assert!(task.await.unwrap(), "nothing is sent");
+        }
+    });
+    let took = start.elapsed();
+    assert!(
+        took < ENDS_WITHIN,
+        "the worker took {took:?} to end after {LEFT_WAITING} receives were given up"
+    );
+}
+
+/// The same with the receives still waiting when the main future is done:
+/// their tasks are dropped as the worker ends.
+#[test]
+fn a_worker_ends_at_once_with_thousands_of_receives_waiting() {
+    let started = Rc::new(Cell::new(0));
+    let count = started.clone();
+    let start = Instant::now();
+    giong::block_on(async move {
+        let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        for _ in 0..LEFT_WAITING {
+            let (socket, count) = (socket.clone(), count.clone());
+            giong::spawn(async move {
+                count.set(count.get() + 1);
+                let _ = socket.read_from(Vec::with_capacity(64)).await;
+                unreachable!("nothing is sent");
+            });
+        }
+        while count.get() < LEFT_WAITING {
+            giong::yield_now().await;
+        }
+        // Once more, so that the last of them is waiting too.
+        giong::yield_now().await;
+    });
+    assert_eq!(started.get(), LEFT_WAITING);
+    let took = start.elapsed();
+    assert!(
+        took < ENDS_WITHIN,
+        "the worker took {took:?} to end with {LEFT_WAITING} receives waiting"
+    );
 }

@@ -2979,14 +2979,23 @@ impl Uring {
     /// caller must leak the driver and the buffer pool instead of freeing them.
     pub(crate) fn shutdown(&mut self) -> bool {
         self.closing = true;
-        for _ in 0..100 {
-            // Push out queued SQEs (cancels, closes) and collect completions.
-            match self.enter(0, None) {
+        // Rounds in a row that brought no completion.
+        let mut quiet = 0;
+        while quiet < 100 {
+            let before = self.inflight;
+            // Push out queued SQEs (cancels, closes) and collect completions:
+            // in one call as many as are in flight. Asked for none, the
+            // kernel runs twenty deferred completions a call and looks
+            // through all that wait each time: the operations of a few
+            // thousand tasks that were dropped just now took more calls
+            // than this loop makes.
+            let all = u32::try_from(self.inflight).unwrap_or(u32::MAX);
+            match self.enter(all, Some(Duration::ZERO)) {
                 Ok(()) => {}
                 Err(e)
                     if matches!(
                         e.raw_os_error(),
-                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN)
+                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::ETIME)
                     ) => {}
                 Err(_) => {
                     self.drain_multis();
@@ -2998,13 +3007,25 @@ impl Uring {
                 self.drain_multis();
                 return true;
             }
+            if self.inflight < before {
+                // More may be ready: none of what follows before they are in.
+                quiet = 0;
+                continue;
+            }
             // A cancelled close can leave its descriptor open. Retrying a
             // failed close could also close a reused descriptor, so let the
             // batched closes finish before cancelling the remaining requests.
+            //
+            // Only now that nothing more comes in by itself: the kernel
+            // looks for each request to cancel from the start of its table,
+            // past every one cancelled already whose completion has not
+            // been collected, so the call takes the square of their number
+            // (8,000 of them: 40 s, in which no signal ends the process).
             if self.pending_closes == 0 {
                 let _ = self.ring.cancel_all_sync(Duration::from_millis(10));
             }
             let _ = self.enter(1, Some(Duration::from_millis(10)));
+            quiet += 1;
         }
         self.reap();
         self.drain_multis();
