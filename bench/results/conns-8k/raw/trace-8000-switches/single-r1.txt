@@ -1,0 +1,7 @@
+## single-r1: 7645 requests in 3.01 s
+server latency (arrive -> answer), us: p50 345559 p90 449917 p99 506932 p99.9 507490 max 507499
+  requests with no other process on the server's CPU meanwhile (640, 8.37%): p50 21033 p90 21226 p99 34484 p99.9 34513 max 34513
+   2000-1000000 us:   7645 requests (100.000%); of their time: server running  84.6%, CPU idle   0.0%, other processes  15.4%
+  other processes seen during a request: kcompactd0 (4888), kworker/3:2 (4059), tokio-rt-worker (3917), bash (3026), ksoftirqd/3 (2706), rclone-filestor (897), idle-reclaim (867), migration/3 (142)
+  silences over 100 us with a process on the server's CPU: 2925.6 ms in all; steal time of that CPU in the window: 30 ms
+  neighbour   7645 requests (100.00%), periods with another process on the server's CPU: p50 345559 p90 449917 p99 506932 p99.9 507490 p99.99 507499 max 507499

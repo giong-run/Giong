@@ -1,0 +1,20 @@
+## uring-r4: 80030 requests in 4.00 s
+server latency (arrive -> answer), us: p50 15 p90 24 p99 53 p99.9 239 max 1440
+  requests with no other process on the server's CPU meanwhile (79842, 99.77%): p50 15 p90 24 p99 50 p99.9 232 max 1440
+      0-100     us:  79784 requests (99.693%); of their time: server running  56.4%, CPU idle  43.4%, other processes   0.2%
+    100-250     us:    173 requests ( 0.216%); of their time: server running  67.1%, CPU idle  30.2%, other processes   2.7%
+    250-500     us:     42 requests ( 0.052%); of their time: server running  53.8%, CPU idle  46.2%, other processes   0.0%
+    500-1000    us:     23 requests ( 0.029%); of their time: server running  41.8%, CPU idle  58.2%, other processes   0.0%
+   1000-2000    us:      8 requests ( 0.010%); of their time: server running   8.6%, CPU idle  91.4%, other processes   0.0%
+  other processes seen during a request: ksoftirqd/3 (124), claude (13), bash (13), tokio-rt-worker (10), Bun Pool 2 (8), kworker/u16:61 (7), mi-scavenger (6), kworker/3:0 (4)
+  silences over 100 us with a process on the server's CPU: 5.3 ms in all; steal time of that CPU in the window: 10 ms
+  quiet      79478 requests ( 99.31%), busy periods the runtime alone decides: p50 15 p90 24 p99 45 p99.9 85 p99.99 134 max 173
+  stall        273 requests (  0.34%), periods with the server's CPU silent for over 100 us (host): p50 148 p90 531 p99 1389 p99.9 1440 p99.99 1440 max 1440
+  neighbour    279 requests (  0.35%), periods with another process on the server's CPU: p50 32 p90 79 p99 240 p99.9 247 p99.99 247 max 247
+  quiet, share of requests over: 50 us 0.711%, 100 us 0.052%, 150 us 0.001%, 200 us 0.000%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 28, 348 requests, 15.1 us of server time per request (includes the silences)
+  57029 busy periods; quiet ones longer than 150 us: 17, than 250 us: 1, than 500 us: 0
+server's CPU over the window: idle 75.8%, server 24.1%, others 0.1%
+per request: io_uring_enter 0.973, sendto 0.860, syscall 10 0.000; server switched out, state R 0.001, server switched out, state S 0.655, task-work items 1.000, task-work runs 0.924, wake-ups of the server 0.655
+task-work runs by items (21 = more): 1: 68877, 2: 4381, 3: 622, 4: 70, 5: 21, 6: 3, 8: 4, 9: 2, 11: 1, 12: 2, 17: 1, 20: 1
+answers between two waits (10 = more): 0: 4956, 1: 67751, 2: 3517, 3: 1411, 4: 147, 5: 44, 6: 11, 7: 2, 8: 3, 9: 1, 10: 6

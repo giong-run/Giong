@@ -1,0 +1,19 @@
+## tokio-r4: 80027 requests in 4.00 s
+server latency (arrive -> answer), us: p50 15 p90 29 p99 76 p99.9 1015 max 1748
+  requests with no other process on the server's CPU meanwhile (79884, 99.82%): p50 15 p90 28 p99 73 p99.9 1037 max 1748
+      0-100     us:  79394 requests (99.209%); of their time: server running  57.4%, CPU idle  42.5%, other processes   0.1%
+    100-250     us:    333 requests ( 0.416%); of their time: server running  66.1%, CPU idle  31.2%, other processes   1.8%
+    250-500     us:    113 requests ( 0.141%); of their time: server running  67.5%, CPU idle  32.3%, other processes   0.2%
+    500-1000    us:    104 requests ( 0.130%); of their time: server running  77.5%, CPU idle  22.5%, other processes   0.0%
+   1000-2000    us:     83 requests ( 0.104%); of their time: server running  74.2%, CPU idle  25.8%, other processes   0.0%
+  other processes seen during a request: ksoftirqd/3 (62), claude (25), kworker/3:0 (13), mi-scavenger (11), Bun Pool 2 (9), rclone-filestor (7), Bun Pool 0 (7), metadata-write (4)
+  silences over 100 us with a process on the server's CPU: 16.1 ms in all; steal time of that CPU in the window: 20 ms
+  quiet      79094 requests ( 98.83%), busy periods the runtime alone decides: p50 15 p90 28 p99 50 p99.9 101 p99.99 200 max 244
+  stall        746 requests (  0.93%), periods with the server's CPU silent for over 100 us (host): p50 165 p90 1053 p99 1537 p99.9 1748 p99.99 1748 max 1748
+  neighbour    187 requests (  0.23%), periods with another process on the server's CPU: p50 31 p90 154 p99 464 p99.9 484 p99.99 484 max 484
+  quiet, share of requests over: 50 us 1.020%, 100 us 0.109%, 150 us 0.021%, 200 us 0.008%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 57, 840 requests, 20.6 us of server time per request (includes the silences)
+  55575 busy periods; quiet ones longer than 150 us: 19, than 250 us: 2, than 500 us: 0
+server's CPU over the window: idle 74.1%, server 25.8%, others 0.0%
+per request: recvfrom 1.000, sendto 1.000, epoll_wait 0.884; server switched out, state R 0.001, server switched out, state S 0.637, wake-ups of the server 0.637
+answers between two waits (10 = more): 0: 1990, 1: 58910, 2: 8792, 3: 850, 4: 99, 5: 25, 6: 12, 7: 3, 8: 5, 9: 3, 10: 18

@@ -1,0 +1,19 @@
+## tokio-r3: 80035 requests in 4.00 s
+server latency (arrive -> answer), us: p50 29 p90 2149 p99 4074 p99.9 4996 max 5792
+  requests with no other process on the server's CPU meanwhile (24585, 30.72%): p50 37 p90 284 p99 580 p99.9 1964 max 3316
+      0-100     us:  57168 requests (71.429%); of their time: server running  64.6%, CPU idle   0.0%, other processes  35.4%
+    100-250     us:   2861 requests ( 3.575%); of their time: server running  93.2%, CPU idle   0.0%, other processes   6.8%
+    250-500     us:   2768 requests ( 3.458%); of their time: server running  90.9%, CPU idle   0.0%, other processes   9.1%
+    500-1000    us:   3160 requests ( 3.948%); of their time: server running  57.6%, CPU idle   0.0%, other processes  42.4%
+   1000-2000    us:   5402 requests ( 6.750%); of their time: server running  24.8%, CPU idle   0.0%, other processes  75.2%
+   2000-1000000 us:   8676 requests (10.840%); of their time: server running   8.2%, CPU idle   0.0%, other processes  91.8%
+  other processes seen during a request: rustc (27663), opt cgu.0 (27560), rcu_preempt (451), kcompactd0 (314), mi-scavenger (269), kworker/3:0 (192), ksoftirqd/3 (152), Bun Pool 1 (116)
+  silences over 100 us with a process on the server's CPU: 1954.8 ms in all; steal time of that CPU in the window: 0 ms
+  quiet       3635 requests (  4.54%), busy periods the runtime alone decides: p50 9 p90 28 p99 68 p99.9 103 p99.99 111 max 111
+  neighbour  76400 requests ( 95.46%), periods with another process on the server's CPU: p50 31 p90 2225 p99 4095 p99.9 5014 p99.99 5512 max 5792
+  quiet, share of requests over: 50 us 2.201%, 100 us 0.138%, 150 us 0.000%, 200 us 0.000%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 22, 451 requests, 6.0 us of server time per request (includes the silences)
+  33262 busy periods; quiet ones longer than 150 us: 7, than 250 us: 0, than 500 us: 0
+server's CPU over the window: others 76.6%, server 23.4%, idle 0.0%
+per request: recvfrom 1.000, sendto 1.000, epoll_wait 0.516; server switched out, state R 0.000, server switched out, state S 0.381, wake-ups of the server 0.381
+answers between two waits (10 = more): 0: 1173, 1: 30094, 2: 6174, 3: 1290, 4: 703, 5: 312, 6: 216, 7: 160, 8: 147, 9: 113, 10: 896

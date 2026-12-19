@@ -431,10 +431,18 @@ pub(crate) struct Uring {
     /// While set, stream receives take one buffer per arm: see
     /// [`Uring::check_heap`].
     heap_pressure: bool,
-    /// Counts the event loop's turns (calls to `park`), wrapping. Tasks run
-    /// between two turns, so data that arrived in an earlier turn than the
-    /// current one has been in front of its reader at least once.
-    turn: u32,
+    /// Counts the event loop's turns (calls to `park`). Tasks run between
+    /// two turns, so data that arrived in an earlier turn than the current
+    /// one has been in front of its reader at least once. What is stamped
+    /// with a turn ([`Queued::Piece`], [`Multi::armed_turn`]) keeps its low
+    /// 32 bits.
+    turn: u64,
+    /// The turn of the last scan [`evacuate`](Self::evacuate) made.
+    evacuated: u64,
+    /// Tests: how often [`evacuate`](Self::evacuate) was asked to scan,
+    /// and how often it did.
+    #[cfg(test)]
+    evacuations: [u64; 2],
     /// io_uring features this ring uses.
     features: Vec<IoUringFeature>,
     /// The ring's index in this thread's registered ring table, with
@@ -1527,6 +1535,9 @@ impl Uring {
             heap_queued: 0,
             heap_pressure: false,
             turn: 0,
+            evacuated: u64::MAX,
+            #[cfg(test)]
+            evacuations: [0; 2],
             graveyard: Vec::new(),
             link_ts: Box::new([]),
             link_next: 0,
@@ -1837,7 +1848,7 @@ impl Uring {
                 m.shared = shared;
                 m.multishot = multishot;
                 // Submitted by the next park, which counts one turn more.
-                m.armed_turn = self.turn.wrapping_add(1);
+                m.armed_turn = self.turn.wrapping_add(1) as u32;
                 m.bundle = bundle;
             }
             _ => panic!("giong: arming an invalid multishot operation"),
@@ -2034,14 +2045,29 @@ impl Uring {
     /// single turn; copying that out only lets the kernel fill the pool with
     /// the same stream again. The reader takes it in the coming turn, and if
     /// it does not, the next receive that finds the pool empty moves it.
-    /// Costs a scan over all tracked operations, which is fine for something
-    /// that only happens under buffer starvation.
+    /// Costs a scan over all tracked operations, so it scans once in a turn
+    /// at most: what a scan leaves in the pool is this turn's data, and so
+    /// is all that arrives until the next turn, so a second scan would move
+    /// nothing. Under buffer starvation every receive that comes back
+    /// without a buffer asks: with thousands of connections that each take
+    /// a whole buffer (uploads read with `recv_into`), thousands in a turn,
+    /// and a scan for each took two thirds of the worker's time
+    /// (`bench/results/conns-8k`).
     pub(crate) fn evacuate(&mut self) {
-        if self.pooled_queued == 0 {
+        #[cfg(test)]
+        {
+            self.evacuations[0] += 1;
+        }
+        if self.pooled_queued == 0 || self.evacuated == self.turn {
             return;
         }
+        self.evacuated = self.turn;
+        #[cfg(test)]
+        {
+            self.evacuations[1] += 1;
+        }
         let pool = &self.pool;
-        let now = self.turn;
+        let now = self.turn as u32;
         let mut kept = 0;
         for op in self.ops.iter_mut() {
             let OpState::Multi(m) = op else { continue };
@@ -2638,7 +2664,7 @@ impl Uring {
         if !m.bundle {
             return (res, flags);
         }
-        let turn = self.turn;
+        let turn = self.turn as u32;
         let pool = &self.pool;
         // Whether leading pieces go to the heap: worked out at the first
         // one, since most bundles (small messages) have none.
@@ -2705,7 +2731,7 @@ impl Uring {
                         // A single-shot stream receive: did it find
                         // its data in the socket when submitted?
                         self.once_done = self.once_done.saturating_add(1);
-                        if m.armed_turn == self.turn {
+                        if m.armed_turn == self.turn as u32 {
                             self.once_inline = self.once_inline.saturating_add(1);
                         }
                     }
@@ -2721,7 +2747,7 @@ impl Uring {
                                 bid,
                                 off,
                                 len,
-                                turn: self.turn,
+                                turn: self.turn as u32,
                             },
                             Received::Nothing => Queued::Raw(res),
                         }
@@ -2754,7 +2780,7 @@ impl Uring {
                         // and did not take it.
                         let behind = matches!(
                             m.queue.front(),
-                            Some(Queued::Piece { turn, .. }) if *turn != self.turn
+                            Some(Queued::Piece { turn, .. }) if *turn != self.turn as u32
                         );
                         let pool_low = self.pool.free() * 4 < self.pool.count() as usize;
                         match item {
@@ -4423,6 +4449,105 @@ mod tests {
         }
         for w in writers {
             w.join().unwrap();
+        }
+    }
+
+    /// Streams that take a whole buffer for each receive (those that read
+    /// with `recv_into`: uploads) and outnumber the buffers: every receive
+    /// that comes back without one asks for the data nobody is reading to be
+    /// moved out of the pool. However many ask, the tracked operations are
+    /// scanned once in a turn at most (each asked scanned, which took two
+    /// thirds of a worker's time with 4,000 such connections), and no byte
+    /// is lost or reordered.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn starved_receives_scan_for_unread_data_once_in_a_turn() {
+        use crate::driver::Driver;
+        use crate::net::{TcpListener, TcpStream};
+
+        const STREAMS: usize = 96;
+        const BYTES: usize = 256 * 1024;
+        fn byte(stream: usize, at: usize) -> u8 {
+            ((at % 251) ^ stream) as u8
+        }
+        /// The turns counted, and how often a scan was asked for and made.
+        fn counts() -> Option<[u64; 3]> {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                Driver::Uring(u) => Some([u.turn, u.evacuations[0], u.evacuations[1]]),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(16, 4096)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let before = counts().unwrap();
+                let mut tasks = Vec::new();
+                for i in 0..STREAMS {
+                    tasks.push(crate::spawn(async move {
+                        let c = TcpStream::connect(addr).await.unwrap();
+                        let mut at = 0;
+                        while at < BYTES {
+                            let chunk: Vec<u8> = (at..at + 8192).map(|at| byte(i, at)).collect();
+                            let (res, _) = c.write_all(chunk).await;
+                            res.unwrap();
+                            at += 8192;
+                        }
+                    }));
+                }
+                for _ in 0..STREAMS {
+                    let s = listener.accept().await.unwrap();
+                    tasks.push(crate::spawn(async move {
+                        // A pooled receive, then one into a buffer of its
+                        // own, like a server that reads a head and then a
+                        // body: the pooled ones take a whole buffer each.
+                        let first = s.recv().await.unwrap();
+                        let i = usize::from(first[0]);
+                        let mut got = first.to_vec();
+                        drop(first);
+                        loop {
+                            let (res, buf) = s.recv_into(Vec::with_capacity(4096)).await;
+                            if res.unwrap() == 0 {
+                                break;
+                            }
+                            got.extend_from_slice(&buf);
+                            let data = s.recv().await.unwrap();
+                            if data.is_empty() {
+                                break;
+                            }
+                            got.extend_from_slice(&data);
+                        }
+                        assert_eq!(got.len(), BYTES, "stream {i}");
+                        assert!(
+                            got.iter().enumerate().all(|(at, &b)| b == byte(i, at)),
+                            "stream {i}"
+                        );
+                    }));
+                }
+                let all = async {
+                    for t in tasks {
+                        t.await.unwrap();
+                    }
+                };
+                crate::time::timeout(Duration::from_secs(60), all)
+                    .await
+                    .expect("the streams stalled");
+                let after = counts().unwrap();
+                let [turns, asked, scans] = [0, 1, 2].map(|i| after[i] - before[i]);
+                eprintln!("{turns} turns, {asked} scans asked for, {scans} made");
+                assert!(scans <= turns, "{scans} scans in {turns} turns");
+            });
+        match run {
+            // Blocked (Docker's seccomp profile, gVisor), missing or too old
+            // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
         }
     }
 }

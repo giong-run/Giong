@@ -1,0 +1,18 @@
+## epoll-r2: 80037 requests in 4.00 s
+server latency (arrive -> answer), us: p50 15 p90 26 p99 72 p99.9 626 max 1836
+  requests with no other process on the server's CPU meanwhile (79791, 99.69%): p50 15 p90 26 p99 64 p99.9 376 max 1175
+      0-100     us:  79486 requests (99.312%); of their time: server running  57.9%, CPU idle  42.0%, other processes   0.1%
+    100-250     us:    352 requests ( 0.440%); of their time: server running  72.9%, CPU idle  21.2%, other processes   5.9%
+    250-500     us:    100 requests ( 0.125%); of their time: server running  76.6%, CPU idle  14.1%, other processes   9.3%
+    500-1000    us:     64 requests ( 0.080%); of their time: server running  49.5%, CPU idle  38.7%, other processes  11.8%
+   1000-2000    us:     35 requests ( 0.044%); of their time: server running  47.5%, CPU idle   0.1%, other processes  52.4%
+  other processes seen during a request: ksoftirqd/3 (148), tokio-rt-worker (49), claude (20), Bun Pool 0 (13), Bun Pool 2 (8), bash (6), memfd:sbx-telem (3), rcu_preempt (2)
+  silences over 100 us with a process on the server's CPU: 16.6 ms in all; steal time of that CPU in the window: 10 ms
+  quiet      79092 requests ( 98.82%), busy periods the runtime alone decides: p50 15 p90 25 p99 49 p99.9 107 p99.99 163 max 210
+  stall        556 requests (  0.69%), periods with the server's CPU silent for over 100 us (host): p50 124 p90 488 p99 879 p99.9 1175 p99.99 1175 max 1175
+  neighbour    389 requests (  0.49%), periods with another process on the server's CPU: p50 49 p90 786 p99 1667 p99.9 1836 p99.99 1836 max 1836
+  quiet, share of requests over: 50 us 0.915%, 100 us 0.135%, 150 us 0.014%, 200 us 0.001%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 76, 939 requests, 18.3 us of server time per request (includes the silences)
+  55214 busy periods; quiet ones longer than 150 us: 42, than 250 us: 5, than 500 us: 0
+server's CPU over the window: idle 74.5%, server 25.4%, others 0.1%
+per request: recvfrom 1.000, sendto 1.000, epoll_pwait2 0.859; server switched out, state R 0.001, server switched out, state S 0.633, wake-ups of the server 0.633

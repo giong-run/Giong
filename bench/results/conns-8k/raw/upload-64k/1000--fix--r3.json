@@ -1,0 +1,60 @@
+{
+ "conns": 1000,
+ "threads": 3,
+ "rate": 0,
+ "duration_s": 5,
+ "requests": 288512,
+ "rps": 57702.4,
+ "goodput_rps": 57902.4,
+ "errors": 0,
+ "connect_errors": 0,
+ "unfinished": 974,
+ "non_2xx": 0,
+ "mb_in_per_s": 9.76,
+ "latency": {
+  "count": 288512,
+  "p50_us": 17236.0,
+  "p90_us": 18022.4,
+  "p99_us": 19595.3,
+  "p999_us": 21430.3,
+  "p9999_us": 21692.4,
+  "max_us": 21825.8
+ },
+ "ok_2xx": 288512,
+ "non_2xx_measured": 0,
+ "slo_ms": 0,
+ "in_slo_rps": 0.0,
+ "latency_2xx": {
+  "count": 288512,
+  "p50_us": 17236.0,
+  "p90_us": 18022.4,
+  "p99_us": 19595.3,
+  "p999_us": 21430.3,
+  "p9999_us": 21692.4,
+  "max_us": 21825.8
+ },
+ "paths": [
+  {
+   "path": "/upload",
+   "requests": 288512,
+   "latency": {
+    "count": 288512,
+    "p50_us": 17236.0,
+    "p90_us": 18022.4,
+    "p99_us": 19595.3,
+    "p999_us": 21430.3,
+    "p9999_us": 21692.4,
+    "max_us": 21825.8
+   }
+  }
+ ],
+ "server": {
+  "cpu_us_per_req": 16.718,
+  "user_us_per_req": 2.832,
+  "sys_us_per_req": 13.885,
+  "vol_cs_per_req": 0.0,
+  "invol_cs_per_req": 0.00024,
+  "runq_wait_us_per_req": 0.508,
+  "hwm_kib": 84560
+ }
+}
