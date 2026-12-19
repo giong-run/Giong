@@ -822,7 +822,18 @@ mod tests {
         let at = taken.local_addr().unwrap();
         assert!(in_use(at));
         drop(taken);
-        assert!(!in_use(at));
+        // A test beside this one may be between its `fork` and its `exec`
+        // right now, and the copy of this process it made holds the
+        // listener until the `exec` closes it: the port is free once every
+        // such copy has gone on, not at the `drop`.
+        let waited = Instant::now();
+        while in_use(at) {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "{at} is still in use 10 s after its listener was closed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
