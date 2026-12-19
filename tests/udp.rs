@@ -686,7 +686,7 @@ fn every_worker_can_bind_the_same_port() {
     assert_eq!(received, SENDERS);
 }
 
-/// What one worker of `every_worker_can_bind_the_same_port` did.
+/// What one worker's socket of a port shared between workers did.
 #[derive(Default)]
 struct EchoWorker {
     /// Its socket's descriptor (Unix), to look at what waits in it.
@@ -698,7 +698,7 @@ struct EchoWorker {
     end: std::sync::Mutex<Option<String>>,
 }
 
-/// After a sender of `every_worker_can_bind_the_same_port` got no answer:
+/// After a sender to a port that the workers share got no answer:
 /// what each worker did and what waits in its socket, whether the answer
 /// still comes, and whether another sender is answered.
 fn echo_report(workers: &[EchoWorker], client: &std::net::UdpSocket, server: SocketAddr) -> String {
@@ -773,32 +773,48 @@ fn shared_port_keeps_senders_apart(ip: [u8; 4], read_from_parity: usize) {
     }
     const WORKERS: usize = 4;
     let addr = port_outside_ephemeral_range(ip);
+    let workers: Arc<Vec<EchoWorker>> =
+        Arc::new((0..WORKERS).map(|_| EchoWorker::default()).collect());
     let bound = Arc::new(AtomicUsize::new(0));
     let rt = giong::Builder::new().workers(WORKERS).build().unwrap();
     let handle = rt.handle();
-    let b = bound.clone();
+    let (w, b) = (workers.clone(), bound.clone());
     let server = std::thread::spawn(move || {
         rt.run(move |_| {
-            let b = b.clone();
+            let (w, b) = (w.clone(), b.clone());
             async move {
                 let socket = UdpSocket::bind(addr).unwrap();
+                #[cfg(unix)]
+                let fd = std::os::fd::AsRawFd::as_raw_fd(&socket) as usize;
                 let index = b.fetch_add(1, Ordering::SeqCst);
-                loop {
+                let me = &w[index];
+                #[cfg(unix)]
+                me.fd.store(fd, Ordering::SeqCst);
+                // Every way out of the loop is recorded, so that a sender
+                // that gets no answer can say what each socket did (#1047).
+                let end = loop {
                     let from = if index % 2 != read_from_parity {
                         match giong::until_shutdown(socket.recv_from()).await {
+                            None => break "shut down".to_string(),
+                            Some(Err(e)) => break format!("recv_from failed: {e}"),
                             Some(Ok((_, from))) => from,
-                            _ => break,
                         }
                     } else {
                         let read = socket.read_from(Vec::with_capacity(64));
                         match giong::until_shutdown(read).await {
+                            None => break "shut down".to_string(),
+                            Some((Err(e), _)) => break format!("read_from failed: {e}"),
                             Some((Ok((_, from)), _)) => from,
-                            _ => break,
                         }
                     };
+                    me.received.fetch_add(1, Ordering::SeqCst);
                     let reply = vec![index as u8];
-                    socket.send_to(reply, from).await.0.unwrap();
-                }
+                    if let Err(e) = socket.send_to(reply, from).await.0 {
+                        break format!("send_to {from} failed: {e}");
+                    }
+                    me.answered.fetch_add(1, Ordering::SeqCst);
+                };
+                *me.end.lock().unwrap() = Some(end);
             }
         })
         .unwrap();
@@ -807,6 +823,7 @@ fn shared_port_keeps_senders_apart(ip: [u8; 4], read_from_parity: usize) {
         std::thread::sleep(Duration::from_millis(1));
     }
     const SENDERS: usize = 40;
+    const DATAGRAMS: usize = 5;
     let mut reached = std::collections::HashSet::new();
     for i in 0..SENDERS {
         let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -814,10 +831,17 @@ fn shared_port_keeps_senders_apart(ip: [u8; 4], read_from_parity: usize) {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let mut seen = None;
-        for _ in 0..5 {
+        for nth in 0..DATAGRAMS {
             client.send_to(b"which", addr).unwrap();
             let mut buf = [0u8; 8];
-            let (n, _) = client.recv_from(&mut buf).unwrap();
+            let n = match client.recv_from(&mut buf) {
+                Ok((n, _)) => n,
+                Err(e) => panic!(
+                    "sender {i}, datagram {nth}, answered by {seen:?} so far: no answer in 10 s \
+                     ({e}){}",
+                    echo_report(&workers, &client, addr)
+                ),
+            };
             assert_eq!(n, 1);
             let socket = buf[0];
             assert_eq!(
@@ -834,6 +858,21 @@ fn shared_port_keeps_senders_apart(ip: [u8; 4], read_from_parity: usize) {
     );
     handle.shutdown();
     server.join().unwrap();
+    // A socket that stopped answering before the shutdown would have gone
+    // unnoticed if no sender was mapped to it afterwards.
+    let ends: Vec<_> = workers
+        .iter()
+        .map(|w| w.end.lock().unwrap().clone())
+        .collect();
+    assert!(
+        ends.iter().all(|e| e.as_deref() == Some("shut down")),
+        "{ends:?}"
+    );
+    let received: usize = workers
+        .iter()
+        .map(|w| w.received.load(Ordering::SeqCst))
+        .sum();
+    assert_eq!(received, SENDERS * DATAGRAMS);
     std::net::UdpSocket::bind(addr).expect("the port is still held");
 }
 

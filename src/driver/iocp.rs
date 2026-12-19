@@ -1160,6 +1160,29 @@ impl Iocp {
         }
     }
 
+    /// Ends operation `key` early for a future that still waits for its
+    /// result, which then comes as any result does: as
+    /// `ERROR_OPERATION_ABORTED`, or as the operation's own if it had
+    /// finished. One that waits for its task's next poll to start
+    /// (`Slot::Later`) never starts, and reports the same abort.
+    pub(crate) fn abort_op(&mut self, key: usize) {
+        match self.ops.get_mut(key) {
+            Some(Slot::Single(record)) => {
+                // SAFETY: as in `poll_op`.
+                let rec = unsafe { &**record };
+                if matches!(rec.state, State::Waiting(_)) {
+                    Self::cancel(rec);
+                }
+            }
+            Some(slot @ Slot::Later(_)) => {
+                // Nothing is in the kernel: a record that is done already.
+                let aborted = State::Done(-(ERROR_OPERATION_ABORTED as i32));
+                *slot = Slot::Single(Self::record(ptr::null_mut(), false, aborted, 0));
+            }
+            _ => panic!("giong: aborting an invalid operation"),
+        }
+    }
+
     /// Asks the kernel to cancel one operation. Its completion arrives
     /// either way: aborted, or with the result if it had finished already.
     fn cancel(rec: &Record) {

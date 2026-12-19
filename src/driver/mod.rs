@@ -1287,6 +1287,15 @@ impl Driver {
         each!(self, d => d.cancel_op(key, data, result_is_fd, finish))
     }
 
+    /// Ends a single-shot operation early for a future that still waits
+    /// for it (see `Iocp::abort_op`).
+    #[cfg(windows)]
+    pub(crate) fn abort_op(&mut self, key: usize) {
+        match self {
+            Driver::Iocp(d) => d.abort_op(key),
+        }
+    }
+
     pub(crate) fn new_multi(&mut self, kind: MultiKind) -> usize {
         #[cfg(feature = "unstable-record")]
         if crate::record::on() {

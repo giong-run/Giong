@@ -890,7 +890,17 @@ impl UdpSocket {
         };
         // SAFETY: the header is in a `KernelBox` and points at its own fields
         // and at `buf`'s bytes; an `IoBufMut`'s bytes stay put when it moves.
-        let (res, _, (msg, mut buf)) = unsafe { Op::new(io, (msg, buf)) }.await;
+        let op = unsafe { Op::new(io, (msg, buf)) };
+        #[cfg(not(windows))]
+        let (res, _, (msg, mut buf)) = op.await;
+        #[cfg(windows)]
+        let (res, _, (msg, mut buf)) = match &self.spread {
+            None => op.await,
+            Some(member) => match first_receive(member, op).await {
+                Ok(done) => done,
+                Err(buf) => return read_inbox(member, buf).await,
+            },
+        };
         if res < 0 {
             return (Err(os_err(res)), buf);
         }
@@ -1710,6 +1720,55 @@ impl UdpSocket {
             // The socket's send buffer is full, and only the worker that
             // bound the address hears when it drains: look again shortly.
             crate::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// The receive of the socket that bound a shared address, into the
+/// caller's buffer: `Ok` with what the receive brought, or `Err` with the
+/// buffer once the thread receives for the address, and this socket's
+/// datagrams come from its inbox.
+///
+/// The thread can take over while the receive waits in the kernel, and
+/// also between the caller's look at who receives and the start of the
+/// receive. A datagram that had arrived by then may be in the inbox
+/// already, and the receive would wait for the next datagram to reach the
+/// socket, which a peer that waits for its answer never sends. So the
+/// receive is ended once the thread has taken over. If a datagram ended it
+/// first, the caller has that one (and passes it on if it is another
+/// socket's).
+#[cfg(windows)]
+async fn first_receive<B: IoBufMut>(
+    member: &spread::Member,
+    mut op: Op<(KernelBox<Message>, B)>,
+) -> Result<(i32, u32, (KernelBox<Message>, B)), B> {
+    use std::future::Future;
+    use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
+    let mut ended = false;
+    let done = poll_fn(|cx| {
+        if let Poll::Ready(done) = std::pin::Pin::new(&mut op).poll(cx) {
+            return Poll::Ready(Some(done));
+        }
+        if !ended && member.poll_takeover(cx) {
+            ended = true;
+            if !op.abort() {
+                // Not with the driver yet: it never starts.
+                return Poll::Ready(None);
+            }
+            // The abort of a receive that had not started is there now.
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    })
+    .await;
+    match done {
+        Some((res, _, (_, buf))) if ended && res == -(ERROR_OPERATION_ABORTED as i32) => Err(buf),
+        Some(done) => Ok(done),
+        None => {
+            let (_, buf) = op
+                .take_unstarted()
+                .expect("an operation the driver does not have");
+            Err(buf)
         }
     }
 }

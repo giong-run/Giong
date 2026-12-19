@@ -224,6 +224,21 @@ impl Member {
         }
     }
 
+    /// For the first socket's receive into a buffer of the caller's
+    /// (`read_from`), which waits in the kernel and not on its inbox:
+    /// remembers the waker, as [`poll_inbox`](Self::poll_inbox) does, and
+    /// says whether the thread receives for the address by now. The waker
+    /// is remembered before the look, and the thread's start is set before
+    /// the wakers are taken, so a `false` here is followed by a wake-up.
+    pub(crate) fn poll_takeover(&self, cx: &mut Context<'_>) -> bool {
+        let mut slot = lock(&self.inbox.slot);
+        if !slot.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            slot.waiters.push(cx.waker().clone());
+        }
+        drop(slot);
+        self.dispatching()
+    }
+
     /// The next datagram handed to this socket. Remembers the waker either
     /// way, so that the first socket learns when the thread takes over.
     pub(crate) fn poll_inbox(&self, cx: &mut Context<'_>) -> Poll<Vec<u8>> {
