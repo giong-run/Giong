@@ -227,12 +227,28 @@ fn loopback_of(url: &str) -> Option<(&'static str, u16)> {
     Some((host, port))
 }
 
+/// Held while a port is probed and while an engine's process is started,
+/// so that the two never overlap in this process. A child holds a copy of
+/// every descriptor of its parent from its fork to its exec, a probe's
+/// listener among them: the probed port then stays taken after the probe
+/// has let it go, for as long as the child takes to reach its exec, and
+/// the next look at it (a start's check, the engine's own bind) finds
+/// another program on it.
+static FORKS: Mutex<()> = Mutex::new(());
+
+/// Holds [`FORKS`]: for a start of a process that this module does not
+/// make itself (the launch helper's).
+pub(crate) fn forks() -> MutexGuard<'static, ()> {
+    lock(&FORKS)
+}
+
 /// Listens on `host:port` and lets it go, to learn whether the port is
 /// free. Linux 6.0.16 to 6.0.19 answer `bind` on a busy TCP address with
 /// success and leave the socket unbound, and `listen` then picks another
 /// port; so the port listened on is compared with the one asked for, and
 /// a different one counts as in use.
 fn bind_exactly(host: &str, port: u16) -> std::io::Result<()> {
+    let _forks = lock(&FORKS);
     let listener = std::net::TcpListener::bind((host, port))?;
     if listener.local_addr()?.port() == port {
         Ok(())
@@ -702,6 +718,8 @@ impl EngineChild {
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(giong::process::Stdio::null())
             .kill_on_drop(true);
+        // `spawn` returns once the child has run its exec.
+        let _forks = lock(&FORKS);
         Ok(EngineChild {
             child: cmd.spawn()?,
         })
@@ -709,6 +727,8 @@ impl EngineChild {
 
     #[cfg(not(target_os = "linux"))]
     fn spawn(program: &str, args: &[String], env: &[(String, String)]) -> std::io::Result<Self> {
+        // `spawn` returns once the child has run its exec.
+        let _forks = lock(&FORKS);
         let child = std::process::Command::new(program)
             .args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -796,6 +816,47 @@ mod tests {
             .check()
             .is_err());
         assert!(Launch::command("x").exclusive_group("").check().is_err());
+    }
+
+    /// A port that was probed is free when the probe returns, also while
+    /// another thread of the process starts engines: no child is forked
+    /// while a probe's listener is open, so none keeps it past the probe.
+    /// The engine is this test binary, asked to list a test it does not
+    /// have.
+    #[cfg(unix)]
+    #[test]
+    fn a_probed_port_is_free_again_while_engines_start() {
+        use std::sync::atomic::AtomicBool;
+        const STARTS: u32 = 20;
+        let port = free_port().unwrap();
+        let program = std::env::current_exe().unwrap();
+        let program = program.to_str().unwrap();
+        let args = ["--list", "--format", "terse", "no test has this name"].map(String::from);
+        let done = AtomicBool::new(false);
+        let (probes, busy) = std::thread::scope(|s| {
+            s.spawn(|| {
+                giong::block_on(async {
+                    for _ in 0..STARTS {
+                        let mut engine = EngineChild::spawn(program, &args, &[]).unwrap();
+                        assert!(engine.wait().await.unwrap().success());
+                    }
+                });
+                done.store(true, Ordering::Relaxed);
+            });
+            let (mut probes, mut busy) = (0u32, 0u32);
+            while !done.load(Ordering::Relaxed) {
+                probes += 1;
+                busy += u32::from(bind_exactly("127.0.0.1", port).is_err());
+                // On one processor the other thread would wait for the
+                // lock behind every probe of this time slice.
+                std::thread::yield_now();
+            }
+            (probes, busy)
+        });
+        assert_eq!(
+            busy, 0,
+            "of {probes} probes of port {port} beside {STARTS} starts"
+        );
     }
 
     /// The members of an exclusive group know each other, and a gateway
