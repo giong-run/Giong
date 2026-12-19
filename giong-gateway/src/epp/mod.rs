@@ -18,10 +18,13 @@ mod kube;
 mod pick;
 mod process;
 
+use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use giong::net::TcpListener;
@@ -33,6 +36,9 @@ use crate::{DEFAULT_MAX_BODY, DEFAULT_MAX_WAIT};
 /// The port proxies reach a picker on, and the port of its health service.
 const GRPC_PORT: u16 = 9002;
 const HEALTH_PORT: u16 = 9003;
+/// How often a picker asked for port 0 lets the machine pick one, when
+/// another program holds each pick on IPv4.
+const PORT_PICKS: u32 = 16;
 /// How long the certificate the picker makes for itself is valid.
 const CERTIFICATE_DAYS: u64 = 3650;
 /// The streams a second one connection of a proxy may cancel. Envoy ends
@@ -292,8 +298,8 @@ impl Epp {
         let inner = &self.inner;
         let grpc = listen(inner.grpc_port)?;
         let health = listen(inner.health_port)?;
-        for (listener, bound) in [&grpc, &health].into_iter().zip(&inner.bound) {
-            let port = listener.local_addr().map_or(0, |a| a.port());
+        for (listeners, bound) in [&grpc, &health].into_iter().zip(&inner.bound) {
+            let port = listeners[0].local_addr().map_or(0, |a| a.port());
             bound.store(port, Ordering::Relaxed);
         }
         if !inner.follows.swap(true, Ordering::Relaxed) {
@@ -312,7 +318,10 @@ impl Epp {
         // The kubelet's gRPC probes speak no TLS: health has a port of
         // its own, without it.
         let probes = giong_grpc::Server::new().add(inner.health.service());
-        giong::spawn(async move { giong_http::Server::new().serve(health, probes).await });
+        for listener in health {
+            let probes = probes.clone();
+            giong::spawn(async move { giong_http::Server::new().serve(listener, probes).await });
+        }
 
         let picker = giong_grpc::Server::new()
             .add(service::ExternalProcessorServer::new(process::Picker::new(
@@ -326,16 +335,28 @@ impl Epp {
         let server = giong_http::Server::new()
             .max_stream_resets(PROXY_RESETS)
             .max_body_size(inner.max_body.max(DEFAULT_MAX_BODY));
-        match &inner.tls {
+        let server = &server;
+        let acceptor = match &inner.tls {
             Some((certificate, key)) => {
                 let certificates = giong_tls::Certificates::from_pem(certificate, key)
                     .map_err(|e| config(format!("the certificate cannot be served: {e}")))?;
                 let acceptor = giong_tls::TlsAcceptor::with_certificates(&certificates)
                     .map_err(|e| config(format!("the certificate cannot be served: {e}")))?;
-                server.serve_tls(grpc, acceptor, picker).await;
+                Some(acceptor)
             }
-            None => server.serve(grpc, picker).await,
-        }
+            None => None,
+        };
+        let serving = grpc.into_iter().map(|listener| {
+            let (acceptor, picker) = (acceptor.clone(), picker.clone());
+            let one: Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async move {
+                match acceptor {
+                    Some(acceptor) => server.serve_tls(listener, acceptor, picker).await,
+                    None => server.serve(listener, picker).await,
+                }
+            });
+            one
+        });
+        each(serving.collect()).await;
         Ok(())
     }
 
@@ -347,12 +368,61 @@ impl Epp {
     }
 }
 
-/// A listener on `port` of every address: IPv6 and IPv4 where the machine
-/// has both, IPv4 where it has no IPv6.
-fn listen(port: u16) -> Result<TcpListener, Error> {
-    TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
-        .or_else(|_| TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))))
-        .map_err(|e| config(format!("cannot listen on port {port}: {e}")))
+/// Listeners on `port` of every address. One on `[::]` takes IPv4 too on
+/// Linux and macOS as they come. Where it takes IPv6 alone (Windows, and
+/// Linux with `net.ipv6.bindv6only`), a second one takes IPv4 on the same
+/// port. A machine without IPv6 gets the IPv4 one alone.
+fn listen(port: u16) -> Result<Vec<TcpListener>, Error> {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+
+    let refused = |e: std::io::Error| config(format!("cannot listen on port {port}: {e}"));
+    // For port 0 the machine picks the port with the IPv6 listener, and
+    // another program may hold that one on IPv4: then it picks again.
+    let mut picks = if port == 0 { PORT_PICKS } else { 1 };
+    loop {
+        picks -= 1;
+        let Ok(v6) = TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))) else {
+            return TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+                .map(|v4| vec![v4])
+                .map_err(refused);
+        };
+        if !v6_alone() {
+            return Ok(vec![v6]);
+        }
+        let picked = v6.local_addr().map_err(refused)?.port();
+        match TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, picked))) {
+            Ok(v4) => return Ok(vec![v6, v4]),
+            // Another program holds the port on IPv4 (Windows says either,
+            // by how that program bound it).
+            Err(e) if matches!(e.kind(), AddrInUse | PermissionDenied) => {
+                if picks == 0 {
+                    return Err(refused(e));
+                }
+            }
+            // The machine has no IPv4.
+            Err(_) => return Ok(vec![v6]),
+        }
+    }
+}
+
+/// Whether a listener on `[::]` takes IPv6 alone on this machine, so that
+/// IPv4 needs a listener of its own.
+fn v6_alone() -> bool {
+    cfg!(windows)
+        || std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Runs every one of `all` until each has ended.
+async fn each(mut all: Vec<Pin<Box<dyn Future<Output = ()> + '_>>>) {
+    std::future::poll_fn(|cx| {
+        all.retain_mut(|one| one.as_mut().poll(cx).is_pending());
+        if all.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// Envoy's external processing messages and service, generated from
@@ -576,6 +646,35 @@ mod tests {
                     ENDPOINTS.contains(&endpoint.split(',').next().unwrap()),
                     "{endpoint}"
                 );
+            })
+            .unwrap();
+    }
+
+    /// A listener on `[::]` takes IPv4 too on Linux and macOS, and IPv6
+    /// alone on Windows: the picker's two ports answer on both all the
+    /// same.
+    #[test]
+    fn both_ports_answer_on_ipv4_and_on_ipv6() {
+        giong::Builder::new()
+            .workers(1)
+            .block_on(async {
+                let epp = picker(&["--secure-serving", "false"]).await;
+                let (grpc, health) = epp.ports();
+                let mut hosts = vec!["127.0.0.1"];
+                // A machine without IPv6 has no `[::1]` to ask on.
+                if std::net::TcpListener::bind("[::1]:0").is_ok() {
+                    hosts.push("[::1]");
+                }
+                for host in hosts {
+                    let probes = Channel::new(&format!("http://{host}:{health}")).unwrap();
+                    serving(&probes, "readiness").await;
+                    let proxy = Channel::new(&format!("http://{host}:{grpc}")).unwrap();
+                    let endpoint = pick_once(proxy).await;
+                    assert!(
+                        ENDPOINTS.contains(&endpoint.split(',').next().unwrap()),
+                        "{host}: {endpoint}"
+                    );
+                }
             })
             .unwrap();
     }
