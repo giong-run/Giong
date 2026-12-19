@@ -8,6 +8,48 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.26] - 2026-12-19
+
+Each release now carries the `giong-gateway` command built for Linux (static musl, x86_64 and
+aarch64), macOS (aarch64 and x86_64) and Windows (x86_64), with a checksum, a CycloneDX bill of
+materials and signed GitHub artifact attestations, as the `giong` command has. Its build can be
+repeated: the release job builds it twice, from two directories, and ships it only if both
+binaries are the same bytes, and `scripts/build-gateway.sh` on the tag gives anyone with the same
+compilers the binary in the archive. For `x86_64-unknown-linux-musl` a build on another machine
+under other paths gave the bytes CI built; the other four targets are checked from two
+directories on one runner, not yet across machines, and the archive around the binary is not
+byte-for-byte repeatable. `giong-gateway/third-party.txt` names the eleven crates from outside
+this repository that are compiled in (the TLS stack), and CI fails a pull request that adds one
+without naming it. The bill of materials attached to a release now lists only the crates a
+command is built from, for `giong` too. Fixed in a sealed gateway (`Builder::seal`, new in
+1.6.25): a start of an engine right behind one that was given up was told the engine "is already
+running" (`GIONG-E4412`), and the exit of an engine that ended while another start for it was on
+its way was dropped, leaving whoever waited for that exit waiting.
+
+### Added
+
+- **giong-gateway**: a release carries the `giong-gateway` command built for Linux (static
+  musl, x86_64 and aarch64), macOS (aarch64 and x86_64) and Windows (x86_64), each with a
+  checksum, a CycloneDX bill of materials and GitHub artifact attestations (build
+  provenance and the bill of materials), as the `giong` command has. Its build is
+  repeatable: the release job builds it twice, from two directories, and ships it only if
+  both binaries are the same bytes, and `scripts/build-gateway.sh` on the tag gives anyone
+  with the same compilers the binary in the archive. `giong-gateway/third-party.txt` names
+  the eleven crates from outside this repository that are compiled in (the TLS stack); CI
+  fails a pull request that adds one without naming it.
+
+### Fixed
+
+- **giong-gateway**: a sealed gateway (`Builder::seal`, new in 1.6.25) that gave up a
+  start of an engine and started it again at once was told the engine "is already
+  running" while the one it had just had killed was still exiting, and reported that the
+  engine could not be started (`GIONG-E4412`). The launch helper now waits for an engine it was told to kill.
+  It also keeps the exit of an engine that ends while another start for it is on its way,
+  which it dropped, leaving whoever waited for that exit waiting.
+- **giong-cli**: the bill of materials attached to a release (`.cdx.json`) lists only the
+  crates the command is built from. It also listed crates that another crate of the
+  workspace turns on and the command is built without.
+
 ## [1.6.25] - 2026-12-19
 
 giong-gateway gains three things, all off by default. A queue that is fair between API keys
@@ -7158,7 +7200,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.25...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.26...HEAD
+[1.6.26]: https://github.com/giong-run/Giong/compare/v1.6.25...v1.6.26
 [1.6.25]: https://github.com/giong-run/Giong/compare/v1.6.24...v1.6.25
 [1.6.24]: https://github.com/giong-run/Giong/compare/v1.6.23...v1.6.24
 [1.6.23]: https://github.com/giong-run/Giong/compare/v1.6.22...v1.6.23
