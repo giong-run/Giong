@@ -1304,7 +1304,7 @@ mod linux {
                 if let Some(variable) = variable {
                     command.env(variable, "1");
                 }
-                let out = command.output().unwrap();
+                let out = output(&mut command);
                 (
                     out.status.code(),
                     String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1336,6 +1336,61 @@ mod linux {
                 );
                 assert!(!stdout.contains("egid="), "{variable}: {stdout}");
             }
+        }
+
+        /// What `command` gives when it is run. A program this test has just
+        /// written may still be open for writing for a moment, and such a
+        /// file cannot be started (`ETXTBSY`): a test beside this one that
+        /// starts a process holds, between its `fork` and its `exec`, a copy
+        /// of every descriptor of this process, the one the program was
+        /// written through among them. So a start refused for that is made
+        /// again until the copies are gone.
+        fn output(command: &mut Command) -> std::process::Output {
+            let waited = Instant::now();
+            loop {
+                match command.output() {
+                    Ok(out) => return out,
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::ETXTBSY)
+                            && waited.elapsed() < Duration::from_secs(10) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("{:?} could not be started: {e}", command.get_program()),
+                }
+            }
+        }
+
+        #[test]
+        fn a_program_still_open_for_writing_is_started_once_it_is_closed() {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct Script(std::path::PathBuf);
+            impl Drop for Script {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let name = format!("giong-tls-busy-{}", std::process::id());
+            let script = Script(std::env::current_exe().unwrap().with_file_name(name));
+            std::fs::write(&script.0, "#!/bin/sh\nexit 7\n").unwrap();
+            std::fs::set_permissions(&script.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&script.0)
+                .unwrap();
+            let refused = Command::new(&script.0).output();
+            if !matches!(&refused, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY)) {
+                eprintln!("skipped: a file open for writing is started here: {refused:?}");
+                return;
+            }
+            let closing = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(writer);
+            });
+            let out = output(&mut Command::new(&script.0));
+            assert_eq!(out.status.code(), Some(7));
+            closing.join().unwrap();
         }
 
         /// A pair this process made is its own: nothing has more rights

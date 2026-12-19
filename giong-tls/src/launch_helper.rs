@@ -60,6 +60,8 @@ const STARTS_WITHIN: Duration = Duration::from_secs(10);
 const READY: &[u8] = b"ready";
 /// How long the gateway waits for the helper's answer to a start.
 const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+/// How long a start waits for an engine that was sent `SIGKILL` to be gone.
+const KILLED_WITHIN: Duration = Duration::from_secs(5);
 
 /// An engine the helper may start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,11 +96,17 @@ const GONE: &str = "the launch helper exited";
 /// What the helper last said about an engine.
 #[derive(Default)]
 struct Engine {
-    /// The answer to the last start: its pid, or why it could not start
-    /// ([`FAILED`], [`NOT_FOUND`] or [`PORT_IN_USE`], and the text).
-    started: Option<Result<u32, (u8, String)>>,
-    /// Its wait status once it exited.
-    exited: Option<i32>,
+    /// The answer to the last start: the run it began (its number among
+    /// `runs`), or why it could not start ([`FAILED`], [`NOT_FOUND`] or
+    /// [`PORT_IN_USE`], and the text).
+    started: Option<Result<u64, (u8, String)>>,
+    /// The runs the helper has begun: its `R` answers read, those to
+    /// starts given up too.
+    runs: u64,
+    /// The run that exited last, and its wait status. The helper says a
+    /// run's exit before it answers the next start, so an exit read is
+    /// that of the run begun last, whatever start is out.
+    exited: Option<(u64, i32)>,
     /// Starts asked for and not answered yet. The helper answers them in
     /// order, so while more than one is out, the answers and exits read
     /// belong to starts that were given up, not to the last one.
@@ -114,6 +122,19 @@ impl Engine {
     fn wake_me(&mut self, cx: &std::task::Context<'_>) {
         if !self.waiting.iter().any(|w| w.will_wake(cx.waker())) {
             self.waiting.push(cx.waker().clone());
+        }
+    }
+
+    /// The wait status of run `run`, once it has exited.
+    fn exit_of(&self, run: u64) -> Option<i32> {
+        match self.exited {
+            Some((of, status)) if of == run => Some(status),
+            // A later run exited, so this one had; its own status is no
+            // longer kept.
+            Some((of, _)) if of > run => Some(libc::SIGKILL),
+            // The helper is gone, and its engines with it.
+            _ if self.gone => Some(libc::SIGKILL),
+            _ => None,
         }
     }
 }
@@ -209,6 +230,9 @@ fn read_answers(
         };
         match op {
             b'R' | b'F' => {
+                if op == b'R' {
+                    e.runs += 1;
+                }
                 e.orders = e.orders.saturating_sub(1);
                 if e.orders > 0 {
                     // The answer to a start that was given up (and whose
@@ -216,20 +240,19 @@ fn read_answers(
                     continue;
                 }
                 if op == b'R' {
-                    // An exit read before this answer was the engine's
-                    // last run (the helper says an exit before it starts
-                    // again).
-                    e.exited = None;
-                    e.started = r.u32().map(Ok);
+                    let run = e.runs;
+                    e.started = r.u32().map(|_pid| Ok(run));
                 } else {
                     let why = r.u8().unwrap_or(FAILED);
                     e.started = Some(Err((why, r.str().unwrap_or_default())));
                 }
             }
-            // The exit of a run before the start still out is not that
-            // start's.
-            b'X' if e.orders > 0 => continue,
-            b'X' => e.exited = r.u32().map(|s| s as i32),
+            // The exit of the run begun last: of an engine that runs while
+            // another start for it is out too, whose `wait` this ends.
+            b'X' => {
+                let run = e.runs;
+                e.exited = r.u32().map(|s| (run, s as i32));
+            }
             _ => break,
         }
         let waiting = std::mem::take(&mut e.waiting);
@@ -237,7 +260,8 @@ fn read_answers(
         waiting.into_iter().for_each(Waker::wake);
     }
     let _ = child.wait();
-    // Gone: every engine counts as exited, so nothing waits for it.
+    // Gone: every engine counts as exited (`Engine::exit_of`), so nothing
+    // waits for it.
     let mut waiting = Vec::new();
     for e in lock(&state).iter_mut() {
         e.orders = 0;
@@ -245,7 +269,6 @@ fn read_answers(
         if e.started.is_none() {
             e.started = Some(Err((FAILED, GONE.into())));
         }
-        e.exited.get_or_insert(libc::SIGKILL);
         waiting.append(&mut e.waiting);
     }
     waiting.into_iter().for_each(Waker::wake);
@@ -280,6 +303,8 @@ impl Drop for Order<'_> {
 pub struct RemoteChild {
     helper: Arc<Helper>,
     index: usize,
+    /// Which of the engine's runs it is (`Engine::runs` at its start).
+    run: u64,
     exited: bool,
 }
 
@@ -306,7 +331,6 @@ impl RemoteChild {
                 return Err(io::Error::other(GONE));
             }
             e.started = None;
-            e.exited = None;
             e.orders += 1;
         }
         let mut order = Order {
@@ -342,9 +366,10 @@ impl RemoteChild {
             })?;
         order.answered = true;
         match answer {
-            Ok(_pid) => Ok(RemoteChild {
+            Ok(run) => Ok(RemoteChild {
                 helper: helper.clone(),
                 index,
+                run,
                 exited: false,
             }),
             Err((NOT_FOUND, why)) => Err(io::Error::new(io::ErrorKind::NotFound, why)),
@@ -355,7 +380,7 @@ impl RemoteChild {
 
     /// Its wait status, once it has exited.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = lock(&self.helper.state)[self.index].exited;
+        let status = lock(&self.helper.state)[self.index].exit_of(self.run);
         if status.is_some() {
             self.exited = true;
         }
@@ -370,7 +395,7 @@ impl RemoteChild {
         let status = std::future::poll_fn(|cx| {
             let mut st = lock(&self.helper.state);
             let e = &mut st[self.index];
-            match e.exited {
+            match e.exit_of(self.run) {
                 Some(status) => Poll::Ready(status),
                 None => {
                     e.wake_me(cx);
@@ -401,7 +426,8 @@ impl RemoteChild {
 
 impl Drop for RemoteChild {
     fn drop(&mut self) {
-        if !self.exited && lock(&self.helper.state)[self.index].exited.is_none() {
+        let run = self.run;
+        if !self.exited && lock(&self.helper.state)[self.index].exit_of(run).is_none() {
             let _ = self.helper.send(b'K', self.index);
         }
     }
@@ -500,8 +526,16 @@ fn close_inherited() {
     }
 }
 
-/// The helper's engines: the pid of each one running.
-type Running = Arc<Mutex<Vec<Option<u32>>>>;
+/// An engine the helper runs.
+#[derive(Clone, Copy)]
+struct Run {
+    pid: u32,
+    /// It was sent `SIGKILL`: it is gone once the kernel is done with it.
+    killed: bool,
+}
+
+/// The helper's engines: each one that runs.
+type Running = Arc<Mutex<Vec<Option<Run>>>>;
 
 fn serve(mut socket: UnixStream) {
     let Ok(hello) = read_frame(&mut socket) else {
@@ -529,7 +563,19 @@ fn serve(mut socket: UnixStream) {
         };
         match op {
             b'S' => {
-                if lock(&running)[i].is_some() {
+                // An engine that was sent `SIGKILL` is on its way out, and
+                // the start waits for it: a start given up has its engine
+                // killed, and the next start may be right behind it.
+                let wait_until = Instant::now() + KILLED_WITHIN;
+                let runs = loop {
+                    match lock(&running)[i] {
+                        None => break false,
+                        Some(run) if run.killed && Instant::now() < wait_until => {}
+                        Some(_) => break true,
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                if runs {
                     answer_failed(&out, i, FAILED, "it is already running");
                     continue;
                 }
@@ -547,7 +593,7 @@ fn serve(mut socket: UnixStream) {
                 match spawned {
                     Ok(child) => {
                         let pid = child.id();
-                        lock(&running)[i] = Some(pid);
+                        lock(&running)[i] = Some(Run { pid, killed: false });
                         let mut frame = vec![b'R'];
                         put_u32(&mut frame, i as u32);
                         put_u32(&mut frame, pid);
@@ -573,10 +619,11 @@ fn serve(mut socket: UnixStream) {
                 } else {
                     libc::SIGKILL
                 };
-                if let Some(pid) = lock(&running)[i] {
+                if let Some(run) = &mut lock(&running)[i] {
+                    run.killed |= op == b'K';
                     // SAFETY: a signal to a child of this process that has
                     // not been reaped (see `watch`), so the pid is still its.
-                    unsafe { libc::kill(pid as libc::pid_t, sig) };
+                    unsafe { libc::kill(run.pid as libc::pid_t, sig) };
                 }
             }
             _ => break,
@@ -584,9 +631,9 @@ fn serve(mut socket: UnixStream) {
     }
     // The gateway is gone: stop every engine, then kill what is left.
     let signal_all = |sig| {
-        for pid in lock(&running).iter().flatten() {
+        for run in lock(&running).iter().flatten() {
             // SAFETY: as above.
-            unsafe { libc::kill(*pid as libc::pid_t, sig) };
+            unsafe { libc::kill(run.pid as libc::pid_t, sig) };
         }
     };
     signal_all(libc::SIGTERM);
@@ -781,6 +828,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
 
     #[test]
     fn the_engines_list_reads_back() {
@@ -897,6 +945,34 @@ mod tests {
                 let status = child.try_wait().unwrap().unwrap();
                 assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
             }
+            // A start given up (dropped once it is asked for) has its
+            // engine killed, and the start right behind it waits for that
+            // engine to be gone: it is not told "already running". (The
+            // helper may answer before the first look at a start: that
+            // start was not given up, and its engine is stopped as any.)
+            let (mut given_up, mut rounds) = (0, 0);
+            while given_up < 20 {
+                rounds += 1;
+                assert!(rounds < 2_000, "{given_up} starts given up in {rounds}");
+                let mut start = Box::pin(RemoteChild::spawn(helper.clone(), 0));
+                let first = std::future::poll_fn(|cx| Poll::Ready(start.as_mut().poll(cx))).await;
+                drop(start);
+                match first {
+                    Poll::Ready(started) => {
+                        started.unwrap().stop(grace).await;
+                        continue;
+                    }
+                    Poll::Pending => given_up += 1,
+                }
+                let mut child = match RemoteChild::spawn(helper.clone(), 0).await {
+                    Ok(child) => child,
+                    Err(e) => panic!("round {rounds}: {e}"),
+                };
+                assert!(child.try_wait().unwrap().is_none());
+                child.stop(grace).await;
+                let status = child.try_wait().unwrap().unwrap();
+                assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+            }
             let e = RemoteChild::spawn(helper.clone(), 1).await.err().unwrap();
             assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
             let port = taken.local_addr().unwrap().port();
@@ -967,6 +1043,43 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+            // An engine that exits while another start for it is out: the
+            // exit is its own, and the task that waits for it wakes.
+            let start = RemoteChild::spawn(helper.clone(), 0);
+            let mut start = std::pin::pin!(start);
+            assert!(timeout(moment, start.as_mut()).await.is_err());
+            assert_eq!(read_frame(&mut theirs).unwrap(), frame(b'S', &[]));
+            write_frame(&mut theirs, &frame(b'R', &[333])).unwrap();
+            let mut first = timeout(Duration::from_secs(10), start.as_mut())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut wait = std::pin::pin!(first.wait());
+            assert!(timeout(moment, wait.as_mut()).await.is_err());
+            let mut second = std::pin::pin!(RemoteChild::spawn(helper.clone(), 0));
+            assert!(timeout(moment, second.as_mut()).await.is_err());
+            assert_eq!(read_frame(&mut theirs).unwrap(), frame(b'S', &[]));
+            write_frame(&mut theirs, &frame(b'X', &[libc::SIGTERM as u32])).unwrap();
+            let status = timeout(Duration::from_secs(10), wait.as_mut())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+            // The start that was out began the next run, which that exit
+            // is not the end of.
+            write_frame(&mut theirs, &frame(b'R', &[444])).unwrap();
+            let mut second = timeout(Duration::from_secs(10), second.as_mut())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(second.try_wait().unwrap().is_none());
+            write_frame(&mut theirs, &frame(b'X', &[libc::SIGKILL as u32])).unwrap();
+            let status = timeout(Duration::from_secs(10), second.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
         });
         drop(theirs);
         reading.join().unwrap();
