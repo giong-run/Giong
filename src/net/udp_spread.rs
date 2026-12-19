@@ -89,6 +89,9 @@ struct Slot {
     bytes: usize,
     /// The tasks waiting on the socket, each once.
     waiters: Vec<Waker>,
+    /// The first socket's receives that wait in the kernel while no thread
+    /// receives for the address, one entry each (see [`Takeover`]).
+    takeover: Vec<Waker>,
     /// `false` once the socket is gone.
     open: bool,
 }
@@ -141,8 +144,11 @@ pub(crate) fn bind<T>(
             // The first socket may be waiting in its own receive: it has
             // to look again to see that the thread took over.
             for inbox in &state.inboxes {
-                let waiters = mem::take(&mut lock(&inbox.slot).waiters);
-                waiters.into_iter().for_each(Waker::wake);
+                let mut slot = lock(&inbox.slot);
+                let waiters = mem::take(&mut slot.waiters);
+                let takeover = mem::take(&mut slot.takeover);
+                drop(slot);
+                waiters.into_iter().chain(takeover).for_each(Waker::wake);
             }
         }
         state.inboxes.push(inbox.clone());
@@ -225,18 +231,13 @@ impl Member {
     }
 
     /// For the first socket's receive into a buffer of the caller's
-    /// (`read_from`), which waits in the kernel and not on its inbox:
-    /// remembers the waker, as [`poll_inbox`](Self::poll_inbox) does, and
-    /// says whether the thread receives for the address by now. The waker
-    /// is remembered before the look, and the thread's start is set before
-    /// the wakers are taken, so a `false` here is followed by a wake-up.
-    pub(crate) fn poll_takeover(&self, cx: &mut Context<'_>) -> bool {
-        let mut slot = lock(&self.inbox.slot);
-        if !slot.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-            slot.waiters.push(cx.waker().clone());
+    /// (`read_from`), which waits in the kernel and not on its inbox: a
+    /// watch for the moment the thread starts to receive for the address.
+    pub(crate) fn takeover(&self) -> Takeover<'_> {
+        Takeover {
+            member: self,
+            waker: None,
         }
-        drop(slot);
-        self.dispatching()
     }
 
     /// The next datagram handed to this socket. Remembers the waker either
@@ -251,6 +252,53 @@ impl Member {
             slot.waiters.push(cx.waker().clone());
         }
         Poll::Pending
+    }
+}
+
+/// One receive's watch for the thread's start (see [`Member::takeover`]).
+///
+/// It keeps its waker in a list of its own kind, one entry for each watch,
+/// and takes the entry out when it is dropped: the wakers in
+/// [`Slot::waiters`] stay until a datagram is handed over, which never
+/// happens on a socket that does not share its address, and are held once
+/// for a task, so one could not be taken out for a receive that has ended
+/// while another receive of the same task still waits.
+pub(crate) struct Takeover<'a> {
+    member: &'a Member,
+    /// The waker this watch has in the list, unless the thread took it.
+    waker: Option<Waker>,
+}
+
+impl Takeover<'_> {
+    /// Says whether the thread receives for the address by now. The waker
+    /// is remembered before the look, and the thread's start is set before
+    /// the wakers are taken, so a `false` here is followed by a wake-up.
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+        if !self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            let mut slot = lock(&self.member.inbox.slot);
+            if let Some(old) = self.waker.take() {
+                forget(&mut slot.takeover, &old);
+            }
+            slot.takeover.push(cx.waker().clone());
+            drop(slot);
+            self.waker = Some(cx.waker().clone());
+        }
+        self.member.dispatching()
+    }
+}
+
+impl Drop for Takeover<'_> {
+    fn drop(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            forget(&mut lock(&self.member.inbox.slot).takeover, &waker);
+        }
+    }
+}
+
+/// Takes one entry for `waker` out of `wakers`, if the thread left one.
+fn forget(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if let Some(at) = wakers.iter().position(|w| w.will_wake(waker)) {
+        wakers.swap_remove(at);
     }
 }
 
@@ -482,6 +530,7 @@ impl Drop for Member {
             let mut slot = lock(&self.inbox.slot);
             slot.open = false;
             slot.waiters.clear();
+            slot.takeover.clear();
             slot.datagrams.clear();
             slot.bytes = 0;
         }

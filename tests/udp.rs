@@ -876,6 +876,87 @@ fn shared_port_keeps_senders_apart(ip: [u8; 4], read_from_parity: usize) {
     std::net::UdpSocket::bind(addr).expect("the port is still held");
 }
 
+/// A second socket binds an address while the first waits in `read_from`:
+/// every datagram is received once, by one of the two. On Windows the first
+/// socket's receive is told to end at that moment. One that a datagram had
+/// ended in the kernel already, its result not collected yet, must still
+/// give that datagram (`early`); one that waited must leave the datagrams
+/// sent afterwards to be received.
+#[test]
+fn a_datagram_around_a_second_sockets_bind_is_received_once() {
+    use std::cell::RefCell;
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    // macOS has 127.0.0.1 only, unless more are added to the interface.
+    const LAST: u8 = if cfg!(target_os = "macos") { 1 } else { 5 };
+    giong::block_on(async {
+        for early in [true, false] {
+            let addr = port_outside_ephemeral_range([127, 0, 0, LAST]);
+            let seen = Rc::new(RefCell::new(Vec::<(&str, Vec<u8>)>::new()));
+            let first = UdpSocket::bind(addr).unwrap();
+            let s = seen.clone();
+            let mut reader = Box::pin(async move {
+                loop {
+                    let (res, buf) = first.read_from(Vec::with_capacity(64)).await;
+                    let Ok((n, _)) = res else { break };
+                    s.borrow_mut().push(("first", buf[..n].to_vec()));
+                }
+            });
+            // Polled from here, without giving way to the event loop, so
+            // that what the kernel reports is collected only when this task
+            // waits further down. The first receive starts.
+            let polled = poll_fn(|cx| Poll::Ready(reader.as_mut().poll(cx))).await;
+            assert!(polled.is_pending());
+            let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut sent: Vec<&[u8]> = Vec::new();
+            if early {
+                // Ends the receive in the kernel.
+                client.send_to(b"early", addr).unwrap();
+                sent.push(b"early");
+            }
+            let second = UdpSocket::bind(addr).unwrap();
+            // The first socket's read learns of the second socket.
+            let polled = poll_fn(|cx| Poll::Ready(reader.as_mut().poll(cx))).await;
+            assert!(polled.is_pending());
+            giong::spawn(reader);
+            let s = seen.clone();
+            giong::spawn(async move {
+                while let Ok((datagram, _)) = second.recv_from().await {
+                    s.borrow_mut().push(("second", datagram.to_vec()));
+                }
+            });
+            if !early {
+                // The read has moved on before anything arrives.
+                sleep(Duration::from_millis(20)).await;
+            }
+            // Several senders, so that both sockets are likely to get one.
+            let later: Vec<_> = (0..8)
+                .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+                .collect();
+            for sender in &later {
+                sender.send_to(b"late", addr).unwrap();
+                sent.push(b"late");
+            }
+            let start = std::time::Instant::now();
+            while seen.borrow().len() < sent.len() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "early {early}: sent {}, received {:?}",
+                    sent.len(),
+                    seen.borrow()
+                );
+                sleep(Duration::from_millis(1)).await;
+            }
+            // None twice.
+            sleep(Duration::from_millis(50)).await;
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), sent.len(), "early {early}: {seen:?}");
+            let earlies = seen.iter().filter(|(_, d)| d == b"early").count();
+            assert_eq!(earlies, usize::from(early), "early {early}: {seen:?}");
+        }
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn port_zero_gives_every_socket_a_port_of_its_own() {

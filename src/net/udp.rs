@@ -1745,11 +1745,12 @@ async fn first_receive<B: IoBufMut>(
     use std::future::Future;
     use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
     let mut ended = false;
+    let mut watch = member.takeover();
     let done = poll_fn(|cx| {
         if let Poll::Ready(done) = std::pin::Pin::new(&mut op).poll(cx) {
             return Poll::Ready(Some(done));
         }
-        if !ended && member.poll_takeover(cx) {
+        if !ended && watch.poll(cx) {
             ended = true;
             if !op.abort() {
                 // Not with the driver yet: it never starts.
@@ -1761,6 +1762,7 @@ async fn first_receive<B: IoBufMut>(
         Poll::Pending
     })
     .await;
+    drop(watch);
     match done {
         Some((res, _, (_, buf))) if ended && res == -(ERROR_OPERATION_ABORTED as i32) => Err(buf),
         Some(done) => Ok(done),
