@@ -508,6 +508,17 @@ fn submits_later(opcode: u8) -> bool {
 /// included, which it does from Linux 6.18 ("io_uring/net: commit partial
 /// buffers on retry"; earlier kernels could leave the ring and giong's count
 /// of it apart). A probe cannot see the second, hence the version.
+///
+/// No receive may ever carry `MSG_WAITALL` without a gate on the kernel
+/// version of its own. With that flag a stream receive that got part of
+/// what it asked for is retried inside the kernel (`io_net_retry` in
+/// `io_uring/net.c`), and the retry of a receive that took its buffer
+/// from a provided ring is the path of CVE-2026-99264 (a receive retried
+/// on a buffer group shared with others; fixed in Linux 6.12.115, 6.18.60
+/// and 7.2.14), so "6.18 and newer" here would no longer be enough. Giong
+/// passes no flags on any receive that selects a buffer, and the kernel
+/// refuses `MSG_WAITALL` on a multishot one; `tests/bundles.rs` fails if
+/// the flag appears in this crate's code.
 fn has_recv_bundles(ring: &Ring) -> bool {
     ring.params().features() & uring::feat::RECVSEND_BUNDLE != 0
         && kernel_version(&kernel_release()).is_some_and(|v| v >= (6, 18))
