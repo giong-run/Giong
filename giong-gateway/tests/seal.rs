@@ -8,8 +8,10 @@
 
 #![cfg(target_os = "linux")]
 
-use std::process::Command;
-use std::time::Duration;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
 use giong::sandbox::{Layer, LayerState, Sandbox};
@@ -24,6 +26,14 @@ const DIR: &str = "GIONG_GATEWAY_SEAL_DIR";
 const PORT_VAR: &str = "GIONG_GATEWAY_TEST_ENGINE_PORT";
 const KEY_VAR: &str = "GIONG_GATEWAY_TEST_ENGINE_KEY";
 const KEY: &str = "sk-from-a-file-31";
+/// How long a case asks for the answer it expects before it fails with the
+/// last one it got. A case takes a second or two; with ThreadSanitizer, a
+/// few more.
+const ANSWER_WITHIN: Duration = Duration::from_secs(120);
+/// How long a case's process may run, and how long after it the launch
+/// helper and the engine may: past it the test fails with what they wrote.
+const CASE_WITHIN: Duration = Duration::from_secs(240);
+const HELPER_WITHIN: Duration = Duration::from_secs(60);
 
 /// The folder of `case`, empty.
 fn case_dir(case: &str) -> std::path::PathBuf {
@@ -34,21 +44,73 @@ fn case_dir(case: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Reads `from` on a thread of its own: what it has read so far, and a
+/// channel that is told when `from` is at its end.
+fn collect(mut from: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (ended, end) = mpsc::channel();
+    let to = read.clone();
+    std::thread::spawn(move || {
+        let mut piece = [0u8; 4096];
+        while let Ok(n @ 1..) = from.read(&mut piece) {
+            to.lock().unwrap().extend_from_slice(&piece[..n]);
+        }
+        let _ = ended.send(());
+    });
+    (read, end)
+}
+
 /// Runs `case` in a copy of this binary, with `dir` its folder; returns its
 /// stderr.
+///
+/// The launch helper and the engine have the case's stdout and stderr too,
+/// so the two are at their end once the helper has stopped the engine and
+/// exited. A case that does not end, or a helper that outlives it, fails
+/// the test with what was written until then: nothing here waits without
+/// a limit.
 fn run_case(case: &str, dir: &std::path::Path) -> String {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child", "--nocapture", "--test-threads=1"])
         .env(CASE, case)
         .env(DIR, dir)
         .env("ASAN_OPTIONS", "detect_leaks=0")
         .env_remove("GIONG_SANDBOX")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (stdout, stdout_end) = collect(child.stdout.take().unwrap());
+    let (stderr, stderr_end) = collect(child.stderr.take().unwrap());
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if began.elapsed() > CASE_WITHIN {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let ended = Instant::now();
+    let closed = [stdout_end, stderr_end].iter().all(|end| {
+        end.recv_timeout(HELPER_WITHIN.saturating_sub(ended.elapsed()))
+            .is_ok()
+    });
+    let text = |read: &Mutex<Vec<u8>>| String::from_utf8_lossy(&read.lock().unwrap()).into_owned();
+    let (stdout, stderr) = (text(&stdout), text(&stderr));
+    let Some(status) = status else {
+        panic!("case {case} did not end within {CASE_WITHIN:?}:\n{stdout}\n{stderr}");
+    };
     assert!(
-        out.status.success() && stdout.contains("1 passed"),
+        closed,
+        "{HELPER_WITHIN:?} after case {case} ended ({status}), its launch helper or its \
+         engine still runs:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        status.success() && stdout.contains("1 passed"),
         "case {case} failed:\n{stdout}\n{stderr}"
     );
     stderr
@@ -145,42 +207,53 @@ fn sealed_gateway() -> giong_gateway::Gateway {
     gateway
 }
 
-/// A port for the gateway in 20000-32767, below the ephemeral range, that
-/// nothing in this process used: tried until one binds.
+/// A port for the gateway in 10000-19999, tried until one binds: below
+/// every ephemeral range, so that no `bind(0)` is handed it, and below the
+/// ports the gateway picks for an engine's `{port}` (20000 up). A gateway
+/// that listens on its engine's own port refuses every start of it, since
+/// a program listens there: one case in 12,768 when this was 20000 up.
 fn serve_port(attempt: u16) -> u16 {
-    20000
+    10000
         + ((std::process::id() as u16)
             .wrapping_mul(7)
             .wrapping_add(attempt * 101))
-            % 12000
+            % 10000
 }
 
-async fn chat(port: u16) -> Option<giong_http::client::Response> {
+async fn chat(port: u16) -> Result<giong_http::client::Response, giong_http::client::Error> {
     Client::new()
         .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .header("content-type", "application/json")
         .body(r#"{"model":"m"}"#)
         .send()
         .await
-        .ok()
 }
 
 /// Serves `gateway` on a free port, and asks for a chat until the answer
-/// has `status`.
+/// has `status`; panics with the last answer when none has it within
+/// [`ANSWER_WITHIN`].
 async fn serve_until(gateway: Gateway, status: u16) -> (u16, giong_http::client::Response) {
     for attempt in 0..5 {
         let port = serve_port(attempt);
         let g = gateway.clone();
         let serving = giong::spawn(async move { g.serve(port_addr(port)).await });
-        for _ in 0..600 {
-            if serving.is_finished() {
-                break;
-            }
-            if let Some(r) = chat(port).await {
-                if r.status() == status {
-                    return (port, r);
-                }
-            }
+        let began = Instant::now();
+        while !serving.is_finished() {
+            let last = match chat(port).await {
+                Ok(r) if r.status() == status => return (port, r),
+                Ok(r) => format!(
+                    "{} {}: {}",
+                    r.status(),
+                    r.header("giong-error").unwrap_or("(no giong-error)"),
+                    String::from_utf8_lossy(r.body())
+                ),
+                Err(e) => format!("no answer: {e}"),
+            };
+            assert!(
+                began.elapsed() < ANSWER_WITHIN,
+                "no answer with status {status} within {ANSWER_WITHIN:?} of serving on port \
+                 {port}; the last: {last}"
+            );
             giong::time::sleep(Duration::from_millis(50)).await;
         }
         // The port was taken: the next one.
