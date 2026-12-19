@@ -218,8 +218,10 @@ impl Exchange {
     /// kept goes back with the answer, and whether it ends there;
     /// `trailers`, whether the request's trailers are answered too.
     async fn pick(&mut self, whole: bool, body: Option<bool>, trailers: bool) -> Reply<'_> {
-        let prompt = match scan::scan(&self.body) {
-            Ok(scanned) if whole => Some(self.pods.prompt(&self.body, &scanned.prompt)),
+        // A body cut off at `max_body` has no prompt worth reading: it is
+        // not looked through at all.
+        let prompt = match whole.then(|| scan::scan(&self.body)) {
+            Some(Ok(scanned)) => Some(self.pods.prompt(&self.body, &scanned.prompt)),
             // Not JSON, or not an object: the pod it goes to will say.
             _ => None,
         };

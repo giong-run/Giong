@@ -39,7 +39,10 @@ pub(crate) struct Pods {
     limit: Option<u32>,
     /// How long a request waits for a pod under the limit.
     max_wait: Duration,
-    /// Wakes one waiting request when a pod comes under the limit.
+    /// Wakes the waiting requests when a pod comes under the limit: every
+    /// one of them, since only a request knows whether it may go to that
+    /// pod (the proxy's subset), and the one that has waited longest may
+    /// not.
     freed: Notify,
 }
 
@@ -117,7 +120,7 @@ impl Held {
         }
         self.id = to_id;
         drop(st);
-        self.pods.freed.notify_one();
+        self.pods.freed.notify_waiters();
     }
 }
 
@@ -128,7 +131,7 @@ impl Drop for Held {
             pod.in_flight = pod.in_flight.saturating_sub(1);
         }
         drop(st);
-        self.pods.freed.notify_one();
+        self.pods.freed.notify_waiters();
     }
 }
 
@@ -486,6 +489,7 @@ mod tests {
         let pods = pods(4, None);
         let text = "q".repeat(BLOCK);
         let only = vec!["10.0.0.3:8000".to_owned(), "10.0.0.4".to_owned()];
+        let mut in_flight = Vec::new();
         for _ in 0..10 {
             let held = pods
                 .try_pick(Some(&prompt(&pods, &text)), Some(&only))
@@ -493,7 +497,7 @@ mod tests {
             for e in held.endpoints.split(',') {
                 assert!(e == "10.0.0.3:8000" || e == "10.0.0.4:8000", "{e}");
             }
-            std::mem::forget(held); // stays in flight
+            in_flight.push(held);
         }
         // Another port of a listed address is not that endpoint.
         let other = vec!["10.0.0.3:9000".to_owned()];
@@ -594,6 +598,67 @@ mod tests {
             drop(a);
             assert_eq!(waiting.await.unwrap(), Ok(freed));
             drop(b);
+        });
+    }
+
+    #[test]
+    fn a_freed_place_goes_to_a_request_that_may_use_it() {
+        run(async {
+            // Far longer than the test takes: a request that is passed
+            // over waits this out.
+            let pods = Pods::new(Some(1), Duration::from_secs(8));
+            pods.set(&addresses(2));
+            let (a, b) = ("10.0.0.1:8000".to_owned(), "10.0.0.2:8000".to_owned());
+            let on_a = pods
+                .pick(None, Some(std::slice::from_ref(&a)))
+                .await
+                .unwrap();
+            let mut on_b = pods
+                .pick(None, Some(std::slice::from_ref(&b)))
+                .await
+                .unwrap();
+            let waiter = |subset: Option<Vec<String>>| {
+                let pods = pods.clone();
+                giong::spawn(async move { pods.pick(None, subset.as_deref()).await })
+            };
+            // The request that has waited longest may go to pod a only;
+            // the one after it anywhere.
+            let only_a = waiter(Some(vec![a.clone()]));
+            giong::time::sleep(Duration::from_millis(20)).await;
+            let anywhere = waiter(None);
+            giong::time::sleep(Duration::from_millis(20)).await;
+
+            // Pod b's place comes free: the first cannot use it, the
+            // second gets it, at once.
+            let start = std::time::Instant::now();
+            drop(on_b);
+            on_b = anywhere.await.unwrap().unwrap();
+            assert_eq!(on_b.picked(), b);
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "{:?}",
+                start.elapsed()
+            );
+
+            // The same when the place comes free because pod a answered a
+            // request that was sent to pod b.
+            let anywhere = waiter(None);
+            giong::time::sleep(Duration::from_millis(20)).await;
+            let start = std::time::Instant::now();
+            on_b.served_by(&a);
+            let again_b = anywhere.await.unwrap().unwrap();
+            assert_eq!(again_b.picked(), b);
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "{:?}",
+                start.elapsed()
+            );
+
+            // And the first gets pod a once both its requests are done.
+            drop(on_a);
+            drop(on_b);
+            assert_eq!(only_a.await.unwrap().unwrap().picked(), a);
+            drop(again_b);
         });
     }
 

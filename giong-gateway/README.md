@@ -763,7 +763,10 @@ What it does when things change, each checked against a real API server
 - While the API server cannot be reached, restarts, goes silent or refuses the token, the
   picker keeps the pods it read last and goes on picking ([`GIONG-E4421`](../docs/errors/E4421.md)
   on stderr, once); it follows again by itself. The token is read from its file for each
-  request, so the one the kubelet replaces is picked up.
+  request, so the one the kubelet replaces is picked up. Whatever the API answers, the
+  picker reads the pool and starts its two watches at most once a second: a pool older
+  than a restarted API server, whose version that server calls too old to watch from
+  (`410`), is watched from no version instead of being asked for again and again.
 - Without a pool, or without the right to read it, it has no pods: `503` with
   [`GIONG-E4420`](../docs/errors/E4420.md), and `readiness` stops serving. A pool with no
   ready pod, or none among the endpoints the proxy allows, is `503` with `GIONG-E4402`;
@@ -783,6 +786,13 @@ reset, however the request went, so the picker's port takes a proxy's resets
 (`giong_http::Server::max_stream_resets`) where a server on the internet would close the
 connection as a rapid reset attack. CI runs both scripts in the merge queue
 (`epp-envoy`).
+
+The picker's port is for the gateway's proxies alone, and the picker cannot tell them
+from anyone else: it asks a client for no certificate and no key, takes resets without
+a limit that matters (a million a second for each connection), and keeps for each stream
+a body of up to `--max-body` until it has picked. Allow only the proxies to reach it,
+with a `NetworkPolicy` for the picker's pods that admits the gateway's pods on
+`--grpc-port` and the kubelet on `--grpc-health-port`.
 
 ### Beside the extension's own picker
 
