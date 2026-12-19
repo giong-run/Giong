@@ -315,6 +315,74 @@ jobs:
                 --source-ref "refs/tags/$GITHUB_REF_NAME" --deny-self-hosted-runners
             done
           done
+      # The giong-gateway command, after the giong command's assets are up so
+      # that a failure here does not hold them back. It is built twice, here
+      # and from a copy of the sources at another path with a cargo home of
+      # its own, and shipped only if both builds are the same bytes
+      # (scripts/reproducible.sh): anyone who builds the tag with
+      # scripts/build-gateway.sh, this compiler and this image's C compiler
+      # gets the binary in the archive, and `gh attestation verify` accepts
+      # their own build. Packaged, attested and uploaded as giong is, under
+      # giong-gateway-<version>-<target>.
+      - name: "net: install musl-tools"
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: musl-tools
+      - id: gateway
+        name: Build giong-gateway twice, compare, package
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          # ring's C code is built with musl's compiler wrapper.
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          sum=$(scripts/reproducible.sh "$TARGET")
+          echo "giong-gateway for $TARGET: sha256 $sum, the same from two directories" | tee -a "$GITHUB_STEP_SUMMARY"
+          case "$TARGET" in *windows*) bin="target/$TARGET/release/giong-gateway.exe" ;; *) bin="target/$TARGET/release/giong-gateway" ;; esac
+          "$bin" --version || [ "$TARGET" = x86_64-apple-darwin ]
+          archive=$(scripts/package-cli.sh "$TARGET" "$VERSION" dist giong-gateway)
+          sbom=$(scripts/sbom-cli.sh "$TARGET" "$VERSION" dist giong-gateway)
+          cat "$archive.sha256"
+          { echo "archive=$archive"; echo "sbom=$sbom"; echo "bin=$bin"; } >> "$GITHUB_OUTPUT"
+      - name: Attest giong-gateway's build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ steps.gateway.outputs.archive }}
+            ${{ steps.gateway.outputs.bin }}
+      - name: Attest giong-gateway's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ steps.gateway.outputs.archive }}
+            ${{ steps.gateway.outputs.bin }}
+          sbom-path: ${{ steps.gateway.outputs.sbom }}
+      - name: Upload giong-gateway
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.gateway.outputs.archive }}
+          SBOM: ${{ steps.gateway.outputs.sbom }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" "$SBOM" \
+            --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Verify giong-gateway's attestations
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.gateway.outputs.archive }}
+          BIN: ${{ steps.gateway.outputs.bin }}
+        run: |
+          for file in "$ARCHIVE" "$BIN"; do
+            for type in https://slsa.dev/provenance/v1 https://cyclonedx.org/bom; do
+              gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --predicate-type "$type" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+                --source-ref "refs/tags/$GITHUB_REF_NAME" --deny-self-hosted-runners
+            done
+          done
 
   site:
     needs: github-release

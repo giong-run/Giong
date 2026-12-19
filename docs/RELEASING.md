@@ -76,11 +76,20 @@ request; everything else is automated and safe to re-run.
      a SLSA build provenance and the SBOM, signed with the job's OIDC identity through
      Sigstore), then checks them the way a user does, with `gh attestation verify`
      limited to `release.yml`, the tag and GitHub-hosted runners.
+   - It builds the `giong-gateway` command for the same five targets and attaches,
+     attests and checks it the same way, as `giong-gateway-X.Y.Z-<target>`. That build is
+     repeatable: `scripts/reproducible.sh` builds it in the checkout and again from a copy
+     of the sources at another path with a cargo home of its own
+     (`scripts/build-gateway.sh`: `--locked`, symbols stripped, the checkout's and cargo
+     home's paths mapped away in Rust and in ring's C), and the step fails, shipping
+     nothing, unless the two binaries are the same bytes. The run's summary shows each
+     binary's SHA-256. `install.yml` runs the same check on pull requests, and fails one
+     that compiles in a third-party crate `giong-gateway/third-party.txt` does not name.
    - It starts the Site workflow, which deploys giong.run with the new version.
 
 4. **Check it.** The run's summary shows the notes and the attestations. Look at the
-   [Release](https://github.com/giong-run/Giong/releases/latest) (five archives, each with
-   a `.sha256` and a `.cdx.json`), the crate pages on crates.io (the README, including the
+   [Release](https://github.com/giong-run/Giong/releases/latest) (five archives of `giong` and five of
+   `giong-gateway`, each with a `.sha256` and a `.cdx.json`), the crate pages on crates.io (the README, including the
    dark-mode logo) and https://giong.run. Any download can be checked with
    `gh attestation verify <file> --repo giong-run/Giong --signer-workflow
    giong-run/Giong/.github/workflows/release.yml`.

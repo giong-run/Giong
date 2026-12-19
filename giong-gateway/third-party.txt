@@ -1,0 +1,18 @@
+# The crates from outside this repository that are compiled into the
+# giong-gateway command, one name a line, sorted: the TLS stack and what it
+# needs. install.yml's `gateway` job compares this list with what cargo
+# builds the command from for x86_64-unknown-linux-musl (`cargo tree -e
+# normal`) and fails on any difference, so a pull request that brings a new
+# crate (or drops one) says so here. The release's bill of materials has
+# these and three that run only at build time: cc, find-msvc-tools, shlex.
+cfg-if
+getrandom
+libc
+once_cell
+ring
+rustls
+rustls-pki-types
+rustls-webpki
+subtle
+untrusted
+zeroize
