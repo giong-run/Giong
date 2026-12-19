@@ -1,0 +1,22 @@
+## v1.6.15-r2: 60093 requests in 3.00 s
+server latency (arrive -> answer), us: p50 22 p90 45 p99 151 p99.9 2230 max 3345
+  requests with no other process on the server's CPU meanwhile (59708, 99.36%): p50 22 p90 44 p99 105 p99.9 1952 max 3345
+      0-100     us:  59259 requests (98.612%); of their time: server running  67.1%, CPU idle  32.8%, other processes   0.1%
+    100-250     us:    324 requests ( 0.539%); of their time: server running  80.2%, CPU idle  17.6%, other processes   2.3%
+    250-500     us:    127 requests ( 0.211%); of their time: server running  86.5%, CPU idle   5.0%, other processes   8.6%
+    500-1000    us:    179 requests ( 0.298%); of their time: server running  83.3%, CPU idle   6.8%, other processes  10.0%
+   1000-2000    us:    127 requests ( 0.211%); of their time: server running  79.2%, CPU idle   4.8%, other processes  16.0%
+   2000-1000000 us:     77 requests ( 0.128%); of their time: server running  90.0%, CPU idle   0.0%, other processes   9.9%
+  other processes seen during a request: ksoftirqd/3 (259), tokio-rt-worker (55), mi-scavenger (19), kworker/u16:0 (16), Bun Pool 3 (11), Bun Pool 0 (6), Bun Pool 2 (6), kworker/3:1H (5)
+  silences over 100 us with a process on the server's CPU: 19.1 ms in all; steal time of that CPU in the window: 10 ms
+  quiet      58961 requests ( 98.12%), busy periods the runtime alone decides: p50 22 p90 43 p99 78 p99.9 111 p99.99 146 max 204
+  stall        410 requests (  0.68%), periods with the server's CPU silent for over 100 us (host): p50 281 p90 1213 p99 2076 p99.9 2656 p99.99 2656 max 2656
+  neighbour    722 requests (  1.20%), periods with another process on the server's CPU: p50 100 p90 1957 p99 3238 p99.9 3345 p99.99 3345 max 3345
+  quiet, share of requests over: 50 us 5.997%, 100 us 0.237%, 150 us 0.007%, 200 us 0.002%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 207, 2132 requests, 19.5 us of server time per request (includes the silences)
+  one request alone, server asleep (18698): wake-up mean 14.01 us (median 13), to the answer 7.73 (8), then until asleep 14.13 (14); on the CPU 21.86
+  35824 busy periods; quiet ones longer than 150 us: 195, than 250 us: 9, than 500 us: 0
+server's CPU over the window: idle 63.1%, server 36.7%, others 0.2%
+per request: io_uring_enter 0.916, sendto 0.764, syscall 10 0.000; server switched out, state R 0.002, server switched out, state R+ 0.000, server switched out, state S 0.512, task-work items 1.000, task-work runs 0.866, wake-ups of the server 0.512
+task-work runs by items (21 = more): 1: 46118, 2: 4552, 3: 1018, 4: 232, 5: 44, 6: 21, 7: 5, 8: 5, 9: 1, 10: 1, 11: 2, 13: 2, 15: 2, 16: 1, 17: 1, 19: 1, 20: 16
+answers between two waits (10 = more): 0: 5059, 1: 44010, 2: 3242, 3: 2067, 4: 520, 5: 103, 6: 32, 7: 11, 8: 4, 9: 1, 10: 24

@@ -31,7 +31,7 @@ use std::time::Duration;
 use crate::sys::uring::{self, sqe_flags, Ring, Sqe};
 
 use super::{
-    Io, IoUringFeature, KernelWorkaround, MultiIo, MultiKind, MultiPoll, Park, ProbeKind,
+    Io, IoUringFeature, KernelWorkaround, MultiIo, MultiKind, MultiPoll, Park, ProbeKind, RecvKind,
     ZeroCopyHold, F_BUF_MORE, ZC_COPIED,
 };
 use crate::buf::{BufPool, Received, RecvBuf, RingId};
@@ -309,9 +309,85 @@ struct Multi {
     bundle: bool,
     /// The owner is gone; release whatever still arrives.
     orphan: bool,
+    /// Armed, but not submitted yet: a single-shot stream receive that
+    /// waits in [`Uring::starved_recvs`] for a whole pool buffer. Nothing of
+    /// it is in the kernel.
+    deferred: bool,
     /// The turn of the park that submits the receive, for a single-shot
-    /// stream receive (see [`Uring::note_busy`]).
+    /// stream receive (see [`Uring::note_busy`]). While the receive is
+    /// `deferred`, its sequence number in [`Uring::starved_recvs`] instead
+    /// (see [`Starved`]).
     armed_turn: u32,
+}
+
+/// A single-shot stream receive that waits for a whole pool buffer: the
+/// key of its operation, or [`Starved::GONE`], and its socket.
+#[derive(Clone, Copy)]
+struct StarvedRecv {
+    key: usize,
+    fd: RawFd,
+}
+
+/// The single-shot stream receives that wait for a whole pool buffer,
+/// longest first (see [`Uring::defer_recv`]).
+///
+/// A receive that leaves the queue early (its stream was dropped, or
+/// `recv_into` stops it) is found through its sequence number, which its
+/// operation keeps: the entry at the front has number `base`, the next
+/// `base + 1`, and so on. Its entry stays as a gap until it reaches the
+/// front, or until gaps outnumber the receives that wait.
+#[derive(Default)]
+struct Starved {
+    queue: VecDeque<StarvedRecv>,
+    /// The sequence number of the entry at the front (wraps).
+    base: u32,
+    /// Entries that are not gaps.
+    live: usize,
+}
+
+impl Starved {
+    /// The key of an entry whose receive left the queue.
+    const GONE: usize = usize::MAX;
+
+    /// Adds a receive at the back; returns its sequence number.
+    fn push(&mut self, key: usize, fd: RawFd) -> u32 {
+        let seq = self.base.wrapping_add(self.queue.len() as u32);
+        self.queue.push_back(StarvedRecv { key, fd });
+        self.live += 1;
+        seq
+    }
+
+    /// Takes the receive that has waited longest.
+    fn pop(&mut self) -> Option<StarvedRecv> {
+        loop {
+            let next = self.queue.pop_front()?;
+            self.base = self.base.wrapping_add(1);
+            if next.key != Self::GONE {
+                self.live -= 1;
+                return Some(next);
+            }
+        }
+    }
+
+    /// Takes the receive with sequence number `seq` out of the queue.
+    /// Returns `true` when the gaps it leaves are worth closing
+    /// ([`Uring::close_gaps`]).
+    fn remove(&mut self, seq: u32, key: usize) -> bool {
+        let at = seq.wrapping_sub(self.base) as usize;
+        match self.queue.get_mut(at) {
+            Some(entry) if entry.key == key => entry.key = Self::GONE,
+            _ => {
+                debug_assert!(false, "giong: a waiting receive is not in the queue");
+                return false;
+            }
+        }
+        self.live -= 1;
+        while matches!(self.queue.front(), Some(e) if e.key == Self::GONE) {
+            self.queue.pop_front();
+            self.base = self.base.wrapping_add(1);
+        }
+        self.queue.len() > 2 * self.live + 64
+    }
 }
 
 /// The tasks waiting on a shared multishot operation `key` after `m.waker`,
@@ -394,6 +470,16 @@ pub(crate) struct Uring {
     to_pause: Vec<usize>,
     /// A receive ran out of pool buffers during the current batch.
     starved: bool,
+    /// Single-shot stream receives that wait for a whole pool buffer (see
+    /// [`Uring::defer_recv`]).
+    starved_recvs: Starved,
+    /// The turn in which a receive last found the ring of whole buffers
+    /// empty.
+    whole_dry: u64,
+    /// Tests: single-shot stream receives that came back without a buffer,
+    /// that waited in `starved_recvs`, and that were submitted from there.
+    #[cfg(test)]
+    starved_counts: [u64; 3],
     /// Whether the worker is saturated (see [`Uring::recv_once`]).
     saturation: Saturation,
     /// The worker may be getting busy: the saturation score is above zero,
@@ -431,10 +517,18 @@ pub(crate) struct Uring {
     /// While set, stream receives take one buffer per arm: see
     /// [`Uring::check_heap`].
     heap_pressure: bool,
-    /// Counts the event loop's turns (calls to `park`), wrapping. Tasks run
-    /// between two turns, so data that arrived in an earlier turn than the
-    /// current one has been in front of its reader at least once.
-    turn: u32,
+    /// Counts the event loop's turns (calls to `park`). Tasks run between
+    /// two turns, so data that arrived in an earlier turn than the current
+    /// one has been in front of its reader at least once. What is stamped
+    /// with a turn ([`Queued::Piece`], [`Multi::armed_turn`]) keeps its low
+    /// 32 bits.
+    turn: u64,
+    /// The turn of the last scan [`evacuate`](Self::evacuate) made.
+    evacuated: u64,
+    /// Tests: how often [`evacuate`](Self::evacuate) was asked to scan,
+    /// and how often it did.
+    #[cfg(test)]
+    evacuations: [u64; 2],
     /// io_uring features this ring uses.
     features: Vec<IoUringFeature>,
     /// The ring's index in this thread's registered ring table, with
@@ -1510,6 +1604,10 @@ impl Uring {
             pool,
             to_pause: Vec::new(),
             starved: false,
+            starved_recvs: Starved::default(),
+            whole_dry: u64::MAX,
+            #[cfg(test)]
+            starved_counts: [0; 3],
             saturation: Saturation::default(),
             watch: false,
             recv_mode,
@@ -1527,6 +1625,9 @@ impl Uring {
             heap_queued: 0,
             heap_pressure: false,
             turn: 0,
+            evacuated: u64::MAX,
+            #[cfg(test)]
+            evacuations: [0; 2],
             graveyard: Vec::new(),
             link_ts: Box::new([]),
             link_next: 0,
@@ -1735,6 +1836,7 @@ impl Uring {
             multishot: false,
             bundle: false,
             orphan: false,
+            deferred: false,
             armed_turn: 0,
         }))
     }
@@ -1750,15 +1852,19 @@ impl Uring {
     }
 
     /// Makes sure the ring a receive of this kind takes buffers from holds
-    /// one: the ring of whole buffers for a receive of datagrams or of one
-    /// buffer (`whole`, or a stream receive under heap pressure while that
-    /// ring can have one), else the stream ring. `false` if no buffer is
-    /// free for it.
-    pub(crate) fn ensure_recv_buffer(&self, whole: bool) -> bool {
-        if whole {
-            return self.pool.ensure_published(Some(RingId::Whole));
+    /// one: the ring of whole buffers for a receive of datagrams (or a
+    /// stream receive under heap pressure while that ring can have one),
+    /// else the stream ring. `false` if no buffer is free for it. A stream
+    /// receive of one buffer never waits here: armed without a buffer for
+    /// it, it waits in the driver ([`defer_recv`](Self::defer_recv)).
+    pub(crate) fn ensure_recv_buffer(&self, kind: RecvKind) -> bool {
+        match kind {
+            RecvKind::StreamOnce => true,
+            RecvKind::Datagram => self.pool.ensure_published(Some(RingId::Whole)),
+            RecvKind::Stream => {
+                self.one_buffer_per_arm() || self.pool.ensure_published(Some(self.stream_ring()))
+            }
         }
-        self.one_buffer_per_arm() || self.pool.ensure_published(Some(self.stream_ring()))
     }
 
     /// Under heap pressure ([`check_heap`](Self::check_heap)), whether a
@@ -1817,6 +1923,9 @@ impl Uring {
             // and two receives write the same memory, one stream's data into
             // another's.
             MultiIo::Recv { fd, once: true, .. } => {
+                if self.starves() {
+                    return self.defer_recv(key, fd);
+                }
                 (Sqe::recv_select(fd, RingId::Whole.group()), RingId::Whole)
             }
             MultiIo::Recv {
@@ -1837,12 +1946,151 @@ impl Uring {
                 m.shared = shared;
                 m.multishot = multishot;
                 // Submitted by the next park, which counts one turn more.
-                m.armed_turn = self.turn.wrapping_add(1);
+                m.armed_turn = self.turn.wrapping_add(1) as u32;
                 m.bundle = bundle;
             }
             _ => panic!("giong: arming an invalid multishot operation"),
         }
         self.push(sqe.user_data(key as u64));
+    }
+
+    /// Whether a stream receive of one buffer armed now waits in the driver
+    /// instead of being submitted: while others wait already (it joins
+    /// them at the back), in a turn in which the kernel found the ring of
+    /// whole buffers empty, and when the ring can have no buffer now.
+    ///
+    /// Otherwise the receive is submitted as it always was. A worker whose
+    /// receives all find a buffer never comes here with any of the three.
+    #[inline]
+    fn starves(&self) -> bool {
+        self.starved_recvs.live != 0
+            || self.whole_dry == self.turn
+            || !self.pool.ensure_published(Some(RingId::Whole))
+    }
+
+    /// Arms single-shot stream receive `key` on `fd` without submitting it:
+    /// it waits, behind those that wait already, until the ring of whole
+    /// buffers holds a buffer for it ([`submit_starved`](Self::submit_starved)).
+    ///
+    /// A single-shot receive takes a buffer from the ring when it finds its
+    /// data, and comes back with `ENOBUFS` when the ring is empty. With more
+    /// streams that have data than the ring has buffers (uploads over
+    /// thousands of connections, whose readers each take one buffer at a
+    /// time), submitting every receive as its reader asked for it gave a
+    /// buffer to as many as the ring held and `ENOBUFS` to all the others,
+    /// which their readers then armed again, in every turn: 30 submissions
+    /// and completions that did nothing for each request served, a third
+    /// of the worker's time, and whichever receive came first in a turn got
+    /// the buffer, not the one that had waited longest
+    /// (bench/results/starved-receives). Waiting here costs the stream
+    /// nothing: its data stays in the socket, as it did, and nothing of the
+    /// receive is in the kernel, so a stream that is dropped meanwhile just
+    /// leaves the queue.
+    #[cold]
+    #[inline(never)]
+    fn defer_recv(&mut self, key: usize, fd: RawFd) {
+        match self.ops.get_mut(key) {
+            Some(OpState::Multi(m)) if !m.armed => {
+                m.armed = true;
+                m.deferred = true;
+                m.ring = RingId::Whole;
+                m.shared = false;
+                m.multishot = false;
+                m.bundle = false;
+                m.armed_turn = self.starved_recvs.push(key, fd);
+            }
+            _ => panic!("giong: arming an invalid multishot operation"),
+        }
+        #[cfg(test)]
+        {
+            self.starved_counts[1] += 1;
+        }
+    }
+
+    /// Submits the receives that wait for a whole buffer, longest first, as
+    /// many as the ring of whole buffers holds buffers: called by every
+    /// park that finds some waiting, before it counts its turn and enters
+    /// the kernel. With the ring empty and no spare buffer, it first moves
+    /// the data readers left unread out of the pool, as a receive that
+    /// waits for the pool does (`net::wait_for_pool`).
+    ///
+    /// Returns `true` if the park must not sleep:
+    ///
+    /// * It submitted some and others still wait. A receive whose socket
+    ///   has no data yet takes no buffer (it waits in the kernel from now
+    ///   on), so after the enter the ring may still hold buffers for those
+    ///   behind it, and nothing else would bring the worker back to submit
+    ///   them.
+    /// * It found no buffer, and data that came in this turn still sits
+    ///   unread in the pool: the next turn's [`evacuate`](Self::evacuate)
+    ///   moves it, and no completion need come to start that turn.
+    ///
+    /// Otherwise the park may sleep with receives waiting: every whole
+    /// buffer is then held by a reader, and the task that gives one back
+    /// runs before the next park.
+    #[cold]
+    #[inline(never)]
+    fn submit_starved(&mut self) -> bool {
+        let waiting = self.starved_recvs.live;
+        let mut free = self.pool.lend_whole(waiting);
+        if free == 0 {
+            self.evacuate();
+            free = self.pool.lend_whole(waiting);
+            if free == 0 {
+                return self.pooled_queued != 0;
+            }
+        }
+        // Submitted by this park, which counts one turn more.
+        let turn = self.turn.wrapping_add(1) as u32;
+        while free != 0 {
+            let Some(next) = self.starved_recvs.pop() else {
+                break;
+            };
+            let key = next.key;
+            match self.ops.get_mut(key) {
+                Some(OpState::Multi(m)) if m.deferred => {
+                    m.deferred = false;
+                    m.armed_turn = turn;
+                }
+                _ => {
+                    debug_assert!(false, "giong: a waiting receive has no operation");
+                    continue;
+                }
+            }
+            self.push(Sqe::recv_select(next.fd, RingId::Whole.group()).user_data(key as u64));
+            #[cfg(test)]
+            {
+                self.starved_counts[2] += 1;
+            }
+            free -= 1;
+        }
+        self.starved_recvs.live != 0
+    }
+
+    /// Takes receive `key` out of the queue of those that wait for a whole
+    /// buffer, where it is ([`Multi::deferred`]): it is not armed after.
+    fn leave_starved(&mut self, key: usize) {
+        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+            return;
+        };
+        m.deferred = false;
+        m.armed = false;
+        if self.starved_recvs.remove(m.armed_turn, key) {
+            self.close_gaps();
+        }
+    }
+
+    /// Drops the gaps that receives which left the queue early have left in
+    /// it, and gives those that still wait their new sequence numbers.
+    #[cold]
+    fn close_gaps(&mut self) {
+        let queue = &mut self.starved_recvs;
+        queue.queue.retain(|entry| entry.key != Starved::GONE);
+        for (at, entry) in queue.queue.iter().enumerate() {
+            if let Some(OpState::Multi(m)) = self.ops.get_mut(entry.key) {
+                m.armed_turn = queue.base.wrapping_add(at as u32);
+            }
+        }
     }
 
     /// Gives back the memory of multishot operation `key`'s queue of
@@ -1897,6 +2145,16 @@ impl Uring {
             return;
         };
         if !m.armed || m.pausing {
+            return;
+        }
+        if m.deferred {
+            // Not in the kernel: stopped at once. The reader is woken as
+            // the completion of a cancellation would wake it.
+            let waker = next_waiter(m, &mut self.more_waiters, key);
+            self.leave_starved(key);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
             return;
         }
         m.pausing = true;
@@ -1987,7 +2245,9 @@ impl Uring {
             return;
         };
         let kind = m.kind;
-        let armed = m.armed;
+        // A receive that waits for a buffer is not in the kernel.
+        let armed = m.armed && !m.deferred;
+        let deferred = m.deferred;
         let queued = mem::take(&mut m.queue);
         m.waker = None;
         self.more_waiters.remove(&key);
@@ -1999,6 +2259,9 @@ impl Uring {
                 Queued::Raw(_) => {}
             }
             Self::release(&self.pool, kind, item);
+        }
+        if deferred {
+            self.leave_starved(key);
         }
         if !armed {
             self.ops.remove(key);
@@ -2034,14 +2297,29 @@ impl Uring {
     /// single turn; copying that out only lets the kernel fill the pool with
     /// the same stream again. The reader takes it in the coming turn, and if
     /// it does not, the next receive that finds the pool empty moves it.
-    /// Costs a scan over all tracked operations, which is fine for something
-    /// that only happens under buffer starvation.
+    /// Costs a scan over all tracked operations, so it scans once in a turn
+    /// at most: what a scan leaves in the pool is this turn's data, and so
+    /// is all that arrives until the next turn, so a second scan would move
+    /// nothing. Under buffer starvation every receive that comes back
+    /// without a buffer asks: with thousands of connections that each take
+    /// a whole buffer (uploads read with `recv_into`), thousands in a turn,
+    /// and a scan for each took two thirds of the worker's time
+    /// (`bench/results/conns-8k`).
     pub(crate) fn evacuate(&mut self) {
-        if self.pooled_queued == 0 {
+        #[cfg(test)]
+        {
+            self.evacuations[0] += 1;
+        }
+        if self.pooled_queued == 0 || self.evacuated == self.turn {
             return;
         }
+        self.evacuated = self.turn;
+        #[cfg(test)]
+        {
+            self.evacuations[1] += 1;
+        }
         let pool = &self.pool;
-        let now = self.turn;
+        let now = self.turn as u32;
         let mut kept = 0;
         for op in self.ops.iter_mut() {
             let OpState::Multi(m) = op else { continue };
@@ -2339,7 +2617,10 @@ impl Uring {
     /// in a row (see [`defer_receives`](Self::defer_receives)).
     #[inline(always)]
     pub(crate) fn poll_is_idle(&mut self, defer: bool) -> bool {
-        if !(self.wake_armed || self.closing) || !self.graveyard.is_empty() {
+        if !(self.wake_armed || self.closing)
+            || !self.graveyard.is_empty()
+            || self.starved_recvs.live != 0
+        {
             return false;
         }
         let busy = self.ring.kernel_holds_work();
@@ -2376,6 +2657,13 @@ impl Uring {
     /// Enters the kernel: submits queued SQEs, optionally waits, then dispatches
     /// completions. Returns resources that must be dropped outside the driver.
     pub(crate) fn park(&mut self, mode: Park) -> Vec<Box<dyn Any>> {
+        // Receives that waited for a whole buffer take those that came
+        // back, in the turn that ends here (see `submit_starved`).
+        let mode = if self.starved_recvs.live != 0 && self.submit_starved() {
+            Park::Poll
+        } else {
+            mode
+        };
         self.turn = self.turn.wrapping_add(1);
         if !self.wake_armed && !self.closing {
             self.arm_wake();
@@ -2638,7 +2926,7 @@ impl Uring {
         if !m.bundle {
             return (res, flags);
         }
-        let turn = self.turn;
+        let turn = self.turn as u32;
         let pool = &self.pool;
         // Whether leading pieces go to the heap: worked out at the first
         // one, since most bundles (small messages) have none.
@@ -2705,7 +2993,7 @@ impl Uring {
                         // A single-shot stream receive: did it find
                         // its data in the socket when submitted?
                         self.once_done = self.once_done.saturating_add(1);
-                        if m.armed_turn == self.turn {
+                        if m.armed_turn == self.turn as u32 {
                             self.once_inline = self.once_inline.saturating_add(1);
                         }
                     }
@@ -2721,7 +3009,7 @@ impl Uring {
                                 bid,
                                 off,
                                 len,
-                                turn: self.turn,
+                                turn: self.turn as u32,
                             },
                             Received::Nothing => Queued::Raw(res),
                         }
@@ -2740,6 +3028,15 @@ impl Uring {
                         // and free up buffers after this batch.
                         self.pool.ran_dry(m.ring);
                         self.starved = true;
+                        if m.ring == RingId::Whole {
+                            // Receives of one buffer armed in this turn
+                            // wait for theirs (see `defer_recv`).
+                            self.whole_dry = self.turn;
+                        }
+                        #[cfg(test)]
+                        if !m.multishot && !m.shared {
+                            self.starved_counts[0] += 1;
+                        }
                         Self::release(&self.pool, m.kind, item);
                     } else if paused && res == -libc::ECANCELED {
                         // The cancellation we asked for when pausing.
@@ -2754,7 +3051,7 @@ impl Uring {
                         // and did not take it.
                         let behind = matches!(
                             m.queue.front(),
-                            Some(Queued::Piece { turn, .. }) if *turn != self.turn
+                            Some(Queued::Piece { turn, .. }) if *turn != self.turn as u32
                         );
                         let pool_low = self.pool.free() * 4 < self.pool.count() as usize;
                         match item {
@@ -4423,6 +4720,351 @@ mod tests {
         }
         for w in writers {
             w.join().unwrap();
+        }
+    }
+
+    /// The queue of receives that wait for a buffer hands them out longest
+    /// first, and one that leaves early is found by its sequence number,
+    /// whatever left before it.
+    #[test]
+    fn receives_that_wait_for_a_buffer_are_taken_longest_first() {
+        let mut q = Starved::default();
+        let seqs: Vec<u32> = (0..6).map(|key| q.push(key, 100 + key as RawFd)).collect();
+        assert_eq!(seqs, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(q.live, 6);
+        // One in the middle and the one at the front leave.
+        assert!(!q.remove(seqs[2], 2));
+        assert!(!q.remove(seqs[0], 0));
+        assert_eq!((q.live, q.queue.len(), q.base), (4, 5, 1));
+        let next = q.pop().unwrap();
+        assert_eq!((next.key, next.fd), (1, 101));
+        // The gap is skipped.
+        assert_eq!(q.pop().unwrap().key, 3);
+        assert_eq!((q.live, q.queue.len(), q.base), (2, 2, 4));
+        // New ones go behind those that wait, numbered on from them.
+        assert_eq!(q.push(7, 107), 6);
+        assert!(!q.remove(seqs[5], 5));
+        assert_eq!(q.pop().unwrap().key, 4);
+        assert_eq!(q.pop().unwrap().key, 7);
+        assert!(q.pop().is_none());
+        assert_eq!((q.live, q.queue.len()), (0, 0));
+        // The numbers wrap.
+        q.base = u32::MAX - 1;
+        let seqs: Vec<u32> = (0..4).map(|key| q.push(key, 0)).collect();
+        assert_eq!(seqs, [u32::MAX - 1, u32::MAX, 0, 1]);
+        assert!(!q.remove(1, 3));
+        assert!(!q.remove(u32::MAX, 1));
+        assert_eq!(q.pop().unwrap().key, 0);
+        assert_eq!(q.pop().unwrap().key, 2);
+        assert!(q.pop().is_none());
+    }
+
+    /// Gaps in the queue are worth closing once they outnumber the receives
+    /// that wait by more than a few: a stream that waits, is stopped and
+    /// waits again while no buffer comes back cannot make the queue grow.
+    #[test]
+    fn gaps_in_the_queue_of_waiting_receives_are_bounded() {
+        let mut q = Starved::default();
+        let first = q.push(0, 0);
+        let mut seq = q.push(1, 1);
+        let mut asked = 0;
+        for _ in 0..1000 {
+            // The second leaves and comes back, behind the first.
+            if q.remove(seq, 1) {
+                asked += 1;
+                // What `Uring::close_gaps` does.
+                q.queue.retain(|entry| entry.key != Starved::GONE);
+            }
+            seq = q.push(1, 1);
+        }
+        assert!(asked >= 10, "{asked}");
+        assert!(q.queue.len() <= 2 * 2 + 64 + 1, "{}", q.queue.len());
+        assert_eq!(q.live, 2);
+        assert!(!q.remove(first, 0));
+        assert_eq!(q.pop().unwrap().key, 1);
+        assert!(q.pop().is_none());
+    }
+
+    /// More streams that take a whole buffer for each receive than the
+    /// pool has buffers, all with data: the receives the ring has no buffer
+    /// for wait in the driver and are submitted as buffers come back, the
+    /// ones that waited longest first. Few come back without a buffer
+    /// (submitted as their readers asked, most did, in every turn: 30 for
+    /// each request served with 8,000 such connections), every stream is
+    /// served, and no byte is lost or reordered.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn receives_without_a_buffer_wait_in_the_driver() {
+        use crate::driver::Driver;
+        use crate::net::{TcpListener, TcpStream};
+
+        const STREAMS: usize = 96;
+        const ROUNDS: usize = 40;
+        const HEAD: usize = 64;
+        const BODY: usize = 6000;
+        fn byte(stream: usize, at: usize) -> u8 {
+            ((at % 251) ^ stream) as u8
+        }
+        /// Single-shot stream receives that came back without a buffer,
+        /// that waited in the driver, and that were submitted from there;
+        /// then those armed, and how many wait now.
+        fn counts() -> Option<[u64; 5]> {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                Driver::Uring(u) => {
+                    let [dry, waited, submitted] = u.starved_counts;
+                    let waiting = u.starved_recvs.live as u64;
+                    Some([dry, waited, submitted, u.recv_counts[1], waiting])
+                }
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(16, 4096)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let before = counts().unwrap();
+                let mut tasks = Vec::new();
+                for i in 0..STREAMS {
+                    tasks.push(crate::spawn(async move {
+                        let c = TcpStream::connect(addr).await.unwrap();
+                        // A request, then its answer, like a client that
+                        // uploads: every server stream has data waiting
+                        // when its turn comes.
+                        let mut at = 0;
+                        for _ in 0..ROUNDS {
+                            let request: Vec<u8> =
+                                (at..at + HEAD + BODY).map(|at| byte(i, at)).collect();
+                            let (res, _) = c.write_all(request).await;
+                            res.unwrap();
+                            at += HEAD + BODY;
+                            let (res, _) = c.read(Vec::with_capacity(1)).await;
+                            assert_eq!(res.unwrap(), 1);
+                        }
+                    }));
+                }
+                for _ in 0..STREAMS {
+                    let s = listener.accept().await.unwrap();
+                    tasks.push(crate::spawn(async move {
+                        let mut got: Vec<u8> = Vec::new();
+                        let mut i = None;
+                        for round in 1..=ROUNDS {
+                            // The head from the pool (a whole buffer each
+                            // time, from the second request on), the body
+                            // into the stream's own buffer.
+                            let head = s.recv().await.unwrap();
+                            assert!(!head.is_empty());
+                            got.extend_from_slice(&head);
+                            drop(head);
+                            let i = *i.get_or_insert(usize::from(got[0]));
+                            while got.len() < round * (HEAD + BODY) {
+                                let room = round * (HEAD + BODY) - got.len();
+                                let (res, buf) = s.recv_into(Vec::with_capacity(room)).await;
+                                assert_ne!(res.unwrap(), 0, "stream {i}");
+                                got.extend_from_slice(&buf);
+                            }
+                            assert_eq!(got.len(), round * (HEAD + BODY), "stream {i}");
+                            let (res, _) = s.write_all(vec![1u8]).await;
+                            res.unwrap();
+                        }
+                        let i = i.unwrap();
+                        assert!(
+                            got.iter().enumerate().all(|(at, &b)| b == byte(i, at)),
+                            "stream {i}"
+                        );
+                    }));
+                }
+                let all = async {
+                    for t in tasks {
+                        t.await.unwrap();
+                    }
+                };
+                crate::time::timeout(Duration::from_secs(60), all)
+                    .await
+                    .expect("the streams stalled");
+                let after = counts().unwrap();
+                let [dry, waited, submitted, armed] = [0, 1, 2, 3].map(|i| after[i] - before[i]);
+                eprintln!(
+                    "{armed} receives of one buffer armed: {waited} waited in the driver, \
+                     {submitted} submitted from there, {dry} came back without a buffer"
+                );
+                assert_eq!(after[4], 0, "receives still wait for a buffer");
+                assert_eq!(waited, submitted);
+                assert!(waited > 0, "no receive waited: the test starved nothing");
+                // One for each receive that found the ring empty while none
+                // waited, at most: far fewer than were armed.
+                assert!(
+                    dry * 4 <= armed,
+                    "{dry} of {armed} came back without a buffer"
+                );
+            });
+        match run {
+            // Blocked (Docker's seccomp profile, gVisor), missing or too old
+            // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
+    /// A runtime that ends while receives wait for a buffer in the driver:
+    /// nothing of them is in the kernel, and the worker shuts down as with
+    /// none.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_runtime_ends_while_receives_wait_for_a_buffer() {
+        use crate::driver::Driver;
+        use crate::net::{TcpListener, TcpStream};
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(2, 1024)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut held = Vec::new();
+                let mut streams = Vec::new();
+                for i in 0..6u8 {
+                    let c = TcpStream::connect(addr).await.unwrap();
+                    let s = listener.accept().await.unwrap();
+                    // `recv_into` first: the stream's receives take whole
+                    // buffers from now on.
+                    c.write_all(vec![i; 8]).await.0.unwrap();
+                    let (res, _) = s.recv_into(Vec::with_capacity(8)).await;
+                    assert_eq!(res.unwrap(), 8);
+                    c.write_all(vec![i; 100]).await.0.unwrap();
+                    streams.push(c);
+                    if i < 2 {
+                        // Two readers keep both buffers.
+                        held.push(s.recv().await.unwrap());
+                        streams.push(s);
+                    } else {
+                        // The others wait for one, in tasks that are still
+                        // waiting when the runtime ends.
+                        crate::spawn(async move {
+                            let _ = s.recv().await;
+                            unreachable!("no buffer came back");
+                        });
+                    }
+                }
+                crate::time::sleep(Duration::from_millis(50)).await;
+                let waiting = crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                    Driver::Uring(u) => u.starved_recvs.live,
+                    #[allow(unreachable_patterns)]
+                    _ => unreachable!(),
+                });
+                assert_eq!(waiting, 4);
+                // The buffers and the streams outlive the runtime.
+                (held, streams)
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => drop(other.unwrap()),
+        }
+    }
+
+    /// Streams that take a whole buffer for each receive (those that read
+    /// with `recv_into`: uploads) and outnumber the buffers: every receive
+    /// that comes back without one asks for the data nobody is reading to be
+    /// moved out of the pool. However many ask, the tracked operations are
+    /// scanned once in a turn at most (each asked scanned, which took two
+    /// thirds of a worker's time with 4,000 such connections), and no byte
+    /// is lost or reordered.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn starved_receives_scan_for_unread_data_once_in_a_turn() {
+        use crate::driver::Driver;
+        use crate::net::{TcpListener, TcpStream};
+
+        const STREAMS: usize = 96;
+        const BYTES: usize = 256 * 1024;
+        fn byte(stream: usize, at: usize) -> u8 {
+            ((at % 251) ^ stream) as u8
+        }
+        /// The turns counted, and how often a scan was asked for and made.
+        fn counts() -> Option<[u64; 3]> {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                Driver::Uring(u) => Some([u.turn, u.evacuations[0], u.evacuations[1]]),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(16, 4096)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let before = counts().unwrap();
+                let mut tasks = Vec::new();
+                for i in 0..STREAMS {
+                    tasks.push(crate::spawn(async move {
+                        let c = TcpStream::connect(addr).await.unwrap();
+                        let mut at = 0;
+                        while at < BYTES {
+                            let chunk: Vec<u8> = (at..at + 8192).map(|at| byte(i, at)).collect();
+                            let (res, _) = c.write_all(chunk).await;
+                            res.unwrap();
+                            at += 8192;
+                        }
+                    }));
+                }
+                for _ in 0..STREAMS {
+                    let s = listener.accept().await.unwrap();
+                    tasks.push(crate::spawn(async move {
+                        // A pooled receive, then one into a buffer of its
+                        // own, like a server that reads a head and then a
+                        // body: the pooled ones take a whole buffer each.
+                        let first = s.recv().await.unwrap();
+                        let i = usize::from(first[0]);
+                        let mut got = first.to_vec();
+                        drop(first);
+                        loop {
+                            let (res, buf) = s.recv_into(Vec::with_capacity(4096)).await;
+                            if res.unwrap() == 0 {
+                                break;
+                            }
+                            got.extend_from_slice(&buf);
+                            let data = s.recv().await.unwrap();
+                            if data.is_empty() {
+                                break;
+                            }
+                            got.extend_from_slice(&data);
+                        }
+                        assert_eq!(got.len(), BYTES, "stream {i}");
+                        assert!(
+                            got.iter().enumerate().all(|(at, &b)| b == byte(i, at)),
+                            "stream {i}"
+                        );
+                    }));
+                }
+                let all = async {
+                    for t in tasks {
+                        t.await.unwrap();
+                    }
+                };
+                crate::time::timeout(Duration::from_secs(60), all)
+                    .await
+                    .expect("the streams stalled");
+                let after = counts().unwrap();
+                let [turns, asked, scans] = [0, 1, 2].map(|i| after[i] - before[i]);
+                eprintln!("{turns} turns, {asked} scans asked for, {scans} made");
+                assert!(scans <= turns, "{scans} scans in {turns} turns");
+            });
+        match run {
+            // Blocked (Docker's seccomp profile, gVisor), missing or too old
+            // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
         }
     }
 }

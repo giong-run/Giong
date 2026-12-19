@@ -1,0 +1,7 @@
+## single-r3: 86923 requests in 3.00 s
+server latency (arrive -> answer), us: p50 134623 p90 353805 p99 707616 p99.9 1064021 max 1070846
+  requests with no other process on the server's CPU meanwhile (3356, 3.86%): p50 109254 p90 150856 p99 251847 p99.9 254443 max 256237
+   2000-1000000 us:  86923 requests (100.000%); of their time: server running  99.9%, CPU idle   0.0%, other processes   0.1%
+  other processes seen during a request: ksoftirqd/3 (83240), kworker/3:2 (16862)
+  silences over 100 us with a process on the server's CPU: 1781.1 ms in all; steal time of that CPU in the window: 10 ms
+  neighbour  86923 requests (100.00%), periods with another process on the server's CPU: p50 134623 p90 353805 p99 707616 p99.9 1064021 p99.99 1070207 max 1070846

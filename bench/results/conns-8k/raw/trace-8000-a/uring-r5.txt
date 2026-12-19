@@ -1,0 +1,21 @@
+## uring-r5: 80035 requests in 4.00 s
+server latency (arrive -> answer), us: p50 17 p90 36 p99 208 p99.9 2928 max 4227
+  requests with no other process on the server's CPU meanwhile (79326, 99.11%): p50 17 p90 35 p99 142 p99.9 916 max 2905
+      0-100     us:  78484 requests (98.062%); of their time: server running  63.1%, CPU idle  36.7%, other processes   0.3%
+    100-250     us:    884 requests ( 1.105%); of their time: server running  75.8%, CPU idle  21.3%, other processes   2.9%
+    250-500     us:    252 requests ( 0.315%); of their time: server running  75.1%, CPU idle  19.5%, other processes   4.0%
+    500-1000    us:    140 requests ( 0.175%); of their time: server running  68.3%, CPU idle   9.6%, other processes  22.1%
+   1000-2000    us:    116 requests ( 0.145%); of their time: server running  73.3%, CPU idle   2.6%, other processes  24.1%
+   2000-1000000 us:    159 requests ( 0.199%); of their time: server running  66.3%, CPU idle   0.0%, other processes  33.7%
+  other processes seen during a request: claude (306), ksoftirqd/3 (214), mi-scavenger (44), bash (41), memfd:sbx-telem (41), rcu_preempt (26), Bun Pool 3 (18), Bun Pool 2 (17)
+  silences over 100 us with a process on the server's CPU: 38.8 ms in all; steal time of that CPU in the window: 30 ms
+  quiet      77736 requests ( 97.13%), busy periods the runtime alone decides: p50 17 p90 33 p99 71 p99.9 132 p99.99 230 max 245
+  stall       1178 requests (  1.47%), periods with the server's CPU silent for over 100 us (host): p50 140 p90 364 p99 1182 p99.9 1907 p99.99 1957 max 1957
+  neighbour   1121 requests (  1.40%), periods with another process on the server's CPU: p50 86 p90 2515 p99 3915 p99.9 4188 p99.99 4227 max 4227
+  quiet, share of requests over: 50 us 2.772%, 100 us 0.319%, 150 us 0.054%, 200 us 0.015%, 300 us 0.000%, 500 us 0.000%
+  periods of 8 or more requests: 200, 2297 requests, 17.8 us of server time per request (includes the silences)
+  53149 busy periods; quiet ones longer than 150 us: 101, than 250 us: 15, than 500 us: 1
+server's CPU over the window: idle 67.8%, server 31.7%, others 0.4%
+per request: io_uring_enter 0.941, sendto 0.827, syscall 10 0.000; server switched out, state R 0.002, server switched out, state R+ 0.000, server switched out, state S 0.590, task-work items 1.000, task-work runs 0.900, wake-ups of the server 0.590
+task-work runs by items (21 = more): 1: 66336, 2: 4482, 3: 783, 4: 218, 5: 60, 6: 43, 7: 18, 8: 17, 9: 7, 10: 6, 11: 6, 12: 2, 13: 2, 14: 1, 15: 4, 16: 3, 17: 1, 18: 1, 20: 15
+answers between two waits (10 = more): 0: 5105, 1: 64324, 2: 3504, 3: 1670, 4: 423, 5: 103, 6: 66, 7: 22, 8: 16, 9: 13, 10: 34
