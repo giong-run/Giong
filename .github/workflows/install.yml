@@ -197,12 +197,22 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: musl-tools
+      # The crates of both builds, each into its own cargo home, so that the
+      # builds below need no network.
+      - name: "net: fetch the crates of both builds"
+        shell: bash
+        run: |
+          scripts/ci-net.sh retry -n 4 -t 300 -- cargo fetch --locked --target "$TARGET"
+          CARGO_HOME="$RUNNER_TEMP/second-cargo-home" \
+            scripts/ci-net.sh retry -n 4 -t 300 -- cargo fetch --locked --target "$TARGET"
       # Here, then from a copy of the sources at another path with a cargo
       # home of its own: the two binaries must be the same bytes.
       - name: Build twice and compare
         shell: bash
+        env:
+          REPRODUCIBLE_CARGO_HOME: ${{ runner.temp }}/second-cargo-home
         run: |
-          sum=$(scripts/reproducible.sh "$TARGET")
+          sum=$(CARGO_NET_OFFLINE=true scripts/reproducible.sh "$TARGET")
           echo "giong-gateway for $TARGET builds to sha256 $sum from two directories" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Package as a release
         shell: bash
@@ -230,6 +240,14 @@ jobs:
           assert ("giong-gateway", sys.argv[1]) in names, names
           assert any(n == "ring" for n, _ in names), names
           ' "$version"
+      # Off Linux there is no objcopy to take the list out with: the section
+      # that holds it is in the binary.
+      - name: The binary carries its list of crates
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          case "$TARGET" in *windows*) bin="target/$TARGET/release/giong-gateway.exe" ;; *) bin="target/$TARGET/release/giong-gateway" ;; esac
+          grep -a -q '\.dep-v0' "$bin"
       # The archive this commit builds, kept a week: to compare with a build
       # of the same commit made elsewhere.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

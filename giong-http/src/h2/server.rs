@@ -485,7 +485,12 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn new(cfg: Config, peer: Option<SocketAddr>) -> Self {
-        let max = cfg.max_concurrent_streams;
+        // Streams cancelled before their answer, a second: what
+        // `Server::max_stream_resets` says, or as many as may be open.
+        let resets = match cfg.max_stream_resets {
+            0 => cfg.max_concurrent_streams.max(50),
+            set => set,
+        };
         Self {
             cfg,
             peer,
@@ -517,7 +522,7 @@ impl Session {
             settings_seen: false,
             goaway: None,
             failed: false,
-            resets: Budget::new(max.saturating_mul(2).max(100), max.max(50)),
+            resets: Budget::new(resets.saturating_mul(2), resets),
             cheap: Budget::new(CHEAP_BURST, CHEAP_PER_SEC),
             window_credit: 0,
             events: Vec::new(),

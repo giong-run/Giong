@@ -94,14 +94,20 @@ fn a_configuration_that_cannot_be_read_is_e4400() {
 /// address with success and `listen` then takes another port.
 #[cfg(unix)]
 fn fixed_port() -> u16 {
+    // The tests of this file run at once: no port is given out twice.
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
     let start = 10000 + (std::process::id() % 5000) as u16;
-    (start..start + 5000)
+    let port = (start..start + 5000)
         .find(|p| {
-            std::net::TcpListener::bind(("127.0.0.1", *p))
-                .and_then(|l| l.local_addr())
-                .is_ok_and(|a| a.port() == *p)
+            !given.contains(p)
+                && std::net::TcpListener::bind(("127.0.0.1", *p))
+                    .and_then(|l| l.local_addr())
+                    .is_ok_and(|a| a.port() == *p)
         })
-        .expect("no free port in 10000..20000")
+        .expect("no free port in 10000..20000");
+    given.push(port);
+    port
 }
 
 #[cfg(unix)]
@@ -205,4 +211,140 @@ fn serve_runs_a_gguf_file_with_llama_server_and_kills_it_on_sigterm() {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn epp_says_what_its_command_line_lacks() {
+    let out = gateway(&["epp", "--help"]);
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("--pool-name <name>") && help.contains("--kube-api"),
+        "{help}"
+    );
+    for (args, code, says) in [
+        (&["epp"][..], "GIONG-E4400", "--pool-name"),
+        (&["epp", "qwen"], "GIONG-E4400", "flags only"),
+        (
+            &["epp", "--pool-name", "qwen", "--port", "1"],
+            "GIONG-E4400",
+            "no flag --port",
+        ),
+        // Outside a pod, and not told where the API is.
+        (&["epp", "--pool-name", "qwen"], "GIONG-E4421", "--kube-api"),
+    ] {
+        let out = Command::new(GATEWAY)
+            .args(args)
+            .env_remove("KUBERNETES_SERVICE_HOST")
+            .env_remove("KUBERNETES_SERVICE_PORT")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(
+            err.starts_with(code) && err.contains(says),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+/// `giong-gateway epp` as a process: it reads its pool and the pool's
+/// pods from a Kubernetes API (a small one here), says so to a health
+/// probe on both of its ports, and stops on SIGTERM.
+#[cfg(unix)]
+#[test]
+fn epp_reads_its_pool_answers_probes_and_stops_on_sigterm() {
+    use giong_grpc::health::{check, ServingStatus};
+    use giong_grpc::{CallOptions, Channel};
+
+    // The Kubernetes API: the pool, one page of pods, watches that end.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        giong::block_on(async move {
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tx.send(listener.local_addr().unwrap().port()).unwrap();
+            giong_http::Server::new()
+                .serve(listener, |req: giong_http::Request| async move {
+                    let json = |body: &'static str| {
+                        giong_http::Response::new(200)
+                            .header("content-type", "application/json")
+                            .body(body)
+                    };
+                    if req.path().ends_with("/inferencepools/qwen") {
+                        return json(
+                            r#"{"metadata":{"name":"qwen","namespace":"models"},"spec":{"selector":{"matchLabels":{"app":"vllm"}},"targetPorts":[{"number":8000}]}}"#,
+                        );
+                    }
+                    if req.target().contains("watch=1") {
+                        giong::time::sleep(Duration::from_millis(200)).await;
+                        return json("");
+                    }
+                    json(
+                        r#"{"kind":"PodList","metadata":{"resourceVersion":"5"},"items":[{"metadata":{"name":"a"},"status":{"podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}]}}]}"#,
+                    )
+                })
+                .await;
+        });
+    });
+    let api = rx.recv().unwrap();
+    let (grpc, health) = (fixed_port(), fixed_port());
+    let mut child = Command::new(GATEWAY)
+        .args([
+            "epp",
+            "--pool-name=qwen",
+            "--pool-namespace=models",
+            "--secure-serving=false",
+            &format!("--kube-api=http://127.0.0.1:{api}"),
+            &format!("--grpc-port={grpc}"),
+            &format!("--grpc-health-port={health}"),
+        ])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !(connects(grpc) && connects(health)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the picker did not listen"
+        );
+        assert!(child.try_wait().unwrap().is_none(), "the picker exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    giong::block_on(async move {
+        for port in [health, grpc] {
+            let channel = Channel::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let alive = check(&channel, "liveness", CallOptions::new()).await;
+            assert_eq!(alive.unwrap(), ServingStatus::Serving);
+            let started = std::time::Instant::now();
+            loop {
+                let ready = check(&channel, "readiness", CallOptions::new()).await;
+                if ready.unwrap() == ServingStatus::Serving {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "the picker did not read its pool"
+                );
+                giong::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the picker did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
 }

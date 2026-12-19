@@ -526,8 +526,11 @@ name = "giong-gateway"
 version = "1.6.26"
 dependencies = [
  "giong",
+ "giong-grpc",
+ "giong-grpc-build",
  "giong-http",
  "giong-json",
+ "giong-proto",
  "giong-tls",
 ]
 

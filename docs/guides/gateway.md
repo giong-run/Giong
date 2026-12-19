@@ -96,6 +96,25 @@ printf %s "$KEY" | sha256sum
 
 Clients send `Authorization: Bearer KEY` or `x-api-key: KEY` (`GIONG-E4407` without one). Each key has its own minute of requests and tokens (`GIONG-E4405`, `GIONG-E4406`, with `Retry-After`). Tokens are counted from the engine's `usage`, prompt tokens read from the cache excluded. The client's key never reaches an engine; a backend's `api_key` is the engine's own.
 
+## In Kubernetes
+
+Where a gateway of the Gateway API Inference Extension routes to an `InferencePool`
+(Envoy Gateway, Istio, kgateway, GKE), the proxy is the cluster's: run only the routing,
+as the pool's endpoint picker.
+
+```sh
+giong-gateway epp --pool-name qwen     # in a pod of the pool's namespace
+```
+
+It tells the proxy which pod gets each request: the one holding the conversation's prompt
+cache, else by the prompt's start, never a pod with more than its share. Its service
+account needs `get` and `watch` on `inferencepools` and `list` and `watch` on `pods`.
+Flags, what it does when pods and the pool change, and what it was tested against:
+[giong-gateway's README](../../giong-gateway/README.md#in-kubernetes-an-endpoint-picker).
+A pool it cannot read is [E4420](../errors/E4420.md), an API server it cannot use
+[E4421](../errors/E4421.md), a proxy that sends what the protocol does not allow
+[E4422](../errors/E4422.md).
+
 ## Watch it
 
 | Where | What |

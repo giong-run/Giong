@@ -374,6 +374,38 @@ jobs:
             exit 1
           fi
 
+  # `giong-gateway epp` against what it is deployed beside, not against
+  # giong's own gRPC client and a stand-in API. Behind a real Envoy
+  # (scripts/epp-envoy.sh): the endpoint picker of the Gateway API Inference
+  # Extension speaks Envoy's ext_proc protocol; Envoy picks the pod the
+  # picker names, over TLS and in the clear, with two pickers, with bodies up
+  # to 5 MB and streamed answers, and counts no failed stream and no message
+  # it did not expect. Then against a real Kubernetes API (scripts/epp-kube.sh:
+  # kube-apiserver and etcd, the InferencePool CRD, a service account with
+  # the Role the picker asks for): pods and the pool change, the API server
+  # restarts and goes silent, the token is replaced, etcd is compacted. The
+  # binaries are checked against their hashes before they run
+  # (scripts/epp-envoy/fetch.sh).
+  epp-envoy:
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - name: "net: fetch Envoy and a Kubernetes API"
+        run: scripts/epp-envoy/fetch.sh "$RUNNER_TEMP/epp"
+      - run: cargo build --release -p giong-gateway --bin giong-gateway
+      - name: Run the picker behind Envoy
+        run: scripts/epp-envoy.sh "$RUNNER_TEMP/epp/envoy" target/release/giong-gateway
+      # As root: the picker runs in a mount namespace of its own, where its
+      # service account is under /var/run/secrets as in a pod.
+      - name: Run the picker against a Kubernetes API
+        run: sudo scripts/epp-kube.sh "$RUNNER_TEMP/epp" target/release/giong-gateway
+
   # HTTP/3 against implementations that are not giong's own, each way, with
   # and without a QPACK dynamic table (scripts/h3-interop.sh): the runner's
   # Chrome loads a page whose script fetches 24 responses at three
@@ -1358,13 +1390,13 @@ jobs:
   # Every job of this workflow passed. One name to require on main, so that
   # the jobs that are not required by themselves (Miri, Kani, the kernels,
   # Docker, the other server versions, loom, h2spec, h3spec, the HTTP/3
-  # interop checks, the lowest dependency versions, the simulation, gVisor,
+  # interop checks, the endpoint picker behind Envoy, the lowest dependency versions, the simulation, gVisor,
   # musl, Linux arm64) hold a merge back as well. When `plan` chose a
   # short set (any pull request, or a merge group that changes no code), the jobs it
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

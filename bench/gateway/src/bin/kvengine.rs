@@ -19,6 +19,13 @@
 //! With every slot busy, a request is refused with `503`, or, with QUEUE
 //! `1`, waits in the engine for a slot, first come first served, as
 //! llama.cpp's server queues its tasks.
+//!
+//! `MOCK_ADDR` is the address it listens on (`127.0.0.1` by default), for
+//! several engines on one port as a pool's pods are. On
+//! `/v1/chat/completions` the events are OpenAI's. `GET /metrics` answers
+//! in vLLM's names what an endpoint picker reads of its pods: the requests
+//! running (busy slots), the requests waiting for a slot, and the share of
+//! the slots that are busy as the cache's usage.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,6 +46,8 @@ struct Engine {
     cached_bytes: u64,
     /// Requests sent while every slot was busy (the gateway should never).
     over: u64,
+    /// Requests waiting for a slot now.
+    waiting: usize,
 }
 
 fn main() -> std::io::Result<()> {
@@ -50,6 +59,8 @@ fn main() -> std::io::Result<()> {
     let gap = Duration::from_micros(a[5].parse().unwrap());
     let keep: usize = a[6].parse().unwrap();
     let queue = a.get(7).is_some_and(|q| q == "1");
+    let addr: std::net::IpAddr =
+        std::env::var("MOCK_ADDR").map_or([127, 0, 0, 1].into(), |a| a.parse().unwrap());
     giong::Builder::new()
         .workers(1)
         .shutdown_on_signals(true)
@@ -62,7 +73,7 @@ fn main() -> std::io::Result<()> {
             }));
             let compute = Rc::new(Mutex::new(()));
             let freed = Rc::new(Notify::new());
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = TcpListener::bind((addr, port)).unwrap();
             Server::new()
                 .max_body_size(64 << 20)
                 .serve(listener, move |req: Request| {
@@ -98,6 +109,21 @@ async fn answer(
             e.busy.iter().filter(|b| **b).count()
         ));
     }
+    if req.path() == "/metrics" {
+        let e = engine.borrow();
+        let busy = e.busy.iter().filter(|b| **b).count();
+        return Response::text(format!(
+            "# TYPE vllm:num_requests_running gauge\n\
+             vllm:num_requests_running{{model_name=\"m\"}} {busy}.0\n\
+             # TYPE vllm:num_requests_waiting gauge\n\
+             vllm:num_requests_waiting{{model_name=\"m\"}} {}.0\n\
+             # TYPE vllm:gpu_cache_usage_perc gauge\n\
+             vllm:gpu_cache_usage_perc{{model_name=\"m\"}} {:.4}\n",
+            e.waiting,
+            busy as f64 / e.busy.len().max(1) as f64
+        ));
+    }
+    let openai = req.path() == "/v1/chat/completions";
     let prompt = req.body().to_vec();
     let mut counted = false;
     let slot = loop {
@@ -112,11 +138,15 @@ async fn answer(
             e.over += 1;
             counted = true;
         }
-        drop(e);
-        match notified {
-            Some(n) => n.await,
-            None => return Response::new(503).body("every slot is busy"),
+        if notified.is_none() {
+            return Response::new(503).body("every slot is busy");
         }
+        e.waiting += 1;
+        drop(e);
+        if let Some(n) = notified {
+            n.await;
+        }
+        engine.borrow_mut().waiting -= 1;
     };
     let (slot, cached) = {
         let mut e = engine.borrow_mut();
@@ -146,9 +176,15 @@ async fn answer(
     let (tx, out) = Body::channel();
     giong::spawn(async move {
         for i in 0..tokens {
-            let event = format!(
-                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"tok{i} \"}}}}\n\n"
-            );
+            let event = if openai {
+                format!(
+                    "data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"tok{i} \"}},\"finish_reason\":null}}]}}\n\n"
+                )
+            } else {
+                format!(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"tok{i} \"}}}}\n\n"
+                )
+            };
             if tx.send(event).await.is_err() {
                 break;
             }
@@ -156,9 +192,15 @@ async fn answer(
                 giong::time::sleep(gap).await;
             }
         }
-        let _ = tx
-            .send("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned())
-            .await;
+        let end = if openai {
+            format!(
+                "data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":{tokens},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                tokens + 12
+            )
+        } else {
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned()
+        };
+        let _ = tx.send(end).await;
         engine.borrow_mut().busy[slot] = false;
         if let Some(f) = freed {
             f.notify_one();

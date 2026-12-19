@@ -109,6 +109,7 @@ mod pq_referee;
 mod receipts;
 mod received;
 mod records;
+mod self_signed;
 mod sys;
 mod user;
 mod vault;
@@ -171,6 +172,7 @@ pub mod sibling {
     pub use crate::receipts::{
         mldsa65_public_key_from_pem, mldsa65_spki_pem, mldsa65_verify, MlDsa65Key, Sha256,
     };
+    pub use crate::self_signed::self_signed;
 }
 
 use std::cell::{Cell, RefCell, RefMut};

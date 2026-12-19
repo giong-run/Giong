@@ -9,6 +9,11 @@
 //! With `MOCK_LOAD_MS` set, it acts as llama.cpp's server loading a model:
 //! it listens at once, and for that many milliseconds answers every request
 //! (`GET /health` too) with `503` and `"Loading model"`.
+//!
+//! `MOCK_ADDR` is the address it listens on (`127.0.0.1` by default), for
+//! several engines on one port as a pool's pods are. `GET /metrics` answers
+//! as an idle vLLM server does (nothing running, nothing waiting), for an
+//! endpoint picker that reads its pods' metrics.
 
 use std::time::{Duration, Instant};
 
@@ -23,12 +28,14 @@ fn main() -> std::io::Result<()> {
     let gap = Duration::from_micros(a[4].parse().unwrap());
     let load = std::env::var("MOCK_LOAD_MS").map_or(0, |ms| ms.parse().unwrap());
     let ready_at = Instant::now() + Duration::from_millis(load);
+    let addr: std::net::IpAddr =
+        std::env::var("MOCK_ADDR").map_or([127, 0, 0, 1].into(), |a| a.parse().unwrap());
     giong::Builder::new()
         .workers(workers)
         .shutdown_on_signals(true)
         .build()?
         .run(move |_| async move {
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = TcpListener::bind((addr, port)).unwrap();
             Server::new()
                 .max_body_size(64 << 20)
                 .serve(listener, move |req: Request| async move {
@@ -37,11 +44,24 @@ fn main() -> std::io::Result<()> {
                             r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#,
                         );
                     }
+                    if req.path() == "/metrics" {
+                        return Response::text(IDLE_METRICS);
+                    }
                     answer(req, tokens, gap)
                 })
                 .await;
         })
 }
+
+/// What vLLM's `/metrics` says of an engine with nothing to do.
+const IDLE_METRICS: &str = "\
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name=\"m\"} 0.0
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name=\"m\"} 0.0
+# TYPE vllm:gpu_cache_usage_perc gauge
+vllm:gpu_cache_usage_perc{model_name=\"m\"} 0.0
+";
 
 fn answer(req: Request, tokens: usize, gap: Duration) -> Response {
     let body = req.body();
