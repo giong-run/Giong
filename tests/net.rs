@@ -419,6 +419,85 @@ fn a_reader_that_keeps_up_gets_a_bulk_transfer_without_copies() {
 }
 
 #[test]
+fn more_streams_that_take_whole_buffers_than_the_pool_has_all_finish() {
+    // Uploads over many connections: each stream reads a head from the
+    // pool (one whole buffer for each receive, once it has read with
+    // `recv_into`) and the body into a buffer of its own. With six times as
+    // many streams as buffers, all with a request waiting, every stream is
+    // served in every round and gets its bytes in order: none is left
+    // behind while the others take the buffers.
+    const STREAMS: usize = 48;
+    const ROUNDS: usize = 30;
+    const HEAD: usize = 100;
+    const BODY: usize = 5000;
+    fn byte(stream: usize, at: usize) -> u8 {
+        ((at % 251) ^ stream) as u8
+    }
+    giong::Builder::new()
+        .recv_buffers(8, 2048)
+        .block_on(async {
+            let before = giong::observe::worker_stats();
+            let (l, addr) = listener();
+            let mut tasks = Vec::new();
+            for i in 0..STREAMS {
+                tasks.push(giong::spawn(async move {
+                    let c = TcpStream::connect(addr).await.unwrap();
+                    for round in 0..ROUNDS {
+                        let from = round * (HEAD + BODY);
+                        let request: Vec<u8> =
+                            (from..from + HEAD + BODY).map(|at| byte(i, at)).collect();
+                        c.write_all(request).await.0.unwrap();
+                        // The answer says which round the server is in.
+                        let (res, answer) = c.read(Vec::with_capacity(1)).await;
+                        assert_eq!(res.unwrap(), 1);
+                        assert_eq!(answer[0] as usize, round);
+                    }
+                }));
+            }
+            for _ in 0..STREAMS {
+                let s = l.accept().await.unwrap();
+                tasks.push(giong::spawn(async move {
+                    let mut got: Vec<u8> = Vec::new();
+                    for round in 0..ROUNDS {
+                        let end = (round + 1) * (HEAD + BODY);
+                        let head = s.recv().await.unwrap();
+                        assert!(!head.is_empty(), "EOF in round {round}");
+                        got.extend_from_slice(&head);
+                        drop(head);
+                        while got.len() < end {
+                            let room = end - got.len();
+                            let (res, buf) = s.recv_into(Vec::with_capacity(room)).await;
+                            assert_ne!(res.unwrap(), 0, "EOF in round {round}");
+                            got.extend_from_slice(&buf);
+                        }
+                        assert_eq!(got.len(), end);
+                        s.write_all(vec![round as u8]).await.0.unwrap();
+                    }
+                    let i = usize::from(got[0]);
+                    assert!(
+                        got.iter().enumerate().all(|(at, &b)| b == byte(i, at)),
+                        "stream {i}"
+                    );
+                }));
+            }
+            let all = async {
+                for t in tasks {
+                    t.await.unwrap();
+                }
+            };
+            timeout(Duration::from_secs(60), all)
+                .await
+                .expect("streams starved for buffers did not all finish");
+            drop(l);
+            sleep(Duration::from_millis(50)).await;
+            let stats = giong::observe::worker_stats();
+            assert_eq!(stats.tracked_ops, before.tracked_ops, "{stats:?}");
+            assert_eq!(stats.free_recv_buffers, stats.recv_buffers, "{stats:?}");
+        })
+        .unwrap();
+}
+
+#[test]
 #[cfg(unix)]
 fn readers_that_stop_reading_hold_a_bounded_amount_of_memory() {
     // Peers that keep sending to tasks that read once and then stop (an
