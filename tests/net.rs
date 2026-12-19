@@ -2155,3 +2155,62 @@ fn max_send_delay_sends_during_a_turn_of_cpu_heavy_tasks() {
         arrived.saturating_duration_since(turn_end)
     );
 }
+
+// On Windows the listener's share of its address still keeps them (the
+// other half of this, as for `recv_from` in tests/udp.rs).
+#[cfg(not(windows))]
+#[test]
+fn an_accept_given_up_leaves_no_waker_with_the_listener() {
+    // As `a_receive_given_up_leaves_no_waker_with_the_socket` (tests/udp.rs):
+    // a listener nobody connects to, and tasks that give their accept up.
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+    struct Quiet;
+    impl Wake for Quiet {
+        fn wake(self: Arc<Self>) {}
+    }
+    giong::block_on(async {
+        let (listener, _) = listener();
+        let wakers: Vec<Arc<Quiet>> = (0..100).map(|_| Arc::new(Quiet)).collect();
+        for w in &wakers {
+            let waker = Waker::from(w.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut accept = std::pin::pin!(listener.accept());
+            assert!(accept.as_mut().poll(&mut cx).is_pending());
+        }
+        let held = || -> usize { wakers.iter().map(|w| Arc::strong_count(w) - 1).sum() };
+        let start = std::time::Instant::now();
+        while held() != 0 && start.elapsed() < Duration::from_secs(5) {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(held(), 0, "wakers of accepts that were given up");
+    });
+}
+
+#[test]
+fn two_tasks_that_accept_on_one_listener_each_get_a_connection() {
+    // Under io_uring the listener kept one waker, the latest: the task
+    // that waited first was never woken, with a connection waiting.
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let listener = listener.clone();
+                giong::spawn(async move { listener.accept().await.map(drop) })
+            })
+            .collect();
+        // Both wait.
+        sleep(Duration::from_millis(50)).await;
+        let _first = std::net::TcpStream::connect(addr).unwrap();
+        let _second = std::net::TcpStream::connect(addr).unwrap();
+        for (i, task) in tasks.into_iter().enumerate() {
+            timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap_or_else(|_| panic!("task {i} was not woken for its connection"))
+                .unwrap()
+                .unwrap();
+        }
+    });
+}

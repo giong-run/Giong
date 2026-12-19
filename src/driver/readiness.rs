@@ -191,6 +191,20 @@ impl Readers {
         }
     }
 
+    /// Takes `waker`'s task off the list, if it is on it: a wait that was
+    /// given up (see [`Readiness::give_up`]).
+    fn remove(&mut self, waker: &Waker) {
+        match &self.first {
+            None => {}
+            Some(first) if first.will_wake(waker) => self.first = self.rest.pop(),
+            Some(_) => {
+                if let Some(at) = self.rest.iter().position(|w| w.will_wake(waker)) {
+                    self.rest.swap_remove(at);
+                }
+            }
+        }
+    }
+
     /// Wakes every waiting task.
     #[inline(always)]
     fn wake(&mut self) {
@@ -245,7 +259,7 @@ fn leave_set<P: Poller>(poller: &P, reg: &mut Registration, fd: RawFd) -> bool {
 pub(crate) const MAX_EVENTS: usize = 1024;
 
 /// Which readiness an operation waits for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Dir {
     Read,
     Write,
@@ -277,6 +291,9 @@ struct Registration {
     gen: u32,
     readers: Readers,
     writers: Vec<Waker>,
+    /// The single operations that wait for the descriptor, to read and to
+    /// write (see [`Waits`]). At `u16::MAX` a count stays there.
+    waits: [u16; 2],
     /// In the poller's set. A busy datagram socket leaves it (see
     /// [`QUIET_AFTER`]) and comes back when a task has to wait for it.
     armed: bool,
@@ -297,6 +314,35 @@ struct Registration {
     stops_short: bool,
 }
 
+impl Registration {
+    /// One single operation fewer waits for the descriptor.
+    #[inline(always)]
+    fn one_less(&mut self, write: bool) {
+        let count = &mut self.waits[usize::from(write)];
+        if *count != u16::MAX {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// Takes the place of `waker`'s task off the list of a wait that was
+    /// given up. The list holds a task once, whatever number of its
+    /// operations wait: if other operations still wait for the descriptor,
+    /// one of them may be this task's too, so the task is woken, and polls
+    /// what it still waits on, which puts it back on the list.
+    fn leave(&mut self, write: bool, waker: &Waker) {
+        if write {
+            if let Some(at) = self.writers.iter().position(|w| w.will_wake(waker)) {
+                self.writers.swap_remove(at);
+            }
+        } else {
+            self.readers.remove(waker);
+        }
+        if self.waits[usize::from(write)] != 0 {
+            waker.wake_by_ref();
+        }
+    }
+}
+
 enum Lifecycle {
     Waiting(Waker),
     Done(i32),
@@ -309,9 +355,34 @@ enum Lifecycle {
     },
 }
 
+/// Where a single operation waits: its place among the tasks its
+/// descriptor wakes.
+///
+/// The lists of a [`Registration`] hold each waiting task once and are
+/// emptied when the descriptor becomes ready. An operation whose future is
+/// dropped before that (a receive under a timeout) would leave its task
+/// there until then: on a socket that stays silent, one for every task that
+/// ever waited on it, each keeping its task's memory, and each compared
+/// with every newcomer. So the operation remembers what it put there, and
+/// [`Readiness::give_up`] takes it out again.
+struct Waits {
+    fd: RawFd,
+    /// The registration's `gen`: a descriptor number closed and used again
+    /// is another registration.
+    gen: u32,
+    write: bool,
+    waker: Waker,
+}
+
 enum EOp {
     /// Waits for its descriptor; tried again when its future is polled.
-    Ready { io: Io, connecting: bool },
+    Ready {
+        io: Io,
+        connecting: bool,
+        /// Set once an attempt had to wait, unless it waits as the
+        /// descriptor's one reader ([`Dir::Alone`]).
+        waits: Option<Waits>,
+    },
     /// Runs on a blocking thread, on descriptor `fd` (-1 for none).
     Blocking {
         state: Lifecycle,
@@ -628,6 +699,7 @@ impl<P: Poller> Readiness<P> {
             gen,
             readers: Readers::default(),
             writers: Vec::new(),
+            waits: [0; 2],
             armed: true,
             datagrams: 0,
             dry,
@@ -776,6 +848,70 @@ impl<P: Poller> Readiness<P> {
             return;
         }
         reg.readers.only(waker);
+    }
+
+    /// Operation `key` waits for `fd` in direction `dir`, with `waker` in
+    /// the descriptor's list (see [`Waits`]).
+    #[inline(always)]
+    fn waits_on(&mut self, key: usize, fd: RawFd, dir: Dir, waker: &Waker) {
+        if dir == Dir::Alone {
+            // One waker at a time, which the next reader replaces.
+            return;
+        }
+        let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) else {
+            return;
+        };
+        let Some(EOp::Ready { waits, .. }) = self.ops.get_mut(key) else {
+            return;
+        };
+        let write = dir == Dir::Write;
+        let old = match waits {
+            Some(w) if w.fd == fd && w.gen == reg.gen && w.write == write => {
+                if !w.waker.will_wake(waker) {
+                    // Polled by another task: the first one's place goes.
+                    let old = mem::replace(&mut w.waker, waker.clone());
+                    reg.leave(write, &old);
+                }
+                return;
+            }
+            _ => {
+                let count = &mut reg.waits[usize::from(write)];
+                *count = count.saturating_add(1);
+                waits.replace(Waits {
+                    fd,
+                    gen: reg.gen,
+                    write,
+                    waker: waker.clone(),
+                })
+            }
+        };
+        // Waited elsewhere before: an operation in two steps.
+        if let Some(old) = old {
+            self.give_up(&old);
+        }
+    }
+
+    /// An operation that waited as `waits` says is done: it is no longer
+    /// one of those its descriptor wakes. Its task's place stays: the
+    /// event that the operation's result came with empties the list.
+    #[inline(always)]
+    fn waits_no_more(&mut self, waits: &Waits) {
+        if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(waits.fd as usize) {
+            if reg.gen == waits.gen {
+                reg.one_less(waits.write);
+            }
+        }
+    }
+
+    /// An operation that waited as `waits` says was dropped: its task's
+    /// place in the descriptor's list goes with it.
+    fn give_up(&mut self, waits: &Waits) {
+        if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(waits.fd as usize) {
+            if reg.gen == waits.gen {
+                reg.one_less(waits.write);
+                reg.leave(waits.write, &waits.waker);
+            }
+        }
     }
 
     /// Closes a descriptor the caller gives up: now, or when the last
@@ -1017,6 +1153,7 @@ impl<P: Poller> Readiness<P> {
             let key = self.ops.insert(EOp::Ready {
                 io: *io,
                 connecting: false,
+                waits: None,
             });
             waker.wake_by_ref();
             return Start::Submitted(key);
@@ -1028,6 +1165,7 @@ impl<P: Poller> Readiness<P> {
                 let key = self.ops.insert(EOp::Ready {
                     io: *io,
                     connecting,
+                    waits: None,
                 });
                 // The first step is always taken.
                 self.retries.schedule(key, waker, nobufs::endless(res));
@@ -1038,8 +1176,10 @@ impl<P: Poller> Readiness<P> {
                 let key = self.ops.insert(EOp::Ready {
                     io: *io,
                     connecting,
+                    waits: None,
                 });
                 self.wait(fd, dir, waker);
+                self.waits_on(key, fd, dir, waker);
                 Start::Submitted(key)
             }
         }
@@ -1112,7 +1252,7 @@ impl<P: Poller> Readiness<P> {
 
     pub(crate) fn poll_op(&mut self, key: usize, waker: &Waker) -> Poll<(i32, u32)> {
         let (io, mut connecting) = match self.ops.get_mut(key) {
-            Some(EOp::Ready { io, connecting }) => (*io, *connecting),
+            Some(EOp::Ready { io, connecting, .. }) => (*io, *connecting),
             Some(EOp::Blocking {
                 state: Lifecycle::Done(res),
                 ..
@@ -1147,7 +1287,12 @@ impl<P: Poller> Readiness<P> {
                 if self.retry_later(key, &io, connecting, res, waker) {
                     return Poll::Pending;
                 }
-                self.ops.remove(key);
+                if let Some(EOp::Ready {
+                    waits: Some(waits), ..
+                }) = self.ops.remove(key)
+                {
+                    self.waits_no_more(&waits);
+                }
                 Poll::Ready((res, 0))
             }
             Attempt::Wait(fd, dir) => {
@@ -1157,6 +1302,7 @@ impl<P: Poller> Readiness<P> {
                 #[cfg(any(target_os = "macos", giong_inject_enobufs))]
                 self.retries.forget(key);
                 self.wait(fd, dir, waker);
+                self.waits_on(key, fd, dir, waker);
                 Poll::Pending
             }
         }
@@ -1224,7 +1370,12 @@ impl<P: Poller> Readiness<P> {
             }
             Some(EOp::Ready { .. }) => {
                 // Nothing is using the resources any more.
-                self.ops.remove(key);
+                if let Some(EOp::Ready {
+                    waits: Some(waits), ..
+                }) = self.ops.remove(key)
+                {
+                    self.give_up(&waits);
+                }
                 #[cfg(any(target_os = "macos", giong_inject_enobufs))]
                 self.retries.forget(key);
                 if let Some(data) = data {
@@ -1756,6 +1907,27 @@ impl<P: Poller> Readiness<P> {
             _ => false,
         });
         self.quieting = quieting;
+    }
+
+    /// A task gives up its wait on multishot operation `key`: an accept or
+    /// a receive on a datagram socket, which several tasks may wait on (a
+    /// stream's receive has one waker at a time). `true` if single
+    /// operations wait to read the socket too: one of them may be this
+    /// task's, and has lost its place with this one (see
+    /// [`Registration::leave`]).
+    pub(crate) fn leave_multi(&mut self, key: usize, waker: &Waker) -> bool {
+        let Some(EOp::Multi {
+            io: Some(MultiIo::Accept { fd } | MultiIo::RecvMsg { fd, .. }),
+            ..
+        }) = self.ops.get(key)
+        else {
+            return false;
+        };
+        let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(*fd as usize) else {
+            return false;
+        };
+        reg.readers.remove(waker);
+        reg.waits[0] != 0
     }
 
     pub(crate) fn drop_multi(&mut self, key: usize) {

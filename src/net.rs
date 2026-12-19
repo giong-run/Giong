@@ -381,18 +381,31 @@ enum Stopped {
 
 /// A task's place among those waiting on one [`MultiSlot`], for a future
 /// that polls it. Several tasks may wait on the same datagram socket; each
-/// completion wakes one of them. A future
-/// dropped while it waits gives its place up, and if it was woken for a
-/// completion it did not take, the next waiting task is woken for it, so
-/// that no completion is left with nobody woken for it.
+/// completion wakes one of them (under io_uring; a readiness driver wakes
+/// them all).
+///
+/// A future dropped while it waits gives its task's place up. The drivers
+/// keep a task once, whatever number of its futures wait on the socket: if
+/// other futures wait there (`others` counts them all), one of them may be
+/// the same task's and has lost its place with this one, so the task is
+/// woken, and polls what it still waits on, which puts it back. And if the
+/// task was woken for a completion the future did not take, the next
+/// waiting task is woken for it, so that no completion is left with nobody
+/// woken for it.
 pub(crate) struct Waiting<'a> {
     slot: &'a MultiSlot,
+    /// The futures that wait on the socket's receive at the moment.
+    others: &'a Cell<u32>,
     waker: Option<Waker>,
 }
 
 impl<'a> Waiting<'a> {
-    pub(crate) fn new(slot: &'a MultiSlot) -> Self {
-        Self { slot, waker: None }
+    pub(crate) fn new(slot: &'a MultiSlot, others: &'a Cell<u32>) -> Self {
+        Self {
+            slot,
+            others,
+            waker: None,
+        }
     }
 
     /// Records the outcome of one poll of the slot.
@@ -400,30 +413,52 @@ impl<'a> Waiting<'a> {
         match poll {
             Poll::Pending => match &self.waker {
                 Some(w) if w.will_wake(cx.waker()) => {}
-                _ => self.waker = Some(cx.waker().clone()),
+                Some(_) => {
+                    // Polled by another task than before: the place of
+                    // the first one goes.
+                    let old = self.waker.replace(cx.waker().clone());
+                    self.leave(old.as_ref().expect("matched above"), 1);
+                }
+                None => {
+                    self.others.set(self.others.get() + 1);
+                    self.waker = Some(cx.waker().clone());
+                }
             },
-            // Served: the driver took the waker off the list.
-            Poll::Ready(_) => self.waker = None,
+            // Served: the driver took the waker off the list (io_uring), or
+            // takes it off with the event the datagram came with.
+            Poll::Ready(_) => {
+                if self.waker.take().is_some() {
+                    self.others.set(self.others.get() - 1);
+                }
+            }
+        }
+    }
+
+    /// The task of `waker` no longer waits through this future, which is
+    /// `own` of the futures counted.
+    fn leave(&self, waker: &Waker, own: u32) {
+        let left = runtime::try_with_worker(|w| {
+            let (key, uid) = self.slot.key.get()?;
+            if uid != w.shared.uid {
+                return None;
+            }
+            // Borrowed only while the driver itself drops futures, which
+            // it does not do for these.
+            let mut driver = w.driver.try_borrow_mut().ok()?;
+            Some(driver.leave_multi(key, waker))
+        });
+        if left.flatten() == Some(true) || self.others.get() > own {
+            waker.wake_by_ref();
         }
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let Some(waker) = self.waker.take() else {
-            return;
-        };
-        runtime::try_with_worker(|w| {
-            if let Some((key, uid)) = self.slot.key.get() {
-                if uid == w.shared.uid {
-                    // Borrowed only while the driver itself drops futures,
-                    // which it does not do for these.
-                    if let Ok(mut driver) = w.driver.try_borrow_mut() {
-                        driver.leave_multi(key, &waker);
-                    }
-                }
-            }
-        });
+        if let Some(waker) = self.waker.take() {
+            self.others.set(self.others.get() - 1);
+            self.leave(&waker, 0);
+        }
     }
 }
 
@@ -514,6 +549,8 @@ pub(crate) fn nonblocking_known(sock: &Socket) {
 pub(crate) struct ListenSocket {
     sock: ManuallyDrop<Socket>,
     accept: MultiSlot,
+    /// The `accept` futures that wait at the moment.
+    acceptors: Cell<u32>,
     /// A socket handed down by `giong dev`: it stops accepting when told to
     /// (see `inherit`).
     #[cfg(unix)]
@@ -532,6 +569,7 @@ impl ListenSocket {
         Self {
             sock: ManuallyDrop::new(sock),
             accept: MultiSlot::new(MultiKind::Accept),
+            acceptors: Cell::new(0),
             #[cfg(unix)]
             inherited: None,
             _not_send: PhantomData,
@@ -551,7 +589,19 @@ impl ListenSocket {
     }
 
     pub(crate) async fn accept(&self) -> io::Result<StreamSocket> {
-        poll_fn(|cx| self.poll_accept(cx).map_ok(StreamSocket::accepted)).await
+        let mut waiting = self.waiting();
+        poll_fn(|cx| {
+            let poll = self.poll_accept(cx).map_ok(StreamSocket::accepted);
+            waiting.polled(&poll, cx);
+            poll
+        })
+        .await
+    }
+
+    /// The place of one `accept` future among the tasks that wait on the
+    /// listener (see [`Waiting`]).
+    pub(crate) fn waiting(&self) -> Waiting<'_> {
+        Waiting::new(&self.accept, &self.acceptors)
     }
 
     /// The next accepted socket, not yet tied to this worker.
@@ -1995,10 +2045,17 @@ impl TcpListener {
     /// persistent error such as `EMFILE` this returns the error on every call,
     /// so back off (e.g. [`sleep`](crate::time::sleep)) before retrying.
     pub async fn accept(&self) -> io::Result<TcpStream> {
-        let inner = match &self.balance {
-            None => poll_fn(|cx| self.poll_next(cx)).await?,
-            Some(member) => poll_fn(|cx| member.poll_accept(cx, |cx| self.poll_next(cx))).await?,
-        };
+        let mut waiting = self.inner.waiting();
+        let inner = poll_fn(|cx| {
+            let poll = match &self.balance {
+                None => self.poll_next(cx),
+                Some(member) => member.poll_accept(cx, |cx| self.poll_next(cx)),
+            };
+            waiting.polled(&poll, cx);
+            poll
+        })
+        .await?;
+        drop(waiting);
         Ok(TcpStream {
             inner: StreamSocket::accepted(inner),
             #[cfg(feature = "unstable-grants")]

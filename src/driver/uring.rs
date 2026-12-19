@@ -293,9 +293,10 @@ struct Multi {
     /// The task waiting for a completion; with `shared`, the one that has
     /// waited longest (the others wait in [`Uring::more_waiters`]).
     waker: Option<Waker>,
-    /// Several tasks may wait at once (a datagram socket). Otherwise the
-    /// latest poll's waker replaces the one before, as one reader is
-    /// expected and a stale waker must not take the reader's wake-up.
+    /// Several tasks may wait at once (a datagram socket, a listener).
+    /// Otherwise the latest poll's waker replaces the one before, as one
+    /// reader is expected and a stale waker must not take the reader's
+    /// wake-up.
     shared: bool,
     /// An SQE is in flight and may still produce completions.
     armed: bool,
@@ -1802,7 +1803,7 @@ impl Uring {
 
     pub(crate) fn arm_multi(&mut self, key: usize, io: MultiIo) {
         let stream_ring = self.stream_ring();
-        let shared = matches!(io, MultiIo::RecvMsg { .. });
+        let shared = matches!(io, MultiIo::RecvMsg { .. } | MultiIo::Accept { .. });
         let io = match io {
             // Readers are not keeping up and their data is piling up on the
             // heap: take no more than the reader asks for.
@@ -1951,8 +1952,8 @@ impl Uring {
     }
 
     /// [`poll_multi`](Self::poll_multi) for an operation several tasks wait
-    /// on (a datagram socket). Out of line, so that the path every stream
-    /// takes stays as small as it was.
+    /// on (a datagram socket, a listener). Out of line, so that the path
+    /// every stream takes stays as small as it was.
     #[inline(never)]
     fn poll_shared(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {

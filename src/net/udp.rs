@@ -530,6 +530,8 @@ impl std::fmt::Debug for Datagram {
 pub struct UdpSocket {
     sock: ManuallyDrop<Socket>,
     recv: MultiSlot,
+    /// The `recv_from` futures that wait at the moment.
+    receivers: std::cell::Cell<u32>,
     /// Receives take control messages (GRO, ECN): set before the first
     /// `recv_from`.
     #[cfg(feature = "unstable-udp-offload")]
@@ -696,6 +698,7 @@ impl UdpSocket {
         Self {
             sock: ManuallyDrop::new(sock),
             recv: MultiSlot::new(MultiKind::Recv),
+            receivers: std::cell::Cell::new(0),
             #[cfg(feature = "unstable-udp-offload")]
             control: std::cell::Cell::new(false),
             held: None,
@@ -753,7 +756,7 @@ impl UdpSocket {
     /// in the meantime is returned by the next call. As always with UDP, the
     /// kernel drops datagrams when the socket is not read fast enough.
     pub async fn recv_from(&self) -> io::Result<(Datagram, SocketAddr)> {
-        let mut waiting = super::Waiting::new(&self.recv);
+        let mut waiting = super::Waiting::new(&self.recv, &self.receivers);
         poll_fn(|cx| {
             let poll = self.poll_recv_from(cx);
             waiting.polled(&poll, cx);

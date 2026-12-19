@@ -1559,16 +1559,31 @@ impl Driver {
     }
 
     /// A future that waited on multishot operation `key` with `waker` was
-    /// dropped (see `net::Waiting`).
-    pub(crate) fn leave_multi(&mut self, key: usize, waker: &Waker) {
+    /// dropped, and no other of its task waits on it (see `net::Waiting`).
+    /// `true` if the task has to be woken: something else of its may have
+    /// waited on the same socket in its place (see
+    /// `Readiness::leave_multi`).
+    pub(crate) fn leave_multi(&mut self, key: usize, waker: &Waker) -> bool {
         #[cfg(feature = "unstable-record")]
         if crate::record::replaying() {
-            return;
+            return false;
         }
-        // A readiness edge wakes every waiting task.
-        split!(self, d => d.leave_multi(key, waker), {
-            let _ = (key, waker);
-        })
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(d) => {
+                d.leave_multi(key, waker);
+                false
+            }
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.leave_multi(key, waker),
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(d) => d.leave_multi(key, waker),
+            #[cfg(windows)]
+            Driver::Iocp(_) => {
+                let _ = (key, waker);
+                false
+            }
+        }
     }
 
     /// The owner of a multishot operation (listener, stream) goes away.

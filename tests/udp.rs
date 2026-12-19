@@ -1674,3 +1674,118 @@ fn a_busy_socket_that_goes_quiet_still_wakes_its_receiver() {
         }
     });
 }
+
+/// A waker that does nothing, whose copies can be counted.
+struct Quiet;
+
+impl std::task::Wake for Quiet {
+    fn wake(self: Arc<Self>) {}
+}
+
+/// Waits (up to 5 s) for the copies of `wakers` held elsewhere to go, and
+/// returns how many are left.
+async fn copies_left(wakers: &[Arc<Quiet>]) -> usize {
+    let held = || -> usize { wakers.iter().map(|w| Arc::strong_count(w) - 1).sum() };
+    let start = std::time::Instant::now();
+    // A receive under way in the kernel is cancelled there first.
+    while held() != 0 && start.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(1)).await;
+    }
+    held()
+}
+
+#[test]
+fn a_receive_given_up_leaves_no_waker_with_the_socket() {
+    // A socket that stays silent, and a hundred tasks that each wait on it
+    // for a while (an upstream that is down, a request each): what waited
+    // must be gone when the wait is, not kept until a datagram comes. The
+    // readiness drivers kept every one, each with its task's memory, and
+    // compared each newcomer with all of them.
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    giong::block_on(async {
+        // On Windows the socket's inbox still keeps the wakers of
+        // `recv_from` (the other half of this, after #1047's fix).
+        let pooled: &[bool] = if cfg!(windows) {
+            &[false]
+        } else {
+            &[false, true]
+        };
+        for &pooled in pooled {
+            let (sock, _) = socket();
+            let wakers: Vec<Arc<Quiet>> = (0..100).map(|_| Arc::new(Quiet)).collect();
+            for w in &wakers {
+                let waker = Waker::from(w.clone());
+                let mut cx = Context::from_waker(&waker);
+                if pooled {
+                    let mut receive = std::pin::pin!(sock.recv_from());
+                    assert!(receive.as_mut().poll(&mut cx).is_pending());
+                } else {
+                    let mut receive = std::pin::pin!(sock.read_from(Vec::with_capacity(64)));
+                    assert!(receive.as_mut().poll(&mut cx).is_pending());
+                }
+            }
+            assert_eq!(
+                copies_left(&wakers).await,
+                0,
+                "wakers of receives that were given up (recv_from: {pooled})"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_receive_given_up_leaves_the_tasks_other_receive_waiting() {
+    // One task with two receives on a socket (two answers awaited, each
+    // under its own timeout) gives one up. The drivers keep a task once
+    // among those the socket wakes: the receive that goes must not take
+    // the place the other one still needs. Under io_uring it did, and the
+    // datagram that came afterwards woke nobody.
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    giong::block_on(async {
+        for pooled in [false, true] {
+            let (sock, addr) = socket();
+            let sock = Rc::new(sock);
+            let receiver = sock.clone();
+            let task = giong::spawn(async move {
+                let receive = || async {
+                    if pooled {
+                        receiver.recv_from().await.map(|(d, _)| d.to_vec())
+                    } else {
+                        let (res, buf) = receiver.read_from(Vec::with_capacity(64)).await;
+                        res.map(|_| buf)
+                    }
+                };
+                let mut kept = std::pin::pin!(receive());
+                let mut given_up = Some(Box::pin(receive()));
+                let mut polls = 0;
+                poll_fn(|cx| {
+                    polls += 1;
+                    // The one that stays is polled first each time; the
+                    // other is polled once and dropped the second time.
+                    if let Poll::Ready(got) = kept.as_mut().poll(cx) {
+                        return Poll::Ready(got);
+                    }
+                    if let Some(mut other) = given_up.take() {
+                        if polls == 1 {
+                            assert!(other.as_mut().poll(cx).is_pending());
+                            given_up = Some(other);
+                            cx.waker().wake_by_ref();
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await
+            });
+            sleep(Duration::from_millis(50)).await;
+            let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            client.send_to(b"answer", addr).unwrap();
+            // The task is not polled from here: only its own wake-up ends it.
+            let got = timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap_or_else(|_| panic!("the receive was not woken (recv_from: {pooled})"));
+            assert_eq!(got.unwrap().unwrap(), b"answer");
+        }
+    });
+}
