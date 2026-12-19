@@ -4911,6 +4911,81 @@ mod tests {
         }
     }
 
+    /// A stream that goes away while its receive waits for a buffer takes
+    /// the receive out of the queue as it goes, wherever in the queue it
+    /// is: the queue never holds a receive without an operation.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_that_goes_away_takes_its_waiting_receive_out_of_the_queue() {
+        use crate::driver::Driver;
+        use crate::net::{TcpListener, TcpStream};
+        use crate::time::timeout;
+
+        fn waiting() -> usize {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                Driver::Uring(u) => u.starved_recvs.live,
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            })
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(2, 1024)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut held = Vec::new();
+                let mut clients = Vec::new();
+                let mut readers = Vec::new();
+                let mut waiters = Vec::new();
+                for i in 0..5u8 {
+                    let c = TcpStream::connect(addr).await.unwrap();
+                    let s = listener.accept().await.unwrap();
+                    // `recv_into` first: the stream's receives take whole
+                    // buffers from now on.
+                    c.write_all(vec![i; 8]).await.0.unwrap();
+                    let (res, _) = s.recv_into(Vec::with_capacity(8)).await;
+                    assert_eq!(res.unwrap(), 8);
+                    c.write_all(vec![i; 100]).await.0.unwrap();
+                    clients.push(c);
+                    if i < 2 {
+                        // Two readers keep both buffers.
+                        held.push(s.recv().await.unwrap());
+                        readers.push(s);
+                    } else {
+                        waiters.push(s);
+                    }
+                }
+                // The other three wait for one, in this order; a receive
+                // whose future is dropped keeps its place.
+                for s in &waiters {
+                    let gave_up = timeout(Duration::from_millis(5), s.recv()).await;
+                    assert!(gave_up.is_err());
+                }
+                assert_eq!(waiting(), 3);
+                // From the middle of the queue, then from its front.
+                drop(waiters.remove(1));
+                assert_eq!(waiting(), 2);
+                drop(waiters.remove(0));
+                assert_eq!(waiting(), 1);
+                // The one that is left gets the first buffer that comes back.
+                drop(held.pop());
+                let data = timeout(Duration::from_secs(5), waiters[0].recv())
+                    .await
+                    .expect("the receive left in the queue was not served")
+                    .unwrap();
+                assert!(!data.is_empty() && data.iter().all(|&b| b == 4));
+                assert_eq!(waiting(), 0);
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
     /// A runtime that ends while receives wait for a buffer in the driver:
     /// nothing of them is in the kernel, and the worker shuts down as with
     /// none.
