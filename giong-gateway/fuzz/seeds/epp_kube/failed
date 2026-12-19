@@ -1,0 +1,2 @@
+@{"type": "ERROR", "object": {"kind": "Status", "code": 500, "message": "etcdserver: request timed out"}}
+{"type": "RENAMED", "object": {}}

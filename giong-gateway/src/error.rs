@@ -76,6 +76,18 @@ pub enum ErrorKind {
     /// `GIONG-E4418`: the gateway was to seal its process
     /// ([`Builder::seal`](crate::Builder::seal)) and could not.
     SealFailed,
+    /// `GIONG-E4420`: `giong-gateway epp` cannot read its `InferencePool`:
+    /// there is none by that name, the pod's service account may not read
+    /// it, it selects no pods or names no port, or its pods were not read
+    /// yet.
+    PoolUnreadable,
+    /// `GIONG-E4421`: `giong-gateway epp` cannot use the Kubernetes API: it
+    /// does not run in a pod (no service account token), the API server
+    /// cannot be reached, or its answer is not what the API gives.
+    KubernetesApiFailed,
+    /// `GIONG-E4422`: the proxy sent `giong-gateway epp` an external
+    /// processing message that is not valid, or out of order.
+    InvalidProxyMessage,
 }
 
 impl ErrorKind {
@@ -100,6 +112,9 @@ impl ErrorKind {
         ErrorKind::ReceiptsUnavailable,
         ErrorKind::NoReceipt,
         ErrorKind::SealFailed,
+        ErrorKind::PoolUnreadable,
+        ErrorKind::KubernetesApiFailed,
+        ErrorKind::InvalidProxyMessage,
     ];
 
     /// The number in the kind's code: 4401 for `GIONG-E4401`.
@@ -124,6 +139,9 @@ impl ErrorKind {
             ErrorKind::ReceiptsUnavailable => 4416,
             ErrorKind::NoReceipt => 4417,
             ErrorKind::SealFailed => 4418,
+            ErrorKind::PoolUnreadable => 4420,
+            ErrorKind::KubernetesApiFailed => 4421,
+            ErrorKind::InvalidProxyMessage => 4422,
         }
     }
 
@@ -151,6 +169,11 @@ impl ErrorKind {
             ErrorKind::ReceiptsUnavailable => "signed receipts cannot start",
             ErrorKind::NoReceipt => "the gateway has no such receipt",
             ErrorKind::SealFailed => "the gateway's process could not be sealed",
+            ErrorKind::PoolUnreadable => "the endpoint picker cannot read its inference pool",
+            ErrorKind::KubernetesApiFailed => "the endpoint picker cannot use the Kubernetes API",
+            ErrorKind::InvalidProxyMessage => {
+                "the proxy sent the endpoint picker an invalid message"
+            }
         }
     }
 
@@ -228,6 +251,25 @@ impl ErrorKind {
                  without seccomp filters, or in a container that forbids installing them, leave \
                  seal off"
             }
+            ErrorKind::PoolUnreadable => {
+                "name an InferencePool (inference.networking.k8s.io/v1) of the picker's own \
+                 namespace that has a selector and a target port, and give the picker's \
+                 service account a Role that may get and watch inferencepools and list and \
+                 watch pods there; a request that comes before the pods were first read is \
+                 answered 503 and may be tried again"
+            }
+            ErrorKind::KubernetesApiFailed => {
+                "run the picker in a pod whose service account token is mounted \
+                 (automountServiceAccountToken), and let it reach the API server \
+                 (KUBERNETES_SERVICE_HOST, a NetworkPolicy that allows it); the picker keeps \
+                 the pods it read last and tries again by itself"
+            }
+            ErrorKind::InvalidProxyMessage => {
+                "configure the proxy's external processing filter as the Endpoint Picker \
+                 Protocol asks: request headers sent, request and response bodies in \
+                 FULL_DUPLEX_STREAMED mode, trailers sent; the proxy's own failure mode \
+                 (the pool's endpointPickerRef.failureMode) decides what the request gets"
+            }
         }
     }
 
@@ -244,7 +286,10 @@ impl ErrorKind {
             ErrorKind::EngineTimeout => 504,
             ErrorKind::EngineLaunchFailed
             | ErrorKind::EngineNotReady
-            | ErrorKind::EngineNotFound => 503,
+            | ErrorKind::EngineNotFound
+            | ErrorKind::PoolUnreadable
+            | ErrorKind::KubernetesApiFailed => 503,
+            ErrorKind::InvalidProxyMessage => 500,
         }
     }
 

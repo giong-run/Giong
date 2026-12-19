@@ -169,6 +169,8 @@ jobs:
           { "crate": "giong-gateway", "target": "translate_request" }
           { "crate": "giong-gateway", "target": "translate_stream" }
           { "crate": "giong-gateway", "target": "usage" }
+          { "crate": "giong-gateway", "target": "epp_kube" }
+          { "crate": "giong-gateway", "target": "epp_exchange" }
           { "crate": "giong-grpc", "target": "gzip" }
           { "crate": "giong-grpc", "target": "timeout" }
           { "crate": "giong-grpc", "target": "status_message" }

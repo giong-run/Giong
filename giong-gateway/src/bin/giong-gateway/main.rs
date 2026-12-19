@@ -4,13 +4,15 @@
 //! giong-gateway [--config gateway.json] [--listen 127.0.0.1:4000]
 //! giong-gateway serve <model> [--engine llama.cpp|ollama|mlx|vllm|sglang] [--port 4000]
 //! giong-gateway verify-receipt --public-key public-key.pem receipt.json
+//! giong-gateway epp --pool-name <InferencePool> [--pool-namespace <namespace>]
 //! ```
 //!
 //! The first serves the models of a configuration file
 //! (`Gateway::from_config`); the second finds an engine for one model,
 //! has the gateway start it on the first request, and serves it on
 //! loopback. The third checks a signed receipt offline (exit status 0
-//! when it holds, 1 when it does not). Errors are printed as their
+//! when it holds, 1 when it does not). The fourth is an endpoint picker
+//! for a Kubernetes `InferencePool` (`giong-gateway epp --help`). Errors are printed as their
 //! `GIONG-E44xx` code, with the fix, and the exit status is 2 whenever it
 //! could not serve, as for the `giong` command's failures.
 
@@ -25,6 +27,7 @@ const USAGE: &str = "\
 giong-gateway [--config <file>] [--listen <addr>]
 giong-gateway serve <model> [--engine <engine>] [--port <port>]
 giong-gateway verify-receipt --public-key <file> <receipt.json>
+giong-gateway epp --pool-name <name> [...]   (giong-gateway epp --help)
 
 Serves OpenAI's API (/v1/chat/completions, /v1/completions, /v1/models)
 and Anthropic's (/v1/messages) in front of local model engines.
@@ -50,15 +53,18 @@ struct Usage(String);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let epp = args.first().map(String::as_str) == Some("epp");
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        print!("{}", if epp { giong_gateway::EPP_USAGE } else { USAGE });
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("giong-gateway {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let run = if args.first().map(String::as_str) == Some("serve") {
+    let run = if epp {
+        Ok(epp_command(&args[1..]))
+    } else if args.first().map(String::as_str) == Some("serve") {
         serve_command(&args[1..])
     } else if args.first().map(String::as_str) == Some("verify-receipt") {
         match verify_command(&args[1..]) {
@@ -244,6 +250,38 @@ fn listen_addr(text: &str) -> Result<SocketAddr, Usage> {
             "--listen {text:?} is not an address such as 127.0.0.1:4000"
         ))
     })
+}
+
+/// `giong-gateway epp`: the endpoint picker of one `InferencePool`, until
+/// Ctrl+C or SIGTERM.
+fn epp_command(args: &[String]) -> Result<(), String> {
+    let epp = giong_gateway::Epp::from_args(args).map_err(|e| e.to_string())?;
+    let runtime = giong::Builder::new()
+        .shutdown_on_signals(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let failed = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen = failed.clone();
+    runtime
+        .run(move |_| {
+            let epp = epp.clone();
+            let failed = failed.clone();
+            async move {
+                if let Err(e) = epp.serve().await {
+                    let mut f = failed.lock().unwrap_or_else(|e| e.into_inner());
+                    if f.is_none() {
+                        *f = Some(e.to_string());
+                    }
+                    giong::handle().shutdown();
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let message = seen.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match message {
+        Some(m) => Err(m),
+        None => Ok(()),
+    }
 }
 
 /// Serves until Ctrl+C or SIGTERM; the engines started are killed then.

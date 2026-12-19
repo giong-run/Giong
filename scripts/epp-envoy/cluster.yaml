@@ -1,0 +1,35 @@
+# What scripts/epp-kube.sh puts into its cluster: the picker's service
+# account with a Role of the four verbs the picker asks for, the pool, and
+# three pods of it (their status is written by the script: no kubelet).
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: giong-picker, namespace: models}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: giong-picker, namespace: models}
+rules:
+  - apiGroups: [inference.networking.k8s.io]
+    resources: [inferencepools]
+    verbs: [get, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: giong-picker, namespace: models}
+subjects: [{kind: ServiceAccount, name: giong-picker, namespace: models}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: giong-picker}
+---
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata: {name: qwen, namespace: models}
+spec:
+  selector:
+    matchLabels: {app: qwen}
+  targetPorts:
+    - number: POD_PORT
+  endpointPickerRef:
+    name: giong-picker
+    port: {number: 9002}

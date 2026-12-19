@@ -577,6 +577,9 @@ pub(crate) struct Config {
     pub(crate) http2: bool,
     pub(crate) http2_prior_knowledge: bool,
     pub(crate) max_concurrent_streams: u32,
+    /// `Server::max_stream_resets`; 0 for what `max_concurrent_streams`
+    /// gives.
+    pub(crate) max_stream_resets: u32,
     /// The QPACK dynamic table HTTP/3 clients may fill, in bytes; 0 for
     /// none.
     pub(crate) qpack_table_size: u32,
@@ -742,6 +745,7 @@ impl Server {
                 http2: true,
                 http2_prior_knowledge: true,
                 max_concurrent_streams: 100,
+                max_stream_resets: 0,
                 qpack_table_size: 0,
                 max_queue_delay_us: 0,
                 park_after: Duration::ZERO,
@@ -1293,6 +1297,27 @@ impl Server {
     /// they wait.
     pub fn max_concurrent_streams(mut self, max: u32) -> Self {
         self.cfg.max_concurrent_streams = max.max(1);
+        self
+    }
+
+    /// Most streams a second one HTTP/2 connection may have cancelled
+    /// (`RST_STREAM`) before their answer was complete, or reset by the
+    /// server for breaking the protocol (default:
+    /// [`max_concurrent_streams`](Self::max_concurrent_streams), at least
+    /// 50). Twice as many may come at once; the allowance refills at this
+    /// rate. A connection that overdraws it is closed with
+    /// `ENHANCE_YOUR_CALM` and `GIONG-E1116`: opening streams and
+    /// cancelling them at once makes a server start work nobody waits for
+    /// (the rapid reset attack, CVE-2023-44487).
+    ///
+    /// Raise it on a listener whose clients are proxies of yours that end
+    /// streams by cancelling them: Envoy ends every stream to an external
+    /// processor (`ext_proc`) that way, however the request went, so such a
+    /// service needs the limit above the requests a second one connection
+    /// of the proxy carries. Leave the default on a listener the internet
+    /// reaches. Values below 1 count as 1.
+    pub fn max_stream_resets(mut self, per_second: u32) -> Self {
+        self.cfg.max_stream_resets = per_second.max(1);
         self
     }
 
