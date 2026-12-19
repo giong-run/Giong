@@ -38,11 +38,23 @@ case "$target" in
     *apple-darwin) flags="$flags, '-Clink-arg=-Wl,-S'" ;;
 esac
 # The C compiler's copy of the same two paths (ring's C and assembly), where
-# the compiler takes the flag.
+# the compiler takes the flag, and no line naming the compiler's package in
+# the binary (-fno-ident): what it compiles to decides the bytes, not what a
+# distribution calls it.
 case "$target" in
     *windows*) ;;
-    *) export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$root=/giong -ffile-prefix-map=$home=/cargo" ;;
+    *) export CFLAGS="${CFLAGS:-} -fno-ident -ffile-prefix-map=$root=/giong -ffile-prefix-map=$home=/cargo" ;;
 esac
+# The tools the bytes depend on, for whoever compares a build with this one.
+cc_var=CC_${target//-/_}
+cc=${!cc_var:-${TARGET_CC:-${CC:-}}}
+if [ -z "$cc" ]; then
+    case "$target" in *musl) cc=musl-gcc ;; *windows-msvc) cc= ;; *) cc=cc ;; esac
+fi
+{
+    echo "build-gateway.sh: $(rustc --version), $(cargo --version)"
+    [ -z "$cc" ] || echo "build-gateway.sh: C compiler $cc: $("$cc" --version 2> /dev/null | head -1)"
+} >&2
 CARGO_PROFILE_RELEASE_STRIP=symbols cargo auditable build --release --locked -p giong-gateway \
     --bin giong-gateway --target "$target" --config "target.$target.rustflags=[$flags]" >&2
 case "$target" in *windows*) bin="target/$target/release/giong-gateway.exe" ;; *) bin="target/$target/release/giong-gateway" ;; esac

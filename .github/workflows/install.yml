@@ -214,6 +214,13 @@ jobs:
           scripts/package-cli.sh "$TARGET" "$version" dist giong-gateway
           scripts/sbom-cli.sh "$TARGET" "$version" sbom giong-gateway
           ls -l dist sbom
+      # The archive this commit builds, kept a week: to compare with a build
+      # of the same commit made elsewhere.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: giong-gateway-${{ matrix.target }}
+          path: dist/
+          retention-days: 7
       # The crates of others compiled into the Linux binary are the ones
       # giong-gateway/third-party.txt names: a new one is added there, in the
       # pull request that brings it. `cargo tree` resolves features as the

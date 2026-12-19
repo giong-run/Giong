@@ -12,6 +12,12 @@
 
 ### Fixed
 
+- **giong-gateway**: a sealed gateway (`Builder::seal`) that gave up a start of an engine
+  and started it again at once was told the engine "is already running" while the one it
+  had just had killed was still exiting, and reported that the engine could not be
+  started (`GIONG-E4412`). The launch helper now waits for an engine it was told to kill.
+  It also keeps the exit of an engine that ends while another start for it is on its way,
+  which it dropped, leaving whoever waited for that exit waiting.
 - **giong-cli**: the bill of materials attached to a release (`.cdx.json`) lists only the
   crates the command is built from. It also listed crates that another crate of the
   workspace turns on and the command is built without.
