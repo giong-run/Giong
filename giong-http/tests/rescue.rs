@@ -49,10 +49,10 @@ const QUIET: Duration = Duration::from_millis(400);
 /// its deadline is kept, and compared, in whole milliseconds (`Parking`).
 const PARKED_CLOCK: Duration = Duration::from_millis(2);
 
-/// `/who`: the worker that answers. `/block/<ms>`: the same, after blocking
-/// the worker's thread for that long. `/stream` reads its body as it
-/// arrives. Anything else with a body: the worker and
-/// the body.
+/// `/who`: the worker that answers. `/task`: the same, and where the task
+/// that answers was spawned. `/block/<ms>`: the worker, after blocking its
+/// thread for that long. `/stream` reads its body as it arrives. Anything
+/// else with a body: the worker and the body.
 #[derive(Clone)]
 struct App;
 
@@ -63,6 +63,11 @@ impl Handler for App {
             let mut body = format!("{worker} ").into_bytes();
             body.extend_from_slice(&stream.read_to_end(1 << 20).await.unwrap());
             return Response::text(body);
+        }
+        if req.path() == "/task" {
+            // The task the worker is polling is the one that runs this.
+            let at = giong::handle().pulse(worker).polling.unwrap();
+            return Response::text(format!("{worker} {at}"));
         }
         if let Some(ms) = req.path().strip_prefix("/block/") {
             std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
@@ -85,6 +90,10 @@ struct TestServer {
     addr: SocketAddr,
     handle: giong::Handle,
     thread: Option<JoinHandle<()>>,
+    kind: DriverKind,
+    server: Server,
+    /// See [`TestServer::accepted_at`].
+    accepted_at: std::sync::OnceLock<String>,
 }
 
 impl TestServer {
@@ -110,9 +119,10 @@ impl TestServer {
             .unwrap();
         let handle = rt.handle();
         let (tx, rx) = std::sync::mpsc::channel();
+        let serving = server.clone();
         let thread = std::thread::spawn(move || {
             rt.run(move |_| {
-                let (tx, server) = (tx.clone(), server.clone());
+                let (tx, server) = (tx.clone(), serving.clone());
                 async move {
                     let listener = TcpListener::bind(addr).unwrap();
                     tx.send(()).unwrap();
@@ -129,6 +139,9 @@ impl TestServer {
             addr,
             handle,
             thread: Some(thread),
+            kind,
+            server,
+            accepted_at: std::sync::OnceLock::new(),
         }
     }
 
@@ -144,12 +157,46 @@ impl TestServer {
         }
     }
 
+    /// Where this server spawns the task of a connection it accepts, as
+    /// `/task` gives it: what a server like this one with a single worker
+    /// says, where no other worker is there to answer.
+    fn accepted_at(&self) -> &str {
+        self.accepted_at.get_or_init(|| {
+            let alone = TestServer::start(self.kind, 1, self.server.clone());
+            alone.client().task().1
+        })
+    }
+
+    /// A connection that has had a request, and its worker: the one whose
+    /// answer came from the connection's own task.
+    ///
+    /// Not the worker of any answer: another worker answers for one that
+    /// stays in a task poll for a whole look, and a machine that leaves a
+    /// worker without a processor for that long in the first poll of the
+    /// connection's task has the other one answer the connection's first
+    /// request. A test that took the worker of that answer for the
+    /// connection's then held the wrong one up, and waited in vain for the
+    /// connection to be "answered by its own worker again" (#1011).
+    ///
+    /// A connection first answered by another worker is not asked again
+    /// (once it has parked, its task is spawned elsewhere): the next one
+    /// is taken.
+    fn owned(&self) -> (Client, usize) {
+        for _ in 0..100 {
+            let mut client = self.client();
+            let (worker, at) = client.task();
+            if at == self.accepted_at() {
+                return (client, worker);
+            }
+        }
+        panic!("100 connections, each first answered by another worker than its own");
+    }
+
     /// `n` connections of one worker, and that worker.
     fn of_one_worker(&self, n: usize) -> (Vec<Client>, usize) {
         let mut by_worker: Vec<Vec<Client>> = Vec::new();
         for _ in 0..100 * n {
-            let mut client = self.client();
-            let worker = client.who();
+            let (client, worker) = self.owned();
             if by_worker.len() <= worker {
                 by_worker.resize_with(worker + 1, Vec::new);
             }
@@ -163,57 +210,69 @@ impl TestServer {
 
     /// The tasks alive on each worker.
     fn tasks(&self) -> Vec<usize> {
+        self.on_every_worker(|| giong::observe::snapshot().tasks)
+    }
+
+    /// What `count` gives on each worker, run there as a task.
+    fn on_every_worker(&self, count: impl Fn() -> usize + Clone + Send + 'static) -> Vec<usize> {
         let (tx, rx) = std::sync::mpsc::channel();
         let workers = self.handle.workers();
         for worker in 0..workers {
-            let tx = tx.clone();
+            let (tx, count) = (tx.clone(), count.clone());
             drop(self.handle.spawn_on(worker, move || async move {
-                let _ = tx.send((worker, giong::observe::snapshot().tasks));
+                let _ = tx.send((worker, count()));
             }));
         }
-        let mut tasks = vec![0; workers];
+        let mut counts = vec![0; workers];
         for _ in 0..workers {
-            let (worker, alive) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            tasks[worker] = alive;
+            let (worker, count) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            counts[worker] = count;
         }
-        tasks
+        counts
+    }
+
+    /// The connections each worker has a task for: the tasks alive on it
+    /// that the accept loop spawned.
+    fn connection_tasks(&self) -> Vec<usize> {
+        let at = self.accepted_at().to_owned();
+        self.on_every_worker(move || {
+            let by_location = giong::observe::snapshot().tasks_by_location;
+            let here = by_location.iter().filter(|(l, _)| l.to_string() == at);
+            here.map(|(_, tasks)| tasks).sum()
+        })
     }
 
     /// A connection that has sent nothing yet, and the worker that
-    /// accepted it: the one that has spawned a task since, the
-    /// connection's.
+    /// accepted it: the one with a connection's task more than before.
+    /// Only an accept loop spawns those, and only this call connects, so
+    /// one more on a worker is this connection, whatever else starts or
+    /// ends meanwhile.
     ///
-    /// By the tasks each worker has spawned, which only grows, not by the
-    /// tasks alive on it: a task that was alive before and ended meanwhile
-    /// (the connection of the request before, closed after its answer; the
-    /// task that answered for a worker held up, which stops at its next
-    /// look) left the worker that accepted with as many tasks as it had,
-    /// and the wait ran out (#1034).
+    /// Not by all the tasks alive on a worker: one that was alive before
+    /// and ended meanwhile (the task that answered for a worker held up,
+    /// which stops at its next look) left the worker that accepted with as
+    /// many as it had, and the wait ran out (#1034). Nor by the tasks a
+    /// worker has spawned: the other worker spawns one when it starts
+    /// answering for this one.
+    ///
+    /// For a server whose connections stay as they are meanwhile: one of
+    /// the accepting worker's that ended or parked between the two counts
+    /// would hide the new one, and the wait would run out.
     fn fresh(&self) -> (Client, usize) {
-        // After a task of this call's own has run on every worker: what
-        // the server spawns as it starts on a worker is counted by then.
-        self.tasks();
-        let before = self.spawned();
+        let before = self.connection_tasks();
         let client = self.client();
         let start = Instant::now();
         loop {
-            let now = self.spawned();
+            let now = self.connection_tasks();
             if let Some(worker) = (0..now.len()).find(|&w| now[w] > before[w]) {
                 return (client, worker);
             }
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "no worker accepted the connection"
+                "no worker accepted the connection: connection tasks {before:?}, then {now:?}"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    /// The tasks each worker has spawned since it started.
-    fn spawned(&self) -> Vec<u64> {
-        (0..self.handle.workers())
-            .map(|worker| self.handle.pulse(worker).spawned)
-            .collect()
     }
 
     /// Two connections of one worker, and that worker.
@@ -359,6 +418,17 @@ impl Client {
     fn who(&mut self) -> usize {
         self.get("/who");
         self.reply().worker()
+    }
+
+    /// The worker that answers, and where the task that answers was
+    /// spawned.
+    fn task(&mut self) -> (usize, String) {
+        self.get("/task");
+        let reply = self.reply();
+        let worker = reply.worker();
+        let text = String::from_utf8(reply.body).unwrap();
+        let (_, at) = text.split_once(' ').unwrap();
+        (worker, at.to_owned())
     }
 
     /// Whether nothing arrives for `quiet`. What does arrive is kept for
@@ -796,8 +866,7 @@ fn a_preface_after_a_request_answered_elsewhere_is_not_one() {
             reply.head
         );
         // The same after a request of the worker's own.
-        let (mut used, _) = server.fresh();
-        used.who();
+        let (mut used, _) = server.owned();
         used.send_bytes(PREFACE);
         assert_eq!(used.reply().status, reply.status, "{kind:?}");
     }
@@ -843,10 +912,9 @@ fn every_response_answers_its_request_under_load() {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let clients: Vec<_> = (0..CLIENTS)
             .map(|id| {
-                let mut client = server.client();
+                let (mut client, home) = server.owned();
                 let stop = stop.clone();
                 std::thread::spawn(move || {
-                    let home = client.who();
                     let (mut sent, mut rescued) = (0usize, 0usize);
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         let batch = 1 + (sent + id) % 4;
@@ -1019,7 +1087,7 @@ fn a_request_after_a_first_answered_elsewhere_has_the_request_timeout() {
                 assert_ne!(fresh.who(), home, "{kind:?}");
                 hold.end();
             } else {
-                assert_eq!(fresh.who(), home, "{kind:?}");
+                server.own_again(&mut fresh, home);
             }
             let at = connected + first - Duration::from_millis(300);
             std::thread::sleep(at.saturating_duration_since(Instant::now()));
