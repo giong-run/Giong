@@ -24,7 +24,8 @@ in `tests/net.rs`; the HTTP suites allow it up to that bound and keep their own 
 rest.
 
 The measured column is from one release run on a 4-vCPU virtual machine (Linux 6.18,
-Rust 1.100), 2026-12-04.
+Rust 1.100), 2026-12-04; the rows for the attacks published from June to December 2026 (the
+HTTP/2 Bomb, header accordions, RUSTSEC-2026-0676 and 0682) from one on 2026-12-19.
 
 ## Running them
 
@@ -42,7 +43,7 @@ the native one.
 
 ## What they found
 
-Six weaknesses, all fixed in the same change as their test:
+Nine weaknesses, all fixed in the same change as their test:
 
 | Where | Attack | Before | After |
 |---|---|---|---|
@@ -52,6 +53,9 @@ Six weaknesses, all fixed in the same change as their test:
 | giong-quic native | One event queued per STREAM / MAX_STREAM_DATA frame | 168 MB for 4 M empty STREAM frames | 1 KB |
 | giong-tls records | Key update requests from a peer that never reads | 8.4 MB for 310,000 requests, growing | 66 KB |
 | giong DNS | Header record counts sized the decoder (RUSTSEC-2026-0491 in hickory-proto) | 3.2 MB per 30-byte datagram | 31 KB |
+| giong-http HTTP/2 and HTTP/3 | The HTTP/2 Bomb and header accordions cut to stay under `max_head_size` on every stream: decoded heads did not count against `max_buffered_request_bytes`, only bodies | 6.5 MB a connection for 13 KB sent, 104 MB for 16 connections, held for `request_timeout` | heads count past 4 KiB each: 73 MB for 16 connections with the default budget of 64 MiB, the streams beyond it refused |
+| giong-quic native | PATH_CHALLENGE frames from a peer that acknowledges nothing: each answer a 1,200-byte datagram outside the congestion window, remembered until acknowledged | 200,000 packets tracked, 10.5 MB, 244 MB sent | 22 tracked, 1.3 KB; answers to another address are not tracked |
+| giong-quic native | ACK frames that acknowledge nothing new, 280 to a packet, each a pass over every packet in flight | 3.5 s CPU for 2,000 packets with 5,967 in flight | under 0.2 s |
 
 Also fixed on the way: the native QUIC engine ignored STREAM_DATA_BLOCKED for a stream past the
 limit (now STREAM_LIMIT_ERROR), and a DNS answer of 4,000 records deduplicated its addresses in
@@ -84,6 +88,8 @@ hand in [`h2wire.rs`](../giong-http/tests/attacks/h2wire.rs).
 | CONTINUATION flood of bytes | CVE-2024-27316 and the 2024 family | `continuation_flood_of_bytes_cve_2024_27316` | GOAWAY `GIONG-E1118`; 1 MiB, 100 ms | 164 KB, 12 ms |
 | CONTINUATION flood of empty frames | VU#421644 | `continuation_flood_of_empty_frames_vu_421644` | GOAWAY `GIONG-E1117`; 1 MiB, 100 ms | 12 KB, 1.5 ms |
 | HPACK bomb: one large entry referenced thousands of times | CVE-2016-6581 (HPACK bomb) | `hpack_bomb` | streams refused, 1 MiB, 300 ms | 115 KB, 6.8 ms |
+| HTTP/2 Bomb: 2,000 fields of one byte each on the wire (references to one dynamic-table entry, name `a`, no value) in each of 128 streams on each of 4 connections, behind an initial window of 0 | HTTP/2 Bomb (Calif, June 2026); Envoy CVE-2026-47774, IIS CVE-2026-49160; nginx 1.29.8 `max_headers` | `http2_bomb_of_near_empty_fields_behind_a_zero_window` | every stream answered 431 with END_STREAM when its block ends, no handler started; 1 MiB, 300 ms; 256 KiB held with the connections still open | 193 KB, 31 ms for 1.07 MB sent |
+| The same cut to stay under `max_head_size` on every stream (1,980 one-byte fields, or 16 references to one field of 4,000 bytes: 64 KB decoded for 16 bytes), each request then held by a body that never comes or by a window of 0 | HTTP/2 Bomb, adapted; found here | `http2_bomb_just_under_the_head_limit` | the heads, past 4 KiB each, stay within `max_buffered_request_bytes` (4 MiB in the test) and the streams beyond it get REFUSED_STREAM; no handler started for a body awaited; nothing held after `request_timeout` | 4.7 MB for 4 connections of 100 streams (was 26.0 MB: heads did not count) |
 | Empty DATA frames | h2 RUSTSEC-2026-0258, CVE-2019-9518 | `empty_data_frames_rustsec_2026_0258` | 1 MiB, 100 ms | 14 KB, 0.7 ms |
 | Control frame floods: PING, SETTINGS, PRIORITY, WINDOW_UPDATE, RST_STREAM on closed streams, unknown types | CVE-2019-9512, 9513, 9514, 9515, 9518 | `control_frame_floods_cve_2019_9512_9513_9515` | GOAWAY `GIONG-E1117`; 1 MiB, 100 ms each | 8-34 KB, 1-4 ms |
 | PING flood from a client that never reads | CVE-2019-9512 | `ping_flood_from_a_client_that_does_not_read` | 1 MiB, 100 ms | 34 KB, 2.5 ms |
@@ -124,6 +130,8 @@ quinn with frames and QPACK written by hand.
 | Rapid reset over QUIC: 50 rounds of 100 requests cancelled with STOP_SENDING and RESET_STREAM | CVE-2023-44487 carried over; found here | `rapid_reset_over_quic_streams` | 5,000 handlers started, at most 100 at once; 4 MiB, 2 s | 518 KB, 17 ms (was: handlers ran to their end) |
 | MadeYouReset over QUIC | CVE-2025-8671 pattern | `made_you_reset_over_quic_streams` | 4 MiB, 2 s | 449 KB, 0.8 ms |
 | QPACK bomb | CVE-2016-6581 class on QPACK | `qpack_bomb` | 2 MiB, 300 ms | 883 KB, 2.7 ms |
+| Header accordions: field sections of 65,000 one-byte references each, to one 4,096-byte dynamic-table entry (266 MB if decoded in full) and to static entry 58 (the quic-go shape), 20 sections one after another | header accordions (FoxIO, October 2026); quic-go CVE-2025-64702, quiche CVE-2026-12523 | `qpack_header_accordions_cve_2025_64702` | every section answered 431 once `max_head_size` is passed, while decoding; no handler started; 1 MiB, 500 ms | 376 KB, 7 ms for 1.3 MB sent (native engine: 316 KB, 8 ms) |
+| Accordions that stay under `max_head_size`: 100 streams of 15 references and one literal (64 KB decoded for 3 KB), the request body never sent | header accordions, adapted; found here | `accordions_just_under_the_head_limit` | the heads, past 4 KiB each, stay within `max_buffered_request_bytes` (1 MiB in the test) and the other streams get H3_REQUEST_REJECTED; those kept are answered 408 at `request_timeout`; no handler started | 2.05 MB, 17 kept and 83 rejected (was: all 100 kept) |
 | QPACK encoder instruction flood | QPACK RFC 9204 2.1 | `qpack_encoder_instruction_flood` | 2 MiB, 500 ms | 375 KB, 28 ms |
 | Unknown unidirectional streams by the thousand | RFC 9114 6.2 | `unknown_unidirectional_streams_by_the_thousand` | 4 MiB, 1 s | 253 KB, 4.6 ms |
 | Frames that do no work: empty DATA, reserved types on the control stream | CVE-2019-9518 on HTTP/3 | `frames_that_do_no_work` | H3_EXCESSIVE_LOAD; 2 MiB, 500 ms | 80 KB, 0.7 ms |
@@ -136,9 +144,11 @@ quinn with frames and QPACK written by hand.
 Connection: [`giong-quic/src/native/conn/tests/attacks.rs`](../giong-quic/src/native/conn/tests/attacks.rs).
 The hostile peer's frames go into the server's frame handling as if they came in authenticated
 packets. The default (quinn-proto) engine is covered by quinn-proto's own fixes at giong-quic's
-version floor, and RUSTSEC-2026-0523 also by
+version floor, RUSTSEC-2026-0523 also by
 `max_stream_data_past_the_stream_limit_opens_no_streams` in
-[`giong-quic/tests/echo.rs`](../giong-quic/tests/echo.rs).
+[`giong-quic/tests/echo.rs`](../giong-quic/tests/echo.rs), and a peer that acknowledges nothing
+by `a_peer_that_never_acknowledges_quinn_proto` below, where the native client is the hostile
+peer.
 
 | Attack | Published | Test | Bound | Measured |
 |---|---|---|---|---|
@@ -146,6 +156,11 @@ version floor, and RUSTSEC-2026-0523 also by
 | A Retry token too long for the datagram | quinn-proto RUSTSEC-2026-0524 | `a_long_retry_token_rustsec_2026_0524` | no panic, no datagram over the limit | 62 KB for a 60 KB token, 35 µs |
 | A long address validation token | NEW_TOKEN, RFC 9000 8.1.3 | `a_long_address_token` | as above | pass |
 | Gapped stream pieces never readable | quinn-proto RUSTSEC-2026-0185, 0341 | `gapped_stream_pieces_rustsec_2026_0185_0341` | refused past 1,024 gaps; 100 streams just under: 16 MiB, 200 ms | 92 KB, 0.3 ms; 8.7 MB, 32 ms (was 201 MB, 34.6 s) |
+| One-byte pieces at every other offset: on a stream of each kind, on the CRYPTO stream of each packet number space (Initial and Handshake before the handshake ends, 1-RTT after), then just under the cap on all 200 streams the peer may open | s2n-quic RUSTSEC-2026-0676 (CVE-2026-150127, December 2026) | `one_byte_pieces_at_every_other_offset_rustsec_2026_0676` | closed at piece 1,025 with INTERNAL_ERROR (streams) or CRYPTO_BUFFER_EXCEEDED (CRYPTO, before an eighth of its buffer); 256 KiB, 20 ms each; 200 streams: 32 MiB, 1 s | 85 KB, 0.2 ms each; 16.4 MB, 50 ms for 1.39 MB of frames |
+| Packets numbered with gaps, 40,000 of them, in order and out of order | the shape of RUSTSEC-2026-0676 on the ranges kept for ACK frames | `packets_numbered_with_gaps` | at most 64 ranges kept, nothing tracked for the ACKs sent; 64 KiB, 1 s | 64 ranges, 5.6 KB, 43 ms |
+| A peer that acknowledges nothing: 200,000 PATH_CHALLENGE frames on the path, 200,000 from a second address, then a response of 4 MiB for 20 s | the shape of RUSTSEC-2026-0676 on the packets sent; found here | `a_peer_that_never_acknowledges` | at most 64 packets tracked and 64 full-size datagrams; answers to the second address within three times what came from it and not tracked; 64 KiB | 22 tracked, 1.3 KB (was 200,000 tracked, 10.5 MB, 244 MB sent); 0 tracked (was 200,000); 27 tracked |
+| The same against quinn-proto: 5,000 challenges on the path, 5,000 from a second address | as above | `a_peer_that_never_acknowledges_quinn_proto` | at most 64 datagrams sent back; 64 KiB | 11 and 15 datagrams; 5.3 KB each |
+| ACK frames that acknowledge nothing new, 280 to a packet, 2,000 packets, against 5,967 packets in flight; then one ACK frame for each of those packets | found here | `ack_frames_that_acknowledge_nothing_new` | ten times what the same packets cost with nothing in flight, plus 100 ms; 64 KiB | 105 ms, 56 ms with nothing in flight (was 3.5 s); one frame for each packet: 112 ms for 5,967 |
 | Empty STREAM frames between overlapping pieces, then 4 million more | quinn-proto RUSTSEC-2026-0338 | `empty_stream_frames_rustsec_2026_0338` | 64 KiB, 2 s | 1 KB, 145 ms (was 168 MB) |
 | Empty DATAGRAM frames | quinn-proto RUSTSEC-2026-0342 | `empty_datagram_frames_rustsec_2026_0342` | 1 MiB, 3 s | 133 KB, 276 ms (was 537 MB) |
 | Connection IDs retired again and again | quinn-proto RUSTSEC-2026-0339 | `connection_ids_retired_again_and_again_rustsec_2026_0339` | 256 KiB, 1 s | 1.2 KB, 27 µs |
@@ -181,6 +196,7 @@ Record layer after the handshake (Gióng's own, and rustls' for comparison):
 | Stalled handshakes: 100 silent, 100 a byte every 100 ms | Slowloris on TLS | `handshakes_that_stall_slowloris` | closed by the handshake timeout; 4 MiB, 100 ms for 200 | 1.1 MB, 2.9 ms |
 | A ClientHello a byte a record | rustls RUSTSEC-2024-0399 | `a_client_hello_a_byte_a_record` | completes; 256 KiB, 50 ms | 12 KB, 0.3 ms |
 | Bytes that are not a handshake (HTTP, oversized record, garbage, alert, empty records) | protocol confusion | `bytes_that_are_not_a_handshake` | closed at once, before the timeout | 56 KB, 0.5 ms |
+| ML-DSA: the inverse NTT on the inputs that make its sums largest (one sign everywhere; signs changing with each block of every butterfly length), at q − 1 and at 6,283,008, and `sub_product` at the top of its range | fips204 RUSTSEC-2026-0682 (December 2026) | `the_inverse_ntt_holds_the_largest_sums_rustsec_2026_0682` ([`giong-tls/src/pq/mldsa.rs`](../giong-tls/src/pq/mldsa.rs) and its copy in giong-quic) | equal to the definition worked out in 64 bits; the plain and the AVX2 code agree bit for bit; no sum past 256·(q − 1), below 2³¹ | pass |
 
 Not in Gióng's configurations: rustls RUSTSEC-2026-0348 (Brotli certificate decompression;
 giong-tls does not enable the `brotli` feature), RUSTSEC-2026-0346 and 0347 (session value
@@ -249,7 +265,8 @@ parameters are held against quinn-proto in `params`.
 
 ## Advisories checked without a new test
 
-Each published since the catalogue began, against the code it would apply to (2026-12-10):
+Each published since the catalogue began, against the code it would apply to (2026-12-10; the
+last line 2026-12-19):
 
 | Advisory | Class | In Gióng |
 |---|---|---|
@@ -263,6 +280,7 @@ Each published since the catalogue began, against the code it would apply to (20
 | pqcrypto-mlkem RUSTSEC-2026-0585 | ML-KEM without FIPS 203's input checks | the encapsulation key's modulus check (FIPS 203, 7.2) is made |
 | pqcrypto-mldsa RUSTSEC-2026-0586, 0657; pqcrypto-dilithium 0593 | non-conforming ML-DSA signatures accepted; a context over 255 bytes | hints must be in their one encoding (`hint_bounds`), z below γ₁ − β, on every path; `sign` refuses a context over 255 bytes |
 | nginx CVE-2026-118899, 121810, 123633 | a loop on a crafted TLS 1.3 body read; use after free of connections drained while a frame or stream was half built | records of no data and key updates are bounded (TLS table); connection state is owned Rust, not freed under a running request |
+| Linux CVE-2026-99264 (io_uring; fixed in 6.12.115, 6.18.60, 7.2.14) | a receive retried inside the kernel on a buffer group shared with other receives | the retry (`io_net_retry`, then `io_net_kbuf_recyle`, in `io_uring/net.c` of Linux 6.18) is taken only by a stream receive with `MSG_WAITALL`, which the kernel refuses on a multishot receive; Gióng passes no flags on any receive that selects a buffer and sets `MSG_WAITALL` nowhere, and `no_receive_asks_the_kernel_to_wait_for_all` ([`tests/bundles.rs`](../tests/bundles.rs)) fails if the flag enters the runtime's code |
 
 ## Not covered yet
 
