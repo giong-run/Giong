@@ -751,13 +751,13 @@ fn echo_report(workers: &[EchoWorker], client: &std::net::UdpSocket, server: Soc
 #[test]
 fn a_shared_port_keeps_each_sender_on_one_socket() {
     // The socket that binds first receives through `recv_from`.
-    shared_port_keeps_senders_apart([127, 0, 0, 3], 0);
+    shared_port_keeps_senders_apart([127, 0, 0, 3], 1);
 }
 
 #[test]
 fn a_shared_port_keeps_each_sender_on_one_socket_with_read_from() {
     // The socket that binds first receives through `read_from`.
-    shared_port_keeps_senders_apart([127, 0, 0, 4], 1);
+    shared_port_keeps_senders_apart([127, 0, 0, 4], 0);
 }
 
 /// Each worker's socket answers with the order in which it was bound, half
