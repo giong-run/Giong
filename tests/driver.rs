@@ -782,6 +782,12 @@ fn a_read_after_a_short_read_gets_what_comes_later_on_every_driver() {
                         let nothing = giong::time::timeout(Duration::from_millis(1), read).await;
                         assert!(nothing.is_err(), "{kind}: round {round}");
                     }
+                    // `read` is not cancel safe: a read given up is cancelled
+                    // when the worker next enters the kernel, and until then
+                    // an io_uring without deferred task work (Linux before
+                    // 6.1) lets it take what arrives. This test is about the
+                    // reads that are awaited, so the cancellations go first.
+                    giong::time::sleep(Duration::from_millis(1)).await;
                     if round % 2 == 0 {
                         // The message is there before the read begins.
                         peer.write_all(b"here").unwrap();
