@@ -76,10 +76,6 @@ pub enum ErrorKind {
     /// `GIONG-E4418`: the gateway was to seal its process
     /// ([`Builder::seal`](crate::Builder::seal)) and could not.
     SealFailed,
-    /// `GIONG-E4419`: a provider's own API ([`Engine::OpenAi`](crate::Engine::OpenAi),
-    /// [`Engine::Anthropic`](crate::Engine::Anthropic)) answered `401` to
-    /// the backend's API key, or the backend has none.
-    UpstreamKeyRefused,
     /// `GIONG-E4420`: `giong-gateway epp` cannot read its `InferencePool`:
     /// there is none by that name, the pod's service account may not read
     /// it, it selects no pods or names no port, or its pods were not read
@@ -92,6 +88,12 @@ pub enum ErrorKind {
     /// `GIONG-E4422`: the proxy sent `giong-gateway epp` an external
     /// processing message that is not valid, or out of order.
     InvalidProxyMessage,
+    // A kind added after a release goes here, at the end, whatever its
+    // code: the kinds before it keep their place.
+    /// `GIONG-E4419`: a provider's own API ([`Engine::OpenAi`](crate::Engine::OpenAi),
+    /// [`Engine::Anthropic`](crate::Engine::Anthropic)) answered `401` to
+    /// the backend's API key, or the backend has none.
+    UpstreamKeyRefused,
 }
 
 impl ErrorKind {
