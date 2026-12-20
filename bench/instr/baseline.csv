@@ -567,6 +567,25 @@
 #   idle-h2-tls heap: io_uring 3250.1 -> 3241.9 (-0.3%)
 #                     epoll 3210.8 -> 3202.7 (-0.3%)
 #   http1-client: epoll 16854.2 -> 16795.2 (-0.4%)
+# The rows below: the wait list of a socket's `accept` and `recv_from`
+# (changelog.d/fix-waits-given-up.md, bench/results/waits-given-up/). With
+# io_uring the driver no longer keeps a queue of waiting tasks for each
+# datagram socket, nor looks one up in a hash table for every multishot
+# operation it drops, which every closed connection paid for; the readiness
+# drivers keep one waker for a socket's multishot wait and wake a list
+# without draining it. scripts/instr.py check on the change merged with
+# main f4720f29, 3 rounds, on a 4-vCPU cloud VM (Linux 6.18, the same
+# rustc); every instruction row that fell by 0.3% or more is moved to its
+# count there. One row rose and is left where it was: conn-churn on epoll,
+# 7926.8 -> 7972.5 (+0.6%): an `accept` that finds nothing now notes that
+# its future waits, so that the wait can be taken back when the future is
+# dropped (it could not before: the waker stayed with the listener).
+#   tcp-echo: io_uring 3066.0 -> 3028.0 (-1.2%)
+#   udp-echo: io_uring 3601.4 -> 3321.4 (-7.8%)
+#             epoll 4049.7 -> 4009.6 (-1.0%)
+#   conn-churn: io_uring 9151.6 -> 8771.5 (-4.2%)
+#   http1: io_uring 6234.3 -> 6195.8 (-0.6%)
+#   web: io_uring 8717.8 -> 8684.5 (-0.4%)
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,891.4,1
 io_uring,spawn,allocations,0.000,1
@@ -578,15 +597,15 @@ io_uring,channel,instructions,1344.4,1
 io_uring,channel,allocations,0.000,1
 io_uring,timeout,instructions,98.1,1
 io_uring,timeout,allocations,0.000,1
-io_uring,tcp-echo,instructions,3066.0,1
+io_uring,tcp-echo,instructions,3028.0,1
 io_uring,tcp-echo,allocations,1.000,1
-io_uring,udp-echo,instructions,3601.4,1
+io_uring,udp-echo,instructions,3321.4,1
 io_uring,udp-echo,allocations,1.000,1
-io_uring,conn-churn,instructions,9151.6,1
+io_uring,conn-churn,instructions,8771.5,1
 io_uring,conn-churn,allocations,8.000,1
 io_uring,file-read,instructions,189.8,1
 io_uring,file-read,allocations,0.000,1
-io_uring,http1,instructions,6234.3,1
+io_uring,http1,instructions,6195.8,1
 io_uring,http1,allocations,0.000,1
 io_uring,http1-browser,instructions,13764.9,1
 io_uring,http1-browser,allocations,0.000,1
@@ -598,7 +617,7 @@ io_uring,h2-streams,instructions,197001.5,0.5
 io_uring,h2-streams,allocations,130.004,0.5
 io_uring,https,instructions,23389.8,1
 io_uring,https,allocations,8.035,1
-io_uring,web,instructions,8717.8,1
+io_uring,web,instructions,8684.5,1
 io_uring,web,allocations,2.000,1
 io_uring,redis-get,instructions,6784.2,1
 io_uring,redis-get,allocations,2.000,1
@@ -630,7 +649,7 @@ epoll,timeout,instructions,98.1,1
 epoll,timeout,allocations,0.000,1
 epoll,tcp-echo,instructions,3650.4,1
 epoll,tcp-echo,allocations,1.000,1
-epoll,udp-echo,instructions,4049.7,1
+epoll,udp-echo,instructions,4009.6,1
 epoll,udp-echo,allocations,1.000,1
 epoll,conn-churn,instructions,7926.8,1
 epoll,conn-churn,allocations,7.000,1
