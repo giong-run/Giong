@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs bench/silent-socket built from two trees, and bench/silent-socket-tokio
-# if its binary is given, and writes waves.csv, crowd.csv and shutdown.csv
-# beside this script.
+# if its binary is given, and writes waves.csv, crowd.csv, served.csv and
+# shutdown.csv beside this script.
 #
 #   run.sh <before binary> <after binary> [rounds] [tokio binary]
 #
@@ -61,6 +61,23 @@ for round in $(seq "$rounds"); do
             done
         done
         [ -n "$tokio" ] && run "$crowd" tokio epoll "$what" "$round" 1 200000
+    done
+done
+
+# A socket that is not silent: 1, 8 or 64 tasks receive from one socket,
+# and each of ten waves sends them 1,000 bursts of 64 datagrams.
+served=$here/served.csv
+echo "build,driver,what,tasks,round,wave,rss_kib,seconds" >"$served"
+for round in $(seq "$rounds"); do
+    for tasks in 1 8 64; do
+        for driver in io_uring epoll; do
+            builds=(before after)
+            [ $((round % 2)) = 0 ] && builds=(after before)
+            for build in "${builds[@]}"; do
+                run "$served" "$build" "$driver" served "$round" 10 "$tasks"
+            done
+        done
+        [ -n "$tokio" ] && run "$served" tokio epoll served "$round" 10 "$tasks"
     done
 done
 

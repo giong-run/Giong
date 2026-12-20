@@ -301,9 +301,11 @@ struct Registration {
 impl Registration {
     /// `waker` waits to read, for operation `op`, or for the descriptor's
     /// multishot wait ([`NO_OP`]). Each is in the list once, with the waker
-    /// of its latest poll.
+    /// of its latest poll. `listed`: it may be in the list already (an
+    /// operation that waits for the first time is not, and is not looked
+    /// for among the others).
     #[inline(always)]
-    fn add_reader(&mut self, op: u32, waker: &Waker) {
+    fn add_reader(&mut self, op: u32, waker: &Waker, listed: bool) {
         let Some(first) = &self.readers.first else {
             self.readers.first = Some(waker.clone());
             self.first_reader = op;
@@ -315,7 +317,7 @@ impl Registration {
             }
             return;
         }
-        add_waiter(&mut self.readers.rest, op, waker);
+        add_waiter(&mut self.readers.rest, op, waker, listed);
     }
 
     /// Makes `waker` the only one waiting to read.
@@ -360,15 +362,21 @@ impl Registration {
 }
 
 /// Adds `waker` to `list` for operation `op` (or [`NO_OP`]), which is
-/// there once, with the waker of its latest poll.
+/// there once, with the waker of its latest poll. An operation that is
+/// not `listed` yet goes to the end without a look at the others: a
+/// thousand single receives that start to wait on one socket do not each
+/// walk past all the ones before.
 #[inline(always)]
-fn add_waiter(list: &mut Vec<Waiter>, op: u32, waker: &Waker) {
-    if let Some((_, old)) = list.iter_mut().find(|(o, _)| *o == op) {
-        if !old.will_wake(waker) {
-            *old = waker.clone();
+fn add_waiter(list: &mut Vec<Waiter>, op: u32, waker: &Waker, listed: bool) {
+    if listed {
+        if let Some((_, old)) = list.iter_mut().find(|(o, _)| *o == op) {
+            if !old.will_wake(waker) {
+                *old = waker.clone();
+            }
+            return;
         }
-        return;
     }
+    debug_assert!(listed || list.iter().all(|(o, _)| *o != op));
     push_inline(list, (op, waker.clone()));
 }
 
@@ -825,7 +833,7 @@ impl<P: Poller> Readiness<P> {
     /// Wakes `waker` when `fd` becomes ready in direction `dir`. Inlined:
     /// every stream receive that finds nothing comes here.
     #[inline(always)]
-    fn wait(&mut self, fd: RawFd, dir: Dir, waker: &Waker, op: u32) {
+    fn wait(&mut self, fd: RawFd, dir: Dir, waker: &Waker, op: u32, listed: bool) {
         let poller = &self.poller;
         let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) else {
             // Not registered (cannot happen after a successful attempt):
@@ -837,8 +845,8 @@ impl<P: Poller> Readiness<P> {
             return;
         }
         match dir {
-            Dir::Read => reg.add_reader(op, waker),
-            Dir::Write => add_waiter(&mut reg.writers, op, waker),
+            Dir::Read => reg.add_reader(op, waker, listed),
+            Dir::Write => add_waiter(&mut reg.writers, op, waker, listed),
             Dir::Alone => reg.only_reader(waker),
         }
     }
@@ -1141,7 +1149,8 @@ impl<P: Poller> Readiness<P> {
                     connecting,
                     waits: if dir == Dir::Alone { -1 } else { fd },
                 });
-                self.wait(fd, dir, waker, key as u32);
+                // A new operation: in no list yet.
+                self.wait(fd, dir, waker, key as u32, false);
                 Start::Submitted(key)
             }
         }
@@ -1255,6 +1264,8 @@ impl<P: Poller> Readiness<P> {
                 Poll::Ready((res, 0))
             }
             Attempt::Wait(fd, dir) => {
+                // In no list if it has not waited before.
+                let mut listed = true;
                 if let Some(EOp::Ready {
                     connecting: c,
                     waits,
@@ -1263,12 +1274,13 @@ impl<P: Poller> Readiness<P> {
                 {
                     *c = connecting;
                     if dir != Dir::Alone {
+                        listed = *waits >= 0;
                         *waits = fd;
                     }
                 }
                 #[cfg(any(target_os = "macos", giong_inject_enobufs))]
                 self.retries.forget(key);
-                self.wait(fd, dir, waker, key as u32);
+                self.wait(fd, dir, waker, key as u32, listed);
                 Poll::Pending
             }
         }
@@ -1532,7 +1544,7 @@ impl<P: Poller> Readiness<P> {
                 if alone {
                     self.wait_alone(fd, waker);
                 } else {
-                    self.wait(fd, Dir::Read, waker, NO_OP);
+                    self.wait(fd, Dir::Read, waker, NO_OP, true);
                 }
                 MultiPoll::Pending
             }
@@ -2380,17 +2392,17 @@ mod tests {
         };
         // Two operations of one task, and a multishot wait polled twice
         // by a second task.
-        reg.add_reader(7, &wakers[0]);
-        reg.add_reader(8, &wakers[0]);
-        reg.add_reader(NO_OP, &wakers[1]);
-        reg.add_reader(NO_OP, &wakers[1]);
+        reg.add_reader(7, &wakers[0], true);
+        reg.add_reader(8, &wakers[0], true);
+        reg.add_reader(NO_OP, &wakers[1], true);
+        reg.add_reader(NO_OP, &wakers[1], true);
         assert_eq!(held(), [2, 1, 0, 0]);
         // Polled by another task: the entry follows, an operation's and
         // the multishot wait's.
-        reg.add_reader(NO_OP, &wakers[2]);
+        reg.add_reader(NO_OP, &wakers[2], true);
         assert_eq!(held(), [2, 0, 1, 0]);
-        reg.add_reader(8, &wakers[3]);
-        reg.add_reader(7, &wakers[3]);
+        reg.add_reader(8, &wakers[3], true);
+        reg.add_reader(7, &wakers[3], true);
         assert_eq!(held(), [0, 0, 1, 2]);
         // The first entry goes; then the multishot wait's, which gives its
         // waker back, once.
@@ -2399,11 +2411,11 @@ mod tests {
         assert!(reg.remove_reader(NO_OP).unwrap().will_wake(&wakers[2]));
         assert!(reg.remove_reader(NO_OP).is_none());
         assert_eq!(held(), [0, 0, 0, 1]);
-        reg.add_reader(NO_OP, &wakers[2]);
+        reg.add_reader(NO_OP, &wakers[2], true);
         // An operation that waits to write, and to read.
-        add_waiter(&mut reg.writers, 8, &wakers[0]);
-        add_waiter(&mut reg.writers, 8, &wakers[0]);
-        add_waiter(&mut reg.writers, 9, &wakers[0]);
+        add_waiter(&mut reg.writers, 8, &wakers[0], true);
+        add_waiter(&mut reg.writers, 8, &wakers[0], true);
+        add_waiter(&mut reg.writers, 9, &wakers[0], true);
         assert_eq!(held(), [2, 0, 1, 1]);
         reg.forget_op(8);
         assert_eq!(held(), [1, 0, 1, 0]);
@@ -2413,8 +2425,8 @@ mod tests {
         assert_eq!(held(), [0, 0, 0, 0]);
         assert!(reg.readers.is_empty() && reg.writers.is_empty());
         // A stream's one reader replaces whoever waits.
-        reg.add_reader(7, &wakers[0]);
-        reg.add_reader(NO_OP, &wakers[1]);
+        reg.add_reader(7, &wakers[0], true);
+        reg.add_reader(NO_OP, &wakers[1], true);
         reg.only_reader(&wakers[2]);
         assert_eq!(held(), [0, 0, 1, 0]);
         reg.forget_op(7);
