@@ -31,7 +31,8 @@
 #   * REASONING_EFFORT, when set, is sent to OpenAI as `reasoning_effort`:
 #     the models from GPT-5.6 on answer 400 to function tools on
 #     /v1/chat/completions unless it is "none", so they are measured in a
-#     run of their own with REASONING_EFFORT=none.
+#     run of their own with REASONING_EFFORT=none. TOOLS=0 leaves the
+#     tools out, for a model that takes none there.
 #   * One request with a key the provider does not know, through a backend
 #     of its own: the gateway must answer 502 with GIONG-E4419.
 #
@@ -126,7 +127,7 @@ printf '{"queue": {"max_wait_ms": 120000}, "models": [%s\n]}\n' "$MODELS" >"$WOR
   echo "openai_url=$OPENAI_URL openai_models=$OPENAI_MODELS"
   echo "providers=${PROVIDERS[*]} slots=$SLOTS"
   for v in MAX_TOKENS PREFIX_WORDS REQUESTS INTERVAL FAST_REQUESTS FAST_RATE CONVERSATIONS TURNS \
-    TURN_WORDS ONCE SEED ONLY REASONING_EFFORT WRITE_PRICE ANTHROPIC_READ_PRICE OPENAI_READ_PRICE; do
+    TURN_WORDS ONCE SEED ONLY REASONING_EFFORT TOOLS WRITE_PRICE ANTHROPIC_READ_PRICE OPENAI_READ_PRICE; do
     echo "$v=${!v:-default}"
   done
   echo "config (key files are in a temporary folder):"

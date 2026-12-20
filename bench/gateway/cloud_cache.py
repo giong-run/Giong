@@ -82,12 +82,14 @@ def body(provider, model, system, turns):
     """`turns` is a list of (role, text)."""
     messages = [{"role": role, "content": text} for role, text in turns]
     if provider == "anthropic":
-        return {"model": model, "max_tokens": MAX_TOKENS, "system": system,
-                "tools": tools(provider), "messages": messages}
-    out = {"model": model, "max_completion_tokens": MAX_TOKENS, "tools": tools(provider),
-           "messages": [{"role": "system", "content": system}] + messages}
-    if REASONING_EFFORT:
-        out["reasoning_effort"] = REASONING_EFFORT
+        out = {"model": model, "max_tokens": MAX_TOKENS, "system": system, "messages": messages}
+    else:
+        out = {"model": model, "max_completion_tokens": MAX_TOKENS,
+               "messages": [{"role": "system", "content": system}] + messages}
+        if REASONING_EFFORT:
+            out["reasoning_effort"] = REASONING_EFFORT
+    if TOOLS:
+        out["tools"] = tools(provider)
     return out
 
 
@@ -254,6 +256,10 @@ ONLY = os.environ.get("ONLY", "").split()
 # (openai) Sent as `reasoning_effort` when set. The models from GPT-5.6 on
 # refuse function tools on /v1/chat/completions unless it is "none".
 REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "")
+# 0 leaves the tools out of every request: the shared part of a prompt is
+# then its system prompt alone. For a model that takes no function tools
+# on /v1/chat/completions.
+TOOLS = env("TOOLS", 1)
 WRITE_PRICE = env("WRITE_PRICE", 1.25)
 ANTHROPIC_READ_PRICE = env("ANTHROPIC_READ_PRICE", 0.1)
 OPENAI_READ_PRICE = env("OPENAI_READ_PRICE", 0.1)
