@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runs bench/silent-socket built from two trees, and bench/silent-socket-tokio
 # if its binary is given, and writes waves.csv, crowd.csv, served.csv and
-# shutdown.csv beside this script.
+# shutdown.csv beside this script, or into the directory `OUT` names.
 #
-#   run.sh <before binary> <after binary> [rounds] [tokio binary]
+#   [OUT=<directory>] run.sh <before binary> <after binary> [rounds] [tokio binary]
 #
 # Each binary: `cargo build --release` in bench/silent-socket of its tree
 # (the crate copied into the tree that does not have it yet), and in
@@ -14,6 +14,8 @@ after=$2
 rounds=${3:-3}
 tokio=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
+out=${OUT:-$here}
+mkdir -p "$out"
 cpu=${BENCH_CPU:-3}
 
 # run <file> <build> <driver> <what> <round> <waves> <tasks>
@@ -28,7 +30,7 @@ run() {
 }
 
 # Ten waves of 20,000 waits given up: memory and time after each wave.
-waves=$here/waves.csv
+waves=$out/waves.csv
 echo "build,driver,what,tasks,round,wave,rss_kib,seconds" >"$waves"
 for round in $(seq "$rounds"); do
     for what in recv_from accept read_from; do
@@ -51,7 +53,7 @@ for round in $(seq "$rounds"); do
 done
 
 # One wave of 200,000 waits given up: what each of them costs the others.
-crowd=$here/crowd.csv
+crowd=$out/crowd.csv
 echo "build,driver,what,tasks,round,wave,rss_kib,seconds" >"$crowd"
 for round in $(seq "$rounds"); do
     for what in recv_from accept; do
@@ -66,7 +68,7 @@ done
 
 # A socket that is not silent: 1, 8 or 64 tasks receive from one socket,
 # and each of ten waves sends them 1,000 bursts of 64 datagrams.
-served=$here/served.csv
+served=$out/served.csv
 echo "build,driver,what,tasks,round,wave,rss_kib,seconds" >"$served"
 for round in $(seq "$rounds"); do
     for tasks in 1 8 64; do
@@ -83,7 +85,7 @@ done
 
 # One wave of receives given up, then the worker ends: the time between
 # the wave's line and the `end` line.
-shutdown=$here/shutdown.csv
+shutdown=$out/shutdown.csv
 echo "build,driver,what,tasks,round,wave,rss_kib,seconds" >"$shutdown"
 for round in $(seq "$rounds"); do
     for tasks in 1000 2000 4000 8000 16000 64000 200000; do

@@ -143,6 +143,36 @@ After, a round collects as many completions as operations are in flight in one c
 (the kernel runs `max(20, asked for)` a pass), the rounds go on while they bring some,
 and only what is left then is cancelled.
 
+## The wake-up that is passed on (`pass-on/`)
+
+The last part of this change came after the tables above were measured: a wake-up that
+its future does not look at before its task's turn has ended goes on to the next in
+line. Every wake-up of a waiting list now leaves the worker a note to check at the end of
+the turn, so the same script ran once more, into `pass-on/`: "before" is the change as
+measured above (c019b1db), "after" the same with the wake-up passed on (39cb43e8).
+
+```sh
+OUT=bench/results/waits-given-up/pass-on \
+    bench/results/waits-given-up/run.sh <before binary> <after binary> 3 <tokio binary>
+```
+
+| what                              | io_uring before | io_uring after | epoll before | epoll after | Tokio   |
+|-----------------------------------|----------------:|---------------:|-------------:|------------:|--------:|
+| ten waves of 20,000 `recv_from`   |          0.14 s |         0.13 s |       0.13 s |      0.15 s |  0.21 s |
+| ten waves of 20,000 `accept`      |          0.14 s |         0.14 s |       0.72 s |      0.62 s |  0.23 s |
+| one wave of 200,000 `recv_from`   |          0.21 s |         0.22 s |       0.27 s |      0.26 s |  0.30 s |
+| one wave of 200,000 `accept`      |          0.20 s |         0.21 s |       0.74 s |      0.73 s |  0.25 s |
+| served, 1 task                    |         0.669 s |        0.672 s |      0.762 s |     0.685 s | 0.638 s |
+| served, 8 tasks                   |         0.674 s |        0.657 s |      0.762 s |     0.722 s | 0.711 s |
+| served, 64 tasks                  |         0.682 s |        0.692 s |      0.701 s |     0.765 s | 0.858 s |
+
+No difference that the runs can show. The rows with 8 and 64 tasks are the ones that
+leave a note for every wake-up, and there the three runs of a cell are as far apart as
+the two builds (64 tasks on epoll: 0.628, 0.701 and 0.786 s before, 0.700, 0.765 and
+0.768 s after). Memory after the tenth wave is 22.5 to 23.9 MB on both builds, and the
+shutdown times are those of the table above (200,000 receives: 0.160 s on io_uring,
+0.005 s on epoll). No row of `bench/instr` rose between the two builds.
+
 ## What this leaves
 
 - **`accept` on epoll with a crowd: three times Tokio's time** (0.68 s against 0.23 s for
