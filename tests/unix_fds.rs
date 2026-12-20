@@ -215,6 +215,51 @@ fn a_pipe_passed_over_a_stream_reaches_the_same_pipe() {
     });
 }
 
+/// A plain `read` stops before a message that carries descriptors even
+/// when its buffer has room for more, so a read that comes back short on a
+/// Unix stream says nothing about the socket being empty: the next read
+/// gets what is behind it at once, without a new event from the kernel.
+#[test]
+fn a_read_that_stops_at_a_message_with_descriptors_leaves_the_rest_readable() {
+    giong::block_on(async {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (_reader, writer) = os_pipe().unwrap();
+
+        // A read that has to wait first: the socket is registered with the
+        // driver, and the event for its one byte is used up.
+        let waited = giong::spawn(async move {
+            let (res, buf) = b.read(Vec::with_capacity(16)).await;
+            assert_eq!(res.unwrap(), 1);
+            assert_eq!(buf, b"x");
+            b
+        });
+        sleep(Duration::from_millis(20)).await;
+        let (res, _) = a.write(&b"x"[..]).await;
+        assert_eq!(res.unwrap(), 1);
+        let b = waited.await.unwrap();
+
+        // Two messages are in the socket before the next read starts, so
+        // one event at most stands for both.
+        let (res, _) = a.send_with_fds(&b"aaaa"[..], &[writer.as_fd()]).await;
+        assert_eq!(res.unwrap(), 4);
+        let (res, _) = a.write(&b"bbbb"[..]).await;
+        assert_eq!(res.unwrap(), 4);
+        sleep(Duration::from_millis(20)).await;
+
+        let (res, buf) = b.read(Vec::with_capacity(16)).await;
+        assert_eq!(res.unwrap(), 4);
+        assert_eq!(
+            buf, b"aaaa",
+            "the kernel ends a read at a message with descriptors"
+        );
+        let rest =
+            giong::time::timeout(Duration::from_secs(2), b.read(Vec::with_capacity(16))).await;
+        let (res, buf) = rest.expect("the bytes behind the short read were waited for");
+        assert_eq!(res.unwrap(), 4);
+        assert_eq!(buf, b"bbbb");
+    });
+}
+
 #[test]
 fn a_listener_passed_over_a_datagram_socket_accepts_connections() {
     giong::block_on(async {
