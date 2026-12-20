@@ -41,15 +41,44 @@ fn io_uring_available() -> bool {
 }
 
 /// A read that was given up takes nothing that arrives after it. The
-/// io_uring driver cancels it in the kernel, and where the kernel runs a
-/// receive as soon as its data is there (a ring without deferred task
-/// work: Linux 6.0) that cancel must not wait for the worker's next visit
-/// to the kernel: the peer here sends in the very turn the read was
-/// dropped in.
+/// io_uring driver has two cases. A read the kernel has not seen yet (the
+/// future is dropped in the turn it was first polled in) must never reach
+/// it: queued with a cancel behind it, it would first take what is in the
+/// socket by then. A read the kernel has is cancelled there, and where the
+/// kernel runs a receive as soon as its data is there (a ring without
+/// deferred task work: Linux 6.0) that cancel cannot wait for the worker's
+/// next visit to the kernel. The peer here sends in the very turn the read
+/// is dropped in, and for the first case also right before the drop.
 #[cfg(unix)]
 #[test]
 fn a_read_given_up_takes_nothing_that_comes_after_it_on_every_driver() {
+    use std::future::Future;
     use std::io::Write;
+    use std::task::Poll;
+
+    /// Polls `read` once, lets the kernel have it if `seen`, lets the peer
+    /// send `before` the drop if asked to, and drops it.
+    async fn give_up<T>(
+        read: impl Future<Output = T>,
+        seen: bool,
+        before: bool,
+        mut send: impl FnMut(),
+        what: &str,
+    ) {
+        let mut read = Box::pin(read);
+        let waits = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending()));
+        assert!(waits.await, "{what}: nothing was sent yet");
+        if seen {
+            giong::time::sleep(Duration::from_millis(1)).await;
+        }
+        if before {
+            send();
+        }
+        drop(read);
+        if !before {
+            send();
+        }
+    }
 
     let mut kinds = vec![READINESS];
     if io_uring_available() {
@@ -67,26 +96,56 @@ fn a_read_given_up_takes_nothing_that_comes_after_it_on_every_driver() {
                 let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
                 let to = socket.local_addr().unwrap();
                 let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                let soon = Duration::from_millis(1);
                 let long = Duration::from_secs(5);
-                for round in 0..50u8 {
-                    let read = stream.read(Vec::with_capacity(64));
-                    assert!(giong::time::timeout(soon, read).await.is_err(), "{kind}");
-                    peer.write_all(&[round]).unwrap();
-                    let read = stream.read(Vec::with_capacity(64));
-                    let (res, buf) = giong::time::timeout(long, read).await.unwrap_or_else(|_| {
-                        panic!("{kind}: round {round}: the read given up took the stream's byte")
-                    });
-                    assert_eq!((res.unwrap(), &buf[..]), (1, &[round][..]), "{kind}");
+                // (the kernel has the read, the peer sends before the drop,
+                // a deadline around it: with io_uring's linked deadlines the
+                // read is then two SQEs)
+                let cases = [
+                    (false, false, false),
+                    (false, true, false),
+                    (true, false, false),
+                    (false, false, true),
+                    (false, true, true),
+                    (true, false, true),
+                ];
+                for round in 0..48u8 {
+                    let (seen, before, scoped) = cases[usize::from(round) % cases.len()];
+                    let what = format!("{kind}: round {round}");
+                    let rounds = async {
+                        let read = stream.read(Vec::with_capacity(64));
+                        let send = || peer.write_all(&[round]).unwrap();
+                        give_up(read, seen, before, send, &what).await;
+                        let read = stream.read(Vec::with_capacity(64));
+                        let (res, buf) =
+                            giong::time::timeout(long, read).await.unwrap_or_else(|_| {
+                                panic!("{what}: the read given up took the stream's byte")
+                            });
+                        assert_eq!((res.unwrap(), &buf[..]), (1, &[round][..]), "{what}");
 
-                    let read = socket.read_from(Vec::with_capacity(64));
-                    assert!(giong::time::timeout(soon, read).await.is_err(), "{kind}");
-                    sender.send_to(&[round], to).unwrap();
-                    let read = socket.read_from(Vec::with_capacity(64));
-                    let (res, buf) = giong::time::timeout(long, read).await.unwrap_or_else(|_| {
-                        panic!("{kind}: round {round}: the read given up took the datagram")
-                    });
-                    assert_eq!((res.unwrap().0, &buf[..]), (1, &[round][..]), "{kind}");
+                        let read = socket.read_from(Vec::with_capacity(64));
+                        let send = || {
+                            sender.send_to(&[round], to).unwrap();
+                        };
+                        give_up(read, seen, before, send, &what).await;
+                        let read = socket.read_from(Vec::with_capacity(64));
+                        let (res, buf) =
+                            giong::time::timeout(long, read).await.unwrap_or_else(|_| {
+                                panic!("{what}: the read given up took the datagram")
+                            });
+                        assert_eq!((res.unwrap().0, &buf[..]), (1, &[round][..]), "{what}");
+                    };
+                    if scoped {
+                        let at = std::time::Instant::now() + Duration::from_secs(60);
+                        giong::task::Scope::<giong::task::Cancelled>::typed(Some(at))
+                            .run(async {
+                                rounds.await;
+                                Ok(())
+                            })
+                            .await
+                            .unwrap();
+                    } else {
+                        rounds.await;
+                    }
                 }
             })
             .unwrap();

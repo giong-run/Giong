@@ -58,7 +58,6 @@ pub(crate) mod sqe_flags {
 
 /// `IORING_OP_*`: the operations giong submits.
 pub(crate) mod op {
-    #[cfg(test)]
     pub(crate) const NOP: u8 = 0;
     pub(crate) const FSYNC: u8 = 3;
     pub(crate) const POLL_ADD: u8 = 6;
@@ -299,7 +298,6 @@ impl Sqe {
     }
 
     /// `IORING_OP_NOP`.
-    #[cfg(test)]
     pub(crate) fn nop() -> Self {
         Self::new(op::NOP, -1)
     }
@@ -827,6 +825,21 @@ impl Ring {
     #[inline]
     pub(crate) fn sq_holds(&self, mark: u32) -> bool {
         mark.wrapping_sub(self.sq_head()).wrapping_sub(1) < self.sq_entries
+    }
+
+    /// The queued entry whose push made the tail `mark`, if the kernel has
+    /// not taken it yet ([`sq_holds`](Self::sq_holds)). The kernel reads an
+    /// entry only inside `io_uring_enter`, so until then it can be rewritten.
+    #[inline]
+    pub(crate) fn queued_sqe(&mut self, mark: u32) -> Option<&mut Sqe> {
+        if !self.sq_holds(mark) || self.sq_tail_local.wrapping_sub(mark) >= self.sq_entries {
+            return None;
+        }
+        let index = (mark.wrapping_sub(1) & self.sq_mask) as usize;
+        // SAFETY: `index` is inside the mapped array of `sq_entries` SQEs,
+        // which only this thread writes, and the kernel is not reading it:
+        // this thread is not inside `io_uring_enter`.
+        Some(unsafe { &mut *self.sqes.add(index) })
     }
 
     /// Queues `sqe` and publishes it to the kernel, which takes it at the
