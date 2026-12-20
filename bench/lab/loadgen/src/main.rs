@@ -13,6 +13,11 @@
 //! * Hold (`--hold`): opens the connections, answers one request on each and
 //!   keeps them open and quiet until stdin closes. For memory per connection.
 //!
+//! With `--spin` the threads never sleep in `epoll_wait`. Over loopback the
+//! sender of an answer wakes the thread that waits for it, so a load
+//! generator that sleeps is woken on the server's CPU time, more or less
+//! often by how the server batches its answers; one that spins is not.
+//!
 //! Prints one JSON object on stdout. Latencies are kept in a histogram with
 //! 128 sub-buckets per power of two (under 0.8% error), in nanoseconds.
 
@@ -119,13 +124,17 @@ struct Args {
     body: usize,
     src_ips: u32,
     hold: bool,
+    /// `--spin`: the threads never sleep in `epoll_wait`, so that an answer
+    /// never has to wake one. Over loopback the wake-up is done by the
+    /// sender, the server under test, and is charged to it.
+    spin: bool,
     headers: String,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: lab-loadgen --addr 127.0.0.1:3006 [--conns 50] [--threads 1] [--duration 10] [--warmup 2]\n\
-         \x20                  [--rate 0] [--slo-ms 0] [--mix /json@9,/compute?n=27@1] [--body 0] [--src-ips 1] [--hold]\n\
+         \x20                  [--rate 0] [--slo-ms 0] [--mix /json@9,/compute?n=27@1] [--body 0] [--src-ips 1] [--hold] [--spin]\n\
          \x20                  [--header 'Accept-Encoding: gzip' ...]\n\
          Paths starting with /upload are POSTs carrying --body bytes."
     );
@@ -145,12 +154,17 @@ fn parse_args() -> Args {
         body: 0,
         src_ips: 1,
         hold: false,
+        spin: false,
         headers: String::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         if flag == "--hold" {
             a.hold = true;
+            continue;
+        }
+        if flag == "--spin" {
+            a.spin = true;
             continue;
         }
         let v = it.next().unwrap_or_else(|| usage());
@@ -658,7 +672,7 @@ impl Worker<'_> {
             if self.sh.args.hold && self.sh.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let n = unsafe { libc::epoll_wait(self.ep, events.as_mut_ptr(), events.len() as i32, 20) };
+            let n = unsafe { libc::epoll_wait(self.ep, events.as_mut_ptr(), events.len() as i32, if self.sh.args.spin { 0 } else { 20 }) };
             for e in &events[..n.max(0) as usize] {
                 let (tok, ev) = (e.u64, e.events);
                 if tok == timer_token {

@@ -733,6 +733,20 @@ pub(crate) fn event_loop_failed(call: &str, err: io::Error) -> ! {
     panic!("{err}")
 }
 
+/// The receive a pool buffer is wanted for (see
+/// [`Driver::ensure_recv_buffer`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecvKind {
+    /// A stream receive that takes data for as long as it comes.
+    Stream,
+    /// A stream receive of one buffer ([`MultiIo::Recv`] with `once`).
+    // Told apart from the others by io_uring only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    StreamOnce,
+    /// A receive of datagrams, each in a buffer of its own.
+    Datagram,
+}
+
 /// A multishot operation: it keeps producing results until it is dropped.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum MultiIo {
@@ -1714,19 +1728,20 @@ impl Driver {
     }
 
     /// Makes sure a receive of this kind can get a pool buffer before it is
-    /// armed (`whole`: a receive of datagrams, or a stream receive of one
-    /// buffer; else a multishot stream receive). `false` if none is free.
-    pub(crate) fn ensure_recv_buffer(&self, whole: bool) -> bool {
+    /// armed. `false` if none is free: the caller waits for the pool. (For
+    /// a stream receive of one buffer io_uring always says `true`, and
+    /// makes the receive wait itself: see `Uring::defer_recv`.)
+    pub(crate) fn ensure_recv_buffer(&self, kind: RecvKind) -> bool {
         #[cfg(feature = "unstable-record")]
         if crate::record::on() {
-            return crate::record::ensure_buf(|| self.ensure_recv_buffer_now(whole));
+            return crate::record::ensure_buf(|| self.ensure_recv_buffer_now(kind));
         }
-        self.ensure_recv_buffer_now(whole)
+        self.ensure_recv_buffer_now(kind)
     }
 
-    fn ensure_recv_buffer_now(&self, whole: bool) -> bool {
-        split!(self, d => d.ensure_recv_buffer(whole), {
-            let _ = whole;
+    fn ensure_recv_buffer_now(&self, kind: RecvKind) -> bool {
+        split!(self, d => d.ensure_recv_buffer(kind), {
+            let _ = kind;
             d.pool().ensure_published(None)
         })
     }

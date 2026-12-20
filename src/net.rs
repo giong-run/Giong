@@ -81,7 +81,7 @@ use std::time::Duration;
 use crate::sys::socket::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::buf::{is_shared, sharing, IoBuf, IoBufMut, RecvBuf, Sharing};
-use crate::driver::{Driver, Io, MultiIo, MultiKind, MultiPoll, ZeroCopyHold};
+use crate::driver::{Driver, Io, MultiIo, MultiKind, MultiPoll, RecvKind, ZeroCopyHold};
 use crate::error::{raise, Code};
 use crate::kbox::KernelBox;
 use crate::op::Op;
@@ -1171,7 +1171,11 @@ impl StreamSocket {
                     }
                     MultiPoll::NeedArm => {
                         let once = self.bulk.get() > 0 || driver.recv_once();
-                        if !wait_for_pool(&mut driver, cx, once) {
+                        let kind = match once {
+                            true => RecvKind::StreamOnce,
+                            false => RecvKind::Stream,
+                        };
+                        if !wait_for_pool(&mut driver, cx, kind) {
                             return Poll::Pending;
                         }
                         let fd = self.sock.as_raw_fd();
@@ -1840,17 +1844,17 @@ impl Drop for StreamSocket {
 }
 
 /// Makes sure the kernel has a pool buffer to receive into before a receive
-/// is armed: `whole` for one that takes whole buffers (of datagrams, or of a
-/// stream one buffer at a time), else a multishot stream receive. Returns
-/// `false` if the caller has to wait for one (its waker is registered with
-/// the pool).
-pub(crate) fn wait_for_pool(driver: &mut Driver, cx: &mut Context<'_>, whole: bool) -> bool {
-    if !driver.ensure_recv_buffer(whole) {
+/// of `kind` is armed. Returns `false` if the caller has to wait for one
+/// (its waker is registered with the pool). On io_uring a stream receive of
+/// one buffer never waits here: the driver arms it without a buffer and
+/// submits it when one is free (`Uring::defer_recv`).
+pub(crate) fn wait_for_pool(driver: &mut Driver, cx: &mut Context<'_>, kind: RecvKind) -> bool {
+    if !driver.ensure_recv_buffer(kind) {
         // The pool is exhausted. Reclaim buffers that hold unread data of
         // other sockets ...
         driver.evacuate();
     }
-    if !driver.ensure_recv_buffer(whole) {
+    if !driver.ensure_recv_buffer(kind) {
         // ... and if user code holds all the rest, wait for one to come back
         // instead of spinning on ENOBUFS.
         driver.pool().wait(cx.waker());
