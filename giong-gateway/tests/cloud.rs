@@ -487,3 +487,116 @@ fn cache_hints_are_for_the_providers_own_apis() {
         .build()
         .expect("cache_hints off");
 }
+
+#[test]
+fn without_cache_hints_a_body_goes_on_as_the_client_sent_it() {
+    run(async {
+        let state = Rc::new(RefCell::new(Provider::default()));
+        let p = provider(state.clone());
+        // Neither backend asks for hints: off is the default.
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("claude")
+                        .backend(Backend::url(&p).engine(Engine::Anthropic).api_key("sk-a")),
+                )
+                .model(
+                    Model::new("gpt")
+                        .backend(Backend::url(&p).engine(Engine::OpenAi).api_key("sk-o")),
+                )
+                .build()
+                .unwrap(),
+        );
+        // What `cache_hints` would mark: tools and a system prompt sent
+        // twice, then a conversation that goes on from a request sent
+        // before.
+        let messages = |more: &str| {
+            format!(
+                r#"{{"model":"claude","max_tokens":8,"tools":[{{"name":"f","input_schema":{{"type":"object"}}}}],"system":"Be brief.","messages":[{{"role":"user","content":"hi"}}{more}]}}"#
+            )
+        };
+        let chat = |more: &str| {
+            format!(
+                r#"{{"model":"gpt","tools":[{{"type":"function","function":{{"name":"f"}}}}],"messages":[{{"role":"system","content":"Be brief."}},{{"role":"user","content":"hi"}}{more}]}}"#
+            )
+        };
+        let next = r#",{"role":"assistant","content":"hello"},{"role":"user","content":"and?"}"#;
+        let mut sent = Vec::new();
+        for more in ["", "", next] {
+            for (path, body) in [
+                ("/v1/messages", messages(more)),
+                ("/v1/chat/completions", chat(more)),
+            ] {
+                let r = post(&format!("{url}{path}"), &body).await;
+                assert_eq!(r.status(), 200, "{path}");
+                sent.push((path, body));
+            }
+        }
+        let calls = state.borrow().posts();
+        assert_eq!(calls.len(), sent.len());
+        for (call, (path, body)) in calls.iter().zip(&sent) {
+            assert_eq!(call.path, *path);
+            assert_eq!(
+                String::from_utf8_lossy(&call.body),
+                body.as_str(),
+                "the provider got another body on {path}"
+            );
+        }
+
+        // A translated request gets no key for OpenAI's cache either.
+        let translated = messages("").replace(r#""model":"claude""#, r#""model":"gpt""#);
+        for _ in 0..2 {
+            let r = post(&format!("{url}/v1/messages"), &translated).await;
+            assert_eq!(r.status(), 200);
+            let got = state.borrow().posts().pop().unwrap();
+            assert_eq!(got.path, "/v1/chat/completions");
+            let got = String::from_utf8_lossy(&got.body).into_owned();
+            assert!(!got.contains("prompt_cache_key"), "{got}");
+            assert!(!got.contains("cache_control"), "{got}");
+        }
+    });
+}
+
+#[test]
+fn a_request_after_a_401_reads_the_key_file_again() {
+    // An engine someone runs: its 401 goes to the client and the engine is
+    // not set aside, so no health check comes between the two requests.
+    // The second request itself has to read the file.
+    run(async {
+        let dir =
+            std::env::temp_dir().join(format!("giong-gw-cloud-key-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("key");
+        std::fs::write(&file, "old\n").unwrap();
+        let state = Rc::new(RefCell::new(Provider {
+            accepts: Some("new".into()),
+            ..Provider::default()
+        }));
+        let p = provider(state.clone());
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("m").backend(
+                        Backend::url(&p)
+                            .engine(Engine::OpenAiCompatible)
+                            .api_key_file(&file),
+                    ),
+                )
+                .build()
+                .unwrap(),
+        );
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat = format!("{url}/v1/chat/completions");
+        // The key was read before: a request with it is answered 401.
+        let r = post(&chat, body).await;
+        assert_eq!(r.status(), 401);
+        assert_eq!(r.body(), REFUSAL.as_bytes());
+        std::fs::write(&file, "new\n").unwrap();
+        let r = post(&chat, body).await;
+        assert_eq!(r.status(), 200);
+        let posts = state.borrow().posts();
+        let keys: Vec<_> = posts.iter().map(|c| c.authorization.as_deref()).collect();
+        assert_eq!(keys, [Some("Bearer old"), Some("Bearer new")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
