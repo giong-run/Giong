@@ -689,6 +689,19 @@ fn follows_a_failover() {
         let v: Option<String> = cluster.get(&k).await.unwrap();
         assert_eq!(v.as_deref(), Some("kept"));
         cluster.set(&k, "after").await.unwrap();
+        // The old primary must follow the new one before that one dies. It
+        // turns into a replica only when it hears of the new epoch, which a
+        // busy machine can put seconds after the slot has moved, and a
+        // replica that never had a link to its primary does not stand for
+        // election (`cluster-replica-validity-factor`): the cluster would
+        // stay down for good.
+        let old = connect(old_primary).await;
+        wait_until("the old primary to follow the new one", || async {
+            let info: Result<String, _> = old.query(&cmd("INFO").arg("replication")).await;
+            info.is_ok_and(|i| i.contains("role:slave") && i.contains("master_link_status:up"))
+        })
+        .await;
+        drop(old);
         // Then the new primary dies: once its replica (the old primary)
         // takes over, commands work again, and every failure on the way
         // says trying again may work.
