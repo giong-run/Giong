@@ -531,7 +531,7 @@ pub struct UdpSocket {
     sock: ManuallyDrop<Socket>,
     recv: MultiSlot,
     /// The `recv_from` futures that wait at the moment.
-    receivers: std::cell::Cell<u32>,
+    receivers: super::seats::Seats,
     /// Receives take control messages (GRO, ECN): set before the first
     /// `recv_from`.
     #[cfg(feature = "unstable-udp-offload")]
@@ -698,7 +698,7 @@ impl UdpSocket {
         Self {
             sock: ManuallyDrop::new(sock),
             recv: MultiSlot::new(MultiKind::Recv),
-            receivers: std::cell::Cell::new(0),
+            receivers: super::seats::Seats::of_a_socket(),
             #[cfg(feature = "unstable-udp-offload")]
             control: std::cell::Cell::new(false),
             held: None,
@@ -755,11 +755,15 @@ impl UdpSocket {
     /// [`timeout`](crate::time::timeout)) loses no datagram — whatever arrives
     /// in the meantime is returned by the next call. As always with UDP, the
     /// kernel drops datagrams when the socket is not read fast enough.
+    ///
+    /// Several tasks may wait in `recv_from` on one socket: a datagram wakes
+    /// the one that has waited longest, and no other.
     pub async fn recv_from(&self) -> io::Result<(Datagram, SocketAddr)> {
         let mut waiting = super::Waiting::new(&self.recv, &self.receivers);
         poll_fn(|cx| {
-            let poll = self.poll_recv_from(cx);
-            waiting.polled(&poll, cx);
+            let with = waiting.before(cx);
+            let poll = self.poll_recv_from(&mut Context::from_waker(with));
+            waiting.polled(poll.is_ready(), cx);
             poll
         })
         .await

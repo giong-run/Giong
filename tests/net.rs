@@ -2156,9 +2156,6 @@ fn max_send_delay_sends_during_a_turn_of_cpu_heavy_tasks() {
     );
 }
 
-// On Windows the listener's share of its address still keeps them (the
-// other half of this, as for `recv_from` in tests/udp.rs).
-#[cfg(not(windows))]
 #[test]
 fn an_accept_given_up_leaves_no_waker_with_the_listener() {
     // As `a_receive_given_up_leaves_no_waker_with_the_socket` (tests/udp.rs):
@@ -2212,5 +2209,110 @@ fn two_tasks_that_accept_on_one_listener_each_get_a_connection() {
                 .unwrap()
                 .unwrap();
         }
+    });
+}
+
+#[test]
+fn connections_go_to_the_accepts_in_the_order_they_came_to_wait() {
+    // Ten tasks accept on one listener. Each connection wakes the one that
+    // has waited longest, and not the others.
+    use std::cell::{Cell, RefCell};
+    use std::future::{poll_fn, Future};
+    const TASKS: usize = 10;
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let polls = Rc::new(Cell::new(0usize));
+        let served = Rc::new(RefCell::new(Vec::new()));
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|task| {
+                let (listener, polls, served) = (listener.clone(), polls.clone(), served.clone());
+                giong::spawn(async move {
+                    let mut accept = std::pin::pin!(listener.accept());
+                    let stream = poll_fn(|cx| {
+                        polls.set(polls.get() + 1);
+                        accept.as_mut().poll(cx)
+                    })
+                    .await
+                    .unwrap();
+                    served
+                        .borrow_mut()
+                        .push((task, stream.peer_addr().unwrap()));
+                })
+            })
+            .collect();
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(polls.get(), TASKS);
+        let mut clients = Vec::new();
+        let mut expected = Vec::new();
+        for task in 0..TASKS {
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            expected.push((task, client.local_addr().unwrap()));
+            clients.push(client);
+            if task == 0 {
+                // One connection: one accept is woken, and the next looks
+                // once for what else may have come.
+                sleep(Duration::from_millis(100)).await;
+                assert_eq!(*served.borrow(), expected);
+                assert!(
+                    polls.get() <= TASKS + 2,
+                    "one connection: {} polls by {TASKS} waiting accepts",
+                    polls.get() - TASKS
+                );
+            }
+        }
+        for task in tasks {
+            timeout(Duration::from_secs(5), task)
+                .await
+                .expect("an accept was not woken for its connection")
+                .unwrap();
+        }
+        assert_eq!(*served.borrow(), expected);
+    });
+}
+
+#[test]
+fn an_accept_dropped_after_its_wake_up_leaves_the_connection_to_the_next() {
+    // As `a_receive_dropped_after_its_wake_up_leaves_the_datagram_to_the_next`
+    // (tests/udp.rs), for a listener.
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let first = {
+            let listener = listener.clone();
+            giong::spawn(async move {
+                let mut accept = Some(Box::pin(listener.accept()));
+                let mut polls = 0;
+                poll_fn(|cx| {
+                    polls += 1;
+                    if polls == 1 {
+                        let waits = accept.as_mut().unwrap().as_mut().poll(cx).is_pending();
+                        assert!(waits);
+                        return Poll::Pending;
+                    }
+                    accept = None;
+                    Poll::Ready(())
+                })
+                .await;
+            })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let second = {
+            let listener = listener.clone();
+            giong::spawn(async move { listener.accept().await.map(drop) })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        timeout(Duration::from_secs(5), first)
+            .await
+            .expect("the first accept was not woken")
+            .unwrap();
+        timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the connection the first one left woke nobody")
+            .unwrap()
+            .unwrap();
     });
 }

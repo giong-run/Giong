@@ -1,0 +1,18 @@
+[package]
+name = "bench-silent-socket-tokio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# bench/silent-socket on Tokio: see src/main.rs and
+# bench/results/waits-given-up/.
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "time"] }
+
+# As bench/silent-socket.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

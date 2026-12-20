@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Runs bench/silent-socket built from two trees and writes waves.csv and
-# shutdown.csv beside this script.
+# Runs bench/silent-socket built from two trees, and bench/silent-socket-tokio
+# if its binary is given, and writes waves.csv, crowd.csv and shutdown.csv
+# beside this script.
 #
-#   run.sh <before binary> <after binary> [rounds]
+#   run.sh <before binary> <after binary> [rounds] [tokio binary]
 #
 # Each binary: `cargo build --release` in bench/silent-socket of its tree
-# (the crate copied into the tree that does not have it yet).
+# (the crate copied into the tree that does not have it yet), and in
+# bench/silent-socket-tokio.
 set -euo pipefail
 before=$1
 after=$2
 rounds=${3:-3}
+tokio=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
 cpu=${BENCH_CPU:-3}
 
@@ -17,8 +20,9 @@ cpu=${BENCH_CPU:-3}
 run() {
     local file=$1 build=$2 driver=$3 what=$4 round=$5 waves=$6 tasks=$7 bin=$after
     [ "$build" = before ] && bin=$before
+    [ "$build" = tokio ] && bin=$tokio
     local env=()
-    [ "$driver" = epoll ] && env=(GIONG_DRIVER=epoll)
+    [ "$build$driver" != tokioepoll ] && [ "$driver" = epoll ] && env=(GIONG_DRIVER=epoll)
     env "${env[@]}" taskset -c "$cpu" "$bin" "$what" "$waves" "$tasks" |
         awk -F, -v p="$build,$driver,$what,$tasks,$round" 'NR > 1 { print p "," $0 }' >>"$file"
 }
@@ -39,6 +43,24 @@ for round in $(seq "$rounds"); do
                 run "$waves" "$build" "$driver" "$what" "$round" 10 20000
             done
         done
+        # Tokio waits on epoll; it has no receive into a buffer it is given.
+        if [ -n "$tokio" ] && [ "$what" != read_from ]; then
+            run "$waves" tokio epoll "$what" "$round" 10 20000
+        fi
+    done
+done
+
+# One wave of 200,000 waits given up: what each of them costs the others.
+crowd=$here/crowd.csv
+echo "build,driver,what,tasks,round,wave,rss_kib,seconds" >"$crowd"
+for round in $(seq "$rounds"); do
+    for what in recv_from accept; do
+        for driver in io_uring epoll; do
+            for build in before after; do
+                run "$crowd" "$build" "$driver" "$what" "$round" 1 200000
+            done
+        done
+        [ -n "$tokio" ] && run "$crowd" tokio epoll "$what" "$round" 1 200000
     done
 done
 

@@ -1704,14 +1704,7 @@ fn a_receive_given_up_leaves_no_waker_with_the_socket() {
     use std::future::Future;
     use std::task::{Context, Waker};
     giong::block_on(async {
-        // On Windows the socket's inbox still keeps the wakers of
-        // `recv_from` (the other half of this, after #1047's fix).
-        let pooled: &[bool] = if cfg!(windows) {
-            &[false]
-        } else {
-            &[false, true]
-        };
-        for &pooled in pooled {
+        for pooled in [false, true] {
             let (sock, _) = socket();
             let wakers: Vec<Arc<Quiet>> = (0..100).map(|_| Arc::new(Quiet)).collect();
             for w in &wakers {
@@ -1787,5 +1780,114 @@ fn a_receive_given_up_leaves_the_tasks_other_receive_waiting() {
                 .unwrap_or_else(|_| panic!("the receive was not woken (recv_from: {pooled})"));
             assert_eq!(got.unwrap().unwrap(), b"answer");
         }
+    });
+}
+
+#[test]
+fn a_datagram_wakes_the_receive_that_has_waited_longest_and_no_other() {
+    // Twenty tasks wait on one socket. A datagram is for the one that came
+    // first, and is nobody else's business: the readiness drivers woke all
+    // twenty for each one. The receive behind the one that is served looks
+    // once more (something else may have come with it), and waits on.
+    use std::cell::{Cell, RefCell};
+    use std::future::{poll_fn, Future};
+    const TASKS: usize = 20;
+    giong::block_on(async {
+        let (sock, addr) = socket();
+        let sock = Rc::new(sock);
+        let polls = Rc::new(Cell::new(0usize));
+        let served = Rc::new(RefCell::new(Vec::new()));
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|task| {
+                let (sock, polls, served) = (sock.clone(), polls.clone(), served.clone());
+                giong::spawn(async move {
+                    let mut receive = std::pin::pin!(sock.recv_from());
+                    let (datagram, _) = poll_fn(|cx| {
+                        polls.set(polls.get() + 1);
+                        receive.as_mut().poll(cx)
+                    })
+                    .await
+                    .unwrap();
+                    served.borrow_mut().push((task, datagram.to_vec()));
+                })
+            })
+            .collect();
+        // All of them wait, in the order they were spawned.
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(polls.get(), TASKS);
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(&[0], addr).unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(*served.borrow(), [(0, vec![0])]);
+        assert!(
+            polls.get() <= TASKS + 2,
+            "one datagram: {} polls by {TASKS} waiting receives",
+            polls.get() - TASKS
+        );
+        // The rest at once: each to the next in line.
+        for i in 1..TASKS {
+            client.send_to(&[i as u8], addr).unwrap();
+        }
+        for task in tasks {
+            timeout(Duration::from_secs(5), task)
+                .await
+                .expect("a receive was not woken for its datagram")
+                .unwrap();
+        }
+        let expected: Vec<_> = (0..TASKS).map(|i| (i, vec![i as u8])).collect();
+        assert_eq!(*served.borrow(), expected);
+        assert!(
+            polls.get() <= 3 * TASKS,
+            "{} polls by {TASKS} receives for a datagram each",
+            polls.get()
+        );
+    });
+}
+
+#[test]
+fn a_receive_dropped_after_its_wake_up_leaves_the_datagram_to_the_next() {
+    // The first in line is woken for a datagram and drops its receive
+    // without looking (the other arm of a `select` won): the datagram is
+    // then the next one's, which has to be woken for it.
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    giong::block_on(async {
+        let (sock, addr) = socket();
+        let sock = Rc::new(sock);
+        let first = {
+            let sock = sock.clone();
+            giong::spawn(async move {
+                let mut receive = Some(Box::pin(sock.recv_from()));
+                let mut polls = 0;
+                poll_fn(|cx| {
+                    polls += 1;
+                    if polls == 1 {
+                        let waits = receive.as_mut().unwrap().as_mut().poll(cx).is_pending();
+                        assert!(waits);
+                        return Poll::Pending;
+                    }
+                    // Woken: by the datagram, as nothing else has its waker.
+                    receive = None;
+                    Poll::Ready(())
+                })
+                .await;
+            })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let second = {
+            let sock = sock.clone();
+            giong::spawn(async move { sock.recv_from().await.map(|(d, _)| d.to_vec()) })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(b"for whoever looks", addr).unwrap();
+        timeout(Duration::from_secs(5), first)
+            .await
+            .expect("the first receive was not woken")
+            .unwrap();
+        let got = timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the datagram the first one left woke nobody");
+        assert_eq!(got.unwrap().unwrap(), b"for whoever looks");
     });
 }

@@ -31,7 +31,8 @@
 #                               component): reads and writes out of bounds or
 #                               after free, double frees, leaks
 #   scripts/check.sh loom       model-check the wake-up handshakes (src/notify.rs,
-#                               the oneshot channel and the waiting primitives of giong::sync)
+#                               the oneshot channel, the waiting primitives of giong::sync,
+#                               a socket's waiting futures in src/net/seats.rs)
 #                               with loom, then run the same race on this CPU
 #   scripts/check.sh kani       prove the unsafe core with the Kani model checker
 #                               (`cargo install --locked kani-verifier --version
@@ -232,6 +233,8 @@ run_loom() {
         cargo test --release --quiet --lib sync::loom_models
     RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loom" \
         cargo test --release --quiet --lib taskbox::models
+    RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loom" \
+        cargo test --release --quiet --lib net::seats::models
     echo "== lost wake-up race on real hardware"
     cargo test --release --quiet --test wake -- --ignored
 }

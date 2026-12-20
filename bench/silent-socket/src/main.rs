@@ -19,8 +19,15 @@
 //! Arguments: `recv_from` (default), `read_from` or `accept`, then the
 //! waves (default 10) and the tasks of a wave (default 20000).
 //!
+//! `served` is the other side of the same list, a socket that is not
+//! silent: `tasks` tasks receive from one socket in a loop, and each wave
+//! sends them 1,000 bursts of 64 datagrams, the next burst when the last
+//! one was received. What a datagram costs with that many tasks waiting
+//! for it.
+//!
 //! Results: bench/results/waits-given-up/.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -46,10 +53,18 @@ fn main() {
     let waves: usize = args.next().map_or(10, |v| v.parse().expect("waves"));
     let tasks: usize = args.next().map_or(20_000, |v| v.parse().expect("tasks"));
     assert!(
-        matches!(what.as_str(), "recv_from" | "read_from" | "accept"),
-        "the first argument is recv_from, read_from or accept"
+        matches!(
+            what.as_str(),
+            "recv_from" | "read_from" | "accept" | "served"
+        ),
+        "the first argument is recv_from, read_from, accept or served"
     );
     let start = Instant::now();
+    if what == "served" {
+        giong::block_on(served(waves, tasks, start));
+        println!("end,{},{:.3}", rss_kib(), start.elapsed().as_secs_f64());
+        return;
+    }
     giong::block_on(async move {
         let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").expect("bind"));
         let listener = Rc::new(TcpListener::bind("127.0.0.1:0").expect("bind"));
@@ -79,12 +94,44 @@ fn main() {
             for task in waiting {
                 assert!(task.await.expect("task"), "nothing is sent");
             }
-            println!(
-                "{wave},{},{:.3}",
-                rss_kib(),
-                start.elapsed().as_secs_f64()
-            );
+            println!("{wave},{},{:.3}", rss_kib(), start.elapsed().as_secs_f64());
         }
     });
     println!("end,{},{:.3}", rss_kib(), start.elapsed().as_secs_f64());
+}
+
+/// Datagrams of one burst: fewer than a socket's receive buffer holds.
+const BURST: usize = 64;
+const BURSTS: usize = 1_000;
+
+/// `receivers` tasks take what is sent to one socket.
+async fn served(waves: usize, receivers: usize, start: Instant) {
+    let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").expect("bind"));
+    let addr = socket.local_addr().expect("address");
+    let received = Rc::new(Cell::new(0usize));
+    for _ in 0..receivers {
+        let (socket, received) = (socket.clone(), received.clone());
+        giong::spawn(async move {
+            loop {
+                socket.recv_from().await.expect("receive");
+                received.set(received.get() + 1);
+            }
+        });
+    }
+    // Sent with plain system calls, so that only receiving is the runtime's.
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    println!("wave,rss_kib,seconds");
+    println!("0,{},{:.3}", rss_kib(), start.elapsed().as_secs_f64());
+    for wave in 1..=waves {
+        for _ in 0..BURSTS {
+            let all = received.get() + BURST;
+            for _ in 0..BURST {
+                sender.send_to(&[0; 64], addr).expect("send");
+            }
+            while received.get() < all {
+                giong::yield_now().await;
+            }
+        }
+        println!("{wave},{},{:.3}", rss_kib(), start.elapsed().as_secs_f64());
+    }
 }

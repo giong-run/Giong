@@ -1558,30 +1558,31 @@ impl Driver {
         send_now(|| unsafe { crate::sys::sendmsg_nowait(fd, msg) })
     }
 
-    /// A future that waited on multishot operation `key` with `waker` was
-    /// dropped, and no other of its task waits on it (see `net::Waiting`).
-    /// `true` if the task has to be woken: something else of its may have
-    /// waited on the same socket in its place (see
-    /// `Readiness::leave_multi`).
-    pub(crate) fn leave_multi(&mut self, key: usize, waker: &Waker) -> bool {
+    /// Nothing waits any more with the waker that multishot operation
+    /// `key` (a listener's accept, a datagram socket's receive) was last
+    /// polled with: the future that did was dropped, or takes a seat in
+    /// the socket's wait list (see `net::Waiting`). Gives that waker back,
+    /// if the driver still has it; if not, it has woken it.
+    ///
+    /// The Unix drivers hold one waker for such an operation, the latest
+    /// poll's. Windows gives nothing back and forgets nothing: there the
+    /// socket's wait list is the only waker (`net::seats::Seats::of_a_socket`).
+    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<Waker> {
         #[cfg(feature = "unstable-record")]
         if crate::record::replaying() {
-            return false;
+            return None;
         }
         match self {
             #[cfg(target_os = "linux")]
-            Driver::Uring(d) => {
-                d.leave_multi(key, waker);
-                false
-            }
+            Driver::Uring(d) => d.leave_multi(key),
             #[cfg(target_os = "linux")]
-            Driver::Epoll(d) => d.leave_multi(key, waker),
+            Driver::Epoll(d) => d.leave_multi(key),
             #[cfg(any(target_os = "macos", giong_libkqueue))]
-            Driver::Kqueue(d) => d.leave_multi(key, waker),
+            Driver::Kqueue(d) => d.leave_multi(key),
             #[cfg(windows)]
             Driver::Iocp(_) => {
-                let _ = (key, waker);
-                false
+                let _ = key;
+                None
             }
         }
     }
