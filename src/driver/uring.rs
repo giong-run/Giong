@@ -1716,9 +1716,20 @@ impl Uring {
         self.link_deadlines
     }
 
-    /// Hands queued SQEs to the kernel until the submission queue has room
-    /// for `n` more.
+    /// Makes sure the submission queue has room for `n` more entries.
+    #[inline]
     fn make_room(&mut self, n: usize) {
+        if self.ring.sq_capacity() - self.ring.sq_len() < n {
+            self.hand_over_for_room(n);
+        }
+    }
+
+    /// Hands queued SQEs to the kernel until the submission queue has room
+    /// for `n` more. Rare, and kept out of the callers: they are inlined
+    /// into code every driver runs.
+    #[cold]
+    #[inline(never)]
+    fn hand_over_for_room(&mut self, n: usize) {
         let mut attempts = 0u32;
         loop {
             if self.ring.sq_capacity() - self.ring.sq_len() >= n {
