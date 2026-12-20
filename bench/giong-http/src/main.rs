@@ -78,6 +78,13 @@ async fn handler(req: Request) -> Response {
             let n = query_bytes(req.query().unwrap_or(""));
             Response::new(200).header("content-type", "application/octet-stream").body(&all[..n])
         }
+        // `/owned?n=N`: N bytes built for this request, as an answer made
+        // from data is: the bytes are the handler's own and freshly written
+        // (`/bytes` sends the same shared memory every time).
+        "/owned" => {
+            let n = query_bytes(req.query().unwrap_or(""));
+            Response::new(200).header("content-type", "application/octet-stream").body(vec![b'x'; n])
+        }
         // `/file?n=N`: the first N bytes of a 16 MiB file, kept open by each
         // worker, sent with `sendfile` over plain TCP and kernel TLS and read
         // and encrypted in the process otherwise (bench/tls.sh). With

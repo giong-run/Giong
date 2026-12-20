@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "io-uring",
  "libc",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "giong-cli"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-json",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "giong-compat"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "bytes",
  "futures-io",
@@ -511,19 +511,20 @@ dependencies = [
  "giong-postgres",
  "libc",
  "rusqlite",
+ "socket2",
  "tempfile",
 ]
 
 [[package]]
 name = "giong-flate"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "miniz_oxide",
 ]
 
 [[package]]
 name = "giong-gateway"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-grpc",
@@ -536,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "giong-grpc"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-flate",
@@ -549,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "giong-grpc-build"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "prost",
  "prost-types",
@@ -558,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "giong-http"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "bytes",
  "futures-util",
@@ -582,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "serde",
  "serde_json",
@@ -590,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "giong-mcp"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-http",
@@ -603,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "giong-mysql"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-tls",
@@ -615,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "giong-postgres"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-tls",
@@ -627,11 +628,11 @@ dependencies = [
 
 [[package]]
 name = "giong-proto"
-version = "1.6.27"
+version = "1.6.28"
 
 [[package]]
 name = "giong-quic"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "bytes",
  "giong",
@@ -646,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "giong-redis"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-tls",
@@ -657,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-tls",
@@ -673,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "giong-web"
-version = "1.6.27"
+version = "1.6.28"
 dependencies = [
  "giong",
  "giong-flate",
@@ -685,6 +686,7 @@ dependencies = [
  "miniz_oxide",
  "ring",
  "serde",
+ "socket2",
  "tracing",
 ]
 

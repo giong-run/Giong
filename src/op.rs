@@ -78,6 +78,39 @@ impl<T: 'static> Op<T> {
     }
 }
 
+#[cfg(windows)]
+impl<T: 'static> Op<T> {
+    /// Ends the operation early while this future keeps waiting for it: its
+    /// result is then an abort (`ERROR_OPERATION_ABORTED`), unless the
+    /// operation had finished, and the resources come back with it as
+    /// always. `false` if the driver does not have the operation (never
+    /// polled, or waiting for one of a budget's I/O slots): nothing of it
+    /// is in the kernel, and [`take_unstarted`](Self::take_unstarted) gives
+    /// the resources back.
+    pub(crate) fn abort(&mut self) -> bool {
+        let Some(key) = self.key else {
+            return false;
+        };
+        runtime::with_worker(|w| {
+            if self.worker_uid != w.shared.uid {
+                wrong_worker();
+            }
+            w.driver.borrow_mut().abort_op((key & !CHARGED) as usize);
+        });
+        true
+    }
+
+    /// The resources of an operation that the driver does not have, which
+    /// must not be polled again. `None` once it is with the driver or done.
+    pub(crate) fn take_unstarted(&mut self) -> Option<T> {
+        if self.key.is_some() {
+            return None;
+        }
+        self.io = None;
+        self.data.take()
+    }
+}
+
 impl<T: 'static> Future for Op<T> {
     /// `(result, completion flags, resources)`.
     type Output = (i32, u32, T);

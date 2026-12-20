@@ -267,11 +267,17 @@ fn spans_reach_the_collector_with_their_context() {
 fn a_collector_that_is_down_costs_requests_nothing() {
     short_delay();
     giong::block_on(async {
-        // A port nobody listens on.
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // A port nobody listens on. It stays bound, without listening,
+        // for the whole test, so that no listener of another test of this
+        // run gets the port and answers the exports.
+        let held = {
+            use socket2::{Domain, Socket, Type};
+            let s = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            s.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                .unwrap();
+            s
+        };
+        let addr = held.local_addr().unwrap().as_socket().unwrap();
         let registry = Registry::new();
         let app = app(Otlp::new(&format!("http://{addr}"), "svc")
             .header("x-collector-key", "k1")

@@ -810,16 +810,28 @@ fn timeouts_too_long_for_the_clock_mean_no_limit() {
     });
 }
 
-/// A local port nothing listens on.
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+/// A port on 127.0.0.1 that refuses connections for as long as the
+/// returned socket lives: it is bound there and not listening, so nothing
+/// else (a test of this run that binds port 0) can take the port and
+/// answer in the meantime.
+fn closed_port() -> (socket2::Socket, u16) {
+    use socket2::{Domain, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
+    sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .expect("bind");
+    let port = sock
+        .local_addr()
+        .expect("getsockname")
+        .as_socket()
+        .expect("an IPv4 address")
+        .port();
+    (sock, port)
 }
 
 #[test]
 fn tasks_waiting_while_the_server_is_down_share_one_connect_attempt() {
     run(|s| async move {
-        let port = closed_port();
+        let (_held, port) = closed_port();
         let pool = Pool::new(s.local().host("127.0.0.1").port(port), 4);
         let calls = Rc::new(Cell::new(0u64));
         let end = Instant::now() + Duration::from_millis(300);
@@ -856,7 +868,7 @@ fn tasks_waiting_while_the_server_is_down_share_one_connect_attempt() {
 #[test]
 fn a_pool_whose_server_stays_down_spaces_its_connect_attempts() {
     run(|s| async move {
-        let port = closed_port();
+        let (_held, port) = closed_port();
         let pool = Pool::new(s.local().host("127.0.0.1").port(port), 4);
         let mut calls = 0u64;
         // Windows tries a refused connect twice more, half a second apart:

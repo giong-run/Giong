@@ -410,8 +410,13 @@ impl Gateway {
                 models.iter().flat_map(|m| m.launchers.iter()).collect();
             if !all.is_empty() {
                 let specs: Vec<_> = all.iter().map(|l| l.spec()).collect();
-                let helper = giong_tls::sibling::LaunchHelper::start(&specs)
-                    .map_err(|e| Error::new(ErrorKind::SealFailed, e.to_string()))?;
+                let helper = {
+                    // A start of a process, as an engine's: not beside a
+                    // port probe of this process.
+                    let _forks = launch::forks();
+                    giong_tls::sibling::LaunchHelper::start(&specs)
+                }
+                .map_err(|e| Error::new(ErrorKind::SealFailed, e.to_string()))?;
                 for (i, l) in all.iter().enumerate() {
                     l.set_helper(helper.clone(), i);
                 }

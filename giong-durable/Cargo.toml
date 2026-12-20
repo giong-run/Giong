@@ -38,4 +38,6 @@ libc = "0.2.172"
 
 [dev-dependencies]
 libc = "0.2.172"
+# Holds a port bound and not listening, for a request that is refused.
+socket2 = "0.6"
 tempfile = "3"

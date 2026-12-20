@@ -102,10 +102,13 @@ async fn chat(url: &str, model: &str) -> giong_http::client::Response {
 /// Whether the gateway's answer says that another program took an engine's
 /// `{port}` before the engine was started. The gateway picks the port when
 /// it is built and checks it again just before it starts the engine; a
-/// program outside this test that binds the same number in between (issue
-/// #1002, on CI) makes the start fail. That is not what these tests are
-/// about, so a test that meets it builds its gateway again, with new ports.
-/// Who held the port is printed, to find that program.
+/// program outside this test that binds the same number in between makes
+/// the start fail. That is not what these tests are about, so a test that
+/// meets it builds its gateway again, with new ports. Who held the port is
+/// printed, to find that program. (Issue #1002, on CI, was no such
+/// program: an engine forked by another test of this binary held a copy of
+/// the gateway's own probe until its exec, which the gateway now rules
+/// out.)
 fn port_taken(r: &giong_http::client::Response) -> bool {
     let text = std::str::from_utf8(r.body()).unwrap_or("");
     let Some(rest) = text.split("another program listens on its port ").nth(1) else {
