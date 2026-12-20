@@ -23,7 +23,7 @@ pub fn scan(data: &[u8]) {
             let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             assert_eq!(s.stream, stream);
             let fields = [
-                &["system"][..],
+                &["system", "instructions"][..],
                 &["tools"],
                 &["messages", "prompt", "input"],
             ];
@@ -37,6 +37,11 @@ pub fn scan(data: &[u8]) {
                     }
                     None => assert!(field.is_none()),
                 }
+            }
+            // Beside a `system`, an `instructions` is not the prompt's.
+            if let (Some(system), Some(r)) = (obj.get("system"), &s.prompt[0]) {
+                let value = giong_json::parse_bytes(&data[r.clone()]).unwrap();
+                assert_eq!(&value, system);
             }
             let p = crate::route::Prompt::new(1, data, &s.prompt);
             let len: usize = s.prompt.iter().flatten().map(|r| r.len()).sum();

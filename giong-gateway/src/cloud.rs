@@ -75,7 +75,7 @@ impl KeyForm {
 fn openai_path(path: &str) -> bool {
     matches!(
         path,
-        "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings"
+        "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/responses"
     )
 }
 
@@ -655,6 +655,7 @@ mod tests {
             (Engine::Anthropic, "/v1/chat/completions"),
             (Engine::OpenAi, "/v1/completions"),
             (Engine::OpenAi, "/v1/embeddings"),
+            (Engine::OpenAi, "/v1/responses"),
             (Engine::LlamaCpp, "/v1/messages"),
         ] {
             assert!(!hinted(engine, path, body).1, "{engine:?} {path}");

@@ -186,9 +186,11 @@ pub(crate) struct Usage {
 
 impl Usage {
     /// Takes in a `usage` object of either API: OpenAI's `prompt_tokens`
-    /// counts cache reads (`prompt_tokens_details.cached_tokens`) too;
-    /// Anthropic's `input_tokens` does not (`cache_read_input_tokens`), and
-    /// `cache_creation_input_tokens` were computed.
+    /// counts cache reads (`prompt_tokens_details.cached_tokens`) too, and
+    /// so does the `input_tokens` of its Responses API, told by its
+    /// `input_tokens_details`; Anthropic's `input_tokens` does not
+    /// (`cache_read_input_tokens`), and `cache_creation_input_tokens` were
+    /// computed.
     pub(crate) fn note(&mut self, u: &Value) {
         let n = |v: Option<&Value>| v.and_then(Value::as_u64);
         let mut any = false;
@@ -198,7 +200,13 @@ impl Usage {
             self.cached = self.cached.max(cached);
             any = true;
         }
-        if let Some(i) = n(u.get("input_tokens")) {
+        if let (Some(i), Some(details)) = (n(u.get("input_tokens")), u.get("input_tokens_details"))
+        {
+            let cached = n(details.get("cached_tokens")).unwrap_or(0);
+            self.computed = self.computed.max(i.saturating_sub(cached));
+            self.cached = self.cached.max(cached);
+            any = true;
+        } else if let Some(i) = n(u.get("input_tokens")) {
             let creation = n(u.get("cache_creation_input_tokens")).unwrap_or(0);
             let read = n(u.get("cache_read_input_tokens")).unwrap_or(0);
             self.computed = self.computed.max(i.saturating_add(creation));
@@ -281,16 +289,25 @@ fn object_after_colon(s: &[u8]) -> Option<&[u8]> {
 
 /// Finds `usage` in a streamed answer as it passes: only the events that
 /// carry the word are parsed. An event cut between two pieces is put
-/// together first; an event longer than [`MAX_EVENT`] is skipped (no
-/// engine puts its usage in one).
+/// together first; of an event longer than [`MAX_EVENT`] only the last
+/// [`TAIL`] bytes are looked into: the Responses API ends a stream with the
+/// whole response, the prompt's instructions and tools in it, and its
+/// usage near the end.
 #[derive(Debug, Default)]
 pub(crate) struct UsageScan {
     usage: Usage,
     /// The start of an event the last piece ended inside.
     carry: Vec<u8>,
-    /// Bytes of the current event skipped because it is too long.
+    /// The current event is too long to keep whole: `carry` is its end so
+    /// far.
     skipping: bool,
 }
+
+/// How much of the end of an event longer than [`MAX_EVENT`] is looked
+/// into: 16 KiB. After the usage of a response come its `user`, its
+/// `metadata` (16 pairs of at most 64 and 512 characters) and a few short
+/// fields.
+pub(crate) const TAIL: usize = 16 << 10;
 
 /// The longest event looked into: 64 KiB.
 pub(crate) const MAX_EVENT: usize = 64 << 10;
@@ -299,29 +316,37 @@ impl UsageScan {
     /// Looks at the next piece of the stream.
     pub(crate) fn feed(&mut self, piece: &[u8]) {
         if self.carry.is_empty() {
-            let used = self.events(piece);
+            let used = self.events(piece, 0);
             self.keep(&piece[used..]);
         } else {
             // An event (or the blank line that ends it) began in an
             // earlier piece.
             let mut buf = std::mem::take(&mut self.carry);
+            // What was kept has no blank line in it, but for one that the
+            // piece completes: it is not searched again.
+            let from = buf.len().saturating_sub(3);
             buf.extend_from_slice(piece);
-            let used = self.events(&buf);
+            let used = self.events(&buf, from);
             buf.drain(..used);
             self.carry = buf;
             self.trim();
         }
     }
 
-    /// Looks into each whole event at the start of `s`; how many bytes
-    /// they take.
-    fn events(&mut self, s: &[u8]) -> usize {
+    /// Looks into each whole event at the start of `s`, the first of
+    /// which does not end in its first `from` bytes; how many bytes they
+    /// take.
+    fn events(&mut self, s: &[u8], mut from: usize) -> usize {
         let mut used = 0;
-        while let Some(end) = event_end(&s[used..]) {
-            if self.skipping {
+        while let Some(end) = event_end(&s[used + from..]).map(|end| from + end) {
+            from = 0;
+            let event = &s[used..used + end];
+            if self.skipping || end > MAX_EVENT {
+                // `event` is the end of a long one, or all of it.
                 self.skipping = false;
-            } else if end <= MAX_EVENT {
-                self.event(&s[used..used + end]);
+                self.event(&event[end.saturating_sub(TAIL)..]);
+            } else {
+                self.event(event);
             }
             used += end;
         }
@@ -333,14 +358,14 @@ impl UsageScan {
         self.trim();
     }
 
-    /// An event too long to look into is skipped: only its last 3 bytes
-    /// are kept, enough to see its blank line end.
+    /// Of an event too long to keep whole, only its last [`TAIL`] bytes
+    /// are kept.
     fn trim(&mut self) {
         if self.carry.len() > MAX_EVENT {
             self.skipping = true;
         }
-        if self.skipping && self.carry.len() > 3 {
-            let from = self.carry.len() - 3;
+        if self.skipping && self.carry.len() > TAIL {
+            let from = self.carry.len() - TAIL;
             self.carry.drain(..from);
         }
     }
@@ -499,15 +524,50 @@ mod tests {
     }
 
     #[test]
-    fn skips_an_event_too_long_to_look_into() {
+    fn looks_into_the_end_of_an_event_too_long_to_keep() {
+        // The usage is in the event's last bytes, however it is cut.
+        let long = |fill: usize, usage: &str| {
+            let mut event = b"data: {\"x\":\"".to_vec();
+            event.resize(event.len() + fill, b'a');
+            event.extend_from_slice(format!("\",\"usage\":{usage}}}\n\n").as_bytes());
+            event
+        };
+        let event = long(MAX_EVENT, "{\"output_tokens\":3}");
+        for size in [1, 7, TAIL - 1, TAIL, MAX_EVENT, event.len()] {
+            let mut s = UsageScan::default();
+            for piece in event.chunks(size) {
+                s.feed(piece);
+                assert!(s.carry.len() <= MAX_EVENT);
+            }
+            assert_eq!(s.usage().worked(), Some(3), "pieces of {size}");
+            assert!(s.carry.is_empty() && !s.skipping);
+        }
+        // A usage before the event's last `TAIL` bytes is not seen.
+        let mut early = b"data: {\"usage\":{\"output_tokens\":9},\"x\":\"".to_vec();
+        early.resize(early.len() + MAX_EVENT, b'a');
+        early.extend_from_slice(b"\"}\n\ndata: {\"usage\":{\"output_tokens\":2}}\n\n");
         let mut s = UsageScan::default();
-        s.feed(b"data: {\"x\":\"");
-        s.feed(&vec![b'a'; MAX_EVENT]);
-        s.feed(
-            b"\",\"usage\":{\"output_tokens\":3}}\n\ndata: {\"usage\":{\"output_tokens\":2}}\n\n",
-        );
+        s.feed(&early);
         assert_eq!(s.usage().worked(), Some(2));
-        assert!(s.carry.is_empty() && !s.skipping);
+    }
+
+    #[test]
+    fn reads_the_usage_of_the_responses_api() {
+        // Its input tokens count those read from the cache, as
+        // `prompt_tokens` do.
+        let mut u = Usage::default();
+        u.note(
+            &json!({ "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+                        "input_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 30 },
+                        "output_tokens_details": { "reasoning_tokens": 5 } }),
+        );
+        assert_eq!(u.parts(), (40, 60, 20));
+        // The last event of a stream carries the whole response.
+        let mut s = UsageScan::default();
+        s.feed(b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n");
+        assert_eq!(s.usage().worked(), None);
+        s.feed(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":4,\"input_tokens_details\":{\"cached_tokens\":0}},\"user\":null,\"metadata\":{}}}\n\n");
+        assert_eq!(s.usage().parts(), (9, 0, 4));
     }
 }
 

@@ -136,7 +136,7 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
 
 | Route | API |
 |---|---|
-| `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings` (also without `/v1`) | OpenAI |
+| `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses` (also without `/v1`) | OpenAI |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic |
 | `GET /v1/models`, `/v1/models/{name}` | both (Anthropic's form when the request has `anthropic-version`) |
 | `GET /v1/gateway/status` | the slots, queue and health of every model's engines, as JSON |
@@ -329,7 +329,21 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   OpenAI's models from GPT-5.6 on answer `400` to function tools on
   `/v1/chat/completions` unless `reasoning_effort` is `none`, which `gpt-6.2-sol`,
   `gpt-6.2-astra` and `gpt-6.3-astra` do not accept: those three take function tools on OpenAI's
-  `/v1/responses` alone, a path the gateway does not serve.
+  `/v1/responses` alone (below).
+- **OpenAI's Responses API.** `POST /v1/responses` goes to the model's engine as it is,
+  like a Chat Completions request: the queue, slots, rate limits, receipts and failover
+  hold, the body changes only in its `model`, and prefix affinity reads `instructions`,
+  `tools` and `input`. The answer's usage is read for the token limits and metrics
+  (`input_tokens` less `input_tokens_details.cached_tokens`, and the cached ones); in a
+  stream it is in the last event, which carries the whole response and can be long:
+  of an event over 64 KiB the gateway reads the last 16 KiB, where OpenAI puts the usage.
+  What it does not do: the request is not translated, so the engine has to speak the API
+  itself (OpenAI does; a local engine that does not answers its own `404`), and a model
+  whose engine is `Engine::Anthropic` gets `GIONG-E4409`; `cache_hints` adds nothing on
+  this path; and only the making of a response is served, not what a provider stores
+  (`GET`, `DELETE` and `cancel` under `/v1/responses/{id}` are `404`). A request with
+  `previous_response_id` reaches the response it names only when the model's backends
+  share one account at the provider.
   The cache reads show in the answer's `usage` (`cache_read_input_tokens`,
   `prompt_tokens_details.cached_tokens`) and in the gateway's token metrics.
 - **A sealed process** (off by default). With `Builder::seal(true)` (`"seal": true`), the

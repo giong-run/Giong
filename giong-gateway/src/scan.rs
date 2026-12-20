@@ -29,8 +29,9 @@ pub(crate) struct Scanned {
     pub(crate) stream: bool,
     /// Where the values of the top-level fields that make up the prompt
     /// are in the body, in the order an engine puts them in its prompt:
-    /// `system`, `tools`, then `messages` (or `prompt` or `input`, for
-    /// completions and embeddings). Routing hashes these bytes to send a
+    /// `system` (or `instructions`, for responses), `tools`, then
+    /// `messages` (or `prompt` or `input`, for completions, embeddings and
+    /// responses). Routing hashes these bytes to send a
     /// conversation back to the engine that holds its cache.
     pub(crate) prompt: [Option<Range<usize>>; 3],
     /// Whether the body has a top-level `cache_control` or
@@ -72,6 +73,8 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
     };
     // The top-level keys so far, decoded, to refuse repeats.
     let mut keys: Vec<String> = Vec::new();
+    // Whether the prompt's start so far is an `instructions`.
+    let mut instructions = false;
     s.ws();
     if s.peek() == Some(b'}') {
         s.pos += 1;
@@ -124,6 +127,13 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
                     s.value(1)?;
                     let slot = match key.as_str() {
                         "system" => Some(0),
+                        // The Responses API's name for it. A body with
+                        // both is a Messages request with a field of its
+                        // own: its `system` is the prompt's start.
+                        "instructions" if out.prompt[0].is_none() => {
+                            instructions = true;
+                            Some(0)
+                        }
                         "tools" => Some(1),
                         "messages" | "prompt" | "input" => Some(2),
                         "cache_control" | "prompt_cache_key" => {
@@ -135,6 +145,10 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
                     // A body with both `messages` and `prompt` is the
                     // engine's to refuse; the first one routes.
                     if let Some(i) = slot {
+                        if key == "system" && instructions {
+                            instructions = false;
+                            out.prompt[0] = None;
+                        }
                         if out.prompt[i].is_none() {
                             out.prompt[i] = Some(start..s.pos);
                         }
@@ -549,6 +563,22 @@ mod tests {
         let s = ok(r#"{"prompt":"p","input":"i"}"#);
         assert_eq!(s.prompt[2], Some(10..13));
         assert_eq!(ok("{}").prompt, [None, None, None]);
+        // The Responses API: `instructions`, then `input`.
+        let found = |body: &'static str| {
+            let s = ok(body);
+            s.prompt.map(|r| r.map(|r| &body[r]))
+        };
+        assert_eq!(
+            found(r#"{"input":"i","instructions":"n","tools":[3]}"#),
+            [Some(r#""n""#), Some("[3]"), Some(r#""i""#)]
+        );
+        // Beside a `system`, `instructions` is a field like any other.
+        for body in [
+            r#"{"instructions":"n","system":"s"}"#,
+            r#"{"system":"s","instructions":"n"}"#,
+        ] {
+            assert_eq!(found(body)[0], Some(r#""s""#), "{body}");
+        }
     }
 
     #[test]

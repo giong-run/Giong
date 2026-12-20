@@ -1,7 +1,8 @@
 //! The gateway in front of a provider's own API ([`Engine::OpenAi`],
 //! [`Engine::Anthropic`]), against a mock provider on loopback: where each
 //! gets its key, a refused key (`GIONG-E4419`), a key file written anew,
-//! and the marks for the provider's prompt cache (`Backend::cache_hints`).
+//! the marks for the provider's prompt cache (`Backend::cache_hints`), and
+//! OpenAI's Responses API.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -85,6 +86,9 @@ fn provider(state: Rc<RefCell<Provider>>) -> String {
                             .header("content-type", "application/json")
                             .body(REFUSAL);
                     }
+                    if path == "/v1/responses" {
+                        return responses_answer(&String::from_utf8_lossy(req.body()));
+                    }
                     Response::json(match path.as_str() {
                         "/v1/messages" => {
                             r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"cache_read_input_tokens":40,"output_tokens":1}}"#
@@ -99,6 +103,35 @@ fn provider(state: Rc<RefCell<Provider>>) -> String {
             .await;
     });
     url
+}
+
+/// The mock provider's answer on the Responses API: a response with a
+/// usage of 43 input tokens, 40 of them read from the cache, and 1 output
+/// token; for `"stream":true`, events that end in a `response.completed`
+/// with the whole response, `"pad"` bytes of instructions in it (as
+/// OpenAI's has the request's).
+fn responses_answer(body: &str) -> Response {
+    let v = json(body);
+    let pad = "i".repeat(v["pad"].as_u64().unwrap_or(0) as usize);
+    let response = |status: &str, usage: &str| {
+        format!(
+            r#"{{"id":"resp_1","object":"response","status":"{status}","instructions":"{pad}","model":"m","output":[],"tools":[],"truncation":"disabled","usage":{usage},"user":null,"metadata":{{}},"parallel_tool_calls":true}}"#
+        )
+    };
+    let usage = r#"{"input_tokens":43,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":0},"output_tokens":1,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":44}"#;
+    if v["stream"] != true {
+        return Response::json(response("completed", usage));
+    }
+    let events = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{}}}\n\n\
+         event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}}\n\n\
+         event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{}}}\n\n",
+        response("in_progress", "null"),
+        response("completed", usage),
+    );
+    Response::new(200)
+        .header("content-type", "text/event-stream")
+        .body(events)
 }
 
 /// Serves `gateway` on a free loopback port; its base URL.
@@ -598,5 +631,111 @@ fn a_request_after_a_401_reads_the_key_file_again() {
         let keys: Vec<_> = posts.iter().map(|c| c.authorization.as_deref()).collect();
         assert_eq!(keys, [Some("Bearer old"), Some("Bearer new")]);
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn the_responses_api_goes_on_as_sent_and_its_usage_is_read() {
+    run(async {
+        let state = Rc::new(RefCell::new(Provider::default()));
+        let p = provider(state.clone());
+        let url = front(
+            Gateway::builder()
+                .model(
+                    Model::new("gpt").backend(
+                        Backend::url(&p)
+                            .engine(Engine::OpenAi)
+                            .api_key("sk-o")
+                            .engine_model("gpt-real")
+                            // No marks on this API: the body changes only
+                            // in its model.
+                            .cache_hints(true),
+                    ),
+                )
+                .model(
+                    Model::new("claude")
+                        .backend(Backend::url(&p).engine(Engine::Anthropic).api_key("sk-a")),
+                )
+                .build()
+                .unwrap(),
+        );
+        let ask = |model: &str, more: &str| {
+            format!(
+                r#"{{"model":"{model}","instructions":"Be brief.","tools":[{{"type":"function","name":"f","parameters":{{}}}}],"input":"hi"{more}}}"#
+            )
+        };
+        // A whole answer; the client's own credentials stay behind.
+        let r = post_with(
+            &format!("{url}/v1/responses"),
+            &ask("gpt", ""),
+            &[("authorization", "Bearer client")],
+        )
+        .await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            json(std::str::from_utf8(r.body()).unwrap())["object"],
+            "response"
+        );
+        // A stream whose last event, the whole response, is longer than
+        // the gateway keeps of an event (64 KiB); the path without `/v1`.
+        let streamed = ask("gpt", r#","stream":true,"pad":70000"#);
+        let r = post(&format!("{url}/responses"), &streamed).await;
+        assert_eq!(r.status(), 200);
+        let text = std::str::from_utf8(r.body()).unwrap();
+        assert!(text.len() > 140_000, "{}", text.len());
+        assert!(text.ends_with("\"parallel_tool_calls\":true}}\n\n"));
+        assert_eq!(text.matches("event: ").count(), 3);
+
+        let calls = state.borrow().posts();
+        assert_eq!(calls.len(), 2);
+        for (call, sent) in calls.iter().zip([ask("gpt", ""), streamed]) {
+            assert_eq!(call.path, "/v1/responses");
+            assert_eq!(call.authorization.as_deref(), Some("Bearer sk-o"));
+            assert_eq!(call.x_api_key, None);
+            assert_eq!(
+                call.body,
+                sent.replace(r#""model":"gpt""#, r#""model":"gpt-real""#)
+                    .as_bytes()
+            );
+        }
+
+        // Both usages were read: input tokens less those from the cache.
+        let metrics = Client::new()
+            .get(&format!("{url}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        let metrics = std::str::from_utf8(metrics.body()).unwrap().to_owned();
+        for line in [
+            "giong_gateway_tokens_total{model=\"gpt\",kind=\"input\"} 6\n",
+            "giong_gateway_tokens_total{model=\"gpt\",kind=\"cached\"} 80\n",
+            "giong_gateway_tokens_total{model=\"gpt\",kind=\"output\"} 2\n",
+        ] {
+            assert!(metrics.contains(line), "no {line:?} in:\n{metrics}");
+        }
+
+        // Anthropic has no such API: the request is refused by name and
+        // does not reach it.
+        let r = post(&format!("{url}/v1/responses"), &ask("claude", "")).await;
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.header("giong-error"), Some("GIONG-E4409"));
+        assert!(std::str::from_utf8(r.body())
+            .unwrap()
+            .contains("no Responses API"));
+        assert_eq!(state.borrow().posts().len(), 2);
+
+        // Only a response's making is served, not what a provider stores.
+        let r = Client::new()
+            .get(&format!("{url}/v1/responses"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 405);
+        let r = Client::new()
+            .get(&format!("{url}/v1/responses/resp_1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
     });
 }

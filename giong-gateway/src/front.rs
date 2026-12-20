@@ -21,7 +21,7 @@ use crate::pool::{Ask, Pool, Slot};
 use crate::receipts;
 use crate::scan;
 use crate::translate;
-use crate::{Backend, Gateway, Inner, ModelState};
+use crate::{Backend, Engine, Gateway, Inner, ModelState};
 
 /// How long an engine may take to begin its answer, and to send each later
 /// piece of a streamed one. A long answer without streaming begins only
@@ -85,8 +85,9 @@ impl Gateway {
     /// Answers one request: what [`serve`](Self::serve) does for each, for
     /// a gateway mounted inside another giong-http or giong-web service.
     ///
-    /// Routes: `POST /v1/chat/completions`, `/v1/completions` and
-    /// `/v1/embeddings` (OpenAI; also without `/v1`), `POST /v1/messages`
+    /// Routes: `POST /v1/chat/completions`, `/v1/completions`,
+    /// `/v1/embeddings` and `/v1/responses` (OpenAI; also without `/v1`),
+    /// `POST /v1/messages`
     /// and `/v1/messages/count_tokens` (Anthropic), `GET /v1/models` and
     /// `/v1/models/{name}` (in Anthropic's form when the request has an
     /// `anthropic-version` header), `GET /v1/gateway/status`, `GET /metrics`
@@ -123,6 +124,7 @@ impl Gateway {
             "/v1/chat/completions" | "/chat/completions" => ("/v1/chat/completions", Api::OpenAi),
             "/v1/completions" | "/completions" => ("/v1/completions", Api::OpenAi),
             "/v1/embeddings" | "/embeddings" => ("/v1/embeddings", Api::OpenAi),
+            "/v1/responses" | "/responses" => ("/v1/responses", Api::OpenAi),
             "/v1/messages" => ("/v1/messages", Api::Anthropic),
             "/v1/messages/count_tokens" => ("/v1/messages/count_tokens", Api::Anthropic),
             "/v1/models" | "/models" => {
@@ -682,6 +684,17 @@ async fn send(
 ) -> Result<Result<StreamingResponse, Error>, Error> {
     // An Anthropic request for an engine that speaks only OpenAI's API is
     // translated, and so is its answer.
+    if upstream == "/v1/responses" && backend.engine == Engine::Anthropic {
+        return Err(Error::new(
+            ErrorKind::Untranslatable,
+            format!(
+                "model \"{}\" is served by {} at {}, which has no Responses API",
+                model.name,
+                backend.engine.name(),
+                backend.url
+            ),
+        ));
+    }
     let (body, upstream) = if translate {
         if upstream == "/v1/messages/count_tokens" {
             return Err(Error::new(
