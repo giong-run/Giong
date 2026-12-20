@@ -1,0 +1,4 @@
+giong-gateway: serving /var/folders/2w/xvg9_0ws4wqdjd29vshh_yjw0000gn/T/tmp.8VDNWlKEj0/gateway.json on http://127.0.0.1:18711
+  model "a0-plain": 1 engine(s)
+  model "a0-hints": 1 engine(s)
+  model "anthropic-wrong": 1 engine(s)

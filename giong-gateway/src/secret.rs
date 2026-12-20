@@ -90,6 +90,17 @@ impl UpstreamKey {
     }
 }
 
+impl UpstreamKey {
+    /// Forgets this worker's copy of a key file's key, so that the next
+    /// request reads the file again: after the engine refused the key, the
+    /// file may hold a new one.
+    pub(crate) fn forget(&self) {
+        if let UpstreamKey::File(kf) = self {
+            HELD.with(|held| held.borrow_mut().retain(|(id, _)| *id != kf.id));
+        }
+    }
+}
+
 impl KeyFile {
     /// The key for this thread: into its vault, or on the heap when the
     /// vault has no memory.

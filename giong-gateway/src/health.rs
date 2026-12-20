@@ -33,12 +33,17 @@ pub(crate) enum Probe {
 pub(crate) struct Check {
     url: String,
     api_key: Option<crate::secret::UpstreamKey>,
+    /// Which headers carry the key.
+    form: crate::cloud::KeyForm,
+    /// Whether the engine wants an `anthropic-version`.
+    version: bool,
 }
 
 impl Check {
     /// The check of the engine at `base` (its URL without `/v1`): `/health`
     /// for llama.cpp, vLLM and SGLang, `/api/version` for Ollama, and the
-    /// model list for the others, which every OpenAI-compatible server has.
+    /// model list for the others, which every OpenAI-compatible server and
+    /// both providers' own APIs have.
     pub(crate) fn new(
         base: &str,
         engine: Engine,
@@ -52,19 +57,29 @@ impl Check {
         Check {
             url: format!("{base}{path}"),
             api_key,
+            form: crate::cloud::KeyForm::of(engine, path),
+            version: crate::cloud::needs_version(engine, path),
         }
     }
 
     pub(crate) async fn probe(&self) -> Probe {
         let mut req = crate::front::client().get(&self.url).timeout(TIMEOUT);
+        if self.version {
+            req = req.header("anthropic-version", crate::cloud::ANTHROPIC_VERSION);
+        }
         if let Some(key) = &self.api_key {
-            req = key.with(|key| {
-                req.header("authorization", format!("Bearer {key}"))
-                    .header("x-api-key", key)
-            });
+            req = key.with(|key| self.form.put(req, key));
         }
         match req.send().await {
             Ok(r) if r.is_success() => Probe::Ready,
+            Ok(r) if r.status() == 401 => {
+                // The key was refused: a key file is read again for the
+                // next check, in case it holds a new one by then.
+                if let Some(key) = &self.api_key {
+                    key.forget();
+                }
+                Probe::Down
+            }
             Ok(r) if is_loading(r.status(), r.header("retry-after"), r.body()) => Probe::Loading,
             _ => Probe::Down,
         }

@@ -157,6 +157,13 @@ impl Prompt {
     }
 }
 
+/// One hash of the bytes at `spans` of `body`, read as one string in
+/// order (its first 256 KiB): the last link of [`Prompt`]'s chain.
+pub(crate) fn digest(key: u64, body: &[u8], spans: &[Option<Range<usize>>]) -> u64 {
+    let prompt = Prompt::new(key, body, spans);
+    prompt.tail.or(prompt.blocks.last().copied()).unwrap_or(key)
+}
+
 /// The hash of `bytes` after `prev`, the hash of what came before them.
 pub(crate) fn chain(prev: u64, bytes: &[u8]) -> u64 {
     block_hash(prev, bytes)

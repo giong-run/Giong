@@ -1,0 +1,1 @@
+{"model":"claude","system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"1"},{"role":"assistant","content":"2"}]}

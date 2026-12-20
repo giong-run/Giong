@@ -88,6 +88,12 @@ pub enum ErrorKind {
     /// `GIONG-E4422`: the proxy sent `giong-gateway epp` an external
     /// processing message that is not valid, or out of order.
     InvalidProxyMessage,
+    // A kind added after a release goes here, at the end, whatever its
+    // code: the kinds before it keep their place.
+    /// `GIONG-E4419`: a provider's own API ([`Engine::OpenAi`](crate::Engine::OpenAi),
+    /// [`Engine::Anthropic`](crate::Engine::Anthropic)) answered `401` to
+    /// the backend's API key, or the backend has none.
+    UpstreamKeyRefused,
 }
 
 impl ErrorKind {
@@ -112,6 +118,7 @@ impl ErrorKind {
         ErrorKind::ReceiptsUnavailable,
         ErrorKind::NoReceipt,
         ErrorKind::SealFailed,
+        ErrorKind::UpstreamKeyRefused,
         ErrorKind::PoolUnreadable,
         ErrorKind::KubernetesApiFailed,
         ErrorKind::InvalidProxyMessage,
@@ -139,6 +146,7 @@ impl ErrorKind {
             ErrorKind::ReceiptsUnavailable => 4416,
             ErrorKind::NoReceipt => 4417,
             ErrorKind::SealFailed => 4418,
+            ErrorKind::UpstreamKeyRefused => 4419,
             ErrorKind::PoolUnreadable => 4420,
             ErrorKind::KubernetesApiFailed => 4421,
             ErrorKind::InvalidProxyMessage => 4422,
@@ -169,6 +177,7 @@ impl ErrorKind {
             ErrorKind::ReceiptsUnavailable => "signed receipts cannot start",
             ErrorKind::NoReceipt => "the gateway has no such receipt",
             ErrorKind::SealFailed => "the gateway's process could not be sealed",
+            ErrorKind::UpstreamKeyRefused => "the provider refused the backend's API key",
             ErrorKind::PoolUnreadable => "the endpoint picker cannot read its inference pool",
             ErrorKind::KubernetesApiFailed => "the endpoint picker cannot use the Kubernetes API",
             ErrorKind::InvalidProxyMessage => {
@@ -251,6 +260,12 @@ impl ErrorKind {
                  without seccomp filters, or in a container that forbids installing them, leave \
                  seal off"
             }
+            ErrorKind::UpstreamKeyRefused => {
+                "give the backend a key the provider accepts (api_key_file, or api_key): one \
+                 that is not revoked or expired, of the organization and project the model is \
+                 in. A key file written anew in place is read again after a refusal; a key \
+                 in the configuration needs a restart"
+            }
             ErrorKind::PoolUnreadable => {
                 "name an InferencePool (inference.networking.k8s.io/v1) of the picker's own \
                  namespace that has a selector and a target port, and give the picker's \
@@ -282,7 +297,9 @@ impl ErrorKind {
             ErrorKind::RateLimited | ErrorKind::TokenRateLimited => 429,
             ErrorKind::Unauthorized => 401,
             ErrorKind::BadRequest | ErrorKind::Untranslatable => 400,
-            ErrorKind::EngineFailed | ErrorKind::StreamBroken => 502,
+            ErrorKind::EngineFailed | ErrorKind::StreamBroken | ErrorKind::UpstreamKeyRefused => {
+                502
+            }
             ErrorKind::EngineTimeout => 504,
             ErrorKind::EngineLaunchFailed
             | ErrorKind::EngineNotReady

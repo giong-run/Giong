@@ -29,6 +29,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cache_hints"
+path = "fuzz_targets/cache_hints.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "translate_request"
 path = "fuzz_targets/translate_request.rs"
 test = false

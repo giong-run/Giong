@@ -1,0 +1,27 @@
+OpenAI models probed on 2026-12-20, one request of about 130 prompt tokens each, sent straight to
+https://api.openai.com/v1/chat/completions with one function tool and max_completion_tokens 32.
+Round 1 kept the error body but not the HTTP status number, so it shows the error's type instead.
+
+Round 1: no reasoning_effort sent
+
+gpt-5.5: answered
+gpt-6.3-astra: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6.3-astra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-6.2-sol: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6.2-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-6.2-astra: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6.2-astra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-6.1-terra: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6.1-terra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-6.1-sol: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6.1-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-6-luna: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-6-sol: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-6-astra: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-6-astra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-5.6-luna: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-5.6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-5.6-terra: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-5.6-terra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+gpt-5.6-sol: refused | invalid_request_error | Function tools with reasoning_effort are not supported for gpt-5.6-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.
+
+Round 2: reasoning_effort "none", in order until one answered
+
+gpt-6.3-astra: refused | invalid_request_error | Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.
+gpt-6.2-sol: 400 | Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.
+gpt-6.2-astra: 400 | Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.
+gpt-6.1-terra: 200 | answered
+
+Not probed with "none", since gpt-6.1-terra answered: gpt-6.1-sol, gpt-6-sol, gpt-6-astra, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna.

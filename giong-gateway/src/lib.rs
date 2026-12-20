@@ -78,6 +78,12 @@
 //!   heap when the key comes from a file ([`Backend::api_key_file`]), and seals its own
 //!   process once it serves when asked to ([`Builder::seal`], Linux): it
 //!   can then no longer run a program or open a file by its path.
+//! * Takes OpenAI's and Anthropic's own APIs as engines
+//!   ([`Engine::OpenAi`], [`Engine::Anthropic`]): each gets the backend's
+//!   key in the header it reads, and a key it refuses is `GIONG-E4419`,
+//!   not the provider's answer. [`Backend::cache_hints`], off by default,
+//!   marks requests for the provider's prompt cache when the client did
+//!   not.
 //! * Serves its metrics at `GET /metrics` (requests, queue wait, time to
 //!   first byte, gaps in streams, tokens, errors by code, each engine's
 //!   slots and health), and shows its models and engines to giong-mcp's
@@ -104,6 +110,7 @@
 #![warn(missing_docs)]
 
 mod auth;
+mod cloud;
 mod config;
 mod epp;
 mod error;
@@ -253,9 +260,10 @@ impl Gateway {
     /// digests; `rate_limit` is [`Model::rate_limit`]; a model's
     /// `queue_order` (`fifo` or `fair_by_key`) is [`Model::queue_order`];
     /// `receipts` is [`Builder::receipts`]; a backend's `api_key_file` is
-    /// [`Backend::api_key_file`]; `"seal": true` is [`Builder::seal`];
+    /// [`Backend::api_key_file`]; a backend's `cache_hints` is
+    /// [`Backend::cache_hints`]; `"seal": true` is [`Builder::seal`];
     /// `engine` is one of `auto`, `llama_cpp`, `ollama`, `mlx`, `vllm`,
-    /// `sglang` and `openai_compatible`.
+    /// `sglang`, `openai_compatible`, `openai` and `anthropic`.
     ///
     /// # Errors
     ///
