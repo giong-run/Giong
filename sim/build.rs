@@ -107,6 +107,9 @@ fn main() {
         .join("tests");
     std::fs::create_dir_all(&out).unwrap();
     println!("cargo:rerun-if-changed=build.rs");
+    // A name giong's tests ask for (a wider time limit under
+    // ThreadSanitizer); it is never set here.
+    println!("cargo:rustc-check-cfg=cfg(giong_tsan)");
     let mut index = String::new();
     for name in SUITE {
         let path = root.join(format!("{name}.rs"));
