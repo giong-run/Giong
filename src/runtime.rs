@@ -50,6 +50,9 @@ pub(crate) enum Inject {
     /// Look at the runtime's queue of balanced jobs (see
     /// [`Handle::spawn_balanced`]); nothing else to do.
     Poke,
+    /// A socket's wait list woke one of this worker's tasks from the
+    /// sending thread, just before: see [`Worker::wake_owed`].
+    Owed(crate::net::Owed),
 }
 
 /// How busy a worker is, published for other threads choosing where to
@@ -740,9 +743,12 @@ pub(crate) struct Worker {
     /// Datagrams sent in this turn of the loop, for one `sendmmsg` at its end.
     pub(crate) sends: RefCell<crate::net::SendQueue>,
     /// Work for the end of each turn's batch of tasks, read on every turn
-    /// as one load: [`SENDS_WAITING`] (`sends` may hold datagrams) and
-    /// [`LATE_WAITING`] (`late` holds tasks).
+    /// as one load: [`SENDS_WAITING`] (`sends` may hold datagrams),
+    /// [`LATE_WAITING`] (`late` holds tasks) and [`WAKES_OWED`] (`owed`
+    /// holds wake-ups).
     pub(crate) turn_end: Cell<u8>,
+    /// See [`Worker::wake_owed`].
+    owed: RefCell<OwedWakes>,
     pub(crate) timers: RefCell<Timers>,
     /// The time read in this turn of the loop, on
     /// [`clock_ns`](crate::observe::clock_ns); 0 if not read yet (see
@@ -971,6 +977,22 @@ const PARK_TRIM: u8 = 2;
 /// A bit of `Worker::park_work`: tasks were spawned since memory was last
 /// given back; look for a quiet second (see `Worker::quiet_wait`).
 const PARK_QUIET: u8 = 4;
+/// A bit of `Worker::park_work`: wake-ups wait in `Worker::owed`, and the
+/// worker does not sleep on them (set and cleared with [`WAKES_OWED`]).
+const PARK_OWED: u8 = 8;
+
+/// See [`Worker::wake_owed`].
+#[derive(Default)]
+struct OwedWakes {
+    /// In the order they were given.
+    wakes: Vec<crate::net::Owed>,
+    /// How many of them the last end of a turn left for the next one: a
+    /// whole batch of tasks has run since those were given.
+    waited: usize,
+    /// The emptied list of the last turn that had some, kept for its
+    /// memory.
+    spare: Vec<crate::net::Owed>,
+}
 
 /// Polls after which a busy worker on epoll looks for I/O again.
 const IO_POLL_INTERVAL: usize = 61;
@@ -1099,6 +1121,7 @@ impl Worker {
             injected: Cell::new(Vec::new()),
             sends: RefCell::new(crate::net::SendQueue::new()),
             turn_end: Cell::new(0),
+            owed: RefCell::new(OwedWakes::default()),
             timers: RefCell::new(timers),
             now_ns: Cell::new(0),
             now: Cell::new((0, epoch.0)),
@@ -1269,6 +1292,58 @@ impl Worker {
         if self.turn_end.get() & SENDS_WAITING != 0 {
             self.flush_sends(tick);
         }
+        if self.turn_end.get() & WAKES_OWED != 0 {
+            self.pass_on_wakes();
+        }
+    }
+
+    /// A socket's wait list woke the task that had waited longest on it
+    /// (`net::seats`), a task of this worker. The wake-up is that task's
+    /// for one turn: if its future still has not polled the socket when a
+    /// batch of tasks that had the task in it has ended, the wake-up goes
+    /// on to the next future in line, so that a future that is kept and
+    /// not polled holds up nobody behind it.
+    pub(crate) fn wake_owed(&self, owed: crate::net::Owed) {
+        // A replay polls what the recording names, whoever was woken.
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            return;
+        }
+        self.owed.borrow_mut().wakes.push(owed);
+        self.turn_end.set(self.turn_end.get() | WAKES_OWED);
+        self.park_work.set(self.park_work.get() | PARK_OWED);
+    }
+
+    /// The end of a turn with wake-ups in `owed`: those whose tasks have
+    /// run since are passed on where the future did not look. That is all
+    /// of them when nothing is left to run, and otherwise those the last
+    /// turn's end saw already: one given during this turn's batch, or
+    /// between the last one and it, may be for a task the batch did not
+    /// reach.
+    #[inline(never)]
+    fn pass_on_wakes(&self) {
+        let mut due = {
+            let mut owed = self.owed.borrow_mut();
+            let due = if self.queue.borrow().is_empty() {
+                owed.wakes.len()
+            } else {
+                owed.waited
+            };
+            let mut list = mem::take(&mut owed.spare);
+            list.extend(owed.wakes.drain(..due));
+            owed.waited = owed.wakes.len();
+            if owed.wakes.is_empty() {
+                self.turn_end.set(self.turn_end.get() & !WAKES_OWED);
+                self.park_work.set(self.park_work.get() & !PARK_OWED);
+            }
+            list
+        };
+        // Outside the borrow: one that is passed on wakes a task, and the
+        // list owes that wake-up in turn.
+        for owed in due.drain(..) {
+            owed.pass_on();
+        }
+        self.owed.borrow_mut().spare = due;
     }
 
     #[inline(never)]
@@ -1615,7 +1690,9 @@ impl Worker {
         if work & PARK_QUIET != 0 {
             self.quiet_wait(wait);
         }
-        work & PARK_PROBES != 0 && self.fire_probes(true)
+        // Wake-ups to pass on, with nothing left to run: the end of the
+        // next turn does it, without a sleep before.
+        (work & PARK_PROBES != 0 && self.fire_probes(true)) || work & PARK_OWED != 0
     }
 
     /// Gives back the task table, run queue and timer table a burst of
@@ -1891,8 +1968,19 @@ impl Worker {
         }
     }
 
+    /// What `park_work` asks of a worker that spins: wake-ups to pass on
+    /// end the spin (the end of the next turn passes them on), and due
+    /// probes are fired. `true` if there is something to do now.
+    #[cold]
+    #[inline(never)]
+    fn park_work_while_spinning(&self) -> bool {
+        let work = self.park_work.get();
+        work & PARK_OWED != 0 || (work & PARK_PROBES != 0 && self.fire_probes(false))
+    }
+
     /// Busy-polls for up to `spin`. Returns `true` as soon as there is
-    /// something to do: a completion, a cross-thread wake-up or a due timer.
+    /// something to do: a completion, a cross-thread wake-up, a due timer,
+    /// or a wake-up to pass on.
     fn spin_for_work(&self, spin: Duration) -> bool {
         /// Says the worker stopped spinning, on every way out.
         struct Spinning<'a>(&'a observe::Counters);
@@ -1924,7 +2012,8 @@ impl Worker {
                 if self.shared.bell.peek()
                     || self.rt.jobs_len.any()
                     || self.driver.borrow_mut().has_completions()
-                    || (self.park_work.get() & PARK_PROBES != 0 && self.fire_probes(false))
+                    || (self.park_work.get() & (PARK_PROBES | PARK_OWED) != 0
+                        && self.park_work_while_spinning())
                 {
                     self.shared.counters.spun(counted.elapsed());
                     return true;
@@ -1980,6 +2069,7 @@ impl Worker {
                 }
                 Inject::Shutdown => self.wake_shutdown_waiters(),
                 Inject::Poke => {}
+                Inject::Owed(owed) => self.wake_owed(owed),
             }
         }
         // A burst's buffer is not kept: it would hold its memory for good.
@@ -3520,6 +3610,8 @@ pub fn release_free_memory() -> bool {
 pub(crate) const SENDS_WAITING: u8 = 1;
 /// [`Worker::turn_end`]: tasks wait for the end of the batch.
 pub(crate) const LATE_WAITING: u8 = 2;
+/// [`Worker::turn_end`]: wake-ups wait in `Worker::owed`.
+pub(crate) const WAKES_OWED: u8 = 4;
 
 /// The shortest time between two `malloc_trim` calls of the process.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]

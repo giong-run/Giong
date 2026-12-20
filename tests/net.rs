@@ -2395,3 +2395,61 @@ fn an_accept_dropped_after_its_wake_up_leaves_the_connection_to_the_next() {
             .unwrap();
     });
 }
+
+#[test]
+fn an_accept_kept_and_not_polled_holds_up_nobody_behind_it() {
+    // As `a_receive_kept_and_not_polled_holds_up_nobody_behind_it`
+    // (tests/udp.rs), for a listener.
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        let listener = Rc::new(listener);
+        let mut kept = Vec::new();
+        let mut go_on = Vec::new();
+        for _ in 0..2 {
+            let listener = listener.clone();
+            let (tx, rx) = giong::sync::oneshot::channel::<()>();
+            go_on.push(tx);
+            kept.push(giong::spawn(async move {
+                let mut accept = std::pin::pin!(listener.accept());
+                let waits = poll_fn(|cx| Poll::Ready(accept.as_mut().poll(cx).is_pending())).await;
+                assert!(waits);
+                // Busy with something else: the accept is alive, not polled.
+                rx.await.unwrap();
+                accept.await.map(drop)
+            }));
+            sleep(Duration::from_millis(20)).await;
+        }
+        let third = {
+            let listener = listener.clone();
+            giong::spawn(async move { listener.accept().await.map(drop) })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let _first = std::net::TcpStream::connect(addr).unwrap();
+        timeout(Duration::from_secs(5), third)
+            .await
+            .expect(
+                "the connection waited: the third task's accept was not woken while two tasks \
+                 kept theirs without polling them",
+            )
+            .unwrap()
+            .unwrap();
+        // They poll again, find nothing and wait; then a connection each.
+        for tx in go_on {
+            tx.send(()).unwrap();
+        }
+        sleep(Duration::from_millis(20)).await;
+        let _others = [
+            std::net::TcpStream::connect(addr).unwrap(),
+            std::net::TcpStream::connect(addr).unwrap(),
+        ];
+        for accept in kept {
+            timeout(Duration::from_secs(5), accept)
+                .await
+                .expect("an accept that was kept was not woken once it waited again")
+                .unwrap()
+                .unwrap();
+        }
+    });
+}

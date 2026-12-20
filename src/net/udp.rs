@@ -757,7 +757,11 @@ impl UdpSocket {
     /// kernel drops datagrams when the socket is not read fast enough.
     ///
     /// Several tasks may wait in `recv_from` on one socket: a datagram wakes
-    /// the one that has waited longest, and no other.
+    /// the one that has waited longest, and no other. A task that keeps its
+    /// `recv_from` without polling it (it is busy in the other arm of a
+    /// `select`, say) holds up nobody: when it was woken and its turn has
+    /// ended without a poll, the next one is woken instead, and its
+    /// `recv_from` waits behind the others once it polls again.
     pub async fn recv_from(&self) -> io::Result<(Datagram, SocketAddr)> {
         let mut waiting = super::Waiting::new(&self.recv, &self.receivers);
         poll_fn(|cx| {

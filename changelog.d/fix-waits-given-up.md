@@ -31,7 +31,10 @@
   more came; now each waiting future has a seat in a list it joins and leaves without a
   search. One wave of 200,000 `recv_from` under a timeout on one socket: 11.4 s with
   io_uring and 22.9 s with epoll → 0.23 s and 0.28 s (Tokio 1.54: 0.31 s). One task
-  waiting, the usual case, uses no list at all.
+  waiting, the usual case, uses no list at all. A task that keeps its `accept` or
+  `recv_from` without polling it (the other arm of a `select` is busy) holds up nobody
+  behind it: when it was woken and has not looked by the end of its turn, the next one is
+  woken instead, and its wait goes to the back of the line until it polls again.
 - **giong**: with io_uring, a closed connection no longer costs a lookup in a hash table
   that was nearly always empty. Instructions per operation (`bench/instr`): a TCP
   connection opened, used once and closed −4.2%, a UDP echo −7.8%, a TCP echo −1.2%.

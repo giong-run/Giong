@@ -26,6 +26,14 @@
 //! tasks waiting on one socket cost each other nothing. A future that was
 //! woken and is dropped before it looked passes its wake-up on.
 //!
+//! So does one that is kept and not polled (the other arm of a `select` is
+//! busy, its task sleeps): when the turn in which its task ran has ended
+//! and the future has still not looked, the worker passes the wake-up to
+//! the next one ([`Owed`]) and the future is set aside, out of the line.
+//! It takes a seat at the back when it polls again. A future kept that way
+//! therefore holds up nobody behind it, and costs a wake-up one extra poll
+//! of a task, once.
+//!
 //! The list is behind a lock because its waker may be woken from another
 //! thread (a listener that shares connections between workers, the thread
 //! that receives for a shared UDP port on Windows). Seats are taken and
@@ -40,6 +48,8 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, PoisonError};
 use std::task::{Wake, Waker};
+
+use crate::runtime::{self, Inject, WorkerShared};
 
 #[cfg(all(loom, test))]
 use loom::sync::{
@@ -123,11 +133,20 @@ struct Shared {
 
 struct List {
     slots: Vec<Slot>,
-    /// The seat taken longest ago.
+    /// The seat taken longest ago, of those in the line.
     head: u32,
     tail: u32,
     /// The first slot that is free; they chain through `next`.
     free: u32,
+    /// Seats taken, in the line or set aside.
+    taken: u32,
+    /// The count of `Shared::wakes` at the wake-up the head [`owes`]
+    /// (Slot::owes), which names that wake-up in its [`Owed`].
+    told: u32,
+    /// The worker whose tasks wait here, to tell it of a wake-up given
+    /// from another thread, and its id (0: none yet).
+    owner: Option<Arc<WorkerShared>>,
+    owner_uid: usize,
 }
 
 struct Slot {
@@ -137,6 +156,43 @@ struct Slot {
     next: u32,
     /// The list woke this task and its future has not polled since.
     woken: bool,
+    /// The list woke this task as the one that had waited longest, its
+    /// future has not polled since, and the turn its task runs in has not
+    /// ended: the worker holds an [`Owed`] for it. Only ever the head.
+    owes: bool,
+    /// Set aside, out of the line: woken, and its future did not look in
+    /// its task's turn, so the wake-up went on to the next. It is seated
+    /// again, at the back, when it polls.
+    aside: bool,
+}
+
+/// A wake-up the list gave to the task that had waited longest, kept by
+/// that task's worker until the turn in which the task runs has ended
+/// (`Worker::wake_owed`): if its future has not looked by then, the
+/// wake-up goes on to the next ([`pass_on`](Self::pass_on)).
+pub(crate) struct Owed {
+    list: Arc<Shared>,
+    /// Which wake-up: the list's count at it.
+    wake: u32,
+}
+
+impl Owed {
+    /// The turn has ended. If the future the wake-up went to has not polled
+    /// since, it is set aside and the next in line is woken, to look in its
+    /// place.
+    pub(crate) fn pass_on(self) {
+        {
+            let mut list = self.list.list();
+            let head = list.head;
+            if head == NONE || list.told != self.wake || !list.slots[head as usize].owes {
+                // It looked, or left, or was woken again since (which has
+                // an `Owed` of its own).
+                return;
+            }
+            list.set_aside(head);
+        }
+        self.list.wake_first();
+    }
 }
 
 impl Shared {
@@ -146,9 +202,10 @@ impl Shared {
         self.list.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Wakes the task that has waited longest, if any waits.
-    fn wake_first(&self) {
-        let waker = {
+    /// Wakes the task that has waited longest, if any waits, and tells its
+    /// worker to look after the wake-up (see [`Owed`]).
+    fn wake_first(self: &Arc<Self>) {
+        let (waker, owed) = {
             let mut list = self.list();
             // Perhaps for a future that is polling the socket right now:
             // it finds the count changed when it sits down.
@@ -160,11 +217,46 @@ impl Shared {
             }
             let slot = &mut list.slots[head as usize];
             slot.woken = true;
-            slot.waker.clone()
+            // Woken again before it looked: the wake-up it owes already is
+            // the one that counts, with the turn that one is due in.
+            let first = !std::mem::replace(&mut slot.owes, true);
+            let waker = slot.waker.clone();
+            if first {
+                list.told = wakes;
+            }
+            (waker, first.then_some((wakes, list.owner_uid)))
         };
         // Outside the lock: a waker is somebody else's code.
         if let Some(waker) = waker {
             waker.wake();
+        }
+        if let Some((wake, owner)) = owed {
+            self.owe(wake, owner);
+        }
+    }
+
+    /// Hands the worker `owner`, whose tasks wait here, the [`Owed`] of
+    /// wake-up `wake`: on its own thread directly, from another one behind
+    /// the task's wake-up in its injector.
+    fn owe(self: &Arc<Self>, wake: u32, owner: usize) {
+        let mut owed = Some(Owed {
+            list: self.clone(),
+            wake,
+        });
+        runtime::try_with_worker(|w| {
+            if w.shared.uid == owner {
+                if let Some(owed) = owed.take() {
+                    w.wake_owed(owed);
+                }
+            }
+        });
+        let Some(owed) = owed else {
+            return;
+        };
+        let owner = self.list().owner.clone();
+        if let Some(owner) = owner {
+            // A worker that has ended polls nothing any more.
+            owner.inject(Inject::Owed(owed));
         }
     }
 }
@@ -186,16 +278,29 @@ impl List {
             head: NONE,
             tail: NONE,
             free: NONE,
+            taken: 0,
+            told: 0,
+            owner: None,
+            owner_uid: 0,
         }
     }
 
-    /// Seats `waker` behind everyone else.
+    /// Seats `waker` behind everyone else, for a task of the worker of
+    /// this thread.
     fn push(&mut self, waker: Waker) -> u32 {
+        runtime::try_with_worker(|w| {
+            if self.owner_uid != w.shared.uid {
+                self.owner_uid = w.shared.uid;
+                self.owner = Some(w.shared.clone());
+            }
+        });
         let slot = Slot {
             waker: Some(waker),
-            prev: self.tail,
+            prev: NONE,
             next: NONE,
             woken: false,
+            owes: false,
+            aside: false,
         };
         let at = if self.free == NONE {
             self.slots.push(slot);
@@ -206,23 +311,27 @@ impl List {
             self.slots[at as usize] = slot;
             at
         };
+        self.taken += 1;
+        self.link(at);
+        at
+    }
+
+    /// Puts seat `at` at the back of the line.
+    fn link(&mut self, at: u32) {
+        let slot = &mut self.slots[at as usize];
+        slot.prev = self.tail;
+        slot.next = NONE;
         match self.tail {
             NONE => self.head = at,
             tail => self.slots[tail as usize].next = at,
         }
         self.tail = at;
-        at
     }
 
-    /// Frees seat `at`. Its waker, and whether its task was woken and has
-    /// not looked since.
-    fn remove(&mut self, at: u32) -> (Option<Waker>, bool) {
-        let slot = &mut self.slots[at as usize];
+    /// Takes seat `at` out of the line.
+    fn unlink(&mut self, at: u32) {
+        let slot = &self.slots[at as usize];
         let (prev, next) = (slot.prev, slot.next);
-        let waker = slot.waker.take();
-        let woken = std::mem::take(&mut slot.woken);
-        slot.next = self.free;
-        self.free = at;
         match prev {
             NONE => self.head = next,
             prev => self.slots[prev as usize].next = next,
@@ -231,7 +340,34 @@ impl List {
             NONE => self.tail = prev,
             next => self.slots[next as usize].prev = prev,
         }
-        if self.head == NONE && self.slots.len() > KEEP_SLOTS {
+    }
+
+    /// Seat `at` was woken and did not look: out of the line, with nothing
+    /// owed, until its future polls again.
+    fn set_aside(&mut self, at: u32) {
+        self.unlink(at);
+        let slot = &mut self.slots[at as usize];
+        slot.woken = false;
+        slot.owes = false;
+        slot.aside = true;
+    }
+
+    /// Frees seat `at`. Its waker, and whether its task was woken and has
+    /// not looked since.
+    fn remove(&mut self, at: u32) -> (Option<Waker>, bool) {
+        if !self.slots[at as usize].aside {
+            self.unlink(at);
+        }
+        let slot = &mut self.slots[at as usize];
+        let waker = slot.waker.take();
+        // Set aside: its wake-up has gone on already.
+        let woken = std::mem::take(&mut slot.woken);
+        slot.owes = false;
+        slot.aside = false;
+        slot.next = self.free;
+        self.free = at;
+        self.taken -= 1;
+        if self.taken == 0 && self.slots.len() > KEEP_SLOTS {
             // A crowd has left: its slots are not kept for the next one.
             self.slots = Vec::new();
             self.free = NONE;
@@ -418,10 +554,30 @@ impl Seats {
             }
             return;
         }
+        if list.slots[seat.0 as usize].aside {
+            // It did not look when it was woken and the wake-up went on:
+            // behind the others now, as one that comes to wait.
+            list.link(seat.0);
+            let slot = &mut list.slots[seat.0 as usize];
+            slot.aside = false;
+            slot.woken = woken_since;
+            if !slot.waker.as_ref().is_some_and(|old| old.will_wake(waker)) {
+                let old = slot.waker.replace(waker.clone());
+                drop(list);
+                drop(old);
+            } else {
+                drop(list);
+            }
+            if woken_since {
+                waker.wake_by_ref();
+            }
+            return;
+        }
         let slot = &mut list.slots[seat.0 as usize];
         if !woken_since {
             // It looked, and goes on waiting: no wake-up is owed to anyone.
             slot.woken = false;
+            slot.owes = false;
         }
         let old = match &slot.waker {
             Some(old) if old.will_wake(waker) => return,
@@ -560,6 +716,303 @@ mod tests {
         assert!(seats.is_empty());
         // A seat that is not taken can be given up any number of times.
         assert!(!seats.given_up(&mut held[2], false));
+    }
+
+    /// The wake-up the list gave last, as the worker holds it until the
+    /// turn of the task that got it has ended.
+    fn owed(seats: &Seats) -> Owed {
+        let list = seats.shared().0.clone();
+        let wake = list.list().told;
+        Owed { list, wake }
+    }
+
+    /// The seats in line, first to last, and how many are set aside; checks
+    /// that the list is whole.
+    fn line(seats: &Seats) -> (Vec<u32>, usize) {
+        let list = seats.shared().0.list();
+        let mut line = Vec::new();
+        let (mut at, mut prev) = (list.head, NONE);
+        while at != NONE {
+            let slot = &list.slots[at as usize];
+            assert!(slot.waker.is_some() && !slot.aside, "a seat in line");
+            assert_eq!(slot.prev, prev);
+            assert!(!slot.owes || at == list.head, "only the first owes");
+            assert!(!slot.owes || slot.woken);
+            line.push(at);
+            (prev, at) = (at, slot.next);
+        }
+        assert_eq!(list.tail, prev);
+        let aside = list.slots.iter().filter(|s| s.aside).count();
+        for slot in list.slots.iter().filter(|s| s.aside) {
+            assert!(slot.waker.is_some() && !slot.woken && !slot.owes);
+        }
+        let taken = list.slots.iter().filter(|s| s.waker.is_some()).count();
+        assert_eq!(taken, line.len() + aside);
+        assert_eq!(taken, list.taken as usize);
+        (line, aside)
+    }
+
+    #[test]
+    fn a_wake_up_not_looked_at_when_its_turn_has_ended_goes_to_the_next() {
+        let seats = Seats::new();
+        let tasks: Vec<_> = (0..3).map(|_| task()).collect();
+        let mut held: Vec<_> = (0..3).map(|_| Seat::none()).collect();
+        for (seat, (_, waker)) in held.iter_mut().zip(&tasks) {
+            seats.look();
+            seats.sit(seat, waker);
+        }
+        seats.waker().wake_by_ref();
+        assert_eq!(woken(&tasks), [1, 0, 0]);
+        // The first one's task ran and its future did not poll (it is kept
+        // while the task does something else): the next one looks instead,
+        // and the first is out of the line.
+        owed(&seats).pass_on();
+        assert_eq!(woken(&tasks), [1, 1, 0]);
+        assert_eq!(line(&seats), (vec![held[1].0, held[2].0], 1));
+        // What comes now is the second one's, which waits longest of those
+        // in line. It does not look either, nor does the third.
+        seats.waker().wake_by_ref();
+        assert_eq!(woken(&tasks), [1, 2, 0]);
+        owed(&seats).pass_on();
+        assert_eq!(woken(&tasks), [1, 2, 1]);
+        owed(&seats).pass_on();
+        // Everyone has been told and nobody is in line: nobody to wake.
+        assert_eq!(line(&seats), (vec![], 3));
+        seats.waker().wake_by_ref();
+        assert_eq!(woken(&tasks), [1, 2, 1]);
+        assert!(!seats.is_empty());
+        // The third polls at last, finds nothing and waits: at the back of
+        // the line, which is the front now.
+        seats.look();
+        seats.sit(&mut held[2], &tasks[2].1);
+        assert_eq!(line(&seats), (vec![held[2].0], 2));
+        seats.waker().wake_by_ref();
+        assert_eq!(woken(&tasks), [1, 2, 2]);
+        // The first polls and is served: the one in line looks at what
+        // else there is.
+        assert!(!seats.served(&mut held[0]));
+        assert_eq!(woken(&tasks), [1, 2, 3]);
+        // The second is dropped: its wake-up went on long ago.
+        assert!(!seats.given_up(&mut held[1], false));
+        assert_eq!(woken(&tasks), [1, 2, 3]);
+        assert_eq!(line(&seats), (vec![held[2].0], 0));
+        assert!(seats.served(&mut held[2]));
+        assert!(seats.is_empty());
+    }
+
+    #[test]
+    fn a_future_that_looked_in_its_turn_keeps_its_place() {
+        let seats = Seats::new();
+        let tasks: Vec<_> = (0..2).map(|_| task()).collect();
+        let mut held: Vec<_> = (0..2).map(|_| Seat::none()).collect();
+        for (seat, (_, waker)) in held.iter_mut().zip(&tasks) {
+            seats.look();
+            seats.sit(seat, waker);
+        }
+        seats.waker().wake_by_ref();
+        let first = owed(&seats);
+        // It polls, finds nothing (a wake-up for nothing, or another took
+        // it) and waits on: the end of the turn changes nothing.
+        seats.look();
+        seats.sit(&mut held[0], &tasks[0].1);
+        first.pass_on();
+        assert_eq!(woken(&tasks), [1, 0]);
+        assert_eq!(line(&seats), (vec![held[0].0, held[1].0], 0));
+        // Woken again, and the turn of the first wake-up ends once more
+        // (the worker held two for it): that one is settled.
+        seats.waker().wake_by_ref();
+        let second = owed(&seats);
+        Owed {
+            list: seats.shared().0.clone(),
+            wake: second.wake.wrapping_sub(1),
+        }
+        .pass_on();
+        assert_eq!(woken(&tasks), [2, 0]);
+        assert_eq!(line(&seats), (vec![held[0].0, held[1].0], 0));
+        // Woken a third time before it looks: still due with the second.
+        seats.waker().wake_by_ref();
+        assert_eq!(owed(&seats).wake, second.wake);
+        second.pass_on();
+        assert_eq!(woken(&tasks), [3, 1]);
+        assert_eq!(line(&seats), (vec![held[1].0], 1));
+        // Twice is once.
+        Owed {
+            list: seats.shared().0.clone(),
+            wake: owed(&seats).wake.wrapping_sub(1),
+        }
+        .pass_on();
+        assert_eq!(line(&seats), (vec![held[1].0], 1));
+    }
+
+    #[test]
+    fn a_future_set_aside_sits_down_again_like_one_that_comes_to_wait() {
+        let seats = Seats::new();
+        let tasks: Vec<_> = (0..3).map(|_| task()).collect();
+        let mut held: Vec<_> = (0..2).map(|_| Seat::none()).collect();
+        for (seat, (_, waker)) in held.iter_mut().zip(&tasks) {
+            seats.look();
+            seats.sit(seat, waker);
+        }
+        seats.waker().wake_by_ref();
+        owed(&seats).pass_on();
+        assert_eq!(woken(&tasks), [1, 1, 0]);
+        // Polled by another task than before, and the list is woken while
+        // it polls: that task is woken, to look again, and nobody else.
+        seats.look();
+        seats.waker().wake_by_ref();
+        assert_eq!(woken(&tasks), [1, 2, 0]);
+        seats.sit(&mut held[0], &tasks[2].1);
+        assert_eq!(woken(&tasks), [1, 2, 1]);
+        assert_eq!(line(&seats), (vec![held[1].0, held[0].0], 0));
+        // Dropped before it does: what it was woken for is the next one's.
+        assert!(!seats.given_up(&mut held[0], false));
+        assert_eq!(woken(&tasks), [1, 3, 1]);
+        assert!(seats.given_up(&mut held[1], false));
+    }
+
+    #[test]
+    fn seats_set_aside_keep_their_slots_while_a_crowd_leaves() {
+        let seats = Seats::new();
+        let (_, waker) = task();
+        let mut crowd: Vec<_> = (0..KEEP_SLOTS + 2).map(|_| Seat::none()).collect();
+        for seat in &mut crowd {
+            seats.look();
+            seats.sit(seat, &waker);
+        }
+        // The first two do not look.
+        seats.waker().wake_by_ref();
+        owed(&seats).pass_on();
+        owed(&seats).pass_on();
+        // Everyone in line leaves: the two set aside still have their
+        // slots, and their numbers.
+        for seat in &mut crowd[2..] {
+            seats.given_up(seat, false);
+        }
+        assert_eq!(line(&seats), (vec![], 2));
+        seats.look();
+        seats.sit(&mut crowd[1], &waker);
+        assert_eq!(line(&seats), (vec![crowd[1].0], 1));
+        assert!(!seats.given_up(&mut crowd[0], false));
+        assert!(seats.given_up(&mut crowd[1], false));
+        assert_eq!(seats.shared().0.list().slots.len(), 0);
+    }
+
+    #[test]
+    fn the_line_stays_whole_whatever_its_futures_do() {
+        // Futures that sit down, look, are served and dropped, wake-ups,
+        // and ends of turns (the latest wake-up's, or an old one's), in any
+        // order: the list's links, its count and the flags of each seat
+        // are checked after every step, and nobody is woken who has no
+        // seat.
+        const FUTURES: usize = 12;
+        let steps = if cfg!(miri) { 2_000 } else { 200_000 };
+        let seats = Seats::new();
+        let tasks: Vec<_> = (0..FUTURES).map(|_| task()).collect();
+        let mut held: Vec<_> = (0..FUTURES).map(|_| Seat::none()).collect();
+        let mut old = None;
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        for step in 0..steps {
+            let i = (next() % FUTURES as u64) as usize;
+            match next() % 8 {
+                0 | 1 => {
+                    seats.look();
+                    seats.sit(&mut held[i], &tasks[i].1);
+                }
+                2 => {
+                    seats.served(&mut held[i]);
+                }
+                3 => {
+                    seats.given_up(&mut held[i], false);
+                }
+                4 | 5 => {
+                    let before = woken(&tasks);
+                    seats.waker().wake_by_ref();
+                    for (j, (was, is)) in before.iter().zip(woken(&tasks)).enumerate() {
+                        assert!(was == &is || held[j].is_taken(), "step {step}");
+                    }
+                }
+                6 => owed(&seats).pass_on(),
+                _ => {
+                    if let Some(wake) = old.replace(owed(&seats).wake) {
+                        Owed {
+                            list: seats.shared().0.clone(),
+                            wake,
+                        }
+                        .pass_on();
+                    }
+                }
+            }
+            let (line, aside) = line(&seats);
+            let taken = held.iter().filter(|s| s.is_taken()).count();
+            assert_eq!(line.len() + aside, taken, "step {step}");
+            assert_eq!(seats.is_empty(), taken == 0, "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_wake_up_from_another_thread_that_is_not_looked_at_goes_to_the_next() {
+        // A listener that shares connections between workers, a shared UDP
+        // port on Windows: the list is woken from another thread, which
+        // cannot tell the worker directly whose wake-up to look after.
+        use std::future::poll_fn;
+        use std::rc::Rc;
+        use std::sync::atomic::AtomicBool;
+        use std::task::Poll;
+        use std::time::Duration;
+        crate::block_on(async {
+            let seats = Rc::new(Seats::new());
+            let arrived = Arc::new(AtomicBool::new(false));
+            // The first sits down and never polls its wait again.
+            let first = {
+                let seats = seats.clone();
+                crate::spawn(async move {
+                    let mut seat = Seat::none();
+                    seats.look();
+                    poll_fn(|cx| {
+                        if !seat.is_taken() {
+                            seats.sit(&mut seat, cx.waker());
+                        }
+                        Poll::<()>::Pending
+                    })
+                    .await;
+                })
+            };
+            let second = {
+                let (seats, arrived) = (seats.clone(), arrived.clone());
+                crate::spawn(async move {
+                    let mut seat = Seat::none();
+                    poll_fn(|cx| {
+                        seats.look();
+                        if arrived.load(Ordering::SeqCst) {
+                            seats.served(&mut seat);
+                            return Poll::Ready(());
+                        }
+                        seats.sit(&mut seat, cx.waker());
+                        Poll::Pending
+                    })
+                    .await;
+                })
+            };
+            crate::time::sleep(Duration::from_millis(20)).await;
+            let list = seats.waker().clone();
+            std::thread::spawn(move || {
+                arrived.store(true, Ordering::SeqCst);
+                list.wake();
+            })
+            .join()
+            .unwrap();
+            crate::time::timeout(Duration::from_secs(5), second)
+                .await
+                .expect("the second future was not woken for what the first did not look at")
+                .unwrap();
+            drop(first);
+        });
     }
 
     #[test]
@@ -879,6 +1332,46 @@ mod models {
             t.join().unwrap();
             assert!(flags[1].0.load(Ordering::SeqCst), "nobody looks");
             assert!(seats.given_up(&mut second, false));
+        });
+    }
+
+    /// Two futures wait. The first was woken and its task's turn has ended
+    /// without a poll, so its worker passes the wake-up on, while another
+    /// thread wakes the list for something else: the second is woken
+    /// wherever that falls, and the first sits down again when it polls.
+    #[test]
+    fn a_wake_up_passed_on_while_another_thread_wakes_the_list_reaches_the_next() {
+        struct Flag(AtomicBool);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        loom::model(|| {
+            let seats = Seats::new();
+            let flags: Vec<_> = (0..2)
+                .map(|_| Arc::new(Flag(AtomicBool::new(false))))
+                .collect();
+            let wakers: Vec<_> = flags.iter().map(|f| Waker::from(f.clone())).collect();
+            let mut first = Seat::none();
+            let mut second = Seat::none();
+            seats.look();
+            seats.sit(&mut first, &wakers[0]);
+            seats.look();
+            seats.sit(&mut second, &wakers[1]);
+            seats.waker().wake_by_ref();
+            let list = seats.shared().0.clone();
+            let wake = list.list().told;
+            let owed = Owed { list, wake };
+            let list = seats.waker().clone();
+            let t = thread::spawn(move || list.wake());
+            owed.pass_on();
+            t.join().unwrap();
+            assert!(flags[1].0.load(Ordering::SeqCst), "nobody looks");
+            seats.look();
+            seats.sit(&mut first, &wakers[0]);
+            assert!(!seats.served(&mut second));
+            assert!(seats.given_up(&mut first, false));
         });
     }
 }

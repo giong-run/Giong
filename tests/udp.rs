@@ -1891,3 +1891,135 @@ fn a_receive_dropped_after_its_wake_up_leaves_the_datagram_to_the_next() {
         assert_eq!(got.unwrap().unwrap(), b"for whoever looks");
     });
 }
+
+#[test]
+fn a_receive_kept_and_not_polled_holds_up_nobody_behind_it() {
+    // Two tasks each keep a receive they polled once while they do
+    // something else (the other arm of a `select` whose body awaits, a
+    // sleep): woken for a datagram, they do not look. A third task waits
+    // behind them, and the datagram has to reach it. The two get theirs
+    // when they poll again, each from the back of the line.
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    giong::block_on(async {
+        let (sock, addr) = socket();
+        let sock = Rc::new(sock);
+        let mut kept = Vec::new();
+        let mut go_on = Vec::new();
+        for _ in 0..2 {
+            let sock = sock.clone();
+            let (tx, rx) = giong::sync::oneshot::channel::<()>();
+            go_on.push(tx);
+            kept.push(giong::spawn(async move {
+                let mut receive = std::pin::pin!(sock.recv_from());
+                let waits = poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx).is_pending())).await;
+                assert!(waits);
+                // Busy with something else: the receive is alive, not polled.
+                rx.await.unwrap();
+                receive.await.map(|(d, _)| d.to_vec())
+            }));
+            sleep(Duration::from_millis(20)).await;
+        }
+        let third = {
+            let sock = sock.clone();
+            giong::spawn(async move { sock.recv_from().await.map(|(d, _)| d.to_vec()) })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(&[1], addr).unwrap();
+        let got = timeout(Duration::from_secs(5), third).await.expect(
+            "the datagram waited: the third task's receive was not woken while two tasks kept \
+             theirs without polling them",
+        );
+        assert_eq!(got.unwrap().unwrap(), [1]);
+        // They poll again, find nothing and wait; then a datagram each.
+        for tx in go_on {
+            tx.send(()).unwrap();
+        }
+        sleep(Duration::from_millis(20)).await;
+        client.send_to(&[2], addr).unwrap();
+        client.send_to(&[3], addr).unwrap();
+        let mut got = Vec::new();
+        for receive in kept {
+            let datagram = timeout(Duration::from_secs(5), receive)
+                .await
+                .expect("a receive that was kept was not woken once it waited again");
+            got.push(datagram.unwrap().unwrap());
+        }
+        got.sort();
+        assert_eq!(got, [[2], [3]]);
+    });
+}
+
+#[test]
+fn a_kept_receive_with_a_waker_of_its_own_holds_up_nobody_on_a_worker_that_spins() {
+    // The receive in front is polled by hand with a waker that is not its
+    // task's (a combinator's own) and then kept: its wake-up runs no task,
+    // so nothing but the wake-up itself tells the worker that there is one
+    // to pass on. A worker that spins before it sleeps finds the datagram
+    // while it spins, with nothing to run, and must not go to sleep on it:
+    // it would sleep until something else woke it.
+    use std::future::{poll_fn, Future};
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Counted(AtomicUsize);
+    impl Wake for Counted {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    giong::Builder::new()
+        .spin_before_park(Duration::from_secs(1))
+        .block_on(async {
+            let (sock, addr) = socket();
+            let sock = Rc::new(sock);
+            let woken = Arc::new(Counted(AtomicUsize::new(0)));
+            let (go_on, rx) = giong::sync::oneshot::channel::<()>();
+            let kept = {
+                let (sock, woken) = (sock.clone(), woken.clone());
+                giong::spawn(async move {
+                    let mut receive = std::pin::pin!(sock.recv_from());
+                    let own = Waker::from(woken);
+                    let waits = poll_fn(|_| {
+                        let cx = &mut Context::from_waker(&own);
+                        Poll::Ready(receive.as_mut().poll(cx).is_pending())
+                    })
+                    .await;
+                    assert!(waits);
+                    rx.await.unwrap();
+                    receive.await.map(|(d, _)| d.to_vec())
+                })
+            };
+            sleep(Duration::from_millis(20)).await;
+            let second = {
+                let sock = sock.clone();
+                giong::spawn(async move { sock.recv_from().await.map(|(d, _)| d.to_vec()) })
+            };
+            sleep(Duration::from_millis(20)).await;
+            let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sleeps = || giong::handle().pulse(giong::worker_id()).parks;
+            let slept = sleeps();
+            client.send_to(&[1], addr).unwrap();
+            let got = timeout(Duration::from_secs(5), second).await.expect(
+                "the datagram waited: the receive behind the one that was kept was not woken",
+            );
+            assert_eq!(got.unwrap().unwrap(), [1]);
+            assert_eq!(
+                sleeps(),
+                slept,
+                "the worker slept on a wake-up that the receive in front did not look at"
+            );
+            assert_eq!(
+                woken.0.load(Ordering::SeqCst),
+                1,
+                "the receive in front, once"
+            );
+            go_on.send(()).unwrap();
+            sleep(Duration::from_millis(20)).await;
+            client.send_to(&[2], addr).unwrap();
+            let got = timeout(Duration::from_secs(5), kept)
+                .await
+                .expect("the receive that was kept was not woken once it waited again");
+            assert_eq!(got.unwrap().unwrap(), [2]);
+        })
+        .unwrap();
+}

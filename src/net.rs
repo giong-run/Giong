@@ -88,6 +88,7 @@ use crate::op::Op;
 use crate::runtime::{self, Worker};
 #[cfg(windows)]
 use crate::sys::fd::{AsRawFd, FromRawFd, IntoRawFd};
+pub(crate) use seats::Owed;
 use seats::{Seat, Seats};
 
 /// The most buffers one `sendmsg` takes (`IOV_MAX` on Linux); a vectored
@@ -392,7 +393,9 @@ enum Stopped {
 /// whatever number of tasks wait, the task that has waited longest is woken
 /// first, and a future dropped while it waits (under a timeout, in a
 /// `select`) leaves nothing behind: its seat is freed without a search, and
-/// a wake-up it got and did not look at goes to the next task.
+/// a wake-up it got and did not look at goes to the next task. So does the
+/// wake-up of a future that is kept and not polled, when its task's turn
+/// has ended (`Worker::wake_owed`).
 ///
 /// A poll of the socket goes between [`before`](Self::before) and
 /// [`polled`](Self::polled):
@@ -2109,7 +2112,11 @@ impl TcpListener {
     /// sockets stay queued for the next call.
     ///
     /// Several tasks may wait in `accept` on one listener: a connection wakes
-    /// the one that has waited longest, and no other.
+    /// the one that has waited longest, and no other. A task that keeps its
+    /// `accept` without polling it (it is busy in the other arm of a
+    /// `select`, say) holds up nobody: when it was woken and its turn has
+    /// ended without a poll, the next one is woken instead, and its `accept`
+    /// waits behind the others once it polls again.
     ///
     /// Use [`TcpStream::peer_addr`] if you need the remote address. On a
     /// persistent error such as `EMFILE` this returns the error on every call,
