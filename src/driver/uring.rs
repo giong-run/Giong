@@ -480,6 +480,12 @@ pub(crate) struct Uring {
     /// The flags of an enter that asks for completions (see
     /// [`getevents_flags`]).
     getevents: u32,
+    /// The ring runs an operation's task work whenever the kernel likes
+    /// (no `IORING_SETUP_DEFER_TASKRUN`: Linux 6.0), not only inside an
+    /// `io_uring_enter` that has first taken the queued SQEs. A cancel that
+    /// waits in the queue then comes too late for what arrives meanwhile,
+    /// so [`cancel_op`](Self::cancel_op) hands it to the kernel at once.
+    cancels_at_once: bool,
     /// The smallest send that goes out without a copy, with
     /// [`IoUringFeature::ZeroCopySend`].
     zero_copy_min: Option<usize>,
@@ -1548,6 +1554,7 @@ impl Uring {
             features,
             registered_ring,
             getevents: getevents_flags(ring.params().features()),
+            cancels_at_once: ring.params().flags() & uring::setup::DEFER_TASKRUN == 0,
             zero_copy_min,
             send_to,
             ring,
@@ -1755,7 +1762,17 @@ impl Uring {
             // Left to run to the end (a close): its completion finds the
             // operation ignored and frees it.
             AfterCancel::Cancel if finish => {}
-            AfterCancel::Cancel => self.push(Sqe::async_cancel(user_data).user_data(UD_IGNORE)),
+            AfterCancel::Cancel => {
+                self.push(Sqe::async_cancel(user_data).user_data(UD_IGNORE));
+                // The future is gone: a receive must take nothing that
+                // arrives from now on. With deferred task work the next
+                // enter takes the cancel before it lets the receive run.
+                // Without, the receive runs as soon as its data is there,
+                // into a buffer nobody reads, so the cancel cannot wait.
+                if self.cancels_at_once {
+                    self.submit_queued();
+                }
+            }
             AfterCancel::Close(fd) => self.close_fd(fd),
             AfterCancel::Nothing => {}
         }

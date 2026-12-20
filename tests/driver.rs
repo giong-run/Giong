@@ -40,6 +40,59 @@ fn io_uring_available() -> bool {
     res.is_ok()
 }
 
+/// A read that was given up takes nothing that arrives after it. The
+/// io_uring driver cancels it in the kernel, and where the kernel runs a
+/// receive as soon as its data is there (a ring without deferred task
+/// work: Linux 6.0) that cancel must not wait for the worker's next visit
+/// to the kernel: the peer here sends in the very turn the read was
+/// dropped in.
+#[cfg(unix)]
+#[test]
+fn a_read_given_up_takes_nothing_that_comes_after_it_on_every_driver() {
+    use std::io::Write;
+
+    let mut kinds = vec![READINESS];
+    if io_uring_available() {
+        kinds.push(DriverKind::IoUring);
+    }
+    for kind in kinds {
+        giong::Builder::new()
+            .driver(kind)
+            .block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut peer =
+                    std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                peer.set_nodelay(true).unwrap();
+                let stream = listener.accept().await.unwrap();
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let to = socket.local_addr().unwrap();
+                let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let soon = Duration::from_millis(1);
+                let long = Duration::from_secs(5);
+                for round in 0..50u8 {
+                    let read = stream.read(Vec::with_capacity(64));
+                    assert!(giong::time::timeout(soon, read).await.is_err(), "{kind}");
+                    peer.write_all(&[round]).unwrap();
+                    let read = stream.read(Vec::with_capacity(64));
+                    let (res, buf) = giong::time::timeout(long, read).await.unwrap_or_else(|_| {
+                        panic!("{kind}: round {round}: the read given up took the stream's byte")
+                    });
+                    assert_eq!((res.unwrap(), &buf[..]), (1, &[round][..]), "{kind}");
+
+                    let read = socket.read_from(Vec::with_capacity(64));
+                    assert!(giong::time::timeout(soon, read).await.is_err(), "{kind}");
+                    sender.send_to(&[round], to).unwrap();
+                    let read = socket.read_from(Vec::with_capacity(64));
+                    let (res, buf) = giong::time::timeout(long, read).await.unwrap_or_else(|_| {
+                        panic!("{kind}: round {round}: the read given up took the datagram")
+                    });
+                    assert_eq!((res.unwrap().0, &buf[..]), (1, &[round][..]), "{kind}");
+                }
+            })
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_named_driver_is_the_one_every_worker_gets() {
     let mut kinds = vec![READINESS];
