@@ -681,6 +681,28 @@ pub(crate) struct StreamSocket {
     _not_send: PhantomData<*const ()>,
 }
 
+/// A stream send of at least this many bytes that are the task's own (a
+/// `Vec`, a `String`, an owned `Cow`: bytes it has usually just written)
+/// goes to the kernel at once on io_uring, also while other tasks are
+/// runnable (see [`StreamSocket::send_now`]).
+///
+/// A send through the driver waits in the submission queue until the
+/// worker's turn ends. For a small one that is the point: the sends of the
+/// whole turn share one system call. A large one gains little from that (a
+/// system call is small beside its copy) and loses more: by the end of a
+/// turn that answers several such requests the bytes have left the cache
+/// they were written through, so the kernel's copy is slower, and the
+/// answer has waited for the others to be built.
+///
+/// Measured with 16 connections on one core (`bench/results/large-sends`):
+/// with the answer built for each request, at-once sends of 64 KiB serve 6%
+/// more requests a second with a 99th percentile a third lower, of 32 KiB
+/// 4% fewer. Shared bytes (`'static`, `Rc<[u8]>`, `Arc<[u8]>`) keep waiting
+/// for the turn's end: nothing wrote them just now, 64 KiB of them served
+/// from one buffer lose 4 to 7% sent at once, and on a real network
+/// interface they go out without a copy, which only the driver can do.
+const SEND_AT_ONCE_MIN: usize = 64 * 1024;
+
 /// Counts a send that waits in the driver, so that [`StreamSocket::send_now`]
 /// never sends ahead of it. Dropped before the send's result (a cancelled
 /// write), it marks the socket for good: the kernel may still send those
@@ -1295,6 +1317,20 @@ impl StreamSocket {
             unsafe {
                 crate::sys::msg_set_iov(msg.as_ptr(), iov.as_mut_ptr(), iov.len());
             }
+            #[cfg(target_os = "linux")]
+            if hold.is_none() {
+                let own = pieces_from(&bufs, offset)
+                    .filter(|(buf, _)| !is_shared(*buf))
+                    .map(|(buf, skip)| buf.len() - skip)
+                    .sum();
+                if let Some(res) = self.sendmsg_now(msg.as_ptr(), own) {
+                    return if res < 0 {
+                        (Err(send_err(res)), bufs)
+                    } else {
+                        (Ok(res as usize), bufs)
+                    };
+                }
+            }
             let io = Io::SendMsg {
                 fd: self.sock.as_raw_fd(),
                 msg: msg.as_ptr(),
@@ -1617,7 +1653,8 @@ impl StreamSocket {
             if hold.is_none() {
                 // SAFETY: `ptr` points at `len` initialised bytes of `buf`.
                 let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-                if let Some(res) = self.send_now(bytes) {
+                let own = !is_shared(&buf);
+                if let Some(res) = self.send_now(bytes, own) {
                     return if res < 0 {
                         (Err(send_err(res)), buf)
                     } else {
@@ -1655,11 +1692,13 @@ impl StreamSocket {
     /// task would otherwise wait for the send's result alone (a request and
     /// its response then cost one turn each way instead of two). While other
     /// tasks are runnable, sends go through the driver instead, where those
-    /// of the whole turn reach the kernel together. `None` when the driver
-    /// must take it: other tasks to run, a send of this socket still in the
-    /// driver, operations queued for the kernel that it would overtake, a
-    /// full socket, or the budget spent (see `Driver::try_send`).
-    fn send_now(&self, bytes: &[u8]) -> Option<i32> {
+    /// of the whole turn reach the kernel together, unless the send is a
+    /// large one of the task's `own` bytes ([`SEND_AT_ONCE_MIN`]). `None`
+    /// when the driver must take it: other tasks to run and a send that is
+    /// small or of shared bytes, a send of this socket still in the driver,
+    /// operations queued for the kernel that it would overtake, a full
+    /// socket, or the budget spent (see `Driver::try_send`).
+    fn send_now(&self, bytes: &[u8], own: bool) -> Option<i32> {
         if bytes.is_empty() || self.sends_in_flight.get() != 0 || self.send_abandoned.get() {
             return None;
         }
@@ -1672,7 +1711,7 @@ impl StreamSocket {
             // follows from the recording.
             #[cfg(feature = "unstable-record")]
             let others = crate::record::flag(crate::record::FLAG_OTHERS_RUNNABLE, others);
-            if others {
+            if others && !(own && bytes.len() >= SEND_AT_ONCE_MIN) {
                 return None;
             }
             let mut driver = w.driver.try_borrow_mut().ok()?;
@@ -1683,6 +1722,25 @@ impl StreamSocket {
                 return None;
             }
             driver.try_send(self.sock.as_raw_fd(), bytes)
+        })
+    }
+
+    /// [`send_now`](Self::send_now) for a vectored send with `own` bytes of
+    /// the task's own among its pieces: at once only when those make a
+    /// large send ([`SEND_AT_ONCE_MIN`]), whether other tasks are runnable
+    /// or not. Any other goes through the driver, as vectored sends always
+    /// have.
+    #[cfg(target_os = "linux")]
+    fn sendmsg_now(&self, msg: *const crate::sys::MsgHdr, own: usize) -> Option<i32> {
+        if own < SEND_AT_ONCE_MIN || self.sends_in_flight.get() != 0 || self.send_abandoned.get() {
+            return None;
+        }
+        runtime::with_worker(|w| {
+            let mut driver = w.driver.try_borrow_mut().ok()?;
+            if driver.kind() != crate::DriverKind::IoUring {
+                return None;
+            }
+            driver.try_sendmsg(self.sock.as_raw_fd(), msg)
         })
     }
 

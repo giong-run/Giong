@@ -105,6 +105,118 @@ fn sends_that_find_room_in_a_loop_let_other_tasks_run() {
     assert!(reader.join().unwrap() >= 2_000 * 64);
 }
 
+/// With io_uring a send waits in the submission queue until the worker's
+/// turn ends while other tasks are runnable, so that the sends of the turn
+/// share one system call. A send of 64 KiB or more of the task's own bytes
+/// does not wait: it has its result before the next task runs, whether it
+/// is one buffer or several. A smaller one still waits, and so do bytes
+/// that are shared, however many.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_send_of_the_tasks_own_bytes_does_not_wait_for_the_end_of_the_turn() {
+    const LARGE: usize = 64 * 1024;
+    static SHARED: [u8; LARGE] = [4; LARGE];
+    enum Send {
+        One(Vec<u8>),
+        Shared(&'static [u8]),
+        Pieces(Vec<Cow<'static, [u8]>>),
+    }
+    let own = |len: usize| Cow::Owned(vec![3u8; len]);
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap();
+    let reader = std::thread::spawn(move || {
+        let (mut s, _) = peer.accept().unwrap();
+        let mut sink = Vec::new();
+        s.read_to_end(&mut sink).unwrap();
+        sink.len()
+    });
+    let sent = giong::block_on(async move {
+        let c = TcpStream::connect(addr).await.unwrap();
+        if giong::driver_kind() != giong::DriverKind::IoUring {
+            return None;
+        }
+        let mut sent = 0;
+        // The socket's buffer grows with what the peer takes: after this
+        // it has room for each send below in one piece.
+        for _ in 0..8 {
+            let (res, _) = c.write_all(vec![1u8; 4 * LARGE]).await;
+            res.unwrap();
+            sent += 4 * LARGE;
+        }
+        for (what, send, waits) in [
+            ("one buffer of 64 KiB", Send::One(vec![2; LARGE]), false),
+            (
+                "one buffer under 64 KiB",
+                Send::One(vec![2; LARGE - 1]),
+                true,
+            ),
+            ("64 KiB of shared bytes", Send::Shared(&SHARED), true),
+            (
+                "two buffers of 64 KiB together",
+                Send::Pieces(vec![own(100), own(LARGE - 100)]),
+                false,
+            ),
+            (
+                "two buffers under 64 KiB together",
+                Send::Pieces(vec![own(100), own(LARGE - 101)]),
+                true,
+            ),
+            (
+                "a small buffer and 64 KiB of shared bytes",
+                Send::Pieces(vec![own(100), Cow::Borrowed(&SHARED)]),
+                true,
+            ),
+            (
+                "one buffer of 256 KiB",
+                Send::One(vec![2; 4 * LARGE]),
+                false,
+            ),
+        ] {
+            // The peer has taken what was sent before.
+            sleep(Duration::from_millis(50)).await;
+            // Two other tasks are runnable when the send is made (two, so
+            // that one is in the run queue also where the newest goes to a
+            // slot of its own): did one run before the send had its result?
+            let ran = Rc::new(std::cell::Cell::new(false));
+            let others: Vec<_> = (0..2)
+                .map(|_| {
+                    let ran = ran.clone();
+                    giong::spawn(async move { ran.set(true) })
+                })
+                .collect();
+            let (res, len) = match send {
+                Send::One(buf) => {
+                    let len = buf.len();
+                    (c.write(buf).await.0, len)
+                }
+                Send::Shared(buf) => (c.write(buf).await.0, buf.len()),
+                Send::Pieces(bufs) => {
+                    let len = bufs.iter().map(|b| b.len()).sum();
+                    (c.write_vectored(bufs).await.0, len)
+                }
+            };
+            let waited = ran.get();
+            for other in others {
+                other.await.unwrap();
+            }
+            assert_eq!(
+                res.unwrap(),
+                len,
+                "{what}: a short send into an empty socket"
+            );
+            assert_eq!(
+                waited, waits,
+                "{what}: did another task run before its result?"
+            );
+            sent += len;
+        }
+        Some(sent)
+    });
+    if let Some(sent) = sent {
+        assert_eq!(reader.join().unwrap(), sent);
+    }
+}
+
 fn listener() -> (TcpListener, SocketAddr) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
