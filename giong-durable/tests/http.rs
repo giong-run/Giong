@@ -82,9 +82,20 @@ fn a_request_step_carries_its_key_and_replays_without_sending() {
 fn a_request_that_gets_no_response_records_nothing_and_goes_again_with_its_key() {
     giong::block_on(async {
         // Nothing listens here: the first attempt fails before a response.
-        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_url = format!("http://{}/charges", dead.local_addr().unwrap());
-        drop(dead);
+        // The port stays bound, without listening, for the whole test: a
+        // port that was only closed went to the payments service of another
+        // test of this run, which answered the request.
+        let dead = {
+            use socket2::{Domain, Socket, Type};
+            let s = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            s.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                .unwrap();
+            s
+        };
+        let dead_url = format!(
+            "http://{}/charges",
+            dead.local_addr().unwrap().as_socket().unwrap()
+        );
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .build();

@@ -67,6 +67,8 @@ miniz_oxide = "0.9"
 # Signs the tokens the `jwt` tests verify.
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.200", features = ["derive"] }
+# Holds a port bound and not listening, for a collector that is down.
+socket2 = "0.6"
 # Reads the log lines, route tables and recordings in the tests.
 giong-json = { path = "../giong-json", version = "1.6.27", features = ["serde"] }
 

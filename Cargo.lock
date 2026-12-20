@@ -511,6 +511,7 @@ dependencies = [
  "giong-postgres",
  "libc",
  "rusqlite",
+ "socket2",
  "tempfile",
 ]
 
@@ -685,6 +686,7 @@ dependencies = [
  "miniz_oxide",
  "ring",
  "serde",
+ "socket2",
  "tracing",
 ]
 
