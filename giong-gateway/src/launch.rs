@@ -238,6 +238,7 @@ static FORKS: Mutex<()> = Mutex::new(());
 
 /// Holds [`FORKS`]: for a start of a process that this module does not
 /// make itself (the launch helper's).
+#[cfg(target_os = "linux")]
 pub(crate) fn forks() -> MutexGuard<'static, ()> {
     lock(&FORKS)
 }
