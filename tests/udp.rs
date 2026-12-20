@@ -957,6 +957,94 @@ fn a_datagram_around_a_second_sockets_bind_is_received_once() {
     });
 }
 
+/// The same, for a `read_from` whose receive has not started when the
+/// second socket binds: its task had used up the operations one poll may
+/// start, so the driver starts the receive at the task's next poll. Until
+/// then the second socket is bound and datagrams arrive; on Windows the
+/// thread that spreads them hands the first socket its share meanwhile,
+/// and the read must give those, not wait in the kernel for one more.
+#[test]
+fn a_read_from_that_starts_after_a_second_socket_bound_gets_its_share() {
+    use std::cell::RefCell;
+    use std::future::{poll_fn, Future};
+    use std::pin::Pin;
+    use std::task::Poll;
+    const LAST: u8 = if cfg!(target_os = "macos") { 1 } else { 5 };
+    const SENDERS: usize = 16;
+    giong::block_on(async {
+        let addr = port_outside_ephemeral_range([127, 0, 0, LAST]);
+        let seen = Rc::new(RefCell::new(Vec::<(&str, u8)>::new()));
+        let first = UdpSocket::bind(addr).unwrap();
+        let s = seen.clone();
+        let mut reader = Box::pin(async move {
+            loop {
+                let (res, buf) = first.read_from(Vec::with_capacity(64)).await;
+                let Ok((n, _)) = res else { break };
+                assert_eq!(n, 1);
+                s.borrow_mut().push(("first", buf[0]));
+            }
+        });
+        // Somewhere to send to, never read: 300 datagrams of one byte.
+        let sink = Rc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let unread = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = unread.local_addr().unwrap();
+        let senders: Vec<_> = (0..SENDERS)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut sends: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
+        let mut second = None;
+        poll_fn(|cx| {
+            // More operations than one poll may start (128).
+            for _ in 0..300 {
+                let sink = sink.clone();
+                let mut send: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
+                    sink.send_to(vec![1u8], to).await.0.unwrap();
+                });
+                if send.as_mut().poll(cx).is_pending() {
+                    sends.push(send);
+                }
+            }
+            // The read sees one socket on the address, and its receive
+            // waits for the task's next poll.
+            assert!(reader.as_mut().poll(cx).is_pending());
+            second = Some(UdpSocket::bind(addr).unwrap());
+            for (i, sender) in senders.iter().enumerate() {
+                sender.send_to(&[i as u8], addr).unwrap();
+            }
+            // Time to hand them out before the task is polled again.
+            std::thread::sleep(Duration::from_millis(300));
+            Poll::Ready(())
+        })
+        .await;
+        let second = second.unwrap();
+        giong::spawn(reader);
+        let s = seen.clone();
+        giong::spawn(async move {
+            while let Ok((datagram, _)) = second.recv_from().await {
+                s.borrow_mut().push(("second", datagram[0]));
+            }
+        });
+        for send in sends {
+            send.await;
+        }
+        let start = std::time::Instant::now();
+        while seen.borrow().len() < SENDERS {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "sent {SENDERS}, received {:?}",
+                seen.borrow()
+            );
+            sleep(Duration::from_millis(1)).await;
+        }
+        // None twice.
+        sleep(Duration::from_millis(50)).await;
+        let seen = seen.borrow();
+        let mut ids: Vec<u8> = seen.iter().map(|(_, id)| *id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..SENDERS as u8).collect::<Vec<_>>(), "{seen:?}");
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn port_zero_gives_every_socket_a_port_of_its_own() {
