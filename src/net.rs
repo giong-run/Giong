@@ -1204,7 +1204,7 @@ impl StreamSocket {
                             return Poll::Pending;
                         }
                         let fd = self.sock.as_raw_fd();
-                        let tcp = !self.unix.get() && !self.stops_short.get();
+                        let tcp = self.short_is_empty();
                         driver.arm_multi(key, MultiIo::Recv { fd, once, tcp });
                     }
                     MultiPoll::Pending => {
@@ -1216,6 +1216,14 @@ impl StreamSocket {
                 }
             }
         })
+    }
+
+    /// A receive that comes back short found the socket empty: a TCP
+    /// stream's, unless told otherwise (`recv_stops_short`). A Unix stream
+    /// stops short of a message that carries descriptors.
+    #[inline]
+    fn short_is_empty(&self) -> bool {
+        !self.unix.get() && !self.stops_short.get()
     }
 
     pub(crate) async fn read<B: IoBufMut>(&self, mut buf: B) -> (io::Result<usize>, B) {
@@ -1233,6 +1241,7 @@ impl StreamSocket {
             fd: self.sock.as_raw_fd(),
             buf: buf.as_mut_ptr(),
             len,
+            short_is_empty: self.short_is_empty(),
         };
         // SAFETY: an `IoBufMut`'s bytes stay put when it moves.
         let (res, _, mut buf) = unsafe { Op::new(io, buf) }.await;
@@ -1287,6 +1296,7 @@ impl StreamSocket {
             // SAFETY: `start` is within the allocation (at most its capacity).
             buf: unsafe { buf.as_mut_ptr().add(start) },
             len,
+            short_is_empty: self.short_is_empty(),
         };
         // SAFETY: a `Vec`'s bytes stay put when it moves, and nothing else
         // touches them until the operation hands the vector back.

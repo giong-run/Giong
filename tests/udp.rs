@@ -1936,6 +1936,166 @@ fn a_receive_given_up_leaves_no_waker_with_the_socket() {
 }
 
 #[test]
+fn receives_that_come_and_go_on_a_crowded_socket_touch_only_their_own_place() {
+    // Sixty-four `read_from` wait on one socket, each polled with a waker
+    // of its own. In a scattered order they are dropped, polled again, and
+    // replaced by new ones (requests under timeouts of every length, to an
+    // upstream that is slow). Each has a place among those the socket
+    // wakes: one that goes must take its own out and no other's, and one
+    // that is polled again must find its own, also after a datagram has
+    // woken them all and only some have come back. Then a datagram comes
+    // for each one that still waits, and every one of them is woken for it.
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    struct Counted(AtomicUsize);
+    impl std::task::Wake for Counted {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    type Receive<'a> =
+        Pin<Box<dyn Future<Output = (std::io::Result<(usize, SocketAddr)>, Vec<u8>)> + 'a>>;
+
+    const RECEIVES: usize = 64;
+    /// The datagram that comes in the middle.
+    const EARLY: u8 = 255;
+    giong::block_on(async {
+        let (sock, addr) = socket();
+        let (sender, _) = socket();
+        let tasks: Vec<Arc<Counted>> = (0..RECEIVES)
+            .map(|_| Arc::new(Counted(AtomicUsize::new(0))))
+            .collect();
+        let wakers: Vec<Waker> = tasks.iter().map(|t| Waker::from(t.clone())).collect();
+        // Copies of a task's waker held by others than this test, and the
+        // task's wake-ups.
+        let held = |i: usize| Arc::strong_count(&tasks[i]) - 2;
+        let wakes = |i: usize| tasks[i].0.load(Ordering::Relaxed);
+        // Polls a receive; the datagram's first byte if it got one.
+        let poll = |i: usize, receive: &mut Receive<'_>| -> Option<u8> {
+            let mut cx = Context::from_waker(&wakers[i]);
+            match receive.as_mut().poll(&mut cx) {
+                Poll::Ready((res, buf)) => {
+                    assert_eq!(res.unwrap().0, 1);
+                    Some(buf[0])
+                }
+                Poll::Pending => None,
+            }
+        };
+        let mut waiting: Vec<Option<Receive<'_>>> = (0..RECEIVES).map(|_| None).collect();
+        // Polled since the datagram in the middle came.
+        let mut polled = [true; RECEIVES];
+        let mut early = Vec::new();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for round in 0..4_000 {
+            // A task that has done much at once is told to let the others
+            // run before its next operation waits: this one never has.
+            if round % 32 == 0 {
+                giong::yield_now().await;
+            }
+            if round == 2_000 {
+                for (i, receive) in waiting.iter().enumerate() {
+                    let copies = usize::from(receive.is_some());
+                    assert_eq!(held(i), copies, "receive {i} before any datagram");
+                    assert_eq!(wakes(i), 0, "nothing was sent");
+                }
+                let (res, _) = sender.send_to(vec![EARLY], addr).await;
+                res.unwrap();
+                let start = std::time::Instant::now();
+                while (0..RECEIVES).all(|i| wakes(i) == 0) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "nobody was woken");
+                    sleep(Duration::from_millis(1)).await;
+                }
+                polled = [false; RECEIVES];
+            }
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let (step, i) = ((seed >> 61) as u32, (seed >> 32) as usize % RECEIVES);
+            let got = match (&mut waiting[i], step) {
+                (slot @ Some(_), 0..=2) => {
+                    *slot = None;
+                    continue;
+                }
+                (Some(receive), _) => poll(i, receive),
+                (slot @ None, _) => {
+                    let receive = slot.insert(Box::pin(sock.read_from(Vec::with_capacity(64))));
+                    poll(i, receive)
+                }
+            };
+            polled[i] = true;
+            if let Some(byte) = got {
+                early.push(byte);
+                waiting[i] = None;
+            }
+            // Whatever the others did, each one that waits (again) is
+            // there once.
+            for (i, receive) in waiting.iter().enumerate() {
+                if receive.is_some() && polled[i] {
+                    assert_eq!(held(i), 1, "receive {i} in round {round}");
+                }
+            }
+        }
+        // A receive under way in the kernel is cancelled there first.
+        let start = std::time::Instant::now();
+        while (0..RECEIVES).any(|i| waiting[i].is_none() && held(i) != 0)
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            sleep(Duration::from_millis(1)).await;
+        }
+        for (i, receive) in waiting.iter().enumerate() {
+            match receive {
+                Some(_) if polled[i] => assert_eq!(held(i), 1, "receive {i} waits again"),
+                // Woken by the datagram, or still waiting for one.
+                Some(_) => assert!(held(i) <= 1, "receive {i} holds {} wakers", held(i)),
+                None => assert_eq!(held(i), 0, "receive {i} was dropped"),
+            }
+        }
+        // The one the datagram went to takes it now, if it has not; a
+        // receive dropped with it has lost it.
+        for (i, slot) in waiting.iter_mut().enumerate() {
+            let Some(receive) = slot else {
+                continue;
+            };
+            if let Some(byte) = poll(i, receive) {
+                early.push(byte);
+                *slot = None;
+            }
+        }
+        assert!(early.len() <= 1 && early.iter().all(|b| *b == EARLY));
+        let left: Vec<usize> = (0..RECEIVES).filter(|&i| waiting[i].is_some()).collect();
+        assert!(left.len() > RECEIVES / 4, "{} receives left", left.len());
+        assert!(left.iter().all(|&i| held(i) == 1));
+
+        giong::yield_now().await;
+        let before: Vec<usize> = (0..RECEIVES).map(wakes).collect();
+        for n in 0..left.len() {
+            let (res, _) = sender.send_to(vec![n as u8], addr).await;
+            res.unwrap();
+        }
+        let woken = || left.iter().filter(|&&i| wakes(i) != before[i]).count();
+        let start = std::time::Instant::now();
+        while woken() < left.len() && start.elapsed() < Duration::from_secs(5) {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(woken(), left.len(), "receives woken for a datagram each");
+        let mut got = Vec::new();
+        for &i in &left {
+            let receive = waiting[i].as_mut().unwrap();
+            match poll(i, receive) {
+                Some(byte) => got.push(byte),
+                None => panic!("receive {i} was woken and found no datagram"),
+            }
+        }
+        got.sort_unstable();
+        assert_eq!(got, (0..left.len() as u8).collect::<Vec<_>>());
+        drop(waiting);
+        assert!((0..RECEIVES).all(|i| held(i) == 0));
+    });
+}
+
+#[test]
 fn a_receive_given_up_leaves_the_tasks_other_receive_waiting() {
     // One task with two receives on a socket (two answers awaited, each
     // under its own timeout) gives one up. The drivers keep a task once

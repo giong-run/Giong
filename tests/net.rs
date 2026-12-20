@@ -2509,6 +2509,41 @@ fn an_accept_dropped_after_its_wake_up_leaves_the_connection_to_the_next() {
 }
 
 #[test]
+fn an_accept_tried_again_and_again_on_a_silent_listener_gets_what_comes_later() {
+    // A loop that selects between `accept` and something that keeps
+    // happening polls a new accept on every turn. A driver that remembers
+    // the listener was empty (epoll does, until the kernel reports a
+    // connection) must hear of every connection that comes afterwards:
+    // one, two at once, and one that comes while nothing waits.
+    giong::block_on(async {
+        let (listener, addr) = listener();
+        async fn give_up(listener: &TcpListener) {
+            let gave_up = timeout(Duration::from_millis(1), listener.accept()).await;
+            assert!(gave_up.is_err(), "nothing connected");
+        }
+        for round in 0..3 {
+            for _ in 0..20 {
+                give_up(&listener).await;
+            }
+            let clients: Vec<_> = (0..=round % 2)
+                .map(|_| std::net::TcpStream::connect(addr).unwrap())
+                .collect();
+            if round == 2 {
+                // Nothing waits when this one arrives.
+                sleep(Duration::from_millis(30)).await;
+            }
+            for _ in &clients {
+                timeout(Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("a connection that came after the listener was found empty")
+                    .unwrap();
+            }
+        }
+        give_up(&listener).await;
+    });
+}
+
+#[test]
 fn an_accept_kept_and_not_polled_holds_up_nobody_behind_it() {
     // As `a_receive_kept_and_not_polled_holds_up_nobody_behind_it`
     // (tests/udp.rs), for a listener.

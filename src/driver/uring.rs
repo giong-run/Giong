@@ -947,7 +947,7 @@ fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
     let cwd = libc::AT_FDCWD;
     match *io {
         Io::Connect { fd, addr, len, .. } => Sqe::connect(fd, addr, len),
-        Io::Recv { fd, buf, len } => Sqe::recv(fd, buf, len),
+        Io::Recv { fd, buf, len, .. } => Sqe::recv(fd, buf, len),
         Io::Send {
             fd,
             buf,
@@ -3842,6 +3842,7 @@ mod tests {
                         fd: fd.as_raw_fd(),
                         buf: buf.as_mut_ptr(),
                         len: 16,
+                        short_is_empty: false,
                     };
                     // The deadline: 20 ms from now, CLOCK_MONOTONIC.
                     let mut now = libc::timespec {
@@ -4210,6 +4211,7 @@ mod tests {
                 fd: 3,
                 buf: p,
                 len: 0,
+                short_is_empty: false,
             },
             Io::Send {
                 fd: 3,

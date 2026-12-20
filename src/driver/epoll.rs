@@ -171,6 +171,8 @@ impl Poller for Epoll {
     // safely (urgent data): every receive is made there.
     const TELLS_STOPS_SHORT: bool = !cfg!(miri);
 
+    const SKIPS_EMPTY_ACCEPT: bool = true;
+
     fn stops_short(&self, i: usize) -> bool {
         const STOPS_SHORT: u32 =
             (libc::EPOLLPRI | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;

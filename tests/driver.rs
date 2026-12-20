@@ -681,3 +681,153 @@ fn the_end_of_a_stream_behind_its_last_data_arrives_on_every_driver() {
             .unwrap();
     }
 }
+
+/// The same two for a stream that reads into its own buffer (`read`),
+/// which the epoll driver skips in the same way: data behind urgent data,
+/// then the end of the stream behind the last data, each with no event of
+/// its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_short_read_into_the_callers_buffer_leaves_behind_arrives_on_every_driver() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let mut kinds = vec![READINESS];
+    if io_uring_available() {
+        kinds.push(DriverKind::IoUring);
+    }
+    for kind in kinds {
+        giong::Builder::new()
+            .driver(kind)
+            .block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let peer = std::thread::spawn(move || {
+                    let mut s = std::net::TcpStream::connect(addr).unwrap();
+                    s.set_nodelay(true).unwrap();
+                    s.write_all(b"0").unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    s.write_all(b"12345").unwrap();
+                    // SAFETY: a valid socket and a 1-byte buffer.
+                    let sent = unsafe {
+                        libc::send(s.as_raw_fd(), b"X".as_ptr().cast(), 1, libc::MSG_OOB)
+                    };
+                    assert_eq!(sent, 1);
+                    s.write_all(b"67890").unwrap();
+                    s.shutdown(std::net::Shutdown::Write).unwrap();
+                    // Nothing more until the reader has it all.
+                    std::thread::sleep(Duration::from_secs(10));
+                });
+                let stream = listener.accept().await.unwrap();
+                // The first read registers the socket and leaves it empty.
+                let (res, buf) = stream.read(Vec::with_capacity(64)).await;
+                assert_eq!((res.unwrap(), &buf[..]), (1, &b"0"[..]));
+                // Then everything arrives before the next read, so that it
+                // stops at the mark, and the one after it at the end.
+                giong::time::sleep(Duration::from_millis(400)).await;
+                let mut got = Vec::new();
+                let read_all = async {
+                    loop {
+                        let (res, buf) = stream.read(Vec::with_capacity(64)).await;
+                        if res.unwrap() == 0 {
+                            return;
+                        }
+                        got.extend_from_slice(&buf);
+                    }
+                };
+                giong::time::timeout(Duration::from_secs(5), read_all)
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind}: no end after {got:?}"));
+                assert_eq!(got, b"1234567890", "{kind}");
+                drop(peer);
+            })
+            .unwrap();
+    }
+}
+
+/// A read that came back short left the socket empty, and the epoll driver
+/// makes the next one only when the poller reports the socket readable:
+/// what comes later is still read, whether it is data or the end of the
+/// stream, and whether or not a read was already waiting for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_after_a_short_read_gets_what_comes_later_on_every_driver() {
+    use std::io::Write;
+
+    let mut kinds = vec![READINESS];
+    if io_uring_available() {
+        kinds.push(DriverKind::IoUring);
+    }
+    for kind in kinds {
+        giong::Builder::new()
+            .driver(kind)
+            .block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut peer = std::net::TcpStream::connect(addr).unwrap();
+                peer.set_nodelay(true).unwrap();
+                let stream = listener.accept().await.unwrap();
+                let read = || async {
+                    let read = stream.read(Vec::with_capacity(64));
+                    let (res, buf) = giong::time::timeout(Duration::from_secs(5), read)
+                        .await
+                        .unwrap_or_else(|_| panic!("{kind}: a read got nothing"));
+                    res.unwrap();
+                    buf
+                };
+                for round in 0..20 {
+                    // A read that waits, given up before anything comes.
+                    for _ in 0..3 {
+                        let read = stream.read(Vec::with_capacity(64));
+                        let nothing = giong::time::timeout(Duration::from_millis(1), read).await;
+                        assert!(nothing.is_err(), "{kind}: round {round}");
+                    }
+                    if round % 2 == 0 {
+                        // The message is there before the read begins.
+                        peer.write_all(b"here").unwrap();
+                        giong::time::sleep(Duration::from_millis(5)).await;
+                        assert_eq!(read().await, b"here", "{kind}: round {round}");
+                    } else {
+                        // The read waits for it.
+                        let mut writer = peer.try_clone().unwrap();
+                        let late = giong::spawn(async move {
+                            giong::time::sleep(Duration::from_millis(5)).await;
+                            writer.write_all(b"later").unwrap();
+                        });
+                        assert_eq!(read().await, b"later", "{kind}: round {round}");
+                        late.await.unwrap();
+                    }
+                }
+                // A message larger than the buffer: only the read that
+                // takes its last part comes back short.
+                peer.write_all(&[7; 200]).unwrap();
+                giong::time::sleep(Duration::from_millis(5)).await;
+                let mut parts = Vec::new();
+                while parts.iter().sum::<usize>() < 200 {
+                    parts.push(read().await.len());
+                }
+                assert_eq!(parts, [64, 64, 64, 8], "{kind}");
+                // The last data and the end, with a read in between.
+                peer.write_all(b"last").unwrap();
+                assert_eq!(read().await, b"last", "{kind}");
+                drop(peer);
+                assert_eq!(read().await, b"", "{kind}");
+
+                // The stream shuts its own reading side down after a short
+                // read: no data comes for that, and the next read ends.
+                let mut peer = std::net::TcpStream::connect(addr).unwrap();
+                let stream = listener.accept().await.unwrap();
+                peer.write_all(b"once").unwrap();
+                let (res, buf) = stream.read(Vec::with_capacity(64)).await;
+                assert_eq!((res.unwrap(), &buf[..]), (4, &b"once"[..]), "{kind}");
+                stream.shutdown(std::net::Shutdown::Read).unwrap();
+                let read = stream.read(Vec::with_capacity(64));
+                let (res, _) = giong::time::timeout(Duration::from_secs(5), read)
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind}: no end after the shutdown"));
+                assert_eq!(res.unwrap(), 0, "{kind}");
+                drop(peer);
+            })
+            .unwrap();
+    }
+}

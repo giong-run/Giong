@@ -783,6 +783,7 @@ impl UnixDatagram {
             fd: self.as_raw_fd(),
             buf: buf.as_mut_ptr(),
             len: cap.min(u32::MAX as usize) as u32,
+            short_is_empty: false,
         };
         // SAFETY: an `IoBufMut`'s bytes stay put when it moves.
         let (res, _, mut buf) = unsafe { Op::new(io, buf) }.await;

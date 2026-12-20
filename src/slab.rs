@@ -111,8 +111,8 @@ impl<T> Slab<T> {
     /// runs, so that the value is written once and in place; a panic in
     /// `make` would leave the slot vacant and off the list, lost until the
     /// slab is dropped, with `len` one too high. Nothing unsound would
-    /// follow (the slot still reads as vacant), and the one caller builds a
-    /// struct from values it already holds.
+    /// follow (the slot still reads as vacant), and the callers build a
+    /// struct from values they already hold.
     #[inline(always)]
     pub(crate) fn fill_vacant(&mut self, make: impl FnOnce() -> T) -> usize {
         let key = self.next;

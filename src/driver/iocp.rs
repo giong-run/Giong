@@ -790,7 +790,7 @@ impl Iocp {
                     (*record).after = After::Connected { socket: fd };
                     self.connect(fd, addr, len, ov)
                 }
-                Io::Recv { fd, buf, len } => {
+                Io::Recv { fd, buf, len, .. } => {
                     let wsabuf = WSABUF { len, buf };
                     let mut flags = 0u32;
                     wsa(WSARecv(

@@ -431,7 +431,18 @@ pub(crate) enum Io {
         nonblocking: bool,
     },
     /// A one-off receive on a socket into the caller's buffer.
-    Recv { fd: RawSock, buf: *mut u8, len: u32 },
+    Recv {
+        fd: RawSock,
+        buf: *mut u8,
+        len: u32,
+        /// A TCP stream's, where a receive that comes back short found the
+        /// socket empty: the epoll driver then makes no receive on it until
+        /// the poller reports data (see `readiness::Registration::dry`).
+        /// `false` for every other socket, and where a short receive can
+        /// leave data behind (kernel TLS stops at the end of a record).
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        short_is_empty: bool,
+    },
     /// `send(2)`. With `zero_copy` the io_uring driver sends without a copy
     /// where it can ([`IoUringFeature::ZeroCopySend`]). The kernel then
     /// reads the buffer until a notification that comes once the peer has
