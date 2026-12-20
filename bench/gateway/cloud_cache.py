@@ -81,15 +81,14 @@ def tools(provider):
 def body(provider, model, system, turns):
     """`turns` is a list of (role, text)."""
     messages = [{"role": role, "content": text} for role, text in turns]
+    with_tools = {"tools": tools(provider)} if TOOLS else {}
     if provider == "anthropic":
-        out = {"model": model, "max_tokens": MAX_TOKENS, "system": system, "messages": messages}
-    else:
-        out = {"model": model, "max_completion_tokens": MAX_TOKENS,
-               "messages": [{"role": "system", "content": system}] + messages}
-        if REASONING_EFFORT:
-            out["reasoning_effort"] = REASONING_EFFORT
-    if TOOLS:
-        out["tools"] = tools(provider)
+        return {"model": model, "max_tokens": MAX_TOKENS, "system": system, **with_tools,
+                "messages": messages}
+    out = {"model": model, "max_completion_tokens": MAX_TOKENS, **with_tools,
+           "messages": [{"role": "system", "content": system}] + messages}
+    if REASONING_EFFORT:
+        out["reasoning_effort"] = REASONING_EFFORT
     return out
 
 
