@@ -2074,19 +2074,33 @@ fn receives_that_come_and_go_on_a_crowded_socket_touch_only_their_own_place() {
             let (res, _) = sender.send_to(vec![n as u8], addr).await;
             res.unwrap();
         }
-        let woken = || left.iter().filter(|&&i| wakes(i) != before[i]).count();
-        let start = std::time::Instant::now();
-        while woken() < left.len() && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(1)).await;
-        }
-        assert_eq!(woken(), left.len(), "receives woken for a datagram each");
+        // Each receive is polled when it was woken, and only then. One that
+        // finds nothing (a receive may be told so once more than is true)
+        // goes on waiting, in its place, and is woken again.
+        let mut seen = before;
         let mut got = Vec::new();
-        for &i in &left {
-            let receive = waiting[i].as_mut().unwrap();
-            match poll(i, receive) {
-                Some(byte) => got.push(byte),
-                None => panic!("receive {i} was woken and found no datagram"),
+        let start = std::time::Instant::now();
+        while got.len() < left.len() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{} of {} receives got a datagram",
+                got.len(),
+                left.len()
+            );
+            for &i in &left {
+                let Some(receive) = waiting[i].as_mut() else {
+                    continue;
+                };
+                if wakes(i) == seen[i] {
+                    continue;
+                }
+                seen[i] = wakes(i);
+                if let Some(byte) = poll(i, receive) {
+                    got.push(byte);
+                    waiting[i] = None;
+                }
             }
+            sleep(Duration::from_millis(1)).await;
         }
         got.sort_unstable();
         assert_eq!(got, (0..left.len() as u8).collect::<Vec<_>>());
