@@ -100,7 +100,10 @@ gets nearer the front with each pop (entries are only ever added behind it) unti
 reads the new state. A replay (feature `unstable-record`) is outside the model: `drive`
 hands the worker to `drive_replay`, which polls the tasks a recording names in its order,
 so the wake-ups that mattered are the recorded ones; the recording hooks in `run_batch`
-and `drain_injected` touch only the worker's own thread-locals. The prefetch hints in `run_batch`
+and `drain_injected` touch only the worker's own thread-locals. So does what else the
+injector carries besides wake-ups (a closure to run, a shutdown, a wake-up that a socket's
+wait list gave from another thread and the worker is to look after, `Worker::wake_owed`):
+none of it touches the doorbell, a run flag or the run queue. The prefetch hints in `run_batch`
 (a worker with many tasks starts loading the tasks a few places ahead in the queue) read
 the queue and change nothing. The run queue's entries are pointers to the tasks' blocks,
 each with a count of its block in the block's head (plain, the worker's own: no other

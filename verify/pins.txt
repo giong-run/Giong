@@ -19,5 +19,5 @@ d5f63dc14e6bae4a src/executor.rs TaskWaker::start_poll
 77786942602b4703 src/executor.rs poll_entry!
 a2faa8844680e7b8 src/runtime.rs WorkerShared::inject
 486e418f21bba227 src/runtime.rs Worker::drive
-d7b7cb38fc20e3f8 src/runtime.rs Worker::drain_injected
+3f7ebc3ffa031841 src/runtime.rs Worker::drain_injected
 3dc636ae763824b2 src/executor.rs Worker::enqueue
