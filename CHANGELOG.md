@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.28] - 2026-12-20
+
 With io_uring, a stream write of 64 KiB or more from a buffer of the task's own (a `Vec`, a
 `String`, an owned `Cow`) goes to the kernel at once instead of waiting for the end of the
 worker's turn, by when the bytes had left the cache and the answer had waited for the others to
@@ -22,6 +24,53 @@ on the socket that bound an address no longer misses a datagram handed to it whi
 socket of the process joins the address; and `giong-gateway` no longer refuses an engine's start
 with `GIONG-E4412` for a port that nothing holds, which happened when another thread of the
 process started a process in the moment the gateway looked at the port.
+
+### Changed
+
+- **giong**: with io_uring, a stream write of 64 KiB or more from a buffer of the task's
+  own (a `Vec`, a `String`, an owned `Cow`) goes to the kernel at once, also while other
+  tasks of the worker are runnable, instead of waiting in the submission queue for the end
+  of the worker's turn: by then the bytes the task had just written had left the cache and
+  the answer had waited for the others to be built. Smaller writes and shared bytes
+  (`'static`, `Rc<[u8]>`, `Arc<[u8]>`) are sent as before. On one core, with a load
+  generator that never sleeps: `giong-http` answers of 64 KiB built for each request over
+  64 connections, 54,500 → 67,300 requests per second (epoll 64,600); of 256 KiB over 16
+  connections, 19,600 → 23,800, the 99th percentile of the latency 1,421 → 936 µs; a raw
+  server's 64 KiB answers over 16 connections, 58,900 → 63,100, 532 → 378 µs
+  (`bench/results/large-sends`).
+
+### Fixed
+
+- **giong** (Windows): a `UdpSocket::read_from` on the socket that bound an address did
+  not see a datagram handed to it while a second socket of the process joined the address:
+  if the join came between the read's look at the socket and the start of its receive, a
+  datagram that had arrived by then waited until the next datagram reached the socket,
+  which a peer waiting for its answer never sent. The receive now ends when the address
+  becomes shared, and the read goes on with the datagrams handed to its socket. `recv_from`
+  was not affected ([#1047](https://github.com/giong-run/Giong/issues/1047)).
+- **giong-gateway**: an engine's start is no longer refused with `GIONG-E4412` ("another
+  program listens on its port") for a port that nothing holds. The gateway learns whether
+  an engine's `{port}` is free by listening on it for a moment, when it is built and before
+  each start. A process that another thread started in that moment (an engine of a second
+  `Gateway` in the same process) kept a copy of that listener from its fork to its exec,
+  and a start that looked at the port before that exec found it taken. The gateway now
+  starts no process while it probes a port, and probes none while it starts one. Seen in
+  the gateway's own tests, where nine gateways start engines side by side
+  ([#1002](https://github.com/giong-run/Giong/issues/1002)); one gateway alone picks its
+  ports before it starts anything. A process that your own code starts in that moment
+  still keeps the copy until its exec.
+- **giong**: with io_uring, a worker with more connections that read bodies with
+  `recv_into` (uploads; request bodies in giong-http) and have their next request waiting
+  than it has receive buffers no longer submits a receive for every one of them in every
+  turn of the event loop, to have all but as many as there were buffers come back with
+  `ENOBUFS`. A receive that has no buffer to take now waits in the driver, and the driver
+  submits as many as there are buffers, the one that has waited longest first. No more
+  memory is held and no setting is added; a worker whose receives all find a buffer does
+  what it did. 64 KiB uploads over 8,000 connections on one core, with a load generator
+  that never sleeps: 30,100 → 44,500 requests per second, 31.2 → 21.1 µs of CPU per
+  request, the 99th percentile of the latency 362 → 250 ms, 34 → 3 submissions per
+  request. The epoll driver is still ahead on this row (49,400 requests per second,
+  19.4 µs, 174 ms; `bench/results/starved-receives`).
 
 ## [1.6.27] - 2026-12-19
 
@@ -7328,7 +7377,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.27...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.28...HEAD
+[1.6.28]: https://github.com/giong-run/Giong/compare/v1.6.27...v1.6.28
 [1.6.27]: https://github.com/giong-run/Giong/compare/v1.6.26...v1.6.27
 [1.6.26]: https://github.com/giong-run/Giong/compare/v1.6.25...v1.6.26
 [1.6.25]: https://github.com/giong-run/Giong/compare/v1.6.24...v1.6.25
