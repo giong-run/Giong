@@ -2378,7 +2378,13 @@ mod tests {
             fn wake(self: Arc<Self>) {}
         }
         let tasks: Vec<Arc<Quiet>> = (0..4).map(|_| Arc::new(Quiet)).collect();
-        let wakers: Vec<Waker> = tasks.iter().map(|t| Waker::from(t.clone())).collect();
+        // Clones, as the ones a list keeps are: `will_wake` takes a waker
+        // made from an `Arc` and a clone of it for the same only where the
+        // compiler merged the two tables they point to, which Miri does not.
+        let wakers: Vec<Waker> = tasks
+            .iter()
+            .map(|t| Waker::from(t.clone()).clone())
+            .collect();
         let held = || -> Vec<usize> { tasks.iter().map(|t| Arc::strong_count(t) - 2).collect() };
         let mut reg = Registration {
             gen: 0,

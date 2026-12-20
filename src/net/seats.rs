@@ -497,9 +497,13 @@ mod tests {
         }
     }
 
+    /// A task and its waker. The waker is a clone, as the ones the list
+    /// keeps are: `will_wake` takes a waker made from an `Arc` and a clone
+    /// of it for the same only where the compiler merged the two tables
+    /// they point to, which Miri does not.
     fn task() -> (Arc<Counted>, Waker) {
         let counted = Arc::new(Counted(AtomicUsize::new(0)));
-        (counted.clone(), Waker::from(counted))
+        (counted.clone(), Waker::from(counted).clone())
     }
 
     fn woken(tasks: &[(Arc<Counted>, Waker)]) -> Vec<usize> {

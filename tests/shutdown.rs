@@ -312,8 +312,12 @@ fn until_shutdown_is_as_large_as_its_future_plus_a_signal() {
 const LEFT_WAITING: usize = 8_000;
 
 /// The time such a worker may take to end. With the fix both tests take
-/// 0.05 s.
-const ENDS_WITHIN: Duration = Duration::from_secs(5);
+/// 0.05 s on io_uring. On epoll and kqueue an operation that leaves still
+/// looks for its entry among the socket's other waiting ones: a quarter of
+/// a second for these in a debug build, and 6.2 s and 8.3 s with
+/// ThreadSanitizer's check on every read on a macOS runner, so the limit
+/// is wider there.
+const ENDS_WITHIN: Duration = Duration::from_secs(if cfg!(giong_tsan) { 30 } else { 5 });
 
 /// Requests that waited for an answer on a UDP socket and gave up, all at
 /// once (an upstream that is down), and then the worker ends: each receive
