@@ -84,8 +84,11 @@ def body(provider, model, system, turns):
     if provider == "anthropic":
         return {"model": model, "max_tokens": MAX_TOKENS, "system": system,
                 "tools": tools(provider), "messages": messages}
-    return {"model": model, "max_completion_tokens": MAX_TOKENS, "tools": tools(provider),
-            "messages": [{"role": "system", "content": system}] + messages}
+    out = {"model": model, "max_completion_tokens": MAX_TOKENS, "tools": tools(provider),
+           "messages": [{"role": "system", "content": system}] + messages}
+    if REASONING_EFFORT:
+        out["reasoning_effort"] = REASONING_EFFORT
+    return out
 
 
 def usage(provider, answer):
@@ -248,6 +251,9 @@ TURN_WORDS = env("TURN_WORDS", 300)
 ONCE = env("ONCE", 10)
 SEED = env("SEED", 1)
 ONLY = os.environ.get("ONLY", "").split()
+# (openai) Sent as `reasoning_effort` when set. The models from GPT-5.6 on
+# refuse function tools on /v1/chat/completions unless it is "none".
+REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "")
 WRITE_PRICE = env("WRITE_PRICE", 1.25)
 ANTHROPIC_READ_PRICE = env("ANTHROPIC_READ_PRICE", 0.1)
 OPENAI_READ_PRICE = env("OPENAI_READ_PRICE", 0.1)
