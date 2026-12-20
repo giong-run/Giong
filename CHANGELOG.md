@@ -8,6 +8,26 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+`giong-gateway` takes OpenAI's and Anthropic's own APIs as engines (`Engine::OpenAi`,
+`Engine::Anthropic`), beside local engines or alone: each gets the backend's key in the header it
+reads, and a key the provider refuses is the new `GIONG-E4419`, not the provider's answer.
+`Backend::cache_hints`, off by default, marks requests for the provider's prompt cache when the
+client did not: measured at Anthropic with `claude-opus-5-5`, requests that share a system prompt
+cost 0.21 times and conversations 0.31 times what they cost without it, in tokens at the input
+price, and a prompt sent once costs the same; at OpenAI (`gpt-5.5`, `gpt-6.1-terra`) it changed
+nothing, since OpenAI caches by itself. A `401` from any engine now makes the gateway read the
+backend's key file again. In the runtime, a wait on a socket that is given up (a `recv_from`,
+`read_from` or `accept` under a `timeout` or in a `select`) no longer stays with the socket on
+epoll and kqueue: 200,000 receives given up on a silent socket hold 22 MB instead of 177 MB and
+take 0.17 s instead of 21.7 s. A change for programs with several tasks in `accept` on one
+listener or in `recv_from` on one datagram socket: they are now woken one at a time, the one that
+has waited longest first, on every driver (epoll and kqueue woke all of them), and a task that
+keeps its wait without polling it holds up nobody behind it; one wave of 200,000 `recv_from`
+under a timeout on one socket takes 0.23 s with io_uring and 0.28 s with epoll instead of 11.4 s
+and 22.9 s (Tokio 1.54: 0.31 s). Fixed with io_uring: of two tasks accepting on one listener the
+first never got a connection, a task waiting in two `recv_from` on one socket lost its place when
+it dropped one, and a worker with 8,000 receives given up took 17 s to shut down (now 4 ms).
+
 ## [1.6.28] - 2026-12-20
 
 With io_uring, a stream write of 64 KiB or more from a buffer of the task's own (a `Vec`, a
