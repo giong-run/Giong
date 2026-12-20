@@ -1,9 +1,9 @@
 //! Known attacks on QUIC stacks, against the native engine: each published
 //! quinn-proto advisory of 2023-2026 (RUSTSEC-2023-0063, 2026-0037,
-//! 0185, 0338, 0339, 0341, 0342, 0523, 0524) and the frame floods any
-//! peer can send, with a bound on the heap the attacked connection holds
-//! and the time it spends; and the frame probes of QUIC-Attacker (USENIX
-//! Security 2026). `docs/ATTACKS.md` lists them.
+//! 0185, 0338, 0339, 0341, 0342, 0523, 0524), s2n-quic's RUSTSEC-2026-0676
+//! and the frame floods any peer can send, with a bound on the heap the
+//! attacked connection holds and the time it spends; and the frame probes
+//! of QUIC-Attacker (USENIX Security 2026). `docs/ATTACKS.md` lists them.
 //!
 //! The hostile peer's frames go straight into the server's frame
 //! handling, as if they came in authenticated packets (the AEAD is not
@@ -819,5 +819,410 @@ fn stream_frames_in_conflicting_orders_quic_attacker() {
         p.inject(PN, &payload);
         assert_eq!(p.server_closed_with(), Some(error), "{name}");
         m.within(64 * KIB, 10 * MS, name);
+    }
+}
+
+/// RUSTSEC-2026-0676 (s2n-quic, December 2026; CVE-2026-150127): frames
+/// that made the endpoint track too many fragments. The fix (s2n-quic
+/// 1.93.0) caps the pieces a reassembly buffer holds, per buffer and for
+/// the connection, and its tests write one byte at every other offset
+/// until the stream is reset or, for CRYPTO, the connection closes. The
+/// same here: on a stream of either kind and on the CRYPTO stream of each
+/// packet number space the connection closes one piece past the cap
+/// (`MAX_RANGES`), long before the window; just under the cap on every
+/// stream the peer may open, 200 of them, it holds what the bound says.
+#[test]
+fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
+    let cap = crate::native::assemble::MAX_RANGES as u64;
+
+    // One stream of each kind the client may open.
+    for (name, id) in [
+        ("a bidirectional stream", client_bidi(0)),
+        ("a unidirectional stream", client_bidi(0) | 2),
+    ] {
+        let mut p = Pair::established(Config::default());
+        let m = mark();
+        let mut pieces = 0;
+        while p.server_closed_with().is_none() && pieces < 4 * cap {
+            let mut payload = Vec::new();
+            fr(&mut payload, 0x0e, &[id, 1 + 2 * pieces, 1], b"z");
+            p.inject(PN + pieces, &payload);
+            pieces += 1;
+        }
+        eprintln!("one-byte pieces, {name}: closed after {pieces}");
+        assert_eq!(p.server_closed_with(), Some(code::INTERNAL_ERROR), "{name}");
+        assert_eq!(pieces, cap + 1, "{name}");
+        m.within(256 * KIB, 20 * MS, &format!("one-byte pieces, {name}"));
+    }
+
+    // CRYPTO, in each packet number space: before the handshake is over
+    // for the first two (the server has the client's first Initial and
+    // nothing else), after it for the third.
+    let spaces = [
+        ("Initial", SpaceId::Initial, Kind::Initial),
+        ("Handshake", SpaceId::Handshake, Kind::Handshake),
+        ("1-RTT", SpaceId::Data, Kind::Short),
+    ];
+    for (name, space, kind) in spaces {
+        let mut p = if space == SpaceId::Data {
+            Pair::established(Config::default())
+        } else {
+            pair(Config::default())
+        };
+        let start = p.server.hs.crypto_received(space);
+        let m = mark();
+        let mut pieces = 0;
+        while p.server_closed_with().is_none() && pieces < 4 * cap {
+            let mut payload = Vec::new();
+            fr(&mut payload, 0x06, &[start + 1 + 2 * pieces, 1], b"z");
+            p.inject_in(space, kind, PN + pieces, &payload);
+            pieces += 1;
+        }
+        eprintln!("one-byte CRYPTO pieces, {name}: closed after {pieces}");
+        assert_eq!(
+            p.server_closed_with(),
+            Some(code::CRYPTO_BUFFER_EXCEEDED),
+            "{name}"
+        );
+        assert_eq!(pieces, cap + 1, "{name}");
+        // s2n-quic's test asks for the close within an eighth of the
+        // buffer: the cap on pieces ends it, not the cap on bytes.
+        assert!(
+            2 * pieces < crate::native::tls::CRYPTO_BUFFER / 8,
+            "{name}: {pieces} pieces"
+        );
+        assert!(!p.server.is_established() || space == SpaceId::Data);
+        m.within(
+            256 * KIB,
+            20 * MS,
+            &format!("one-byte CRYPTO pieces, {name}"),
+        );
+    }
+
+    // Just under the cap on every stream the client may open: 100 of each
+    // kind, 204,600 pieces, about 1.2 MB of frames.
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let (mut pn, mut payload) = (PN, Vec::new());
+    let mut sent = 0;
+    for s in 0..100 {
+        for id in [client_bidi(s), client_bidi(s) | 2] {
+            for i in 0..cap - 1 {
+                fr(&mut payload, 0x0e, &[id, 1 + 2 * i, 1], b"z");
+                if payload.len() > 1400 {
+                    sent += payload.len();
+                    p.inject(pn, &payload);
+                    pn += 1;
+                    payload.clear();
+                }
+            }
+        }
+    }
+    sent += payload.len();
+    p.inject(pn, &payload);
+    eprintln!("one-byte pieces, 200 streams: {sent} bytes of frames");
+    assert_eq!(p.server_closed_with(), None);
+    // 200 x 1,023 pieces, each a map entry and a buffer of its own.
+    m.within(32 * MIB, 1_000 * MS, "one-byte pieces, 200 streams");
+}
+
+/// The other place RUSTSEC-2026-0676's shape fits: the ranges of packet
+/// numbers received, kept for the ACK frames. A peer that numbers its
+/// packets with gaps, in order and out of order, makes the server keep
+/// the newest `MAX_ACK_RANGES` ranges and no more.
+#[test]
+fn packets_numbered_with_gaps() {
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let mut buf = vec![0; 2048];
+    let mut most = 0;
+    let count = 20_000u64;
+    let numbers = (0..count)
+        .map(|i| PN + 2 * i)
+        .chain((0..count).map(|i| PN + 4 * count + 2 * ((i * 7919) % count)));
+    for (i, pn) in numbers.enumerate() {
+        p.inject(pn, &[0x01]);
+        while p.server.poll_transmit(p.now, &mut buf).is_some() {}
+        most = most.max(p.server.spaces[2].ack_frame(p.now).0.count());
+        if i % 100 == 99 {
+            p.now += Duration::from_millis(1);
+            p.server.on_timeout(p.now);
+        }
+    }
+    eprintln!("gapped packet numbers: at most {most} ranges kept");
+    assert_eq!(p.server_closed_with(), None);
+    assert!(
+        most <= crate::native::space::MAX_ACK_RANGES,
+        "{most} ranges"
+    );
+    assert_eq!(p.server.spaces[2].sent().count(), 0, "ACKs are not tracked");
+    m.within(64 * KIB, 1_000 * MS, "gapped packet numbers");
+}
+
+/// The sending side of RUSTSEC-2026-0676's shape: every packet that asks
+/// for an ACK is remembered until the peer acknowledges it or a later ACK
+/// shows it lost, so a peer that acknowledges nothing must not be able
+/// to make the server send such packets without end. The congestion
+/// window stops stream data; until this test (December 2026) it did not
+/// stop the answers to PATH_CHALLENGE frames, each in a datagram of 1,200
+/// bytes, nor those sent to a second address: 200,000 challenges left
+/// 200,000 packets tracked and 10.5 MB held, 240 MB sent for 7 MB.
+#[test]
+fn a_peer_that_never_acknowledges() {
+    let mut buf = vec![0; 2048];
+
+    // Challenges on the path.
+    let mut p = Pair::established(Config::default());
+    let before = p.server.spaces[2].sent().count();
+    let m = mark();
+    let (mut full, mut bytes) = (0u64, 0u64);
+    for i in 0..200_000u64 {
+        let mut payload = Vec::new();
+        fr(&mut payload, 0x1a, &[], &i.to_be_bytes());
+        p.inject(PN + i, &payload);
+        while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+            full += u64::from(n >= 1000);
+            bytes += n as u64;
+        }
+        if i % 100 == 99 {
+            p.now += Duration::from_millis(1);
+            p.server.on_timeout(p.now);
+        }
+    }
+    let tracked = p.server.spaces[2].sent().count() - before;
+    eprintln!(
+        "never acknowledged, challenges on the path: {tracked} packets tracked, \
+         {full} full-size datagrams, {bytes} bytes sent"
+    );
+    assert_eq!(p.server_closed_with(), None);
+    // The initial window (ten datagrams) and two probes for each probe
+    // timeout of the two seconds this takes on the test's clock.
+    assert!(tracked <= 64, "{tracked} packets tracked");
+    assert!(full <= 64, "{full} full-size datagrams");
+    m.within(
+        64 * KIB,
+        2_000 * MS,
+        "never acknowledged, challenges on the path",
+    );
+
+    // Challenges from a second address: answered there, within three
+    // times what came from it, and not remembered.
+    let mut p = Pair::established(Config::default());
+    let other: SocketAddr = "192.0.2.7:4433".parse().unwrap();
+    assert_ne!(p.server.remote, Some(other));
+    p.server.rx_from = Some(other);
+    p.server.rx_len = 40;
+    let before = p.server.spaces[2].sent().count();
+    let m = mark();
+    let (mut answers, mut bytes) = (0u64, 0u64);
+    for i in 0..200_000u64 {
+        let mut payload = Vec::new();
+        fr(&mut payload, 0x1a, &[], &i.to_be_bytes());
+        p.inject(PN + i, &payload);
+        while let Some(t) = p.server.poll_transmit_to(p.now, &mut buf) {
+            if t.to == Some(other) {
+                answers += 1;
+                bytes += t.len as u64;
+                assert!(t.len <= 120, "{} bytes for 40", t.len);
+            }
+        }
+        if i % 100 == 99 {
+            p.now += Duration::from_millis(1);
+            p.server.on_timeout(p.now);
+        }
+    }
+    let tracked = p.server.spaces[2].sent().count() - before;
+    eprintln!(
+        "never acknowledged, challenges from a second address: {tracked} packets \
+         tracked, {answers} answers of {bytes} bytes"
+    );
+    assert_eq!(p.server_closed_with(), None);
+    assert_eq!(answers, 200_000);
+    assert!(tracked <= 64, "{tracked} packets tracked");
+    m.within(
+        64 * KIB,
+        3_000 * MS,
+        "never acknowledged, challenges from a second address",
+    );
+
+    // A response of 4 MiB, twenty seconds: the window's worth and the
+    // probes are in flight, the rest waits in the send buffer.
+    let mut p = Pair::established(Config::default());
+    let id = p.server.open(Dir::Uni).unwrap();
+    for _ in 0..64 {
+        assert!(p.server.write(id, Bytes::from(vec![0u8; 65536])));
+    }
+    let before = p.server.spaces[2].sent().count();
+    let m = mark();
+    let mut datagrams = 0u64;
+    for _ in 0..2_000 {
+        while p.server.poll_transmit(p.now, &mut buf).is_some() {
+            datagrams += 1;
+        }
+        p.now += Duration::from_millis(10);
+        p.server.on_timeout(p.now);
+    }
+    let tracked = p.server.spaces[2].sent().count() - before;
+    eprintln!("never acknowledged, a response: {tracked} packets tracked, {datagrams} datagrams");
+    assert_eq!(p.server_closed_with(), None);
+    assert!(tracked <= 64, "{tracked} packets tracked");
+    assert!(datagrams <= 64, "{datagrams} datagrams");
+    m.within(64 * KIB, 100 * MS, "never acknowledged, a response");
+}
+
+/// ACK frames that acknowledge nothing new, against a large set of
+/// packets in flight. Each used to cost a pass over every packet tracked:
+/// a packet holds 280 of the smallest ACK frames (five bytes), and with
+/// 5,967 packets in flight (a peer that took 40 MB, grew the window, then
+/// stopped acknowledging) 2,000 such packets took 3.4 s of CPU, 1.7 ms
+/// for 1,400 bytes, for as long as the peer cared to repeat them. Now
+/// each frame costs its ranges and a search.
+#[test]
+fn ack_frames_that_acknowledge_nothing_new() {
+    let big = Config {
+        stream_window: 64 << 20,
+        conn_window: 64 << 20,
+        pacing: false,
+        ..Config::default()
+    };
+    let setup = std::time::Instant::now();
+    let mut p = Pair::established(big.clone());
+    let id = p.server.open(Dir::Uni).unwrap();
+    let mut buf = vec![0; 2048];
+    for round in 0.. {
+        while p.server.write_room() >= 65536 {
+            assert!(p.server.write(id, Bytes::from(vec![0u8; 65536])));
+        }
+        if round == 6 || p.server.cc.window() >= big.send_buffer {
+            break;
+        }
+        // The client reads and acknowledges: the window grows.
+        p.run(|c, _| while c.read(id, |_| {}).is_some_and(|n| n > 0) {});
+    }
+    while p.server.poll_transmit(p.now, &mut buf).is_some() {}
+    let in_flight = p.server.spaces[2].sent().count();
+    eprintln!(
+        "ACKs of nothing new: {in_flight} packets in flight, window {}, set up in {:?}",
+        p.server.cc.window(),
+        setup.elapsed()
+    );
+    assert!(in_flight >= 2_000, "{in_flight} packets in flight");
+
+    // Largest 0, delay 0, no further range, first range of one packet:
+    // packet 0, acknowledged during the handshake.
+    let mut payload = Vec::new();
+    while payload.len() < 1400 {
+        fr(&mut payload, 0x02, &[0, 0, 0, 0], &[]);
+    }
+    // The same packets against a connection with nothing in flight, for
+    // a bound that does not depend on the machine.
+    let mut idle = Pair::established(big);
+    assert!(idle.server.spaces[2].sent().count() < 10);
+    let start = std::time::Instant::now();
+    for pn in (PN..).take(2_000) {
+        idle.inject(pn, &payload);
+    }
+    let alone = start.elapsed();
+    assert_eq!(idle.server_closed_with(), None);
+
+    let m = mark();
+    for pn in (PN..).take(2_000) {
+        p.inject(pn, &payload);
+    }
+    let took = m.start.elapsed();
+    assert_eq!(p.server_closed_with(), None);
+    assert_eq!(p.server.spaces[2].sent().count(), in_flight);
+    eprintln!("ACKs of nothing new: {took:?}, {alone:?} with nothing in flight");
+    m.within(64 * KIB, 2_000 * MS, "ACKs of nothing new");
+    // 22 times as long before the fix, with these 5,967 packets.
+    assert!(
+        took <= alone * 10 + 100 * MS,
+        "{took:?} with {in_flight} packets in flight, {alone:?} with none"
+    );
+
+    // What is left: an ACK frame that acknowledges one packet more still
+    // costs a pass over the packets in flight, but each such frame uses
+    // up a packet the server sent.
+    let numbers: Vec<u64> = p.server.spaces[2].sent().map(|s| s.pn).collect();
+    let m = mark();
+    let mut payload = Vec::new();
+    let mut pn = PN + 2_000;
+    for n in &numbers {
+        fr(&mut payload, 0x02, &[*n, 0, 0, 0], &[]);
+        if payload.len() > 1400 {
+            p.inject(pn, &payload);
+            pn += 1;
+            payload.clear();
+        }
+    }
+    p.inject(pn, &payload);
+    eprintln!(
+        "ACKs of one packet each: {} frames in {} packets, {} left in flight",
+        numbers.len(),
+        pn - PN - 2_000 + 1,
+        p.server.spaces[2].sent().count()
+    );
+    assert_eq!(p.server_closed_with(), None);
+    m.within(256 * KIB, 4_000 * MS, "ACKs of one packet each");
+}
+
+/// The same peer against the default engine, quinn-proto, which this
+/// crate cannot change: the native client sends PATH_CHALLENGE packets,
+/// from its own address and from a second one, and takes nothing quinn
+/// sends back. quinn answers while its congestion window has room and
+/// then only on its probe timer, and holds nothing for the rest.
+#[test]
+fn a_peer_that_never_acknowledges_quinn_proto() {
+    use crate::native::interop::{run, Quinn};
+    for second_address in [false, true] {
+        let (sc, cc) = configs();
+        let mut now = Instant::now();
+        let mut quinn = Quinn::server(&sc, 61);
+        let mut ours = Connection::connect(
+            cc,
+            Config::default(),
+            "localhost".try_into().unwrap(),
+            cid(1),
+            cid(7),
+            now,
+        )
+        .unwrap();
+        run(&mut ours, &mut quinn, &mut now, |_, _| {});
+        assert!(ours.is_established(), "handshake with quinn");
+        if second_address {
+            quinn.peer = "127.0.0.1:5545".parse().unwrap();
+        }
+        let mut buf = vec![0; 2048];
+        let mut replies = Vec::new();
+        let m = mark();
+        let (mut datagrams, mut bytes) = (0u64, 0u64);
+        for i in 0..5_000u64 {
+            ours.challenge = Some(Challenge {
+                data: i.to_be_bytes(),
+                next_send: now,
+                deadline: now + Duration::from_secs(3600),
+            });
+            let n = ours.poll_transmit(now, &mut buf).expect("a challenge");
+            quinn.handle(now, &buf[..n], &mut replies);
+            for (d, _, _) in quinn.transmit_to(now) {
+                datagrams += 1;
+                bytes += d.len() as u64;
+            }
+            // Our side is the attacker here: it remembers nothing.
+            drop(ours.spaces[2].remove_lost(|_| true));
+            ours.in_flight = 0;
+            if i % 100 == 99 {
+                now += Duration::from_millis(1);
+            }
+        }
+        let what = if second_address {
+            "never acknowledged, quinn-proto, challenges from a second address"
+        } else {
+            "never acknowledged, quinn-proto, challenges on the path"
+        };
+        eprintln!("{what}: {datagrams} datagrams of {bytes} bytes");
+        assert!(!quinn.c().is_closed());
+        assert!(datagrams <= 64, "{what}: {datagrams} datagrams");
+        m.within(64 * KIB, 3_000 * MS, what);
     }
 }

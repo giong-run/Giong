@@ -295,3 +295,49 @@ fn recv_into_after_bundles_keeps_every_byte_in_order() {
         .unwrap();
     writer.join().unwrap();
 }
+
+/// CVE-2026-99264 (Linux, fixed in 6.12.115, 6.18.60 and 7.2.14): a receive
+/// retried inside the kernel on a buffer group shared with other receives.
+/// Only a stream receive with `MSG_WAITALL` is retried there (`io_net_retry`
+/// in `io_uring/net.c`), and giong sets that flag nowhere: its receives
+/// that select a buffer pass no flags at all. The version gate on bundles
+/// (`has_recv_bundles`) counts on it, so the flag must not come into this
+/// crate's code without a gate of its own.
+#[test]
+fn no_receive_asks_the_kernel_to_wait_for_all() {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    if !src.is_dir() {
+        // The kernel jobs run the built test in a VM without the sources.
+        return;
+    }
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(files.len() > 20, "{} source files found", files.len());
+    let mut found = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("WAITALL") {
+                found.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "MSG_WAITALL in the runtime's code: a receive with it is retried in the \
+         kernel, the path of CVE-2026-99264; see `has_recv_bundles` in \
+         src/driver/uring.rs before adding it:\n{}",
+        found.join("\n")
+    );
+}

@@ -4,7 +4,8 @@
 //! again as a mock engine (the `mock_engine_process` test, which does
 //! nothing in a normal run).
 
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -36,12 +37,43 @@ fn mock_engine_process() {
     });
 }
 
-fn gateway(args: &[&str]) -> std::process::Output {
-    Command::new(GATEWAY)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+/// Held by a test while it starts a process, and while it has a descriptor
+/// open that no other process may hold. The tests of this file run at
+/// once, and a child holds a copy of every descriptor of this process from
+/// its fork to its exec: of a script still open for writing, which nobody
+/// can run until then (`ETXTBSY`), and of the listener [`fixed_port`] tries
+/// a port with, which keeps taking that port's connections until the
+/// child's exec and resets them then.
+static FORKS: Mutex<()> = Mutex::new(());
+
+fn forks() -> MutexGuard<'static, ()> {
+    FORKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts `command`, with [`FORKS`] held until the child has run its exec
+/// (`spawn` returns after it).
+fn spawn(command: &mut Command) -> Child {
+    let _forks = forks();
+    command.stdin(Stdio::null()).spawn().unwrap()
+}
+
+/// Runs `command` to its end, for what it wrote.
+fn output(command: &mut Command) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn(command).wait_with_output().unwrap()
+}
+
+fn gateway(args: &[&str]) -> Output {
+    output(Command::new(GATEWAY).args(args))
+}
+
+/// Sends SIGTERM to `child`.
+#[cfg(unix)]
+fn terminate(child: &Child) {
+    let killed = spawn(Command::new("kill").args(["-TERM", &child.id().to_string()]))
+        .wait()
+        .unwrap();
+    assert!(killed.success());
 }
 
 #[test]
@@ -95,8 +127,10 @@ fn a_configuration_that_cannot_be_read_is_e4400() {
 #[cfg(unix)]
 fn fixed_port() -> u16 {
     // The tests of this file run at once: no port is given out twice.
-    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
     let mut given = GIVEN.lock().unwrap();
+    // The listener a port is tried with must not be copied into a child.
+    let _forks = forks();
     let start = 10000 + (std::process::id() % 5000) as u16;
     let port = (start..start + 5000)
         .find(|p| {
@@ -125,6 +159,8 @@ fn serve_runs_a_gguf_file_with_llama_server_and_kills_it_on_sigterm() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let model = dir.join("tiny-q8_0.gguf");
+    // The script must not be open for writing in a child when it is run.
+    let written = forks();
     std::fs::write(&model, b"GGUF").unwrap();
     // llama-server: the mock engine on the --port it is given, which it
     // also writes down for the test.
@@ -141,23 +177,23 @@ fn serve_runs_a_gguf_file_with_llama_server_and_kills_it_on_sigterm() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(written);
     let path = format!(
         "{}:{}",
         dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
     let port = fixed_port();
-    let mut child = Command::new(GATEWAY)
-        .args([
-            "serve",
-            model.to_str().unwrap(),
-            "--port",
-            &port.to_string(),
-        ])
-        .env("PATH", path)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        Command::new(GATEWAY)
+            .args([
+                "serve",
+                model.to_str().unwrap(),
+                "--port",
+                &port.to_string(),
+            ])
+            .env("PATH", path),
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !connects(port) {
         assert!(
@@ -185,11 +221,7 @@ fn serve_runs_a_gguf_file_with_llama_server_and_kills_it_on_sigterm() {
         .parse()
         .unwrap();
     assert!(connects(engine));
-    let killed = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    terminate(&child);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
@@ -233,13 +265,12 @@ fn epp_says_what_its_command_line_lacks() {
         // Outside a pod, and not told where the API is.
         (&["epp", "--pool-name", "qwen"], "GIONG-E4421", "--kube-api"),
     ] {
-        let out = Command::new(GATEWAY)
-            .args(args)
-            .env_remove("KUBERNETES_SERVICE_HOST")
-            .env_remove("KUBERNETES_SERVICE_PORT")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let out = output(
+            Command::new(GATEWAY)
+                .args(args)
+                .env_remove("KUBERNETES_SERVICE_HOST")
+                .env_remove("KUBERNETES_SERVICE_PORT"),
+        );
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
         assert!(
@@ -289,19 +320,15 @@ fn epp_reads_its_pool_answers_probes_and_stops_on_sigterm() {
     });
     let api = rx.recv().unwrap();
     let (grpc, health) = (fixed_port(), fixed_port());
-    let mut child = Command::new(GATEWAY)
-        .args([
-            "epp",
-            "--pool-name=qwen",
-            "--pool-namespace=models",
-            "--secure-serving=false",
-            &format!("--kube-api=http://127.0.0.1:{api}"),
-            &format!("--grpc-port={grpc}"),
-            &format!("--grpc-health-port={health}"),
-        ])
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(Command::new(GATEWAY).args([
+        "epp",
+        "--pool-name=qwen",
+        "--pool-namespace=models",
+        "--secure-serving=false",
+        &format!("--kube-api=http://127.0.0.1:{api}"),
+        &format!("--grpc-port={grpc}"),
+        &format!("--grpc-health-port={health}"),
+    ]));
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !(connects(grpc) && connects(health)) {
         assert!(
@@ -330,11 +357,7 @@ fn epp_reads_its_pool_answers_probes_and_stops_on_sigterm() {
             }
         }
     });
-    let killed = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    terminate(&child);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {

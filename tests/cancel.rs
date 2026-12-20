@@ -375,6 +375,361 @@ fn a_stalled_reader_does_not_starve_other_connections() {
         .unwrap();
 }
 
+/// A connection whose server side takes one whole pool buffer for each
+/// `recv`, as every stream does once it has read with `recv_into`, with
+/// 100 bytes of `byte` waiting in it.
+async fn whole_buffer_pair(l: &TcpListener, addr: SocketAddr, byte: u8) -> (TcpStream, TcpStream) {
+    let (c, s) = idle_whole_buffer_pair(l, addr, byte).await;
+    c.write_all(vec![byte; 100]).await.0.unwrap();
+    (c, s)
+}
+
+/// [`whole_buffer_pair`] with nothing waiting in it.
+async fn idle_whole_buffer_pair(
+    l: &TcpListener,
+    addr: SocketAddr,
+    byte: u8,
+) -> (TcpStream, TcpStream) {
+    let c = TcpStream::connect(addr).await.unwrap();
+    let s = l.accept().await.unwrap();
+    c.write_all(vec![byte; 8]).await.0.unwrap();
+    let mut got = Vec::with_capacity(8);
+    while got.len() < 8 {
+        let (res, buf) = s.recv_into(got).await;
+        assert_ne!(res.unwrap(), 0);
+        got = buf;
+    }
+    (c, s)
+}
+
+/// All of `stream`'s 100 waiting bytes, each `byte`.
+async fn recv_the_hundred(stream: &TcpStream, byte: u8) {
+    let mut got = 0;
+    while got < 100 {
+        let data = timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("a receive that waited for a buffer was never served")
+            .unwrap();
+        assert!(!data.is_empty() && data.iter().all(|&b| b == byte));
+        got += data.len();
+    }
+    assert_eq!(got, 100);
+}
+
+#[test]
+fn a_receive_dropped_while_it_waits_for_a_buffer_leaves_nothing_behind() {
+    // Two buffers, both held by the application: the receives of the other
+    // streams wait for one to come back (in the io_uring driver's queue of
+    // receives without a buffer; with the pool on the other drivers).
+    // Dropped there, the future and then the stream, they leave nothing
+    // behind, and a receive that waits behind them is served by the first
+    // buffer that comes back.
+    giong::Builder::new()
+        .recv_buffers(2, 1024)
+        .block_on(async {
+            // After a first turn of the event loop: its own wake-up is armed.
+            sleep(Duration::from_millis(1)).await;
+            let before = giong::observe::worker_stats();
+            let (l, addr) = listener();
+            let mut conns = Vec::new();
+            for byte in 0..5u8 {
+                conns.push(whole_buffer_pair(&l, addr, byte).await);
+            }
+            let first = timeout(Duration::from_secs(5), conns[0].1.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let second = timeout(Duration::from_secs(5), conns[1].1.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(giong::observe::worker_stats().free_recv_buffers, 0);
+
+            // The third, fourth and fifth wait, in this order, and their
+            // futures are dropped while they wait, more than once.
+            for _ in 0..3 {
+                for (_, s) in &conns[2..] {
+                    assert!(timeout(Duration::from_millis(5), s.recv()).await.is_err());
+                }
+            }
+            let waiting = giong::observe::worker_stats();
+            assert_eq!(waiting.free_recv_buffers, 0, "{waiting:?}");
+
+            // The third stream goes away while its receive waits, and the
+            // fourth is aborted in a task that waits.
+            drop(conns.remove(2));
+            let (c4, s4) = conns.remove(2);
+            let task = giong::spawn(async move {
+                let _ = s4.recv().await;
+                unreachable!("no buffer came back");
+            });
+            sleep(Duration::from_millis(10)).await;
+            task.abort();
+            let _ = task.await;
+            drop(c4);
+
+            // One buffer comes back: the fifth, which waited behind them,
+            // gets it.
+            drop(first);
+            recv_the_hundred(&conns[2].1, 4).await;
+            drop(second);
+            drop(conns);
+            drop(l);
+
+            sleep(Duration::from_millis(50)).await;
+            let stats = giong::observe::worker_stats();
+            assert_eq!(stats.tracked_ops, before.tracked_ops, "{stats:?}");
+            assert_eq!(stats.inflight, before.inflight, "{stats:?}");
+            assert_eq!(stats.free_recv_buffers, stats.recv_buffers, "{stats:?}");
+            assert_eq!(stats.tasks, before.tasks, "{stats:?}");
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_receive_that_waits_for_a_buffer_gets_one_that_held_unread_data() {
+    // Both buffers hold data that came for streams nobody reads (io_uring
+    // receives it as it arrives). A third stream's receive waits for a
+    // buffer while nothing else happens on the worker: the unread data is
+    // moved out of the pool for it, and reaches its readers later, intact.
+    giong::Builder::new()
+        .recv_buffers(2, 1024)
+        .block_on(async {
+            let (l, addr) = listener();
+            let mut stalled = Vec::new();
+            for byte in 0..2u8 {
+                let (c, s) = whole_buffer_pair(&l, addr, byte).await;
+                recv_the_hundred(&s, byte).await;
+                // The receive is armed, and its reader goes away.
+                assert!(timeout(Duration::from_millis(5), s.recv()).await.is_err());
+                c.write_all(vec![byte; 100]).await.0.unwrap();
+                stalled.push((c, s));
+            }
+            sleep(Duration::from_millis(20)).await;
+            let (_c, s) = whole_buffer_pair(&l, addr, 2).await;
+            recv_the_hundred(&s, 2).await;
+            for (byte, (_, s)) in stalled.iter().enumerate() {
+                recv_the_hundred(s, byte as u8).await;
+            }
+            drop(stalled);
+            drop(s);
+            sleep(Duration::from_millis(20)).await;
+            let stats = giong::observe::worker_stats();
+            assert_eq!(stats.free_recv_buffers, stats.recv_buffers, "{stats:?}");
+        })
+        .unwrap();
+}
+
+#[test]
+fn recv_into_takes_over_from_a_receive_that_waits_for_a_buffer() {
+    // A stream whose `recv` waits for a pool buffer turns to `recv_into`,
+    // which needs none: the waiting receive is stopped, the bytes come
+    // through `recv_into` in order, and the next `recv` waits again and is
+    // served when a buffer comes back.
+    giong::Builder::new()
+        .recv_buffers(2, 1024)
+        .block_on(async {
+            // After a first turn of the event loop: its own wake-up is armed.
+            sleep(Duration::from_millis(1)).await;
+            let before = giong::observe::worker_stats();
+            let (l, addr) = listener();
+            let mut conns = Vec::new();
+            for byte in 0..3u8 {
+                conns.push(whole_buffer_pair(&l, addr, byte).await);
+            }
+            let first = conns[0].1.recv().await.unwrap();
+            let second = conns[1].1.recv().await.unwrap();
+            let (c, s) = &conns[2];
+            for _ in 0..3 {
+                assert!(timeout(Duration::from_millis(5), s.recv()).await.is_err());
+                let (res, got) =
+                    timeout(Duration::from_secs(5), s.recv_into(Vec::with_capacity(50)))
+                        .await
+                        .expect("recv_into waited for a pool buffer");
+                assert_eq!(res.unwrap(), 50);
+                assert_eq!(got, [2u8; 50]);
+                let (res, got) = s.recv_into(Vec::with_capacity(50)).await;
+                assert_eq!(res.unwrap(), 50);
+                assert_eq!(got, [2u8; 50]);
+                c.write_all(vec![2u8; 100]).await.0.unwrap();
+            }
+            assert!(timeout(Duration::from_millis(5), s.recv()).await.is_err());
+            drop(first);
+            recv_the_hundred(s, 2).await;
+            drop(second);
+            drop(conns);
+            drop(l);
+
+            sleep(Duration::from_millis(50)).await;
+            let stats = giong::observe::worker_stats();
+            assert_eq!(stats.tracked_ops, before.tracked_ops, "{stats:?}");
+            assert_eq!(stats.inflight, before.inflight, "{stats:?}");
+            assert_eq!(stats.free_recv_buffers, stats.recv_buffers, "{stats:?}");
+        })
+        .unwrap();
+}
+
+/// How long a receive that the worker must not sleep on may take in the
+/// tests below. It is served within a millisecond. A worker that went to
+/// sleep with it waiting would serve it at its next wake-up for something
+/// else: here for the five-second timer that guards the receive, so the
+/// time is what tells the two apart, not the timer.
+const NOT_SLEPT_ON: Duration = Duration::from_secs(1);
+
+#[test]
+fn a_receive_that_waits_behind_two_with_nothing_to_read_is_submitted_too() {
+    // Two buffers come back at once. The two receives that have waited
+    // longest get them, and their sockets hold nothing; the third, whose
+    // socket has data, waits on. Nothing else happens on the worker: the
+    // two that were submitted bring no completion, and the park that
+    // submitted them must not sleep on the third, which the buffers are
+    // still there for.
+    giong::Builder::new()
+        .recv_buffers(2, 1024)
+        .block_on(async {
+            let (l, addr) = listener();
+            let (c1, s1) = whole_buffer_pair(&l, addr, 1).await;
+            let (c2, s2) = whole_buffer_pair(&l, addr, 2).await;
+            let (c3, s3) = idle_whole_buffer_pair(&l, addr, 3).await;
+            let (c4, s4) = idle_whole_buffer_pair(&l, addr, 4).await;
+            let (c5, s5) = whole_buffer_pair(&l, addr, 5).await;
+            let first = timeout(Duration::from_secs(5), s1.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let second = timeout(Duration::from_secs(5), s2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(giong::observe::worker_stats().free_recv_buffers, 0);
+
+            // In this order: the two with nothing to read, then the one
+            // with data.
+            let mut waiting = Vec::new();
+            for s in [s3, s4] {
+                waiting.push(giong::spawn(async move {
+                    let _ = s.recv().await;
+                    unreachable!("nothing was sent");
+                }));
+                sleep(Duration::from_millis(5)).await;
+            }
+            let third = giong::spawn(async move { recv_the_hundred(&s5, 5).await });
+            sleep(Duration::from_millis(20)).await;
+
+            // From here on the only things the worker waits for, besides
+            // the receives, are timers.
+            drop(first);
+            drop(second);
+            let start = std::time::Instant::now();
+            third.await.unwrap();
+            let took = start.elapsed();
+            assert!(
+                took < NOT_SLEPT_ON,
+                "the worker slept on a receive it had a buffer for: served after {took:?}"
+            );
+            for task in waiting {
+                task.abort();
+                let _ = task.await;
+            }
+            drop((c1, c2, c3, c4, c5, s1, s2));
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_receive_that_waits_for_a_buffer_is_submitted_on_a_worker_that_never_sleeps() {
+    // A worker kept busy by a task that only yields has nothing to enter
+    // the kernel for: no completion, nothing to submit. A receive that
+    // waits for a buffer in the driver is still submitted once one has
+    // come back.
+    const YIELDS: u64 = 3_000_000;
+    giong::Builder::new()
+        .recv_buffers(2, 1024)
+        .block_on(async {
+            let (l, addr) = listener();
+            let (c1, s1) = whole_buffer_pair(&l, addr, 1).await;
+            let (c2, s2) = whole_buffer_pair(&l, addr, 2).await;
+            let (c3, s3) = whole_buffer_pair(&l, addr, 3).await;
+            let first = timeout(Duration::from_secs(5), s1.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let second = timeout(Duration::from_secs(5), s2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let served = Rc::new(std::cell::Cell::new(false));
+            let flag = served.clone();
+            let third = giong::spawn(async move {
+                let data = s3.recv().await.unwrap();
+                assert!(!data.is_empty() && data.iter().all(|&b| b == 3));
+                flag.set(true);
+            });
+            sleep(Duration::from_millis(20)).await;
+            drop(first);
+            drop(second);
+            let mut yields = 0;
+            while !served.get() && yields < YIELDS {
+                giong::yield_now().await;
+                yields += 1;
+            }
+            assert!(
+                served.get(),
+                "not served in {yields} turns of a worker that never slept"
+            );
+            third.await.unwrap();
+            drop((c1, c2, c3, s1, s2));
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_receive_that_waits_while_unread_data_holds_every_buffer_is_not_slept_on() {
+    // Data for three streams arrives within one turn of the event loop.
+    // The first two take both buffers and nobody reads them; the third
+    // comes back without one and its reader waits. Data that arrived in
+    // this turn stays in the pool, so no buffer is free for the third when
+    // the worker would go to sleep: it must not, since the next turn moves
+    // that data out of the pool, and nothing else would start that turn.
+    use std::io::Write;
+    giong::Builder::new()
+        .recv_buffers(2, 1024)
+        .block_on(async {
+            let (l, addr) = listener();
+            let mut conns = Vec::new();
+            for byte in 0..3u8 {
+                // Blocking clients: what they write below is written with
+                // the worker in the middle of a turn.
+                let mut c = std::net::TcpStream::connect(addr).unwrap();
+                let s = l.accept().await.unwrap();
+                c.write_all(&[byte; 8]).unwrap();
+                let mut got = Vec::with_capacity(8);
+                while got.len() < 8 {
+                    let (res, buf) = s.recv_into(got).await;
+                    assert_ne!(res.unwrap(), 0);
+                    got = buf;
+                }
+                conns.push((c, s));
+            }
+            // Each receive is armed, with nothing to read yet.
+            for (_, s) in &conns {
+                assert!(timeout(Duration::from_millis(5), s.recv()).await.is_err());
+            }
+            for (byte, (c, _)) in conns.iter_mut().enumerate() {
+                c.write_all(&[byte as u8; 100]).unwrap();
+            }
+            let start = std::time::Instant::now();
+            recv_the_hundred(&conns[2].1, 2).await;
+            let took = start.elapsed();
+            assert!(
+                took < NOT_SLEPT_ON,
+                "the worker slept on a receive the next turn had a buffer for: \
+                 served after {took:?}"
+            );
+        })
+        .unwrap();
+}
+
 #[test]
 fn runtime_teardown_with_everything_in_flight() {
     // Leave reads, writes, accepts, timers and tasks pending and just exit.

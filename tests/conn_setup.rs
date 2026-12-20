@@ -54,25 +54,60 @@ fn drivers() -> Vec<DriverKind> {
 struct FullListener {
     listener: StdListener,
     _queued: std::net::TcpStream,
+    /// Bound to the listener's address without listening: holds the port
+    /// once the listener is closed (`close`).
+    port: Socket,
 }
 
 impl FullListener {
     /// `None` where the address family is not available (no IPv6).
     fn new(ip: &str) -> Option<Self> {
         let addr: SocketAddr = format!("{ip}:0").parse().unwrap();
-        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).ok()?;
-        socket.bind(&addr.into()).ok()?;
+        // Two sockets on one port: the kernel allows it to sockets with
+        // `SO_REUSEADDR` of which none listens yet, and never picks such a
+        // port for a socket that asks for any (port 0), as the other tests'
+        // sockets do.
+        let bound = |addr: SocketAddr| {
+            let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).ok()?;
+            socket.set_reuse_address(true).unwrap();
+            socket.bind(&addr.into()).ok()?;
+            Some(socket)
+        };
+        let port = bound(addr)?;
+        let addr = port.local_addr().unwrap().as_socket().unwrap();
+        let socket = bound(addr).unwrap();
         socket.listen(0).unwrap();
         let listener = StdListener::from(socket);
-        let queued = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let queued = std::net::TcpStream::connect(addr).unwrap();
+        // The connect returned when the client's side was set up. The queue
+        // is full once the listener's side is, which the kernel does on the
+        // client's last packet of the handshake: wait for its count.
+        let start = Instant::now();
+        while waiting(&listener) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{ip}: a connection made is not in the listener's queue"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Some(Self {
             listener,
             _queued: queued,
+            port,
         })
     }
 
     fn addr(&self) -> SocketAddr {
         self.listener.local_addr().unwrap()
+    }
+
+    /// Closes the listener and the connection in its queue. The port stays
+    /// bound, by the socket returned, with nothing listening on it: until
+    /// that socket is dropped a SYN to it is answered with a reset, and no
+    /// other test's listener can get the port and answer instead.
+    #[must_use]
+    fn close(self) -> Socket {
+        self.port
     }
 
     /// Makes room: takes every connection waiting in the queue, on a
@@ -86,6 +121,28 @@ impl FullListener {
             }
         })
     }
+}
+
+/// How many connections wait in `listener`'s queue to be accepted: the
+/// count the kernel holds against the queue's length when a SYN arrives.
+fn waiting(listener: &StdListener) -> u32 {
+    // SAFETY: `tcp_info` is plain numbers, for which zero is a value.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes into `info`, which is
+    // that long.
+    let rc = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            std::ptr::addr_of_mut!(info).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    // For a listening socket this field is the length of its accept queue.
+    info.tcpi_unacked
 }
 
 /// Polls `inner` and, while it is pending, wakes its own task at once: the
@@ -157,10 +214,11 @@ fn a_connect_under_way_to_a_port_that_closes_is_refused() {
                     let start = Instant::now();
                     let closing = giong::spawn(async move {
                         giong::time::sleep(Duration::from_millis(100)).await;
-                        drop(full);
+                        full.close()
                     });
                     let (res, polls) = restless(TcpStream::connect(addr)).await;
-                    closing.await.unwrap();
+                    // Held until the connect has had its answer.
+                    let _port = closing.await.unwrap();
                     let err = res.unwrap_err();
                     assert_eq!(
                         err.kind(),

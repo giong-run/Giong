@@ -37,7 +37,11 @@
 //!   `500` (or reset, if its answer had begun); the connection and its
 //!   other streams go on;
 //! * header blocks: `max_head_size`, encoded and decoded, and no frame of
-//!   another stream may interleave (the CONTINUATION flood);
+//!   another stream may interleave (the CONTINUATION flood). What the
+//!   decoded heads of all streams hold, past 4 KiB each, counts against
+//!   the worker's budget for requests (`max_buffered_request_bytes`): a
+//!   stream whose head does not fit is refused (the HTTP/2 Bomb, which
+//!   names a 4 KiB field with one byte on every stream it may open);
 //! * frames that do no work (PING, SETTINGS, PRIORITY, empty DATA or
 //!   CONTINUATION, WINDOW_UPDATE with nothing to send beyond ten for each
 //!   DATA frame sent, frames for streams already closed, unknown types)
@@ -1147,7 +1151,7 @@ impl Session {
                         let slot = self.open(id, end_stream, None, false);
                         self.answer_status(slot, status)
                     }
-                    Built::Request(req) => {
+                    Built::Request(mut req) => {
                         let delay = self.cfg.max_queue_delay_us;
                         if crate::memlimit::refusing(self.cfg.memory_exempt)
                             || (delay != 0 && !crate::overload::admit(delay))
@@ -1155,6 +1159,22 @@ impl Session {
                             drop(req);
                             self.refuse_overloaded(id);
                             return Ok(());
+                        }
+                        // The head counts against the worker's budget for
+                        // requests, past its first 4 KiB as over HTTP/1.1,
+                        // until the request is dropped: HPACK lets a client
+                        // name a field of 4 KiB with one byte, so that 100
+                        // streams of `max_head_size` each cost it a few
+                        // kilobytes on the wire, on every connection.
+                        let counted = req.head.len.saturating_sub(budget::FREE) as u64;
+                        if counted > 0 {
+                            let limit = self.cfg.buffered_limit();
+                            if !req.charge.grow_to(counted, limit) {
+                                budget::note_refused(limit);
+                                drop(req);
+                                self.refuse_overloaded(id);
+                                return Ok(());
+                            }
                         }
                         self.open_request(id, end_stream, req, handler);
                         Ok(())

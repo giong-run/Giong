@@ -673,6 +673,37 @@ impl BufPool {
         }
     }
 
+    /// Lends the ring of whole buffers up to `want` buffers and returns how
+    /// many it holds: the io_uring driver asks before it submits the stream
+    /// receives that waited for a whole buffer (`Uring::submit_starved`),
+    /// `want` of them.
+    ///
+    /// The ring and the readers of its buffers together stay within the
+    /// ring's target, as in [`recycle`](Self::recycle). When that leaves
+    /// fewer than `want`, the target doubles first, up to the ring's share
+    /// of the pool: receives waiting for a buffer are what the kernel
+    /// finding the ring empty was before they waited (see
+    /// [`refill`](Self::refill)). One buffer is lent whatever the target,
+    /// as [`ensure_published`](Self::ensure_published) lends one.
+    pub(crate) fn lend_whole(&self, want: usize) -> usize {
+        let id = RingId::Whole;
+        let ring = self.ring(id);
+        if !ring.registered.get() {
+            return 0;
+        }
+        self.start(id);
+        if ring.published.get() < want {
+            let held = ring.out.get();
+            if ring.published.get() + held >= ring.target.get() {
+                ring.target
+                    .set((ring.target.get() * 2).min(self.max_target(id)));
+            }
+            let room = ring.target.get().saturating_sub(held).max(1);
+            self.fill_to(id, want.min(room));
+        }
+        ring.published.get()
+    }
+
     /// While `on`, the packed ring is not topped up and the buffers that
     /// come back from it go to the spare ones. The io_uring driver turns it
     /// on while readers that stopped reading hold more than half the pool's
@@ -1315,6 +1346,60 @@ mod tests {
         pool.refill();
         assert_eq!(ring.target.get(), 32);
         assert_eq!(ring.published.get(), 13);
+    }
+
+    #[test]
+    fn whole_buffers_are_lent_to_the_receives_that_wait_for_them() {
+        let pool = pool(64, 64);
+        let ring = pool.ring(RingId::Whole);
+        // The ring starts with its first target, however few wait.
+        assert_eq!(pool.lend_whole(3), 16);
+        assert_eq!(pool.lend_whole(16), 16);
+        assert_eq!(ring.target.get(), 16);
+        // Forty wait: the target doubles each time the ring is short, up
+        // to the whole pool (the other ring is not in use), and the ring
+        // gets as many as wait.
+        assert_eq!(pool.lend_whole(40), 32);
+        assert_eq!(pool.lend_whole(40), 40);
+        assert_eq!(ring.target.get(), 64);
+        assert_eq!(pool.lend_whole(100), 64);
+        assert!(pool.no_spare());
+        // Readers hold ten: with the ring they stay within the target.
+        for bid in 0..10 {
+            data(pool.received(RingId::Whole, bid, 5, false));
+        }
+        assert_eq!(pool.lend_whole(100), 54);
+        assert_eq!(ring.out.get(), 10);
+        // Fewer wait than the ring holds: nothing changes.
+        assert_eq!(pool.lend_whole(2), 54);
+        for bid in 0..10 {
+            pool.release(bid);
+        }
+        assert_eq!(pool.free(), 64);
+        assert_eq!(ring.published.get(), 64);
+    }
+
+    #[test]
+    fn whole_buffers_lent_to_waiting_receives_stay_within_half_a_shared_pool() {
+        let pool = pool(8, 64);
+        assert!(pool.ensure_published(Some(RingId::Packed)));
+        // The packed ring took four (its first target); the whole one gets
+        // the other four, its half, however many receives wait.
+        assert_eq!(pool.lend_whole(1), 4);
+        assert_eq!(pool.lend_whole(100), 4);
+        assert_eq!(pool.ring(RingId::Whole).target.get(), 4);
+        assert_eq!(pool.ring(RingId::Packed).published.get(), 4);
+        // Readers hold all four: none to lend, and one as soon as one is
+        // back.
+        for bid in 4..8 {
+            data(pool.received(RingId::Whole, bid, 5, false));
+        }
+        assert_eq!(pool.lend_whole(100), 0);
+        pool.release(5);
+        assert_eq!(pool.lend_whole(100), 1);
+        // A ring the driver did not register lends nothing.
+        let bare = BufPool::new(4, 64).unwrap();
+        assert_eq!(bare.lend_whole(1), 0);
     }
 
     #[test]

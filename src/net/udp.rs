@@ -20,7 +20,7 @@ use super::{
     close_socket, inet_addr, no_addresses, os_err, share, unexpected, wait_for_pool, MultiSlot,
 };
 use crate::buf::{IoBuf, IoBufMut, RecvBuf};
-use crate::driver::{Io, MultiIo, MultiKind, MultiPoll};
+use crate::driver::{Io, MultiIo, MultiKind, MultiPoll, RecvKind};
 use crate::error::{raise, Code};
 use crate::kbox::KernelBox;
 use crate::op::Op;
@@ -820,7 +820,7 @@ impl UdpSocket {
                         }
                     }
                     MultiPoll::NeedArm => {
-                        if !wait_for_pool(&mut driver, cx, true) {
+                        if !wait_for_pool(&mut driver, cx, RecvKind::Datagram) {
                             return Poll::Pending;
                         }
                         #[cfg(not(feature = "unstable-udp-offload"))]

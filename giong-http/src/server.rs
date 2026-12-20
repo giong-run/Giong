@@ -991,7 +991,11 @@ impl Server {
     /// limit), from the moment the bytes arrive until the request is
     /// dropped. Over HTTP/1.1 the first 4 KiB of each request are not
     /// counted, so that ordinary requests keep being served while uploads
-    /// fill the budget. A body read as a stream (see
+    /// fill the budget. Over HTTP/2 and HTTP/3 the same holds for a
+    /// request's head: its first 4 KiB, as decoded, are not counted and
+    /// the rest is (HPACK and QPACK let a client name a field of 4 KiB
+    /// with one byte, so the head it is sent says little about the head
+    /// the server holds). A body read as a stream (see
     /// [`Handler::stream_body`]) is not counted: it holds one piece at a
     /// time.
     ///
@@ -1000,7 +1004,8 @@ impl Server {
     /// `Retry-After: 1` and `Connection: close` over HTTP/1.1 (before its
     /// body is read, if its `Content-Length` does not fit; otherwise as
     /// soon as the next bytes would not), and with `REFUSED_STREAM` over
-    /// HTTP/2, which clients retry. The body of the `503` names
+    /// HTTP/2 (`H3_REQUEST_REJECTED` over HTTP/3), which clients retry. The
+    /// body of the `503` names
     /// `GIONG-E1120`, and each worker says on stderr, at most once a
     /// minute, how many requests it refused. A request larger than the
     /// limit itself gets `413 Content Too Large`.
@@ -1015,8 +1020,9 @@ impl Server {
     /// What a worker holds is then about this limit plus what its
     /// connections cost on their own (about 1.2 KiB each while idle over
     /// HTTP/1.1, 2.5 KiB over HTTP/2, 5.0 KiB over HTTPS and 6.2 KiB over
-    /// HTTP/2 with TLS, and up to the 4 KiB above while a request arrives); see `docs/DEPLOYMENT.md` for
-    /// sizing a container.
+    /// HTTP/2 with TLS, and up to the 4 KiB above while a request arrives,
+    /// for each stream a connection has open over HTTP/2 and HTTP/3); see
+    /// `docs/DEPLOYMENT.md` for sizing a container.
     pub fn max_buffered_request_bytes(mut self, bytes: usize) -> Self {
         self.cfg.max_buffered_request_bytes = BufferedLimit::bytes(bytes);
         self

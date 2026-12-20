@@ -8,6 +8,119 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.27] - 2026-12-19
+
+`giong-gateway epp` makes the gateway an endpoint picker for Kubernetes: a gateway built on Envoy
+(Envoy Gateway, Istio, kgateway, GKE) asks it which pod of an `InferencePool` serves a request,
+and it answers with the gateway's own routing, the pod that holds the conversation's prompt cache
+first. It was checked behind Envoy 1.36.2 and against the API server of Kubernetes 1.38, not yet
+in a cluster behind one of those gateways. With it comes `giong_http::Server::max_stream_resets`,
+for a listener whose clients are proxies that end streams by cancelling them, as Envoy does to an
+external processor; the default is unchanged. Security: over HTTP/2 and HTTP/3 a request's
+decoded head now counts against `Server::max_buffered_request_bytes` past its first 4 KiB, as
+that limit's documentation said it did. It did not, and 13 KB sent on a connection made the
+server keep 6.5 MB, 16 connections 104 MB (the "HTTP/2 Bomb" of June 2026, cut to stay under
+`max_head_size`). Streams whose head does not fit the worker's budget are now refused with
+`REFUSED_STREAM` (`H3_REQUEST_REJECTED` over HTTP/3) and `GIONG-E1120`: a change only for a
+server whose budget is full; requests with heads of 4 KiB or less are not affected. Two more
+holes are closed in the native QUIC engine (`unstable-native-quic`), which the default engine did
+not have. Faster: a worker's run queue holds the addresses of its tasks' blocks, so a yield
+between tasks takes 12.7 ns instead of 16.8 and a wake-up and poll among 16,000 tasks 43.4 ns
+instead of 50.0 (Tokio 66.8) on a 4-vCPU cloud VM, and each task takes 8 bytes less. With
+io_uring, 64 KiB uploads over 4,000 connections on one core go from 12,700 to 37,000 requests a
+second, level with epoll; at 8,000 such connections io_uring is still 17% behind epoll. Fixed: a
+`Gateway` with an exclusive group is freed when it is dropped.
+
+### Added
+
+- **giong-gateway**: `giong-gateway epp --pool-name <name>`, an endpoint picker of the
+  Gateway API Inference Extension for Kubernetes (Endpoint Picker Protocol 1.0.0,
+  `InferencePool` of `inference.networking.k8s.io/v1`). A gateway built on Envoy (Envoy
+  Gateway, Istio, kgateway, GKE) asks it over Envoy's external processing protocol which
+  pod of the pool serves a request; it answers with the gateway's own routing over the
+  pool's ready pods: the pod that holds the conversation's prompt cache, else the pod the
+  prompt's start hashes to, never one with more than 1.25 times its share, and up to
+  three endpoints for the proxy's retries. It follows the pool and its pods through the
+  Kubernetes API (`get` and `watch` on `inferencepools`, `list` and `watch` on `pods`),
+  keeps the pods it read last while the API cannot be used, serves the proxies over TLS
+  with a certificate it signs itself (or `--cert-path`), answers gRPC health checks
+  (`liveness`, `readiness`), and takes the flags of the extension's own picker. Several
+  pickers of one pool put a prompt on the same pod. New codes: `GIONG-E4420` (the pool
+  cannot be read), `GIONG-E4421` (the Kubernetes API cannot be used), `GIONG-E4422` (the
+  proxy sent what the protocol does not allow). Checked behind Envoy 1.36.2
+  (`scripts/epp-envoy.sh`) and against the API server of Kubernetes 1.38
+  (`scripts/epp-kube.sh`); not yet in a cluster behind one of those gateways.
+- **giong-http**: `Server::max_stream_resets(per_second)` sets how many streams a second
+  one HTTP/2 connection may cancel before their answer is complete (and twice that at
+  once) before the connection is closed as a rapid reset attack (`GIONG-E1116`). The
+  default is unchanged: `max_concurrent_streams` a second, at least 50. It is for a
+  listener whose clients are proxies of your own that end streams by cancelling them:
+  Envoy ends every stream to an external processor (`ext_proc`) with `RST_STREAM`,
+  however the request went, so at the default a gRPC service called that way lost its
+  connection every 200 requests, and the requests in flight on it. `giong-gateway epp`
+  sets it for its own port.
+
+### Changed
+
+- **giong**: a worker's run queue holds the addresses of its tasks' blocks instead of slot
+  numbers of its task table, and the head of a task's block has what a poll reads: waking
+  a task and polling it touch the task's block and nothing else. Before, every poll took
+  the task out of its table slot and put it back, and with thousands of tasks the slot was
+  a cache miss of its own. Against main on a 4-vCPU cloud VM, alternating runs: a yield
+  between tasks 16.8 -> 12.7 ns (171 instructions instead of 199); 1,000 tasks woken in
+  random order 28.8 -> 25.8 ns per wake-up and poll, 16,000 tasks 50.0 -> 43.4 (Tokio
+  45.6 and 66.8), with no measurable difference at 128,000 and 1,000,000 tasks on that
+  machine; callgrind's cache simulation counts 68 fewer instructions (338 -> 270) and 1.5
+  fewer first-level cache misses per wake-up and poll of a cold task. A spawn takes 36
+  instructions fewer (563 -> 527) and each task 8 bytes less (184 -> 176 heap bytes per
+  idle task). Every `bench/instr` row is at main's count or below (channel -2.0% and
+  -2.3%, redis-get -1.1%, tcp-echo -0.8% and -0.7%). No API change. Raw data in
+  `bench/results/run-queue`.
+
+### Fixed
+
+- **giong-gateway**: a `Gateway` with an exclusive group (`Launch::exclusive_group`) is
+  freed when it is dropped. The launchers of a group held each other, so the gateway's
+  launchers, with their commands and logs, stayed allocated for the life of the process:
+  a few kilobytes for each gateway built, which a process that builds one and serves
+  until it exits never noticed, and which kept the nightly AddressSanitizer run red
+  ([#1038](https://github.com/giong-run/Giong/issues/1038)).
+- **giong**: with io_uring, a worker with more connections that read with `recv_into`
+  (uploads; request bodies in giong-http) than it has receive buffers no longer spends most
+  of its time looking for unread data to move out of the buffer pool. Each receive that
+  found no free buffer scanned every operation of the worker; now one scan is made in a
+  turn of the event loop, which moves the same data. 64 KiB uploads over 4,000 connections
+  on one core: 12,700 → 37,000 requests per second (the epoll driver: 37,000), 73 → 26 µs
+  of CPU per request (`bench/results/conns-8k`).
+
+### Security
+
+- **giong-http**: over HTTP/2 and HTTP/3, a request's decoded head now counts against
+  `Server::max_buffered_request_bytes` past its first 4 KiB, until the request is dropped, as
+  the documentation of that limit said it did. It did not: only bodies counted. HPACK and
+  QPACK let a client name a field of 4 KiB with one byte, so a client could send 16 bytes on
+  each of the 100 streams of a connection and make the server keep 64 KiB for each, 6.5 MB
+  per connection for 13 KB sent, for as long as `request_timeout` (a body that never comes) or
+  `write_timeout` (a flow-control window of 0) allows, again and again, on every connection
+  it could open: 16 connections held 104 MB (the "HTTP/2 Bomb" of June 2026, cut to stay
+  under `max_head_size` on every stream). Streams whose head does not fit the worker's budget
+  are now refused with `REFUSED_STREAM` (`H3_REQUEST_REJECTED` over HTTP/3), `GIONG-E1120`
+  on stderr; the same 16 connections hold 73 MB with the default budget of 64 MiB, and no
+  more with more connections than 4 KiB for each stream. Requests with heads of 4 KiB or
+  less are not affected. A connection may still hold `max_concurrent_streams` heads of
+  `max_head_size` (6.4 MiB by default) while the worker's budget has room.
+- **giong-quic** (native engine, `unstable-native-quic`): a peer that acknowledges nothing can
+  no longer make a connection remember packets without end. The answer to a PATH_CHALLENGE
+  frame now waits for room in the congestion window, or for the next probe, like every other
+  packet that asks for an ACK (RFC 9002, section 7), and an answer sent to another address is
+  no longer tracked. Before, each challenge got a datagram of 1,200 bytes at once, remembered
+  until acknowledged: 200,000 challenges left 200,000 packets tracked, 10.5 MB held and
+  244 MB sent. The default engine (quinn-proto) did not have this.
+- **giong-quic** (native engine): an ACK frame that acknowledges nothing still tracked now
+  costs its ranges and a search, not a pass over every packet in flight. A packet holds 280
+  of the smallest ACK frames; with 5,967 packets in flight, 2,000 such packets took 3.5 s of
+  CPU, and now take under 0.2 s.
+
 ## [1.6.26] - 2026-12-19
 
 Each release now carries the `giong-gateway` command built for Linux (static musl, x86_64 and
@@ -7200,7 +7313,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.26...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.27...HEAD
+[1.6.27]: https://github.com/giong-run/Giong/compare/v1.6.26...v1.6.27
 [1.6.26]: https://github.com/giong-run/Giong/compare/v1.6.25...v1.6.26
 [1.6.25]: https://github.com/giong-run/Giong/compare/v1.6.24...v1.6.25
 [1.6.24]: https://github.com/giong-run/Giong/compare/v1.6.23...v1.6.24

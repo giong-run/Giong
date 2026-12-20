@@ -1139,6 +1139,110 @@ mod tests {
         }
     }
 
+    /// RUSTSEC-2026-0682 (fips204, December 2026): its inverse NTT took
+    /// values it had not reduced, and the sums, which double in each of
+    /// the eight layers, went past what their type holds. Here every
+    /// caller reduces first: verification through `sub_product`, key
+    /// generation and signing through `reduce32` (both at most 6,283,008)
+    /// or with a single Montgomery product (below q), so that a sum is at
+    /// most 256·(q − 1) = 2,145,386,496, below 2³¹. This holds the
+    /// inverse NTT to that edge: the inputs that make a sum as large as
+    /// it can be (one sign everywhere, and signs that change with each
+    /// block of every butterfly length, starting with either), at q − 1
+    /// and at the bound of `reduce32`, against the definition worked out
+    /// in 64 bits; the plain code and the AVX2 code must agree bit for
+    /// bit. `sub_product` likewise, at the top of what it allows.
+    #[test]
+    fn the_inverse_ntt_holds_the_largest_sums_rustsec_2026_0682() {
+        use super::super::portable as plain;
+        assert!(256 * i64::from(Q - 1) <= i64::from(i32::MAX));
+        // ζ^k for k below 512: ζ is a 512th root of unity.
+        let roots: Vec<i64> = (0..512).map(|k| power(1753, k)).collect();
+        // NTT⁻¹ by its definition (FIPS 204, section 2.5): the ith input
+        // is the polynomial's value at ζ^(2·brv(i) + 1). Times 2³², as
+        // `inverse_ntt` leaves it.
+        let scale = power(256, Q as u32 - 2) * ((1i64 << 32) % i64::from(Q)) % i64::from(Q);
+        let by_definition = |f: &Poly| -> Poly {
+            std::array::from_fn(|j| {
+                let mut sum = 0i64;
+                for (i, c) in f.iter().enumerate() {
+                    let e = 2 * (i as u8).reverse_bits() as usize + 1;
+                    let root = roots[(512 - e * j % 512) % 512];
+                    sum = (sum + i64::from(*c).rem_euclid(i64::from(Q)) * root) % i64::from(Q);
+                }
+                (sum * scale % i64::from(Q)) as i32
+            })
+        };
+        let blocks: &[usize] = if cfg!(miri) {
+            &[1, 256]
+        } else {
+            &[1, 2, 4, 8, 16, 32, 64, 128, 256]
+        };
+        let mut largest = 0;
+        for size in [Q - 1, 6_283_008] {
+            for &block in blocks {
+                for first in [size, -size] {
+                    // A block of 256 is one sign everywhere.
+                    let f: Poly =
+                        std::array::from_fn(|i| if (i / block) % 2 == 0 { first } else { -first });
+                    let mut a = f;
+                    plain(|| inverse_ntt(&mut a));
+                    let want = by_definition(&f);
+                    for (j, (got, want)) in a.iter().zip(&want).enumerate() {
+                        assert!(got.abs() < Q, "{got} at {j}");
+                        assert_eq!(
+                            got.rem_euclid(Q),
+                            *want,
+                            "coefficient {j}, ±{size} in blocks of {block}"
+                        );
+                    }
+                    if super::super::has_wide() {
+                        let mut b = f;
+                        inverse_ntt(&mut b);
+                        assert_eq!(a, b, "±{size} in blocks of {block}");
+                    }
+                    // The sum the first coefficient holds before the
+                    // last multiplication.
+                    largest = largest.max(f.iter().map(|c| i64::from(*c)).sum::<i64>().abs());
+                }
+            }
+        }
+        assert_eq!(largest, 256 * i64::from(Q - 1));
+
+        // `sub_product`: w below 8q, the factors below 9q, every sign.
+        let two32 = 1i64 << 32;
+        for w0 in [8 * Q - 1, -(8 * Q - 1)] {
+            for c0 in [9 * Q - 1, -(9 * Q - 1)] {
+                for t0 in [9 * Q - 1, -(9 * Q - 1)] {
+                    let (c, t): (Poly, Poly) = ([c0; N], [t0; N]);
+                    let mut a: Poly = [w0; N];
+                    plain(|| sub_product(&mut a, &c, &t));
+                    for got in a {
+                        assert!(got.abs() <= 6_283_008, "{got}");
+                        // got·2³² = w·2³² − c·t (mod q).
+                        let want = i64::from(w0) * two32 - i64::from(c0) * i64::from(t0);
+                        assert_eq!(
+                            (i64::from(got) * two32 - want).rem_euclid(i64::from(Q)),
+                            0,
+                            "w {w0}, c {c0}, t {t0}"
+                        );
+                    }
+                    if super::super::has_wide() {
+                        let mut b: Poly = [w0; N];
+                        sub_product(&mut b, &c, &t);
+                        assert_eq!(a, b, "w {w0}, c {c0}, t {t0}");
+                    }
+                    // What verification does next.
+                    let mut b = a;
+                    plain(|| inverse_ntt(&mut a));
+                    inverse_ntt(&mut b);
+                    assert_eq!(a, b);
+                    assert!(a.iter().all(|x| x.abs() < Q));
+                }
+            }
+        }
+    }
+
     /// The shifts and multiplications of `use_hints` give what the
     /// division of FIPS 204 gives, for every coefficient, both γ₂ and
     /// both hints.

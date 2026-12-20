@@ -3258,7 +3258,17 @@ impl Connection {
             size = size.min(allowed as usize);
         }
         let Some(c) = self.challenge.filter(|c| now >= c.next_send) else {
-            // The peer's challenge alone.
+            // The peer's challenge alone. Its answer elicits an ACK and
+            // counts against the congestion window like any other packet
+            // (RFC 9002, 7): with the window full it waits, the newest few
+            // of them, for the window to open or for the next probe. A
+            // peer that acknowledges nothing and keeps asking would
+            // otherwise get a full-size datagram for each small packet,
+            // and have every one of them tracked until it acknowledges.
+            let probing = self.probes.iter().any(|p| *p > 0);
+            if self.in_flight >= self.cc.window() && !probing {
+                return None;
+            }
             let frames = PathFrames {
                 response: Some(*self.path_response.front()?),
                 ..PathFrames::default()
@@ -3835,8 +3845,13 @@ impl Connection {
             self.retx.insert(token, records);
         }
         // Packets to another address are outside the path's congestion
-        // control: their loss says nothing about it.
-        let in_flight = (eliciting || padded) && !self.path_only.is_some_and(|p| p.off_path);
+        // control: their loss says nothing about it. They are not tracked
+        // either: nothing in them is sent again, an ACK of one would time
+        // another path, and a peer that acknowledges nothing could have
+        // any number of them remembered, one for each PATH_CHALLENGE it
+        // sends from a second address.
+        let off_path = self.path_only.is_some_and(|p| p.off_path);
+        let in_flight = (eliciting || padded) && !off_path;
         if kind == Kind::Short {
             self.phase_first_sent.get_or_insert(pn);
             self.phase_sent += 1;
@@ -3845,7 +3860,8 @@ impl Connection {
             self.ecn.on_packet_marked(i);
         }
         self.tx_eliciting |= eliciting;
-        self.spaces[i].on_sent(now, total as u16, eliciting, in_flight, token, self.tx_ecn);
+        let tracked = eliciting && !off_path;
+        self.spaces[i].on_sent(now, total as u16, tracked, in_flight, token, self.tx_ecn);
         self.stats.sent_packets += 1;
         if in_flight {
             self.in_flight += total as u64;

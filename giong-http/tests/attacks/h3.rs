@@ -221,6 +221,7 @@ async fn closed_with(conn: &quinn::Connection, within: Duration) -> Option<u64> 
 
 const H3_EXCESSIVE_LOAD: u64 = 0x0107;
 const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+const H3_REQUEST_REJECTED: u64 = 0x010b;
 
 // ---------------------------------------------------------------- attacks
 
@@ -609,4 +610,182 @@ fn file_ranges_past_the_end_send_only_the_file_over_http3_iis2bleed() {
         // Else the test checked nothing.
         assert!(read > 0, "no range came before its reset");
     });
+}
+
+/// The status of a response from its first frame, a HEADERS frame whose
+/// field section starts with `:status` as giong-http writes it: the
+/// static entry for 200, or a literal with the static name and three
+/// digits.
+fn status_of(response: &[u8]) -> Option<u16> {
+    let (kind, a) = read_varint(response)?;
+    let (len, b) = read_varint(response.get(a..)?)?;
+    if kind != 0x01 {
+        return None;
+    }
+    let section = response.get(a + b..a + b + len as usize)?;
+    match section.get(2..)? {
+        [0xd9, ..] => Some(200),
+        [0x5f, 0x09, 0x03, digits @ ..] => std::str::from_utf8(digits.get(..3)?).ok()?.parse().ok(),
+        _ => None,
+    }
+}
+
+/// An encoder stream that sets the table's capacity to 4,096 bytes and
+/// inserts one entry of exactly that size (32, a name of 11 and a value
+/// of 4,053 bytes): the largest field one byte can name.
+async fn accordion_entry(conn: &quinn::Connection) -> quinn::SendStream {
+    let mut encoder = conn.open_uni().await.unwrap();
+    let mut out = vec![0x02];
+    qint(&mut out, 0x20, 5, 4096);
+    qint(&mut out, 0x40, 5, 11);
+    out.extend_from_slice(b"x-accordion");
+    qint(&mut out, 0, 7, 4053);
+    out.extend_from_slice(&[b'a'; 4053]);
+    encoder.write_all(&out).await.unwrap();
+    encoder
+}
+
+/// QPACK "header accordions" (FoxIO, October 2026; CVE-2025-64702 in
+/// quic-go, CVE-2026-12523 in quiche): a field section a few kilobytes
+/// long that unfolds into far more, because a server bound the encoded
+/// section and built the decoded fields before it looked at their size.
+/// Two folds, in sections as long as the server reads (just under
+/// `max_head_size` encoded): 65,000 references to one 4 KB entry of the
+/// dynamic table, 264 MB decoded from 65 KB, and 65,000 references to the
+/// longest entry of the static table (`strict-transport-security`, 69
+/// bytes; quic-go's advisory: about 50 times the encoded size from static
+/// entries), which needs no table from the server at all.
+///
+/// Each field counts against `max_head_size` as it is decoded and nothing
+/// past the limit is kept, so a section costs what its bytes cost to
+/// walk: every one is answered with 431, no handler runs.
+#[test]
+fn qpack_header_accordions_cve_2025_64702() {
+    const SECTIONS: usize = 20;
+    let target = H3Target::start(Server::new().qpack_table_size(4096));
+    let mark = target.meter.start();
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let encoder = accordion_entry(&conn).await;
+        // One after another, so that the bound below is on what decoding
+        // one section holds (`qpack_bomb` sends its 50 at once).
+        for i in 0..SECTIONS {
+            // Dynamic: Required Insert Count 1 (encoded 2 with 128 entries
+            // at most), base 1, the entry by its relative index 0. Static:
+            // entry 58.
+            let (prefix, reference) = if i % 2 == 0 {
+                ([0x02, 0x00], 0x80)
+            } else {
+                ([0x00, 0x00], 0xc0 | 58)
+            };
+            let mut section = prefix.to_vec();
+            section.extend_from_slice(&request_section("GET", "/")[2..]);
+            section.extend(std::iter::repeat_n(reference, 65_000));
+            let mut frame = Vec::new();
+            h3_frame(&mut frame, 0x01, &section);
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let _ = send.write_all(&frame).await;
+            let _ = send.finish();
+            let read = recv.read_to_end(1 << 20);
+            if let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(20), read).await {
+                if status_of(&response) == Some(431) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        drop(encoder);
+    });
+    assert_eq!(target.started(), 0, "a handler saw an accordion");
+    assert_eq!(
+        refused.load(Ordering::SeqCst),
+        SECTIONS,
+        "accordions answered with 431"
+    );
+    // 2.7 GB decoded from 1.3 MB; a section of 65 KB is held twice while
+    // it is read (the stream's buffer, then the frame).
+    target.meter.heap_within(&mark, MIB, "QPACK accordions");
+    target.meter.cpu_within(&mark, 500 * MS, "QPACK accordions");
+}
+
+/// The accordion from a client that knows the limit: on each of the 100
+/// streams it may open, 15 references to the 4 KB entry and 3 KB more, a
+/// head just under `max_head_size` that the server accepts and keeps, and
+/// then a body that never comes. Each stream holds 64 KB, 61 KB of them
+/// for 15 bytes sent.
+/// The heads count against the worker's budget for requests
+/// (`max_buffered_request_bytes`), past 4 KiB each: the streams that do
+/// not fit are refused with H3_REQUEST_REJECTED, the others answered with
+/// 408 when `request_timeout` is up. Until December 2026 heads did not
+/// count over HTTP/3 either: all 100 streams were held, 64 KB each.
+#[test]
+fn accordions_just_under_the_head_limit() {
+    const STREAMS: usize = 100;
+    const BUDGET: u64 = MIB;
+    let server = Server::new()
+        .qpack_table_size(4096)
+        .max_buffered_request_bytes(BUDGET as usize)
+        .request_timeout(Duration::from_secs(3));
+    let target = H3Target::start(server);
+    let mark = target.meter.start();
+    let (timed_out, rejected) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counts = (timed_out.clone(), rejected.clone());
+    target.attack(quinn::TransportConfig::default(), |conn| async move {
+        let _control = control(&conn).await;
+        let encoder = accordion_entry(&conn).await;
+        // 16 x (11 + 4,053 + 32) is 64 KiB less 32 bytes: the pseudo-header
+        // fields would not fit beside 16, so 15 and a literal for the rest.
+        let mut section = vec![0x02, 0x00];
+        section.extend_from_slice(&request_section("POST", "/echo")[2..]);
+        section.extend(std::iter::repeat_n(0x80, 15));
+        qliteral(&mut section, b"x-rest", &[b'r'; 3_000]);
+        let mut frame = Vec::new();
+        h3_frame(&mut frame, 0x01, &section);
+        let mut tasks = Vec::new();
+        for _ in 0..STREAMS {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let (frame, counts) = (frame.clone(), counts.clone());
+            tasks.push(tokio::spawn(async move {
+                let _ = send.write_all(&frame).await;
+                // No end of stream: a body may follow, and never does.
+                let read = recv.read_to_end(1 << 20);
+                match tokio::time::timeout(Duration::from_secs(30), read).await {
+                    Ok(Ok(response)) if status_of(&response) == Some(408) => {
+                        counts.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))))
+                        if code.into_inner() == H3_REQUEST_REJECTED =>
+                    {
+                        counts.1.fetch_add(1, Ordering::SeqCst);
+                    }
+                    other => eprintln!("an accordion stream ended with {other:?}"),
+                }
+                drop(send);
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        drop(encoder);
+    });
+    let (timed_out, rejected) = (
+        timed_out.load(Ordering::SeqCst),
+        rejected.load(Ordering::SeqCst),
+    );
+    eprintln!(
+        "attack cost: accordions under the limit: {timed_out} held until 408, {rejected} rejected"
+    );
+    // The budget, 4 KiB of each head that does not count, and what a QUIC
+    // connection with 100 streams costs on its own (2 MiB, as above).
+    let bound = BUDGET + STREAMS as u64 * 4096 + 2 * MIB;
+    target
+        .meter
+        .heap_within(&mark, bound, "accordions under the limit");
+    assert_eq!(target.started(), 0, "a handler ran without its body");
+    assert_eq!(timed_out + rejected, STREAMS, "streams answered or refused");
+    assert!(rejected > 0, "every head fit a budget of {BUDGET} bytes");
+    target
+        .meter
+        .cpu_within(&mark, 500 * MS, "accordions under the limit");
 }
