@@ -1,0 +1,1 @@
+{"model":"gpt","stream":true,"tools":[{"type":"function","function":{"name":"t","parameters":{}}}],"messages":[{"role":"developer","content":"Be brief."},{"role":"system","content":[{"type":"text","text":"x"}]},{"role":"user","content":"hi"}]}

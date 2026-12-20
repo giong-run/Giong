@@ -3,7 +3,9 @@
 An OpenAI- and Anthropic-compatible gateway for local model engines, on the
 [giong](https://github.com/giong-run/Giong) runtime. It sits in front of llama.cpp's
 `llama-server`, Ollama, MLX (`mlx_lm.server`), vLLM, SGLang or any OpenAI-compatible
-server, on this machine or on others; agents and SDKs change only their base URL.
+server, on this machine or on others; agents and SDKs change only their base URL. A
+model can also have OpenAI's or Anthropic's own API among its engines
+(`Engine::OpenAi`, `Engine::Anthropic`).
 
 The gateway does not run models: an engine does.
 
@@ -266,6 +268,70 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   has no memory keeps the key on the heap. It narrows what a bug that reads the
   gateway's memory can find; it does not hide the key from code that runs in the
   gateway.
+- **OpenAI's and Anthropic's own APIs as engines.** `Engine::OpenAi` and
+  `Engine::Anthropic` (`"engine": "openai"`, `"anthropic"`) with the provider's URL over
+  `https://` (`Backend::url("https://api.anthropic.com")`), the backend's key
+  (`Backend::api_key_file` or `api_key`) and `engine_model` for the provider's name of
+  the model. Requests go on as they are, like to a local engine, and everything above
+  holds: the queue, `slots` as the number of requests the gateway has at the provider at
+  once (the default is 1: set it), rate limits, receipts, and failover between a
+  provider and a local engine of one model. Each provider gets the key where it reads
+  it: OpenAI as `Authorization: Bearer` alone; Anthropic as `x-api-key` alone on the
+  Messages API, with `anthropic-version: 2023-06-01` when the client sent no version. An
+  Anthropic client's request for an `Engine::OpenAi` backend is translated to Chat
+  Completions as for MLX. An OpenAI client's request for an `Engine::Anthropic` backend
+  goes, as it is, to Anthropic's OpenAI compatibility endpoint, with the key as
+  `Authorization: Bearer`; that endpoint is Anthropic's to describe, and it has no
+  prompt caching. A provider that answers `401` has refused the backend's key or found
+  none: the client gets `GIONG-E4419` (`502`) and not the provider's own answer, which
+  may quote part of the key; the backend is set aside like an engine that failed, and
+  the request goes to another backend of the model when one is free; while every backend
+  of a model is set aside for a refused key, its requests get `GIONG-E4419` at once and
+  not `GIONG-E4402`. A key file is read
+  again after a refusal, so a key written anew into the same file is used without a
+  restart. A local engine's `401` goes to the client as before. Not with `seal`: a
+  sealed gateway reads no root certificates and no host names (`GIONG-E4400`).
+- **Marks for the provider's prompt cache** (off by default). `Backend::cache_hints(true)`
+  (`"cache_hints": true`), for `Engine::Anthropic` and `Engine::OpenAi` only, is the one
+  case where the gateway changes a request's body beyond its `model`. A Messages request
+  that has no `cache_control` anywhere is marked where the gateway has seen its prompt
+  repeat: from the second request with the same tools and `system`, the last block of
+  the `system` gets a `cache_control` (a `system` given as text becomes one text block;
+  without a `system`, the last tool gets it), so requests that share them read them
+  from Anthropic's cache; and a request whose messages go on from those of a request
+  sent before gets a top-level `cache_control`, Anthropic's automatic caching, so each
+  turn of a conversation reads the turns before it. A request that repeats examples and
+  ends in a message of its own each time is not marked as a whole: nothing would read
+  what it wrote. The gateway remembers what it sent since it started as 16,384 digests
+  (128 KiB). A Chat Completions request without a `prompt_cache_key` gets one made from
+  its tools and its leading system and developer messages. A request that sets either
+  itself goes on as it is, and so does a request of the other API (one sent to
+  Anthropic's OpenAI compatibility endpoint, which has no caching). The cost: by its
+  price list of December 2026, Anthropic charges a prompt written to its cache 1.25
+  times the input price and one read from it a tenth. A prompt sent only once is never
+  marked and costs the same; one sent exactly twice costs more with marks than without
+  (the second request writes it and none reads it), and so does the new part of a
+  conversation's last turn.
+  Measured at the providers' own APIs on 2026-12-20, in tokens at the full input price
+  (a cache write counted 1.25 times, a read a tenth; `bench/gateway-cloud-cache.sh`, raw
+  data in `bench/results/gateway/2026-12-20-cloud-cache*`). Anthropic, `claude-opus-5-5`:
+  20 requests that share tools and a system prompt of about 9,600 tokens cost 0.21 times
+  what they cost without marks (89% of the prompt tokens read from the cache); 3
+  conversations of 10 turns cost 0.31 times (80% read); 10 prompts sent once cost the
+  same, with nothing written. OpenAI, `gpt-5.5` and `gpt-6.1-terra`: no gain. OpenAI
+  caches by itself, 82% to 96% of the prompt tokens were read from its cache with and
+  without the key, and on `gpt-6.1-terra` the two arms have the same token counts to
+  the token; its guide says of the models from GPT-5.6 on that the key is not needed.
+  The time to an answer was not compared: the runs shared one machine and one line.
+  Two things the run met that a client of these engines meets too, since the gateway
+  passes its body on: Claude refuses a prompt of random words (`stop_reason` `refusal`,
+  status `200`), and a refused request reports a cache write that nothing reads; and
+  OpenAI's models from GPT-5.6 on answer `400` to function tools on
+  `/v1/chat/completions` unless `reasoning_effort` is `none`, which `gpt-6.2-sol`,
+  `gpt-6.2-astra` and `gpt-6.3-astra` do not accept: those three take function tools on OpenAI's
+  `/v1/responses` alone, a path the gateway does not serve.
+  The cache reads show in the answer's `usage` (`cache_read_input_tokens`,
+  `prompt_tokens_details.cached_tokens`) and in the gateway's token metrics.
 - **A sealed process** (off by default). With `Builder::seal(true)` (`"seal": true`), the
   first `serve` that has bound its address seals the process with
   `giong::sandbox::seal()`: seccomp on every thread (and Landlock where the kernel has
@@ -904,16 +970,20 @@ one runner, not yet across machines. The archive itself is not byte-for-byte rep
 Health checks of engines that are not set aside or loading, and draining an engine by hand.
 Noticing at once that an HTTP/1.1 client went away mid-answer (see
 [Cancellation](#cancellation)). An OpenAI request is never translated: every engine the gateway knows speaks
-OpenAI's API.
+OpenAI's API. A request that a provider answers with `429` or `529` (its rate limit,
+its overload) goes to the client as it is, not to another backend of the model. A
+sealed gateway cannot have a provider's API among its engines.
 
 ## Fuzzing
 
-`fuzz/` holds seven targets: `scan` (the request scanner, held against giong-json on every
+`fuzz/` holds eight targets: `scan` (the request scanner, held against giong-json on every
 input), `config` (the configuration file), `translate_request` (Messages requests and
 Chat Completions answers), `translate_stream` (a Chat Completions stream, which must
 give the same events whole and cut into pieces), `usage` (the scanner that finds
 `usage` in a streamed answer, the same whole and in pieces, with bounded memory),
-`epp_kube` (what the Kubernetes API sends the endpoint picker: watch lines the
+`cache_hints` (a body marked for a provider's prompt cache must still scan to the same
+model, be JSON, and equal the body the client sent once the gateway's marks are taken
+out), `epp_kube` (what the Kubernetes API sends the endpoint picker: watch lines the
 same whole and in pieces, events of the pods and of the pool, an `InferencePool`) and
 `epp_exchange` (what a proxy sends the picker on one stream: a request is answered at
 most once and with pods of the pool, its body comes back byte for byte, and no pod is

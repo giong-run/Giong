@@ -1,0 +1,1 @@
+{"model":"claude","system":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"tools":[{"name":"t","description":"d","input_schema":{"type":"object","properties":{"cache_control":{"type":"string"}}}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}

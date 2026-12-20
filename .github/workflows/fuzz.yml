@@ -166,6 +166,7 @@ jobs:
           { "crate": "giong-flate", "target": "round_trip" }
           { "crate": "giong-gateway", "target": "scan" }
           { "crate": "giong-gateway", "target": "config" }
+          { "crate": "giong-gateway", "target": "cache_hints" }
           { "crate": "giong-gateway", "target": "translate_request" }
           { "crate": "giong-gateway", "target": "translate_stream" }
           { "crate": "giong-gateway", "target": "usage" }

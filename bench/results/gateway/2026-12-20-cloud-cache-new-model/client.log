@@ -1,0 +1,1 @@
+provider=openai model=- arm=- workload=refused_key n=0 status=502 b'{"error":{"message":"GIONG-E4419: the provider refused the backend\'s API key: model \\"openai-wrong\\": openai at https://api.openai.com refused the backend\'s API key (it answered 401). Fix: give the backend a key the provider accepts (api_key_file, or api_key): one that is not revoked or expired, of '

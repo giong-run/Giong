@@ -83,6 +83,85 @@ pub fn scan(data: &[u8]) {
 
 use crate::scan::Scanned;
 
+/// Marks `data`, as a request body, for each provider's prompt cache
+/// ([`Backend::cache_hints`](crate::Backend::cache_hints)): no panic; the
+/// marked body still scans, to the same model, and reads as the body the
+/// client sent with only the marks added (a `cache_control` on the
+/// request, on the last block of its `system` or on its last tool; a
+/// `prompt_cache_key`), none of them where the client had one.
+pub fn cache_hints(data: &[u8]) {
+    use crate::config::Engine;
+    let Ok(scanned) = crate::scan::scan(data) else {
+        return;
+    };
+    // A key repeated below the top level: the engine's to refuse.
+    let Ok(before) = giong_json::parse_bytes(data) else {
+        return;
+    };
+    for (engine, path) in [
+        (Engine::Anthropic, "/v1/messages"),
+        (Engine::OpenAi, "/v1/chat/completions"),
+    ] {
+        // Sent twice: the gateway marks what it has sent before.
+        let seen = crate::cloud::Seen::new(8);
+        let mut edits = Vec::new();
+        crate::cloud::hints_seen(engine, path, data, &scanned, &mut Vec::new(), &seen);
+        crate::cloud::hints_seen(engine, path, data, &scanned, &mut edits, &seen);
+        if edits.is_empty() {
+            continue;
+        }
+        let out = crate::scan::apply(data, edits);
+        let again = crate::scan::scan(&out).expect("a marked body scans");
+        assert_eq!(again.model, scanned.model);
+        assert_eq!(again.stream, scanned.stream);
+        let mut after = giong_json::parse_bytes(&out).expect("a marked body is JSON");
+        let sent = before
+            .as_object()
+            .expect("the scanner accepts objects only");
+        let marked = after.as_object_mut().expect("still an object");
+        let mark = giong_json::parse(r#"{"type":"ephemeral"}"#).expect("JSON");
+        // Take each mark out again, checking it is one of the gateway's.
+        for key in ["cache_control", "prompt_cache_key"] {
+            if !sent.contains_key(key) {
+                if let Some(added) = marked.remove(key) {
+                    assert!(
+                        added == mark || added.as_str().is_some_and(|k| k.starts_with("giong-")),
+                        "{added}"
+                    );
+                }
+            }
+        }
+        let unmark = |block: &mut giong_json::Value| {
+            let block = block.as_object_mut().expect("a marked block is an object");
+            assert_eq!(block.remove("cache_control"), Some(mark.clone()));
+        };
+        for field in ["system", "tools"] {
+            let (Some(was), Some(now)) = (sent.get(field), marked.get_mut(field)) else {
+                continue;
+            };
+            if was == now {
+                continue;
+            }
+            if was.is_string() {
+                // A system string became one text block.
+                let blocks = now.as_array_mut().expect("a marked system is an array");
+                assert_eq!(blocks.len(), 1);
+                unmark(&mut blocks[0]);
+                assert_eq!(blocks[0]["type"], "text");
+                assert_eq!(&blocks[0]["text"], was);
+                *now = was.clone();
+            } else {
+                let last = now
+                    .as_array_mut()
+                    .and_then(|items| items.last_mut())
+                    .expect("a marked array has a last item");
+                unmark(last);
+            }
+        }
+        assert_eq!(after, before, "{engine:?}");
+    }
+}
+
 /// Reads `data` as a configuration file; when it reads, checks the
 /// gateway it describes builds or is refused with `GIONG-E4400`.
 pub fn config(data: &[u8]) {
@@ -193,6 +272,7 @@ mod tests {
         for (target, run) in [
             ("scan", super::scan as fn(&[u8])),
             ("config", super::config),
+            ("cache_hints", super::cache_hints),
             ("translate_request", super::translate_request),
             ("translate_stream", super::translate_stream),
             ("usage", super::usage),

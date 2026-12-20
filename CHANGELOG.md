@@ -8,6 +8,94 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.29] - 2026-12-20
+
+`giong-gateway` takes OpenAI's and Anthropic's own APIs as engines (`Engine::OpenAi`,
+`Engine::Anthropic`), beside local engines or alone: each gets the backend's key in the header it
+reads, and a key the provider refuses is the new `GIONG-E4419`, not the provider's answer.
+`Backend::cache_hints`, off by default, marks requests for the provider's prompt cache when the
+client did not: measured at Anthropic with `claude-opus-5-5`, requests that share a system prompt
+cost 0.21 times and conversations 0.31 times what they cost without it, in tokens at the input
+price, and a prompt sent once costs the same; at OpenAI (`gpt-5.5`, `gpt-6.1-terra`) it changed
+nothing, since OpenAI caches by itself. A `401` from any engine now makes the gateway read the
+backend's key file again. In the runtime, a wait on a socket that is given up (a `recv_from`,
+`read_from` or `accept` under a `timeout` or in a `select`) no longer stays with the socket on
+epoll and kqueue: 200,000 receives given up on a silent socket hold 22 MB instead of 177 MB and
+take 0.17 s instead of 21.7 s. A change for programs with several tasks in `accept` on one
+listener or in `recv_from` on one datagram socket: they are now woken one at a time, the one that
+has waited longest first, on every driver (epoll and kqueue woke all of them), and a task that
+keeps its wait without polling it holds up nobody behind it; one wave of 200,000 `recv_from`
+under a timeout on one socket takes 0.23 s with io_uring and 0.28 s with epoll instead of 11.4 s
+and 22.9 s (Tokio 1.54: 0.31 s). Fixed with io_uring: of two tasks accepting on one listener the
+first never got a connection, a task waiting in two `recv_from` on one socket lost its place when
+it dropped one, and a worker with 8,000 receives given up took 17 s to shut down (now 4 ms).
+
+### Added
+
+- **giong-gateway**: `Engine::OpenAi` and `Engine::Anthropic` (`"engine": "openai"`,
+  `"anthropic"`): the providers' own APIs as backends of a model, beside local engines
+  or alone. Each gets the backend's key in the header it reads (`Authorization: Bearer`
+  for OpenAI; `x-api-key` for Anthropic's Messages API, with `anthropic-version:
+  2023-06-01` when the client sent none). A provider that refuses the key is the new
+  `GIONG-E4419` (`502`), not the provider's own answer; the backend is set aside, another
+  backend of the model answers, and a key file written anew in place is read again.
+- **giong-gateway**: `Backend::cache_hints` (`"cache_hints": true`), off by default, for
+  those two engines: a request the client did not mark for the provider's prompt cache
+  gets Anthropic's `cache_control` where the gateway has seen the prompt repeat (on the
+  system prompt or the last tool from the second request that has them, and at the top
+  level when a request goes on from one sent before) or OpenAI's `prompt_cache_key` (from
+  the tools and the leading system messages). It is the one case where the gateway
+  changes a request's body beyond its `model`. At Anthropic a prompt sent only once
+  costs the same with it, one sent exactly twice costs more. Measured at the providers
+  on 2026-12-20: with `claude-opus-5-5`, requests sharing a system prompt cost 0.21
+  times and conversations 0.31 times what they cost without it, in tokens at the input
+  price; with `gpt-5.5` and `gpt-6.1-terra` it changed nothing, since OpenAI caches by
+  itself (`bench/results/gateway/2026-12-20-cloud-cache*`).
+
+### Changed
+
+- **giong**: tasks that wait in `accept` on one listener, or in `recv_from` on one datagram
+  socket, no longer cost each other anything, and are woken one at a time, the one that
+  has waited longest first, on every driver (epoll and kqueue woke all of them for each
+  connection or datagram). Every driver looked through the tasks already waiting when one
+  more came; now each waiting future has a seat in a list it joins and leaves without a
+  search. One wave of 200,000 `recv_from` under a timeout on one socket: 11.4 s with
+  io_uring and 22.9 s with epoll → 0.23 s and 0.28 s (Tokio 1.54: 0.31 s). One task
+  waiting, the usual case, uses no list at all. A task that keeps its `accept` or
+  `recv_from` without polling it (the other arm of a `select` is busy) holds up nobody
+  behind it: when it was woken and has not looked by the end of its turn, the next one is
+  woken instead, and its wait goes to the back of the line until it polls again.
+- **giong**: with io_uring, a closed connection no longer costs a lookup in a hash table
+  that was nearly always empty. Instructions per operation (`bench/instr`): a TCP
+  connection opened, used once and closed −4.2%, a UDP echo −7.8%, a TCP echo −1.2%.
+- **giong-gateway**: a `401` from an engine makes the gateway read the backend's key
+  file again for the next request (`Backend::api_key_file`); the `401` of a local engine
+  still goes to the client as it is.
+
+### Fixed
+
+- **giong**: a wait on a socket that is given up no longer stays with the socket. On the
+  epoll and kqueue drivers a `recv_from`, `read_from` or `accept` dropped before it was
+  served (under a `timeout`, in a `select`) left its task's waker in the socket's list
+  until the socket next became readable: on a UDP socket or a listener that stays silent,
+  one for every task that ever waited there, each keeping its task's memory, and each
+  compared with every task that came to wait. 200,000 receives given up on a silent
+  socket, 20,000 at a time: 177 MB resident → 22 MB, 21.7 s → 0.17 s
+  (`bench/results/waits-given-up`). On Windows the same wakers stayed in the driver's
+  lists; they no longer do.
+- **giong**: with io_uring, a connection goes to the task that has waited longest in
+  `accept`, and every task that waits there gets one. The listener kept only the task that
+  asked last: of two tasks accepting on the same listener the first never got a
+  connection, and when the task that was woken for one had dropped its `accept`, nobody
+  else was woken for it.
+- **giong**: with io_uring, a task that waits in two `recv_from` on one socket and drops one
+  of them keeps the other. The task's place among those waiting went with the one dropped,
+  and the next datagram did not wake it.
+- **giong**: with io_uring, a worker ends at once when thousands of operations were given up
+  just before, or are still waiting. Shutting down took the square of their number, in the
+  kernel, where no signal ends the process (8,000 receives: 17 s, now 4 ms), and the
+  driver and its buffers were leaked at the end of it.
+
 ## [1.6.28] - 2026-12-20
 
 With io_uring, a stream write of 64 KiB or more from a buffer of the task's own (a `Vec`, a
@@ -7377,7 +7465,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.28...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.29...HEAD
+[1.6.29]: https://github.com/giong-run/Giong/compare/v1.6.28...v1.6.29
 [1.6.28]: https://github.com/giong-run/Giong/compare/v1.6.27...v1.6.28
 [1.6.27]: https://github.com/giong-run/Giong/compare/v1.6.26...v1.6.27
 [1.6.26]: https://github.com/giong-run/Giong/compare/v1.6.25...v1.6.26

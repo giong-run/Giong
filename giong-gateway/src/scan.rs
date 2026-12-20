@@ -33,6 +33,10 @@ pub(crate) struct Scanned {
     /// completions and embeddings). Routing hashes these bytes to send a
     /// conversation back to the engine that holds its cache.
     pub(crate) prompt: [Option<Range<usize>>; 3],
+    /// Whether the body has a top-level `cache_control` or
+    /// `prompt_cache_key` (escapes decoded): the client set the provider's
+    /// prompt cache up itself.
+    pub(crate) cache_set: bool,
 }
 
 /// Why a body was refused, and about where.
@@ -64,6 +68,7 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
         model_span: None,
         stream: false,
         prompt: [None, None, None],
+        cache_set: false,
     };
     // The top-level keys so far, decoded, to refuse repeats.
     let mut keys: Vec<String> = Vec::new();
@@ -121,6 +126,10 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
                         "system" => Some(0),
                         "tools" => Some(1),
                         "messages" | "prompt" | "input" => Some(2),
+                        "cache_control" | "prompt_cache_key" => {
+                            out.cache_set = true;
+                            None
+                        }
                         _ => None,
                     };
                     // A body with both `messages` and `prompt` is the
@@ -161,6 +170,59 @@ pub(crate) fn replace_model(body: &[u8], span: Range<usize>, model: &str) -> Vec
     out.extend_from_slice(&body[..span.start]);
     out.extend_from_slice(quoted.as_bytes());
     out.extend_from_slice(&body[span.end..]);
+    out
+}
+
+/// Where the items of the array at `span` are in `body`, a body [`scan`]
+/// accepted; `None` when the value there is not an array.
+pub(crate) fn items(body: &[u8], span: Range<usize>) -> Option<Vec<Range<usize>>> {
+    let mut s = Scanner {
+        b: body.get(..span.end)?,
+        pos: span.start,
+    };
+    if s.peek() != Some(b'[') {
+        return None;
+    }
+    s.pos += 1;
+    let mut out = Vec::new();
+    loop {
+        s.ws();
+        if s.peek() == Some(b']') {
+            break;
+        }
+        let start = s.pos;
+        s.value(2).ok()?;
+        out.push(start..s.pos);
+        s.ws();
+        if s.peek() != Some(b',') {
+            break;
+        }
+        s.pos += 1;
+    }
+    Some(out)
+}
+
+/// One change to a body: the bytes at `at` (none, for an insertion) give
+/// way to `with`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Edit {
+    pub(crate) at: Range<usize>,
+    pub(crate) with: Vec<u8>,
+}
+
+/// `body` with `edits` made, which must not overlap; two insertions at
+/// one place go in in the order given.
+pub(crate) fn apply(body: &[u8], mut edits: Vec<Edit>) -> Vec<u8> {
+    edits.sort_by_key(|e| e.at.start);
+    let grown: usize = edits.iter().map(|e| e.with.len()).sum();
+    let mut out = Vec::with_capacity(body.len() + grown);
+    let mut at = 0;
+    for e in &edits {
+        out.extend_from_slice(&body[at..e.at.start]);
+        out.extend_from_slice(&e.with);
+        at = e.at.end;
+    }
+    out.extend_from_slice(&body[at..]);
     out
 }
 
@@ -558,6 +620,48 @@ mod tests {
         // Two special bytes: the first is found.
         let m = special(u64::from_le_bytes(*b"ab\x00\x01\"cd\\"));
         assert_eq!(m.trailing_zeros() / 8, 2);
+    }
+
+    #[test]
+    fn finds_the_items_of_an_array() {
+        let body = br#"{"a": [ {"x": [1, 2]} , "s,]" ,3 ], "b": [], "c": 1}"#;
+        let at = |needle: &str| {
+            let i = body
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes());
+            let i = i.unwrap();
+            i..i + needle.len()
+        };
+        let a = at(r#"[ {"x": [1, 2]} , "s,]" ,3 ]"#);
+        let found: Vec<&[u8]> = items(body, a)
+            .unwrap()
+            .into_iter()
+            .map(|r| &body[r])
+            .collect();
+        assert_eq!(found, [&br#"{"x": [1, 2]}"#[..], br#""s,]""#, b"3"]);
+        assert_eq!(items(body, at("[]")), Some(vec![]));
+        assert_eq!(items(body, at("1}")), None);
+    }
+
+    #[test]
+    fn edits_go_in_by_position() {
+        let body = b"0123456789";
+        let edits = vec![
+            Edit {
+                at: 8..8,
+                with: b"<b>".to_vec(),
+            },
+            Edit {
+                at: 2..4,
+                with: b"x".to_vec(),
+            },
+            Edit {
+                at: 8..8,
+                with: b"<c>".to_vec(),
+            },
+        ];
+        assert_eq!(apply(body, edits), b"01x4567<b><c>89");
+        assert_eq!(apply(body, Vec::new()), body);
     }
 
     #[test]
