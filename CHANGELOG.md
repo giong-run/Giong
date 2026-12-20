@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+With io_uring, a stream write of 64 KiB or more from a buffer of the task's own (a `Vec`, a
+`String`, an owned `Cow`) goes to the kernel at once instead of waiting for the end of the
+worker's turn, by when the bytes had left the cache and the answer had waited for the others to
+be built. On one core, `giong-http` answers of 64 KiB built for each request over 64 connections
+go from 54,500 to 67,300 requests a second (epoll 64,600) and answers of 256 KiB over 16
+connections from 19,600 to 23,800, where epoll is still ahead with 27,000; smaller writes and
+shared bytes are sent as before. Also with io_uring, a receive that finds no buffer now waits in
+the driver, the one that has waited longest first, instead of being submitted again in every
+turn: 64 KiB uploads over 8,000 connections on one core go from 30,100 to 44,500 requests a
+second, with epoll still ahead on this row at 49,400. Fixed: on Windows, a `UdpSocket::read_from`
+on the socket that bound an address no longer misses a datagram handed to it while a second
+socket of the process joins the address; and `giong-gateway` no longer refuses an engine's start
+with `GIONG-E4412` for a port that nothing holds, which happened when another thread of the
+process started a process in the moment the gateway looked at the port.
+
 ## [1.6.27] - 2026-12-19
 
 `giong-gateway epp` makes the gateway an endpoint picker for Kubernetes: a gateway built on Envoy
