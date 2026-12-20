@@ -14,7 +14,11 @@
   level when a request goes on from one sent before) or OpenAI's `prompt_cache_key` (from
   the tools and the leading system messages). It is the one case where the gateway
   changes a request's body beyond its `model`. At Anthropic a prompt sent only once
-  costs the same with it, one sent exactly twice costs more.
+  costs the same with it, one sent exactly twice costs more. Measured at the providers
+  on 2026-12-20: with `claude-opus-5-5`, requests sharing a system prompt cost 0.21
+  times and conversations 0.31 times what they cost without it, in tokens at the input
+  price; with `gpt-5.5` and `gpt-6.1-terra` it changed nothing, since OpenAI caches by
+  itself (`bench/results/gateway/2026-12-20-cloud-cache*`).
 
 ### Changed
 

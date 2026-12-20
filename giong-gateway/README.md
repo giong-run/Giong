@@ -312,6 +312,24 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   marked and costs the same; one sent exactly twice costs more with marks than without
   (the second request writes it and none reads it), and so does the new part of a
   conversation's last turn.
+  Measured at the providers' own APIs on 2026-12-20, in tokens at the full input price
+  (a cache write counted 1.25 times, a read a tenth; `bench/gateway-cloud-cache.sh`, raw
+  data in `bench/results/gateway/2026-12-20-cloud-cache*`). Anthropic, `claude-opus-5-5`:
+  20 requests that share tools and a system prompt of about 9,600 tokens cost 0.21 times
+  what they cost without marks (89% of the prompt tokens read from the cache); 3
+  conversations of 10 turns cost 0.31 times (80% read); 10 prompts sent once cost the
+  same, with nothing written. OpenAI, `gpt-5.5` and `gpt-6.1-terra`: no gain. OpenAI
+  caches by itself, 82% to 96% of the prompt tokens were read from its cache with and
+  without the key, and on `gpt-6.1-terra` the two arms have the same token counts to
+  the token; its guide says of the models from GPT-5.6 on that the key is not needed.
+  The time to an answer was not compared: the runs shared one machine and one line.
+  Two things the run met that a client of these engines meets too, since the gateway
+  passes its body on: Claude refuses a prompt of random words (`stop_reason` `refusal`,
+  status `200`), and a refused request reports a cache write that nothing reads; and
+  OpenAI's models from GPT-5.6 on answer `400` to function tools on
+  `/v1/chat/completions` unless `reasoning_effort` is `none`, which `gpt-6.2-sol`,
+  `gpt-6.2-astra` and `gpt-6.3-astra` do not accept: those three take function tools on OpenAI's
+  `/v1/responses` alone, a path the gateway does not serve.
   The cache reads show in the answer's `usage` (`cache_read_input_tokens`,
   `prompt_tokens_details.cached_tokens`) and in the gateway's token metrics.
 - **A sealed process** (off by default). With `Builder::seal(true)` (`"seal": true`), the

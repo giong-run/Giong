@@ -358,7 +358,10 @@ TEXT = os.environ.get("TEXT", "")
 WRITE_PRICE = env("WRITE_PRICE", 1.25)
 ANTHROPIC_READ_PRICE = env("ANTHROPIC_READ_PRICE", 0.1)
 OPENAI_READ_PRICE = env("OPENAI_READ_PRICE", 0.1)
-OPENAI_WRITE_PRICE = env("OPENAI_WRITE_PRICE", 1.0)
+# OpenAI's guide: from GPT-5.6 on a cache write costs 1.25 times the input
+# price (it replaces the input charge for those tokens); the models before
+# it report no cache writes and charge none.
+OPENAI_WRITE_PRICE = env("OPENAI_WRITE_PRICE", 1.25)
 
 if __name__ == "__main__":
     if sys.argv[1] == "summary":
