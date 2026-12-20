@@ -21,6 +21,7 @@ The lab needs `cargo`, `python3` and `taskset`. The `loss` scenario needs root, 
   - *Closed loop* gives throughput: each connection sends its next request when the last answer is in.
   - *Open loop* gives latency at a fixed load. Requests fall due at a fixed total rate, and each latency counts from when its request was due. A server that stalls is charged for every request that waited behind the stall. This avoids coordinated omission, the same correction wrk2 makes.
   - Latencies go into histograms with 128 sub-buckets per power of two (under 0.8% error), up to p99.99.
+  - `lab.py --spin` runs it with threads that never sleep (`lab-loadgen --spin`: `epoll_wait` with no timeout). Over loopback the server's `send` delivers the answer into the client's socket, and wakes the client's thread when it sleeps: that wake-up is charged to the server, more or less of it by how the server batches its answers (`bench/results/starved-receives`). `conditions.txt` records which load generator a run used.
 - **Interleaved rounds.** Within each scenario point the runtimes take turns (A B C D A B C D ...), so drift in the machine's speed hits all of them. The summary shows medians with min and max.
 - **Server-side numbers** come from `/proc`:
   - CPU time per request: user plus system time during the measurement, divided by the requests answered;

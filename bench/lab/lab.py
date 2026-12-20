@@ -4,7 +4,7 @@ all, raw data kept, losses published. bench/lab/README.md says how to read
 the results.
 
     bench/lab/lab.py [--rounds 3] [--only cores,payload] [--runtimes giong,tokio]
-                     [--out results/lab/<machine>] [--quick]
+                     [--out results/lab/<machine>] [--quick] [--spin]
 
 Every runtime serves the same program (bench/giong, bench/tokio-raw,
 bench/monoio, bench/glommio: same parser, same buffers, same routes), started
@@ -48,6 +48,8 @@ LAB = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(LAB)
 ROOT = os.path.dirname(BENCH)
 LOADGEN = os.path.join(LAB, "loadgen", "target", "release", "lab-loadgen")
+# Arguments every measurement passes to the load generator (`--spin`).
+LOADGEN_ARGS = []
 
 RUNTIMES = {
     # name: (crate dir, binary, port, extra environment)
@@ -156,7 +158,7 @@ def loadgen(port, load_cpus, threads, args, duration, warmup, server=None):
     """Runs the load generator; returns its JSON plus the server's CPU time
     and memory during the measurement."""
     cmd = ["taskset", "-c", load_cpus, LOADGEN, "--addr", f"127.0.0.1:{port}",
-           "--threads", str(threads), "--duration", str(duration), "--warmup", str(warmup)] + args
+           "--threads", str(threads), "--duration", str(duration), "--warmup", str(warmup)] + args + LOADGEN_ARGS
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     cpu = {}
     if server:
@@ -411,6 +413,7 @@ class Lab:
             f.write(f"commit: {cmd(['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'])}\n")
             f.write(f"rounds: {self.a.rounds}, seconds per measurement: {self.dur} (+{self.warm} warm-up)\n")
             f.write(f"file descriptors: {raise_nofile()}\n")
+            f.write(f"load generator: {'never sleeps (--spin)' if self.a.spin else 'sleeps in epoll_wait'}\n")
             for d in ("tokio-raw", "monoio", "glommio"):
                 lock = os.path.join(BENCH, d, "Cargo.lock")
                 name = {"tokio-raw": "tokio"}.get(d, d)
@@ -533,12 +536,17 @@ def main():
     ap.add_argument("--overload-rate", type=int, default=600000)
     ap.add_argument("--soak-secs", type=int, default=3600)
     ap.add_argument("--quick", action="store_true", help="short measurements, to try the lab")
+    ap.add_argument("--spin", action="store_true",
+                    help="the load generator's threads never sleep: over loopback a sleeping one is "
+                         "woken by the server's send, at the server's cost (bench/lab/README.md)")
     ap.add_argument("--summary-only", action="store_true")
     a = ap.parse_args()
     a.runtimes = a.runtimes.split(",")
     for r in a.runtimes:
         if r not in RUNTIMES:
             sys.exit(f"unknown runtime {r}; known: {', '.join(RUNTIMES)}")
+    if a.spin:
+        LOADGEN_ARGS.append("--spin")
     lab = Lab(a)
     if not a.summary_only:
         raise_nofile()

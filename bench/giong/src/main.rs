@@ -99,7 +99,42 @@ async fn serve(stream: TcpStream) {
     let mut need = 0;
     let mut out: Vec<u8> = Vec::with_capacity(8192);
     let mut body: Vec<u8> = Vec::with_capacity(16384);
+    // The connection's last request was larger than a receive buffer of
+    // the pool: the next one is received straight into `pending`, which
+    // has kept the room, as `bench/tokio-raw` reads into the buffer its
+    // connection has grown.
+    let mut large = false;
     loop {
+        if large {
+            if pending.capacity() - pending.len() < 2048 {
+                pending.reserve(8192);
+            }
+            let (res, buf) = stream.recv_into(std::mem::take(&mut pending)).await;
+            pending = buf;
+            match res {
+                Ok(n) if n > 0 => {}
+                _ => return,
+            }
+            if pending.len() >= need {
+                let whole = pending.len();
+                let used = handle_requests(&pending, &mut out, &mut body, &mut need);
+                pending.drain(..used);
+                // Small requests again: back to the pool's buffers.
+                large = used == 0 || whole >= 16384;
+            }
+            if pending.len() > MAX_PENDING {
+                return;
+            }
+            if !out.is_empty() {
+                let (res, buf) = stream.write_all(out).await;
+                out = buf;
+                if res.is_err() {
+                    return;
+                }
+                out.clear();
+            }
+            continue;
+        }
         let chunk = match stream.recv().await {
             Ok(chunk) if !chunk.is_empty() => chunk,
             _ => return,
@@ -121,6 +156,7 @@ async fn serve(stream: TcpStream) {
         // A large body still to come: receive it straight into `pending`
         // rather than copying it out of pool buffers (`recv_into`).
         while need > pending.len() + 16384 && need <= MAX_PENDING {
+            large = true;
             pending.reserve(need - pending.len());
             let (res, buf) = stream.recv_into(std::mem::take(&mut pending)).await;
             pending = buf;
