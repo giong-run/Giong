@@ -1549,7 +1549,9 @@ fn an_overloaded_worker_refuses_part_of_the_requests() {
 /// has to share its CPU: the scheduler runs a thread that wakes from a
 /// sleep at once, ahead of the threads that keep a CPU busy, so it stays on
 /// time while the worker waits (#1000: 110 ms under ThreadSanitizer, with
-/// the other tests of this file on the same CPUs).
+/// the other tests of this file on the same CPUs). On Windows, which keeps
+/// no count of a thread's waits, the witness goes by the time the machine
+/// had no CPU to spare (#1069).
 #[test]
 fn a_worker_that_keeps_up_refuses_nothing() {
     /// `max_queue_delay`. Under ThreadSanitizer every request costs the

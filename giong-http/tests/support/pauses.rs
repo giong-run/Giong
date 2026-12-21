@@ -18,6 +18,15 @@
 //! [`Pauses::include`] waited for a CPU (the kernel's `run_delay`, in
 //! `/proc/self/task/<tid>/schedstat`) during each of its sleeps, and
 //! [`Pauses::longest_since`] counts what one of them waited in all.
+//!
+//! Windows keeps no such count for a thread. There the witness reads what
+//! the machine's CPUs idled in all during each sleep (`GetSystemTimes`):
+//! for as much of the sleep as no CPU's worth of idle time covers, some
+//! thread that wanted a CPU had none, and that counts like a wait of an
+//! included thread (#1069: a worker's timer ran 8 ms late for 100 ms beside
+//! the 43 other tests of its file, with every sleep of the witness on
+//! time). A machine with a CPU to spare excuses nothing. On macOS neither
+//! is read.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,11 +79,13 @@ impl Pauses {
                 // When the first of the late sleeps in a row should have
                 // ended.
                 let mut late_since: Option<Instant> = None;
+                let mut idle = idle_time();
                 while !stopped.load(Ordering::Relaxed) {
-                    let due = Instant::now() + TICK;
+                    let begun = Instant::now();
+                    let due = begun + TICK;
                     std::thread::sleep(TICK);
                     let end = Instant::now();
-                    let wait = cpu_waits(&watched);
+                    let wait = cpu_waits(&watched).max(no_idle_cpu(&mut idle, end - begun));
                     if !wait.is_zero() {
                         keep(&mut waited.lock().unwrap(), end, wait);
                     }
@@ -106,8 +117,9 @@ impl Pauses {
 
     /// The longest time for which every sleep was late, among those that
     /// ended at or after `since`, or, if longer, what an included thread
-    /// waited for a CPU in all during the sleeps that ended then: zero when
-    /// neither happened.
+    /// waited for a CPU in all during the sleeps that ended then (on
+    /// Windows: for how long the machine had no CPU to spare during them):
+    /// zero when neither happened.
     pub fn longest_since(&self, since: Instant) -> Duration {
         let late = self.late.lock().unwrap();
         let slept = late
@@ -152,6 +164,52 @@ fn cpu_waits(threads: &Watched) -> Duration {
 #[cfg(not(target_os = "linux"))]
 fn cpu_waits(_: &Watched) -> Duration {
     Duration::ZERO
+}
+
+/// For how much of a sleep of `slept` the machine had no CPU to spare: the
+/// sleep less what its CPUs idled in all since `before`, which becomes the
+/// reading of now. Zero when the idle time covers half of the sleep or
+/// more, and where it cannot be read.
+fn no_idle_cpu(before: &mut Option<Duration>, slept: Duration) -> Duration {
+    let now = idle_time();
+    let busy = match (*before, now) {
+        (Some(before), Some(now)) => slept.saturating_sub(now.saturating_sub(before)),
+        _ => Duration::ZERO,
+    };
+    *before = now;
+    // Less than half of it is a machine that had a CPU most of the time.
+    if busy < slept / 2 {
+        return Duration::ZERO;
+    }
+    busy
+}
+
+/// What the machine's CPUs have idled in all, added up over the CPUs.
+/// Windows only: there the witness has nothing else to tell a worker that
+/// waited for a CPU by.
+#[cfg(windows)]
+fn idle_time() -> Option<Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    let mut idle = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: writes the idle time into a local; the other two are not
+    // asked for, which null says.
+    let read = unsafe { GetSystemTimes(&mut idle, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if read == 0 {
+        return None;
+    }
+    // In units of 100 ns.
+    let ticks = u64::from(idle.dwHighDateTime) << 32 | u64::from(idle.dwLowDateTime);
+    Some(Duration::from_nanos(ticks.saturating_mul(100)))
+}
+
+#[cfg(not(windows))]
+fn idle_time() -> Option<Duration> {
+    None
 }
 
 /// How long thread `tid` of this process has waited for a CPU in all, in
