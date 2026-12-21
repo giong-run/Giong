@@ -1089,9 +1089,13 @@ fn a_start_without_an_address_counts_from_when_main_began() {
         );
         return;
     }
-    // Milliseconds of two clocks read apart: 10 ms of slack.
+    // The two stamps are wall-clock times of two processes, and a machine
+    // may set its clock while the test runs: a Windows runner had them 286 ms
+    // apart, although the runner waits its 300 ms by a clock that cannot go
+    // back (#1075). A start counted from the spawn would be 150 ms after
+    // `main` began, so half of that difference is the slack: 75 ms.
     assert!(
-        ready + 10 >= began + 300,
+        ready + 75 >= began + 300,
         "giong dev counted the start {} ms after the program's main began, not 300:\n{}\nthe \
          runner's log:\n{runner}\nthe service's output:\n{service}",
         ready - began,
