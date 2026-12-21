@@ -1,0 +1,1 @@
+{"model": "gpt-6.3-astra", "tools": [{"type": "function", "name": "get_weather", "description": "Current weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": false}}], "input": "What is the weather in Hanoi right now? Use the tool."}

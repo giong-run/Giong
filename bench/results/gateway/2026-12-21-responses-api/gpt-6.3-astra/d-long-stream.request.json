@@ -1,0 +1,1 @@
+{"model": "gpt-6.3-astra", "instructions": "@prompt.txt", "input": "Summarise the text in one sentence.", "stream": true}

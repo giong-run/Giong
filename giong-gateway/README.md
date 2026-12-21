@@ -344,6 +344,15 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   (`GET`, `DELETE` and `cancel` under `/v1/responses/{id}` are `404`). A request with
   `previous_response_id` reaches the response it names only when the model's backends
   share one account at the provider.
+  Tried against OpenAI's own API on 2026-12-21 (1.6.30 with the fix of 1.6.31;
+  [`2026-12-21-responses-api`](../bench/results/gateway/2026-12-21-responses-api/)):
+  `gpt-6.2-sol`, `gpt-6.3-astra` and `gpt-6.1-terra`, each with a plain request, a
+  stream, a function tool (answered by a `function_call` on all three, streamed or not)
+  and a prompt of 17,538 tokens streamed three times. All 22 answered `200`, and the
+  gateway's token metrics moved by exactly the usage OpenAI reported in each, cached
+  tokens included; the last events of the long streams were about 84 KiB, with the usage
+  about 680 bytes before their end. Not counted apart: the tokens OpenAI reports as
+  written to its cache (`input_tokens_details.cache_write_tokens`) count as plain input.
   The cache reads show in the answer's `usage` (`cache_read_input_tokens`,
   `prompt_tokens_details.cached_tokens`) and in the gateway's token metrics.
 - **A sealed process** (off by default). With `Builder::seal(true)` (`"seal": true`), the

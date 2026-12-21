@@ -1,0 +1,9 @@
+giong_gateway_tokens_total{model="gpt-6.2-sol",kind="input"} 199
+giong_gateway_tokens_total{model="gpt-6.2-sol",kind="cached"} 0
+giong_gateway_tokens_total{model="gpt-6.2-sol",kind="output"} 72
+giong_gateway_tokens_total{model="gpt-6.3-astra",kind="input"} 17694
+giong_gateway_tokens_total{model="gpt-6.3-astra",kind="cached"} 0
+giong_gateway_tokens_total{model="gpt-6.3-astra",kind="output"} 94
+giong_gateway_tokens_total{model="gpt-6.1-terra",kind="input"} 17694
+giong_gateway_tokens_total{model="gpt-6.1-terra",kind="cached"} 0
+giong_gateway_tokens_total{model="gpt-6.1-terra",kind="output"} 96
