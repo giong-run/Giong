@@ -1,0 +1,18 @@
+64 connections, main: 256743 cycles, p50 950 us, p99 1640, p99.9 13820, longest 24513
+  cycles of three medians and more: 1590, of them 256 with the server silent for over half of it
+  left out while others were answered: 1334 (0.52% of cycles), median 8496 us, longest 24513 us, median 11 turns
+64 connections, after: 263805 cycles, p50 910 us, p99 1724, p99.9 3442, longest 7481
+  cycles of three medians and more: 630, of them 323 with the server silent for over half of it
+  left out while others were answered: 307 (0.12% of cycles), median 3211 us, longest 7481 us, median 4 turns
+64 connections, main on epoll: 283580 cycles, p50 884 us, p99 1303, p99.9 2377, longest 3931
+  cycles of three medians and more: 174, of them 128 with the server silent for over half of it
+  left out while others were answered: 46 (0.02% of cycles), median 2904 us, longest 3407 us, median 0 turns
+256 connections, main: 264287 cycles, p50 2894 us, p99 7657, p99.9 146147, longest 1918465
+  cycles of three medians and more: 2337, of them 0 with the server silent for over half of it
+  left out while others were answered: 2337 (0.88% of cycles), median 28898 us, longest 1918465 us, median 78 turns
+256 connections, after: 271720 cycles, p50 3795 us, p99 5354, p99.9 6882, longest 7834
+  cycles of three medians and more: 0, of them 0 with the server silent for over half of it
+  left out while others were answered: 0
+256 connections, main on epoll: 325781 cycles, p50 3154 us, p99 5142, p99.9 7242, longest 8426
+  cycles of three medians and more: 0, of them 0 with the server silent for over half of it
+  left out while others were answered: 0

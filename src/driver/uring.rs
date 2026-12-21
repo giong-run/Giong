@@ -451,6 +451,10 @@ pub(crate) struct Uring {
     /// they were submitted, kept back until the batch is through
     /// ([`KEPT_BACK`]).
     inline_wakes: Vec<Waker>,
+    /// Operations submitted with a linked timeout for the park of turn
+    /// `links_turn`: what `drain_deferred` allows for.
+    links_sent: u32,
+    links_turn: u64,
     /// The submission tail when the last batch of completions was through:
     /// a single operation with a later mark was submitted since, by the
     /// visit to the kernel that brought the next batch.
@@ -1592,6 +1596,8 @@ impl Uring {
             once_done: 0,
             once_inline: 0,
             inline_wakes: Vec::new(),
+            links_sent: 0,
+            links_turn: 0,
             entered_from: 0,
             recv_reaped: 0,
             #[cfg(test)]
@@ -1724,6 +1730,13 @@ impl Uring {
         }
         // The timeout is not counted (see `UD_LINK`).
         self.inflight += 1;
+        // For `drain_deferred`, in the park that submits this.
+        let turn = self.turn.wrapping_add(1);
+        if self.links_turn != turn {
+            self.links_turn = turn;
+            self.links_sent = 0;
+        }
+        self.links_sent += 1;
         key
     }
 
@@ -2724,12 +2737,35 @@ impl Uring {
     /// [`has_completions`](Self::has_completions)), so an enter that brings
     /// nothing ends the loop, and [`DRAIN_ENTERS_MAX`] ends it under a
     /// flood.
+    ///
+    /// Except for silent items: an operation submitted with a linked
+    /// timeout (`submit_op_linked`) that completes leaves the end of that
+    /// timeout as one more item of task work, which posts no completion.
+    /// A pass can be made of those alone, and the completions queued behind
+    /// them then waited for a later park, behind that turn's own: with 64
+    /// connections reading under a deadline, some were not served for a
+    /// dozen turns (`bench/results/waited-first/`). So an enter that brings
+    /// nothing ends the loop only once a pass's worth of them is accounted
+    /// for: as many as linked operations went to the kernel with this park
+    /// (`links_sent`), which is how many such items a turn makes while the
+    /// load stays as it is.
     #[inline(never)]
     fn drain_deferred(&mut self) {
+        let mut silent = if self.links_turn == self.turn {
+            self.links_sent
+        } else {
+            0
+        };
         for _ in 0..DRAIN_ENTERS_MAX {
             let tail = self.ring.cq_ready();
-            if self.enter(0, None).is_err() || self.ring.cq_ready() == tail {
+            if self.enter(0, None).is_err() {
                 break;
+            }
+            if self.ring.cq_ready() == tail {
+                if silent < DRAIN_MIN {
+                    break;
+                }
+                silent -= DRAIN_MIN;
             }
             if !self.ring.taskrun() {
                 break;
@@ -3156,9 +3192,23 @@ impl Uring {
         let remove;
         let orphan_fd;
         match self.ops.get_mut(key) {
-            Some(OpState::Single(lc, generation, _))
+            Some(OpState::Single(lc, generation, mark))
                 if op_user_data(key, *generation) == user_data =>
             {
+                // As in `dispatch`: done in the visit to the kernel that
+                // submitted it, it goes behind those that were waiting.
+                if (mark.wrapping_sub(self.entered_from) as i32) > 0
+                    && !more
+                    && matches!(lc, Lifecycle::Waiting(_))
+                    && (!self.ring.cq_is_empty() || !self.inline_wakes.is_empty())
+                {
+                    if let Lifecycle::Waiting(waker) = mem::replace(lc, Lifecycle::Done(res, flags))
+                    {
+                        self.inline_wakes.push(waker);
+                        self.after_batch |= KEPT_BACK;
+                    }
+                    return;
+                }
                 (remove, orphan_fd) = Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
             }
             // Not the operation this completion is for; it never happens, a
@@ -4029,6 +4079,103 @@ mod tests {
         }
     }
 
+    /// A receive whose data came is collected by the park that follows,
+    /// however many operations with a linked timeout finished before it.
+    /// Each of those leaves the end of its timeout as deferred task work
+    /// that posts no completion, Linux 6.13 and newer run 20 items in a
+    /// pass, and the receive's own item is behind them: a park that stopped
+    /// at the first enter that brought nothing left the receive to a later
+    /// turn, and with as many linked operations again in every turn, to a
+    /// much later one.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_park_looks_past_the_silent_ends_of_linked_timeouts() {
+        use crate::driver::{Driver, Io, Park};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                let linked = crate::runtime::driver_choice()
+                    .io_uring_features
+                    .contains(&crate::IoUringFeature::LinkedDeadlines);
+                if crate::runtime::driver_kind() != crate::DriverKind::IoUring || !linked {
+                    eprintln!("skipped: no io_uring with linked deadlines");
+                    return;
+                }
+                // A sleep parks the worker once, which arms its wake-up read.
+                crate::time::sleep(Duration::from_millis(1)).await;
+                crate::runtime::with_worker(|w| {
+                    let mut driver = w.driver.borrow_mut();
+                    let Driver::Uring(d) = &mut *driver else {
+                        unreachable!()
+                    };
+                    let waker = Waker::noop();
+                    // Six passes' worth of linked operations.
+                    const LINKED: usize = 120;
+                    let pairs: Vec<_> = (0..LINKED).map(|_| UnixStream::pair().unwrap()).collect();
+                    let (late, late_peer) = UnixStream::pair().unwrap();
+                    let mut bufs: Vec<Box<[u8; 16]>> =
+                        (0..LINKED + 1).map(|_| Box::new([0; 16])).collect();
+                    let recv = |fd: &UnixStream, buf: &mut [u8; 16]| Io::Recv {
+                        fd: fd.as_raw_fd(),
+                        buf: buf.as_mut_ptr(),
+                        len: 16,
+                        short_is_empty: false,
+                    };
+                    // A deadline far away, CLOCK_MONOTONIC.
+                    let mut now = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: a valid timespec to fill.
+                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+                    let deadline = (now.tv_sec as u64 + 600, 0);
+                    d.submit_queued();
+                    d.reap();
+                    // The receive that waits: no data yet.
+                    let waiting = d.submit_op(&recv(&late, &mut bufs[LINKED]), waker);
+                    d.submit_queued();
+                    // The linked receives find their data as they are
+                    // submitted; what each leaves behind runs no sooner
+                    // than the next enter that asks for completions.
+                    for (_, b) in &pairs {
+                        (&*b).write_all(b"x").unwrap();
+                    }
+                    let keys: Vec<usize> = pairs
+                        .iter()
+                        .zip(bufs.iter_mut())
+                        .map(|((a, _), buf)| d.submit_op_linked(&recv(a, buf), waker, deadline))
+                        .collect();
+                    d.submit_queued();
+                    // Behind all of that, the waiting receive's data.
+                    (&late_peer).write_all(b"late").unwrap();
+                    let _ = d.park(Park::Wait(Some(Duration::from_secs(10))));
+                    match d.poll_op(waiting, waker, &mut None) {
+                        Poll::Ready((res, _)) => assert_eq!(res, 4),
+                        Poll::Pending => {
+                            // The kernel still holds the receive's buffer.
+                            mem::forget(bufs);
+                            panic!("one park left a receive with data behind the linked timeouts")
+                        }
+                    }
+                    for key in keys {
+                        match d.poll_op(key, waker, &mut None) {
+                            Poll::Ready((res, _)) => assert_eq!(res, 1),
+                            Poll::Pending => panic!("a linked receive with data did not complete"),
+                        }
+                    }
+                });
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
     /// A blocked or missing io_uring is explained; other errors pass through.
     #[test]
     fn setup_errors_say_why_io_uring_is_missing() {
@@ -4705,10 +4852,24 @@ mod tests {
         the_one_that_waited_is_served_first(true);
     }
 
+    /// The same inside a [`Scope`](crate::task::Scope) with a deadline,
+    /// where the read goes to the kernel with a timeout linked to it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_read_with_a_deadline_that_waited_is_served_before_those_just_submitted() {
+        the_one_that_waited_is_served_first_by(true, true);
+    }
+
+    fn the_one_that_waited_is_served_first(own_buffer: bool) {
+        the_one_that_waited_is_served_first_by(own_buffer, false);
+    }
+
     /// Eight connections, each served when bytes arrive, by `read` into a
     /// buffer of its own (`own_buffer`) or by `recv`: checks the order of
     /// service of a turn that follows one that left a connection out.
-    fn the_one_that_waited_is_served_first(own_buffer: bool) {
+    /// With `deadline` every connection runs in a scope that has one, far
+    /// away.
+    fn the_one_that_waited_is_served_first_by(own_buffer: bool, deadline: bool) {
         use crate::driver::Driver;
         use crate::net::TcpListener;
         use std::cell::{Cell, RefCell};
@@ -4767,33 +4928,41 @@ mod tests {
                     let stream = listener.accept().await.unwrap();
                     let shared = shared.clone();
                     crate::spawn(async move {
-                        loop {
-                            let closed = if own_buffer {
-                                let (read, _) = stream.read(Vec::with_capacity(16)).await;
-                                read.unwrap() == 0
-                            } else {
-                                stream.recv().await.unwrap().is_empty()
-                            };
-                            if closed {
-                                return;
+                        let serve = async {
+                            loop {
+                                let closed = if own_buffer {
+                                    let (read, _) = stream.read(Vec::with_capacity(16)).await;
+                                    read.unwrap() == 0
+                                } else {
+                                    stream.recv().await.unwrap().is_empty()
+                                };
+                                if closed {
+                                    return Ok::<(), io::Error>(());
+                                }
+                                shared.served.borrow_mut().push(id);
+                                let mut clients = shared.clients.borrow_mut();
+                                // The first connection of the turn sends to the
+                                // one left out, whose receive is in the kernel.
+                                if let Some(left_out) = shared.left_out.take() {
+                                    clients[left_out].write_all(b"late").unwrap();
+                                }
+                                // Each sends itself more before it goes back to
+                                // its receive: that receive finds the bytes when
+                                // the worker submits it, at the end of the turn.
+                                if mem::take(&mut shared.again.borrow_mut()[id]) {
+                                    clients[id].write_all(b"again").unwrap();
+                                }
+                                drop(clients);
+                                if let Some(waker) = shared.test.take() {
+                                    waker.wake();
+                                }
                             }
-                            shared.served.borrow_mut().push(id);
-                            let mut clients = shared.clients.borrow_mut();
-                            // The first connection of the turn sends to the
-                            // one left out, whose receive is in the kernel.
-                            if let Some(left_out) = shared.left_out.take() {
-                                clients[left_out].write_all(b"late").unwrap();
-                            }
-                            // Each sends itself more before it goes back to
-                            // its receive: that receive finds the bytes when
-                            // the worker submits it, at the end of the turn.
-                            if mem::take(&mut shared.again.borrow_mut()[id]) {
-                                clients[id].write_all(b"again").unwrap();
-                            }
-                            drop(clients);
-                            if let Some(waker) = shared.test.take() {
-                                waker.wake();
-                            }
+                        };
+                        if deadline {
+                            let far = Duration::from_secs(600);
+                            let _ = crate::task::Scope::with_timeout(far).run(serve).await;
+                        } else {
+                            let _ = serve.await;
                         }
                     });
                 }
