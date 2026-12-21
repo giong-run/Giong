@@ -2424,8 +2424,10 @@ impl TlsStream {
     /// `close_notify` and left, which the stream may not have read yet),
     /// this returns `Ok`: the sending direction is closed either way, and
     /// nobody is left to tell (Tokio's `TcpStream::shutdown` likewise
-    /// returns `Ok` for `ENOTCONN` after a reset). A failure of an earlier
-    /// write is still reported by that write.
+    /// returns `Ok` for `ENOTCONN` after a reset). The same goes for a reset
+    /// that arrives after the alert went out, just before the TCP sending
+    /// direction is closed (`ENOTCONN`). A failure of an earlier write is
+    /// still reported by that write.
     ///
     /// Not cancel safe: if the future is dropped, the `close_notify` alert may
     /// have been sent in part, and the stream can send nothing more.
@@ -2448,7 +2450,7 @@ impl TlsStream {
             }
         }
         sending.done();
-        self.tcp.shutdown(Shutdown::Write)
+        write_side_closed(self.tcp.shutdown(Shutdown::Write))
     }
 
     /// `true` if `e`, from sending `close_notify`, only says that the peer
@@ -2517,10 +2519,43 @@ impl std::fmt::Debug for TlsStream {
     }
 }
 
+/// The result of closing the TCP sending direction at the end of
+/// [`TlsStream::shutdown`], with `ENOTCONN` taken as done.
+///
+/// A `TlsStream` exists only after a handshake over a connected socket, so
+/// the kernel answers `ENOTCONN` here only for a connection that has already
+/// ended: reset by the peer (or aborted by the kernel after retransmissions)
+/// in the moment between the `close_notify` alert and this call, or ended
+/// both ways by an earlier `shutdown`. Either way the sending direction is
+/// closed and nobody is left to tell, as when the alert itself meets `EPIPE`
+/// or `ECONNRESET` (#1080).
+pub(crate) fn write_side_closed(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+        res => res,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::future::Future;
+
+    #[test]
+    fn a_reset_after_close_notify_still_closes_the_sending_side() {
+        // #1080: the peer's reset can land between the alert and the TCP
+        // shutdown; Linux then answers ENOTCONN.
+        let enotconn = io::Error::from(io::ErrorKind::NotConnected);
+        assert!(write_side_closed(Err(enotconn)).is_ok());
+        #[cfg(unix)]
+        assert!(write_side_closed(Err(io::Error::from_raw_os_error(libc::ENOTCONN))).is_ok());
+        assert!(write_side_closed(Ok(())).is_ok());
+        // Anything else is still reported.
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput] {
+            let err = write_side_closed(Err(kind.into())).unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
+    }
 
     #[test]
     fn a_connector_without_trusted_authorities_is_refused() {

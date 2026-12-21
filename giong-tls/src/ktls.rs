@@ -2470,7 +2470,7 @@ impl TlsStream {
             }
         }
         sending.done();
-        self.tcp.shutdown(std::net::Shutdown::Write)
+        crate::write_side_closed(self.tcp.shutdown(std::net::Shutdown::Write))
     }
 }
 
