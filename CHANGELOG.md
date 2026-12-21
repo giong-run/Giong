@@ -8,6 +8,23 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+With io_uring, a connection that was not served in one turn of a busy worker is now served first
+in the next. The kernel posts the completions of what a visit has just submitted before those of
+operations that were waiting in it, so a connection that missed a turn came out behind every
+connection that had just been served; the tasks whose operation was waiting now run first, for a
+`recv` from the pool, a `read` into the caller's own buffer and every other single operation.
+giong-http with 64 connections and 65,536-byte answers on one core: p99 1,495 and 1,696 µs before
+(two runs of one build), 1,311 µs after, 1,188 µs on epoll; a server that reads each request into
+its own buffer: 1,561 and 1,479 µs before, 1,188 µs after, 1,151 µs on epoll, and with 16
+connections 410 and 421 µs before, 286 µs after, 292 µs on epoll. Requests a second did not move
+by an amount the runs can show; with 256 connections, or 1,024-byte answers, the runs show no
+difference; a single operation pays four instructions for it when it completes. This changes the
+order in which tasks run after a visit of the kernel, which was never promised and is not now; an
+operation with a `Scope` deadline keeps the kernel's order. Fixed in `giong-gateway`, a fault
+1.6.30 brought: with `cache_hints` on, a Messages request for an `Engine::Anthropic` backend that
+carried an `instructions` field and no `system` had that field rewritten into a marked text
+block; it now goes on as the client sent it.
+
 ## [1.6.30] - 2026-12-21
 
 On the epoll driver the runtime no longer asks the kernel what it already knows: an `accept` on a
