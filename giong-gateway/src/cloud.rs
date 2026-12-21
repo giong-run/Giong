@@ -268,6 +268,9 @@ fn anthropic(body: &[u8], scanned: &Scanned, edits: &mut Vec<Edit>, seen: &Seen)
         return;
     }
     let [system, tools, messages] = &scanned.prompt;
+    // An `instructions` starts the prompt for routing only: the Messages
+    // API has no such field, and the gateway marks none it does not know.
+    let system = if scanned.instructions { &None } else { system };
     // The tools and the system prompt, in the order Anthropic reads them:
     // marked from the second request that has them.
     let shared = route::digest(seen.key, body, &[tools.clone(), system.clone()]);
@@ -645,6 +648,27 @@ mod tests {
             assert!(!changed, "{body}");
             assert_eq!(out, json(body));
         }
+    }
+
+    #[test]
+    fn an_instructions_field_is_not_a_system_prompt_to_mark() {
+        // `instructions` is the Responses API's; in a Messages request it
+        // is a field the gateway knows nothing of, and stays as sent.
+        let body = r#"{"model":"m","instructions":"Be brief.","messages":[{"role":"user","content":"hi"}]}"#;
+        let (out, changed) = hinted(Engine::Anthropic, "/v1/messages", body);
+        assert!(!changed, "{out}");
+        // With tools, the last tool is marked, as without a `system`.
+        let body = r#"{"model":"m","instructions":"Be brief.","tools":[{"name":"f","input_schema":{}}],"messages":[]}"#;
+        let (out, changed) = hinted(Engine::Anthropic, "/v1/messages", body);
+        assert!(changed);
+        assert_eq!(out["instructions"], "Be brief.");
+        assert_eq!(out["tools"][0]["cache_control"]["type"], "ephemeral");
+        // Beside a `system`, the `system` is marked.
+        let body = r#"{"model":"m","instructions":"Be brief.","system":"Be kind.","messages":[]}"#;
+        let (out, changed) = hinted(Engine::Anthropic, "/v1/messages", body);
+        assert!(changed);
+        assert_eq!(out["instructions"], "Be brief.");
+        assert_eq!(out["system"][0]["text"], "Be kind.");
     }
 
     #[test]

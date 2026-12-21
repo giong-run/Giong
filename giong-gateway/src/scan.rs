@@ -38,6 +38,10 @@ pub(crate) struct Scanned {
     /// `prompt_cache_key` (escapes decoded): the client set the provider's
     /// prompt cache up itself.
     pub(crate) cache_set: bool,
+    /// Whether the first of `prompt` is an `instructions` and not a
+    /// `system`: it starts the prompt for routing, but it is not a field
+    /// of the Messages API, so nothing is marked in it.
+    pub(crate) instructions: bool,
 }
 
 /// Why a body was refused, and about where.
@@ -70,11 +74,10 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
         stream: false,
         prompt: [None, None, None],
         cache_set: false,
+        instructions: false,
     };
     // The top-level keys so far, decoded, to refuse repeats.
     let mut keys: Vec<String> = Vec::new();
-    // Whether the prompt's start so far is an `instructions`.
-    let mut instructions = false;
     s.ws();
     if s.peek() == Some(b'}') {
         s.pos += 1;
@@ -131,7 +134,7 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
                         // both is a Messages request with a field of its
                         // own: its `system` is the prompt's start.
                         "instructions" if out.prompt[0].is_none() => {
-                            instructions = true;
+                            out.instructions = true;
                             Some(0)
                         }
                         "tools" => Some(1),
@@ -145,8 +148,8 @@ pub(crate) fn scan(body: &[u8]) -> Result<Scanned> {
                     // A body with both `messages` and `prompt` is the
                     // engine's to refuse; the first one routes.
                     if let Some(i) = slot {
-                        if key == "system" && instructions {
-                            instructions = false;
+                        if key == "system" && out.instructions {
+                            out.instructions = false;
                             out.prompt[0] = None;
                         }
                         if out.prompt[i].is_none() {
