@@ -8,6 +8,25 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+On the epoll driver the runtime no longer asks the kernel what it already knows: an `accept` on a
+listener that had no connection, and a `read` or `recv_into` on a stream that had no more bytes,
+wait for epoll's word instead of trying again, so giong-postgres makes three system calls a
+statement where it made four (its throughput did not move by an amount the runs can show), and
+ten waves of 20,000 tasks that give up an `accept` on a silent listener take 0.14 s instead of
+0.79 s (Tokio 1.54: 0.25 s). On epoll and kqueue a waiting `read_from` or send no longer looks
+for itself among the others on its socket: 200,000 `read_from` given up on one socket take 0.37 s
+instead of 12.3 s. Fixed with io_uring: a `read` or `read_from` that was given up, under a
+timeout or in a `select`, could still take the bytes or the datagram that arrived right after it,
+into a buffer nobody read. A change that comes with the fix: with io_uring an operation whose
+future is dropped in the turn it was first polled in is no longer handed to the kernel, so such a
+`write` is not sent, where it usually went out before; and on a kernel without deferred task work
+(Linux 6.0) each read given up costs one system call more. `giong-gateway` serves OpenAI's
+Responses API, `POST /v1/responses`, passed to the model's engine as it is with the queue,
+limits, receipts and failover of the other routes, so OpenAI's models that take function tools on
+that API alone can be given tools through the gateway; no request went to OpenAI's own API
+through the route before this release, the tests run against a mock in the form of OpenAI's
+reference.
+
 ## [1.6.29] - 2026-12-20
 
 `giong-gateway` takes OpenAI's and Anthropic's own APIs as engines (`Engine::OpenAi`,
