@@ -106,11 +106,66 @@ already counted the receives that found their bytes, and the flag for "wake
 these after the batch" shares the word the batch already read for "a receive ran
 out of buffers".
 
+## The same for a `read` into the caller's own buffer
+
+A `read` into a buffer of the caller's is a single operation of the driver,
+like a send or a connect, and it completed in the kernel's order after the
+change above: the load of this folder receives from the pool. `own-read/` is
+that load with `TcpStream::read`: one worker that reads a request into the
+connection's own buffer and answers it with 65,536 new bytes. It showed the
+same picture, more plainly, and at 16 connections too.
+
+A single operation now carries the same rule: when a batch holds the completion
+of one that was submitted by the visit that brought the batch, its task is
+woken after the rest of the batch, in its order among those kept back. The
+driver knows which those are from the place of the operation's entry in the
+submission queue, which it recorded already (for an operation given up before
+the kernel has seen it), against the queue's tail when the batch before was
+through.
+
+`run-own-read.sh <rounds> 3 <connections> 65536`, the same day, machine and
+method; "`main`" is 930b23e8 (the change above does not touch this path).
+
+| | rounds | req/s | p50 µs | p90 µs | p99 µs | p99.9 µs | p99 / p50 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 64 connections: `main`, io_uring | 16 | 72,758 | 860 | 1,030 | 1,561 | 2,228 | 1.81 |
+| `main`, io_uring, again | | 72,386 | 854 | 1,018 | 1,479 | 2,032 | 1.69 |
+| after, io_uring | | 73,068 | 877 | 1,010 | 1,188 | 1,839 | 1.36 |
+| `main`, epoll | | 74,068 | 846 | 987 | 1,151 | 2,185 | 1.33 |
+| 16 connections, second run: `main`, io_uring | 24 | 77,864 | 187 | 261 | 410 | 653 | 2.17 |
+| `main`, io_uring, again | | 77,036 | 192 | 262 | 421 | 610 | 2.15 |
+| after, io_uring | | 79,139 | 192 | 248 | 286 | 519 | 1.48 |
+| `main`, epoll | | 78,078 | 195 | 251 | 292 | 610 | 1.50 |
+| 256 connections: `main`, io_uring | 12 | 76,034 | 3,326 | 3,654 | 4,391 | 6,177 | 1.34 |
+| `main`, io_uring, again | | 73,220 | 3,416 | 3,809 | 4,522 | 6,455 | 1.34 |
+| after, io_uring | | 73,588 | 3,473 | 3,752 | 4,293 | 5,915 | 1.26 |
+| `main`, epoll | | 71,980 | 3,465 | 3,826 | 4,375 | 5,440 | 1.25 |
+
+The ratio p99 / p50 of the change is below both runs of `main` in 13 of 16
+rounds with 64 connections and in 23 of 24 with 16; with 256 in 6 of 12, which
+is no result. The first run with 16 connections (12 rounds,
+`rounds-own-read-16x65536-first.txt`) had the same p99 (413 and 409 µs before,
+306 after, 300 on epoll) and the change 3% under both runs of `main` in
+requests a second (76,908 against 79,711 and 79,158); the second, twice as
+long, has it 2% over both (above both in 10 of the 24 rounds, below both in 5).
+Requests a second are not told apart by these runs.
+
+It costs every single operation a comparison when it completes, and the driver
+one store a batch. `scripts/instr.py measure` against the change above
+(`instr-single.csv` against `instr-after.csv`, medians of three rounds):
+
+| case | io_uring | epoll |
+| --- | --- | --- |
+| `tcp-echo` | +0.13% (4 of 3,038) | +0.00% |
+| `udp-echo` | +0.12% (4 of 3,319) | +0.00% |
+| `http1` | +0.07% | +0.03% |
+| `redis-get` | +0.10% | -0.03% |
+| `conn-churn` | +0.19% (17 of 8,800) | +0.01% |
+
 ## What is not covered
 
-- A `read` into the caller's own buffer and the other single operations keep the
-  kernel's order. They complete while they are submitted too, so the same
-  reasoning applies; no load here uses them, and nothing was measured.
+- An operation with a deadline from a `Scope` (it is submitted with a linked
+  timeout) keeps the kernel's order.
 - Multishot receives (a worker that keeps up) were in arrival order already.
 - The traces show the worker moving between single-shot and multishot receives
   in bursts of about half a second under this load, and two or three kernel

@@ -451,6 +451,10 @@ pub(crate) struct Uring {
     /// they were submitted, kept back until the batch is through
     /// ([`KEPT_BACK`]).
     inline_wakes: Vec<Waker>,
+    /// The submission tail when the last batch of completions was through:
+    /// a single operation with a later mark was submitted since, by the
+    /// visit to the kernel that brought the next batch.
+    entered_from: u32,
     /// Receive completions that brought data since the last park (see
     /// [`Uring::note_busy`]).
     recv_reaped: u32,
@@ -1588,6 +1592,7 @@ impl Uring {
             once_done: 0,
             once_inline: 0,
             inline_wakes: Vec::new(),
+            entered_from: 0,
             recv_reaped: 0,
             #[cfg(test)]
             force_saturation: None,
@@ -2842,6 +2847,8 @@ impl Uring {
             }
             self.pool.refill();
         }
+        // A completion that comes later is of an operation that waited.
+        self.entered_from = self.ring.sq_pushed();
     }
 
     /// What a batch of completions left to do once it is through (the bits
@@ -2970,10 +2977,28 @@ impl Uring {
         let mut orphan_fd = None;
         let remove = match self.ops.get_mut(key) {
             None => false,
-            Some(OpState::Single(lc, ..)) => {
-                let remove;
-                (remove, orphan_fd) = Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
-                remove
+            Some(OpState::Single(lc, _, mark)) => {
+                // Submitted by the visit to the kernel this batch comes
+                // from, and done at once: its task was served in the turn
+                // that just ended, so it goes behind the tasks whose
+                // operations were waiting (see `inline_wakes`).
+                if (mark.wrapping_sub(self.entered_from) as i32) > 0
+                    && !more
+                    && matches!(lc, Lifecycle::Waiting(_))
+                    && (!self.ring.cq_is_empty() || !self.inline_wakes.is_empty())
+                {
+                    if let Lifecycle::Waiting(waker) = mem::replace(lc, Lifecycle::Done(res, flags))
+                    {
+                        self.inline_wakes.push(waker);
+                        self.after_batch |= KEPT_BACK;
+                    }
+                    false
+                } else {
+                    let remove;
+                    (remove, orphan_fd) =
+                        Self::single_cqe(lc, res, flags, more, &mut self.graveyard);
+                    remove
+                }
             }
             Some(OpState::Multi(m)) => {
                 if !more {
@@ -4661,10 +4686,29 @@ mod tests {
     /// A connection whose receive was waiting in the kernel is served before
     /// the connections whose receives the worker has just submitted: it was
     /// not served in the turn before, they were. The kernel posts the two
-    /// kinds the other way round when the receives are single-shot.
+    /// kinds the other way round when the receives are single-shot, on a
+    /// ring with deferred task work: on the other tiers the kernel's order
+    /// already serves the one that waited first, and the test only holds
+    /// the driver to it.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
     fn a_receive_that_waited_is_served_before_those_just_submitted() {
+        the_one_that_waited_is_served_first(false);
+    }
+
+    /// The same for a receive into the caller's own buffer, a single
+    /// operation like any other: one that waited goes before those
+    /// submitted and done in the same visit to the kernel.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_read_that_waited_is_served_before_those_just_submitted() {
+        the_one_that_waited_is_served_first(true);
+    }
+
+    /// Eight connections, each served when bytes arrive, by `read` into a
+    /// buffer of its own (`own_buffer`) or by `recv`: checks the order of
+    /// service of a turn that follows one that left a connection out.
+    fn the_one_that_waited_is_served_first(own_buffer: bool) {
         use crate::driver::Driver;
         use crate::net::TcpListener;
         use std::cell::{Cell, RefCell};
@@ -4724,8 +4768,13 @@ mod tests {
                     let shared = shared.clone();
                     crate::spawn(async move {
                         loop {
-                            let buf = stream.recv().await.unwrap();
-                            if buf.is_empty() {
+                            let closed = if own_buffer {
+                                let (read, _) = stream.read(Vec::with_capacity(16)).await;
+                                read.unwrap() == 0
+                            } else {
+                                stream.recv().await.unwrap().is_empty()
+                            };
+                            if closed {
                                 return;
                             }
                             shared.served.borrow_mut().push(id);
