@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.30] - 2026-12-21
+
 On the epoll driver the runtime no longer asks the kernel what it already knows: an `accept` on a
 listener that had no connection, and a `read` or `recv_into` on a stream that had no more bytes,
 wait for epoll's word instead of trying again, so giong-postgres makes three system calls a
@@ -26,6 +28,52 @@ limits, receipts and failover of the other routes, so OpenAI's models that take 
 that API alone can be given tools through the gateway; no request went to OpenAI's own API
 through the route before this release, the tests run against a mock in the form of OpenAI's
 reference.
+
+### Added
+
+- **giong-gateway**: `POST /v1/responses` (also `/responses`), OpenAI's Responses API,
+  passed to the model's engine as it is, with the queue, limits, receipts and failover
+  of the other routes. Its usage is read for the token limits and metrics, also from a
+  stream's last event when that is longer than 64 KiB. Not translated: an
+  `Engine::Anthropic` backend answers `GIONG-E4409`; the stored-response routes
+  (`/v1/responses/{id}`) are not served. OpenAI's models that take function tools on
+  this API alone (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra` in December 2026) can
+  now be used with tools through the gateway.
+
+### Changed
+
+- **giong**: on the epoll driver, an `accept` on a listener that had no connection, and a
+  `read` or `recv_into` on a stream that had no more bytes, wait without asking the
+  kernel again until epoll reports the socket readable (a `recv` has done so since
+  1.6.19). A client that sends a request and reads the answer into its own buffer made
+  two `recv` calls for it, the first of which found nothing: giong-postgres now makes
+  three system calls a statement where it made four. Tasks that give up an `accept` under
+  a timeout on a silent listener, ten waves of 20,000: 0.79 s → 0.14 s (Tokio 1.54:
+  0.25 s). Throughput of the PostgreSQL client did not move by an amount the runs can
+  show (`bench/results/epoll-asks-once`).
+- **giong**: on the epoll and kqueue drivers, a `read_from` or a send that waits no longer
+  looks for itself among the other operations waiting on its socket when it is dropped or
+  polled again. 200,000 `read_from` given up on one socket: 12.3 s → 0.37 s.
+
+### Fixed
+
+- **giong**: with io_uring, a `read` or `read_from` that was given up, under a timeout or
+  in a `select` for instance, no longer takes the bytes or the datagram that arrive right
+  after it. Two cases lost them into a buffer nobody read. On every kernel: a read
+  dropped in the turn it was first polled in was still handed to the kernel at the end
+  of that turn, with its cancellation behind it, and took what was in the socket by
+  then; it is now withdrawn before the kernel sees it. On a kernel without deferred task
+  work (Linux 6.0): the cancellation of a read the kernel already had waited for the
+  worker's next visit to the kernel, and the kernel completed the read as soon as data
+  came; the cancellation now goes to the kernel when the future is dropped, at one
+  system call for each read given up on those kernels. epoll and kqueue were not
+  affected. What `read`'s documentation says is unchanged: bytes a read had already
+  taken when it was dropped are lost. The withdrawal holds for every operation, not for
+  reads alone: with io_uring a `write`, a `send_to`, a `connect` or a file operation
+  whose future is dropped in the turn it was first polled in is not handed to the
+  kernel any more, so such a write is not sent, where it usually went out before. A
+  close still runs to its end. epoll and kqueue make the attempt at the first poll, as
+  before.
 
 ## [1.6.29] - 2026-12-20
 
@@ -7484,7 +7532,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.29...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.30...HEAD
+[1.6.30]: https://github.com/giong-run/Giong/compare/v1.6.29...v1.6.30
 [1.6.29]: https://github.com/giong-run/Giong/compare/v1.6.28...v1.6.29
 [1.6.28]: https://github.com/giong-run/Giong/compare/v1.6.27...v1.6.28
 [1.6.27]: https://github.com/giong-run/Giong/compare/v1.6.26...v1.6.27
