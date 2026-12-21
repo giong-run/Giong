@@ -1,0 +1,21 @@
+run 1
+main turns {'multi': 24, 'single': 5106}
+  single: n 283850 p50 975 p90 1106 p99 1785 (p99/p50 1.83); skipped one turn 1.06%: old pos p50 62, new pos p10 59 p50 62 p90 63; their cycle p50 1857 us
+  all cycles p50 975 p99 1785
+after turns {'single': 5622, 'multi': 507}
+  single: n 307881 p50 762 p90 969 p99 1192 (p99/p50 1.56); skipped one turn 0.79%: old pos p50 46, new pos p10 0 p50 2 p90 10; their cycle p50 968 us
+  all cycles p50 763 p99 1294
+run 2
+main turns {'single': 5210, 'multi': 120}
+  single: n 286906 p50 950 p90 1081 p99 1688 (p99/p50 1.78); skipped one turn 1.56%: old pos p50 58, new pos p10 53 p50 58 p90 62; their cycle p50 1652 us
+  all cycles p50 950 p99 1741
+after turns {'multi': 47, 'single': 5320}
+  single: n 297673 p50 958 p90 1127 p99 1631 (p99/p50 1.70); skipped one turn 0.22%: old pos p50 57, new pos p10 0 p50 1 p90 10; their cycle p50 965 us
+  all cycles p50 956 p99 1644
+run 3
+main turns {'single': 6010, 'multi': 167}
+  single: n 331583 p50 757 p90 965 p99 1404 (p99/p50 1.85); skipped one turn 1.57%: old pos p50 59, new pos p10 55 p50 59 p90 62; their cycle p50 1311 us
+  all cycles p50 763 p99 1436
+after turns {'multi': 119, 'single': 5091}
+  single: n 284158 p50 965 p90 1091 p99 1250 (p99/p50 1.29); skipped one turn 0.21%: old pos p50 43, new pos p10 0 p50 3 p90 14; their cycle p50 1219 us
+  all cycles p50 964 p99 1259

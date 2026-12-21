@@ -65,6 +65,12 @@ const UD_LINK: u64 = u64::MAX - 3;
 /// a generation of its own, so such a cancel finds nothing.
 const LINKED: u64 = 1 << 62;
 
+/// In `Uring::after_batch`: a receive ran out of pool buffers during the
+/// current batch.
+const STARVED: u8 = 1;
+/// In `Uring::after_batch`: wakers wait in `Uring::inline_wakes`.
+const KEPT_BACK: u8 = 2;
+
 /// The fewest operations in flight for which the slots of a batch of
 /// completions are prefetched (see `Uring::prefetch_ops`).
 const OPS_PREFETCH_MIN: usize = 256;
@@ -413,8 +419,9 @@ pub(crate) struct Uring {
     pool: Rc<BufPool>,
     /// Multishot receives to pause once the current batch is dispatched.
     to_pause: Vec<usize>,
-    /// A receive ran out of pool buffers during the current batch.
-    starved: bool,
+    /// What the current batch of completions leaves to do once it is
+    /// through: [`STARVED`], [`KEPT_BACK`].
+    after_batch: u8,
     /// Single-shot stream receives that wait for a whole pool buffer (see
     /// [`Uring::defer_recv`]).
     starved_recvs: Starved,
@@ -440,6 +447,10 @@ pub(crate) struct Uring {
     /// (see [`Uring::note_busy`]).
     once_done: u32,
     once_inline: u32,
+    /// The wakers of the receives of this batch that found their data when
+    /// they were submitted, kept back until the batch is through
+    /// ([`KEPT_BACK`]).
+    inline_wakes: Vec<Waker>,
     /// Receive completions that brought data since the last park (see
     /// [`Uring::note_busy`]).
     recv_reaped: u32,
@@ -1565,7 +1576,7 @@ impl Uring {
             pending_closes: 0,
             pool,
             to_pause: Vec::new(),
-            starved: false,
+            after_batch: 0,
             starved_recvs: Starved::default(),
             whole_dry: u64::MAX,
             #[cfg(test)]
@@ -1576,6 +1587,7 @@ impl Uring {
             once_now: recv_mode == RecvMode::Single,
             once_done: 0,
             once_inline: 0,
+            inline_wakes: Vec::new(),
             recv_reaped: 0,
             #[cfg(test)]
             force_saturation: None,
@@ -2821,13 +2833,29 @@ impl Uring {
             // Free buffers that are not in the ring yet go in before the
             // kernel can take more; only when there are none is the data of
             // streams nobody is reading moved out of the pool.
-            if mem::take(&mut self.starved) && self.pool.no_spare() {
-                self.evacuate();
+            let after = mem::take(&mut self.after_batch);
+            if after != 0 {
+                self.after_batch(after);
             }
             if self.heap_queued != 0 || self.heap_pressure || self.pool.packed_starved() {
                 self.check_heap();
             }
             self.pool.refill();
+        }
+    }
+
+    /// What a batch of completions left to do once it is through (the bits
+    /// of `after_batch`). Rare: out of line.
+    #[cold]
+    #[inline(never)]
+    fn after_batch(&mut self, after: u8) {
+        if after & KEPT_BACK != 0 {
+            for waker in self.inline_wakes.drain(..) {
+                waker.wake();
+            }
+        }
+        if after & STARVED != 0 && self.pool.no_spare() {
+            self.evacuate();
         }
     }
 
@@ -2956,6 +2984,19 @@ impl Uring {
                         self.once_done = self.once_done.saturating_add(1);
                         if m.armed_turn == self.turn as u32 {
                             self.once_inline = self.once_inline.saturating_add(1);
+                            // The kernel posts the completions of what this
+                            // visit submitted before those of operations
+                            // that were waiting in it, although the tasks
+                            // behind the second kind have waited longer:
+                            // they were not served in the turn that just
+                            // ended. So this one's task is woken after the
+                            // rest of the batch, in its order among its kind.
+                            if !self.ring.cq_is_empty() || !self.inline_wakes.is_empty() {
+                                if let Some(waker) = m.waker.take() {
+                                    self.inline_wakes.push(waker);
+                                    self.after_batch |= KEPT_BACK;
+                                }
+                            }
                         }
                     }
                 }
@@ -2988,7 +3029,7 @@ impl Uring {
                         // next poll re-arms); keep more buffers in the ring,
                         // and free up buffers after this batch.
                         self.pool.ran_dry(m.ring);
-                        self.starved = true;
+                        self.after_batch |= STARVED;
                         if m.ring == RingId::Whole {
                             // Receives of one buffer armed in this turn
                             // wait for theirs (see `defer_recv`).
@@ -4610,6 +4651,169 @@ mod tests {
         match run {
             // Blocked (Docker's seccomp profile, gVisor), missing or too old
             // (5.15): no io_uring worker to test.
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
+    /// A connection whose receive was waiting in the kernel is served before
+    /// the connections whose receives the worker has just submitted: it was
+    /// not served in the turn before, they were. The kernel posts the two
+    /// kinds the other way round when the receives are single-shot.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_receive_that_waited_is_served_before_those_just_submitted() {
+        use crate::driver::Driver;
+        use crate::net::TcpListener;
+        use std::cell::{Cell, RefCell};
+        use std::future::poll_fn;
+        use std::io::Write;
+        use std::rc::Rc;
+        use std::task::Poll;
+
+        const STREAMS: usize = 8;
+        const ROUNDS: usize = 24;
+
+        /// What the connections share with the test.
+        struct Shared {
+            /// The peers, written to with blocking calls: the bytes are in
+            /// the server's socket when the call returns.
+            clients: RefCell<Vec<std::net::TcpStream>>,
+            /// The order in which the connections were served.
+            served: RefCell<Vec<usize>>,
+            /// The connection left out of this round's first turn, while
+            /// that turn has not written to it yet.
+            left_out: Cell<Option<usize>>,
+            /// Connections that still answer themselves in this round.
+            again: RefCell<[bool; STREAMS]>,
+            test: Cell<Option<Waker>>,
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                let single = crate::runtime::with_worker(|w| match &mut *w.driver.borrow_mut() {
+                    Driver::Uring(u) => {
+                        u.force_saturation = Some(true);
+                        u.once_now = true;
+                        true
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                });
+                if !single {
+                    eprintln!("skipped: needs io_uring");
+                    return;
+                }
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let shared = Rc::new(Shared {
+                    clients: RefCell::new(Vec::new()),
+                    served: RefCell::new(Vec::new()),
+                    left_out: Cell::new(None),
+                    again: RefCell::new([false; STREAMS]),
+                    test: Cell::new(None),
+                });
+                for id in 0..STREAMS {
+                    let client = std::net::TcpStream::connect(addr).unwrap();
+                    client.set_nodelay(true).unwrap();
+                    shared.clients.borrow_mut().push(client);
+                    let stream = listener.accept().await.unwrap();
+                    let shared = shared.clone();
+                    crate::spawn(async move {
+                        loop {
+                            let buf = stream.recv().await.unwrap();
+                            if buf.is_empty() {
+                                return;
+                            }
+                            shared.served.borrow_mut().push(id);
+                            let mut clients = shared.clients.borrow_mut();
+                            // The first connection of the turn sends to the
+                            // one left out, whose receive is in the kernel.
+                            if let Some(left_out) = shared.left_out.take() {
+                                clients[left_out].write_all(b"late").unwrap();
+                            }
+                            // Each sends itself more before it goes back to
+                            // its receive: that receive finds the bytes when
+                            // the worker submits it, at the end of the turn.
+                            if mem::take(&mut shared.again.borrow_mut()[id]) {
+                                clients[id].write_all(b"again").unwrap();
+                            }
+                            drop(clients);
+                            if let Some(waker) = shared.test.take() {
+                                waker.wake();
+                            }
+                        }
+                    });
+                }
+                let wait_for = |n: usize| {
+                    let shared = shared.clone();
+                    poll_fn(move |cx| {
+                        if shared.served.borrow().len() >= n {
+                            return Poll::Ready(());
+                        }
+                        shared.test.set(Some(cx.waker().clone()));
+                        Poll::Pending
+                    })
+                };
+                // Every receive is in the kernel, waiting, single-shot.
+                for round in 0..2 {
+                    for client in shared.clients.borrow_mut().iter_mut() {
+                        client.write_all(b"warm").unwrap();
+                    }
+                    wait_for((round + 1) * STREAMS).await;
+                    crate::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                for round in 0..ROUNDS {
+                    shared.served.borrow_mut().clear();
+                    if round % 3 == 2 {
+                        // Nobody is left out: two turns serve everyone, and
+                        // every receive of the second is of the one kind,
+                        // which keeps its order.
+                        *shared.again.borrow_mut() = [true; STREAMS];
+                        for client in shared.clients.borrow_mut().iter_mut() {
+                            client.write_all(b"first").unwrap();
+                        }
+                        wait_for(2 * STREAMS).await;
+                        let served = shared.served.borrow().clone();
+                        assert_eq!(
+                            served[..STREAMS],
+                            served[STREAMS..],
+                            "round {round}: served in the order {served:?}"
+                        );
+                        crate::time::sleep(Duration::from_millis(2)).await;
+                        continue;
+                    }
+                    let waited = round % STREAMS;
+                    shared.left_out.set(Some(waited));
+                    *shared.again.borrow_mut() = [true; STREAMS];
+                    shared.again.borrow_mut()[waited] = false;
+                    // One turn serves every connection but one.
+                    for (id, client) in shared.clients.borrow_mut().iter_mut().enumerate() {
+                        if id != waited {
+                            client.write_all(b"first").unwrap();
+                        }
+                    }
+                    // The next serves all of them: the one left out first.
+                    wait_for(2 * STREAMS - 1).await;
+                    let served = shared.served.borrow().clone();
+                    assert!(
+                        !served[..STREAMS - 1].contains(&waited),
+                        "round {round}: served in the order {served:?}"
+                    );
+                    assert_eq!(
+                        served[STREAMS - 1],
+                        waited,
+                        "round {round}: served in the order {served:?}"
+                    );
+                    crate::time::sleep(Duration::from_millis(2)).await;
+                }
+                shared.clients.borrow_mut().clear();
+            });
+        match run {
             Err(e) if crate::driver::io_uring_unusable(&e) => {
                 eprintln!("skipped: {e}");
             }
