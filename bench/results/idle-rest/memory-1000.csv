@@ -1,0 +1,21 @@
+variant,round,conns,resident_b,kernel_wait_b,io_kiocb,kmalloc-512,kmalloc-96,eventpoll_epi,anon_vma_chain
+main,0,1000,352.26,853.66,251.90,507.39,94.37,112.00,0.90
+address,0,1000,339.97,854.34,251.90,507.39,95.04,108.16,0.90
+rest,0,1000,348.16,263.65,266.24,-4.61,2.02,133.38,0.90
+main-again,0,1000,348.16,854.14,251.90,507.39,94.85,141.44,0.83
+epoll,0,1000,397.31,347.01,0.00,4.10,3.07,282.11,64.90
+address,1,1000,348.16,857.54,251.90,506.37,99.26,140.42,0.90
+rest,1,1000,344.06,265.60,268.29,-4.61,1.92,-1538.69,0.90
+main-again,1,1000,344.06,855.58,251.90,507.39,96.29,206.85,0.90
+epoll,1,1000,397.31,398.46,0.00,4.61,1.06,333.57,64.90
+main,1,1000,364.54,854.75,251.90,506.37,96.48,206.85,0.90
+rest,2,1000,339.97,263.17,266.24,-4.61,1.54,126.85,0.90
+main-again,2,1000,348.16,854.34,251.90,507.39,95.04,1.28,0.90
+epoll,2,1000,389.12,322.30,0.00,4.10,-0.29,257.41,64.90
+main,2,1000,352.26,854.14,251.90,507.39,94.85,208.90,0.90
+address,2,1000,352.26,855.58,251.90,507.39,96.29,206.59,0.90
+# median main: resident_b 352.3, kernel_wait_b 854.1, io_kiocb 251.9, kmalloc-512 507.4, kmalloc-96 94.8, eventpoll_epi 206.8, anon_vma_chain 0.9
+# median address: resident_b 348.2, kernel_wait_b 855.6, io_kiocb 251.9, kmalloc-512 507.4, kmalloc-96 96.3, eventpoll_epi 140.4, anon_vma_chain 0.9
+# median rest: resident_b 344.1, kernel_wait_b 263.6, io_kiocb 266.2, kmalloc-512 -4.6, kmalloc-96 1.9, eventpoll_epi 126.8, anon_vma_chain 0.9
+# median main-again: resident_b 348.2, kernel_wait_b 854.3, io_kiocb 251.9, kmalloc-512 507.4, kmalloc-96 95.0, eventpoll_epi 141.4, anon_vma_chain 0.9
+# median epoll: resident_b 397.3, kernel_wait_b 347.0, io_kiocb 0.0, kmalloc-512 4.1, kmalloc-96 1.1, eventpoll_epi 282.1, anon_vma_chain 64.9

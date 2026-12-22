@@ -64,6 +64,10 @@ const UD_LINK: u64 = u64::MAX - 3;
 /// (#724). A linked operation's `user_data` is never a plain key and carries
 /// a generation of its own, so such a cancel finds nothing.
 const LINKED: u64 = 1 << 62;
+/// Marks the `user_data` of the poll request that stands in for the receive
+/// of a stream at rest (see [`Uring::rest_multi`]): `WATCH | key`. The keys
+/// stay far below the `UD_*` values.
+const WATCH: u64 = 1 << 63;
 
 /// In `Uring::after_batch`: a receive ran out of pool buffers during the
 /// current batch.
@@ -320,11 +324,46 @@ struct Multi {
     /// waits in [`Uring::starved_recvs`] for a whole pool buffer. Nothing of
     /// it is in the kernel.
     deferred: bool,
+    /// Whether the stream is at rest (see [`Uring::rest_multi`]).
+    rest: Rest,
     /// The turn of the park that submits the receive, for a single-shot
     /// stream receive (see [`Uring::note_busy`]). While the receive is
     /// `deferred`, its sequence number in [`Uring::starved_recvs`] instead
     /// (see [`Starved`]).
     armed_turn: u32,
+}
+
+/// How a stream waits for its next bytes when that is not a receive in the
+/// kernel (see [`Uring::rest_multi`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rest {
+    /// With a receive.
+    No,
+    /// With a poll request, as [`Expected`](Self::Expected) said.
+    Watching,
+    /// With a poll request, and the wait has been long. Its receive may
+    /// still be in flight, being cancelled ([`Multi::armed`]).
+    Resting,
+    /// `Watching`'s poll request completed: the next arming reads the
+    /// socket itself.
+    Woken,
+    /// `Resting`'s poll request completed: so does this one's.
+    Rested,
+    /// The last wait was long, so the next one is expected to be: it
+    /// starts as a poll request.
+    Expected,
+}
+
+impl Rest {
+    /// A poll request is in the kernel.
+    fn polls(self) -> bool {
+        matches!(self, Rest::Watching | Rest::Resting)
+    }
+
+    /// The next arming is not simply a receive.
+    fn pending(self) -> bool {
+        matches!(self, Rest::Woken | Rest::Rested | Rest::Expected)
+    }
 }
 
 /// A single-shot stream receive that waits for a whole pool buffer: the
@@ -507,6 +546,12 @@ pub(crate) struct Uring {
     /// waits in the queue then comes too late for what arrives meanwhile,
     /// so [`cancel_op`](Self::cancel_op) hands it to the kernel at once.
     cancels_at_once: bool,
+    /// Streams that wait a long time rest (see [`Uring::rest_multi`]): not
+    /// on a kernel that can lose a poll request.
+    rests: bool,
+    /// Streams whose next arming is not simply a receive
+    /// ([`Rest::pending`]).
+    rested: usize,
     /// The smallest send that goes out without a copy, with
     /// [`IoUringFeature::ZeroCopySend`].
     zero_copy_min: Option<usize>,
@@ -1578,6 +1623,8 @@ impl Uring {
             features,
             registered_ring,
             getevents: getevents_flags(ring.params().features()),
+            rested: 0,
+            rests: tracks_every_poll(),
             cancels_at_once: ring.params().flags() & uring::setup::DEFER_TASKRUN == 0,
             zero_copy_min,
             send_to,
@@ -1879,6 +1926,7 @@ impl Uring {
             bundle: false,
             orphan: false,
             deferred: false,
+            rest: Rest::No,
             armed_turn: 0,
         }))
     }
@@ -1927,6 +1975,13 @@ impl Uring {
     }
 
     pub(crate) fn arm_multi(&mut self, key: usize, io: MultiIo) {
+        if self.rested != 0 {
+            if let MultiIo::Recv { fd, .. } = io {
+                if self.arm_rested(key, fd) {
+                    return;
+                }
+            }
+        }
         let stream_ring = self.stream_ring();
         let datagrams = matches!(io, MultiIo::RecvMsg { .. });
         let io = match io {
@@ -2146,6 +2201,157 @@ impl Uring {
         }
     }
 
+    /// Puts stream receive `key` on `fd` at rest: its connection is about to
+    /// wait a long time. A receive that waits in the kernel holds about
+    /// 860 bytes there (the request, 256; the message header it was
+    /// prepared with, 512; its entry in the socket's wait queue, 96), a poll
+    /// request the first 256 only. So a poll request goes in, and the
+    /// receive is cancelled, in one visit to the kernel.
+    ///
+    /// What the receive takes before the cancellation reaches it is queued
+    /// as always, and nothing is read out of order: while the receive is in
+    /// flight its completion alone lets the reader go on. When the poll
+    /// request completes, the reader is woken, and as it arms its receive
+    /// the data is read at once ([`arm_rested`](Self::arm_rested)).
+    ///
+    /// The kernel searches for the request to cancel in a table of at most
+    /// 256 lists, past all that were armed after it: with thousands of
+    /// connections that search cost more than the rest of the wake-up. So
+    /// a stream that has rested waits with a poll request from the start
+    /// the next time, and again for as long as its waits are long.
+    pub(crate) fn rest_multi(&mut self, key: usize, fd: RawFd) {
+        self.shrink_multi(key);
+        if !self.rests {
+            return;
+        }
+        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+            return;
+        };
+        if m.rest.polls() {
+            m.rest = Rest::Resting;
+            return;
+        }
+        if m.kind != MultiKind::Recv
+            || m.datagrams
+            || !m.armed
+            || m.deferred
+            || m.pausing
+            || m.rest.pending()
+            || !m.queue.is_empty()
+        {
+            return;
+        }
+        m.pausing = true;
+        m.rest = Rest::Resting;
+        self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE));
+        self.watch(key, fd);
+    }
+
+    /// Submits the poll request of stream `key` on `fd`.
+    fn watch(&mut self, key: usize, fd: RawFd) {
+        let events = (libc::POLLIN | libc::POLLRDHUP) as u32;
+        self.push(Sqe::poll_add(fd, events).user_data(WATCH | key as u64));
+    }
+
+    /// The poll request of stream `key` at rest completed: there is
+    /// something to read, or it was cancelled.
+    fn watched(&mut self, key: usize) {
+        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+            debug_assert!(false, "giong: a poll request outlived its stream");
+            return;
+        };
+        if m.orphan {
+            m.rest = Rest::No;
+            if !m.armed {
+                self.ops.remove(key);
+            }
+            return;
+        }
+        // Submitted by this visit to the kernel, and done at once: its task
+        // goes behind those that were waiting, as after a receive (see
+        // `dispatch`).
+        let at_once = m.rest == Rest::Watching && m.armed_turn == self.turn as u32;
+        m.rest = match m.rest {
+            Rest::Watching => Rest::Woken,
+            _ => Rest::Rested,
+        };
+        self.rested += 1;
+        if m.armed {
+            // The receive is still in flight: its completion wakes the
+            // reader.
+            return;
+        }
+        if let Some(waker) = m.waker.take() {
+            if at_once && (!self.ring.cq_is_empty() || !self.inline_wakes.is_empty()) {
+                self.inline_wakes.push(waker);
+                self.after_batch |= KEPT_BACK;
+            } else {
+                waker.wake();
+            }
+        }
+    }
+
+    /// The receive of stream `key` on `fd` is about to be armed. If the
+    /// stream was at rest, and its poll request has said that there is
+    /// something to read, it is read here, into a buffer the kernel does
+    /// not hold, and queued: a receive through the ring would find it too,
+    /// one visit to the kernel later. If its next wait is expected to be
+    /// long, a poll request goes in instead of the receive. `false` if the
+    /// receive is to be armed after all.
+    #[cold]
+    #[inline(never)]
+    fn arm_rested(&mut self, key: usize, fd: RawFd) -> bool {
+        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+            return false;
+        };
+        if !m.rest.pending() {
+            return false;
+        }
+        let was = mem::replace(&mut m.rest, Rest::No);
+        self.rested -= 1;
+        if was == Rest::Expected {
+            m.rest = Rest::Watching;
+            m.armed_turn = self.turn.wrapping_add(1) as u32;
+            self.watch(key, fd);
+            return true;
+        }
+        let Some((bid, ptr, len)) = self.pool.next_free() else {
+            return false;
+        };
+        let res = loop {
+            // SAFETY: `ptr` is a free pool buffer of `len` bytes, which no
+            // ring holds, so the kernel writes nothing else to it.
+            let n = unsafe { libc::recv(fd, ptr.cast(), len, libc::MSG_DONTWAIT) };
+            if n >= 0 {
+                break n as i32;
+            }
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::EAGAIN) | None => return false,
+                Some(e) => break -e,
+            }
+        };
+        // A full buffer: more is waiting, and the receives that follow take
+        // it as ever.
+        if was == Rest::Rested && res > 0 && (res as usize) < len {
+            m.rest = Rest::Expected;
+            self.rested += 1;
+        }
+        m.queue.push_back(if res > 0 {
+            self.pool.take_spare();
+            self.pooled_queued += 1;
+            Queued::Piece {
+                bid,
+                off: 0,
+                len: res as u32,
+                turn: self.turn as u32,
+            }
+        } else {
+            Queued::Raw(res)
+        });
+        true
+    }
+
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
             panic!("giong: polling an invalid multishot operation");
@@ -2167,7 +2373,7 @@ impl Uring {
             }
             None => {}
         }
-        if !m.armed {
+        if !m.armed && !m.rest.polls() {
             return MultiPoll::NeedArm;
         }
         match &mut m.waker {
@@ -2184,6 +2390,10 @@ impl Uring {
         let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
             return;
         };
+        if m.rest.polls() {
+            self.push(Sqe::async_cancel(WATCH | key as u64).user_data(UD_IGNORE));
+            return;
+        }
         if !m.armed || m.pausing {
             return;
         }
@@ -2243,6 +2453,11 @@ impl Uring {
         // A receive that waits for a buffer is not in the kernel.
         let armed = m.armed && !m.deferred;
         let deferred = m.deferred;
+        let watching = m.rest.polls();
+        if m.rest.pending() {
+            m.rest = Rest::No;
+            self.rested -= 1;
+        }
         let queued = mem::take(&mut m.queue);
         m.waker = None;
         m.orphan = true;
@@ -2257,8 +2472,13 @@ impl Uring {
         if deferred {
             self.leave_starved(key);
         }
+        if watching {
+            self.push(Sqe::async_cancel(WATCH | key as u64).user_data(UD_IGNORE));
+        }
         if !armed {
-            self.ops.remove(key);
+            if !watching {
+                self.ops.remove(key);
+            }
         } else {
             // Still in flight: stop it; the entry is removed by its final CQE.
             // Always ask, even if a pause is already under way — a redundant
@@ -3084,7 +3304,8 @@ impl Uring {
                 };
                 if m.orphan {
                     Self::release(&self.pool, m.kind, item);
-                    !more
+                    // (A poll request of a stream at rest goes last.)
+                    !more && !m.rest.polls()
                 } else {
                     let paused = !more && mem::replace(&mut m.pausing, false);
                     let recv = m.kind == MultiKind::Recv;
@@ -3107,6 +3328,10 @@ impl Uring {
                     } else if paused && res == -libc::ECANCELED {
                         // The cancellation we asked for when pausing.
                         Self::release(&self.pool, m.kind, item);
+                        if m.rest.polls() {
+                            // At rest: the poll request wakes the reader.
+                            return;
+                        }
                     } else {
                         let limit = match m.kind {
                             MultiKind::Accept => ACCEPT_BACKLOG_LIMIT,
@@ -3184,6 +3409,7 @@ impl Uring {
             UD_IGNORE => {}
             UD_WAKE => self.wake_armed = false,
             UD_CLOSE => self.pending_closes -= 1,
+            watch if watch & WATCH != 0 => self.watched((watch & !WATCH) as usize),
             linked => self.dispatch_linked(linked, res, flags, more),
         }
     }
@@ -5398,6 +5624,415 @@ mod tests {
             }
             other => other.unwrap(),
         }
+    }
+
+    /// The only multishot receive the worker has: how it waits.
+    fn the_rest() -> (Rest, bool) {
+        crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+            crate::driver::Driver::Uring(u) => {
+                let mut all = u.ops.iter().filter_map(|op| match op {
+                    OpState::Multi(m) if m.kind == MultiKind::Recv => Some((m.rest, m.armed)),
+                    _ => None,
+                });
+                let one = all.next().expect("no stream receives");
+                assert!(all.next().is_none(), "more than one stream receives");
+                one
+            }
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        })
+    }
+
+    /// How many streams the next arming of a receive has to look out for.
+    fn streams_rested() -> usize {
+        crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+            crate::driver::Driver::Uring(u) => u.rested,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        })
+    }
+
+    /// Runs `test` on io_uring with a connected pair of streams, of which
+    /// the first is the one under test, unless streams never rest here.
+    fn at_rest<F: std::future::Future<Output = ()>>(
+        test: impl FnOnce(crate::net::TcpStream, std::net::TcpStream) -> F,
+    ) {
+        at_rest_with(64, test);
+    }
+
+    /// [`at_rest`] with a pool of `buffers`. The ring of whole buffers
+    /// starts with sixteen: where it is the only one, a pool of eight has
+    /// none to spare, and a stream that rested goes back to a receive.
+    fn at_rest_with<F: std::future::Future<Output = ()>>(
+        buffers: usize,
+        test: impl FnOnce(crate::net::TcpStream, std::net::TcpStream) -> F,
+    ) {
+        if !tracks_every_poll() {
+            eprintln!("skipped: this kernel can lose a poll request");
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_nodelay(true).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(buffers, 1024)
+            .block_on(async move {
+                test(crate::net::TcpStream::from_std(stream), peer).await;
+                assert_eq!(streams_rested(), 0, "of streams that are gone");
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => eprintln!("skipped: {e}"),
+            other => other.unwrap(),
+        }
+    }
+
+    /// Lets `stream` wait for data long enough for the kernel to have what
+    /// it waits with, going to rest on the way if `rest` says so.
+    async fn wait_a_while(stream: &crate::net::TcpStream, rest: bool) {
+        use crate::time::timeout;
+        for rest in [rest, false] {
+            let waited = timeout(Duration::from_millis(3), async {
+                std::future::poll_fn(|cx| {
+                    let poll = stream.poll_recv(cx);
+                    if rest && poll.is_pending() {
+                        stream.recv_idle();
+                    }
+                    poll
+                })
+                .await
+            });
+            assert!(waited.await.is_err(), "received what nobody sent");
+        }
+    }
+
+    /// A stream at rest has a poll request in the kernel instead of its
+    /// receive; what comes is read and handed out; it waits the same way
+    /// from the start the next time, and with a receive again once a wait
+    /// was short.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_at_rest_waits_with_a_poll_request() {
+        use std::io::Write as _;
+        at_rest(|stream, mut peer| async move {
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::No, true));
+            wait_a_while(&stream, true).await;
+            assert_eq!(the_rest(), (Rest::Resting, false));
+            peer.write_all(b"one").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"one");
+            assert_eq!(the_rest(), (Rest::Expected, false));
+            // Long again.
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::Watching, false));
+            wait_a_while(&stream, true).await;
+            assert_eq!(the_rest(), (Rest::Resting, false));
+            peer.write_all(b"two").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"two");
+            // Short this time.
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::Watching, false));
+            peer.write_all(b"three").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"three");
+            assert_eq!(the_rest(), (Rest::No, false));
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::No, true));
+            // More than one buffer: the rest of it comes through receives.
+            wait_a_while(&stream, true).await;
+            peer.write_all(&[7; 5000]).unwrap();
+            let mut got = 0;
+            while got < 5000 {
+                let data = stream.recv().await.unwrap();
+                assert!(data.iter().all(|&b| b == 7));
+                got += data.len();
+                assert_eq!(the_rest().0, Rest::No);
+            }
+        });
+    }
+
+    /// The end of the stream and a reset reach a stream at rest.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_at_rest_sees_its_peer_leave() {
+        at_rest(|stream, peer| async move {
+            wait_a_while(&stream, true).await;
+            drop(peer);
+            assert!(stream.recv().await.unwrap().is_empty());
+        });
+        at_rest(|stream, peer| async move {
+            wait_a_while(&stream, true).await;
+            socket_linger_zero(&peer);
+            drop(peer);
+            let err = stream.recv().await.map(|_| ()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        });
+    }
+
+    /// Closing `socket` resets its connection.
+    fn socket_linger_zero(socket: &std::net::TcpStream) {
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the option's value is a `linger` of the size given.
+        let res = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(res, 0);
+    }
+
+    /// A stream dropped at rest, whether or not the kernel has seen that it
+    /// is, closes its socket and leaves nothing in the driver.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_dropped_at_rest_leaves_nothing_behind() {
+        use std::io::{Read as _, Write as _};
+        for seen in [true, false] {
+            for woken in [true, false] {
+                at_rest(|stream, mut peer| async move {
+                    wait_a_while(&stream, seen).await;
+                    stream.recv_idle();
+                    if woken {
+                        peer.write_all(b"x").unwrap();
+                        if seen {
+                            crate::time::sleep(Duration::from_millis(3)).await;
+                        }
+                    }
+                    drop(stream);
+                    for _ in 0..1000 {
+                        // (First: the socket is closed by the next park.)
+                        crate::time::sleep(Duration::from_millis(1)).await;
+                        if crate::observe::worker_stats().tracked_ops == 0 {
+                            break;
+                        }
+                    }
+                    assert_eq!(crate::observe::worker_stats().tracked_ops, 0);
+                    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    match peer.read(&mut [0; 8]) {
+                        Ok(0) => {}
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                        other => panic!("the socket is still open: {other:?}"),
+                    }
+                });
+            }
+        }
+    }
+
+    /// A stream dropped between its rest and its next wait is forgotten too.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_dropped_after_its_rest_is_not_counted() {
+        use std::io::Write as _;
+        at_rest(|stream, mut peer| async move {
+            wait_a_while(&stream, true).await;
+            peer.write_all(b"x").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"x");
+            assert_eq!(the_rest(), (Rest::Expected, false));
+            assert_eq!(streams_rested(), 1);
+        });
+    }
+
+    /// A receive that is started again, because the end of the stream came
+    /// without word (`StreamSocket::end_was_missed`), is one at rest too.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_at_rest_starts_its_wait_again() {
+        use std::io::Write as _;
+        at_rest(|stream, mut peer| async move {
+            wait_a_while(&stream, true).await;
+            crate::runtime::with_worker(|w| match &mut *w.driver.borrow_mut() {
+                crate::driver::Driver::Uring(u) => {
+                    let mut keys = (0..64).filter(|&key| {
+                        matches!(u.ops.get_mut(key), Some(OpState::Multi(m)) if m.rest.polls())
+                    });
+                    let key = keys.next().expect("a stream at rest");
+                    drop(keys);
+                    u.restart_multi(key);
+                }
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            });
+            crate::time::sleep(Duration::from_millis(3)).await;
+            assert_eq!(the_rest(), (Rest::Rested, false));
+            // Nothing to read: it waits with a receive.
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::No, true));
+            peer.write_all(b"x").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"x");
+        });
+    }
+
+    /// Of streams that wait with a poll request, one whose bytes came while
+    /// it waited is served before those that found theirs as they began to
+    /// wait: the order that receives keep, see
+    /// `a_receive_that_waited_is_served_before_those_just_submitted`. (Unix
+    /// sockets for the reason given there.)
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_at_rest_that_waited_is_served_first() {
+        use std::cell::{Cell, RefCell};
+        use std::io::Write as _;
+        use std::rc::Rc;
+        const STREAMS: usize = 8;
+        at_rest(|_, _| async {
+            for left_out in 0..STREAMS {
+                let (peers, streams): (Vec<_>, Vec<_>) = (0..STREAMS)
+                    .map(|_| {
+                        let (peer, stream) = std::os::unix::net::UnixStream::pair().unwrap();
+                        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(stream));
+                        (peer, crate::net::TcpStream::from_std(stream))
+                    })
+                    .unzip();
+                let peers = Rc::new(peers);
+                let served = Rc::new(RefCell::new(Vec::new()));
+                let late = Rc::new(Cell::new(false));
+                let mut tasks = Vec::new();
+                for (id, stream) in streams.into_iter().enumerate() {
+                    let (peers, served, late) = (peers.clone(), served.clone(), late.clone());
+                    tasks.push(crate::spawn(async move {
+                        wait_a_while(&stream, true).await;
+                        stream.recv().await.unwrap();
+                        served.borrow_mut().push(id);
+                        if id == left_out {
+                            return;
+                        }
+                        // The first of this turn sends to the one left out,
+                        // which waits in the kernel. Each sends to itself
+                        // before it waits again.
+                        if !late.replace(true) {
+                            (&peers[left_out]).write_all(b"late").unwrap();
+                        }
+                        (&peers[id]).write_all(b"again").unwrap();
+                        stream.recv().await.unwrap();
+                        served.borrow_mut().push(id);
+                    }));
+                }
+                crate::time::sleep(Duration::from_millis(20)).await;
+                for (id, mut peer) in peers.iter().enumerate() {
+                    if id != left_out {
+                        peer.write_all(b"first").unwrap();
+                    }
+                }
+                for task in tasks {
+                    task.await.unwrap();
+                }
+                let served = served.borrow();
+                assert_eq!(served.len(), 2 * STREAMS - 1);
+                assert_eq!(
+                    served[STREAMS - 1],
+                    left_out,
+                    "served in the order {served:?}"
+                );
+            }
+        });
+    }
+
+    /// Whatever moment a stream goes to rest at, with its peer sending
+    /// meanwhile, and whichever way it is read: every byte arrives once,
+    /// in order.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn streams_that_rest_at_any_moment_lose_and_reorder_nothing() {
+        use crate::time::timeout;
+        use std::io::Write as _;
+        const BYTES: usize = 400_000;
+        for (buffers, threaded) in [(8, false), (8, true), (64, false), (64, true)] {
+            at_rest_with(buffers, |stream, mut peer| async move {
+                let mut random = 0x9e37_79b9_7f4a_7c15u64;
+                let mut next = move |below: usize| {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    (random >> 33) as usize % below
+                };
+                let sent: Vec<u8> = (0..BYTES).map(|i| (i % 251) as u8).collect();
+                let mut unsent = Some((peer.try_clone().unwrap(), 0));
+                let writer = threaded.then(|| {
+                    unsent = None;
+                    let sent = sent.clone();
+                    std::thread::spawn(move || {
+                        let mut at = 0;
+                        while at < BYTES {
+                            let n = (1 + at * 7 % 1500).min(BYTES - at);
+                            peer.write_all(&sent[at..at + n]).unwrap();
+                            at += n;
+                            if at % 5 == 0 {
+                                std::thread::sleep(Duration::from_micros((at % 90) as u64));
+                            }
+                        }
+                    })
+                });
+                let mut got = Vec::with_capacity(BYTES);
+                let (mut rests, mut into) = (0, 0);
+                while got.len() < BYTES {
+                    // Without a thread, this one sends between any two steps.
+                    let received = got.len();
+                    let mut send = |chance: usize| {
+                        if let Some((peer, at)) = &mut unsent {
+                            if next(chance) == 0 && *at < BYTES && *at - received < 20_000 {
+                                let n = (1 + next(1500)).min(BYTES - *at);
+                                peer.write_all(&sent[*at..*at + n]).unwrap();
+                                *at += n;
+                            }
+                        }
+                    };
+                    send(2);
+                    let idle = rests % 3 != 2;
+                    rests += 1;
+                    let recv = std::future::poll_fn(|cx| {
+                        let poll = stream.poll_recv(cx);
+                        if idle && poll.is_pending() {
+                            send(3);
+                            stream.recv_idle();
+                            send(3);
+                        }
+                        poll
+                    });
+                    match timeout(Duration::from_micros(200), recv).await {
+                        Ok(data) => got.extend_from_slice(&data.unwrap()),
+                        Err(_) => send(1),
+                    }
+                    if rests % 17 == 0 && got.len() < BYTES {
+                        send(1);
+                        if !unsent.as_ref().is_some_and(|u| u.1 <= got.len()) {
+                            into += 1;
+                            let (res, data) = stream.recv_into(Vec::with_capacity(700)).await;
+                            assert_eq!(res.unwrap(), data.len());
+                            got.extend_from_slice(&data);
+                        }
+                    }
+                }
+                assert!(got == sent, "bytes lost, repeated or out of order");
+                assert!(rests > 100 && into > 10, "{rests} waits, {into} recv_into");
+                if let Some(writer) = writer {
+                    writer.join().unwrap();
+                }
+            });
+        }
+    }
+
+    /// A runtime that ends with a stream at rest ends as always.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_runtime_ends_with_streams_at_rest() {
+        let mut kept = None;
+        at_rest(|stream, peer| {
+            kept = Some(peer);
+            async move {
+                crate::spawn(async move {
+                    wait_a_while(&stream, true).await;
+                    let _ = stream.recv().await;
+                });
+                crate::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
     }
 
     /// A runtime that ends while receives wait for a buffer in the driver:

@@ -1102,7 +1102,7 @@ impl StreamSocket {
             if self.recv.is_active(w) {
                 if let Some((key, _)) = self.recv.key.get() {
                     if let Ok(mut driver) = w.driver.try_borrow_mut() {
-                        driver.shrink_multi(key);
+                        driver.rest_multi(key, self.sock.as_raw_fd());
                     }
                 }
             }
@@ -2508,8 +2508,10 @@ impl TcpStream {
 
     /// Says that the stream is about to wait a long time for its next data
     /// (giong-http parks an idle connection): on io_uring, its receive's
-    /// queue of results, empty, gives its memory back (96 bytes). Nothing
-    /// else changes; a receive afterwards works as before.
+    /// queue of results, empty, gives its memory back (96 bytes), and it
+    /// waits in the kernel with a poll request, which holds about 600 bytes
+    /// less there than a receive. Nothing else changes; a receive
+    /// afterwards works as before.
     ///
     /// Hidden from the documentation and outside the semver promise: it
     /// exists for `giong-http`.

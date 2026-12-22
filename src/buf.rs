@@ -909,6 +909,17 @@ impl BufPool {
         }
     }
 
+    /// [`take_next`](Self::take_next) for the io_uring driver, which counts
+    /// the whole buffers that readers hold against their ring's target.
+    pub(crate) fn take_spare(&self) {
+        let bid = self.spare.borrow().last().copied();
+        self.take_next();
+        if let Some(RingId::Whole) = bid.map(|bid| self.slot(bid).home.get()) {
+            let out = &self.ring(RingId::Whole).out;
+            out.set(out.get() + 1);
+        }
+    }
+
     /// User space gives back one piece of buffer `bid`. The buffer is free
     /// again once no piece is held and no ring holds it.
     pub(crate) fn release(&self, bid: u16) {
@@ -1461,6 +1472,21 @@ mod tests {
         pool.set_registered(RingId::Whole);
         assert!(pool.ensure_published(Some(RingId::Whole)));
         assert_eq!(pool.ring(RingId::Whole).published.get(), 16);
+    }
+
+    #[test]
+    fn a_spare_buffer_the_io_uring_driver_takes_counts_as_held() {
+        let pool = pool(16, 64);
+        assert!(pool.ensure_published(Some(RingId::Whole)));
+        let ring = pool.ring(RingId::Whole);
+        assert_eq!((ring.published.get(), ring.out.get()), (12, 0));
+        let (bid, _, _) = pool.next_free().unwrap();
+        pool.take_spare();
+        assert_eq!((ring.out.get(), pool.free()), (1, 15));
+        // Back it goes to the spare ones: the ring holds its target.
+        pool.release(bid);
+        assert_eq!((ring.published.get(), ring.out.get()), (12, 0));
+        assert_eq!(pool.next_free().unwrap().0, bid);
     }
 
     #[test]

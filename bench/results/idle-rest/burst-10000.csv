@@ -1,0 +1,36 @@
+variant,round,conns,open_and_park_cpu_us,close_cpu_us
+main,0,10000,26.43,11.42
+address,0,10000,24.28,12.06
+rest,0,10000,49.91,10.09
+main-again,0,10000,25.88,11.36
+epoll,0,10000,26.99,12.59
+address,1,10000,25.22,11.25
+rest,1,10000,31.87,11.29
+main-again,1,10000,24.77,11.47
+epoll,1,10000,30.91,10.63
+main,1,10000,23.87,11.39
+rest,2,10000,31.65,9.08
+main-again,2,10000,24.30,8.99
+epoll,2,10000,26.82,10.75
+main,2,10000,24.56,11.87
+address,2,10000,24.07,12.49
+main-again,3,10000,23.54,8.81
+epoll,3,10000,29.04,9.67
+main,3,10000,25.13,9.22
+address,3,10000,24.76,11.85
+rest,3,10000,32.33,9.01
+epoll,4,10000,26.71,10.06
+main,4,10000,25.11,8.97
+address,4,10000,23.95,9.27
+rest,4,10000,29.30,11.18
+main-again,4,10000,24.86,11.09
+main,5,10000,27.13,11.74
+address,5,10000,26.75,9.31
+rest,5,10000,31.15,9.65
+main-again,5,10000,28.67,11.98
+epoll,5,10000,31.84,9.69
+# median main: open_and_park_cpu_us 25.1, close_cpu_us 11.4
+# median address: open_and_park_cpu_us 24.5, close_cpu_us 11.6
+# median rest: open_and_park_cpu_us 31.8, close_cpu_us 9.9
+# median main-again: open_and_park_cpu_us 24.8, close_cpu_us 11.2
+# median epoll: open_and_park_cpu_us 28.0, close_cpu_us 10.3

@@ -4,6 +4,8 @@ giong-http before and after `changelog.d/idle-connections-park.md`. `bench/resul
 measured an idle keep-alive connection of `bench/giong-web` at 1.19 KiB and one of Bun 1.4.5
 at 0.28 KiB, so above about 39,000 idle connections Bun used less memory. Now an idle
 connection of giong-web takes 184 bytes on io_uring and 240 bytes on epoll.
+(These are bytes of the process. What the kernel holds for a waiting connection is in
+`bench/results/idle-rest`.)
 
 Machine: `conditions.txt` (4-vCPU cloud VM, Linux 6.18, glibc 2.39). "main" is `main` at
 0c6191f; "park" is this change. Raw rows: `raw.csv`, made by `measure.sh`.

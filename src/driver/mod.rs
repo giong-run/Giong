@@ -1459,7 +1459,6 @@ impl Driver {
         each!(self, d => d.poll_multi(key, waker))
     }
 
-    /// See `Uring::shrink_multi`; the other drivers keep no queue.
     /// Stream receive `key` can come back short with more data queued (see
     /// `Readiness::recv_stops_short`). Only the epoll driver skips receives
     /// after a short one.
@@ -1484,9 +1483,16 @@ impl Driver {
         }
     }
 
-    pub(crate) fn shrink_multi(&mut self, key: usize) {
-        split!(self, d => d.shrink_multi(key), {
-            let _ = key;
+    /// Stream receive `key` on `fd` is about to wait a long time (see
+    /// `Uring::rest_multi`). The other drivers hold nothing for it that
+    /// they could give back.
+    pub(crate) fn rest_multi(&mut self, key: usize, fd: RawSock) {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::replaying() {
+            return;
+        }
+        split!(self, d => d.rest_multi(key, fd), {
+            let _ = (key, fd);
         })
     }
 
