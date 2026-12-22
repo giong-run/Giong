@@ -82,7 +82,7 @@ reported and do not fail it: a test the change does not touch, only a helper it 
 failure under `ports` of a test older than the change.
 
 Tried on 25 tests that were flaky here ([data](workflow/data/v3/burn-in.md)), in the commits
-that added them: **9 failed within 1.5 minutes each**, days before the queue met them. On `main`, with
+that added them: **9 failed within 1.5 minutes each**, before the queue had met them. On `main`, with
 their fixes, 22 of the 25 held, and the other 3 share one real port race in their harness.
 So it is far from a proof: it missed 16, most of them first seen on macOS, Windows, arm64,
 ThreadSanitizer or an old kernel.
