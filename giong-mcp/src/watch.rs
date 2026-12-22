@@ -21,8 +21,8 @@ pub(crate) struct Watch {
 #[derive(Default)]
 struct Worker {
     samples: VecDeque<(Instant, Pulse)>,
-    /// When `ticks` or `polls` last changed, or the worker was last seen
-    /// asleep or stopped.
+    /// When `ticks`, `polls` or the time asleep last changed, or the worker
+    /// was last seen asleep or stopped.
     moved: Option<Instant>,
 }
 
@@ -55,6 +55,11 @@ impl Watch {
                     pulse.state != WorkerState::Running
                         || pulse.ticks != last.ticks
                         || pulse.polls != last.polls
+                        // Time asleep since the last sample: the worker
+                        // went to sleep in between, and may look awake now
+                        // only because a waker cleared its sleeping flag
+                        // before its thread ran again (#1089).
+                        || pulse.idle != last.idle
                 }
             };
             if moved || w.moved.is_none() {
@@ -154,6 +159,23 @@ mod tests {
         // Asleep is not blocked.
         watch.sample(vec![pulse(WorkerState::Parked, 2, 5, 10)], t + 6 * INTERVAL);
         assert!(watch.blocked(0, t + 6 * INTERVAL).is_none());
+    }
+
+    #[test]
+    fn a_worker_that_slept_between_two_samples_is_not_blocked() {
+        let mut watch = Watch::default();
+        let t = Instant::now();
+        watch.sample(vec![pulse(WorkerState::Running, 2, 5, 0)], t);
+        watch.sample(vec![pulse(WorkerState::Running, 2, 5, 0)], t + 3 * INTERVAL);
+        assert!(watch.blocked(0, t + 3 * INTERVAL).is_some());
+        // The poll ended and the worker slept between the samples; a waker
+        // has cleared its sleeping flag, but its thread has not run yet: it
+        // looks awake, with the same ticks and polls, and more time asleep.
+        watch.sample(
+            vec![pulse(WorkerState::Running, 2, 5, 40)],
+            t + 4 * INTERVAL,
+        );
+        assert!(watch.blocked(0, t + 4 * INTERVAL).is_none());
     }
 
     #[test]

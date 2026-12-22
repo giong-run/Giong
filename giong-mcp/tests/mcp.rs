@@ -470,11 +470,15 @@ fn hangs_the_guard_reported_are_in_the_overview() {
         // The guard looks every 12.5 ms and has soon seen worker 1 move
         // again. How soon is its thread's turn to run, which a loaded machine
         // gives late (122 ms after the task ended, once, on a macOS runner):
-        // the overview is asked until it says so.
+        // the overview is asked until it says so. Its own watch samples
+        // worker 1 apart from the guard, and can still find it awake and not
+        // moved on since the stall when the guard has seen it move (#1089):
+        // it is asked until it sees worker 1 move as well.
         let start = std::time::Instant::now();
         let o = loop {
             let o = tool(addr, "overview", json!({}));
-            if o["hangs"][0]["ended"] == true || start.elapsed() > Duration::from_secs(10) {
+            let over = o["hangs"][0]["ended"] == true && o["workers"][1]["blocked"].is_null();
+            if over || start.elapsed() > Duration::from_secs(10) {
                 break o;
             }
             thread::sleep(Duration::from_millis(20));
