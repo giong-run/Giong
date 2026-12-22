@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.33] - 2026-12-22
+
 With io_uring on Linux 6.12 and newer, receives no longer wait forever while a worker's receive
 pool is free. The pool lends its buffers to the kernel through two rings, one for each kind of
 receive, and a burst through the first ring to be used could lend it every buffer: the first
@@ -22,6 +24,23 @@ was before; in the same test later clients went without an answer in 18 of 30 ro
 in none now. In `giong-mcp`, `overview` no longer reports a worker that slept between two
 samples as blocked. The rest is tests and CI: the merge queue builds and tests in parallel,
 stops runs that cannot pass any more, and runs new tests many times before they merge.
+
+### Fixed
+
+- **giong-mcp**: `overview` no longer reports a worker as blocked inside one poll when it went
+  to sleep between two of the watch's samples and looks awake only because a waker has
+  cleared its sleeping flag before its thread ran again: time asleep since the last sample
+  now counts as the worker moving on, as its ticks and polls do
+  ([#1089](https://github.com/giong-run/Giong/issues/1089)).
+- **giong**: with io_uring on Linux 6.12 and newer, one kind of receive can no longer take every
+  buffer of a worker's receive pool from the other. Stream receives take buffers from one ring;
+  datagrams, and streams read one buffer at a time (after `recv_into`, or on a saturated worker),
+  take them from another. A burst through the first ring to be used could lend it the whole pool,
+  and the first receive through the other then waited with every buffer free, until the first
+  kind received again: forever on a quiet worker. A **giong-http** server with its default
+  configuration got there when 64 clients sent chunked 1 MB bodies to one worker at once: a
+  later upload to that worker got no answer. Each ring now leaves the other the buffers it
+  starts with.
 
 ## [1.6.32] - 2026-12-22
 
@@ -7641,7 +7660,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.32...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.33...HEAD
+[1.6.33]: https://github.com/giong-run/Giong/compare/v1.6.32...v1.6.33
 [1.6.32]: https://github.com/giong-run/Giong/compare/v1.6.31...v1.6.32
 [1.6.31]: https://github.com/giong-run/Giong/compare/v1.6.30...v1.6.31
 [1.6.30]: https://github.com/giong-run/Giong/compare/v1.6.29...v1.6.30
