@@ -342,6 +342,12 @@ def in_few_ports(cmd):
     return code if code >= 0 else 128 - code
 
 
+def no_ports():
+    """Why the weather `ports` cannot run on this machine, or None when it can."""
+    probe = run(sys.executable, os.path.abspath(__file__), "--in-few-ports", "true")
+    return (probe.stderr.strip().splitlines() or ["?"])[-1] if probe.returncode else None
+
+
 class Slot:
     """One CPU's worth of the machine: runs one test process at a time in one weather."""
 
@@ -541,10 +547,9 @@ def main():
 
     weathers = [w for w in WEATHERS if w in (args.weather or WEATHERS)]
     if "ports" in weathers:
-        probe = run(sys.executable, os.path.abspath(__file__), "--in-few-ports", "true")
-        if probe.returncode:
-            print("   not run: the weather `ports`, since this machine allows no network namespace ("
-                  + (probe.stderr.strip().splitlines() or ["?"])[-1] + ")")
+        why = no_ports()
+        if why:
+            print(f"   not run: the weather `ports`, since this machine allows no network namespace ({why})")
             weathers.remove("ports")
             if not weathers:
                 return 2

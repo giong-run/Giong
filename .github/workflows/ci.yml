@@ -127,7 +127,10 @@ jobs:
       # The parts of the shared release build hold every target once (scripts/build-shards.py).
       - run: python3 scripts/test_build_shards.py
       # Which tests a change calls for, and what counts as a failure (scripts/burn-in.py).
-      - run: python3 scripts/test_burn_in.py
+      # One of its conditions needs a network namespace: see the `burn-in` job.
+      - run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          python3 scripts/test_burn_in.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
       - run: python3 scripts/test_advisory_floors.py
       # scripts/ci-watch.py ends a step that hangs and reports it, passes

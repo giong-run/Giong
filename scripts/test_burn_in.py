@@ -78,17 +78,25 @@ class Which(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
 class Burn(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A machine that allows no network namespace runs the others, as burn-in.py does
+        # there. In CI the `lint` job allows it, so that this leaves nothing out.
+        cls.no_ports = burn.no_ports()
+        cls.weathers = [w for w in burn.WEATHERS if w != "ports" or not cls.no_ports]
+
     def tallies(self, script, timeout=5, minutes=0.01):
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "t"
             exe.write_text("#!/bin/sh\n" + script)
             exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
             cpus = len(os.sched_getaffinity(0))
-            return burn.burn([("t", str(exe), d, "a_test")], minutes, timeout, "seed", min(2, cpus))
+            return burn.burn([("t", str(exe), d, "a_test")], minutes, timeout, "seed", min(2, cpus),
+                             self.weathers)
 
     def test_a_test_that_holds(self):
         got = self.tallies("exit 0\n")
-        self.assertEqual(len(got), len(burn.WEATHERS) * len(burn.DRIVERS))
+        self.assertEqual(len(got), len(self.weathers) * len(burn.DRIVERS))
         self.assertTrue(all(t.runs and not t.failures for t in got.values()))
 
     def test_a_failure_stops_its_case_and_keeps_the_output(self):
@@ -129,6 +137,8 @@ sys.exit(longest < 0.02)
             self.assertTrue(ok, text)
 
     def test_a_port_that_was_free_a_moment_ago(self):
+        if self.no_ports and "CI" not in os.environ:
+            self.skipTest(f"no network namespace here: {self.no_ports}")
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "t"
             exe.write_text(f"""#!{sys.executable}
@@ -148,8 +158,6 @@ sys.exit(not (40000 <= port <= 40255 and lost))
             exe.chmod(0o755)
             ok, text, _ = burn.Slot(min(os.sched_getaffinity(0)), "seed").once(
                 str(exe), d, [], "ports", "epoll", 30)
-            if "unshare" in text or "Permission" in text:
-                self.skipTest("no network namespace here")
             self.assertTrue(ok, text)
 
     def test_a_hang_is_a_failure(self):
