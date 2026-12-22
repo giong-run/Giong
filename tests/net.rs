@@ -816,6 +816,100 @@ fn a_new_reader_gets_its_data_while_stopped_readers_hold_the_heap() {
 }
 
 #[test]
+fn neither_kind_of_receive_takes_the_whole_pool_from_the_other() {
+    // With io_uring the kernel takes the buffers of stream receives from one
+    // ring, and those of datagrams and of receives that take one buffer at a
+    // time from another. A burst through the first kind to be used lent every
+    // buffer of the pool to its ring, where only that kind takes them: the
+    // first receive of the other kind then waited, with the whole pool free,
+    // until the first kind received again. Here it never does. A pool of one
+    // buffer serves both kinds from one ring.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        Stream,
+        // A stream read into the caller's buffer receives one buffer at a
+        // time from then on.
+        OneByOne,
+        Datagram,
+    }
+    use Kind::*;
+    async fn pair() -> (TcpStream, std::net::TcpStream) {
+        let (l, addr) = listener();
+        let peer = std::net::TcpStream::connect(addr).unwrap();
+        (l.accept().await.unwrap(), peer)
+    }
+    async fn one_by_one(s: &TcpStream, peer: &mut std::net::TcpStream) {
+        peer.write_all(&[1; 64]).unwrap();
+        let (res, _) = s.recv_into(Vec::with_capacity(64)).await;
+        assert_eq!(res.unwrap(), 64);
+    }
+    let mut left_waiting = Vec::new();
+    let orders = [
+        (Stream, OneByOne),
+        (Stream, Datagram),
+        (OneByOne, Stream),
+        (Datagram, Stream),
+    ];
+    for (pool, (first, then)) in [8, 2, 1].into_iter().flat_map(|n| orders.map(|o| (n, o))) {
+        let served = async move {
+            let (stream, mut peer) = pair().await;
+            let socket = giong::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender.connect(socket.local_addr().unwrap()).unwrap();
+            if first == OneByOne {
+                one_by_one(&stream, &mut peer).await;
+            }
+            for _ in 0..50 {
+                if first == Datagram {
+                    for _ in 0..2 * pool {
+                        sender.send(&[2; 900]).unwrap();
+                    }
+                    for _ in 0..2 * pool {
+                        assert_eq!(socket.recv_from().await.unwrap().0.len(), 900);
+                    }
+                } else {
+                    let len = 2 * pool * 1024;
+                    write_all_through_enobufs(&mut peer, &vec![3; len]);
+                    let mut got = 0;
+                    while got < len {
+                        got += stream.recv().await.unwrap().len();
+                    }
+                }
+            }
+            // The first kind goes on waiting, but nothing of it arrives any
+            // more, and no buffer is held.
+            let waits = async {
+                match first {
+                    Datagram => drop(socket.recv_from().await),
+                    _ => drop(stream.recv().await),
+                }
+            };
+            assert!(timeout(Duration::from_millis(2), waits).await.is_err());
+            let (other, mut other_peer) = pair().await;
+            if then == OneByOne {
+                one_by_one(&other, &mut other_peer).await;
+            }
+            let got = if then == Datagram {
+                sender.send(b"hello").unwrap();
+                socket.recv_from().await.unwrap().0.to_vec()
+            } else {
+                other_peer.write_all(b"hello").unwrap();
+                other.recv().await.unwrap().to_vec()
+            };
+            assert_eq!(got, b"hello");
+        };
+        let served = giong::Builder::new()
+            .recv_buffers(pool, 1024)
+            .block_on(timeout(Duration::from_secs(10), served))
+            .unwrap();
+        if served.is_err() {
+            left_waiting.push((pool, first, then));
+        }
+    }
+    assert!(left_waiting.is_empty(), "no buffer for {left_waiting:?}");
+}
+
+#[test]
 fn large_writes_arrive_intact_with_or_without_zero_copy() {
     // Sizes around the zero-copy threshold (16 KiB), twice on each fresh
     // connection, from buffers that can change (sent with a copy) and from

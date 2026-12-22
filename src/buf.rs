@@ -537,12 +537,22 @@ impl BufPool {
     /// The most buffers ring `id` may hold. While both rings are in use each
     /// gets at most half the pool, so that one ring cannot keep every buffer
     /// while receives on the other wait for one.
+    ///
+    /// Until the other ring is used, this one leaves it what it starts with.
+    /// Only a receive through a ring takes a buffer out of it again, so a
+    /// ring that held the whole pool kept it until its own kind of receive
+    /// came again: the other ring started with nothing, and its receives
+    /// waited with every buffer free, forever on a quiet worker.
     fn max_target(&self, id: RingId) -> usize {
         let count = self.count as usize;
-        if self.ring(id.other()).target.get() == 0 {
-            count
+        let half = (count / 2).max(1);
+        let other = self.ring(id.other());
+        if other.target.get() != 0 {
+            half
+        } else if other.registered.get() {
+            count - FIRST_TARGET[id.other() as usize].min(half)
         } else {
-            (count / 2).max(1)
+            count
         }
     }
 
@@ -1150,7 +1160,9 @@ mod tests {
     /// at the head of the ring, as the kernel's `io_kbuf_inc_commit` does.
     #[test]
     fn a_receive_bundle_fills_buffers_in_ring_order() {
-        let pool = pool(4, 100);
+        // With no ring of whole buffers to leave any for, all four are here.
+        let pool = BufPool::new(4, 100).unwrap();
+        pool.set_registered(RingId::Packed);
         assert!(pool.ensure_published(Some(RingId::Packed)));
         // Ring order: 0, 1, 2, 3.
         assert_eq!(data(pool.received(RingId::Packed, 0, 30, true)), (0, 0, 30));
@@ -1350,15 +1362,16 @@ mod tests {
 
     #[test]
     fn whole_buffers_are_lent_to_the_receives_that_wait_for_them() {
-        let pool = pool(64, 64);
+        let pool = BufPool::new(64, 64).unwrap();
+        pool.set_registered(RingId::Whole);
         let ring = pool.ring(RingId::Whole);
         // The ring starts with its first target, however few wait.
         assert_eq!(pool.lend_whole(3), 16);
         assert_eq!(pool.lend_whole(16), 16);
         assert_eq!(ring.target.get(), 16);
         // Forty wait: the target doubles each time the ring is short, up
-        // to the whole pool (the other ring is not in use), and the ring
-        // gets as many as wait.
+        // to the whole pool (there is no other ring), and the ring gets as
+        // many as wait.
         assert_eq!(pool.lend_whole(40), 32);
         assert_eq!(pool.lend_whole(40), 40);
         assert_eq!(ring.target.get(), 64);
@@ -1404,25 +1417,50 @@ mod tests {
 
     #[test]
     fn two_rings_share_the_pool() {
-        let pool = pool(4, 64);
-        assert!(pool.ensure_published(Some(RingId::Packed)));
-        // The packed ring took all four (its first target).
-        assert!(pool.no_spare());
-        // The whole-buffer ring starts: the packed one is cut to half the
-        // pool, and gives back buffers as they come free.
-        assert!(!pool.ensure_published(Some(RingId::Whole)));
-        for bid in 0..2 {
-            let piece = data(pool.received(RingId::Packed, bid, 64, false));
-            pool.release(piece.0);
+        for (first, then) in [
+            (RingId::Packed, RingId::Whole),
+            (RingId::Whole, RingId::Packed),
+        ] {
+            let pool = pool(16, 64);
+            assert!(pool.ensure_published(Some(first)));
+            // However often the first ring runs dry, it leaves the other
+            // what that one starts with.
+            for _ in 0..10 {
+                pool.ran_dry(first);
+                pool.refill();
+            }
+            let left = FIRST_TARGET[then as usize].min(8);
+            assert_eq!(pool.ring(first).published.get(), 16 - left);
+            // The other one starts: it has buffers at once, with none of
+            // the first ring's taken back.
+            assert!(pool.ensure_published(Some(then)));
+            assert_eq!(pool.ring(then).published.get(), left);
+            assert_eq!(pool.free(), 16);
+            // The first one is cut to half the pool, and gives back buffers
+            // as they come free.
+            for bid in 0..16 {
+                if pool.slot(bid).lent_to.get() == Some(first) {
+                    let piece = data(pool.received(first, bid, 64, false));
+                    pool.release(piece.0);
+                }
+            }
+            assert!(pool.ring(first).published.get() <= 8);
+            for _ in 0..10 {
+                pool.ran_dry(then);
+                pool.refill();
+            }
+            assert_eq!(pool.ring(then).published.get(), 8);
+            assert_eq!(pool.free(), 16);
         }
+    }
+
+    #[test]
+    fn a_ring_alone_may_hold_the_whole_pool() {
+        // No packed ring (before Linux 6.12): nothing to leave buffers for.
+        let pool = BufPool::new(16, 64).unwrap();
+        pool.set_registered(RingId::Whole);
         assert!(pool.ensure_published(Some(RingId::Whole)));
-        pool.refill();
-        assert_eq!(pool.free(), 4);
-        // Each ring now holds at most half; the whole one took a spare
-        // buffer for the receive and keeps the other until it runs low.
-        assert_eq!(pool.rings[RingId::Packed as usize].published.get(), 2);
-        assert_eq!(pool.rings[RingId::Whole as usize].published.get(), 1);
-        assert_eq!(pool.ring(RingId::Whole).target.get(), 2);
+        assert_eq!(pool.ring(RingId::Whole).published.get(), 16);
     }
 
     #[test]

@@ -1533,7 +1533,10 @@ impl Uring {
         let workarounds = unsafe { register_buf_ring(&ring, &pool)? };
         pool.set_registered(RingId::Whole);
         let mut features = Vec::new();
+        // One buffer cannot be shared between two rings: every receive then
+        // takes it from the first.
         if super::feature_enabled(IoUringFeature::PackedBuffers)
+            && pool.count() > 1
             // SAFETY: as above, for the pool's second ring.
             && unsafe { register_packed_ring(&ring, &pool, &workarounds) }
         {
