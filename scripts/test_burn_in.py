@@ -120,6 +120,30 @@ sys.exit(longest < 0.02)
             ok, text, _ = slot.once(str(exe), d, [], "paused", "epoll", 30)
             self.assertTrue(ok, text)
 
+    def test_a_port_that_was_free_a_moment_ago(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "t"
+            exe.write_text(f"""#!{sys.executable}
+import socket, sys, time
+lost = 0
+for _ in range(200):
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    time.sleep(0.001)
+    try:
+        socket.create_server(("127.0.0.1", port)).close()
+    except OSError:
+        lost += 1
+print(port, lost)
+sys.exit(not (40000 <= port <= 40255 and lost))
+""")
+            exe.chmod(0o755)
+            ok, text, _ = burn.Slot(min(os.sched_getaffinity(0)), "seed").once(
+                str(exe), d, [], "ports", "epoll", 30)
+            if "unshare" in text or "Permission" in text:
+                self.skipTest("no network namespace here")
+            self.assertTrue(ok, text)
+
     def test_a_hang_is_a_failure(self):
         got = self.tallies('[ "$1" = a_test ] || exit 0\nsleep 60\n', timeout=0.5, minutes=0.1)
         alone = [t for (_, weather, _), t in got.items() if weather != "together"]

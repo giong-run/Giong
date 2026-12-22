@@ -357,6 +357,9 @@ jobs:
       - if: steps.plan.outputs.tests != 'no'
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          # The weather `ports` needs a network namespace, which Ubuntu 24.04 keeps from
+          # programs without a profile.
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 scripts/burn-in.py --base HEAD^1 --seed "$GITHUB_RUN_ID"
 
   # HTTP/2 conformance: h2spec against giong-http's h2 example, over TLS

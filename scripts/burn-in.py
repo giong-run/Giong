@@ -8,6 +8,7 @@ before the change can enter the merge queue.
     python3 scripts/burn-in.py --test giong-http:rescue:a_name ...
                                                     these ones (package:target:function;
                                                     the target of unit tests is `lib`)
+    python3 scripts/burn-in.py --weather ports      only this one (may be repeated)
     python3 scripts/burn-in.py --minutes 10         the time to spend running (default 6)
     python3 scripts/burn-in.py --release            on the release build, as in CI
     python3 scripts/burn-in.py --json FILE          also write the result there
@@ -30,6 +31,9 @@ Each test runs alone in a process of its own, over and over, in turn under each 
               virtual machine is stopped by its host: it has one CPU, at the lowest
               priority, which another process takes in bursts. (Not SIGSTOP: a socket
               read with a timeout returns EINTR after one, which no paused machine does.)
+    ports     a network of its own with 256 ports to give out, a quarter of them held for a
+              moment each by another process: a port that was free a moment ago is not. A
+              test that needs more ports at once than that is left alone here
     together  its whole test binary, two copies at once: ports, files and names that two
               tests take from each other
 
@@ -54,11 +58,15 @@ Exit status: 0 when no test that counts failed, 1 when one did, 2 when it could 
 Linux only. Standard library only.
 """
 import argparse
+import ctypes
+import fcntl
 import json
 import os
 import random
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -68,7 +76,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # The order they run in: what finds most first (docs/workflow/data/v3/burn-in.md).
-WEATHERS = ("paused", "crowded", "together", "calm")
+WEATHERS = ("paused", "crowded", "ports", "together", "calm")
 DRIVERS = ("io_uring", "epoll")
 # Busy loops beside a crowded test on its CPU: it gets about a quarter of it.
 CROWD = 3
@@ -82,6 +90,10 @@ while True:
     while time.monotonic() < until:
         pass
 """
+# The network of the weather `ports`: Linux gives a socket bound to port 0 one of these.
+PORTS = (40000, 40255)
+# What a test says that needs more ports at once than there are: no fault of the test.
+NO_PORTS = re.compile(r"Cannot assign requested address|os error 99\b|AddrNotAvailable")
 # Copies of the whole test binary in the weather `together`.
 COPIES = 2
 # Lines of a failed run's output to print.
@@ -270,6 +282,56 @@ def build(wanted, release):
 # ---------------------------------------------------------------- run
 
 
+def own_network():
+    """Moves this process into a network of its own with few ports. Raises OSError where
+    that is not allowed (Ubuntu needs kernel.apparmor_restrict_unprivileged_userns=0)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    uid, gid = os.getuid(), os.getgid()
+    newuser, newnet = 0x10000000, 0x40000000
+    if libc.unshare(newnet if uid == 0 else newuser | newnet):
+        raise OSError(ctypes.get_errno(), "unshare")
+    if uid:
+        # The same user inside: PostgreSQL refuses to run as root.
+        Path("/proc/self/setgroups").write_text("deny")
+        Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1")
+        Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        # SIOCSIFFLAGS, IFF_UP | IFF_RUNNING: the loopback interface starts down.
+        fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", 0x41))
+    Path("/proc/sys/net/ipv4/ip_local_port_range").write_text("%d %d" % PORTS)
+
+
+def squat():
+    """Holds a quarter of the ports, each for a few milliseconds, until it is killed."""
+    held = []
+    while True:
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", random.randint(*PORTS)))
+            s.listen()
+            held.append(s)
+        except OSError:
+            s.close()
+        if len(held) > (PORTS[1] - PORTS[0]) // 4:
+            held.pop(random.randrange(len(held))).close()
+            time.sleep(0.0001)
+
+
+def in_few_ports(cmd):
+    """What `burn-in.py --in-few-ports CMD...` does: runs it in such a network."""
+    own_network()
+    other = os.fork()
+    if other == 0:
+        squat()
+    code = 1
+    try:
+        time.sleep(0.05)
+        code = subprocess.call(cmd)
+    finally:
+        os.kill(other, signal.SIGKILL)
+    return code if code >= 0 else 128 - code
+
+
 class Slot:
     """One CPU's worth of the machine: runs one test process at a time in one weather."""
 
@@ -298,6 +360,10 @@ class Slot:
                 os.sched_setaffinity(0, affinity)
             if weather == "paused":
                 os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+
+        cmd = [exe, *args]
+        if weather == "ports":
+            cmd = [sys.executable, os.path.abspath(__file__), "--in-few-ports", *cmd]
         copies = COPIES if weather == "together" else 1
         began = time.monotonic()
         procs = []
@@ -305,7 +371,7 @@ class Slot:
             for _ in range(copies):
                 out = tempfile.TemporaryFile()
                 procs.append((subprocess.Popen(
-                    [exe, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                    cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                     preexec_fn=prepare), out))
             passed, text = True, ""
             for proc, out in procs:
@@ -354,16 +420,17 @@ class Tally:
             self.first = text
 
 
-def burn(jobs, minutes, timeout, seed, slots):
+def burn(jobs, minutes, timeout, seed, slots, weathers=WEATHERS):
     """jobs: [(label, exe, cwd, full name of the test)]. Returns {(label, weather, driver): Tally}."""
     cpus = sorted(os.sched_getaffinity(0))[:slots]
     quiet = Slot(cpus[0], seed)
-    cases = [(j, w, d) for w in WEATHERS for j in jobs for d in DRIVERS]
+    cases = [(j, w, d) for w in weathers for j in jobs for d in DRIVERS]
     tallies = {(j[0], w, d): Tally() for j, w, d in cases}
     limits = {}
     for label, exe, cwd, name in jobs:
         ok, text, took = quiet.once(exe, cwd, [name, "--exact", "--test-threads=1"], "calm", DRIVERS[0], timeout)
-        tallies[label, "calm", DRIVERS[0]].add(ok, text)
+        if "calm" in weathers:
+            tallies[label, "calm", DRIVERS[0]].add(ok, text)
         limits[label] = max(timeout, 10 * took) if ok else timeout
     lock = threading.Lock()
     share = minutes * 60 * slots / len(cases)
@@ -387,6 +454,8 @@ def burn(jobs, minutes, timeout, seed, slots):
                     # Another test of the binary failing is that test's business.
                     ok = name not in FAILED_TEST.findall(text) + (
                         SLOW_TEST.findall(text) if HANG in text else [])
+                if weather == "ports" and not ok and NO_PORTS.search(text):
+                    ok = True
                 tally.add(ok, text)
 
     threads = [threading.Thread(target=work, args=(Slot(cpu, f"{seed}-{cpu}"),))
@@ -399,6 +468,8 @@ def burn(jobs, minutes, timeout, seed, slots):
 
 
 def main():
+    if sys.argv[1:2] == ["--in-few-ports"]:
+        return in_few_ports(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="origin/main")
     ap.add_argument("--test", action="append", default=[], metavar="PACKAGE:TARGET:FUNCTION")
@@ -408,6 +479,7 @@ def main():
     ap.add_argument("--max-tests", type=int, default=40)
     ap.add_argument("--release", action="store_true")
     ap.add_argument("--seed", default=str(int(time.time())))
+    ap.add_argument("--weather", action="append", choices=WEATHERS)
     ap.add_argument("--json")
     args = ap.parse_args()
     if not sys.platform.startswith("linux"):
@@ -459,15 +531,25 @@ def main():
     if not jobs:
         return 0
 
+    weathers = [w for w in WEATHERS if w in (args.weather or WEATHERS)]
+    if "ports" in weathers:
+        probe = run(sys.executable, os.path.abspath(__file__), "--in-few-ports", "true")
+        if probe.returncode:
+            print("   not run: the weather `ports`, since this machine allows no network namespace ("
+                  + (probe.stderr.strip().splitlines() or ["?"])[-1] + ")")
+            weathers.remove("ports")
+            if not weathers:
+                return 2
+
     slots = max(1, len(os.sched_getaffinity(0)) - 1)
     print(f"== {args.minutes:g} minutes on {slots} CPUs, seed {args.seed}", flush=True)
-    tallies = burn(jobs, args.minutes, args.timeout, args.seed, slots)
+    tallies = burn(jobs, args.minutes, args.timeout, args.seed, slots, weathers)
 
     bad = {k: t for k, t in tallies.items() if t.failures}
-    print(f"\n{'test':60} " + " ".join(f"{w:>13}" for w in WEATHERS) + "   (runs on io_uring/epoll)")
+    print(f"\n{'test':60} " + " ".join(f"{w:>13}" for w in weathers) + "   (runs on io_uring/epoll)")
     for label, *_ in jobs:
         cells = []
-        for w in WEATHERS:
+        for w in weathers:
             cells.append("/".join(("FAIL@" if tallies[label, w, d].failures else "")
                                   + str(tallies[label, w, d].runs or "-") for d in DRIVERS))
         print(f"{label[-60:]:60} " + " ".join(f"{c:>13}" for c in cells))
